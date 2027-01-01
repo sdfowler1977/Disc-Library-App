@@ -12861,6 +12861,192 @@ fn operation_result_lines(
             }
             return Some((lines, "Page"));
         }
+        if kind == "actor_director_tag_search" {
+            let mut lines = Vec::new();
+            let action = resp["action"].as_str().unwrap_or("search");
+            match action {
+                "search" | "online_search" => {
+                    let scope = resp["scope"].as_str().unwrap_or("local");
+                    let matched = resp["matched"].as_u64().unwrap_or(0);
+                    let online_matched = resp["online_matched"].as_u64().unwrap_or(0);
+                    let workers = resp["workers"].as_u64().unwrap_or(1);
+                    let streamed = resp["streamed_count"].as_u64().unwrap_or(0);
+                    push_wrapped(
+                        &mut lines,
+                        format!(
+                            "Scope: {scope}   ·   Local matches: {matched}   ·   Online matches: {online_matched}   ·   Streamed: {streamed}   ·   Workers: {workers}"
+                        ),
+                    );
+                    for err in resp["source_errors"].as_array().into_iter().flatten() {
+                        let src = err["source"].as_str().unwrap_or("source");
+                        let msg = err["error"].as_str().unwrap_or("error");
+                        push_wrapped(&mut lines, format!("Source error ({src}): {msg}"));
+                    }
+                    for row in resp["results"].as_array().into_iter().flatten() {
+                        let title = row["title"].as_str().unwrap_or("(untitled)");
+                        let year = row["year"]
+                            .as_i64()
+                            .filter(|y| !title.contains(&format!("({y})")))
+                            .map(|y| format!(" ({y})"))
+                            .unwrap_or_default();
+                        let dirs = row["directors"]
+                            .as_array()
+                            .map(|a| {
+                                a.iter()
+                                    .filter_map(OperationValue::as_str)
+                                    .collect::<Vec<_>>()
+                                    .join(", ")
+                            })
+                            .unwrap_or_default();
+                        let actors = row["actors"]
+                            .as_array()
+                            .map(|a| {
+                                a.iter()
+                                    .filter_map(OperationValue::as_str)
+                                    .collect::<Vec<_>>()
+                                    .join(", ")
+                            })
+                            .unwrap_or_default();
+                        let edited = if row["user_edited_actors"] == true
+                            || row["user_edited_directors"] == true
+                        {
+                            "  [user edited]"
+                        } else {
+                            ""
+                        };
+                        push_wrapped(&mut lines, format!("{title}{year}{edited}"));
+                        if !dirs.is_empty() {
+                            push_wrapped(&mut lines, format!("  Director: {dirs}"));
+                        }
+                        if !actors.is_empty() {
+                            push_wrapped(&mut lines, format!("  Actors: {actors}"));
+                        }
+                        if let Some(path) = row["path"].as_str() {
+                            push_wrapped(&mut lines, format!("  File: {path}"));
+                        }
+                    }
+                    if action == "search" {
+                        for row in resp["online_results"].as_array().into_iter().flatten() {
+                            let title = row["title"].as_str().unwrap_or("(untitled)");
+                            let src = row["source"].as_str().unwrap_or("online");
+                            let year = row["year"]
+                                .as_i64()
+                                .map(|y| format!(" ({y})"))
+                                .unwrap_or_default();
+                            let dirs = row["directors"]
+                                .as_array()
+                                .map(|a| {
+                                    a.iter()
+                                        .filter_map(OperationValue::as_str)
+                                        .collect::<Vec<_>>()
+                                        .join(", ")
+                                })
+                                .unwrap_or_default();
+                            let actors = row["actors"]
+                                .as_array()
+                                .map(|a| {
+                                    a.iter()
+                                        .filter_map(OperationValue::as_str)
+                                        .collect::<Vec<_>>()
+                                        .join(", ")
+                                })
+                                .unwrap_or_default();
+                            push_wrapped(&mut lines, format!("[Online: {src}] {title}{year}"));
+                            if !dirs.is_empty() {
+                                push_wrapped(&mut lines, format!("  Director: {dirs}"));
+                            }
+                            if !actors.is_empty() {
+                                push_wrapped(&mut lines, format!("  Actors: {actors}"));
+                            }
+                        }
+                    }
+                    if matched == 0 && online_matched == 0 && lines.len() == 1 {
+                        lines.push("No matching titles found.".into());
+                    }
+                }
+                "apply_credits" | "edit_credits" => {
+                    let title = resp["title"].as_str().unwrap_or("(item)");
+                    let changed = resp["changed"] == true;
+                    let needs_confirm = resp["requires_confirmation"] == true;
+                    let status = if needs_confirm {
+                        "User edits preserved — confirmation required"
+                    } else if changed {
+                        "Credits updated"
+                    } else {
+                        "No changes needed"
+                    };
+                    push_wrapped(&mut lines, format!("{title}   ·   {status}"));
+                    for conflict in resp["conflicts"].as_array().into_iter().flatten() {
+                        let field = conflict["field"].as_str().unwrap_or("field");
+                        let reason = conflict["reason"].as_str().unwrap_or("");
+                        push_wrapped(&mut lines, format!("Conflict ({field}): {reason}"));
+                    }
+                    let dirs = resp["directors"]
+                        .as_array()
+                        .map(|a| {
+                            a.iter()
+                                .filter_map(OperationValue::as_str)
+                                .collect::<Vec<_>>()
+                                .join(", ")
+                        })
+                        .unwrap_or_default();
+                    let actors = resp["actors"]
+                        .as_array()
+                        .map(|a| {
+                            a.iter()
+                                .filter_map(OperationValue::as_str)
+                                .collect::<Vec<_>>()
+                                .join(", ")
+                        })
+                        .unwrap_or_default();
+                    push_wrapped(&mut lines, format!("Directors: {dirs}"));
+                    push_wrapped(&mut lines, format!("Actors: {actors}"));
+                }
+                "sources" => {
+                    let count = resp["count"].as_u64().unwrap_or(0);
+                    push_wrapped(&mut lines, format!("Configured metadata sources: {count}"));
+                    for src in resp["sources"].as_array().into_iter().flatten() {
+                        let name = src["name"].as_str().unwrap_or("");
+                        let url = src["url_template"].as_str().unwrap_or("");
+                        let fmt = src["format"].as_str().unwrap_or("auto");
+                        push_wrapped(&mut lines, format!("{name} ({fmt})   ·   {url}"));
+                    }
+                }
+                "list_edits" => {
+                    let count = resp["count"].as_u64().unwrap_or(0);
+                    push_wrapped(&mut lines, format!("Saved credit edits: {count}"));
+                    for edit in resp["edits"].as_array().into_iter().flatten() {
+                        let path = edit["path"].as_str().unwrap_or("");
+                        push_wrapped(&mut lines, format!("Item: {path}"));
+                    }
+                }
+                "clear_edits" => {
+                    let path = resp["path"].as_str().unwrap_or("");
+                    let removed = resp["removed"] == true;
+                    push_wrapped(
+                        &mut lines,
+                        format!(
+                            "{}: {}",
+                            path,
+                            if removed { "Cleared saved credit edits" } else { "No saved edits found" }
+                        ),
+                    );
+                }
+                _ => {
+                    let docs = resp["documents"].as_u64().unwrap_or(0);
+                    let with_actors = resp["items_with_actors"].as_u64().unwrap_or(0);
+                    let with_directors = resp["items_with_directors"].as_u64().unwrap_or(0);
+                    let workers = resp["workers"].as_u64().unwrap_or(1);
+                    push_wrapped(
+                        &mut lines,
+                        format!(
+                            "Indexed {docs} item(s)   ·   With actors: {with_actors}   ·   With directors: {with_directors}   ·   Workers: {workers}"
+                        ),
+                    );
+                }
+            }
+            return Some((lines, "Page"));
+        }
         if kind == "library_playlists" {
             let mut lines = Vec::new();
             if let Some(lists) = resp["playlists"].as_array() {
@@ -15497,6 +15683,12 @@ impl OperationPanel {
             if let Ok(allowed) = crate::library_search::allowed_fields_for_action(self.action) {
                 fields.retain(|spec| allowed.contains(&spec.split(':').next().unwrap_or_default()));
             }
+        } else if self.kind == "actor_director_tag_search" {
+            if let Ok(allowed) =
+                crate::actor_director_tag_search::allowed_fields_for_action(self.action)
+            {
+                fields.retain(|spec| allowed.contains(&spec.split(':').next().unwrap_or_default()));
+            }
         } else if self.kind == "library_catalog" {
             fields.retain(|field| {
                 let key = field.split(':').next().unwrap_or("");
@@ -16835,6 +17027,7 @@ impl OperationPanel {
                 | "autopilot"
                 | "library_catalog"
                 | "library_search"
+                | "actor_director_tag_search"
                 | "preview_viewport"
                 | "per_app_audio"
                 | "game_capture"
@@ -17099,6 +17292,12 @@ impl OperationPanel {
                     values.insert(key.to_owned(), self.effective_bool(key).into());
                     continue;
                 }
+                ("actor_director_tag_search", _, "") if kind == "bool" => {
+                    if self.configured_bools.contains(key) {
+                        values.insert(key.to_owned(), self.effective_bool(key).into());
+                    }
+                    continue;
+                }
                 (_, _, raw) => raw,
             };
             if raw.is_empty() {
@@ -17115,6 +17314,20 @@ impl OperationPanel {
             let value = match kind {
                 "choice" if self.kind == "library_export" && key == "kinds" => {
                     OperationValue::String(raw.to_owned())
+                }
+                "array" if self.kind == "actor_director_tag_search" && matches!(key, "actors" | "directors") => {
+                    if raw.trim_start().starts_with('[') {
+                        serde_json::from_str::<OperationValue>(raw)
+                            .map_err(|e| format!("{key} must be valid JSON array or comma-separated names: {e}"))?
+                    } else {
+                        let names: Vec<OperationValue> = raw
+                            .split([',', ';', '|', '\n'])
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(|s| OperationValue::String(s.to_owned()))
+                            .collect();
+                        OperationValue::Array(names)
+                    }
                 }
                 "text" if self.kind == "radio_recorder" && key == "station_ids" => {
                     let ids: Vec<_> = raw
@@ -19684,7 +19897,7 @@ impl App {
                 || value == "sdi_input"
             {
                 "status"
-            } else if value == "library_search" {
+            } else if value == "library_search" || value == "actor_director_tag_search" {
                 self.operation.workers.clear();
                 "search"
             } else if value == "media_metadata" {
@@ -19893,6 +20106,28 @@ impl App {
                 if let Some(root) = self.library_catalog_root() {
                     let root = crate::media_version_grouping::normalize_path(&root);
                     self.operation.fields.insert("root".into(), root.display().to_string());
+                }
+            }
+            if value == "actor_director_tag_search" {
+                self.operation.workers.clear();
+                let defaults = crate::engine_cli::operation_input(value, "{}", true)?;
+                for (key, fallback) in [
+                    ("online", false),
+                    ("confirm_overwrite", false),
+                    ("include_nfo", true),
+                    ("write_nfo", false),
+                    ("stream", false),
+                    ("enabled", true),
+                ] {
+                    self.operation.bool_defaults.insert(
+                        key.into(),
+                        defaults[key].as_bool().unwrap_or(fallback),
+                    );
+                }
+                if let Some(root) = self.library_catalog_root() {
+                    self.operation
+                        .fields
+                        .insert("root".into(), root.display().to_string());
                 }
             }
             if value == "generation_loss_detection" {
@@ -24787,6 +25022,11 @@ impl App {
         // says it rather than repeating the chooser's own instruction.
         let hint = match (self.operation.kind, self.operation.action) {
             ("keyframe_restoration", _) => "Choose keyframes or start at each shot. Corrections follow motion until the next scene cut.",
+            ("actor_director_tag_search", "online_search") => "Query a configured metadata source explicitly by actor, director or title. Local library files remain untouched.",
+            ("actor_director_tag_search", "apply_credits") => "Apply selected online credits to a library item. Existing user edits are preserved unless overwrite is explicitly confirmed.",
+            ("actor_director_tag_search", "edit_credits") => "Save manual actor and director credits on a library item and mark them as protected user edits.",
+            ("actor_director_tag_search", "sources") => "List, add or remove configured online metadata sources for optional credit lookup.",
+            ("actor_director_tag_search", _) => "Search the local catalog by actor or director by default. Turn on online lookup or use Online search to query configured metadata sources.",
             ("media_version_grouping", _) => "Compare recordings and choose a preferred copy. Group changes leave media files untouched.",
             ("generation_loss_detection", _) => "Review compression by shot. Higher sensitivity flags weaker evidence. The source stays unchanged.",
             ("job_notifications", "configure") if self.operation.field_page > 0 =>
@@ -25019,6 +25259,15 @@ impl App {
                 ("library_export", "export") => "Export",
                 ("library_export", "extract_art") => "Extract art",
                 ("library_export", "embed_art") => "Embed art",
+                ("actor_director_tag_search", "search") => "Search",
+                ("actor_director_tag_search", "online_search") => "Online search",
+                ("actor_director_tag_search", "apply_credits") => "Apply credits",
+                ("actor_director_tag_search", "edit_credits") => "Edit credits",
+                ("actor_director_tag_search", "list_edits") => "List edits",
+                ("actor_director_tag_search", "clear_edits") => "Clear edits",
+                ("actor_director_tag_search", "sources") => "Sources",
+                ("actor_director_tag_search", "index") => "Index",
+                ("actor_director_tag_search", "reindex") => "Reindex",
                 ("color_scopes", "measure") => "Measure",
                 ("color_scopes", "grade") => "Grade",
                 ("color_scopes", "export_lut") => "Export LUT",
@@ -54304,5 +54553,102 @@ mod operation_tests {
                 "posterize preview button label {label:?} truncated to {fitted:?}"
             );
         }
+    }
+
+    #[test]
+    fn actor_director_tag_search_operations_and_library_ui_wire_all_actions_and_conflicts() {
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("actor-director-ui");
+        let lib_root = data.path.join("library");
+        std::fs::create_dir_all(&lib_root).unwrap();
+        let film = lib_root.join("Arrival (2016).mkv");
+        std::fs::write(&film, b"placeholder").unwrap();
+        std::fs::write(
+            film.with_extension("nfo"),
+            "<movie><title>Arrival</title><year>2016</year><director>Denis Villeneuve</director><actor><name>Amy Adams</name><role>Louise Banks</role></actor></movie>",
+        )
+        .unwrap();
+
+        let mut app = App::new(start(true));
+        app.cfg.dest = lib_root.display().to_string();
+        let mut canvas = Canvas::new(1440, 900);
+
+        // Library toolbar Credits button opens the Operations panel pre-filled with root.
+        app.page = Page::Library;
+        app.action("lib:credits-search").unwrap();
+        assert!(matches!(app.page, Page::Operations));
+        assert_eq!(app.operation.kind, "actor_director_tag_search");
+        assert_eq!(app.operation.action, "search");
+        assert!(!app.operation.effective_bool("online"));
+
+        // Every declared action switches cleanly and filters its visible fields.
+        for action in crate::actor_director_tag_search::ACTIONS {
+            app.action(&format!("op:action:{action}")).unwrap();
+            assert_eq!(app.operation.action, *action);
+            app.draw(&mut canvas);
+        }
+
+        // Run a real local search by director through the Operations UI.
+        app.action("op:action:search").unwrap();
+        *app.operation.field_mut("root").unwrap() = lib_root.display().to_string();
+        *app.operation.field_mut("director").unwrap() = "Denis Villeneuve".into();
+        let payload = app.operation.payload().unwrap();
+        let resp = crate::engine_cli::gui_operation("actor_director_tag_search", &payload).unwrap();
+        assert_eq!(resp["scope"], "local");
+        assert_eq!(resp["matched"], 1);
+        assert!(
+            resp["results"][0]["title"]
+                .as_str()
+                .is_some_and(|t| t.starts_with("Arrival")),
+            "{}",
+            resp["results"][0]
+        );
+        let (lines, _) =
+            operation_result_lines("actor_director_tag_search", Some(&resp), "").unwrap();
+        assert!(lines.iter().any(|l| l.contains("Local matches: 1")), "{lines:?}");
+        assert!(lines.iter().any(|l| l.contains("Arrival (2016)")), "{lines:?}");
+        assert!(lines.iter().any(|l| l.contains("Denis Villeneuve")), "{lines:?}");
+
+        // Edit credits as user, then apply conflicting online credits via UI payload.
+        app.action("op:action:edit_credits").unwrap();
+        *app.operation.field_mut("root").unwrap() = lib_root.display().to_string();
+        *app.operation.field_mut("item").unwrap() = film.display().to_string();
+        *app.operation.field_mut("actors").unwrap() = "Amy Adams, Jeremy Renner".into();
+        *app.operation.field_mut("directors").unwrap() = "Denis Villeneuve".into();
+        let edit_payload = app.operation.payload().unwrap();
+        let edited =
+            crate::engine_cli::gui_operation("actor_director_tag_search", &edit_payload).unwrap();
+        assert_eq!(edited["user_edited_actors"], true);
+
+        app.action("op:action:apply_credits").unwrap();
+        *app.operation.field_mut("root").unwrap() = lib_root.display().to_string();
+        *app.operation.field_mut("item").unwrap() = film.display().to_string();
+        *app.operation.field_mut("directors").unwrap() = "Different Director".into();
+        let apply_payload = app.operation.payload().unwrap();
+        let applied =
+            crate::engine_cli::gui_operation("actor_director_tag_search", &apply_payload).unwrap();
+        assert_eq!(applied["requires_confirmation"], true);
+        assert_eq!(applied["directors"], json!(["Denis Villeneuve"]));
+        let (conflict_lines, _) =
+            operation_result_lines("actor_director_tag_search", Some(&applied), "").unwrap();
+        assert!(
+            conflict_lines
+                .iter()
+                .any(|l| l.contains("User edits preserved")),
+            "{conflict_lines:?}"
+        );
+
+        // Library Search Filters popup exposes distinct Actor and Director inputs.
+        app.page = Page::Library;
+        app.lib.library_view = true;
+        app.lib.search_filters_open = true;
+        app.action("lib:edit:library-search-actor").unwrap();
+        app.input("Amy Adams");
+        app.action("lib:edit:library-search-director").unwrap();
+        app.input("Denis Villeneuve");
+        assert_eq!(app.lib.search_actor, "Amy Adams");
+        assert_eq!(app.lib.search_director, "Denis Villeneuve");
+        assert_eq!(app.library_search_filter_count(), 2);
+        app.draw(&mut canvas);
     }
 }

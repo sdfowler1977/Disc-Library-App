@@ -1330,6 +1330,9 @@ pub enum Rule {
     CineonSourcesJson,
     /// Optional JSON object mapping SGI timeline reel names to media paths.
     SgiSourcesJson,
+    /// Optional JSON array or map of configured online metadata sources for
+    /// actor/director tag search.
+    MetadataSourcesJson,
     /// Single-file SGI output name pattern (no path separators or directory traversal).
     SgiNamePattern,
     /// Optional ISO 639-1/639-2 language specification for recorded audio tracks.
@@ -1734,6 +1737,10 @@ impl Rule {
             Rule::SgiSourcesJson => match value.as_text() {
                 Some(text) => validate_sgi_sources_json(text),
                 None => Err("sgi_rgb_sequence.sources must be JSON text".to_owned()),
+            },
+            Rule::MetadataSourcesJson => match value.as_text() {
+                Some(text) => crate::actor_director_search_core::validate_sources_json(text).map(|_| ()),
+                None => Err("library.credits.sources_json must be JSON text".to_owned()),
             },
             Rule::SgiNamePattern => match value.as_text() {
                 Some(text) => validate_sgi_name_pattern(text),
@@ -5816,6 +5823,26 @@ impl SettingsRegistry {
                 }
             }
         }
+        if descriptor.key == "actor_director_tag_search" {
+            if let Some(raw) = value.as_text() {
+                let parsed: serde_json::Value = serde_json::from_str(raw).map_err(|e| {
+                    RegistryError::Refused {
+                        key: descriptor.key.to_owned(),
+                        reason: format!("actor_director_tag_search must be valid JSON: {e}"),
+                    }
+                })?;
+                let map = parsed.as_object().ok_or_else(|| RegistryError::Refused {
+                    key: descriptor.key.to_owned(),
+                    reason: "actor_director_tag_search must be a JSON object".to_owned(),
+                })?;
+                crate::actor_director_search_core::validate_defaults(map).map_err(|reason| {
+                    RegistryError::Refused {
+                        key: descriptor.key.to_owned(),
+                        reason,
+                    }
+                })?;
+            }
+        }
         if let Some(field) = descriptor.key.strip_prefix("audials_autotag.") {
             crate::audials_autotag::validate_default_field(field, value.to_json()).map_err(
                 |reason| RegistryError::Refused {
@@ -7940,8 +7967,13 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
     ),
     (
         "library_search",
-        "Search the local media library index (search, save, list_saved, delete_saved, index or reindex; root, directory, workers, digest, query, format, year_min, year_max, resolution, codec, audio_language, subtitle_language, genre, collection, person, artist, album_artist, album, composer, track_number, disc_number, min_bitrate_bps, max_bitrate_bps, has_chapters, has_cover_art, min_duration_seconds, max_duration_seconds, has_duplicate, refresh, fields, sort, limit, offset, saved, name)",
+        "Search the local media library index (search, save, list_saved, delete_saved, index or reindex; root, directory, workers, digest, query, format, year_min, year_max, resolution, codec, audio_language, subtitle_language, genre, collection, person, actor, director, artist, album_artist, album, composer, track_number, disc_number, min_bitrate_bps, max_bitrate_bps, has_chapters, has_cover_art, min_duration_seconds, max_duration_seconds, has_duplicate, refresh, fields, sort, limit, offset, saved, name)",
         "{}",
+    ),
+    (
+        "actor_director_tag_search",
+        "Search library media by actor and director (local catalog default with optional user-triggered online metadata search through configurable sources, streaming matches, and conflict-safe credit application that preserves user edits; search, online_search, apply_credits, edit_credits, list_edits, clear_edits, sources, index, reindex)",
+        r#"{"online":false,"role":"any","match_mode":"contains","conflict_policy":"preserve_user_edits","include_nfo":true,"write_nfo":false,"timeout_ms":15000,"workers":0}"#,
     ),
     (
         "media_metadata",
@@ -15337,6 +15369,90 @@ static STUDIO_SPECS_19: &[DescriptorSpec] = &[
         3,
     ),
     DescriptorSpec::new(
+        "library.credits.online_enabled",
+        "Default online metadata lookup for actor and director searches (off keeps local catalog default)",
+        ValueType::Bool,
+        Unit::None,
+        DefaultSpec::Bool(false),
+        Rule::Boolean,
+        BOTH_MODES,
+        3,
+    ),
+    DescriptorSpec::new(
+        "library.credits.metadata_source",
+        "Default configured metadata source name or URL template for online actor and director search",
+        ValueType::Text,
+        Unit::None,
+        DefaultSpec::Text(""),
+        Rule::Text,
+        BOTH_MODES,
+        3,
+    ),
+    DescriptorSpec::new(
+        "library.credits.sources_json",
+        "Configured online metadata sources for actor and director search (JSON array or map)",
+        ValueType::Text,
+        Unit::None,
+        DefaultSpec::Text(""),
+        Rule::MetadataSourcesJson,
+        BOTH_MODES,
+        3,
+    ),
+    DescriptorSpec::new(
+        "library.credits.timeout_ms",
+        "Network timeout in milliseconds for optional online actor and director metadata search",
+        ValueType::Int,
+        Unit::Milliseconds,
+        DefaultSpec::Int(15000),
+        Rule::Positive,
+        BOTH_MODES,
+        3,
+    ),
+    DescriptorSpec::new(
+        "library.credits.conflict_policy",
+        "Conflict policy when applying online credits to an item with existing user edits",
+        ValueType::Text,
+        Unit::Choice,
+        DefaultSpec::Text("preserve_user_edits"),
+        Rule::Choice(&[
+            "preserve_user_edits",
+            "merge_missing",
+            "overwrite_confirmed",
+        ]),
+        BOTH_MODES,
+        3,
+    ),
+    DescriptorSpec::new(
+        "library.credits.workers",
+        "Parallel workers for actor and director tag indexing and search (zero for automatic)",
+        ValueType::Int,
+        Unit::Count,
+        DefaultSpec::Int(0),
+        Rule::NonNegative,
+        BOTH_MODES,
+        3,
+    ),
+    DescriptorSpec::new(
+        "library.credits.include_nfo",
+        "Include sibling NFO actor and director credits when indexing local library items",
+        ValueType::Bool,
+        Unit::None,
+        DefaultSpec::Bool(true),
+        Rule::Boolean,
+        BOTH_MODES,
+        3,
+    ),
+    DescriptorSpec::new(
+        "library.credits.write_nfo",
+        "Write applied actor and director credits to sibling NFO sidecars",
+        ValueType::Bool,
+        Unit::None,
+        DefaultSpec::Bool(false),
+        Rule::Boolean,
+        BOTH_MODES,
+        3,
+    ),
+    DescriptorSpec::new(
         "web_page.transparent",
         "Draw the web page source over a transparent background",
         ValueType::Bool,
@@ -15818,6 +15934,8 @@ pub fn setting_category(key: &str) -> &'static str {
         || key == "dvd_remote"
         || key == "watch_state"
         || key == "media_version_grouping"
+        || key == "actor_director_tag_search"
+        || key.starts_with("library.credits.")
         || key == "library_playlists"
         || key.starts_with("library_playlists.")
         || key.starts_with("watch_state.")

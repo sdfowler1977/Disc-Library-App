@@ -203,6 +203,30 @@ fn cli_operation(name: &str, args: &[String]) -> R<String> {
         let summary = crate::watch_folder_convert_live::watch_cli_stream(&resolved)?;
         return Ok(summary.to_string());
     }
+    if name == crate::actor_director_tag_search::NAME {
+        disc_os_ffi::fs::install_shutdown_handler();
+        let resolved = crate::engine_cli::operation_input(name, &input, false)?;
+        let want_stream = resolved
+            .get("stream")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        if want_stream {
+            use std::io::Write as _;
+            let mut stdout = std::io::stdout().lock();
+            let _ = crate::actor_director_tag_search::operation_streaming(
+                &resolved,
+                &crate::engine_cli::library_catalog_config(),
+                None,
+                &mut |event| {
+                    let line = serde_json::to_string(event).map_err(|e| e.to_string())?;
+                    writeln!(stdout, "{line}").map_err(|e| e.to_string())?;
+                    stdout.flush().map_err(|e| e.to_string())?;
+                    Ok(())
+                },
+            )?;
+            return Ok(String::new());
+        }
+    }
     if matches!(name, "tiff_sequence_export" | "tga_sequence_export" | "keyframe_restoration" | "replay_gain_tagging" | "audio_declipping" | "media_version_grouping" | "generation_loss_detection" | "combing_detection" | "bloom_effect" | "audio_vibrato" | "audio_bitcrusher") {
         disc_os_ffi::fs::install_shutdown_handler();
     }
@@ -275,7 +299,7 @@ fn cli_studio(a: &[String]) -> R<String> {
         | "hotkey_profile_load" | "macro_run" | "scene_observe" | "organizer_scan" | "radio_catalog"
         | "organizer_organize" | "organizer_undo" | "organizer_ingest" | "render_queue" | "dvd_nav" | "dvd_remote" | "photo_slideshow"
         | "network_delivery" | "memory_budget" | "output_projector" | "library_catalog" | "layout_scaling"
-        | "preview_viewport" | "autopilot" | "watch_state" | "media_version_grouping"
+        | "preview_viewport" | "autopilot" | "watch_state" | "media_version_grouping" | "actor_director_tag_search"
         | "vhs_calibration" | "vhs_restore" | "guided_start"
         | "legacy_intake" | "restore_presets" | "color_scopes" | "radio_podcast" | "clip_color_match" | "timecode_slate"
         | "streaming_outputs" | "disc_mastering" | "video_stabilizer" | "keyframe_restoration" | "lip_sync_correction" | "broadcast_capture" | "library_export" | "conversion_profiles" | "sdi_input") {

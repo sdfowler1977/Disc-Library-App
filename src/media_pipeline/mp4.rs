@@ -3791,6 +3791,8 @@ pub struct Mp4Metadata {
     pub collection: Option<String>,
     pub year: Option<i64>,
     pub people: Vec<String>,
+    pub actors: Vec<String>,
+    pub directors: Vec<String>,
     pub tags: Vec<(String, String)>,
 }
 
@@ -3929,7 +3931,12 @@ fn parse_year_prefix(value: &str) -> Option<i64> {
     None
 }
 
-fn extract_plist_people(xml: &str, people: &mut Vec<String>) {
+fn extract_plist_people(
+    xml: &str,
+    people: &mut Vec<String>,
+    actors: &mut Vec<String>,
+    directors: &mut Vec<String>,
+) {
     for section in ["cast", "directors", "screenwriters", "producers"] {
         let needle = format!("<key>{section}</key>");
         let Some(pos) = xml.find(&needle) else {
@@ -3950,8 +3957,16 @@ fn extract_plist_people(xml: &str, people: &mut Vec<String>) {
                 break;
             };
             let name = after[..e].trim();
-            if !name.is_empty() && !people.iter().any(|existing| existing == name) {
-                people.push(name.to_owned());
+            if !name.is_empty() {
+                if !people.iter().any(|existing| existing == name) {
+                    people.push(name.to_owned());
+                }
+                if section == "cast" && !actors.iter().any(|existing| existing == name) {
+                    actors.push(name.to_owned());
+                }
+                if section == "directors" && !directors.iter().any(|existing| existing == name) {
+                    directors.push(name.to_owned());
+                }
             }
             slice = &after[e + 9..];
         }
@@ -4007,13 +4022,21 @@ fn apply_named_mp4_tag(
                 meta.year = parse_year_prefix(value);
             }
         }
-        "DIRECTOR" | "DIRECTORS" | "ACTOR" | "ACTORS" | "CAST" | "ARTIST" | "ARTISTS"
+        "DIRECTOR" | "DIRECTORS" => {
+            push_unique_person(&mut meta.people, value);
+            push_unique_person(&mut meta.directors, value);
+        }
+        "ACTOR" | "ACTORS" | "CAST" => {
+            push_unique_person(&mut meta.people, value);
+            push_unique_person(&mut meta.actors, value);
+        }
+        "ARTIST" | "ARTISTS"
         | "ALBUMARTIST" | "PERFORMER" | "PERFORMERS" | "WRITER" | "WRITERS" | "SCREENPLAY"
         | "AUTHOR" | "COMPOSER" | "PRODUCER" | "PRODUCERS" | "CONDUCTOR" | "CREATEDBY" => {
             push_unique_person(&mut meta.people, value);
         }
         "ITUNMOVI" => {
-            extract_plist_people(value, &mut meta.people);
+            extract_plist_people(value, &mut meta.people, &mut meta.actors, &mut meta.directors);
         }
         _ => {}
     }

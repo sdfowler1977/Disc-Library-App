@@ -4,7 +4,7 @@
   "id": "widget.disc-library.operations",
   "surface_identity": "page.disc-library.operations",
   "title": "Operations",
-  "content_digest": "sha256:934bbf67c5ff54f8b1190703ca1a6f1effa75ee84c3341b3b6d63110b5fdd602",
+  "content_digest": "sha256:e26c3adf5d8539245034060317e4361b81246cbd3059f529da90aa40f873d0fa",
   "controls": {
     "teletext_subtitles": {
       "label": "Teletext subtitles",
@@ -3810,6 +3810,8 @@
         "genre:text",
         "collection:text",
         "person:text",
+        "actor:text",
+        "director:text",
         "artist:text",
         "album_artist:text",
         "album:text",
@@ -3832,6 +3834,55 @@
         "name:text",
         "digest:bool",
         "workers:uint"
+      ]
+    },
+    "actor_director_tag_search": {
+      "label": "Actor and director search",
+      "actions": [
+        "search",
+        "online_search",
+        "apply_credits",
+        "edit_credits",
+        "list_edits",
+        "clear_edits",
+        "sources",
+        "index",
+        "reindex"
+      ],
+      "fields": [
+        "root:path",
+        "directory:path",
+        "actor:text",
+        "director:text",
+        "query:text",
+        "title:text",
+        "role:text",
+        "match_mode:text",
+        "year_min:int",
+        "year_max:int",
+        "online:bool",
+        "metadata_source:text",
+        "source_url:text",
+        "source_format:text",
+        "source_auth_header:text",
+        "source_auth_token:text",
+        "timeout_ms:uint",
+        "item:path",
+        "actors:array",
+        "directors:array",
+        "conflict_policy:text",
+        "confirm_overwrite:bool",
+        "include_nfo:bool",
+        "write_nfo:bool",
+        "stream:bool",
+        "sort:text",
+        "limit:uint",
+        "offset:uint",
+        "workers:uint",
+        "refresh:text",
+        "source_action:text",
+        "source_name:text",
+        "enabled:bool"
       ]
     },
     "media_metadata": {
