@@ -38,6 +38,9 @@ pub(super) fn tone(sample_rate: u32, milliseconds: u64, hz: f32, phase: f32) -> 
         .collect()
 }
 
+// RIFF AVI uses 32-bit chunk sizes. The fixed byte slices below follow
+// AVIMAINHEADER (56), AVISTREAMHEADER (56), BITMAPINFOHEADER (40) and
+// PCM WAVEFORMAT (16) offsets. Stereo PCM16 uses four bytes per frame.
 pub(super) fn build_avi_i420_pcm(
     path: &Path,
     width: usize,
@@ -181,7 +184,9 @@ pub(super) fn build_flv_h264_aac(path: &Path, duration_ms: u32) {
 
     let push_tag = |out: &mut Vec<u8>, tag_type: u8, ts_ms: u32, payload: &[u8]| {
         out.push(tag_type);
-        let sz = payload.len() as u32;
+        // FLV tag header: UI24 DataSize, UI24 Timestamp + UI8 extension.
+        let sz = u32::try_from(payload.len()).unwrap();
+        assert!(sz < 1 << 24);
         out.push(((sz >> 16) & 0xFF) as u8);
         out.push(((sz >> 8) & 0xFF) as u8);
         out.push((sz & 0xFF) as u8);
@@ -259,7 +264,9 @@ pub(super) fn build_mpeg_ps_vob(path: &Path, frame_count: u32, audio_ac3: &[u8])
         (0xE0u8, video_es.as_slice()),
         (0xBDu8, dvd_audio.as_slice()),
     ] {
-        for chunk in payload.chunks(32_768) {
+        // ISO/IEC 13818-1 PES_packet_length is 16 bits and includes the
+        // three bytes of optional-header flags and length below.
+        for chunk in payload.chunks(usize::from(u16::MAX) - 3) {
             ps.extend_from_slice(&[0x00, 0x00, 0x01, stream_id]);
             ps.extend_from_slice(&((chunk.len() + 3) as u16).to_be_bytes());
             ps.extend_from_slice(&[0x80, 0x00, 0x00]);
@@ -269,6 +276,9 @@ pub(super) fn build_mpeg_ps_vob(path: &Path, frame_count: u32, audio_ac3: &[u8])
     fs::write(path, &ps).expect("write MPEG-2 PS VOB");
 }
 
+// ISO/IEC 13818-1: PTS is 33 bits at 90 kHz in five bytes. TS packets
+// are 188 bytes with a 4-byte header (13-bit PID, 4-bit continuity) and
+// 184 payload bytes. Adaptation length and flags each occupy one byte.
 fn encode_pes_pts(pts_90k: u64) -> [u8; 5] {
     let p = pts_90k & ((1u64 << 33) - 1);
     [
@@ -425,6 +435,9 @@ pub(super) fn build_mpeg_ts_file(
     fs::write(path, &out).expect("write MPEG-TS");
 }
 
+// AVC sample lengths use four big-endian bytes in this fixture.
+// ADTS (ISO/IEC 13818-7) uses a 4-bit rate index, 3-bit channel config
+// and 13-bit frame length including the 7-byte header without CRC.
 pub(super) fn avcc_sample_to_annexb(sample: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(sample.len() + 16);
     let mut pos = 0usize;

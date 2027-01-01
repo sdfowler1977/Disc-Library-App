@@ -447,6 +447,8 @@ impl VoiceChainSettings {
                 return Err(format!("{name} must be finite and non-negative"));
             }
         }
+        // Match speaker_measurement_weights: a full turn spans ±180° and
+        // listener-centred elevation runs from the lower to upper pole (±90°).
         for (index, position) in loud.channel_positions.iter().enumerate() {
             if !position.azimuth_degrees.is_finite()
                 || !(-180.0..=180.0).contains(&position.azimuth_degrees)

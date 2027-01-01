@@ -1434,7 +1434,7 @@ pub fn check_measure_settings(settings: &MeasureSettings) -> R<()> {
         );
     }
     if !settings.channel_positions.is_empty() {
-        crate::audio_restoration::advanced_measurement_weights(&settings.channel_positions)
+        crate::audio_restoration::speaker_measurement_weights(&settings.channel_positions)
             .map_err(|e| format!("the rendered speaker positions are invalid: {e}"))?;
     }
     Ok(())

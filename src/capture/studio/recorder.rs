@@ -4301,6 +4301,8 @@ fn apply_source_filter_chain(
     }
 
     // 7. Per-source brickwall peak limiter
+    // Signed PCM16 spans -32768..=32767. Use the tighter enabled
+    // ceiling in amplitude units (32768 * 10^(dB/20)) before conversion.
     let mut clamp_lim = if cfg.limiter_enabled {
         let ceiling_lin = limiter_ceiling(cfg.limiter_ceiling_db);
         let attack = one_pole_coefficient(cfg.limiter_attack_ms);

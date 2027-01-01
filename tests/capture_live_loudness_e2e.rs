@@ -26,6 +26,10 @@ use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
+// Test references and timing budgets are listed in docs/live-loudness.md.
+// A 5 s input covers 3 s of capture plus 2 s of setup. The local meter
+// deadline spans three inputs (15 s), the RPC deadline eight waits (120 s).
+// Poll once per half block (200 ms), or quarter block (100 ms) for updates.
 const WIDTH: u32 = 64;
 const HEIGHT: u32 = 64;
 const SAMPLE_RATE: u32 = 48_000;
@@ -282,9 +286,10 @@ fn measure_recording(path: &Path) -> (Option<f64>, f64, usize) {
         t.duration_ticks as f64 / t.timescale as f64
     };
     let (picture, sound) = (duration(true), duration(false));
-    // Allow a final video frame and one padded AAC packet at stop.
+    // The 25 Hz source contributes 40 ms per picture. AAC-LC at 48 kHz
+    // contributes up to 1024 / 48000 s of final packet padding.
     assert!(
-        (picture - sound).abs() <= 0.070,
+        (picture - sound).abs() <= 1.0 / 25.0 + 1024.0 / f64::from(SAMPLE_RATE),
         "picture {picture}s, sound {sound}s"
     );
     let media = aac_dec::decode_mp4_media(path)
@@ -361,11 +366,7 @@ fn poll_loudness_meter(server: &Serve, target: f64, tolerance: f64, timeout: Dur
             }
         }
         if Instant::now() >= deadline {
-            let dump: String = serde_json::to_string(&tracks)
-                .unwrap_or_else(|_| "?".into())
-                .chars()
-                .take(1200)
-                .collect();
+            let dump = serde_json::to_string(&tracks).unwrap();
             panic!(
                 "the loudness meter never reached {target} within {tolerance}; \
                  {} tracks: {dump}",

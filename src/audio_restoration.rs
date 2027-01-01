@@ -172,14 +172,16 @@ pub struct LoudnessRenderContext {
     pub rendering_algorithm: String,
 }
 
-/// Position-dependent channel weights from ITU-R BS.1770-6 Annex 3.
+/// ITU-R BS.1770-6 Annex 3 Table 7, in listener-centred spherical coordinates.
+/// One full turn gives azimuth ±180°, the two poles give elevation ±90°.
+/// The middle layer excludes both ±30° elevation boundaries.
 ///
 /// A channel is weighted 1.41 when it is in the middle layer, at an absolute
 /// azimuth from 60 through 120 degrees. Other main channels carry weight 1.0;
 /// LFE channels carry 0.0. Supplying a position for every rendered channel is
 /// required so an advanced layout is never silently treated as an equal-weight
 /// array.
-pub fn advanced_measurement_weights(positions: &[LoudnessChannelPosition]) -> R<Vec<f64>> {
+pub fn speaker_measurement_weights(positions: &[LoudnessChannelPosition]) -> R<Vec<f64>> {
     if positions.is_empty() {
         return Err("advanced loudness measurement needs at least one speaker position".into());
     }
@@ -215,6 +217,9 @@ pub fn advanced_measurement_weights(positions: &[LoudnessChannelPosition]) -> R<
         .collect())
 }
 
+/// Studio PCM order (see docs/live-loudness.md) defines 1–8 channels up
+/// through 7.1. Quad has two fronts, 5.0 has three, and 5.1–7.1 put LFE
+/// at zero-based index 3. Larger layouts use explicit positions.
 /// Standard channel weights for PCM in the published speaker order. The
 /// low-frequency effects channel is excluded from loudness, but remains in
 /// true-peak detection. Advanced layouts need explicit speaker positions and
@@ -254,7 +259,7 @@ pub fn measurement_weights_for(
                     positions.len()
                 ));
             }
-            advanced_measurement_weights(positions)
+            speaker_measurement_weights(positions)
         }
         None => {
             let weights = measurement_weights(channels);

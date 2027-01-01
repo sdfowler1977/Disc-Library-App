@@ -19,6 +19,8 @@ Pure-Rust desktop and command-line media conversion, optical disc archival, audi
 
 ## Live capture loudness
 
+See [speaker controls, measurement references and recording timing](docs/live-loudness.md).
+
 In the Studio audio mixer, select **LUFS** on an input row. Enable the
 filter, choose the target in LUFS, the ceiling in dBTP and the gain response
 in milliseconds, then select **Back** to see the input and output levels.

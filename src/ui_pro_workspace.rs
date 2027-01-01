@@ -1044,6 +1044,8 @@ impl App {
             return;
         }
         let foot_h = 30;
+        // Studio dock geometry (docs/live-loudness.md): add one 16 px
+        // reading line to the 70 px strip. Program is track 1, inputs follow.
         let row_h = if loudness_meters.is_empty() { 70 } else { 86 };
         let visible_rows = ((y + h - foot_h - body - 4) / row_h).max(1) as usize;
         let pages = tracks.len().div_ceil(visible_rows).max(1);
@@ -1104,9 +1106,12 @@ impl App {
                 };
                 format!("IN {} OUT {} LUFS", fmt(reading.input_lufs), fmt(reading.output_lufs))
             });
+            // Reserve the 56 px gain badge and a 6 px gap. Text width
+            // cannot be negative when the dock is narrower than the badge.
             c.txt(ix, ry + 1, (iw - 62).max(0), &format!("T{track_id} {track_name}"), 11, true, if eff_muted { MUTED } else { WHITE });
             c.text(ix + iw - 56, ry + 1, 56, 15, &db_label, 11, false, if gain_db > 0.0 { AMBER } else { SOFT }, 2);
             if let (Some(text), Some(reading)) = (&badge, loudness) {
+                // EBU R 128 live programme tolerance is ±1 LU.
                 let on_target = reading.output_lufs.is_some_and(|out| (out - reading.target_lufs).abs() <= 1.0);
                 let color = if reading.bypass { AMBER } else if on_target { GREEN } else { SOFT };
                 let suffix = if reading.bypass { "Bypass".to_string() } else { format!("Target {:.1}", reading.target_lufs) };
@@ -1336,6 +1341,7 @@ impl App {
                     _ => return Err("Unknown loudness parameter".into()),
                 };
                 let next = current.as_f64().unwrap_or(default) + if direction == "-" { -step } else { step };
+                // Zero milliseconds selects immediate gain changes.
                 serde_json::json!(if field == "response_ms" { next.max(0.0) } else { next })
             }
         };

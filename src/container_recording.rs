@@ -7463,6 +7463,8 @@ impl ContainerMediaSink {
         let (num, den) = self.options.fps;
         let nominal = 1_000_000 * u64::from(den) / u64::from(num);
         let clock = &mut self.capture_clock;
+        // A millisecond is 1000 us. A backward PTS advances zero time,
+        // and the elapsed clock cannot represent more than u64::MAX us.
         let step = match clock.previous_ms.replace(pts_ms) {
             Some(prev) => pts_ms.saturating_sub(prev).saturating_mul(1000),
             None if clock.submitted > 0 => nominal, // resume without filling the paused interval
@@ -7926,19 +7928,21 @@ impl ContainerMediaSink {
         if !self.options.cfr || self.capture_clock.submitted == 0 {
             return Ok(());
         }
-        if self.audio_samples_emitted == 0
+        // Count output-rate PCM after drift correction and intentional delay.
+        // AAC-LC packets carry 1024 samples (ISO/IEC 14496-3 GASpecificConfig,
+        // frameLengthFlag = 0). The last packet's zero fill is not capture time.
+        if self.primary_audio_frames_pushed == 0
             || self.output_rate == 0
             || matches!(self.video_coder, VideoCoder::AudioOnly)
         {
             return Ok(());
         }
-        let rate = u128::from(self.output_rate) * u128::from(self.options.fps.1.max(1));
-        // The pictures the emitted soundtrack covers, rounded up so no part of
-        // a frame of sound is left without a picture to carry it.
-        let needed = (u128::from(self.audio_samples_emitted) * u128::from(self.options.fps.0.max(1))
-            + rate
-            - 1)
-            / rate;
+        // Creation rejects zero fps terms. Round up once at the exact CFR
+        // boundary, including a real partial frame even at fractional rates.
+        let (num, den) = self.options.fps;
+        let rate = u128::from(self.output_rate) * u128::from(den);
+        let needed =
+            (u128::from(self.primary_audio_frames_pushed) * u128::from(num)).div_ceil(rate);
         while u128::from(self.segment_frames) < needed {
             self.push_duplicate_frame()?;
         }
@@ -9246,7 +9250,8 @@ impl ContainerMediaSink {
         self.frame_index = self.frame_index.saturating_sub(total_frames as u64);
         self.segment_frames = 0;
         self.segment_bytes = 0;
-        self.primary_audio_frames_pushed = 0;
+        // Pass two replays encoded packets, not PCM. Preserve the unpadded
+        // primary duration for live picture alignment after the replay.
         self.audio_samples_emitted = 0;
         for ex in &mut self.extra_audio {
             ex.samples_pushed = 0;
@@ -16640,6 +16645,42 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[test]
+    fn live_aac_padding_does_not_extend_picture_but_real_audio_does() {
+        // 48 kHz / 30 Hz = 1600 PCM frames per slot. Both 41600 and
+        // 41601 samples occupy 41 AAC-LC packets of 1024 samples each.
+        let dir = std::env::temp_dir().join(format!("live-aac-tail-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for (samples, expected) in [(41_600, 26), (41_601, 27)] {
+            let path = dir.join(format!("tail-{samples}.mp4"));
+            let mut opts = ContainerEncodeOptions::basic_default(
+                RecordingContainer::Mp4,
+                64,
+                48,
+                (30, 1),
+                1_500,
+                Some((48_000, 2)),
+            );
+            opts.cfr = true;
+            opts.audio_codec = RecordingAudioCodec::Aac;
+            let mut sink = ContainerMediaSink::create(&path, opts).unwrap();
+            let frame = test_frame_bgra(64, 48, 0);
+            for slot in 0..26 {
+                sink.push_capture_picture(&frame, slot * 1_000 / 30)
+                    .unwrap();
+            }
+            sink.push_audio(&test_tone_f32(samples, 2)).unwrap();
+            assert_eq!(sink.primary_audio_frames_pushed(), samples as u64);
+            sink.finish().unwrap();
+            let tracks = crate::media_pipeline::mp4::read_tracks(&path).unwrap();
+            let video = tracks.iter().find(|t| t.is_video()).unwrap();
+            let audio = tracks.iter().find(|t| t.is_audio()).unwrap();
+            assert_eq!(audio.duration_ticks, 41 * 1024);
+            assert_eq!(video.sizes.len(), expected, "PCM frames: {samples}");
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     /// A live capture stamps its last picture with the compositor time taken
     /// when that frame started, while the device keeps delivering sound until
     /// the stop is observed. The finished recording must not end its picture
@@ -16669,28 +16710,27 @@ mod tests {
             sink.push_capture_picture(&frame, slot * 1_000 / 30)
                 .unwrap();
         }
-        // Nine and ninety-eight hundredths of a second of sound.
+        // Push ten seconds after video. The drift controller sees the
+        // interleave delay and can extend the PCM during synchronization.
         let second = test_tone_f32(48_000, 2);
         for _ in 0..10 {
             sink.push_audio(&second).unwrap();
         }
 
-        let (num, den) = sink.options.fps;
-        let rate = u128::from(sink.output_rate) * u128::from(den.max(1));
-        let held = (u128::from(sink.audio_samples_emitted) * u128::from(num.max(1)) + rate - 1)
-            / rate;
+        // 48 kHz / 30 Hz = 1600 post-resampling PCM frames per picture.
+        let held = sink.primary_audio_frames_pushed().div_ceil(1_600);
         assert!(
-            u128::from(sink.segment_frames) < held,
+            sink.segment_frames < held,
             "the recording must start with a picture track shorter than its sound track"
         );
 
         sink.hold_picture_over_soundtrack().unwrap();
 
-        assert!(
-            u128::from(sink.segment_frames) >= held,
-            "the picture track must reach the sound track: {} pictures for {} samples",
+        assert_eq!(
             sink.segment_frames,
-            sink.audio_samples_emitted
+            held,
+            "the picture track must cover exactly {} synchronized samples",
+            sink.primary_audio_frames_pushed()
         );
 
         let _ = std::fs::remove_dir_all(&dir);

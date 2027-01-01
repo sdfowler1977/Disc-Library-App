@@ -1375,7 +1375,7 @@ impl LiveLoudnessNormalizer {
                         positions.len()
                     ));
                 }
-                disc_library::audio_restoration::advanced_measurement_weights(positions)?
+                disc_library::audio_restoration::speaker_measurement_weights(positions)?
             }
             None => measurement_weights(channels)?,
         };
@@ -1391,6 +1391,8 @@ impl LiveLoudnessNormalizer {
         self.kw_in = (0..channels).map(|_| KWeighting::new(sample_rate)).collect();
         self.kw_out = (0..channels).map(|_| KWeighting::new(sample_rate)).collect();
         self.weights = weights;
+        // BS.1770-6 Annex 1 uses 400 ms. Count complete PCM frames,
+        // with one frame as the smallest nonempty processing unit.
         self.block_frames = ((sample_rate as f64 * LIVE_MOMENTARY_BLOCK_MS / 1000.0) as usize)
             .max(1);
         self.block_count = 0;
@@ -1440,6 +1442,7 @@ impl LiveLoudnessNormalizer {
             for frame in block.chunks_exact(channels) {
                 self.gain += (self.target_gain - self.gain) * alpha;
                 for (ch, &sample) in frame.iter().enumerate() {
+                    // Signed 16-bit PCM has 2^15 = 32768 negative full scale.
                     let x = sample / 32768.0;
                     let weighted = self.kw_in[ch].process(x);
                     self.in_sq += self.weights[ch] * weighted * weighted;
@@ -1504,12 +1507,16 @@ impl LiveLoudnessNormalizer {
                                 unscaled_out_peak = unscaled_out_peak.max((past + new).abs());
                             }
                             if (past + new * scale).abs() > ceiling && new != 0.0 {
+                                // Attenuation spans silence (0) to unity (1).
+                                // Negative gain would reverse polarity.
                                 scale = scale.min(((ceiling.copysign(new) - past) / new).max(0.0));
                             }
                         }
                     }
                 }
                 if !self.settings.bypass {
+                    // Remove only the temporary zero extension. Each FIR
+                    // window retains width - 1 prior samples plus this block.
                     output.truncate(history + frames);
                 }
                 input.drain(..frames);
@@ -1588,6 +1595,8 @@ fn live_dot_full(samples: &[f64], taps: &[f64; OVERSAMPLE_WIDTH]) -> f64 {
     };
     let mut sum = 0.0;
     let mut i = 0;
+    // Each unrolled iteration reads four taps (i through i + 3).
+    // The scalar loop below consumes every remaining tap.
     while i + 4 <= OVERSAMPLE_WIDTH {
         sum += s[i] * taps[i]
             + s[i + 1] * taps[i + 1]
@@ -1791,7 +1800,7 @@ mod audio_loudness_tests {
     #[test]
     fn bs1770_annex_three_weights_follow_positions_and_exclude_lfe() {
         use disc_library::audio_restoration::{
-            advanced_measurement_weights, LoudnessChannelPosition,
+            speaker_measurement_weights, LoudnessChannelPosition,
         };
         let positions = [
             LoudnessChannelPosition { azimuth_degrees: -60.0, elevation_degrees: 0.0, low_frequency_effect: false },
@@ -1803,7 +1812,7 @@ mod audio_loudness_tests {
             LoudnessChannelPosition { azimuth_degrees: 0.0, elevation_degrees: 0.0, low_frequency_effect: true },
         ];
         assert_eq!(
-            advanced_measurement_weights(&positions).unwrap(),
+            speaker_measurement_weights(&positions).unwrap(),
             vec![1.41, 1.41, 1.41, 1.0, 1.41, 1.0, 0.0]
         );
         let invalid = [LoudnessChannelPosition {
@@ -1811,7 +1820,7 @@ mod audio_loudness_tests {
             elevation_degrees: 0.0,
             low_frequency_effect: false,
         }];
-        assert!(advanced_measurement_weights(&invalid).is_err());
+        assert!(speaker_measurement_weights(&invalid).is_err());
     }
 
     /// Eleven equally spaced speakers, a layout no published channel order

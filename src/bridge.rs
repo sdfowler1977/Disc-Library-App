@@ -8018,6 +8018,9 @@ impl State {
             return Default::default();
         }
         let st = self.shared.studio.lock();
+        // The Studio dock starts with four strips: program, mic, desktop
+        // and first source. With applications, mixer_sources includes mic
+        // and the application feeds, leaving only program reserved.
         let reserved = if st.application_inputs.is_empty() { 3 } else { 1 };
         let count = st.track_count.max(4).max(reserved + st.mixer_sources().len() as u64);
         let visible = count;
@@ -8048,8 +8051,9 @@ impl State {
             3 if st.application_inputs.is_empty() => "desktop".into(),
             _ => {
                 let first = if st.application_inputs.is_empty() { 4 } else { 2 };
-                st.mixer_sources().get(track.saturating_sub(first) as usize)
-                    .cloned().unwrap_or_else(|| format!("track:{track}"))
+                track.checked_sub(first)
+                    .and_then(|index| st.mixer_sources().get(index as usize).cloned())
+                    .unwrap_or_else(|| format!("track:{track}"))
             }
         }
     }

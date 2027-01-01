@@ -927,7 +927,10 @@ pub fn validate_source_filters_json(raw: &str) -> Result<(), String> {
                 | "compressor_release_ms"
                 | "limiter_release_ms" => check_num(source_key, field, val, 0.0, 5000.0, true)?,
                 "loudness_target_lufs" => {
-                    // Allow any target with a representable linear gain at the absolute gate.
+                    // BS.1770-6 Annex 1 gates at -70 LUFS. With gain 10^(dB/20),
+                    // the target cannot exceed -70 + 20 log10(f64::MAX).
+                    // Other endpoints are finite binary64 extrema, digital
+                    // full scale (0 dBTP), and instantaneous response (0 ms).
                     let max = 20.0 * f64::MAX.log10() - 70.0;
                     check_num(source_key, field, val, f64::MIN, max, false)?;
                 },
@@ -941,7 +944,7 @@ pub fn validate_source_filters_json(raw: &str) -> Result<(), String> {
                                     "source filter {source_key:?} field {field:?} must be an array of speaker positions: {e}"
                                 )
                             })?;
-                        disc_library::audio_restoration::advanced_measurement_weights(&positions)
+                        disc_library::audio_restoration::speaker_measurement_weights(&positions)
                             .map_err(|e| {
                                 format!(
                                     "source filter {source_key:?} field {field:?} is invalid: {e}"
@@ -1025,7 +1028,7 @@ pub fn validate_voice_loudness_channel_positions(raw: &str) -> Result<(), String
         serde_json::from_str(trimmed).map_err(|e| {
             format!("audio.voice_loudness_channel_positions must be a JSON array of speaker positions: {e}")
         })?;
-    disc_library::audio_restoration::advanced_measurement_weights(&positions)
+    disc_library::audio_restoration::speaker_measurement_weights(&positions)
         .map_err(|e| format!("audio.voice_loudness_channel_positions is invalid: {e}"))?;
     Ok(())
 }
