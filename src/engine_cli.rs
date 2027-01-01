@@ -3250,6 +3250,9 @@ list, show, plan, apply, status, save, duplicate, delete, import, export and pre
             crate::actor_director_tag_search::validate_request_fields(fields)?;
         }
         "media_version_grouping" => crate::media_version_grouping::validate(fields, false)?,
+        "library_tag_naming" => {
+            crate::library_tag_naming::validate_request_fields(fields)?;
+        }
         "captions" => {
             let action = match fields.get("action") {
                 None | Some(Value::Null) => "report",
@@ -8411,6 +8414,7 @@ pub fn operation_arguments(name: &str, args: &[String]) -> R<String> {
             | "clip_color_match"
             | "library_export"
             | "media_version_grouping"
+            | "library_tag_naming"
             | "library_search"
             | "actor_director_tag_search"
             | "captions"
@@ -9141,6 +9145,9 @@ fn operation_defaults_inner(
     }
     if name == "ad_breaks" {
         crate::ad_breaks::validate_defaults(&values)?;
+    }
+    if name == "library_tag_naming" {
+        crate::library_tag_naming::validate_defaults(&values)?;
     }
     if name == "silence_splitting" && values.contains_key("overwrite") {
         return Err("Set overwrite for each export".into());
@@ -10057,6 +10064,11 @@ pub fn operation_cancellable(
                 cancel,
             )
         }
+        "library_tag_naming" => {
+            sync_memory_budget_settings()?;
+            let x = operation_input(name, input, false)?;
+            crate::library_tag_naming::operation(&x, Some(cancel))
+        }
         "teletext_subtitles" => {
             let x = operation_input(name, input, false)?;
             teletext_operation(&x, cancel)
@@ -10575,6 +10587,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
             | "clip_color_match"
             | "library_export"
             | "media_version_grouping"
+            | "library_tag_naming"
             | "library_search"
             | "actor_director_tag_search"
             | "captions"
@@ -10741,6 +10754,22 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
             .and_then(Value::as_str)
             .unwrap_or("scan");
         let allowed = crate::library_export::allowed_fields_for_action(action)?;
+        fields.retain(|key, _| allowed.contains(&key.as_str()));
+        Some(allowed)
+    } else {
+        None
+    };
+    // The library naming rules read a different field set per action, so a
+    // saved default is dropped for the fields the action does not read.
+    let library_tag_naming_allowed = if name == "library_tag_naming" {
+        let action = explicit
+            .get("action")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|text| !text.is_empty())
+            .map(|text| text.to_ascii_lowercase())
+            .unwrap_or_else(|| "list".to_owned());
+        let allowed = crate::library_tag_naming::allowed_fields_for_action(&action)?;
         fields.retain(|key, _| allowed.contains(&key.as_str()));
         Some(allowed)
     } else {
@@ -11100,6 +11129,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
                 | "cd_rip"
                 | "audials_autotag"
                 | "intro_credits_markers"
+                | "library_tag_naming"
         ) {
             let allowed_saved: &[&str] = match name {
                 "network_delivery" => &[
@@ -11108,6 +11138,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
                     "retry_backoff_ms",
                     "reserve_bytes",
                 ],
+                "library_tag_naming" => crate::library_tag_naming::SAVED_DEFAULT_FIELDS,
                 "memory_budget" => &["mode", "ceiling_bytes", "reserve_bytes"],
                 "ab_compare" => AB_COMPARE_SAVED_FIELDS,
                 "restore_presets" => &[
@@ -11199,6 +11230,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
         }
         if let Some(allowed) = action_allowed
             .or(library_export_allowed)
+            .or(library_tag_naming_allowed)
             .or(library_search_allowed)
         {
             saved_map.retain(|key, _| allowed.contains(&key.as_str()));
@@ -12383,6 +12415,7 @@ fn run_operation_inner(
         "autopilot" => autopilot::operation(&x),
         "library_catalog" => library_catalog::operation(&x, &library_catalog_config()),
         "media_version_grouping" => crate::media_version_grouping::operation(&x, None),
+        "library_tag_naming" => crate::library_tag_naming::operation(&x, None),
         "library_search" => crate::library_search::operation(&x, &library_catalog_config()),
         "actor_director_tag_search" => {
             crate::actor_director_tag_search::operation(&x, &library_catalog_config())

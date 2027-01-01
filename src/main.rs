@@ -92,6 +92,7 @@ mod library;
 mod library_catalog;
 mod library_search;
 mod actor_director_tag_search;
+mod library_tag_naming;
 mod media_metadata;
 mod media_version_grouping;
 mod save_locations;

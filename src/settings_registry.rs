@@ -7971,6 +7971,11 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         r#"{"recursive":true,"samples":12,"similarity_percent":90.0,"tagged_percent":78.0,"tolerance_ms":1000,"workers":0}"#,
     ),
     (
+        "library_tag_naming",
+        "Library tag naming rules (list, configure, preview, apply, presets, save_preset, load_preset, delete_preset or reset; with root, rules, folders, collision, case, separator, recursive, workers, template, folder_template and preset)",
+        r#"{"rules":[],"folders":"keep","collision":"rename","case":"as_is","separator":" - ","recursive":true,"workers":0}"#,
+    ),
+    (
         "library_export",
         "Offline library metadata and cover art export (scan, read, export, extract_art or embed_art, with root, source, art, target, kinds, workers, output, collision, dry_run, embed, xml_indent, title, year, plot, genre, studio, director, actors, rating, showtitle, season, episode, folder and NFO templates and art names)",
         r#"{"target":"kodi","collision":"rename","workers":0,"dry_run":false,"embed":false,"xml_indent":true}"#,

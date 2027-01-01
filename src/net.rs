@@ -1060,6 +1060,7 @@ pub(crate) fn enrich_tool(entry: &mut V) {
                 | "flanger_effect"
                 | "library_export"
                 | "media_version_grouping"
+                | "library_tag_naming"
                 | "library_search"
                 | "actor_director_tag_search"
                 | "media_metadata"

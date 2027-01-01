@@ -12491,6 +12491,29 @@ fn operation_tool_media_version_grouping(entry: &mut V) {
 }
 
 #[inline(never)]
+fn operation_tool_library_tag_naming(entry: &mut V) {
+    entry["inputSchema"]["additionalProperties"] = json!(false);
+    // Config::default uses 0 workers for automatic selection and empty templates.
+    // Explicit minLength 0 permits empty overrides in net::matches_schema_type.
+    // net::matches_schema_type defaults to 1 byte for a nonempty path, preset or rule ID.
+    entry["inputSchema"]["properties"] = json!({
+        "input":{"type":["object","string"]},
+        "action":{"type":"string","enum":crate::library_tag_naming::ACTIONS},
+        "root":{"type":"string","minLength":1},
+        "rules":{"type":["array","string"],"items":{"type":"string","minLength":1}},
+        "folders":{"type":"string","enum":crate::library_tag_naming::FOLDERS},
+        "collision":{"type":"string","enum":crate::library_tag_naming::COLLISIONS},
+        "case":{"type":"string","enum":crate::library_tag_naming::CASES},
+        "separator":{"type":"string","minLength":0},
+        "recursive":{"type":"boolean"},
+        "workers":{"type":"integer","minimum":0},
+        "template":{"type":"string","minLength":0},
+        "folder_template":{"type":"string","minLength":0},
+        "preset":{"type":"string","minLength":1}
+    });
+}
+
+#[inline(never)]
 fn operation_tool_library_export(entry: &mut V) {
                 entry["inputSchema"]["additionalProperties"] = json!(false);
                 entry["inputSchema"]["properties"] = json!({
@@ -12873,6 +12896,7 @@ static OPERATION_TOOL_SCHEMAS: &[(&str, fn(&mut V))] = &[
     ("sdi_input", operation_tool_sdi_input),
     (crate::chroma_key::OPERATION, operation_tool_crate_chroma_key_operation),
     (crate::media_version_grouping::NAME, operation_tool_media_version_grouping),
+    (crate::library_tag_naming::NAME, operation_tool_library_tag_naming),
     ("library_export", operation_tool_library_export),
     ("broadcast_capture", operation_tool_broadcast_capture),
     ("stream_health", operation_tool_stream_health),
