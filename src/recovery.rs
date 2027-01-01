@@ -555,6 +555,7 @@ impl Job {
             audio_out: None,
             neural: None,
             reframe: None,
+            picture_hook: None,
             progress: &mut progress,
         };
         if crate::media_pipeline::encode(&mut request).is_err()
