@@ -9066,6 +9066,9 @@ fn operation_defaults_inner(
     if name == "audio_declipping" {
         crate::audio_declipping_media::validate_defaults(&values)?;
     }
+    if name == "four_xa_audio_import" {
+        crate::four_xa_media::validate_defaults(&values)?;
+    }
     if name == "audio_stereo_widening" {
         crate::stereo_media::validate_defaults(&values)?;
     }
@@ -9814,6 +9817,11 @@ pub fn operation_cancellable(
             sync_memory_budget_settings()?;
             let x = operation_input(name, input, false)?;
             crate::audio_declipping_media::operation(&x, Some(cancel))
+        }
+        "four_xa_audio_import" => {
+            sync_memory_budget_settings()?;
+            let x = operation_input(name, input, false)?;
+            crate::four_xa_media::operation(&x, Some(cancel))
         }
         "media_version_grouping" => {
             sync_memory_budget_settings()?;
@@ -10619,6 +10627,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
                 | "media_version_grouping"
                 | "bloom_effect"
                 | "audio_declipping"
+                | "four_xa_audio_import"
                 | "watch_state"
                 | "dvd_nav"
                 | "dvd_remote"
@@ -12079,6 +12088,10 @@ fn run_operation_inner(
         "audio_declipping" => {
             sync_memory_budget_settings()?;
             crate::audio_declipping_media::operation(&x, crate::net::operation_token().as_deref())
+        }
+        "four_xa_audio_import" => {
+            sync_memory_budget_settings()?;
+            crate::four_xa_media::operation(&x, crate::net::operation_token().as_deref())
         }
         "audio_stereo_widening" => crate::stereo_media::operation(
             &x, &std::sync::atomic::AtomicBool::new(false),

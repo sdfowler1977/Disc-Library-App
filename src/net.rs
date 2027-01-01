@@ -1038,6 +1038,7 @@ pub(crate) fn enrich_tool(entry: &mut V) {
                 | "loudness_normalizer"
                 | "replay_gain_tagging"
                 | "audio_declipping"
+                | "four_xa_audio_import"
                 | "audio_phaser"
                 | "audio_reverb"
                 | "audio_vibrato"

@@ -389,6 +389,24 @@ fn pcm_to_soundtrack(tr: PcmTrack) -> Soundtrack {
     s
 }
 
+/// Decode every audio stream a 4X movie container carries into soundtracks.
+fn four_xa_soundtracks(bytes: &[u8]) -> Result<Vec<Soundtrack>, String> {
+    let container = disc_library::four_xa::parse(bytes)?;
+    let mut audio = Vec::new();
+    for track in container.populated() {
+        let decoded = disc_library::four_xa::decode(bytes, &container, track.index, 0, None)?;
+        let mut soundtrack =
+            Soundtrack::new(decoded.sample_rate, decoded.channels, decoded.samples);
+        soundtrack.source_pcm_bits = Some(decoded.bit_depth);
+        soundtrack.name = format!("4X audio stream {}", track.index + 1);
+        audio.push(soundtrack);
+    }
+    if audio.is_empty() {
+        return Err("4X movie container carries no audio segments".into());
+    }
+    Ok(audio)
+}
+
 fn soundtrack_to_pcm(s: &Soundtrack) -> PcmTrack {
     PcmTrack {
         sample_rate: s.sample_rate,
@@ -832,6 +850,12 @@ fn read_media_inner(
         let defaults = (0..audio.len()).map(|idx| idx == 0).collect();
         Ok((MediaProgram::audio_only(audio), defaults))
     };
+
+    // 0. 4X movie audio (RIFF....4XMV), which shares the RIFF header with WAV
+    if disc_library::four_xa::opens(prefix) {
+        let bytes = crate::conversion_resources::read(path)?;
+        return finish_audio(four_xa_soundtracks(&bytes)?);
+    }
 
     // 1. WAV (RIFF....WAVE or EBU Tech 3306 RF64....WAVE)
     if prefix.len() >= 12
@@ -1756,6 +1780,76 @@ mod tests {
             .expect_err("write_media must reject '..'");
         assert!(err.contains("'..'"), "unexpected write error: {err}");
         assert!(!dir.path.join("escaped.wav").exists());
+    }
+
+    /// A 4X movie container: one mono stream and one encoded segment.
+    fn four_xa_container(payload: &[u8]) -> Vec<u8> {
+        let mut head = Vec::new();
+        head.extend_from_slice(b"strk");
+        head.extend_from_slice(&40u32.to_le_bytes());
+        for word in [0u32, 2, 0, 0, 1, 0, 1, 22050, 16] {
+            head.extend_from_slice(&word.to_le_bytes());
+        }
+        let mut out = b"RIFF".to_vec();
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(b"4XMV");
+        out.extend_from_slice(b"LIST");
+        out.extend_from_slice(&((4 + head.len()) as u32).to_le_bytes());
+        out.extend_from_slice(b"HEAD");
+        out.extend_from_slice(&head);
+        out.extend_from_slice(b"snd_");
+        out.extend_from_slice(&((8 + payload.len()) as u32).to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(payload);
+        let size = (out.len() - 8) as u32;
+        out[4..8].copy_from_slice(&size.to_le_bytes());
+        out
+    }
+
+    #[test]
+    fn read_media_routes_4x_movie_audio_and_never_mislabels_a_wave() {
+        let _lock = crate::overrides::test_env_lock();
+        let dir = crate::overrides::TestDataDir::new("audio-io-four-xa-import");
+        // Predictor 1000 at step index twenty; zero nibbles climb one step.
+        let payload = [0xe8u8, 0x03, 0x14, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00];
+        let source = dir.path.join("movie.4xa");
+        fs::write(&source, four_xa_container(&payload)).unwrap();
+        let program = read_media(&source).expect("a 4X movie container must read");
+        assert_eq!(program.audio.len(), 1);
+        let imported = &program.audio[0];
+        assert_eq!(imported.sample_rate, 22050);
+        assert_eq!(imported.channels, 1);
+        assert_eq!(imported.source_pcm_bits, Some(16));
+        assert_eq!(imported.name, "4X audio stream 1");
+        assert_eq!(imported.samples.len(), 16);
+        assert!(
+            imported.samples.iter().all(|s| *s > 0.0 && *s < 1.0),
+            "unexpected import {:?}",
+            imported.samples
+        );
+
+        // The identical RIFF header carrying WAVE must keep the wave decoder.
+        let wave = dir.path.join("plain.wav");
+        write_media(
+            &wave,
+            &MediaProgram::audio_only(vec![make_track(440.0, *b"eng", "English")]),
+            Some("wav"),
+            0,
+        )
+        .unwrap();
+        let plain = read_media(&wave).expect("a wave file must read");
+        assert_eq!(plain.audio.len(), 1);
+        assert_eq!(plain.audio[0].name, "English");
+        assert_eq!(plain.audio[0].source_pcm_bits, None);
+
+        // A stream that declares itself but carries no segment is a scoped error.
+        let silent = dir.path.join("silent.4xm");
+        let mut bytes = four_xa_container(&payload);
+        bytes.truncate(bytes.len() - (8 + 8 + payload.len()));
+        fs::write(&silent, &bytes).unwrap();
+        let err = read_media(&silent).expect_err("an audio-less movie must be reported");
+        assert!(err.contains("no audio segments"), "unexpected error {err}");
     }
 
     fn make_long_track(seconds: usize, freq: f64, lang: [u8; 3], name: &str) -> Soundtrack {
