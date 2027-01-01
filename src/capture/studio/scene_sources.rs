@@ -267,7 +267,7 @@ fn draw_line(
 // Pure-Rust 8x8 ASCII bitmap glyph set (0x20..=0x7E)
 // ---------------------------------------------------------------------------
 
-fn glyph_8x8(ch: char) -> [u8; 8] {
+pub(crate) fn glyph_8x8(ch: char) -> [u8; 8] {
     match ch {
         ' ' => [0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00],
         '!' => [0x18, 0x3C, 0x3C, 0x18, 0x18, 0x00, 0x18, 0x00],

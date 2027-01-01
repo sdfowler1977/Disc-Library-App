@@ -13,7 +13,8 @@
 use crate::design_widgets;
 use crate::hdr_color::{ColourSpace, PictureSettings, ToneMapper, TransferFunction};
 use crate::native::Canvas;
-use crate::paint::{CYAN, LINE, MUTED, SOFT, WHITE};
+use crate::paint::{AMBER, CYAN, LINE, MUTED, SOFT, WHITE};
+use crate::playback_loops::{self, LoopAdvance, LoopClock, LoopMark};
 pub use crate::preview_media_io::{
     decode_preview_timeline, decode_preview_timeline_with_checkerboard, format_smpte_timecode,
     parse_smpte_timecode, read_source_frame, validate_smpte_timecode_syntax, ColorMetadata,
@@ -472,6 +473,12 @@ pub struct Transport {
     pub bar: Rect,
     /// Whether the playhead is being dragged.
     pub scrubbing: bool,
+    /// The clock of the A-B loop armed on the preview, when one is armed.
+    loop_clock: Option<LoopClock>,
+    /// The loop start mark, when one is held or set.
+    loop_mark_a: Option<u64>,
+    /// The loop end mark, when one is held or set.
+    loop_mark_b: Option<u64>,
 }
 
 impl Transport {
@@ -483,6 +490,9 @@ impl Transport {
             playing: false,
             bar,
             scrubbing: false,
+            loop_clock: None,
+            loop_mark_a: None,
+            loop_mark_b: None,
         }
     }
 
@@ -524,9 +534,21 @@ impl Transport {
     }
 
     /// Play the preview, restarting from the beginning once it has ended.
+    /// With a loop armed, playback that stands at or past the loop end
+    /// restarts from the loop start and the repeat budget counts anew.
     pub fn play(&mut self) -> Position {
-        if self.position.frame + 1 >= self.frame_count() {
-            self.seek(Position::default());
+        let frames = self.frame_count();
+        let restart = if let Some(clock) = self.loop_clock.as_ref() {
+            clock.finished() || self.position.ms >= clock.spec().1
+        } else {
+            self.position.frame + 1 >= frames
+        };
+        if restart {
+            let start = self.loop_clock.as_ref().map_or(0, |clock| clock.spec().0);
+            self.seek_ms(start);
+            if let Some(clock) = self.loop_clock.as_mut() {
+                clock.reset();
+            }
         }
         self.playing = true;
         self.position
@@ -537,16 +559,116 @@ impl Transport {
         self.playing = false;
     }
 
-    /// Move the preview forward while it plays. Reaching the end stops it.
+    /// Move the preview forward while it plays. Reaching the end stops it;
+    /// with a loop armed, reaching the loop end hands the decision to the
+    /// loop clock, which wraps the playhead or spends the budget.
     pub fn advance(&mut self, elapsed_ms: u64) -> Position {
         if !self.playing {
             return self.position;
         }
         let ms = self.position.ms.saturating_add(elapsed_ms);
+        if self
+            .loop_clock
+            .as_ref()
+            .is_some_and(|clock| ms >= clock.spec().1)
+        {
+            self.loop_wrap(ms);
+            return self.position;
+        }
         if ms >= self.duration_ms {
             self.playing = false;
         }
         self.seek_ms(ms)
+    }
+
+    /// Arm a loop over a span of the preview. The start must fall before the
+    /// end and the end must stay inside the picture.
+    pub fn set_loop(&mut self, start_ms: u64, end_ms: u64, repeats: u64) -> Result<(), String> {
+        playback_loops::validate_span(start_ms, end_ms, Some(self.duration_ms))?;
+        self.loop_clock = Some(LoopClock::new(start_ms, end_ms, repeats));
+        self.loop_mark_a = Some(start_ms);
+        self.loop_mark_b = Some(end_ms);
+        Ok(())
+    }
+
+    /// Disarm the loop and release both marks.
+    pub fn clear_loop(&mut self) {
+        self.loop_clock = None;
+        self.loop_mark_a = None;
+        self.loop_mark_b = None;
+    }
+
+    /// The span and repeat budget of the armed loop, when one is armed.
+    pub fn loop_spec(&self) -> Option<(u64, u64, u64)> {
+        self.loop_clock.as_ref().map(|clock| clock.spec())
+    }
+
+    /// The loop marks held or set on the preview, for the paint.
+    pub fn loop_marks(&self) -> (Option<u64>, Option<u64>) {
+        (self.loop_mark_a, self.loop_mark_b)
+    }
+
+    /// How many passes of the armed loop completed, when one is armed.
+    pub fn loop_completed(&self) -> u64 {
+        self.loop_clock.as_ref().map_or(0, |clock| clock.completed())
+    }
+
+    /// Mark the start of a loop at the playhead. The mark snaps onto the
+    /// marking grid. When the end is already marked past the new start the
+    /// loop arms; otherwise the mark stays held until the end is marked.
+    pub fn mark_start(&mut self, snap_ms: u64, repeats: u64) -> LoopMark {
+        self.mark(true, snap_ms, repeats)
+    }
+
+    /// Mark the end of a loop at the playhead. The mark snaps onto the
+    /// marking grid. When the start is already marked before the new end the
+    /// loop arms; otherwise the mark stays held until the start is marked.
+    pub fn mark_end(&mut self, snap_ms: u64, repeats: u64) -> LoopMark {
+        self.mark(false, snap_ms, repeats)
+    }
+
+    fn mark(&mut self, start: bool, snap_ms: u64, repeats: u64) -> LoopMark {
+        let at = playback_loops::snap(self.position.ms, snap_ms);
+        if at > self.duration_ms {
+            return LoopMark::OutsideMedia { at_ms: at, duration_ms: self.duration_ms };
+        }
+        if start {
+            self.loop_mark_a = Some(at);
+        } else {
+            self.loop_mark_b = Some(at);
+        }
+        if let (Some(start_ms), Some(end_ms)) = self.loop_marks() {
+            let armed = self.loop_clock.is_some();
+            if self.set_loop(start_ms, end_ms, repeats).is_ok() {
+                return if armed {
+                    LoopMark::Moved { start_ms, end_ms }
+                } else {
+                    LoopMark::Set { start_ms, end_ms }
+                };
+            }
+        }
+        self.loop_clock = None;
+        LoopMark::Held { at_ms: at }
+    }
+
+    /// The loop decision for a position that reached the loop end. Returns
+    /// `None` while the position stays inside the loop. A decision moves the
+    /// playhead: a wrap resumes inside the span carrying the overshoot, and a
+    /// spent budget stops the preview at the loop end.
+    pub fn loop_wrap(&mut self, position_ms: u64) -> Option<LoopAdvance> {
+        let end = self.loop_clock.as_ref()?.spec().1;
+        if position_ms < end {
+            return None;
+        }
+        let advance = self.loop_clock.as_mut()?.advance(position_ms);
+        let at_ms = match advance {
+            LoopAdvance::Continue { at_ms } | LoopAdvance::Finished { at_ms } => at_ms,
+        };
+        if matches!(advance, LoopAdvance::Finished { .. }) {
+            self.playing = false;
+        }
+        self.seek_ms(at_ms);
+        Some(advance)
     }
 
     /// The position under a point on the scrub bar.
@@ -621,8 +743,12 @@ impl Transport {
 pub struct TransportRow {
     /// Rectangle of the control that steps one frame back.
     pub back: Rect,
+    /// Rectangle of the control that marks the loop start.
+    pub mark_a: Rect,
     /// Rectangle of the scrub track.
     pub bar: Rect,
+    /// Rectangle of the control that marks the loop end.
+    pub mark_b: Rect,
     /// Rectangle of the control that steps one frame forward.
     pub forward: Rect,
     /// Rectangle of the control that switches the split view.
@@ -644,7 +770,9 @@ impl TransportRow {
             Rect::new(x, row.y, spec.width.max(target), row.h)
         };
         let mut back = Rect::default();
+        let mut mark_a = Rect::default();
         let mut forward = Rect::default();
+        let mut mark_b = Rect::default();
         let mut compare = Rect::default();
 
         let mut leading_right = row.x;
@@ -652,6 +780,9 @@ impl TransportRow {
             let control = placed(spec, leading_right);
             if spec.command == "step_back" {
                 back = control;
+            }
+            if spec.command == "mark_a" {
+                mark_a = control;
             }
             leading_right = control.right() + geometry.transport_gap;
         }
@@ -668,6 +799,9 @@ impl TransportRow {
         let mut cursor = trailing_left;
         for spec in trailing {
             let control = placed(spec, cursor);
+            if spec.command == "mark_b" {
+                mark_b = control;
+            }
             if spec.command == "step_forward" {
                 forward = control;
             }
@@ -685,7 +819,9 @@ impl TransportRow {
         );
         Self {
             back,
+            mark_a,
             bar,
+            mark_b,
             forward,
             compare,
         }
@@ -800,6 +936,10 @@ pub enum Control {
     Compare,
     /// The split divider.
     Split,
+    /// Mark the start of the loop at the playhead.
+    MarkA,
+    /// Mark the end of the loop at the playhead.
+    MarkB,
 }
 
 impl Control {
@@ -810,6 +950,8 @@ impl Control {
             "step_back" => Some(Control::StepBack),
             "step_forward" => Some(Control::StepForward),
             "compare_split" => Some(Control::Compare),
+            "mark_a" => Some(Control::MarkA),
+            "mark_b" => Some(Control::MarkB),
             _ => None,
         }
     }
@@ -822,6 +964,8 @@ impl Control {
             Control::StepForward => "step_forward",
             Control::Compare => "compare_split",
             Control::Split => "compare_split",
+            Control::MarkA => "mark_a",
+            Control::MarkB => "mark_b",
         }
     }
 }
@@ -839,6 +983,8 @@ pub struct PreviewView {
     pub comparison: Comparison,
     /// Shown in place of the picture while no frame has arrived.
     pub message: String,
+    /// Loop feedback beside the time, including marks rejected during playback.
+    pub loop_message: String,
 }
 
 impl PreviewView {
@@ -848,6 +994,7 @@ impl PreviewView {
             transport: Transport::new(Cadence::FALLBACK, 0, Rect::default()),
             comparison: Comparison::new(),
             message: String::new(),
+            loop_message: String::new(),
         }
     }
 
@@ -856,6 +1003,7 @@ impl PreviewView {
         self.viewport.size = picture.size;
         self.viewport.pixel_aspect = picture.pixel_aspect;
         self.transport = Transport::new(picture.cadence, picture.duration_ms, Rect::default());
+        self.loop_message.clear();
     }
 
     /// Where the picture lands at the canvas scale.
@@ -900,6 +1048,12 @@ impl PreviewView {
         if row.compare.w > 0 && row.compare.contains(x, y) {
             self.comparison.toggle();
             return Some(Control::Compare);
+        }
+        if row.mark_a.w > 0 && row.mark_a.contains(x, y) {
+            return Some(Control::MarkA);
+        }
+        if row.mark_b.w > 0 && row.mark_b.contains(x, y) {
+            return Some(Control::MarkB);
         }
         if self.transport.press(x, y).is_some() {
             return Some(Control::Scrub);
@@ -988,17 +1142,22 @@ impl PreviewView {
             canvas.txt(right.x + 6, right.y + 6, 96, labels.1, 12, true, WHITE);
         }
         let radius = geometry().corner_radius;
+        let (mark_a, mark_b) = self.transport.loop_marks();
         for spec in controls() {
             let control = match spec.command {
                 "step_back" => row.back,
+                "mark_a" => row.mark_a,
                 "step_forward" => row.forward,
+                "mark_b" => row.mark_b,
                 "compare_split" => row.compare,
                 _ => continue,
             };
             if control.w <= 0 || control.h <= 0 {
                 continue;
             }
-            let face = if spec.command == "compare_split" && self.comparison.enabled {
+            let held = (spec.command == "mark_a" && mark_a.is_some())
+                || (spec.command == "mark_b" && mark_b.is_some());
+            let face = if (spec.command == "compare_split" && self.comparison.enabled) || held {
                 CYAN
             } else {
                 LINE
@@ -1013,6 +1172,13 @@ impl PreviewView {
         if played > 0 {
             canvas.panel(row.bar.x, row.bar.y, played, row.bar.h, 2, CYAN, CYAN);
         }
+        if let Some((start, end, _)) = self.transport.loop_spec() {
+            let span = self.transport.duration_ms.max(1) as f64;
+            for mark in [start, end] {
+                let x = row.bar.x + ((mark as f64 / span) * row.bar.w as f64).round() as i32;
+                canvas.panel(x, row.bar.y, 2, row.bar.h, 1, AMBER, AMBER);
+            }
+        }
         let head = self.transport.playhead();
         canvas.panel(head.x, head.y, head.w, head.h, 1, WHITE, WHITE);
         let stamp = |ms: u64| {
@@ -1022,24 +1188,32 @@ impl PreviewView {
                 (ms / 1_000) % 60
             )
         };
-        canvas.txt(
-            row.bar.x,
-            row.bar.bottom() + geometry().status_offset,
-            220,
-            &format!(
-                "{} / {}",
-                stamp(self.transport.position.ms),
-                stamp(self.transport.duration_ms)
-            ),
-            12,
-            false,
-            MUTED,
+        let time = format!(
+            "{} / {}",
+            stamp(self.transport.position.ms),
+            stamp(self.transport.duration_ms)
         );
+        let offset = geometry().status_offset;
+        if self.loop_message.is_empty() {
+            canvas.txt(row.bar.x, row.bar.bottom() + offset, 220, &time, 12, false, MUTED);
+        } else {
+            canvas.txt(
+                self.viewport.area.x,
+                row.back.bottom() + offset,
+                self.viewport.area.w,
+                &format!("{time}  ·  {}", self.loop_message),
+                12,
+                false,
+                SOFT,
+            );
+        }
         for spec in controls() {
             let control = match spec.command {
                 "scrub" => row.bar.grow_vertical(geometry().scrub_grab),
                 "step_back" => row.back,
+                "mark_a" => row.mark_a,
                 "step_forward" => row.forward,
+                "mark_b" => row.mark_b,
                 "compare_split" => row.compare,
                 _ => Rect::default(),
             };
@@ -4304,6 +4478,130 @@ mod tests {
     }
 
     #[test]
+    fn transport_arms_a_loop_and_wraps_at_the_end() {
+        let mut t = Transport::new(Cadence::from_parts(24, 1), 1_000, Rect::default());
+        t.set_loop(200, 600, 0).expect("the span sits inside the picture");
+        assert_eq!(t.loop_spec(), Some((200, 600, 0)));
+        assert_eq!(t.loop_marks(), (Some(200), Some(600)));
+        // Inside the span the loop clock keeps its hands off.
+        assert!(t.loop_wrap(400).is_none());
+        t.play();
+        assert!(t.playing);
+        // Reaching the loop end wraps and carries the overshoot into the pass.
+        assert_eq!(t.loop_wrap(650), Some(LoopAdvance::Continue { at_ms: 250 }));
+        assert_eq!(t.position, Position { frame: 6, ms: 250 });
+        assert_eq!(t.loop_completed(), 1);
+        assert!(t.playing);
+        // An overshoot wider than the span clamps back to the loop start.
+        assert_eq!(t.loop_wrap(5_000), Some(LoopAdvance::Continue { at_ms: 200 }));
+        assert_eq!(t.position.frame, 4);
+    }
+
+    #[test]
+    fn transport_loop_budget_stops_at_the_end_and_restarts_fresh() {
+        let mut t = Transport::new(Cadence::from_parts(24, 1), 1_000, Rect::default());
+        t.set_loop(200, 600, 2).expect("the span sits inside the picture");
+        t.play();
+        assert_eq!(t.loop_wrap(600), Some(LoopAdvance::Continue { at_ms: 200 }));
+        assert!(t.playing);
+        assert_eq!(t.loop_completed(), 1);
+        assert_eq!(t.loop_wrap(600), Some(LoopAdvance::Continue { at_ms: 200 }));
+        // Pausing during the last repeat must not replenish the budget.
+        t.seek_ms(500);
+        t.pause();
+        t.play();
+        assert_eq!(t.position.ms, 500);
+        assert_eq!(t.loop_completed(), 2);
+        assert_eq!(t.loop_wrap(600), Some(LoopAdvance::Finished { at_ms: 600 }));
+        assert!(!t.playing);
+        assert_eq!(t.loop_completed(), 3);
+        assert_eq!(t.position.frame, 14);
+        // Playing again restarts the loop with a fresh budget.
+        t.play();
+        assert_eq!(t.position, Position { frame: 4, ms: 167 });
+        assert_eq!(t.loop_completed(), 0);
+        assert!(t.playing);
+    }
+
+    #[test]
+    fn transport_set_loop_refuses_flat_and_overlong_spans() {
+        let mut t = Transport::new(Cadence::from_parts(24, 1), 1_000, Rect::default());
+        assert!(t.set_loop(600, 600, 0).is_err());
+        assert!(t.set_loop(700, 600, 0).is_err());
+        assert!(t.set_loop(200, 1_001, 0).is_err());
+        assert!(t.loop_spec().is_none());
+        t.set_loop(200, 1_000, 0).expect("the end at the picture end stays inside");
+        assert_eq!(t.loop_spec(), Some((200, 1_000, 0)));
+        t.clear_loop();
+        assert!(t.loop_spec().is_none());
+        assert_eq!(t.loop_marks(), (None, None));
+    }
+
+    #[test]
+    fn transport_marks_hold_then_arm_and_snap() {
+        let mut t = Transport::new(Cadence::from_parts(24, 1), 1_000, Rect::default());
+        t.seek_ms(250);
+        assert_eq!(t.position.ms, 250);
+        // The start mark snaps onto the marking grid and waits for the end.
+        assert_eq!(t.mark_start(100, 3), LoopMark::Held { at_ms: 300 });
+        assert!(t.loop_spec().is_none());
+        t.seek_ms(750);
+        assert_eq!(t.mark_end(0, 3), LoopMark::Set { start_ms: 300, end_ms: 750 });
+        assert_eq!(t.loop_spec(), Some((300, 750, 3)));
+        // Re-marking one end of a running loop moves that loop.
+        t.seek_ms(500);
+        assert_eq!(t.mark_start(0, 3), LoopMark::Moved { start_ms: 500, end_ms: 750 });
+        assert_eq!(t.loop_spec(), Some((500, 750, 3)));
+        // An end marked back before the start disarms the loop.
+        t.seek_ms(250);
+        assert_eq!(t.mark_end(0, 3), LoopMark::Held { at_ms: 250 });
+        assert!(t.loop_spec().is_none());
+        assert_eq!(t.loop_marks(), (Some(500), Some(250)));
+    }
+
+    #[test]
+    fn transport_rejects_snapped_marks_past_the_media_in_either_order() {
+        let mut t = Transport::new(Cadence::from_parts(24, 1), 1_000, Rect::default());
+        t.seek_ms(950);
+        t.mark_end(600, 1);
+        assert_eq!(t.loop_marks(), (None, None));
+        t.seek_ms(250);
+        t.mark_start(0, 1);
+        assert!(t.loop_spec().is_none());
+        t.seek_ms(950);
+        t.mark_end(600, 1);
+        assert!(t.loop_spec().is_none());
+        assert_eq!(t.loop_marks(), (Some(250), None));
+        t.mark_end(500, 1);
+        assert_eq!(t.loop_spec(), Some((250, 1_000, 1)));
+        t.mark_start(600, 2);
+        t.mark_end(600, 2);
+        assert_eq!(t.loop_spec(), Some((250, 1_000, 1)));
+        assert_eq!(t.loop_marks(), (Some(250), Some(1_000)));
+    }
+
+    #[test]
+    fn transport_advance_wraps_on_the_loop_clock() {
+        let mut t = Transport::new(Cadence::from_parts(24, 1), 1_000, Rect::default());
+        t.set_loop(200, 600, 0).expect("the span sits inside the picture");
+        t.seek_ms(500);
+        t.play();
+        let wrapped = t.advance(100);
+        assert_eq!(wrapped, Position { frame: 4, ms: 167 });
+        assert!(t.playing);
+        // One repeat plays the span twice.
+        t.set_loop(200, 600, 1).expect("the span sits inside the picture");
+        t.seek_ms(500);
+        t.play();
+        assert_eq!(t.advance(100), wrapped);
+        assert!(t.playing);
+        t.seek_ms(500);
+        let finished = t.advance(100);
+        assert_eq!(finished.frame, 14);
+        assert!(!t.playing);
+    }
+
+    #[test]
     fn comparison_splits_and_clamps_the_divider() {
         let mut c = Comparison::new();
         let rect = Rect::new(100, 100, 640, 360);
@@ -4370,12 +4668,14 @@ mod tests {
         view.message = "Opening video…".into();
         let regions = view.draw(&mut c, None, None);
         assert!(!regions.is_empty());
-        assert_eq!(regions.len(), 4);
+        assert_eq!(regions.len(), 6);
         assert_eq!(
             regions.iter().map(|(k, _)| *k).collect::<Vec<_>>(),
             vec![
                 Control::StepBack,
+                Control::MarkA,
                 Control::Scrub,
+                Control::MarkB,
                 Control::StepForward,
                 Control::Compare
             ]
@@ -4388,7 +4688,7 @@ mod tests {
 
         let source = frame(640, 360, 0x0a0b0c);
         let regions = view.draw(&mut c, Some(&source), None);
-        assert_eq!(regions.len(), 4);
+        assert_eq!(regions.len(), 6);
         let placement = view.place(&c);
         let data = c.data();
         assert_eq!(
@@ -4399,8 +4699,8 @@ mod tests {
         // The split view adds the divider as a control of its own.
         view.comparison.toggle();
         let regions = view.draw(&mut c, Some(&source), Some(&source));
-        assert_eq!(regions.len(), 5);
-        assert_eq!(regions[4].0, Control::Split);
+        assert_eq!(regions.len(), 7);
+        assert_eq!(regions[6].0, Control::Split);
     }
 
     #[test]
@@ -4420,6 +4720,11 @@ mod tests {
         assert_eq!(view.transport.position.frame, 0);
         assert_eq!(view.press(&c, row.forward.x + 4, row.forward.y + 4), Some(Control::StepForward));
         assert_eq!(view.transport.position.frame, 1);
+        // The loop marks report their control without moving the playhead.
+        let before = view.transport.position;
+        assert_eq!(view.press(&c, row.mark_a.x + 4, row.mark_a.y + 4), Some(Control::MarkA));
+        assert_eq!(view.press(&c, row.mark_b.x + 4, row.mark_b.y + 4), Some(Control::MarkB));
+        assert_eq!(view.transport.position, before);
         let mid = row.bar.x + row.bar.w / 2;
         assert_eq!(view.press(&c, mid, row.bar.y + 3), Some(Control::Scrub));
         assert_eq!(view.transport.position.frame, 12);
@@ -4452,8 +4757,14 @@ mod tests {
         assert_eq!(row.bar.h, geometry.scrub_track);
         assert!(row.bar.x > row.back.right());
         assert!(row.bar.right() < row.forward.x);
+        // The loop marks sit between the step control and the scrub track:
+        // the start mark on the leading side, the end mark on the trailing.
+        assert!(row.mark_a.x > row.back.x);
+        assert!(row.mark_a.right() < row.bar.x);
+        assert!(row.mark_b.x > row.bar.right());
+        assert!(row.mark_b.right() < row.forward.x);
         // Every control clears the pointer target the declaration declares.
-        for control in [row.back, row.forward, row.compare] {
+        for control in [row.back, row.mark_a, row.mark_b, row.forward, row.compare] {
             assert!(control.w >= geometry.pointer_target);
             assert!(control.h >= geometry.pointer_target);
         }
@@ -4488,7 +4799,17 @@ mod tests {
             .iter()
             .map(|spec| spec.command)
             .collect();
-        assert_eq!(declared, vec!["step_back", "scrub", "step_forward", "compare_split"]);
+        assert_eq!(
+            declared,
+            vec![
+                "step_back",
+                "mark_a",
+                "scrub",
+                "mark_b",
+                "step_forward",
+                "compare_split"
+            ]
+        );
         for spec in controls() {
             assert!(!spec.label.is_empty());
             assert!(spec.width >= geometry.pointer_target || spec.anchor == Anchor::Fill);
@@ -4497,9 +4818,16 @@ mod tests {
         // The labels the page announces are the declared ones.
         let view = PreviewView::new(Rect::new(0, 0, 640, 360));
         assert_eq!(view.label(Control::StepBack), "Step back");
+        assert_eq!(view.label(Control::MarkA), "Mark loop start");
         assert_eq!(view.label(Control::StepForward), "Step forward");
+        assert_eq!(view.label(Control::MarkB), "Mark loop end");
         assert_eq!(view.label(Control::Compare), "Split");
         assert_eq!(view.label(Control::Scrub), "Scrub");
+        // The mark commands round-trip through the declaration vocabulary.
+        assert_eq!(Control::from_command("mark_a"), Some(Control::MarkA));
+        assert_eq!(Control::from_command("mark_b"), Some(Control::MarkB));
+        assert_eq!(Control::MarkA.command(), "mark_a");
+        assert_eq!(Control::MarkB.command(), "mark_b");
     }
 
     #[test]

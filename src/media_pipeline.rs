@@ -54,6 +54,17 @@ type R<T> = Result<T, String>;
 
 pub use disc_library::media_pipeline::reframe::{ReframeHook, ReframePlan};
 
+/// The filter for the eight-bit delivery path. The precision reader and
+/// writer handle deep sources separately.
+///
+/// The engine is handed the luma, the two chroma planes and the geometry of
+/// the picture at the size of the source, and answers with the three planes
+/// that are written. It is the directional relief, and it keeps the size of
+/// the picture it is handed.
+pub type PictureHook = Box<
+    dyn FnMut(&[u8], &[u8], &[u8], usize, usize) -> Result<(Vec<u8>, Vec<u8>, Vec<u8>), String>,
+>;
+
 /// What to encode and how.
 pub struct EncodeRequest<'a> {
     /// The file to read.
@@ -117,6 +128,12 @@ pub struct EncodeRequest<'a> {
     /// answers with the part of it the delivery keeps. It is the automatic
     /// reframe, and it never lets the delivery carry a black bar.
     pub reframe: Option<ReframeHook>,
+    /// The engine that treats each decoded picture.
+    ///
+    /// The engine is given each decoded picture at the size of the source and
+    /// answers with the picture that is written. It is the directional
+    /// relief, and it keeps the size of the picture it is handed.
+    pub picture_hook: Option<PictureHook>,
     /// Called with the fraction of the source that has been read.
     pub progress: &'a mut dyn FnMut(f32) -> R<()>,
 }
@@ -191,6 +208,7 @@ pub struct PictureState<'a> {
     preserve_source_color: bool,
     neural: Option<&'a mut dyn FnMut(&[u8], usize, usize, usize, usize) -> R<Vec<u8>>>,
     reframe: Option<ReframeHook>,
+    picture_hook: Option<PictureHook>,
     rescale: scale::Scratch,
     out_y: Vec<u8>,
     out_u: Vec<u8>,
@@ -207,6 +225,7 @@ impl<'a> PictureState<'a> {
             preserve_source_color: false,
             neural,
             reframe: None,
+            picture_hook: None,
             rescale: scale::Scratch::new(),
             out_y: Vec::new(),
             out_u: Vec::new(),
@@ -221,6 +240,17 @@ impl<'a> PictureState<'a> {
     /// cleaned up, scaled or written.
     pub fn with_reframe(mut self, reframe: Option<ReframeHook>) -> Self {
         self.reframe = reframe;
+        self
+    }
+
+    /// Carry a picture engine with the pictures.
+    ///
+    /// The engine treats each decoded picture. It is given the picture at
+    /// the size of the source and answers before the picture is cleaned up,
+    /// scaled or written, so the treatment it casts lands on the picture the
+    /// delivery carries.
+    pub fn with_picture_hook(mut self, picture_hook: Option<PictureHook>) -> Self {
+        self.picture_hook = picture_hook;
         self
     }
 
@@ -418,6 +448,25 @@ pub fn prepare<'s>(
         source_height = cut_height;
     }
     let (luma_in, cb_in, cr_in): (&[u8], &[u8], &[u8]) = match &cut_planes {
+        Some((luma, cb, cr)) => (luma, cb, cr),
+        None => (luma_in, cb_in, cr_in),
+    };
+    // The picture engine treats the picture before the clean-up, the scale
+    // and the write, so the treatment it casts lands on the picture the
+    // delivery carries.
+    let mut treated_planes: Option<(Vec<u8>, Vec<u8>, Vec<u8>)> = None;
+    let mut hook = state.picture_hook.take();
+    if let Some(picture_hook) = hook.as_mut() {
+        treated_planes = Some(picture_hook(
+            luma_in,
+            cb_in,
+            cr_in,
+            source_width,
+            source_height,
+        )?);
+    }
+    state.picture_hook = hook;
+    let (luma_in, cb_in, cr_in): (&[u8], &[u8], &[u8]) = match &treated_planes {
         Some((luma, cb, cr)) => (luma, cb, cr),
         None => (luma_in, cb_in, cr_in),
     };
@@ -1177,7 +1226,7 @@ fn apply_work(
 }
 
 /// The frame rate to encode at, as a whole number of frames per second.
-fn frame_rate(fps: (u32, u32)) -> u32 {
+pub(crate) fn frame_rate(fps: (u32, u32)) -> u32 {
     if fps.0 == 0 {
         return 25;
     }
@@ -1409,7 +1458,8 @@ pub(crate) fn encode_program_stream(
     }
 
     let mut state = PictureState::new(request.detail, request.grain.clone(), request.neural.take())
-        .with_reframe(request.reframe.take());
+        .with_reframe(request.reframe.take())
+        .with_picture_hook(request.picture_hook.take());
     let source_path = request.source.to_path_buf();
     let audio_stream = effective_audio_stream;
     let deinterlace = request.deinterlace;
@@ -2623,7 +2673,8 @@ fn encode_mpeg2_elementary(request: &mut EncodeRequest) -> R<String> {
 
     let mut reader = Mpeg2Reader::resilient();
     let mut state = PictureState::new(request.detail, request.grain.clone(), request.neural.take())
-        .with_reframe(request.reframe.take());
+        .with_reframe(request.reframe.take())
+        .with_picture_hook(request.picture_hook.take());
     let mut pictures = Pictures::new(request.deinterlace);
     let mut frame_index = 0u64;
     let mut pictures_written = 0u64;
@@ -2849,12 +2900,16 @@ fn encode_movie(
             None
         };
     let mut state = PictureState::new(request.detail, request.grain.clone(), neural_cb)
-        .with_reframe(request.reframe.take());
+        .with_reframe(request.reframe.take())
+        .with_picture_hook(request.picture_hook.take());
     let total = video.sizes.len().max(1) as f32;
     let mut pictures_written = 0u64;
     let cleanup = request.cleanup;
     let resampler = request.resampler;
     video_track::stream_ordered_platform_video_frames(&mut file, video, |index, frame| {
+        if state.picture_hook.is_some() && frame.bit_depth() > 8 {
+            return Err("The decoded picture exceeds the eight-bit filter depth".into());
+        }
         let (y, u, v) = prepare(
             &frame.y,
             &frame.u,
@@ -3083,7 +3138,8 @@ fn encode_matroska_from(
             None
         };
     let mut state = PictureState::new(request.detail, request.grain.clone(), neural_cb)
-        .with_reframe(request.reframe.take());
+        .with_reframe(request.reframe.take())
+        .with_picture_hook(request.picture_hook.take());
     let cleanup = request.cleanup;
     let resampler = request.resampler;
 
@@ -3479,18 +3535,13 @@ pub fn remux_mp4(
     }
     for (track_index, track) in written_audio {
         if let Some(pcm) = track.pcm {
-            let native_output_order = matches!(
-                (pcm.depth, pcm.order),
-                (mp4::PcmDepth::Bits16, mp4::PcmOrder::Little)
-                    | (mp4::PcmDepth::Bits24, mp4::PcmOrder::Big)
-            );
-            if !native_output_order {
+            if pcm.order != mp4::PcmFormat::output(pcm.depth).order {
                 let mut decoded = Vec::new();
                 let packets = (0..track.sizes.len()).map(|i| (track, i, ()));
                 mp4::visit_samples(request.source, packets, |(), sample| {
                     decoded.clear();
-                    pcm.decode(&sample, usize::from(track.channels.max(1)), &mut decoded)?;
-                    writer.write_pcm_samples(track_index, &decoded)
+                    pcm.decode_f64(&sample, usize::from(track.channels.max(1)), &mut decoded)?;
+                    writer.write_pcm_samples_f64(track_index, &decoded)
                 })?;
                 continue;
             }

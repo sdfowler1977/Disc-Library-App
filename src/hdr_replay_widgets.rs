@@ -97,8 +97,18 @@ pub enum Json {
 
 /// Read one JSON document.
 pub fn parse_json(text: &str) -> Result<Json, String> {
+    read_json(text, None)
+}
+
+/// Bound nesting to the wire format and reject ambiguous object keys when
+/// reading records from an untrusted service.
+pub(crate) fn parse_record_json(text: &str, depth: usize) -> Result<Json, String> {
+    read_json(text, Some(depth))
+}
+
+fn read_json(text: &str, depth: Option<usize>) -> Result<Json, String> {
     let chars: Vec<char> = text.chars().collect();
-    let mut parser = JsonParser { chars, pos: 0 };
+    let mut parser = JsonParser { chars, pos: 0, depth };
     parser.skip_whitespace();
     let value = parser.value()?;
     parser.skip_whitespace();
@@ -111,6 +121,7 @@ pub fn parse_json(text: &str) -> Result<Json, String> {
 struct JsonParser {
     chars: Vec<char>,
     pos: usize,
+    depth: Option<usize>,
 }
 
 impl JsonParser {
@@ -162,8 +173,15 @@ impl JsonParser {
 
     fn value(&mut self) -> Result<Json, String> {
         match self.peek() {
-            Some('{') => self.object(),
-            Some('[') => self.array(),
+            Some(ch @ ('{' | '[')) => {
+                let depth = self.depth;
+                if let Some(n) = depth {
+                    self.depth = Some(n.checked_sub(1).ok_or("unexpected nested record")?);
+                }
+                let result = if ch == '{' { self.object() } else { self.array() };
+                self.depth = depth;
+                result
+            }
             Some('"') => Ok(Json::Str(self.string()?)),
             Some('t') => self.literal("true"),
             Some('f') => self.literal("false"),
@@ -196,7 +214,9 @@ impl JsonParser {
             self.expect(':')?;
             self.skip_whitespace();
             let value = self.value()?;
-            entries.insert(key, value);
+            if entries.insert(key, value).is_some() && self.depth.is_some() {
+                return Err("duplicate record key".into());
+            }
             self.skip_whitespace();
             match self.peek() {
                 Some(',') => {
