@@ -22,7 +22,7 @@ each source. A missing position or an invalid angle gives a local error.
 | Channel coordinates | A full turn is 360°. Listener-relative azimuth runs from −180° to +180° and elevation from the lower pole at −90° to the upper pole at +90°, inclusive. Each declared layout needs at least one position and exactly one per channel. |
 | Speaker weights | ITU-R BS.1770-6 Annex 3 Table 7 gives 1.41 for absolute azimuth 60° through 120° inclusive and absolute elevation strictly below 30°. Other main speakers have weight 1.00. LFE has weight 0 for loudness and remains in peak measurement. Annex 4 records the rendering algorithm and loudspeaker configuration. |
 | Implicit layouts | The Studio PCM order in `measurement_weights` covers 1–3 front channels, quad with two fronts, 5.0 with three fronts, and 5.1 through 7.1 (6–8 channels) with LFE at index 3 counting from zero. Remaining surrounds have weight 1.41. Further layouts require positions and have no fixed channel cap here. |
-| Integration | BS.1770-6 Annex 1 uses 400 ms blocks and a −70 LUFS absolute gate. Live blocks count complete PCM frames at rate × 400 / 1000, at least one frame, the smallest processing unit. Sample rate and channel count must both be positive. Each iteration takes the smaller of complete available frames and space left in this block. |
+| Integration | EBU Tech 3341 (2023) §2.2 defines momentary loudness (`M`) as an ungated sliding 400 ms rectangular window. Live momentary windows count `round(rate × 400 / 1000)` complete PCM frames, at least one frame, the smallest nonempty processing unit. Momentary meter readings report every finite level including sub−70 LUFS signals and return `None` only before 400 ms accumulate or on digital silence (zero energy). BS.1770-6 Annex 1 applies the −70 LUFS absolute gate (and −10 LU relative gate) to integrated loudness; the live normalizer also retains the −70 LUFS programme gate for gain targeting so silence or sub-gate noise holds the last gain. Sample rate and channel count must both be positive, and partial PCM frames (`samples.len() % channels != 0`) are refused with a scoped error without mutating samples or state. Large buffers split at most at one 400 ms window boundary so true-peak limiting stays local. |
 | Settings | EBU R 128 gives a −23 LUFS target, ±1 LU tolerance for live programmes and −1 dBTP maximum for production. The Studio starts with a 400 ms response. The registry accepts finite binary64 targets from `f64::MIN` through `20 log10(f64::MAX) − 70` LUFS, the representable linear gain at the absolute gate. The finite endpoints are ±1.7976931348623157 × 10³⁰⁸. The ceiling spans `f64::MIN` to digital full scale (0 dBTP). Response spans 0 ms (instantaneous) to `f64::MAX` ms. |
 | Peaks | Signed PCM16 has −32768 through +32767 codes. A ceiling in codes is 32768 × 10^(dBTP/20). The lower enabled ceiling wins. Common attenuation ranges from silence (0) to unity (1), taking the minimum allowed by every channel and phase. Maxima start at zero magnitude. A zero peak has no finite logarithm. |
 | Interpolation | The shared true-peak kernel has 2 × 16 + 1 = 33 taps. Keep 32 previous samples and the current block. Remove only the temporary 32-sample zero extension. Four taps per unrolled iteration plus the scalar remainder cover all 33. |
@@ -84,10 +84,21 @@ These are fixture sizes and comparison budgets. They impose no limits on recordi
   1 LU. The encoded take allows 2 LU for startup and coding and 1 dB of
   peak headroom over −1 dBTP. Side weighting changes energy by 10 log10(1.41)
   LU. The live and rendered comparisons allow 0.7 and 0.8 LU respectively.
+  The sub-gate momentary E2E check attenuates the −30.3 LUFS tone by 45 dB
+  to ~−75.3 LUFS (within 2 LU, below −70 LUFS) and verifies that live
+  momentary readings stay finite while the recorded take's BS.1770-6
+  integrated loudness remains gated (`None`).
 * The unit fixtures exercise 9, 10 and 11 channels above the implicit 8.
   They compare exact positions at 60°, 120° and 30°, including the 29.999°
   interior and 121° exterior cases. Weight comparisons use 0.05 or 0.1 LU
   and the two-channel energy ratio 10 log10(2) ≈ 3.01 LU allows 0.2 LU.
+  Sliding momentary tests verify sub-gate (`1e-4` amplitude, ~−83.7 LUFS;
+  and 3 PCM16 codes, ~−81 LUFS stereo) ungated readings within 0.2 LU of
+  offline momentary loudness, and 100 ms (4,800-frame) hop deltas matching
+  exact 400 ms sliding energy ratios (`10 log10(4.75)` and `10 log10(8.5)`
+  within 0.3 LU, full `20 log10(4)` within 0.2 LU). Partial-frame checks
+  feed 1 and 3 interleaved samples into 2-channel inputs and verify scoped
+  refusal with unchanged caller buffers and filter state.
   Tone tests allow 0.2 LU after settling, 0.5 or 0.6 LU offline, 1 LU
   while riding, and 0.5 dB peak error around a −6 dBTP ceiling. The
   application limiter regression test drives a 0.9 full-scale stereo tone

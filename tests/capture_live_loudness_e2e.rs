@@ -834,3 +834,69 @@ fn live_loudness_bad_setting_is_refused_without_disturbing_the_capture() {
         "the bypassed recording must stay quiet, got {recorded_lufs}"
     );
 }
+
+#[test]
+fn live_loudness_reports_sub_gate_momentary_while_recording_integrated_stays_gated() {
+    let dir = scratch("ungated-momentary");
+    let media = write_tone_mp4(&dir.join("quiet-tone.mp4"), QUIET_AMPLITUDE, MEDIA_SECONDS);
+    let data = dir.join("data");
+    let server = Serve::start_in(&data);
+    isolate_os_audio_buses(&server);
+
+    // Attenuate the ~-30 LUFS source by 45 dB in the source filter chain so
+    // the signal entering the live loudness meter sits around -75 LUFS (below
+    // the BS.1770-6 -70 LUFS integrated gate). EBU Tech 3341 §2.2 momentary
+    // metering must still report a finite reading, while the recorded take's
+    // BS.1770-6 integrated measurement remains gated (None).
+    let mut filters: Value = serde_json::from_str(&source_filter_json(&media, TARGET_LUFS, true))
+        .expect("the source filter JSON parses");
+    let source = media.to_string_lossy().to_string();
+    filters[&source]["gain_db"] = json!(-45.0);
+    let set = server.call(
+        "settings_set",
+        json!({"key": "audio.source_filters_json", "value": filters.to_string()}),
+    );
+    assert_eq!(
+        set["isError"], false,
+        "sub-gate gain filter accepted: {set}"
+    );
+
+    let scene = bind_media_scene(&server, "ungated-momentary", &media);
+    let started = server.structured(
+        "capture_start",
+        json!({"scene": scene, "name": "ungated_momentary_take"}),
+    );
+    assert_eq!(started["running"], json!(true), "capture_start: {started}");
+
+    let meter = poll_loudness_reading(&server, RPC_TIMEOUT);
+    let loudness = &meter["loudness"];
+    let input = loudness["input_lufs"]
+        .as_f64()
+        .expect("ungated momentary input_lufs must report below -70 LUFS");
+    let output = loudness["output_lufs"]
+        .as_f64()
+        .expect("ungated momentary output_lufs must report below -70 LUFS");
+    assert_eq!(
+        input, output,
+        "bypass keeps sub-gate input and output equal"
+    );
+    assert!(
+        input < -70.0 && input.is_finite(),
+        "expected finite sub--70 LUFS momentary reading, got {input}"
+    );
+    assert!(
+        (input - (-75.3)).abs() < 2.0,
+        "expected ~-75.3 LUFS after -45 dB gain on -30.3 LUFS source, got {input}"
+    );
+
+    let stopped = server.structured("capture_stop", json!({}));
+    assert_eq!(stopped["stopped"], json!(true), "capture_stop: {stopped}");
+    let recorded = PathBuf::from(stopped["output"].as_str().expect("the recording path"));
+    let recorded_metrics = measure_recording(&recorded);
+    assert_eq!(recorded_metrics.channels, CHANNELS);
+    assert!(
+        recorded_metrics.integrated_lufs.is_none(),
+        "BS.1770-6 integrated loudness of a ~-75 LUFS take must remain gated to None, got {:?}",
+        recorded_metrics.integrated_lufs
+    );
+}

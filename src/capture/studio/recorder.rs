@@ -4238,9 +4238,18 @@ fn apply_source_filter_chain(
     state: &mut SourceFilterChainState,
     room: Option<disc_library::audio_dereverberation::Settings>,
 ) -> R<AudioChunk> {
-    let ch = usize::from(chunk.channels).max(1);
-    if chunk.samples.len() < ch {
+    if chunk.channels == 0 {
+        return Err("source filter chain needs a positive channel count".into());
+    }
+    let ch = usize::from(chunk.channels);
+    if chunk.samples.is_empty() {
         return Ok(chunk);
+    }
+    if chunk.samples.len() % ch != 0 {
+        return Err(format!(
+            "source filter chain received {} samples, which do not form whole frames of {ch} channels",
+            chunk.samples.len()
+        ));
     }
     let mut buf: Vec<f64> = chunk.samples.iter().map(|&s| f64::from(s)).collect();
 
@@ -13558,6 +13567,93 @@ mod tests {
         );
         assert!(state.loudness_reading.input_lufs.is_none());
         assert!(state.loudness_reading.output_lufs.is_none());
+    }
+
+    #[test]
+    fn source_filter_chain_rejects_partial_pcm_frames_and_keeps_valid_state() {
+        let mut cfg = SourceFilterChainConfig::default();
+        cfg.loudness_enabled = true;
+        cfg.loudness_response_ms = 0.0;
+        let mut state = SourceFilterChainState::default();
+
+        let _ =
+            apply_source_filter_chain(loudness_tone_chunk(0, 19_200, 0.05), &cfg, &mut state, None)
+                .unwrap();
+        let before = state.loudness_reading.clone();
+        assert!(before.input_lufs.is_some());
+
+        for bad_samples in [vec![100i16, 200, 300], vec![100i16]] {
+            let malformed = AudioChunk {
+                sample_rate: 48_000,
+                channels: 2,
+                samples: bad_samples,
+            };
+            let err = apply_source_filter_chain(malformed, &cfg, &mut state, None)
+                .expect_err("partial stereo PCM frame must fail with a scoped error");
+            assert!(err.contains("whole frames"), "{err}");
+            assert_eq!(
+                state.loudness_reading, before,
+                "rejected partial frame must leave existing loudness state intact"
+            );
+        }
+
+        // Subsequent valid audio continues normalizing without reset.
+        let _ = apply_source_filter_chain(
+            loudness_tone_chunk(19_200, 4_800, 0.05),
+            &cfg,
+            &mut state,
+            None,
+        )
+        .unwrap();
+        assert!(state.loudness_reading.output_lufs.is_some());
+    }
+
+    #[test]
+    fn source_filter_chain_reports_ungated_sliding_momentary_loudness() {
+        let mut cfg = SourceFilterChainConfig::default();
+        cfg.loudness_enabled = true;
+        cfg.loudness_bypass = true;
+        cfg.loudness_response_ms = 0.0;
+        let mut state = SourceFilterChainState::default();
+
+        // A 1 kHz stereo tone at 3 PCM16 codes (~ -81 LUFS) sits well below
+        // the -70 LUFS integrated gate and must still read on the ungated
+        // EBU Tech 3341 momentary meter.
+        let quiet_amp = 3.0 / 32768.0;
+        let _ = apply_source_filter_chain(
+            loudness_tone_chunk(0, 19_200, quiet_amp),
+            &cfg,
+            &mut state,
+            None,
+        )
+        .unwrap();
+        let quiet_in = state
+            .loudness_reading
+            .input_lufs
+            .expect("sub--70 LUFS stereo tone must report on momentary meter");
+        assert!(
+            quiet_in < -70.0 && quiet_in.is_finite(),
+            "expected finite sub--70 LUFS reading, got {quiet_in}"
+        );
+        assert_eq!(state.loudness_reading.output_lufs, Some(quiet_in));
+
+        // Feeding 100 ms (quarter of the 400 ms window) of a louder tone must
+        // move the sliding momentary reading immediately.
+        let _ = apply_source_filter_chain(
+            loudness_tone_chunk(19_200, 4_800, 0.05),
+            &cfg,
+            &mut state,
+            None,
+        )
+        .unwrap();
+        let after_hop = state
+            .loudness_reading
+            .input_lufs
+            .expect("sliding reading after 100 ms hop");
+        assert!(
+            after_hop > quiet_in + 30.0,
+            "100 ms louder hop must immediately raise sliding momentary loudness: before={quiet_in}, after={after_hop}"
+        );
     }
 
     #[test]

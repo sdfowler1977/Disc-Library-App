@@ -1200,8 +1200,98 @@ fn interleave(channels: Vec<Vec<f64>>, count: usize) -> Vec<f64> {
 // Live capture loudness filter (capture-live-loudness)
 // ---------------------------------------------------------------------------
 
-/// One momentary loudness block, in milliseconds (ITU-R BS.1770-6).
-const LIVE_MOMENTARY_BLOCK_MS: f64 = 400.0;
+/// One momentary loudness window, in milliseconds (EBU Tech 3341 §2.2 and
+/// ITU-R BS.1770-6 Annex 1 specify a 400 ms rectangular window).
+const LIVE_MOMENTARY_WINDOW_MS: f64 = 400.0;
+
+/// Fixed-length sliding window sum using two stacks. Every frame energy is
+/// added at most twice and never subtracted, preventing floating-point
+/// cancellation drift when loud audio is followed by digital silence.
+struct SlidingSum {
+    capacity: usize,
+    front: Vec<f64>,
+    back: Vec<f64>,
+    back_sum: f64,
+}
+
+impl SlidingSum {
+    fn new(capacity: usize) -> Self {
+        Self {
+            capacity,
+            front: Vec::with_capacity(capacity),
+            back: Vec::with_capacity(capacity),
+            back_sum: 0.0,
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.front.len() + self.back.len()
+    }
+
+    fn is_full(&self) -> bool {
+        self.len() == self.capacity
+    }
+
+    fn sum(&self) -> f64 {
+        self.front.last().copied().unwrap_or(0.0) + self.back_sum
+    }
+
+    fn push(&mut self, value: f64) {
+        if self.len() == self.capacity {
+            if self.front.is_empty() {
+                let mut acc = 0.0;
+                while let Some(v) = self.back.pop() {
+                    acc += v;
+                    self.front.push(acc);
+                }
+                self.back_sum = 0.0;
+            }
+            self.front.pop();
+        }
+        self.back.push(value);
+        self.back_sum += value;
+    }
+}
+
+/// Fixed-length sliding window maximum using two stacks. Peak magnitudes are
+/// nonnegative, so an empty half contributes zero.
+struct SlidingMax {
+    capacity: usize,
+    front: Vec<f64>,
+    back: Vec<f64>,
+    back_max: f64,
+}
+
+impl SlidingMax {
+    fn new(capacity: usize) -> Self {
+        Self {
+            capacity,
+            front: Vec::with_capacity(capacity),
+            back: Vec::with_capacity(capacity),
+            back_max: 0.0,
+        }
+    }
+
+    fn max(&self) -> f64 {
+        self.front.last().copied().unwrap_or(0.0).max(self.back_max)
+    }
+
+    fn push(&mut self, value: f64) {
+        if self.front.len() + self.back.len() == self.capacity {
+            if self.front.is_empty() {
+                let mut acc = 0.0f64;
+                while let Some(v) = self.back.pop() {
+                    acc = acc.max(v);
+                    self.front.push(acc);
+                }
+                self.back_max = 0.0;
+            }
+            self.front.pop();
+        }
+        self.back.push(value);
+        self.back_max = self.back_max.max(value);
+    }
+}
 
 /// The render metadata a caller supplies for object-based audio that has
 /// already been rendered to PCM.
@@ -1237,7 +1327,7 @@ impl Default for LiveLoudnessSettings {
         Self {
             target_lufs: -23.0,
             ceiling_dbtp: -1.0,
-            response_ms: LIVE_MOMENTARY_BLOCK_MS,
+            response_ms: LIVE_MOMENTARY_WINDOW_MS,
             bypass: false,
             channel_positions: None,
             render_context: None,
@@ -1245,41 +1335,43 @@ impl Default for LiveLoudnessSettings {
     }
 }
 
-/// The input and output loudness readings one processed block produced. The
-/// meters read these. `None` means the block carried no gated programme -
-/// digital silence - so no level is reported rather than a fabricated one.
+/// The input and output momentary loudness readings over the latest sliding
+/// 400 ms window (EBU Tech 3341 §2.2). Momentary loudness is ungated; `None`
+/// means fewer than 400 ms have arrived or the window is digital silence
+/// (zero energy, which has no finite logarithm).
 #[derive(Clone, Debug, Default, PartialEq, serde::Serialize)]
 pub struct LiveLoudnessReading {
     pub target_lufs: f64,
     pub bypass: bool,
-    /// The momentary loudness of the input block, in LUFS.
+    /// The ungated sliding 400 ms momentary loudness of the input, in LUFS.
     pub input_lufs: Option<f64>,
-    /// The momentary loudness of the output block, in LUFS.
+    /// The ungated sliding 400 ms momentary loudness of the output, in LUFS.
     pub output_lufs: Option<f64>,
-    /// The oversampled true peak of the input block, in dBTP.
+    /// The oversampled true peak of the latest 400 ms input window, in dBTP.
     pub input_peak_dbtp: Option<f64>,
-    /// The oversampled true peak of the output block, in dBTP.
+    /// The oversampled true peak of the latest 400 ms output window, in dBTP.
     pub output_peak_dbtp: Option<f64>,
     /// The object-audio render context supplied for the measured PCM, when
     /// the programme was rendered from object-based audio.
     pub render_context: Option<LiveLoudnessRenderContext>,
 }
 
-/// A block-wise loudness normalizer for live captured audio.
+/// A streaming loudness normalizer and momentary meter for live captured audio.
 ///
-/// The live sibling of [`NormalizationSettings`]: it carries the same
-/// K-weighted measurement, the same absolute gate, and the same true-peak
-/// ceiling idea, but it runs block by block over a live soundtrack instead of
-/// over a finished one. It never adds, drops, or resamples a sample, so the
-/// picture and the sound stay in step; it keeps the channel layout it is
-/// handed; and a silent block holds the last gain instead of chasing a level
-/// that is not there, so silence never produces a non-finite sample.
+/// The live sibling of [`NormalizationSettings`]: it uses the same K-weighting
+/// and true-peak ceiling, reports ungated sliding 400 ms momentary loudness per
+/// EBU Tech 3341 §2.2, and applies the BS.1770-6 Annex 1 −70 LUFS absolute gate
+/// only to gain targeting so digital silence or sub-gate noise holds the last
+/// gain rather than chasing a level that is not there. It never adds, drops, or
+/// resamples a sample, so the picture and the sound stay in step; it keeps the
+/// channel layout it is handed; and partial PCM frames are refused with a
+/// scoped error before mutating state.
 ///
 /// The samples live in the filter chain's domain: interleaved `f64` values at
 /// the i16 scale (plus or minus 32768), the same domain the per-source filter
 /// chain works in. [`LiveLoudnessNormalizer::process`] rewrites the buffer in
-/// place and returns the readings the block produced, for the input and output
-/// meters.
+/// place and returns the latest sliding 400 ms readings for the input and
+/// output meters.
 pub struct LiveLoudnessNormalizer {
     settings: LiveLoudnessSettings,
     sample_rate: u32,
@@ -1289,16 +1381,17 @@ pub struct LiveLoudnessNormalizer {
     kw_out: Vec<KWeighting>,
     /// Per-channel measurement weights (ITU-R BS.1770-6 Annexes 1 and 3).
     weights: Vec<f64>,
-    /// The length of one momentary block, in frames.
-    block_frames: usize,
-    /// Frames accumulated in the current block.
-    block_count: usize,
-    /// The weighted mean-square accumulators of the input and output passes.
-    in_sq: f64,
-    out_sq: f64,
-    /// The largest oversampled peak seen in the current block, per pass.
-    in_peak: f64,
-    out_peak: f64,
+    /// The length of one sliding momentary window, in frames.
+    window_frames: usize,
+    /// Sliding 400 ms weighted mean-square windows of the input and output passes.
+    in_sq_window: SlidingSum,
+    out_sq_window: SlidingSum,
+    /// Sliding 400 ms oversampled true-peak windows of the input and output passes.
+    in_peak_window: SlidingMax,
+    out_peak_window: SlidingMax,
+    /// Reusable per-chunk scratch for per-frame peak magnitudes.
+    frame_in_peaks: Vec<f64>,
+    frame_out_peaks: Vec<f64>,
     // Each pass retains the FIR footprint across capture callbacks.
     prev_in: Vec<Vec<f64>>,
     prev_out: Vec<Vec<f64>>,
@@ -1321,12 +1414,13 @@ impl LiveLoudnessNormalizer {
             kw_in: Vec::new(),
             kw_out: Vec::new(),
             weights: Vec::new(),
-            block_frames: 0,
-            block_count: 0,
-            in_sq: 0.0,
-            out_sq: 0.0,
-            in_peak: 0.0,
-            out_peak: 0.0,
+            window_frames: 0,
+            in_sq_window: SlidingSum::new(0),
+            out_sq_window: SlidingSum::new(0),
+            in_peak_window: SlidingMax::new(0),
+            out_peak_window: SlidingMax::new(0),
+            frame_in_peaks: Vec::new(),
+            frame_out_peaks: Vec::new(),
             prev_in: Vec::new(),
             prev_out: Vec::new(),
             phases: interpolation_phases(),
@@ -1343,8 +1437,8 @@ impl LiveLoudnessNormalizer {
         &self.settings
     }
 
-    /// Replace the settings. Target changes take effect at the next block
-    /// boundary; a channel-weight change reinitializes measurement state.
+    /// Replace the settings. Target changes take effect on subsequent frames;
+    /// a channel-weight change reinitializes measurement state.
     pub fn set_settings(&mut self, settings: LiveLoudnessSettings) -> R<()> {
         let previous = std::mem::replace(&mut self.settings, settings);
         if self.channels > 0 && self.sample_rate > 0 {
@@ -1356,7 +1450,7 @@ impl LiveLoudnessNormalizer {
         Ok(())
     }
 
-    /// The readings the last completed block produced.
+    /// The readings the latest sliding 400 ms window produced.
     pub fn readings(&self) -> LiveLoudnessReading {
         self.last_reading.clone()
     }
@@ -1391,15 +1485,17 @@ impl LiveLoudnessNormalizer {
         self.kw_in = (0..channels).map(|_| KWeighting::new(sample_rate)).collect();
         self.kw_out = (0..channels).map(|_| KWeighting::new(sample_rate)).collect();
         self.weights = weights;
-        // BS.1770-6 Annex 1 uses 400 ms. Count complete PCM frames,
-        // with one frame as the smallest nonempty processing unit.
-        self.block_frames = ((sample_rate as f64 * LIVE_MOMENTARY_BLOCK_MS / 1000.0) as usize)
-            .max(1);
-        self.block_count = 0;
-        self.in_sq = 0.0;
-        self.out_sq = 0.0;
-        self.in_peak = 0.0;
-        self.out_peak = 0.0;
+        // EBU Tech 3341 §2.2 and BS.1770-6 Annex 1 use a 400 ms rectangular
+        // window. Count complete PCM frames, with one frame as the smallest
+        // nonempty processing unit.
+        self.window_frames =
+            ((sample_rate as f64 * LIVE_MOMENTARY_WINDOW_MS / 1000.0).round() as usize).max(1);
+        self.in_sq_window = SlidingSum::new(self.window_frames);
+        self.out_sq_window = SlidingSum::new(self.window_frames);
+        self.in_peak_window = SlidingMax::new(self.window_frames);
+        self.out_peak_window = SlidingMax::new(self.window_frames);
+        self.frame_in_peaks.clear();
+        self.frame_out_peaks.clear();
         self.prev_in = vec![vec![0.0; OVERSAMPLE_WIDTH - 1]; channels];
         self.prev_out = self.prev_in.clone();
         self.gain = 1.0;
@@ -1408,12 +1504,13 @@ impl LiveLoudnessNormalizer {
         Ok(())
     }
 
-    /// Process one block of live audio, in place, and report the readings.
+    /// Process one buffer of live audio, in place, and report the latest
+    /// sliding 400 ms momentary readings.
     ///
-    /// `samples` is the interleaved block at the i16 scale (plus or minus
-    /// 32768); `channels` and `sample_rate` describe it. The block keeps its
-    /// length and its channel layout, so a stream that runs through this
-    /// filter stays in step with its picture.
+    /// `samples` is interleaved PCM at the i16 scale (plus or minus 32768);
+    /// `channels` and `sample_rate` describe it. A buffer whose length is not
+    /// an exact multiple of `channels` is refused with a scoped error without
+    /// mutating `samples` or filter state.
     pub fn process(
         &mut self,
         samples: &mut [f64],
@@ -1422,6 +1519,12 @@ impl LiveLoudnessNormalizer {
     ) -> R<LiveLoudnessReading> {
         if channels == 0 || sample_rate == 0 {
             return Err("live loudness needs a positive channel count and sample rate".into());
+        }
+        if samples.len() % channels != 0 {
+            return Err(format!(
+                "live loudness received {} samples, which do not form whole frames of {channels} channels",
+                samples.len()
+            ));
         }
         if samples.is_empty() {
             return Ok(self.last_reading.clone());
@@ -1434,20 +1537,43 @@ impl LiveLoudnessNormalizer {
         let alpha = if tau > 0.0 { -(-1.0 / tau).exp_m1() } else { 1.0 };
         let ceiling = 10f64.powf(self.settings.ceiling_dbtp / 20.0) * LIMITER_GUARD;
         let mut remaining = samples;
-        while remaining.len() >= channels {
-            // A 400 ms window counts frames, regardless of channel count.
-            let frames = (remaining.len() / channels).min(self.block_frames - self.block_count);
+        while !remaining.is_empty() {
+            // Split large buffers at the 400 ms momentary window boundary (and
+            // finish filling the initial 400 ms window first) so true-peak
+            // limiting stays local to at most one 400 ms window.
+            let chunk_cap = if !self.in_sq_window.is_full() {
+                self.window_frames - self.in_sq_window.len()
+            } else {
+                self.window_frames
+            };
+            let frames = (remaining.len() / channels).min(chunk_cap);
             let (block, rest) = remaining.split_at_mut(frames * channels);
             remaining = rest;
             for frame in block.chunks_exact(channels) {
                 self.gain += (self.target_gain - self.gain) * alpha;
+                let mut frame_in_sq = 0.0;
                 for (ch, &sample) in frame.iter().enumerate() {
                     // Signed 16-bit PCM has 2^15 = 32768 negative full scale.
                     let x = sample / 32768.0;
                     let weighted = self.kw_in[ch].process(x);
-                    self.in_sq += self.weights[ch] * weighted * weighted;
+                    frame_in_sq += self.weights[ch] * weighted * weighted;
                     self.prev_in[ch].push(x);
                     self.prev_out[ch].push(if self.settings.bypass { x } else { x * self.gain });
+                }
+                self.in_sq_window.push(frame_in_sq);
+                if self.in_sq_window.is_full() {
+                    let mean_sq = self.in_sq_window.sum() / self.window_frames as f64;
+                    if mean_sq > 0.0 {
+                        let input_lufs = loudness_of(mean_sq);
+                        // Keep the BS.1770-6 Annex 1 -70 LUFS absolute gate on
+                        // gain targeting so silence or sub-gate noise holds the
+                        // last gain rather than amplifying noise or overflowing
+                        // linear gain, while momentary meter readings stay ungated.
+                        if input_lufs >= ABSOLUTE_GATE {
+                            self.target_gain =
+                                10f64.powf((self.settings.target_lufs - input_lufs) / 20.0);
+                        }
+                    }
                 }
             }
 
@@ -1458,7 +1584,10 @@ impl LiveLoudnessNormalizer {
             let mut scale = 1.0f64;
             let history = OVERSAMPLE_WIDTH - 1;
             let mut bypass_identical = self.settings.bypass;
-            let mut unscaled_out_peak = self.out_peak;
+            self.frame_in_peaks.clear();
+            self.frame_in_peaks.resize(frames, 0.0);
+            self.frame_out_peaks.clear();
+            self.frame_out_peaks.resize(frames, 0.0);
             for ch in 0..channels {
                 let input = &mut self.prev_in[ch];
                 let output = &mut self.prev_out[ch];
@@ -1473,12 +1602,12 @@ impl LiveLoudnessNormalizer {
                 for i in 0..limit_end {
                     if i < frames {
                         let in_s = input[i + history].abs();
-                        self.in_peak = self.in_peak.max(in_s);
+                        self.frame_in_peaks[i] = self.frame_in_peaks[i].max(in_s);
                         if ch_same {
-                            unscaled_out_peak = unscaled_out_peak.max(in_s);
+                            self.frame_out_peaks[i] = self.frame_out_peaks[i].max(in_s);
                         } else if !self.settings.bypass {
                             let out_s = output[i + history].abs();
-                            unscaled_out_peak = unscaled_out_peak.max(out_s);
+                            self.frame_out_peaks[i] = self.frame_out_peaks[i].max(out_s);
                             if out_s > ceiling {
                                 scale = scale.min(ceiling / out_s);
                             }
@@ -1488,9 +1617,9 @@ impl LiveLoudnessNormalizer {
                     for phase in &self.phases {
                         if i < frames {
                             let x_abs = live_dot_full(&input[i..i + OVERSAMPLE_WIDTH], phase).abs();
-                            self.in_peak = self.in_peak.max(x_abs);
+                            self.frame_in_peaks[i] = self.frame_in_peaks[i].max(x_abs);
                             if ch_same {
-                                unscaled_out_peak = unscaled_out_peak.max(x_abs);
+                                self.frame_out_peaks[i] = self.frame_out_peaks[i].max(x_abs);
                             }
                         }
                         if !self.settings.bypass {
@@ -1504,7 +1633,8 @@ impl LiveLoudnessNormalizer {
                                 )
                             };
                             if i < frames {
-                                unscaled_out_peak = unscaled_out_peak.max((past + new).abs());
+                                self.frame_out_peaks[i] =
+                                    self.frame_out_peaks[i].max((past + new).abs());
                             }
                             if (past + new * scale).abs() > ceiling && new != 0.0 {
                                 // Attenuation spans silence (0) to unity (1).
@@ -1527,63 +1657,67 @@ impl LiveLoudnessNormalizer {
             // Skip re-scanning oversampled output peaks when scale == 1.0 and
             // loop 1 already measured the exact unscaled output trajectory.
             let need_out_peak_rescan = scale != 1.0 || (self.settings.bypass && !bypass_identical);
-            if !need_out_peak_rescan {
-                self.out_peak = unscaled_out_peak;
-            }
             for i in 0..frames {
+                self.in_peak_window.push(self.frame_in_peaks[i]);
+                let mut frame_out_peak = if need_out_peak_rescan {
+                    0.0
+                } else {
+                    self.frame_out_peaks[i]
+                };
+                let mut frame_out_sq = 0.0;
                 for ch in 0..channels {
                     let output = &mut self.prev_out[ch];
                     let x = output[i + history] * scale;
                     output[i + history] = x;
                     if need_out_peak_rescan {
-                        self.out_peak = self.out_peak.max(x.abs());
+                        frame_out_peak = frame_out_peak.max(x.abs());
                         for phase in &self.phases {
                             let peak = live_dot_full(&output[i..i + OVERSAMPLE_WIDTH], phase).abs();
-                            self.out_peak = self.out_peak.max(peak);
+                            frame_out_peak = frame_out_peak.max(peak);
                         }
                     }
                     let weighted = self.kw_out[ch].process(x);
-                    self.out_sq += self.weights[ch] * weighted * weighted;
+                    frame_out_sq += self.weights[ch] * weighted * weighted;
                     block[i * channels + ch] = x * 32768.0;
                 }
+                self.out_peak_window.push(frame_out_peak);
+                self.out_sq_window.push(frame_out_sq);
             }
             for output in &mut self.prev_out {
                 output.drain(..frames);
             }
-            self.block_count += frames;
-            if self.block_count == self.block_frames {
-                self.close_block();
-            }
+            self.update_reading();
         }
         Ok(self.last_reading.clone())
     }
 
-    fn close_block(&mut self) {
-        let level = |power: f64| {
-            let lufs = loudness_of(power / self.block_count as f64);
-            (lufs >= ABSOLUTE_GATE).then_some(lufs)
-        };
-        let input_lufs = level(self.in_sq);
-        let output_lufs = level(self.out_sq);
-        // Follow the current programme. Keeping every past block would grow
-        // without bound and prevent adaptation after a loud-to-quiet cut.
-        if let Some(input) = input_lufs {
-            self.target_gain = 10f64.powf((self.settings.target_lufs - input) / 20.0);
+    fn update_reading(&mut self) {
+        if !self.in_sq_window.is_full() {
+            return;
         }
+        // EBU Tech 3341 §2.2: momentary loudness is an ungated sliding 400 ms
+        // window. Digital silence (zero energy) has no finite logarithm and
+        // reports None rather than -inf or a fabricated level.
+        let level = |power: f64| {
+            let mean_sq = power / self.window_frames as f64;
+            if mean_sq > 0.0 {
+                let lufs = loudness_of(mean_sq);
+                lufs.is_finite().then_some(lufs)
+            } else {
+                None
+            }
+        };
+        let in_peak = self.in_peak_window.max();
+        let out_peak = self.out_peak_window.max();
         self.last_reading = LiveLoudnessReading {
             target_lufs: self.settings.target_lufs,
             bypass: self.settings.bypass,
-            input_lufs,
-            output_lufs,
-            input_peak_dbtp: (self.in_peak > 0.0).then(|| decibels(self.in_peak)),
-            output_peak_dbtp: (self.out_peak > 0.0).then(|| decibels(self.out_peak)),
+            input_lufs: level(self.in_sq_window.sum()),
+            output_lufs: level(self.out_sq_window.sum()),
+            input_peak_dbtp: (in_peak > 0.0).then(|| decibels(in_peak)),
+            output_peak_dbtp: (out_peak > 0.0).then(|| decibels(out_peak)),
             render_context: self.settings.render_context.clone(),
         };
-        self.block_count = 0;
-        self.in_sq = 0.0;
-        self.out_sq = 0.0;
-        self.in_peak = 0.0;
-        self.out_peak = 0.0;
     }
 }
 
@@ -2936,5 +3070,158 @@ mod audio_loudness_tests {
             "stereo {stereo_input} must read 3.01 dB above mono {mono_input} (gap {gap}), \
              the BS.1770 channel sum, not the channel average"
         );
+    }
+
+    #[test]
+    fn live_loudness_momentary_is_ungated_sliding_window_while_integrated_stays_gated() {
+        // EBU Tech 3341 §2.2: momentary loudness is an ungated sliding 400 ms
+        // window, so a tone below the -70 LUFS BS.1770-6 integrated gate must
+        // still produce a finite momentary reading while integrated loudness
+        // remains gated to None.
+        let sample_rate = 48_000u32;
+        let window_frames = 19_200usize; // 400 ms at 48 kHz
+        let sub_gate_amp = 1e-4_f64; // ~ -83.7 LUFS at 1 kHz mono
+        let unit_signal = tone(window_frames * 2, sample_rate, 1000.0, sub_gate_amp);
+        let offline = measure_soundtrack(&unit_signal, 1, sample_rate).unwrap();
+        assert!(
+            offline.integrated.is_none(),
+            "BS.1770-6 integrated loudness must remain gated below -70 LUFS, got {:?}",
+            offline.integrated
+        );
+        let offline_momentary = offline
+            .max_momentary
+            .expect("offline momentary reading populated");
+        assert!(
+            offline_momentary < ABSOLUTE_GATE,
+            "sub-gate signal should measure below -70 LUFS, got {offline_momentary}"
+        );
+
+        let mut quiet_filter =
+            LiveLoudnessNormalizer::new(live_settings(-23.0, -1.0, 0.0, false), 1, sample_rate)
+                .unwrap();
+        let mut quiet_buf: Vec<f64> = unit_signal.iter().map(|v| v * 32768.0).collect();
+        let quiet_reading = quiet_filter
+            .process(&mut quiet_buf, 1, sample_rate)
+            .unwrap();
+        let sub_in = quiet_reading
+            .input_lufs
+            .expect("ungated momentary input must report sub--70 LUFS levels");
+        let sub_out = quiet_reading
+            .output_lufs
+            .expect("ungated momentary output must report sub--70 LUFS levels");
+        assert!(
+            sub_in < ABSOLUTE_GATE && sub_in.is_finite(),
+            "input momentary should be finite and below -70 LUFS, got {sub_in}"
+        );
+        assert!(
+            (sub_in - offline_momentary).abs() < 0.2,
+            "live momentary {sub_in} should match offline momentary {offline_momentary}"
+        );
+        assert!(
+            (sub_out - sub_in).abs() < 0.2,
+            "gain targeting keeps the -70 LUFS programme gate and holds unity on sub-gate noise: in={sub_in}, out={sub_out}"
+        );
+
+        // Sliding 400 ms window check: after 400 ms at amplitude 0.05, a 100 ms
+        // (1/4 window) step to amplitude 0.2 (+12.04 dB) must update the
+        // momentary reading immediately rather than waiting for a full 400 ms
+        // non-overlapping block boundary.
+        let mut slide =
+            LiveLoudnessNormalizer::new(live_settings(-23.0, -1.0, 0.0, true), 1, sample_rate)
+                .unwrap();
+        let make_chunk = |start_frame: usize, frames: usize, amp: f64| -> Vec<f64> {
+            (start_frame..start_frame + frames)
+                .map(|n| {
+                    let phase = 2.0 * PI * 1000.0 * n as f64 / sample_rate as f64;
+                    amp * phase.sin() * 32768.0
+                })
+                .collect()
+        };
+        let hop = 4_800usize; // 100 ms (EBU Tech 3341 §2.2 >= 10 Hz update rate)
+        let mut base = make_chunk(0, window_frames, 0.05);
+        let r0 = slide
+            .process(&mut base, 1, sample_rate)
+            .unwrap()
+            .input_lufs
+            .expect("initial 400 ms reading");
+
+        let mut step1 = make_chunk(window_frames, hop, 0.2);
+        let r1 = slide
+            .process(&mut step1, 1, sample_rate)
+            .unwrap()
+            .input_lufs
+            .expect("sliding reading after 100 ms hop");
+        // 300 ms at 0.05 + 100 ms at 0.2 -> energy ratio (3*0.05^2 + 0.2^2)/(4*0.05^2) = 4.75.
+        let expected_step1 = 10.0 * 4.75_f64.log10();
+        assert!(
+            ((r1 - r0) - expected_step1).abs() < 0.3,
+            "after 100 ms hop, sliding window delta {:.2} LU must match {expected_step1:.2} LU",
+            r1 - r0
+        );
+
+        let mut step2 = make_chunk(window_frames + hop, hop, 0.2);
+        let r2 = slide
+            .process(&mut step2, 1, sample_rate)
+            .unwrap()
+            .input_lufs
+            .expect("sliding reading after 200 ms");
+        // 200 ms at 0.05 + 200 ms at 0.2 -> energy ratio (2*0.05^2 + 2*0.2^2)/(4*0.05^2) = 8.5.
+        let expected_step2 = 10.0 * 8.5_f64.log10();
+        assert!(
+            ((r2 - r0) - expected_step2).abs() < 0.3,
+            "after 200 ms, sliding window delta {:.2} LU must match {expected_step2:.2} LU",
+            r2 - r0
+        );
+
+        let mut step3 = make_chunk(window_frames + 2 * hop, 2 * hop, 0.2);
+        let r3 = slide
+            .process(&mut step3, 1, sample_rate)
+            .unwrap()
+            .input_lufs
+            .expect("sliding reading after full 400 ms");
+        // Full 400 ms at 0.2 -> 4x amplitude = +12.041 dB.
+        let expected_full = 20.0 * 4.0_f64.log10();
+        assert!(
+            ((r3 - r0) - expected_full).abs() < 0.2,
+            "after 400 ms, sliding window delta {:.2} LU must match {expected_full:.2} LU",
+            r3 - r0
+        );
+    }
+
+    #[test]
+    fn live_loudness_rejects_partial_pcm_frames_without_mutating_state() {
+        let mut normalizer =
+            LiveLoudnessNormalizer::new(live_settings(-23.0, -1.0, 0.0, false), 2, 48_000).unwrap();
+        let before = run_live_blocks(&mut normalizer, 0.05, 2, 48_000, 1);
+        assert!(before.input_lufs.is_some());
+
+        let mut partial_three = vec![1000.0, 2000.0, 3000.0];
+        let original_three = partial_three.clone();
+        let err_three = normalizer
+            .process(&mut partial_three, 2, 48_000)
+            .expect_err("3 samples for 2 channels must be rejected");
+        assert!(err_three.contains("whole frames"), "{err_three}");
+        assert_eq!(
+            partial_three, original_three,
+            "rejected partial frame must leave caller buffer untouched"
+        );
+        assert_eq!(
+            normalizer.readings(),
+            before,
+            "rejected partial frame must leave previous valid reading untouched"
+        );
+
+        let mut partial_one = vec![500.0];
+        let original_one = partial_one.clone();
+        let err_one = normalizer
+            .process(&mut partial_one, 2, 48_000)
+            .expect_err("1 sample for 2 channels must be rejected");
+        assert!(err_one.contains("whole frames"), "{err_one}");
+        assert_eq!(partial_one, original_one);
+        assert_eq!(normalizer.readings(), before);
+
+        // Scoped failure isolation: a subsequent valid buffer continues normally.
+        let after = run_live_blocks(&mut normalizer, 0.05, 2, 48_000, 1);
+        assert!(after.output_lufs.is_some());
     }
 }

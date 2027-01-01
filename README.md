@@ -26,7 +26,7 @@ In the Studio audio mixer, select **LUFS** on an input row. Enable the
 filter, choose the target in LUFS, the ceiling in dBTP and the gain response
 in milliseconds, then select **Back** to see the input and output levels.
 **Bypass** leaves the audio unchanged and keeps both meters running. A dash
-means the first 400 ms window is incomplete or the signal is below the gate.
+means the first 400 ms window is incomplete or the window is digital silence.
 
 For precise values, edit `audio.source_filters_json` in Settings or use the CLI.
 Read the current map before replacing it so you keep other source settings.
