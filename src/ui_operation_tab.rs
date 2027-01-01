@@ -5740,6 +5740,40 @@ fn vibrato_lines(response: &OperationValue) -> Vec<String> {
       lines
   }
 
+/// Read out an Interactive Sound System import: what the header claimed, what
+/// survived the trim and where the track landed.
+fn iss_import_lines(response: &OperationValue) -> Vec<String> {
+    let number = |value: &OperationValue, key: &str| value[key].as_u64().unwrap_or_default();
+    let mut lines = Vec::new();
+    for import in response["imports"].as_array().into_iter().flatten() {
+        let identifier = import["identifier"].as_str().unwrap_or("ISS");
+        let encoding = if identifier == "PCM_Sound" { "PCM" } else { "ADPCM" };
+        let source = import["source"].as_str().unwrap_or_default();
+        push_wrapped(&mut lines, format!(
+            "{}  ·  {}  ·  {} ch  ·  {} Hz  ·  block {}",
+            source, encoding, number(import, "channels"),
+            number(import, "sample_rate"), number(import, "block_size"),
+        ));
+        let trimmed = number(import, "trimmed_frames");
+        push_wrapped(&mut lines, format!(
+            "{} frames imported from {} decoded{}  ·  {} bytes  ·  {}",
+            number(import, "imported_frames"), number(import, "decoded_frames"),
+            if trimmed > 0 { format!(" ({trimmed} trimmed)") } else { String::new() },
+            number(import, "bytes"), import["format"].as_str().unwrap_or_default(),
+        ));
+        if let Some(output) = import["output"].as_str() {
+            push_wrapped(&mut lines, format!("Saved to {output}"));
+        }
+    }
+    push_wrapped(&mut lines, format!(
+        "{}  ·  {} frames  ·  {} of {} workers  ·  {}",
+        number(response, "count"), number(response, "imported_frames"),
+        number(response, "workers_used"), number(response, "workers"),
+        response["resource_mode"].as_str().unwrap_or_default(),
+    ));
+    lines
+}
+
 fn stereo_filename(path: &str) -> &str {
     std::path::Path::new(path).file_name().and_then(|name| name.to_str()).unwrap_or(path)
 }
@@ -12013,6 +12047,9 @@ fn operation_result_lines(
         if kind == "audio_vibrato" {
             return Some((vibrato_lines(resp), ""));
         }
+        if kind == "iss_audio_import" {
+            return Some((iss_import_lines(resp), "Details"));
+        }
         if kind == "audio_stereo_widening" {
             return Some((stereo_readout(resp), "Page"));
         }
@@ -12502,6 +12539,7 @@ fn operation_result_lines(
                 | "audio_stereo_widening"
                 | "audio_tremolo"
                 | "audio_vibrato"
+                | "iss_audio_import"
                 | "surround_upmix"
                 | "live_voice_chain"
                 | "spectral_audio_editor"
@@ -14597,7 +14635,7 @@ impl OperationPanel {
         } else {
             self.dynamic_editing.clone()
         };
-        if (matches!(self.kind, "per_app_audio" | "target_quality_encoding" | "audio_tremolo" | "audio_phaser" | "audio_vibrato" | "generation_loss_detection" | "audio_stereo_widening") && editing == "output")
+        if (matches!(self.kind, "per_app_audio" | "target_quality_encoding" | "audio_tremolo" | "audio_phaser" | "audio_vibrato" | "generation_loss_detection" | "audio_stereo_widening" | "iss_audio_import") && editing == "output")
             || (self.kind == "combing_detection" && matches!(editing.as_str(), "output" | "report")) {
             // Overwrite consent is specific to the path on screen.
             self.fields.remove("overwrite");
@@ -16882,6 +16920,11 @@ impl App {
                 self.operation.bitrate.clear();
                 self.operation.output.clear();
                 crate::engine_cli::vibrato_panel_defaults()?
+            } else if value == "iss_audio_import" {
+                self.operation.workers.clear();
+                self.operation.bitrate.clear();
+                self.operation.output.clear();
+                crate::engine_cli::iss_panel_defaults()?
             } else if matches!(value, "time_remap" | "spherical_video" | "teletext_subtitles") {
                 crate::engine_cli::operation_input(value, "{}", true)?
             } else {
@@ -18592,7 +18635,7 @@ impl App {
                 self.operation.fields.remove("confirm_clear");
                 self.operation.job_page = 0;
             }
-            if matches!(name.as_str(), "per_app_audio" | "target_quality_encoding" | "audio_phaser" | "audio_tremolo" | "combing_detection" | "silence_splitting" | "audio_vibrato" | "generation_loss_detection" | "audio_stereo_widening") {
+            if matches!(name.as_str(), "per_app_audio" | "target_quality_encoding" | "audio_phaser" | "audio_tremolo" | "combing_detection" | "silence_splitting" | "audio_vibrato" | "generation_loss_detection" | "audio_stereo_widening" | "iss_audio_import") {
                 // A retry must never silently replace a completed recording.
                 self.operation.fields.remove("overwrite");
             }
@@ -19135,7 +19178,7 @@ impl App {
         let path_field = widget_list(self.operation.kind, "fields")
             .iter()
             .any(|spec| *spec == format!("{key}:path"));
-        let browse = path_field && (key != "output" || matches!(self.operation.kind, "photo_slideshow" | "video_stabilizer" | "target_quality_encoding" | "audio_phaser" | "audio_tremolo" | "combing_detection" | "silence_splitting" | "audio_vibrato" | "generation_loss_detection" | "audio_stereo_widening")
+        let browse = path_field && (key != "output" || matches!(self.operation.kind, "photo_slideshow" | "video_stabilizer" | "target_quality_encoding" | "audio_phaser" | "audio_tremolo" | "combing_detection" | "silence_splitting" | "audio_vibrato" | "generation_loss_detection" | "audio_stereo_widening" | "iss_audio_import")
             || (self.operation.kind == "library_export" && self.operation.action != "embed_art"));
         let rate_presets = self.operation.kind == "premiere_ingest" && key == "frame_rate";
         let entry_width = if browse || rate_presets {
@@ -21143,6 +21186,13 @@ impl App {
                     format!("{caption}   ·   {}", if enabled { "On" } else { "Off" })
                 } else if self.operation.kind == "audio_phaser" && key == "overwrite" {
                     format!("Replace existing file  ·  {}", if enabled { "On" } else { "Off" })
+                } else if self.operation.kind == "iss_audio_import" {
+                    let caption = if key == "overwrite" {
+                        "Replace existing file"
+                    } else {
+                        "Trim to header length"
+                    };
+                    format!("{caption}  ·  {}", if enabled { "On" } else { "Off" })
                 } else if self.operation.kind == "audio_tremolo" {
                     format!("Replace existing file  ·  {}", if enabled { "On" } else { "Off" })
                 } else if self.operation.kind == "combing_detection" && key == "overwrite" {
@@ -21275,6 +21325,11 @@ impl App {
                         ("audio_vibrato", "waveform") => "Pitch waveform".into(),
                         ("audio_vibrato", "resource_mode") => "Resource mode".into(),
                         ("audio_vibrato", "format") => "Output format".into(),
+                        ("iss_audio_import", "resource_mode") => "Resource mode".into(),
+                        ("iss_audio_import", "format") => "Output format".into(),
+                        ("iss_audio_import", "trim_to_declared") => "Trim to header length".into(),
+                        ("iss_audio_import", "start_frame") => "First frame".into(),
+                        ("iss_audio_import", "end_frame") => "Last frame + 1".into(),
                         ("surround_upmix", "layout") => "Target layout".into(),
                         ("surround_upmix", "mode") => "Upmix mode".into(),
                         ("surround_upmix", "center_extract") => "Centre extraction".into(),
@@ -21414,7 +21469,7 @@ impl App {
                             "surround_7_1" => "7.1 Surround".to_owned(),
                             other => other.replace('_', " "),
                         }
-                    } else if matches!(self.operation.kind, "live_voice_chain" | "audio_tremolo" | "audio_vibrato") && key == "format" {
+                    } else if matches!(self.operation.kind, "live_voice_chain" | "audio_tremolo" | "audio_vibrato" | "iss_audio_import") && key == "format" {
                         if current.is_empty() || current == "auto" {
                             "From output file".to_owned()
                         } else {
@@ -22052,7 +22107,7 @@ impl App {
         } else if fields.len() > per_page {
             let pages = fields.len().div_ceil(per_page);
             let numbered = matches!(self.operation.kind,
-                "target_quality_encoding" | "audio_fingerprint" | "teletext_subtitles" | "combing_detection" | "audio_tremolo" | "audio_phaser" | "dpx_sequence_export" | "audio_vibrato" | "generation_loss_detection" | "audio_stereo_widening");
+                "target_quality_encoding" | "audio_fingerprint" | "teletext_subtitles" | "combing_detection" | "audio_tremolo" | "audio_phaser" | "dpx_sequence_export" | "audio_vibrato" | "generation_loss_detection" | "audio_stereo_widening" | "iss_audio_import");
             if numbered {
                 c.txt(x + width - 307, top - 33, 125,
                     &format!("Fields {} of {pages}", self.operation.field_page + 1),

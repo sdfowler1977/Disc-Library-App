@@ -10592,6 +10592,11 @@ fn operation_tool_audio_vibrato(entry: &mut V) {
 }
 
 #[inline(never)]
+fn operation_tool_iss_audio_import(entry: &mut V) {
+    entry["inputSchema"] = crate::iss_audio::schema();
+}
+
+#[inline(never)]
 fn operation_tool_audio_stereo_widening(entry: &mut V) {
     entry["inputSchema"] = crate::stereo_media::schema();
 }
@@ -12505,6 +12510,7 @@ fn operation_tool_capture_performance(entry: &mut V) {
 static OPERATION_TOOL_SCHEMAS: &[(&str, fn(&mut V))] = &[
     ("capture_performance", operation_tool_capture_performance),
     ("audio_vibrato", operation_tool_audio_vibrato),
+    (crate::iss_audio::OPERATION, operation_tool_iss_audio_import),
     ("autopilot", operation_tool_autopilot),
     ("network_delivery", operation_tool_network_delivery),
     ("memory_budget", operation_tool_memory_budget),
@@ -12733,6 +12739,11 @@ impl App for Desktop {
             crate::engine_cli::sync_memory_budget_settings()?;
             let merged = crate::engine_cli::operation_fields(k, x, false)?;
             return crate::vibrato::operation(&merged, Some(cancel));
+        }
+        if k == crate::iss_audio::OPERATION {
+            crate::engine_cli::sync_memory_budget_settings()?;
+            let merged = crate::engine_cli::operation_fields(k, x, false)?;
+            return crate::iss_audio::operation(&merged, cancel);
         }
         if k == "watch_folder_auto_convert" {
             let merged = crate::engine_cli::operation_fields(k, x, false)?;

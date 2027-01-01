@@ -6768,6 +6768,30 @@ pub fn validate_descriptor_value(
             }
         }
     }
+    if descriptor.key == "iss_audio_import" {
+        let fields: serde_json::Map<String, Value> =
+            serde_json::from_str(value.as_text().ok_or("Expected ISS import preferences")?)
+                .map_err(|e| format!("Invalid ISS import preferences: {e}"))?;
+        for (key, v) in fields {
+            let valid = match key.as_str() {
+                "start_frame" | "end_frame" | "workers" => {
+                    v.as_u64().is_some_and(|x| usize::try_from(x).is_ok())
+                }
+                "bitrate_kbps" => v.as_u64().is_some_and(|x| u32::try_from(x).is_ok()),
+                "trim_to_declared" => v.as_bool().is_some(),
+                "format" => v
+                    .as_str()
+                    .is_some_and(|s| disc_library::audio_codecs::FORMAT_CHOICES.contains(&s)),
+                "resource_mode" => {
+                    matches!(v.as_str(), Some("auto" | "standard" | "performance" | "yolo"))
+                }
+                _ => return Err(format!("Cannot save {key} as an ISS import preference")),
+            };
+            if !valid {
+                return Err(format!("Invalid ISS import preference {key}"));
+            }
+        }
+    }
     if descriptor.key == "video.transition_color" {
         let hex = value.as_text().unwrap_or_default();
         let hex = hex.strip_prefix('#').unwrap_or(hex);
@@ -7465,6 +7489,11 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         "audio_vibrato",
         "Vibrato for audio files and video soundtracks. Set waveform (sine, triangle or smoothed_square), rate_hz, depth_cents, phase_deg, fade_in_ms, stereo_offset_deg, mix (0 dry to 1 wet) and square_smoothing. Supply source and output. Track 0 processes all tracks in file order. The result reports compensated latency per track.",
         r#"{"waveform":"sine","rate_hz":5,"depth_cents":35,"phase_deg":0,"fade_in_ms":0,"stereo_offset_deg":0,"mix":1,"square_smoothing":0.1,"track":0,"format":"auto","bitrate_kbps":0,"buffer_frames":0,"workers":0,"resource_mode":"auto","overwrite":false}"#,
+    ),
+    (
+        "iss_audio_import",
+        "In-house import and decode of FunCom Interactive Sound System (.iss) streams, whose textual header names either adaptive differential pulse-code modulation packets or raw pulse-code modulation. Blocks decode independently across worker threads, the declared stream length trims the constant-padding tails the adaptive decoders append, and the samples reach the library through the ordinary audio writers with no resampling, gain or dithering. Point source at one stream or at a folder of them, choose the destination file or folder, and let the destination extension select the format (source, output, format, bitrate_kbps, start_frame, end_frame, trim_to_declared, workers, resource_mode, overwrite)",
+        r#"{"format":"auto","bitrate_kbps":0,"start_frame":0,"end_frame":0,"trim_to_declared":true,"workers":0,"resource_mode":"auto","overwrite":false}"#,
     ),
     (
         "audio_reverb",

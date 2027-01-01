@@ -4,7 +4,7 @@
   "id": "widget.disc-library.operations",
   "surface_identity": "page.disc-library.operations",
   "title": "Operations",
-  "content_digest": "sha256:e722a8a14447448342e676dacb60bfb7cda4a7567edeb36f586b343dcc2f846d",
+  "content_digest": "sha256:2e51295cfe92b0181562ea7ba2aceff2fd41fb9393e981d423ac5df88e0cf396",
   "controls": {
     "teletext_subtitles": {
       "label": "Teletext subtitles",
@@ -1909,6 +1909,22 @@
         "format:choice:auto|wav|wave|flac|alac|m4a|m4b|mp3|mp2|aac|ac3|aif|aiff|aifc|ogg|oga|opus|mp4|m4v|mkv|mka|mov",
         "bitrate_kbps:uint",
         "buffer_frames:uint",
+        "workers:uint",
+        "resource_mode:choice:auto|standard|performance|yolo",
+        "overwrite:bool"
+      ]
+    },
+    "iss_audio_import": {
+      "label": "ISS audio import",
+      "description": "Import a FunCom Interactive Sound System (.iss) stream, or a folder of them, into the library. The header names either adaptive differential pulse-code modulation or raw pulse-code modulation; both decode without resampling, gain or dithering.",
+      "fields": [
+        "source:path",
+        "output:path",
+        "format:choice:auto|wav|wave|flac|alac|m4a|m4b|mp3|mp2|aac|ac3|aif|aiff|aifc|ogg|oga|opus|mp4|m4v|mkv|mka|mov",
+        "bitrate_kbps:uint",
+        "start_frame:uint",
+        "end_frame:uint",
+        "trim_to_declared:bool",
         "workers:uint",
         "resource_mode:choice:auto|standard|performance|yolo",
         "overwrite:bool"

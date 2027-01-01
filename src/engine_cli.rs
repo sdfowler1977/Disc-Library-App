@@ -7779,6 +7779,9 @@ pub fn operation_arguments(name: &str, args: &[String]) -> R<String> {
     if name == "audio_vibrato" {
         return crate::vibrato::arguments(args);
     }
+    if name == crate::iss_audio::OPERATION {
+        return crate::iss_audio::arguments(args);
+    }
     if name == "photo_slideshow" {
         return match args {
             [body] if body.trim_start().starts_with('{') => Ok(body.clone()),
@@ -8511,6 +8514,9 @@ fn operation_defaults_inner(
     if name == "audio_vibrato" {
         crate::settings_registry::vibrato_config(&values, true)?;
     }
+    if name == crate::iss_audio::OPERATION {
+        crate::iss_audio::validate_saved_preferences(&values)?;
+    }
     if name == "audio_reverb" {
         crate::audio_reverb::validate_defaults(&values)?;
     }
@@ -9195,6 +9201,11 @@ pub fn operation_cancellable(
             let x = operation_input(name, input, false)?;
             crate::vibrato::operation(&x, Some(cancel))
         }
+        "iss_audio_import" => {
+            sync_memory_budget_settings()?;
+            let x = operation_input(name, input, false)?;
+            crate::iss_audio::operation(&x, cancel)
+        }
         "target_quality_encoding" => {
             sync_memory_budget_settings()?;
             let x = operation_input(name, input, false)?;
@@ -9426,6 +9437,10 @@ pub(crate) fn silence_panel_defaults() -> R<Value> {
 
 pub(crate) fn vibrato_panel_defaults() -> R<Value> {
     merged_operation_fields("audio_vibrato", &json!({}), true, true)
+}
+
+pub(crate) fn iss_panel_defaults() -> R<Value> {
+    merged_operation_fields(crate::iss_audio::OPERATION, &json!({}), true, true)
 }
 
 pub(crate) fn gui_target_quality(
@@ -9852,6 +9867,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
         && !matches!(
             name,
             "library_export" | "library_search" | "live_voice_chain" | "audio_vibrato" | "audio_phaser" | "audio_stereo_widening"
+                | "iss_audio_import"
                 | "audio_tremolo"
                 | "media_version_grouping"
                 | "bloom_effect"
