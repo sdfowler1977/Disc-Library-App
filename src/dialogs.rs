@@ -53,7 +53,7 @@ impl App {
             match self.page {
                 Page::Details => "Movie details",
                 Page::Preview if self.playlist_active => "Playlist",
-                Page::Preview => "Video preview",
+                Page::Preview => "Media preview",
                 Page::Quality => "Video quality",
                 _ => "Connections",
             },
@@ -295,7 +295,7 @@ impl App {
             self.preview_view.message = if self.playlist_active && self.playlist_item.is_none() {
                 "Playlist finished".into()
             } else if self.prev_error.is_empty() {
-                "Opening video…".into()
+                "Opening media…".into()
             } else {
                 self.prev_error.clone()
             };
@@ -320,7 +320,14 @@ impl App {
             };
             let regions = self.preview_view.draw(c, before_slice, after_slice);
             if self.operation.previewing && self.operation.subtitle_visible {
-                self.draw_subtitle_overlay(c, x, t + 444, target_ms.max(0) as u64);
+                self.draw_subtitle_overlay(
+                    c,
+                    self.preview_view.viewport.area,
+                    t + 18,
+                    target_ms.max(0) as u64,
+                );
+            } else {
+                self.operation.subtitle_pages = 0;
             }
             for (control, rect) in regions {
                 let key = match control {
@@ -329,6 +336,8 @@ impl App {
                     crate::preview_viewport::Control::Compare => "pv:compare",
                     crate::preview_viewport::Control::Scrub => "pv:scrub",
                     crate::preview_viewport::Control::Split => "pv:split",
+                    crate::preview_viewport::Control::MarkA => "pv:mark_a",
+                    crate::preview_viewport::Control::MarkB => "pv:mark_b",
                 };
                 self.hit(c, rect.x, rect.y, rect.w, rect.h, key);
             }
@@ -337,14 +346,9 @@ impl App {
                 t + 516,
                 260,
                 &format!(
-                    "{:.1} s  ·  Frame {}  ·  Audio {:.1} dBFS",
-                    self.ms as f32 / 1000.,
+                    "{:.3} s · Frame {}",
+                    self.ms as f64 / 1000.,
                     self.preview_view.transport.position.frame,
-                    media::PreviewAudio::db(
-                        self.preview_audio
-                            .peak
-                            .load(std::sync::atomic::Ordering::Relaxed)
-                    )
                 ),
                 13,
                 false,
@@ -374,7 +378,7 @@ impl App {
                 t + 538,
                 260,
                 &format!(
-                    "Frames {}  ·  Dropped {}  ·  {}",
+                    "{} frames · {} dropped · {}",
                     stats.published,
                     stats.dropped,
                     self.viewport.tone().label()
@@ -386,6 +390,7 @@ impl App {
             if self.playlist_active {
                 c.txt(x, t + 46, 400, &display, 12, false, MUTED);
             } else {
+                c.txt(x, t + 564, 260, &self.preview_audio.label(), 13, false, SOFT);
                 c.txt(x + 274, t + 564, 366, &display, 12, false, MUTED);
             }
             self.btn(
@@ -757,6 +762,7 @@ impl App {
                 }
             }
             self.flush_watch();
+            self.preview_audio = Default::default();
             self.viewing = None;
         }
         self.stream = None;
@@ -4136,15 +4142,43 @@ impl App {
             }
             "recovery" => self.open(self.jobs[ii].recovery_folder())?,
             "preview" => self.preview(),
-            "pv:subtitles" => self.operation.subtitle_visible = !self.operation.subtitle_visible,
+            "pv:subtitles" => {
+                self.operation.subtitle_visible = !self.operation.subtitle_visible;
+                self.operation.subtitle_page = None;
+            }
+            "pv:sub_prev" => {
+                if self.operation.subtitle_pages > 1 {
+                    let current = self.operation.subtitle_page.unwrap_or(0);
+                    self.operation.subtitle_page = Some(current.saturating_sub(1));
+                }
+            }
+            "pv:sub_next" => {
+                if self.operation.subtitle_pages > 1 {
+                    let current = self.operation.subtitle_page.unwrap_or(0);
+                    self.operation.subtitle_page =
+                        Some((current + 1).min(self.operation.subtitle_pages - 1));
+                }
+            }
             "pv:watched" => self.toggle_preview_watched()?,
             "pause" => {
                 self.paused = !self.paused;
                 if self.paused {
+                    self.preview_audio.pause();
+                    self.preview_seek = true;
                     self.preview_view.transport.pause();
                     self.flush_watch();
                 } else {
-                    self.preview_view.transport.play();
+                    let transport = &mut self.preview_view.transport;
+                    let previous = transport.position;
+                    let resumed = transport.play();
+                    // When play restarts a loop, seek the decoder to the exact
+                    // mark, even if the paused stream still has frames queued.
+                    if let Some((start, _, _)) = transport.loop_spec()
+                        .filter(|&(_, end, _)| resumed != previous || self.ms.max(0) as u64 >= end)
+                    {
+                        self.ms = start as i64;
+                        self.preview_seek = true;
+                    }
                     if self.preview_seek {
                         if let Some(path) = self.preview_source.clone() {
                             self.preview_stream(path, self.ms.max(0) as u64);
@@ -4152,7 +4186,7 @@ impl App {
                     }
                 }
             }
-            "pv:step_back" | "pv:step_forward" | "pv:compare" => {
+            "pv:step_back" | "pv:step_forward" | "pv:compare" | "pv:mark_a" | "pv:mark_b" => {
                 self.preview_view_command(key);
             }
             "pv:scrub" | "pv:split" => {}

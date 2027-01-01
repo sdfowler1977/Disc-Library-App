@@ -103,19 +103,55 @@ fn subtitle_tags_cannot_escape_the_sidecar_directory() {
 
 #[test]
 fn language_tags_follow_the_rfc_5646_subtag_grammar() {
-    // RFC 5646 section 2.1: a subtag is one to eight alphanumerics, and the
-    // primary language subtag is checked against that same grammar.
-    for valid in [
-        "e", "en", "eng", "english", "abcdefgh", "12", "zh-hant", "pt-br", "ZH_Hant",
+    // RFC 5646 §2.1: langtag (2*3ALPHA ["-" extlang] / 4ALPHA / 5*8ALPHA +
+    // optional script, region, variant, extension, privateuse), standalone
+    // privateuse (`x-...`), and grandfathered irregular/regular tags.
+    // Underscores are normalized to hyphens as a documented input convenience.
+    for (input, expected) in [
+        ("en", "en"),
+        ("eng", "eng"),
+        ("qaaa", "qaaa"),
+        ("english", "english"),
+        ("abcdefgh", "abcdefgh"),
+        ("zh-Hant", "zh-hant"),
+        ("zh-cmn-Hans-CN", "zh-cmn-hans-cn"),
+        ("pt-BR", "pt-br"),
+        ("es-419", "es-419"),
+        ("sl-rozaj-biske-1994", "sl-rozaj-biske-1994"),
+        ("en-US-u-ca-gregory-x-local", "en-us-u-ca-gregory-x-local"),
+        ("en-x-a-12345678", "en-x-a-12345678"),
+        ("x-local", "x-local"),
+        ("x-a-12345678", "x-a-12345678"),
+        ("i-klingon", "i-klingon"),
+        ("i-default", "i-default"),
+        ("en-GB-oed", "en-gb-oed"),
+        ("sgn-BE-FR", "sgn-be-fr"),
+        ("art-lojban", "art-lojban"),
+        ("zh-min-nan", "zh-min-nan"),
+        ("no-bok", "no-bok"),
+        ("ZH_Hant", "zh-hant"),
+        ("pt_BR", "pt-br"),
     ] {
-        assert_eq!(
-            language_tag(valid).unwrap(),
-            valid.to_ascii_lowercase().replace('_', "-")
-        );
+        assert_eq!(language_tag(input).unwrap(), expected, "{input}");
     }
     for invalid in [
         "",
+        "e",
+        "12",
+        "123",
+        "en1",
         "abcdefghi",
+        "x",
+        "x-",
+        "x-123456789",
+        "i-unknown",
+        "qaaa-aaa",
+        "zh-aaa-bbb-ccc-ddd",
+        "en-a",
+        "en-a-b",
+        "en-a-bb-a-cc",
+        "de-1901-1901",
+        "en-x",
         "en-",
         "en--ca",
         "en.SRT",

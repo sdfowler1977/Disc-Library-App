@@ -102,6 +102,7 @@ fn movie_name(request: &Request<'_>) -> R<(String, Option<u32>)> {
     let mut fallback = stem;
     let mut year = tags.year.and_then(|n| u32::try_from(n).ok());
     if let Some((name, suffix)) = stem.rsplit_once(" (") {
+        // ISO 8601 four-digit calendar year `(YYYY)` suffix in movie filenames.
         if let Some(date) = suffix.strip_suffix(')').filter(|s| s.len() == 4) {
             if let Ok(n) = date.parse::<u32>() {
                 fallback = name;
@@ -248,6 +249,8 @@ pub fn run(request: &Request<'_>, cancel: &AtomicBool) -> R<Report> {
         let output = destination(request.source, selected, download)?;
         let data = service.download(selected, &output)?;
         check(cancel)?;
+        // Reserve 12x the raw subtitle byte count (matching the 1/12 auto
+        // response limit ratio in service.rs) for raw + UTF-8 + parsed cues.
         let _lease = BudgetLease::reserve(
             "subtitle cues",
             (data.len() as u64).saturating_mul(12),

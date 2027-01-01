@@ -10,6 +10,12 @@ use super::super::h264::{
 use super::super::metadata::{looks_like_provenance, FORBIDDEN_MP4_BOXES};
 use super::*;
 use disc_library::interchange_atoms::{write_chpl, Chapter};
+#[path = "audio_replacement.rs"]
+mod audio_replacement;
+pub use audio_replacement::{
+    presentation_span, replace_soundtrack, replace_soundtrack_with_spec, AudioOutputSpec,
+    OutputBitDepth, OutputCodec,
+};
 
 #[path = "soundtracks.rs"]
 pub mod soundtracks;

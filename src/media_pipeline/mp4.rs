@@ -25,6 +25,9 @@ type R<T> = Result<T, String>;
 mod timed_text;
 pub(crate) use timed_text::append_timed_text;
 
+#[path = "mp4_soundtrack.rs"]
+pub mod soundtrack;
+
 /// Container brand written into the leading `ftyp` box.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Mp4Brand {
@@ -46,6 +49,8 @@ pub enum PcmDepth {
     Bits16,
     /// Twenty four bit signed integer samples, written as `in24`.
     Bits24,
+    /// Thirty two bit signed integer samples, written as `in32`.
+    Bits32,
     /// Thirty two bit IEEE 754 floating-point samples, written as `fl32`.
     Float32,
     /// Sixty four bit IEEE 754 floating-point samples, written as `fl64`.
@@ -59,6 +64,7 @@ impl PcmDepth {
         match self {
             Self::Bits16 => 16,
             Self::Bits24 => 24,
+            Self::Bits32 => 32,
             Self::Float32 => 32,
             Self::Float64 => 64,
         }
@@ -97,6 +103,11 @@ const PCM_FORMATS: &[PcmFormat] = &[
         order: PcmOrder::Big,
     },
     PcmFormat {
+        entry: b"in32",
+        depth: PcmDepth::Bits32,
+        order: PcmOrder::Big,
+    },
+    PcmFormat {
         entry: b"fl32",
         depth: PcmDepth::Float32,
         order: PcmOrder::Big,
@@ -109,7 +120,7 @@ const PCM_FORMATS: &[PcmFormat] = &[
 ];
 
 impl PcmFormat {
-    fn output(depth: PcmDepth) -> Self {
+    pub fn output(depth: PcmDepth) -> Self {
         *PCM_FORMATS
             .iter()
             .find(|fmt| fmt.depth == depth)
@@ -120,7 +131,7 @@ impl PcmFormat {
         let mut fmt = *PCM_FORMATS.iter().find(|fmt| fmt.entry == code)?;
         if matches!(
             fmt.depth,
-            PcmDepth::Bits24 | PcmDepth::Float32 | PcmDepth::Float64
+            PcmDepth::Bits24 | PcmDepth::Bits32 | PcmDepth::Float32 | PcmDepth::Float64
         ) {
             // QuickTime stores enda either directly or under wave.
             let enda = find_box(children, b"enda")
@@ -156,6 +167,12 @@ impl PcmFormat {
                 (PcmDepth::Bits24, PcmOrder::Big) => {
                     (i32::from_be_bytes([b[0], b[1], b[2], 0]) >> 8) as f32 / 8388608.0
                 }
+                (PcmDepth::Bits32, PcmOrder::Little) => {
+                    (f64::from(i32::from_le_bytes([b[0], b[1], b[2], b[3]])) / 2147483648.0) as f32
+                }
+                (PcmDepth::Bits32, PcmOrder::Big) => {
+                    (f64::from(i32::from_be_bytes([b[0], b[1], b[2], b[3]])) / 2147483648.0) as f32
+                }
                 (PcmDepth::Float32, PcmOrder::Little) => {
                     f32::from_le_bytes([b[0], b[1], b[2], b[3]])
                 }
@@ -189,6 +206,12 @@ impl PcmFormat {
                 }
                 (PcmDepth::Bits24, PcmOrder::Big) => {
                     f64::from(i32::from_be_bytes([b[0], b[1], b[2], 0]) >> 8) / 8388608.0
+                }
+                (PcmDepth::Bits32, PcmOrder::Little) => {
+                    f64::from(i32::from_le_bytes([b[0], b[1], b[2], b[3]])) / 2147483648.0
+                }
+                (PcmDepth::Bits32, PcmOrder::Big) => {
+                    f64::from(i32::from_be_bytes([b[0], b[1], b[2], b[3]])) / 2147483648.0
                 }
                 (PcmDepth::Float32, PcmOrder::Little) => {
                     f64::from(f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
@@ -229,6 +252,12 @@ impl PcmFormat {
                         (PcmDepth::Bits24, PcmOrder::Big) => {
                             bytes.extend_from_slice(&n.to_be_bytes()[1..])
                         }
+                        (PcmDepth::Bits32, PcmOrder::Little) => {
+                            bytes.extend_from_slice(&n.to_le_bytes())
+                        }
+                        (PcmDepth::Bits32, PcmOrder::Big) => {
+                            bytes.extend_from_slice(&n.to_be_bytes())
+                        }
                         (PcmDepth::Float32 | PcmDepth::Float64, _) => unreachable!(),
                     }
                 }
@@ -236,7 +265,7 @@ impl PcmFormat {
         }
     }
 
-    fn encode_f64(self, samples: &[f64], bytes: &mut Vec<u8>) {
+    pub fn encode_f64(self, samples: &[f64], bytes: &mut Vec<u8>) {
         for &sample in samples {
             match (self.depth, self.order) {
                 (PcmDepth::Float64, PcmOrder::Little) => bytes.extend(sample.to_le_bytes()),
@@ -246,7 +275,7 @@ impl PcmFormat {
                 }
                 (PcmDepth::Float32, PcmOrder::Big) => bytes.extend((sample as f32).to_be_bytes()),
                 _ => {
-                    let n = self.depth.quantize(sample as f32);
+                    let n = self.depth.quantize_f64(sample);
                     match (self.depth, self.order) {
                         (PcmDepth::Bits16, PcmOrder::Little) => {
                             bytes.extend((n as i16).to_le_bytes())
@@ -258,6 +287,12 @@ impl PcmFormat {
                         (PcmDepth::Bits24, PcmOrder::Big) => {
                             bytes.extend_from_slice(&n.to_be_bytes()[1..])
                         }
+                        (PcmDepth::Bits32, PcmOrder::Little) => {
+                            bytes.extend_from_slice(&n.to_le_bytes())
+                        }
+                        (PcmDepth::Bits32, PcmOrder::Big) => {
+                            bytes.extend_from_slice(&n.to_be_bytes())
+                        }
                         (PcmDepth::Float32 | PcmDepth::Float64, _) => unreachable!(),
                     }
                 }
@@ -267,12 +302,29 @@ impl PcmFormat {
 }
 
 impl PcmDepth {
-    /// Full-scale powers of two make every signed 16/24-bit sample round-trip.
+    /// Full-scale powers of two make every signed 16/24/32-bit sample round-trip.
     pub fn quantize(self, sample: f32) -> i32 {
         match self {
             Self::Bits16 => ((sample * 32768.0).round() as i32).clamp(-32768, 32767),
             Self::Bits24 => ((sample * 8388608.0).round() as i32).clamp(-8388608, 8388607),
-            Self::Float32 | Self::Float64 => ((f64::from(sample) * 2147483648.0).round() as i64)
+            Self::Bits32 | Self::Float32 | Self::Float64 => {
+                ((f64::from(sample) * 2147483648.0).round() as i64)
+                    .clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32
+            }
+        }
+    }
+
+    /// Full-precision quantization directly from `f64` without `f32` downcast.
+    /// QuickTime File Format (`sowt`/`twos`/`in24`/`in32`): signed two's-complement
+    /// N-bit integer PCM sample range [-2^(N-1), 2^(N-1) - 1].
+    pub fn quantize_f64(self, sample: f64) -> i32 {
+        if !sample.is_finite() {
+            return 0;
+        }
+        match self {
+            Self::Bits16 => ((sample * 32768.0).round() as i64).clamp(-32768, 32767) as i32,
+            Self::Bits24 => ((sample * 8388608.0).round() as i64).clamp(-8388608, 8388607) as i32,
+            Self::Bits32 | Self::Float32 | Self::Float64 => ((sample * 2147483648.0).round() as i64)
                 .clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32,
         }
     }
@@ -799,12 +851,19 @@ impl Mp4Writer {
             }
         }
         let yolo = self.yolo;
+        // An AAC-LC access unit is an entire frame of 1024 PCM samples.
+        // Explicit per-packet durations and set_audio_frame_samples still win.
+        let samples_per_channel = match &spec.codec {
+            AudioCodec::Aac { .. } => 1024,
+            AudioCodec::Ac3 => 1536,
+            _ => 0,
+        };
         self.audio.push(AudioState {
             spec,
             sizes: AccountedVec::new("mp4_writer:audio_sizes", yolo),
             durations: AccountedVec::new("mp4_writer:audio_durations", yolo),
             media_start: 0,
-            samples_per_channel: 0,
+            samples_per_channel,
             header: Vec::new(),
             len_rel: 0,
             lead_ms: 0,
@@ -1918,7 +1977,9 @@ impl Mp4Writer {
         entry_body.extend_from_slice(&sample_bits.to_be_bytes());
         entry_body.extend_from_slice(&0u16.to_be_bytes());
         entry_body.extend_from_slice(&0u16.to_be_bytes());
-        entry_body.extend_from_slice(&(sr.min(0xFFFF) << 16).to_be_bytes());
+        // ISO/IEC 14496-12 AudioSampleEntry samplerate is 16.16 fixed-point
+        // (max integer part u16::MAX = 65535 Hz); higher rates use the mdhd media clock.
+        entry_body.extend_from_slice(&(u32::from(u16::try_from(sr).unwrap_or(0)) << 16).to_be_bytes());
         entry_body.extend_from_slice(&codec_cfg);
         let sample_entry = box_wrap(fourcc, &entry_body);
 

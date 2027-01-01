@@ -34,41 +34,300 @@ impl OperationPanel {
     }
 }
 
-impl App {
-    fn draw_subtitle_overlay(&self, c: &mut Canvas, x: i32, bottom: i32, ms: u64) {
-        let mut lines = Vec::new();
-        // Preview canvas geometry: the 640x360 preview viewport uses a 608px
-        // subtitle text box (54 characters per line at 18px) and reserves up to
-        // 320px vertically (1..=25px line height, 18px font matching the tx3g
-        // track default fontSize = 18).
-        for cue in self
-            .operation
-            .subtitle_cues
-            .iter()
-            .filter(|cue| cue.start_ms <= ms && ms < cue.end_ms)
+/// Readable subtitle overlay layout strictly contained within the preview
+/// viewport's title-safe area. Long cues never drop text, never overflow the
+/// viewport, and never shrink below a readable font height.
+struct SubtitleOverlayLayout {
+    panel_x: i32,
+    panel_y: i32,
+    panel_w: i32,
+    panel_h: i32,
+    text_x: i32,
+    text_y: i32,
+    text_w: i32,
+    font_px: i32,
+    line_h: i32,
+    page: usize,
+    pages: Vec<Vec<String>>,
+    show_page_indicator: bool,
+}
+
+/// Minimum readable font height in logical pixels:
+/// - Matches the 1:1 9 px cell height of `ui_font::glyph_6x9` (`src/ui_font.rs`)
+/// - Matches the 50% minimum font scale of the 18 px standard size on 360p
+///   (FCC 47 CFR §79.103(c)(1) / W3C WebVTT §6.1 `5vh`).
+const SUBTITLE_MIN_FONT_PX: i32 = 9;
+
+fn push_measured_word(
+    word: &str,
+    max_width: i32,
+    font_px: i32,
+    out: &mut Vec<String>,
+    current: &mut String,
+) {
+    for ch in word.chars() {
+        current.push(ch);
+        if current.chars().count() > 1
+            && crate::ui_font::measure_width(current, font_px, true) > max_width
         {
-            for line in cue.text.lines() {
-                lines.extend(crate::captions_engine::wrap_lines(line, 54));
+            current.pop();
+            out.push(std::mem::take(current));
+            current.push(ch);
+        }
+    }
+}
+
+fn wrap_subtitle_text(text: &str, max_width: i32, font_px: i32) -> Vec<String> {
+    let limit = max_width.max(1);
+    let mut out = Vec::new();
+    for raw_line in text.lines() {
+        let mut current = String::new();
+        for word in raw_line.split_whitespace() {
+            if current.is_empty() {
+                if crate::ui_font::measure_width(word, font_px, true) <= limit {
+                    current.push_str(word);
+                } else {
+                    push_measured_word(word, limit, font_px, &mut out, &mut current);
+                }
+            } else {
+                let candidate = format!("{current} {word}");
+                if crate::ui_font::measure_width(&candidate, font_px, true) <= limit {
+                    current = candidate;
+                } else {
+                    out.push(std::mem::take(&mut current));
+                    if crate::ui_font::measure_width(word, font_px, true) <= limit {
+                        current.push_str(word);
+                    } else {
+                        push_measured_word(word, limit, font_px, &mut out, &mut current);
+                    }
+                }
             }
         }
-        if lines.is_empty() {
-            return;
+        if !current.is_empty() {
+            out.push(current);
         }
-        let line_height = (320 / lines.len() as i32).clamp(1, 25);
-        let height = line_height * lines.len() as i32;
-        let top = bottom - 14 - height;
-        c.panel(x + 12, top - 4, 616, height + 8, 5, 0x10161d, 0x10161d);
-        for (i, line) in lines.iter().enumerate() {
+    }
+    out
+}
+
+fn layout_subtitle_overlay(
+    viewport: crate::preview_viewport::Rect,
+    cues: &[crate::captions_engine::Cue],
+    ms: u64,
+    page_override: Option<usize>,
+) -> Option<SubtitleOverlayLayout> {
+    if viewport.w <= 0 || viewport.h <= 0 {
+        return None;
+    }
+    let active: Vec<&crate::captions_engine::Cue> = cues
+        .iter()
+        .filter(|cue| cue.start_ms <= ms && ms < cue.end_ms)
+        .collect();
+    if active.is_empty() {
+        return None;
+    }
+
+    // ITU-R BT.1845-1 / EBU R 95 / SMPTE ST 2046-1 90% title-safe area
+    // (5% margin on each edge of the actual preview viewport).
+    let margin_x = viewport.w / 20;
+    let margin_y = viewport.h / 20;
+    let safe_x = viewport.x + margin_x;
+    let safe_y = viewport.y + margin_y;
+    let safe_w = (viewport.w - 2 * margin_x).max(1);
+    let safe_h = (viewport.h - 2 * margin_y).max(1);
+
+    // W3C WebVTT §6.1 default font size is 5vh (viewport.h / 20; 18 px on 360p,
+    // matching 3GPP TS 26.245 tx3g fontSize = 18).
+    // CTA-708 / FCC 47 CFR §79.102(e) defines standard character height as 1/15
+    // of safe-title height (15 rows) and small pen size at 32/42 of standard.
+    let std_font = (viewport.h / 20).max(SUBTITLE_MIN_FONT_PX);
+    let std_line = (safe_h / 15).max(std_font);
+    let small_font = (std_font * 32 / 42).max(SUBTITLE_MIN_FONT_PX);
+    let small_line = (std_line * 32 / 42).max(small_font);
+
+    let wrap_all = |text_w: i32, font_px: i32| -> Vec<String> {
+        let mut lines = Vec::new();
+        for cue in &active {
+            lines.extend(wrap_subtitle_text(&cue.text, text_w, font_px));
+        }
+        lines
+    };
+
+    let std_pad_x = std_font / 2;
+    let std_pad_y = std_font / 4;
+    let std_text_w = (safe_w - 2 * std_pad_x).max(1);
+    let std_avail_h = (safe_h - 2 * std_pad_y).max(std_line);
+    let std_lines = wrap_all(std_text_w, std_font);
+    if std_lines.is_empty() {
+        return None;
+    }
+
+    let (font_px, line_h, pad_x, pad_y, text_w, avail_h, pages, show_page_indicator) =
+        if (std_lines.len() as i32).saturating_mul(std_line) <= std_avail_h {
+            (
+                std_font,
+                std_line,
+                std_pad_x,
+                std_pad_y,
+                std_text_w,
+                std_avail_h,
+                vec![std_lines],
+                false,
+            )
+        } else {
+            let sm_pad_x = small_font / 2;
+            let sm_pad_y = small_font / 4;
+            let sm_text_w = (safe_w - 2 * sm_pad_x).max(1);
+            let sm_avail_h = (safe_h - 2 * sm_pad_y).max(small_line);
+            let sm_lines = wrap_all(sm_text_w, small_font);
+            if (sm_lines.len() as i32).saturating_mul(small_line) <= sm_avail_h {
+                (
+                    small_font,
+                    small_line,
+                    sm_pad_x,
+                    sm_pad_y,
+                    sm_text_w,
+                    sm_avail_h,
+                    vec![sm_lines],
+                    false,
+                )
+            } else {
+                let max_rows = (sm_avail_h / small_line).max(1) as usize;
+                let indicator = max_rows > 1;
+                let rows_per_page = if indicator { max_rows - 1 } else { 1 };
+                let pages = sm_lines
+                    .chunks(rows_per_page)
+                    .map(|chunk| chunk.to_vec())
+                    .collect::<Vec<_>>();
+                (
+                    small_font, small_line, sm_pad_x, sm_pad_y, sm_text_w, sm_avail_h, pages,
+                    indicator,
+                )
+            }
+        };
+
+    let page = if pages.len() <= 1 {
+        0
+    } else if let Some(manual) = page_override {
+        manual.min(pages.len() - 1)
+    } else {
+        let span_start = active.iter().map(|c| c.start_ms).min().unwrap_or(ms);
+        let span_end = active
+            .iter()
+            .map(|c| c.end_ms)
+            .max()
+            .unwrap_or(ms.saturating_add(1));
+        let span_dur = span_end.saturating_sub(span_start).max(1);
+        let elapsed = ms.saturating_sub(span_start);
+        ((u128::from(elapsed) * pages.len() as u128) / u128::from(span_dur))
+            .min((pages.len() - 1) as u128) as usize
+    };
+
+    let rendered_rows =
+        pages[page].len() as i32 + i32::from(show_page_indicator && pages.len() > 1);
+    let content_h = (rendered_rows * line_h).min(avail_h);
+    let panel_h = (content_h + 2 * pad_y).min(safe_h);
+    let panel_y = (safe_y + safe_h - panel_h).max(safe_y);
+    Some(SubtitleOverlayLayout {
+        panel_x: safe_x,
+        panel_y,
+        panel_w: safe_w,
+        panel_h,
+        text_x: safe_x + pad_x,
+        text_y: panel_y + pad_y,
+        text_w,
+        font_px,
+        line_h,
+        page,
+        pages,
+        show_page_indicator,
+    })
+}
+
+impl App {
+    fn draw_subtitle_overlay(
+        &mut self,
+        c: &mut Canvas,
+        viewport: crate::preview_viewport::Rect,
+        bar_y: i32,
+        ms: u64,
+    ) {
+        let Some(layout) = layout_subtitle_overlay(
+            viewport,
+            &self.operation.subtitle_cues,
+            ms,
+            self.operation.subtitle_page,
+        ) else {
+            self.operation.subtitle_pages = 0;
+            return;
+        };
+        self.operation.subtitle_pages = layout.pages.len();
+        if layout.pages.len() <= 1 {
+            self.operation.subtitle_page = None;
+        }
+        let radius = (layout.font_px / 4).max(1);
+        c.panel(
+            layout.panel_x,
+            layout.panel_y,
+            layout.panel_w,
+            layout.panel_h,
+            radius,
+            0x10161d,
+            0x10161d,
+        );
+        for (i, line) in layout.pages[layout.page].iter().enumerate() {
             c.center(
-                x + 16,
-                top + i as i32 * line_height,
-                608,
-                line_height,
+                layout.text_x,
+                layout.text_y + i as i32 * layout.line_h,
+                layout.text_w,
+                layout.line_h,
                 line,
-                line_height.min(18),
+                layout.font_px,
                 true,
                 WHITE,
             );
+        }
+        if layout.pages.len() > 1 {
+            if layout.show_page_indicator {
+                let row = layout.pages[layout.page].len() as i32;
+                let indicator = format!("Page {} of {}", layout.page + 1, layout.pages.len());
+                c.center(
+                    layout.text_x,
+                    layout.text_y + row * layout.line_h,
+                    layout.text_w,
+                    layout.line_h,
+                    &indicator,
+                    layout.font_px,
+                    false,
+                    SOFT,
+                );
+            }
+            if self.viewing.is_none() {
+                self.btn(
+                    c,
+                    viewport.x + 418,
+                    bar_y,
+                    96,
+                    34,
+                    if layout.page > 0 { "pv:sub_prev" } else { "" },
+                    "Prev page",
+                    0,
+                );
+                self.btn(
+                    c,
+                    viewport.x + 522,
+                    bar_y,
+                    96,
+                    34,
+                    if layout.page + 1 < layout.pages.len() {
+                        "pv:sub_next"
+                    } else {
+                        ""
+                    },
+                    "Next page",
+                    0,
+                );
+            }
         }
     }
 
@@ -99,6 +358,8 @@ impl App {
             self.operation.subtitle_cues =
                 disc_library::subtitle_search::preview_cues(std::path::Path::new(output))?;
             self.operation.subtitle_visible = true;
+            self.operation.subtitle_page = None;
+            self.operation.subtitle_pages = 0;
             self.operation.preview = Some(PathBuf::from(video));
             self.operation.previewing = true;
             self.preview_for(Some(0));
@@ -698,6 +959,10 @@ mod subtitle_search_gui {
             disc_library::media_pipeline::mp4::read_tracks(&path.with_extension("en.mp4")).unwrap();
         assert!(tracks.iter().any(|t| t.codec == "tx3g"));
         assert!(app.hits.iter().any(|h| h.action == "op:subtitle:preview"));
+        let _ = app.studio_settings.set_user(
+            "audio.monitoring_device",
+            disc_library::settings_registry::SettingValue::Text("off".into()),
+        );
         app.action("op:subtitle:preview").unwrap();
         assert!(app.page == Page::Preview);
         let deadline = Instant::now() + Duration::from_secs(60);
@@ -713,27 +978,12 @@ mod subtitle_search_gui {
             app.prev_error
         );
         assert!(app.prev_error.is_empty(), "{}", app.prev_error);
-        let audio_deadline = Instant::now() + Duration::from_secs(5);
-        while !app
-            .preview_audio
-            .done
-            .load(std::sync::atomic::Ordering::Acquire)
-            && Instant::now() < audio_deadline
-        {
-            thread::sleep(Duration::from_millis(5));
-        }
         assert!(
-            app.preview_audio
-                .done
-                .load(std::sync::atomic::Ordering::Acquire),
-            "video-only preview audio worker should finish cleanly without error"
+            app.preview_audio.error.is_none(),
+            "video-only preview audio should complete cleanly without error: {:?}",
+            app.preview_audio.error
         );
-        assert_eq!(
-            app.preview_audio
-                .samples
-                .load(std::sync::atomic::Ordering::Relaxed),
-            0
-        );
+        assert_eq!(app.preview_audio.samples, 0);
         app.action("pause").unwrap();
         app.draw(&mut c);
         assert_eq!(app.operation.subtitle_cues[0].text, "Hello!");
@@ -756,5 +1006,77 @@ mod subtitle_search_gui {
             .hits
             .iter()
             .all(|h| !h.action.starts_with("op:subtitle:choose:")));
+    }
+
+    #[test]
+    fn long_subtitle_cues_stay_readable_within_viewport_without_dropping_text() {
+        let viewport = crate::preview_viewport::Rect::new(40, 100, 640, 360);
+        // 400-line SRT cue plus an unbroken long token exceeds any single-page
+        // viewport height, reproducing the former 1-pixel shrink and overflow.
+        let mut lines = Vec::new();
+        for idx in 1..=400 {
+            lines.push(format!("CueLine{idx:03} readable subtitle dialogue entry"));
+        }
+        let long_token = "W".repeat(140);
+        lines.push(long_token.clone());
+        let cues = vec![crate::captions_engine::Cue::new(
+            0,
+            10_000,
+            lines.join("\n"),
+        )];
+
+        let first = layout_subtitle_overlay(viewport, &cues, 0, None).unwrap();
+        assert!(
+            first.font_px >= SUBTITLE_MIN_FONT_PX && first.font_px >= 13,
+            "font height must stay readable on 640x360, got {}px",
+            first.font_px
+        );
+        assert!(first.line_h >= first.font_px);
+        assert!(first.panel_x >= viewport.x);
+        assert!(first.panel_x + first.panel_w <= viewport.x + viewport.w);
+        assert!(first.panel_y >= viewport.y);
+        assert!(first.panel_y + first.panel_h <= viewport.y + viewport.h);
+        assert!(first.pages.len() > 1, "400+ lines paginate cleanly");
+        assert_eq!(first.page, 0);
+
+        // Every wrapped line fits within the measured text box width and
+        // preserves 100% of cue words and characters across pages.
+        let mut all_text = String::new();
+        for page in &first.pages {
+            assert!(!page.is_empty());
+            for line in page {
+                assert!(
+                    crate::ui_font::measure_width(line, first.font_px, true) <= first.text_w,
+                    "wrapped line exceeded measured text_w ({}): {line:?}",
+                    first.text_w
+                );
+                all_text.push_str(line);
+                all_text.push(' ');
+            }
+        }
+        assert!(all_text.contains("CueLine001"));
+        assert!(all_text.contains("CueLine200"));
+        assert!(all_text.contains("CueLine400"));
+        let w_count = all_text.chars().filter(|&ch| ch == 'W').count();
+        assert_eq!(
+            w_count,
+            long_token.len(),
+            "no characters dropped from long token"
+        );
+
+        // Automatic playback progression reaches the final page without clipping.
+        let late = layout_subtitle_overlay(viewport, &cues, 9_900, None).unwrap();
+        assert_eq!(late.page, late.pages.len() - 1);
+        assert!(late.panel_y >= viewport.y);
+        assert!(late.panel_y + late.panel_h <= viewport.y + viewport.h);
+
+        // Actual display dimensions scale typography proportionally.
+        let hd_viewport = crate::preview_viewport::Rect::new(0, 0, 1280, 720);
+        let short_cue = vec![crate::captions_engine::Cue::new(0, 2_000, "Hello!")];
+        let hd = layout_subtitle_overlay(hd_viewport, &short_cue, 500, None).unwrap();
+        assert_eq!(hd.font_px, 36, "5vh of 720p is 36px");
+        assert_eq!(hd.pages.len(), 1);
+        assert!(hd.panel_y >= hd_viewport.y);
+        assert!(hd.panel_y + hd.panel_h <= hd_viewport.y + hd_viewport.h);
     }
 }

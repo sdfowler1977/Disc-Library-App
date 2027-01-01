@@ -64,6 +64,50 @@ fn subtitle_search_settings_are_typed_and_offline_by_default() {
 }
 
 #[test]
+fn b_frame_setting_matches_the_encoder_field_range() {
+    let mut registry = SettingsRegistry::new();
+    registry
+        .set_user("output.bframes", SettingValue::Int(i128::from(u8::MAX)))
+        .expect("the encoder's maximum b-frame count is accepted");
+    assert_eq!(registry.get_int("output.bframes").unwrap(), i64::from(u8::MAX));
+    assert!(registry
+        .set_user("output.bframes", SettingValue::Int(i128::from(u8::MAX) + 1))
+        .is_err());
+}
+
+#[test]
+fn audio_bitcrusher_preferences_round_trip_without_destinations_or_overwrite() {
+    let mut registry = SettingsRegistry::new();
+    let key = "audio_bitcrusher";
+    let good = r#"{"bit_depth":4.5,"rate_divisor":2.75,"downsample_hz":8000,"mix":0.45,"dither":"highpass","low_bit_mode":"preserve","bit_op":"invert","bit_mask":128,"bit_copy_source":7,"in_gain_db":3.5,"out_gain_db":-1.5,"smooth":0.6,"scale":0.75,"jitter":0.25,"hp_cutoff_hz":120,"lp_cutoff_hz":6000,"seed":7,"hardware":false,"buffer_frames":2048,"workers":129,"resource_mode":"yolo","bitrate_kbps":160}"#;
+    registry.set_user(key, SettingValue::Text(good.into())).unwrap();
+    for bad in [
+        r#"{"output":"mix.wav"}"#, r#"{"track":1}"#, r#"{"overwrite":true}"#,
+        r#"{"dither":"wrong"}"#, r#"{"low_bit_mode":"wrong"}"#, r#"{"bit_op":"wrong"}"#,
+        r#"{"bit_depth":0}"#, r#"{"bit_depth":0.5}"#, r#"{"bit_depth":-1}"#,
+        r#"{"rate_divisor":0.5}"#, r#"{"downsample_hz":-10}"#,
+        r#"{"mix":1.01}"#, r#"{"smooth":-0.1}"#, r#"{"scale":1.5}"#, r#"{"jitter":2}"#,
+        r#"{"hp_cutoff_hz":-1}"#, r#"{"lp_cutoff_hz":-1}"#,
+        r#"{"workers":-1}"#, r#"{"seed":1.5}"#,
+    ] {
+        assert!(registry.set_user(key, SettingValue::Text(bad.into())).is_err(), "{bad}");
+    }
+    for deep in [
+        r#"{"bit_depth":1.5}"#,
+        r#"{"bit_depth":33}"#,
+        r#"{"bit_depth":64}"#,
+        r#"{"bit_depth":256}"#,
+        r#"{"bit_depth":2048}"#,
+    ] {
+        registry.set_user(key, SettingValue::Text(deep.into())).unwrap();
+        assert_eq!(registry.get_text(key).unwrap(), deep);
+    }
+    registry.set_user(key, SettingValue::Text(good.into())).unwrap();
+    let restored = SettingsRegistry::from_json(&registry.to_json_string()).unwrap();
+    assert_eq!(restored.get_text(key).unwrap(), good);
+}
+
+#[test]
 fn capture_performance_settings_preserve_runtime_periods_and_summary_consent() {
     let mut settings = SettingsRegistry::new();
     assert!(settings.get_bool("capture_performance.enabled").unwrap());
@@ -1439,6 +1483,28 @@ fn music_video_rip_settings_match_effective_defaults() {
             .unwrap();
         assert_eq!(registry.get_int("music_video_rip.max_clip_ms").unwrap(), duration);
     }
+}
+
+#[test]
+fn replay_gain_preferences_round_trip_without_paths_or_file_actions() {
+    let key = "replay_gain_tagging";
+    let mut registry = SettingsRegistry::new();
+    let defaults: Value = serde_json::from_str(&registry.get_text(key).unwrap()).unwrap();
+    assert_eq!(defaults, json!({
+        "target_lufs": -18.0, "peak_mode": "sample", "playback_mode": "track",
+        "preamp_db": 0.0, "prevent_clipping": true, "hardware": true,
+        "workers": 0, "resource_mode": "auto"
+    }));
+    let preferences = json!({
+        "target_lufs": -16.5, "peak_mode": "true_peak", "playback_mode": "album",
+        "preamp_db": 1.75, "prevent_clipping": false, "hardware": false,
+        "workers": 351, "resource_mode": "yolo"
+    });
+    registry.set_user(key, SettingValue::Text(preferences.to_string())).unwrap();
+    let mut loaded = SettingsRegistry::from_json(&registry.to_json().to_string()).unwrap();
+    loaded.set_mode(Mode::Professional);
+    let saved: Value = serde_json::from_str(&loaded.get_text(key).unwrap()).unwrap();
+    assert_eq!(saved, preferences);
 }
 
 #[test]
@@ -3714,6 +3780,38 @@ fn min_int_and_bounded_float_rules_both_enforce_their_bounds() {
 }
 
 #[test]
+fn post_save_verification_tolerances_samples_and_workers_are_uncapped() {
+    let mut registry = SettingsRegistry::new();
+
+    for (key, rule, large_value, rejected) in [
+        ("post_save_verification.runtime_tolerance_ms", Rule::NonNegative, 10_000_000i64, -1i64),
+        ("post_save_verification.chapter_tolerance", Rule::NonNegative, 5_000i64, -1i64),
+        ("post_save_verification.timing_tolerance_ms", Rule::NonNegative, 300_000i64, -1i64),
+        ("post_save_verification.quality_samples", Rule::MinInt { min: 1 }, 1_000i64, 0i64),
+        ("post_save_verification.workers", Rule::NonNegative, 4_096i64, -1i64),
+    ] {
+        let desc = registry
+            .descriptors()
+            .iter()
+            .find(|d| d.key == key)
+            .unwrap_or_else(|| panic!("{key} descriptor must exist"));
+        assert_eq!(desc.rule, rule, "{key} must not carry a fixed upper ceiling");
+
+        registry
+            .set_user(key, SettingValue::Int(i128::from(large_value)))
+            .unwrap_or_else(|e| panic!("{key} must accept {large_value}: {e}"));
+        assert_eq!(registry.get_int(key).unwrap(), large_value);
+
+        assert!(
+            registry
+                .set_user(key, SettingValue::Int(i128::from(rejected)))
+                .is_err(),
+            "{key} must still reject {rejected}"
+        );
+    }
+}
+
+#[test]
 fn audio_tremolo_preferences_survive_reload_without_request_fields() {
     let mut registry = SettingsRegistry::new();
     let key = "audio_tremolo";
@@ -3869,6 +3967,56 @@ fn audio_sync_offset_settings_honor_active_memory_budget_without_fixed_cap() {
         .is_err(),
         "overflowing per-source sync_offset_ms must be refused even in YOLO mode"
     );
+}
+
+#[test]
+fn lip_sync_correction_settings_retain_signed_values_and_worker_count() {
+    let key = "lip_sync_correction";
+    let mut registry = SettingsRegistry::new();
+    let mut options: Value = serde_json::from_str(&registry.get_text(key).unwrap()).unwrap();
+    assert_eq!(options["offset_mode"], "auto");
+    assert_eq!(options["mode"], "drift");
+    assert_eq!(options["workers"], 0);
+    assert_eq!(options["audio_codec"], "auto");
+    assert_eq!(options["audio_bit_depth"], "auto");
+    assert_eq!(options["audio_bitrate_kbps"], 0);
+    assert_eq!(options["fade_ms"], json!(4.0));
+    assert_eq!(options["segments"], json!([]));
+    for transient in ["source", "output", "overwrite"] {
+        assert!(options.get(transient).is_none());
+    }
+    // The segment-boundary fade is a documented runtime setting. The
+    // registry carries it like every other operation field; the refusal of
+    // a negative value is asserted where saved defaults are validated and
+    // where the operation parses it (lip_sync_correction_e2e).
+    let entry = settings_registry::OPERATIONS
+        .iter()
+        .find(|op| op.0 == key)
+        .unwrap();
+    assert!(entry.1.contains("fade_ms"));
+    let mut edited = options.clone();
+    edited["fade_ms"] = json!(2.5);
+    registry
+        .set_user(key, SettingValue::Text(edited.to_string()))
+        .unwrap();
+    let stored: Value = serde_json::from_str(&registry.get_text(key).unwrap()).unwrap();
+    assert_eq!(stored["fade_ms"], json!(2.5));
+    options["fade_ms"] = json!(2.5);
+    options["offset_mode"] = json!("manual");
+    options["offset_ms"] = json!(-17.125);
+    options["drift_ppm"] = json!(-512.0625);
+    options["workers"] = json!(521);
+    options["audio_codec"] = json!("alac");
+    options["audio_bit_depth"] = json!("32");
+    options["audio_bitrate_kbps"] = json!(0);
+    options["segments"] = json!([
+        {"start_ms": 0.0, "end_ms": 5000.0, "offset_ms": 120.5},
+        {"start_ms": 5000.0, "end_ms": 10000.0, "offset_ms": -80.25, "drift_ppm": 250.0}
+    ]);
+    registry.set_user(key, SettingValue::Text(options.to_string())).unwrap();
+    let restored = SettingsRegistry::from_json(&registry.to_json_string()).unwrap();
+    let loaded: Value = serde_json::from_str(&restored.get_text(key).unwrap()).unwrap();
+    assert_eq!(loaded, options);
 }
 
 #[test]

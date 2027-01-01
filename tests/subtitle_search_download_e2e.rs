@@ -50,10 +50,24 @@ fn subtitle_guide_references_only_published_standards() {
         standards_reference_entries(guide).expect("subtitle guide lists its standards references");
     assert!(!entries.is_empty(), "the standards section is populated");
     assert!(
-        entries
-            .iter()
-            .all(|line| line.starts_with("- The [ISO ") || line.starts_with("- [RFC ")),
+        entries.iter().all(|line| {
+            line.starts_with("- The [ISO ")
+                || line.starts_with("- The [ISO/IEC ")
+                || line.starts_with("- [RFC ")
+                || line.starts_with("- [W3C ")
+                || line.starts_with("- [ITU-R ")
+                || line.starts_with("- [CTA-708")
+        }),
         "the guide references published standards rather than vendor how-to material: {entries:?}"
+    );
+    assert!(
+        guide.contains("ISO/IEC 14496-12:2026")
+            && guide.contains("https://www.iso.org/standard/85596.html"),
+        "the guide cites the current ISO/IEC 14496-12:2026 edition"
+    );
+    assert!(
+        !guide.contains("83102"),
+        "the guide must not link the withdrawn ISO/IEC 14496-12:2022 page"
     );
 }
 
@@ -538,6 +552,7 @@ fn respond_after(
             Err(e) => panic!("subtitle request: {e}"),
         }
     };
+    stream.set_nonblocking(false).unwrap();
     stream
         .set_read_timeout(Some(Duration::from_secs(10)))
         .unwrap();
@@ -698,19 +713,34 @@ fn online_search_checks_file_identity_and_downloads_only_selected_release() {
 fn the_language_tag_follows_the_rfc_5646_subtag_grammar() {
     let lib = Library::new("grammar");
     lib.settings();
-    // RFC 5646 section 2.1 gives one to eight alphanumerics for a subtag, so
-    // a primary language code outside two or three letters is accepted.
-    for language in ["english", "12", "e"] {
+    // RFC 5646 §2.1 accepts standard langtag (2*3 / 4 / 5*8 letter primary
+    // subtags), standalone private-use tags, grandfathered tags, and
+    // underscore-separated tags as a documented input convenience.
+    for language in [
+        "english",
+        "qaaa",
+        "zh-cmn-Hans-CN",
+        "es-419",
+        "en-US-u-ca-gregory-x-local",
+        "x-local",
+        "i-klingon",
+        "en-GB-oed",
+        "zh-min-nan",
+        "ZH_Hant",
+    ] {
         let search = lib.request("search", &format!(r#","language":"{language}""#));
         assert_eq!(string(&search, "status"), "no_matches", "{language}");
     }
-    // A tag outside that grammar is still refused.
-    let args = format!(
-        r#"{{"source":{},"language":"abcdefghi"}}"#,
-        quoted(&lib.source)
-    );
-    let error = lib.cli(&["--subtitle-search", "search", &args], false);
-    assert!(error.contains("language"), "{error}");
+    // Invalid primary subtags (such as 1-letter `e` or digits `12`) and
+    // malformed RFC 5646 tags must be refused.
+    for invalid in ["e", "12", "abcdefghi", "i-unknown", "en-a-bb-a-cc", "x"] {
+        let args = format!(
+            r#"{{"source":{},"language":"{invalid}"}}"#,
+            quoted(&lib.source)
+        );
+        let error = lib.cli(&["--subtitle-search", "search", &args], false);
+        assert!(error.contains("language"), "{invalid}: {error}");
+    }
 }
 
 #[test]

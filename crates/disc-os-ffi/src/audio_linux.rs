@@ -953,6 +953,101 @@ mod linux_impl {
         Some(file)
     }
 
+    /// Stereo interleaved output through a kernel playback node. Nonblocking
+    /// open skips busy devices and lets a cancelled preview release promptly.
+    pub(crate) struct PcmOutput(File);
+
+    impl PcmOutput {
+        pub(crate) fn open(rate: u32) -> Option<Self> {
+            use std::os::unix::fs::{FileTypeExt, OpenOptionsExt};
+            let mut nodes = std::fs::read_dir("/dev/snd")
+                .ok()?
+                .flatten()
+                .filter(|entry| {
+                    let name = entry.file_name();
+                    let name = name.to_string_lossy();
+                    name.starts_with("pcmC")
+                        && name.ends_with('p')
+                        && entry.file_type().is_ok_and(|t| t.is_char_device())
+                })
+                .map(|entry| entry.path())
+                .collect::<Vec<_>>();
+            nodes.sort();
+            for path in nodes {
+                const NONBLOCK: i32 = 0o4000;
+                let Ok(file) = OpenOptions::new().write(true).custom_flags(NONBLOCK).open(path) else {
+                    continue;
+                };
+                let mut hw = init_alsa_hw_params(2);
+                hw.intervals[SNDRV_PCM_HW_PARAM_RATE].min = rate;
+                hw.intervals[SNDRV_PCM_HW_PARAM_RATE].max = rate;
+                let fd = file.as_raw_fd();
+                // SAFETY: the descriptor is live and hw is the kernel PCM parameter layout.
+                if unsafe { ioctl(fd, SNDRV_PCM_IOCTL_HW_PARAMS, &mut hw) } == 0
+                    && unsafe { ioctl(fd, SNDRV_PCM_IOCTL_PREPARE) } == 0
+                {
+                    return Some(Self(file));
+                }
+            }
+            None
+        }
+
+        pub(crate) fn reset(&self) -> bool {
+            let fd = self.0.as_raw_fd();
+            // SAFETY: these commands take no pointer and the descriptor remains live.
+            unsafe {
+                ioctl(fd, SNDRV_PCM_IOCTL_DROP);
+                ioctl(fd, SNDRV_PCM_IOCTL_PREPARE) == 0
+            }
+        }
+
+        pub(crate) fn play(&mut self, samples: &[i16]) -> bool {
+            let bytes: Vec<_> = samples.iter().flat_map(|s| s.to_le_bytes()).collect();
+            let mut pending = bytes.as_slice();
+            let mut recovered = false;
+            while !pending.is_empty() {
+                match self.0.write(pending) {
+                    Ok(0) => return false,
+                    Ok(n) => pending = &pending[n..],
+                    Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                    Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                        let mut p = PollFd {
+                            fd: self.0.as_raw_fd(),
+                            events: 4,
+                            revents: 0,
+                        };
+                        // SAFETY: p is writable for the single descriptor being polled.
+                        if unsafe { poll(&mut p, 1, 100) } <= 0 || p.revents & 4 == 0 {
+                            return false;
+                        }
+                    }
+                    Err(e) if e.raw_os_error() == Some(EPIPE) && !recovered => {
+                        recovered = true;
+                        if !self.reset() {
+                            return false;
+                        }
+                    }
+                    Err(_) => return false,
+                }
+            }
+            true
+        }
+    }
+
+    #[test]
+    fn playback_device_writes_interleaved_little_endian_pcm_and_reports_disconnect() {
+        use std::os::fd::OwnedFd;
+        use std::os::unix::net::UnixStream;
+        let (writer, mut receiver) = UnixStream::pair().unwrap();
+        let mut output = PcmOutput(File::from(OwnedFd::from(writer)));
+        assert!(output.play(&[1, -1, 1024, i16::MIN]));
+        let mut actual = [0; 8];
+        receiver.read_exact(&mut actual).unwrap();
+        assert_eq!(actual, [1, 0, 255, 255, 0, 4, 0, 128]);
+        drop(receiver);
+        assert!(!output.play(&[1, -1]));
+    }
+
     /// Live non-blocking 48 kHz PCM16 Linux audio capture handle
     /// (pure-Rust PipeWire/PulseAudio native socket protocol with direct kernel ALSA fallback).
     pub struct LinuxAudioCapture {
@@ -1315,6 +1410,8 @@ mod linux_impl {
     }
 }
 
+#[cfg(target_os = "linux")]
+pub(crate) use linux_impl::PcmOutput;
 #[cfg(target_os = "linux")]
 pub use linux_impl::{
     enumerate_audio_applications, pipewire_daemon_active, probe_linux_audio_stack,

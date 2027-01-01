@@ -13,8 +13,9 @@ fn word(bytes: &[u8], at: usize) -> R<u32> {
     Ok(u32::from_be_bytes(field.try_into().unwrap()))
 }
 
-// Track IDs need not be consecutive. tkhd durations are in movie time,
-// while the new mdhd and stts carry exact millisecond durations.
+// Track IDs need not be consecutive. tkhd durations are in movie time
+// (ISO/IEC 14496-12:2026 Clauses 8.2.2 mvhd and 8.3.2 tkhd), while the
+// new mdhd and stts carry exact millisecond durations.
 fn track_header(moov: &mut [u8]) -> R<(u32, u32)> {
     let mut header = None;
     let mut largest = 0;
@@ -30,6 +31,8 @@ fn track_header(moov: &mut [u8]) -> R<(u32, u32)> {
             b"mvex" => return Err("Fragmented movie: choose a sidecar".into()),
             b"trak" => {
                 let tkhd = find_box(&moov[start..end], b"tkhd").ok_or("Missing track ID")?;
+                // ISO/IEC 14496-12:2026 Clause 8.3.2: tkhd track_ID starts at
+                // byte offset 12 (v0) or 20 (v1).
                 let offset = match tkhd.first() {
                     Some(0) => 12,
                     Some(1) => 20,
@@ -44,6 +47,9 @@ fn track_header(moov: &mut [u8]) -> R<(u32, u32)> {
         return Err("Incomplete movie box".into());
     }
     let mvhd = &mut moov[header.ok_or("Missing movie header")?];
+    // ISO/IEC 14496-12:2026 Clause 8.2.2: mvhd v0 duration (offset 16, 32-bit)
+    // and next_track_ID (offset 96); v1 64-bit duration (offsets 24..32) must
+    // fit in the new tkhd v0 32-bit duration (Clause 8.3.2), next_track_ID at 108.
     let (duration, next) = match mvhd.first() {
         Some(0) => (word(mvhd, 16)?, 96),
         Some(1) if word(mvhd, 24)? == 0 => (word(mvhd, 28)?, 108),
@@ -78,8 +84,9 @@ fn samples(
     let mut active = BTreeSet::<usize>::new();
     for (at, entering, index) in edges {
         check()?;
-        // ISO/IEC 14496-12 mdhd v0 duration and stts sample_delta are 32-bit
-        // unsigned integers at 1000 Hz (0..=4,294,967,295 ms, i.e. u32::MAX).
+        // ISO/IEC 14496-12:2026 Clauses 8.4.2 (mdhd v0 duration) and 8.6.1.2
+        // (stts sample_delta) are 32-bit unsigned integers at 1000 Hz
+        // (0..=4,294,967,295 ms, i.e. u32::MAX).
         if at > u64::from(u32::MAX) {
             return Err("Subtitle exceeds the timed text clock range".into());
         }
@@ -199,7 +206,7 @@ pub(crate) fn append_timed_text(
         if atom.header_len == 16 {
             output.write_all(&1u32.to_be_bytes()).map_err(io)?;
         } else {
-            // ISO/IEC 14496-12 32-bit standard box size field (0..=u32::MAX).
+            // ISO/IEC 14496-12:2026 Clause 4.2 32-bit standard box size field (0..=u32::MAX).
             let size = u32::try_from(atom.size).map_err(|_| "Open-ended media box is too large")?;
             output.write_all(&size.to_be_bytes()).map_err(io)?;
         }
@@ -232,7 +239,7 @@ pub(crate) fn append_timed_text(
     output.write_all(&size.to_be_bytes()).map_err(io)?;
     output.seek(SeekFrom::Start(start + size)).map_err(io)?;
     Mp4Writer::write_subtitle_trak_into(&mut moov, &state, id, duration, start + 16, true)?;
-    // ISO/IEC 14496-12 32-bit moov box size field (0..=u32::MAX).
+    // ISO/IEC 14496-12:2026 Clause 4.2 32-bit moov box size field (0..=u32::MAX).
     let size = u32::try_from(moov.len() + 8).map_err(|_| "Movie header too large")?;
     output.write_all(&size.to_be_bytes()).map_err(io)?;
     output.write_all(b"moov").map_err(io)?;
