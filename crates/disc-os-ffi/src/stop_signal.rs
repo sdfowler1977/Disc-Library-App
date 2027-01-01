@@ -19,6 +19,7 @@
 //! | `struct sigaction` | 152 bytes: handler at 0, mask at 8, flags at 136, restorer at 144 | field order from glibc `bits/sigaction.h`, LP64 x86-64 offsets |
 //! | `SA_SIGINFO` | `0x00000004` | `include/uapi/asm-generic/signal-defs.h` |
 //! | `SA_RESETHAND` | `0x80000000` | `include/uapi/asm-generic/signal-defs.h` |
+//! | `SA_RESTART` | `0x10000000` | `include/uapi/asm-generic/signal-defs.h` |
 //! | `SA_RESTORER` | `0x04000000` | `arch/x86/include/uapi/asm/signal.h` |
 //! | `SIG_UNBLOCK` | 1 | glibc `bits/sigaction.h`, where `SIG_BLOCK` = 0 and `SIG_SETMASK` = 2 |
 //! | `SIG_DFL` / `SIG_IGN` | 0 / 1 | glibc `bits/signum-generic.h` |
