@@ -2,6 +2,7 @@
 //! the audit and the saved document.
 
 pub use disc_library::actor_director_search_core;
+pub use disc_library::subtitle_search;
 pub use disc_library::audials_autotag;
 pub use disc_library::audio_ducking;
 pub use disc_library::audio_track_splitter;
@@ -39,6 +40,29 @@ use settings_registry::{
 /// A key that only the basic mode shows and that no preset holds, so every
 /// layer of it can be walked one after another.
 const LAYER_KEY: &str = "cap.basic.motion_threshold";
+
+#[test]
+fn subtitle_search_settings_are_typed_and_offline_by_default() {
+    let mut registry = SettingsRegistry::new();
+    assert_eq!(registry.get_bool("subtitle_search.online"), Ok(false));
+    assert_eq!(registry.get_int("subtitle_search.workers"), Ok(0));
+    for (key, value) in [
+        ("subtitle_search.service", SettingValue::Text("subtitles.json".into())),
+        ("subtitle_search.language", SettingValue::Text("pt-BR".into())),
+        ("subtitle_search.workers", SettingValue::Int(513)),
+        ("subtitle_search.identity", SettingValue::Text("require".into())),
+        ("subtitle_search.delivery", SettingValue::Text("embed".into())),
+        ("subtitle_search.resource_mode", SettingValue::Text("yolo".into())),
+        ("subtitle_search.timeout_ms", SettingValue::Int(9000)),
+        ("subtitle_search.max_bytes", SettingValue::Int(1000000)),
+        ("subtitle_search.online", SettingValue::Bool(true)),
+    ] {
+        registry.set_user(key, value.clone()).unwrap();
+        assert_eq!(registry.get_with_origin(key).unwrap().0, value);
+    }
+    assert!(registry.set_user("subtitle_search.timeout_ms", SettingValue::Int(0)).is_err());
+    assert!(registry.set_user("subtitle_search.delivery", SettingValue::Text("erase".into())).is_err());
+}
 
 #[test]
 fn b_frame_setting_matches_the_encoder_field_range() {

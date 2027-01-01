@@ -21,6 +21,10 @@ use disc_library::memory_budget::{AccountedVec, BudgetLease};
 
 type R<T> = Result<T, String>;
 
+#[path = "mp4/timed_text.rs"]
+mod timed_text;
+pub(crate) use timed_text::append_timed_text;
+
 #[path = "mp4_soundtrack.rs"]
 pub mod soundtrack;
 
@@ -1807,9 +1811,9 @@ impl Mp4Writer {
             if state.sizes.is_empty() {
                 continue;
             }
-            self.write_subtitle_trak_into(
+            Self::write_subtitle_trak_into(
                 &mut out,
-                idx,
+                state,
                 sub_track_id,
                 movie_dur_ms,
                 subtitle_offsets[idx],
@@ -2295,15 +2299,13 @@ impl Mp4Writer {
     }
 
     fn write_subtitle_trak_into(
-        &self,
         out: &mut AccountedVec<u8>,
-        track: usize,
+        state: &SubtitleState,
         track_id: u32,
         movie_dur_ms: u32,
         chunk_offset: u64,
         use_co64: bool,
     ) -> R<()> {
-        let state = &self.subtitles[track];
         let spec = &state.spec;
         let sample_count = state.sizes.len() as u32;
         let media_dur = state

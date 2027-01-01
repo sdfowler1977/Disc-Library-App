@@ -4,7 +4,7 @@
   "id": "widget.disc-library.operations",
   "surface_identity": "page.disc-library.operations",
   "title": "Operations",
-  "content_digest": "sha256:f0f9bc36d2ffef8d3884c404d8bd6c03ecfad0b4206a57b13944a50eca997f8d",
+  "content_digest": "sha256:c246821334b9d5f9e87b1158ecf94922002b71e1732b1d99f7c794d5a81bffef",
   "controls": {
     "teletext_subtitles": {
       "label": "Teletext subtitles",
@@ -81,6 +81,27 @@
         "audio_bitrate_kbps:uint",
         "frame:uint",
         "timestamp_ms:float"
+      ]
+    },
+    "subtitle_search": {
+      "label": "Subtitle search",
+      "actions": ["search", "download"],
+      "fields": [
+        "source:path",
+        "service:text",
+        "online:bool",
+        "title:text",
+        "year:uint",
+        "language:text",
+        "identity:choice:prefer|require|off",
+        "workers:uint",
+        "resource_mode:choice:auto|standard|performance|yolo",
+        "timeout_ms:uint",
+        "max_bytes:uint",
+        "match_id:text",
+        "delivery:choice:sidecar|embed",
+        "output:path",
+        "overwrite:bool"
       ]
     },
     "watch_state": {

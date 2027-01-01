@@ -13,6 +13,16 @@ fn record(properties: Value) -> Value {
 }
 
 #[inline(never)]
+fn properties_subtitle_search(_name: &str, props: &mut Value) {
+    for key in ["source", "service", "title", "language", "match_id", "output"] {
+        props[key]["minLength"] = json!(1);
+    }
+    // Positive timeout (>= 1 ms) and u32 wire width for Request::year (0..=u32::MAX).
+    props["timeout_ms"]["minimum"] = json!(1);
+    props["year"]["maximum"] = json!(u32::MAX);
+}
+
+#[inline(never)]
 fn properties_library_playlists(_name: &str, props: &mut Value) {
     props["items"] = json!({"type":"array","items":{"oneOf":[
         {"type":"string","minLength":1},
@@ -1223,6 +1233,7 @@ fn properties_audio_bitcrusher(_name: &str, props: &mut Value) {
 }
 
 static OPERATION_PROPERTY_PATCHERS: &[(&str, fn(&str, &mut Value))] = &[
+    ("subtitle_search", properties_subtitle_search),
     ("audio_bitcrusher", properties_audio_bitcrusher),
     ("teletext_subtitles", properties_teletext_subtitles),
     (
@@ -1363,7 +1374,10 @@ fn direct(name: &str, description: &str, defaults: &str) -> Value {
     let props = &mut schema["properties"];
     props.as_object_mut().unwrap().remove("input");
     properties(name, props);
-    if name == "watch_state" {
+    if name == "subtitle_search" {
+        schema["required"] = json!(["source"]);
+        schema["additionalProperties"] = json!(false);
+    } else if name == "watch_state" {
         schema["required"] = json!(["action"]);
         schema["additionalProperties"] = json!(false);
     } else if name == "motion_graphics" {

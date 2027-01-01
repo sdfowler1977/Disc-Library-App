@@ -15721,6 +15721,12 @@ struct OperationPanel {
     lip_sync_cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     generation: Option<std::sync::Arc<crate::generation_loss_operation::Progress>>,
     stereo_cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    subtitle_search_cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    subtitle_library: Vec<OperationValue>,
+    subtitle_cues: Vec<crate::captions_engine::Cue>,
+    subtitle_visible: bool,
+    subtitle_page: Option<usize>,
+    subtitle_pages: usize,
     combing: Option<std::sync::Arc<crate::combing_video::Progress>>,
     tremolo_stop: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     silence_stop: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
@@ -15768,6 +15774,9 @@ impl Drop for OperationPanel {
             progress.cancel.store(true, std::sync::atomic::Ordering::Release);
         }
         if let Some(cancel) = &self.stereo_cancel {
+            cancel.store(true, std::sync::atomic::Ordering::Release);
+        }
+        if let Some(cancel) = &self.subtitle_search_cancel {
             cancel.store(true, std::sync::atomic::Ordering::Release);
         }
         if let Some(progress) = &self.combing {
@@ -15942,6 +15951,12 @@ impl Default for OperationPanel {
             lip_sync_cancel: None,
             generation: None,
             stereo_cancel: None,
+            subtitle_search_cancel: None,
+            subtitle_library: Vec::new(),
+            subtitle_cues: Vec::new(),
+            subtitle_visible: false,
+            subtitle_page: None,
+            subtitle_pages: 0,
             combing: None,
             tremolo_stop: None,
             silence_stop: None,
@@ -16023,6 +16038,12 @@ impl OperationPanel {
                 ),
                 _ => true,
             });
+            return fields;
+        }
+        if self.kind == "subtitle_search" {
+            if self.action == "search" {
+                fields.retain(|field| !matches!(field.split(':').next(), Some("output" | "match_id" | "delivery" | "overwrite")));
+            }
             return fields;
         }
         if self.kind == "audio_bitcrusher" {
@@ -17537,6 +17558,9 @@ impl OperationPanel {
         } else {
             self.dynamic_editing.clone()
         };
+        if self.kind == "subtitle_search" {
+            self.subtitle_edit(&editing);
+        }
         if (matches!(
             self.kind,
             "per_app_audio"
@@ -17586,6 +17610,7 @@ impl OperationPanel {
                 | "dvd_nav"
                 | "dvd_remote"
                 | "watch_state"
+                | "subtitle_search"
                 | "playback_loops"
                 | "library_playlists"
                 | "network_delivery"
@@ -19523,6 +19548,11 @@ impl App {
         res
     }
     fn operation_action_inner(&mut self, key: &str) -> R<()> {
+        if self.operation.kind == "subtitle_search" {
+            if let Some(command) = key.strip_prefix("op:subtitle:") {
+                return self.subtitle_action(command);
+            }
+        }
         if let Some(command) = key.strip_prefix("op:versions:") {
             return self.version_action(command);
         }
@@ -20477,9 +20507,15 @@ impl App {
                 self.operation.source.clear();
             }
             self.operation.kind = selected;
+            self.operation.subtitle_library.clear();
+            self.operation.subtitle_cues.clear();
+            self.operation.subtitle_page = None;
+            self.operation.subtitle_pages = 0;
             self.operation.choices_page = index / 4;
             self.operation.action_explicit = false;
-            self.operation.action = if value == "watch_state" {
+            self.operation.action = if value == "subtitle_search" {
+                "search"
+            } else if value == "watch_state" {
                 self.operation.source.clear();
                 "continue"
             } else if value == "transport_srt" {
@@ -22058,6 +22094,9 @@ impl App {
             self.operation.result.clear();
             self.operation.field_page = 0;
             self.operation.dynamic_editing.clear();
+            if value == "subtitle_search" {
+                self.operation.subtitle_defaults()?;
+            }
             if value == "watch_state" {
                 self.refresh_watch_list()?;
             }
@@ -22067,7 +22106,11 @@ impl App {
             self.operation.field_page = page.parse::<usize>().map_err(|_| "Invalid field page")?;
             if matches!(
                 self.operation.kind,
-                "per_app_audio" | "library_export" | "job_notifications" | "faded_color_restoration"
+                "per_app_audio"
+                    | "library_export"
+                    | "subtitle_search"
+                    | "job_notifications"
+                    | "faded_color_restoration"
             ) {
                 self.operation.editing = "";
                 self.operation.dynamic_editing.clear();
@@ -22093,6 +22136,9 @@ impl App {
         }
         if let Some(rest) = key.strip_prefix("op:choice:") {
             let (field, choice) = rest.split_once(':').ok_or("Invalid choice")?;
+            if self.operation.kind == "subtitle_search" && self.operation.field(field) != choice {
+                self.operation.subtitle_edit(field);
+            }
             if self.operation.kind == "audio_fingerprint" && field == "audio_track" {
                 if !matches!(choice, "primary" | "all") {
                     return Err("Unknown track choice".into());
@@ -22168,6 +22214,9 @@ impl App {
             return Ok(());
         }
         if let Some(field) = key.strip_prefix("op:toggle:") {
+            if self.operation.kind == "subtitle_search" && field == "online" {
+                self.operation.subtitle_edit(field);
+            }
             if !widget_list(self.operation.kind, "fields")
                 .into_iter()
                 .any(|s| s == format!("{field}:bool"))
@@ -22200,6 +22249,12 @@ impl App {
             return Ok(());
         }
         if let Some(value) = key.strip_prefix("op:action:") {
+            if self.operation.kind == "subtitle_search" {
+                if !widget_list("subtitle_search", "actions").contains(&value) {
+                    return Err("Unknown subtitle action".into());
+                }
+                self.operation.fields.remove("overwrite");
+            }
             if self.operation.kind == "replay_gain_tagging" && self.operation.action != value {
                 self.operation.fields.remove("overwrite");
                 self.operation.fields.remove("in_place");
@@ -22802,6 +22857,9 @@ impl App {
                         *target = path.to_string_lossy().into_owned();
                     }
                 }
+                if self.operation.kind == "subtitle_search" {
+                    self.operation.subtitle_edit(field);
+                }
                 if self.operation.kind == "ab_compare" && matches!(field, "source" | "second") {
                     self.operation.ab_pair = None;
                     crate::comparison::clear_preview();
@@ -22858,6 +22916,7 @@ impl App {
                     | "target_quality_encoding"
                     | "keyframe_restoration"
                     | "live_private_data_redaction"
+                    | "subtitle_search"
                     | "audio_bitcrusher"
                     | "audio_declipping"
                     | "lip_sync_correction"
@@ -22938,6 +22997,13 @@ impl App {
                     let result = crate::engine_cli::operation_input(&name, &payload, true)
                         .and_then(|fields| crate::engine_cli::teleprompter_operation(&fields, Some(&cancel)));
                     let _ = tx.send(result);
+                });
+            } else if name == "subtitle_search" {
+                let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+                self.operation.subtitle_search_cancel = Some(cancel.clone());
+                self.operation.job_page = 0;
+                thread::spawn(move || {
+                    let _ = tx.send(crate::engine_cli::operation_cancellable(&name, &payload, &cancel));
                 });
             } else if name == "audio_bitcrusher" {
                 let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -24557,6 +24623,7 @@ impl App {
             };
             if let Some(result) = result {
                 self.operation.running = false;
+                self.operation.subtitle_search_cancel = None;
                 self.operation.movie = None;
                 self.operation.versions.cancel = None;
                 self.operation.stereo_cancel = None;
@@ -24641,7 +24708,9 @@ impl App {
                         if let Some(id) = job["id"].as_u64() {
                             self.operation.id = id.to_string();
                         }
-                        if self.operation.kind == "media_version_grouping" {
+                        if self.operation.kind == "subtitle_search" {
+                            v["message"].as_str().unwrap_or_default().to_owned()
+                        } else if self.operation.kind == "media_version_grouping" {
                             self.operation.job_page = 0;
                             self.operation.action = "scan";
                             self.operation.fields.insert("root".into(), v["root"].as_str().unwrap_or_default().into());
@@ -25812,6 +25881,8 @@ impl App {
             ("actor_director_tag_search", "edit_credits") => "Save manual actor and director credits on a library item and mark them as protected user edits.",
             ("actor_director_tag_search", "sources") => "List, add or remove configured online metadata sources for optional credit lookup.",
             ("actor_director_tag_search", _) => "Search the local catalog by actor or director by default. Turn on online lookup or use Online search to query configured metadata sources.",
+            ("subtitle_search", "download") => "Save the selected release beside the video or add a selectable track to a separate MP4 or MOV.",
+            ("subtitle_search", _) => "Choose a video and a language, then search a local catalog or your online subtitle service.",
             ("media_version_grouping", _) => "Compare recordings and choose a preferred copy. Group changes leave media files untouched.",
             ("generation_loss_detection", _) => "Review compression by shot. Higher sensitivity flags weaker evidence. The source stays unchanged.",
             ("job_notifications", "configure") if self.operation.field_page > 0 =>
@@ -25934,6 +26005,10 @@ impl App {
         }
         if self.operation.kind == "watch_state" {
             self.draw_watch(c, x + 24, width - 48, h - 50);
+            return;
+        }
+        if self.operation.kind == "subtitle_search" {
+            self.draw_subtitles(c, x + 24, width - 48, h - 50);
             return;
         }
         let actions = widget_list(self.operation.kind, "actions");

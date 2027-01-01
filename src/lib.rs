@@ -86,6 +86,7 @@ pub mod radio_song_history;
 pub mod broadcast_capture;
 pub mod desktop_audio_loopback;
 pub mod captions_engine;
+pub mod subtitle_search;
 pub mod teletext_subtitles;
 pub mod chroma_key;
 pub mod cd_rip;
