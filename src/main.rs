@@ -61,6 +61,8 @@ mod replay_gain_tagging;
 mod audio_phaser;
 mod audio_reverb;
 mod flanger_effect;
+mod dereverberation;
+mod au_import;
 mod stereo_media;
 mod tremolo_media;
 mod vibrato;

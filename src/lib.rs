@@ -72,6 +72,7 @@ pub mod audio_bitcrusher;
 pub mod replay_gain;
 pub mod audio_restoration;
 pub mod audio_declipping;
+pub mod audio_dereverberation;
 pub mod live_voice_chain;
 pub mod audio_waveform_editor;
 pub mod spectral_editor_defaults;

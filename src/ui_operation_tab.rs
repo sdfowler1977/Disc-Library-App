@@ -6398,6 +6398,41 @@ fn replay_gain_lines(response: &OperationValue) -> Vec<String> {
     lines
 }
 
+fn dereverberation_lines(response: &OperationValue) -> Vec<String> {
+    let mut lines = Vec::new();
+    let settings = &response["settings"];
+    if response["action"] == "render" {
+        let origin = if response["estimated_decay_s"].is_number() {
+            "measured"
+        } else if settings["decay_mode"] == "auto" {
+            "initial estimate"
+        } else {
+            "manual"
+        };
+        lines.push(format!("Track {}  ·  {} Hz  ·  {} channels  ·  {} frames",
+            response["track"], response["sample_rate"], response["channels"], response["frames"]));
+        lines.push(format!("Decay {:.3} s ({origin})  ·  {} workers used",
+            response["decay_s"].as_f64().unwrap_or_default(), response["workers_used"]));
+        if response["video_preserved"] == true {
+            lines.push(format!("Video retained with {} audio tracks", response["audio_tracks"]));
+        }
+        push_wrapped(&mut lines, response["output"].as_str().unwrap_or_default().to_owned());
+    } else {
+        let status = if response["enabled"] == true { "enabled" } else { "disabled" };
+        lines.push(format!("{}  ·  Room suppression {status}", response["source_id"].as_str().unwrap_or_default()));
+        if response["active_sessions"] == 0 {
+            lines.push("Saved for the next studio session".into());
+        } else {
+            lines.push(format!("Active studio sessions   {}", response["active_sessions"]));
+        }
+    }
+    if settings.is_object() {
+        lines.push(format!("Strength {}  ·  Wet mix {}  ·  Early sound {} ms",
+            settings["strength"], settings["mix"], settings["early_ms"]));
+    }
+    lines
+}
+
 fn vibrato_lines(response: &OperationValue) -> Vec<String> {
     let waveform = match response["waveform"].as_str() {
         Some("smoothed_square") => "Smoothed square",
@@ -14184,6 +14219,9 @@ fn operation_result_lines(
             }
             return Some((lines, if analyzed { "Analysis" } else { "Delivery" }));
         }
+        if kind == "audio_dereverberation" {
+            return Some((dereverberation_lines(resp), "Sound"));
+        }
         if kind == "audio_vibrato" {
             return Some((vibrato_lines(resp), ""));
         }
@@ -14875,6 +14913,7 @@ fn operation_result_lines(
                 | "audio_declipping"
                 | "audio_phaser"
                 | "audio_reverb"
+                | "audio_dereverberation"
                 | "audio_stereo_widening"
                 | "audio_tremolo"
                 | "audio_vibrato"
@@ -15736,6 +15775,7 @@ struct OperationPanel {
     gain_cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     declipping_stop: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     lip_sync_cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    audio_cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     generation: Option<std::sync::Arc<crate::generation_loss_operation::Progress>>,
     stereo_cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     subtitle_search_cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
@@ -15814,6 +15854,9 @@ impl Drop for OperationPanel {
             progress
                 .cancel
                 .store(true, std::sync::atomic::Ordering::Release);
+        }
+        if let Some(cancel) = &self.audio_cancel {
+            cancel.store(true, std::sync::atomic::Ordering::Release);
         }
         if let Some(stop) = &self.tremolo_stop {
             stop.store(true, std::sync::atomic::Ordering::Release);
@@ -15978,6 +16021,7 @@ impl Default for OperationPanel {
             tremolo_stop: None,
             silence_stop: None,
             bitcrusher_stop: None,
+            audio_cancel: None,
             vibrato_cancel: None,
             transfer_cancel: None,
             watch_folder_stop: None,
@@ -16090,6 +16134,12 @@ impl OperationPanel {
         }
         if self.kind == "audio_declipping" && self.action == "analyze" {
             fields.retain(|field| !matches!(*field, "output:path" | "overwrite:bool"));
+        }
+        if self.kind == "audio_dereverberation" {
+            fields.retain(|spec| crate::dereverberation::visible(
+                self.action, spec.split(':').next().unwrap_or_default(),
+            ));
+            return fields;
         }
         if self.kind == "media_version_grouping" {
             fields.retain(|spec| match self.action {
@@ -17528,7 +17578,7 @@ impl OperationPanel {
             self.remap_defaults[key].as_str().unwrap_or("")
         } else if raw.is_empty() && self.kind == "live_voice_chain" {
             self.voice_defaults[key].as_str().unwrap_or("")
-        } else if raw.is_empty() && matches!(self.kind, "audio_declipping" | "lip_sync_correction") {
+        } else if raw.is_empty() && matches!(self.kind, "audio_declipping" | "audio_dereverberation" | "lip_sync_correction") {
             self.remap_defaults[key].as_str().unwrap_or("")
         } else if raw.is_empty() && self.kind == "audio_stereo_widening" {
             self.remap_defaults[key].as_str().unwrap_or("")
@@ -17596,6 +17646,7 @@ impl OperationPanel {
                 | "keyframe_restoration"
                 | "audio_bitcrusher"
                 | "audio_declipping"
+                | "audio_dereverberation"
                 | "lip_sync_correction"
                 | "audio_tremolo"
                 | "audio_phaser"
@@ -17656,6 +17707,7 @@ impl OperationPanel {
                 | "intro_credits_markers"
                 | "audio_ducking"
                 | "audio_declipping"
+                | "audio_dereverberation"
                 | "desktop_audio_loopback"
                 | "spectral_audio_editor"
                 | "audio_fingerprint"
@@ -19883,6 +19935,12 @@ impl App {
             }
             return Ok(());
         }
+        if key == "op:cancel-audio" {
+            if let Some(cancel) = &self.operation.audio_cancel {
+                cancel.store(true, std::sync::atomic::Ordering::Release);
+            }
+            return Ok(());
+        }
         if key == "op:cancel-vibrato" {
             if let Some(cancel) = &self.operation.vibrato_cancel {
                 cancel.store(true, std::sync::atomic::Ordering::Release);
@@ -20739,6 +20797,11 @@ impl App {
                 crate::engine_cli::color_restoration_defaults()?
             } else if value == "audio_declipping" {
                 self.operation.workers.clear();
+                self.operation.output.clear();
+                crate::engine_cli::operation_input(value, "{}", true)?
+            } else if value == "audio_dereverberation" {
+                self.operation.workers.clear();
+                self.operation.bitrate.clear();
                 self.operation.output.clear();
                 crate::engine_cli::operation_input(value, "{}", true)?
             } else if value == "lip_sync_correction" {
@@ -22293,6 +22356,11 @@ impl App {
                 self.operation.result.clear();
                 self.operation.fields.remove("overwrite");
             }
+            if self.operation.kind == "audio_dereverberation" && self.operation.action != value {
+                self.operation.result.clear();
+                self.operation.last_response = None;
+                self.operation.fields.remove("overwrite");
+            }
             if self.operation.kind == "media_version_grouping" {
                 if !crate::media_version_grouping::ACTIONS.contains(&value) {
                     return Err("Unknown version action".into());
@@ -22692,6 +22760,7 @@ impl App {
                 "photo_slideshow"
                     | "video_stabilizer"
                     | "target_quality_encoding"
+                    | "audio_dereverberation"
                     | "keyframe_restoration"
                     | "lip_sync_correction"
                     | "faded_color_restoration"
@@ -22741,7 +22810,8 @@ impl App {
                 || (self.operation.kind == "media_organizer"
                     && field == "output"
                     && !self.operation.field("source_folder").is_empty());
-            let title = if album_folder {
+            let title = if album_folder || (movie && self.operation.kind == "audio_dereverberation")
+            {
                 "Choose the destination folder".into()
             } else if bitcrusher_folder
                 || declipped
@@ -22772,6 +22842,16 @@ impl App {
                     self.operation.fields.remove("overwrite");
                 } else if declipped {
                     path.push(crate::audio_declipping_media::output_name(&self.operation.source));
+                    self.operation.fields.remove("overwrite");
+                } else if self.operation.kind == "audio_dereverberation" && movie {
+                    let source = std::path::Path::new(&self.operation.source);
+                    let stem = source.file_stem().and_then(|s| s.to_str()).unwrap_or("Sound");
+                    let format = match self.operation.display_choice("format") {
+                        "auto" | "" => disc_library::audio_codecs::AudioFormat::from_path(source)
+                            .map(|f| f.extension()).unwrap_or("wav"),
+                        selected => selected,
+                    };
+                    path.push(format!("{stem}-dry.{format}"));
                     self.operation.fields.remove("overwrite");
                 } else if vibrato {
                     let source = std::path::Path::new(&self.operation.source);
@@ -22947,6 +23027,7 @@ impl App {
                     | "subtitle_search"
                     | "audio_bitcrusher"
                     | "audio_declipping"
+                    | "audio_dereverberation"
                     | "lip_sync_correction"
                     | "audio_phaser"
                     | "audio_tremolo"
@@ -23057,6 +23138,12 @@ impl App {
                         crate::engine_cli::gui_operation(&name, &payload)
                     });
                     let _ = tx.send(result);
+                });
+            } else if name == "audio_dereverberation" {
+                let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+                self.operation.audio_cancel = Some(cancel.clone());
+                thread::spawn(move || {
+                    let _ = tx.send(crate::engine_cli::operation_cancellable(&name, &payload, &cancel));
                 });
             } else if name == "lip_sync_correction" {
                 let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -23469,6 +23556,16 @@ impl App {
                 "track" => "All soundtracks".into(),
                 _ => format!("Default   {default}"),
             }
+        } else if self.operation.kind == "audio_dereverberation" {
+            let default = &self.operation.remap_defaults[key];
+            match key {
+                "source" => "Choose audio or video".into(),
+                "output" => "New audio or movie path".into(),
+                "source_id" => "mic, desktop, track:N or ID".into(),
+                "workers" | "bitrate_kbps" if default.is_null() || default == 0 => "Automatic".into(),
+                "track" => "First soundtrack (0)".into(),
+                _ => format!("Default   {default}"),
+            }
         } else if self.operation.kind == "lip_sync_correction" {
             let default = &self.operation.remap_defaults[key];
             match key {
@@ -23733,6 +23830,7 @@ impl App {
                         | "keyframe_restoration"
                         | "audio_bitcrusher"
                         | "audio_declipping"
+                        | "audio_dereverberation"
                         | "lip_sync_correction"
                         | "audio_phaser"
                         | "audio_tremolo"
@@ -24668,6 +24766,7 @@ impl App {
                 self.operation.gain_cancel = None;
                 self.operation.declipping_stop = None;
                 self.operation.lip_sync_cancel = None;
+                self.operation.audio_cancel = None;
                 self.operation.generation = None;
                 self.operation.combing = None;
                 self.operation.tremolo_stop = None;
@@ -24764,6 +24863,8 @@ impl App {
                             format_remote_lines(&v).join("\n")
                         } else if self.operation.kind == "lip_sync_correction" {
                             format_lip_sync_lines(&v).join("\n")
+                        } else if self.operation.kind == "audio_dereverberation" {
+                            dereverberation_lines(&v).join("\n")
                         } else if self.operation.kind == "generation_loss_detection" {
                             format_generation_loss_lines(&v).join("\n")
                         } else if self.operation.kind == "keyframe_restoration" {
@@ -26404,6 +26505,9 @@ impl App {
                 ("jpeg2000", "decode_video") => "Decode vid",
                 ("jpeg2000", "transcode") => "Transcode",
                 ("jpeg2000", "verify") => "Verify",
+                ("audio_dereverberation", "render") => "File",
+                ("audio_dereverberation", "live") => "Studio",
+                ("audio_dereverberation", "disable") => "Disable",
                 _ => *a,
             };
             self.btn(
@@ -26793,6 +26897,8 @@ impl App {
                         _ => key,
                     };
                     format!("{caption}  ·  {}", if enabled { "On" } else { "Off" })
+                } else if self.operation.kind == "audio_dereverberation" && key == "overwrite" {
+                    format!("Replace existing file  ·  {}", if enabled { "On" } else { "Off" })
                 } else if self.operation.kind == "desktop_audio_loopback" {
                     format!(
                         "{}: {}{}",
@@ -26927,6 +27033,9 @@ impl App {
                         ("audio_bitcrusher", "dither") => "Dither".into(),
                         ("audio_bitcrusher", "low_bit_mode") => "Low-bit mode".into(),
                         ("audio_bitcrusher", "bit_op") => "Bit operation".into(),
+                        ("audio_dereverberation", "resource_mode") => "Resource mode".into(),
+                        ("audio_dereverberation", "decay_mode") => "Decay estimation".into(),
+                        ("audio_dereverberation", "format") => "Output format".into(),
                         ("surround_upmix", "layout") => "Target layout".into(),
                         ("surround_upmix", "mode") => "Upmix mode".into(),
                         ("surround_upmix", "center_extract") => "Centre extraction".into(),
@@ -27152,7 +27261,7 @@ impl App {
                         }
                     } else if matches!(
                         self.operation.kind,
-                        "live_voice_chain" | "audio_tremolo" | "audio_vibrato"
+                        "live_voice_chain" | "audio_dereverberation" | "audio_tremolo" | "audio_vibrato"
                     ) && key == "format"
                     {
                         if current.is_empty() || current == "auto" {
@@ -27662,6 +27771,17 @@ impl App {
                         "max_lift_db" => "Maximum peak lift (dB)",
                         "track" => "Soundtrack (first is 0)",
                         "workers" => "Workers (0 = auto)", _ => key,
+                    }.to_owned()
+                } else if self.operation.kind == "audio_dereverberation" {
+                    match key {
+                        "source" => "Source audio or video", "output" => "Output file",
+                        "source_id" => "Studio source ID", "track" => "Soundtrack (from 0)",
+                        "strength" => "Suppression (0–1)", "mix" => "Wet mix (0–1)",
+                        "early_ms" => "Preserve early sound (ms)", "analysis_ms" => "Analysis window (ms)",
+                        "smoothing_ms" => "Gain smoothing (ms)", "bands" => "Frequency bands",
+                        "decay_s" if self.operation.display_choice("decay_mode") == "auto" => "Initial decay (s)",
+                        "decay_s" => "Room decay RT60 (s)", "workers" => "Workers (0 for auto)",
+                        "bitrate_kbps" => "Audio bitrate (kbps)", _ => key,
                     }.to_owned()
                 } else if self.operation.kind == "lip_sync_correction" {
                     match key {
@@ -28258,6 +28378,7 @@ impl App {
                     | "live_private_data_redaction"
                     | "replay_gain_tagging"
                     | "audio_declipping"
+                    | "audio_dereverberation"
                     | "lip_sync_correction"
                     | "teletext_subtitles"
                     | "faded_color_restoration"
@@ -28407,6 +28528,13 @@ impl App {
                 "Export movie"
             } else if self.operation.kind == "audio_declipping" {
                 if self.operation.action == "analyze" { "Analyze clipping" } else { "Repair audio" }
+            } else if self.operation.kind == "audio_dereverberation" {
+                match self.operation.action {
+                    "live" => "Apply filter",
+                    "disable" => "Disable",
+                    "status" => "Check status",
+                    _ => "Render file",
+                }
             } else if self.operation.kind == "lip_sync_correction" {
                 let mode = self.operation.field("mode");
                 if mode == "analyze" || (mode.is_empty() && self.operation.remap_defaults["mode"] == "analyze") {
@@ -28488,6 +28616,8 @@ impl App {
             self.btn(c, x + 198, submit_y, 160, 40, "op:cancel-declipping", "Cancel", 0);
         } else if self.operation.lip_sync_cancel.is_some() {
             self.btn(c, x + 198, submit_y, 160, 40, "op:cancel-lip-sync", "Cancel", 0);
+        } else if self.operation.audio_cancel.is_some() {
+            self.btn(c, x + 198, submit_y, 160, 40, "op:cancel-audio", "Cancel", 0);
         } else if self.operation.subtitle_cancel.is_some() {
             self.btn(c, x + 198, submit_y, 160, 40, "op:cancel-subtitles", "Cancel", 0);
         } else if self.operation.vibrato_cancel.is_some() {
@@ -44687,6 +44817,84 @@ mod operation_tests {
         assert!(lines[1].contains("Mono at 48000 Hz"));
         app.draw(&mut canvas);
         snapshot(&mut canvas, "declipping-delivery.png");
+    }
+
+    #[test]
+    fn audio_dereverberation_panel_renders_cancels_and_controls_studio_sources() {
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("room-panel");
+        let source = data.path.join("dialogue.flac");
+        let output = data.path.join("dialogue.wav");
+        let samples = (0..24_000).map(|i| {
+            let t = i as f32 / 48_000.0;
+            0.5 * (std::f32::consts::TAU * 800.0 * t).sin() * (-10.0 * (t - 0.1).max(0.0)).exp()
+        }).collect();
+        let track = disc_library::audio_codecs::PcmTrack::new(48_000, 1, samples);
+        fs::write(&source,disc_library::audio_codecs::flac::encode_flac(&track).unwrap()).unwrap();
+        let mut app = App::new(start(true));
+        let mut canvas = Canvas::new(1440, 900);
+        app.action("operations_page").unwrap();
+        app.action("op:kind:audio_dereverberation").unwrap();
+        let mut reached = BTreeSet::new();
+        for action in ["render","live","disable","status"] {
+            app.action(&format!("op:action:{action}")).unwrap();
+            for page in 0..app.operation.visible_fields().len().div_ceil(9) {
+                app.action(&format!("op:fields:{page}")).unwrap();
+                app.draw(&mut canvas);
+                reached.extend(app.hits.iter().map(|h|h.action.clone()));
+                if let Some(dir) = std::env::var_os("DISC_LIBRARY_PANEL_SNAPSHOTS") {
+                    let path = std::path::PathBuf::from(dir).join(format!("{action}-{page}.png"));
+                    fs::write(path, crate::snapshot_png::encode(1440, 900, canvas.data(), &[])).unwrap();
+                }
+            }
+        }
+        for action in ["render", "live", "disable", "status"] {
+            assert!(reached.contains(&format!("op:action:{action}")), "{action}");
+        }
+        for spec in widget_list("audio_dereverberation","fields") {
+            let key = spec.split(':').next().unwrap();
+            assert!(reached.iter().any(|h|h==&format!("op:field:{key}") ||
+                h==&format!("op:toggle:{key}") || h.starts_with(&format!("op:choice:{key}:"))),"{key}");
+        }
+        app.action("op:action:render").unwrap();
+        for (key, value) in [("source",source.to_str().unwrap()), ("output",output.to_str().unwrap()),
+            ("strength","0.97"),("mix","0.75"),("decay_s","0.41"),("workers","3")] {
+            app.action(&format!("op:field:{key}")).unwrap();
+            app.input(value);
+        }
+        app.action("op:choice:decay_mode:manual").unwrap();
+        app.action("op:toggle:overwrite").unwrap();
+        app.action("op:field:output").unwrap();
+        app.input("x\u{8}");
+        assert!(!app.operation.effective_bool("overwrite"));
+        fs::write(&output,b"original").unwrap();
+        app.action("op:toggle:overwrite").unwrap();
+        app.action("op:execute").unwrap();
+        assert!(app.operation.audio_cancel.is_some());
+        app.action("op:cancel-audio").unwrap();
+        wait_for_operation(&mut app,&mut canvas);
+        assert!(app.operation.result.contains("cancel"),"{}",app.operation.result);
+        assert_eq!(fs::read(&output).unwrap(),b"original");
+        app.action("op:toggle:overwrite").unwrap();
+        execute(&mut app,&mut canvas);
+        let response = app.operation.last_response.as_ref().expect(&app.operation.result);
+        assert_eq!(response["workers"],3);
+        assert_eq!(response["settings"]["strength"],0.97);
+        assert_eq!(response["settings"]["mix"],0.75);
+        assert!(app.operation.result.contains("0.410 s (manual)"),"{}",app.operation.result);
+        assert_eq!(crate::audio_mastering::read_wave(&output).unwrap().frames(),24_000);
+        app.action("op:action:live").unwrap();
+        app.action("op:field:source_id").unwrap();
+        app.input("mic");
+        for action in ["live","status","disable","status"] {
+            app.action(&format!("op:action:{action}")).unwrap();
+            execute(&mut app,&mut canvas);
+            let result = app.operation.last_response.as_ref().expect(&app.operation.result);
+            assert_eq!(result["source_id"],"mic");
+            assert_eq!(result["action"],action);
+            if action == "live" { assert_eq!(result["settings"]["mix"],0.75); }
+        }
+        assert_eq!(app.operation.last_response.as_ref().unwrap()["enabled"],false);
     }
 
     #[test]

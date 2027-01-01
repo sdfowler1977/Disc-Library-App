@@ -9327,8 +9327,14 @@ fn operation_defaults_inner(
     if name == "audio_declipping" {
         crate::audio_declipping_media::validate_defaults(&values)?;
     }
+    if name == "audio_dereverberation" {
+        crate::dereverberation::validate_defaults(&values)?;
+    }
     if name == "audio_stereo_widening" {
         crate::stereo_media::validate_defaults(&values)?;
+    }
+    if name == "au_import" {
+        crate::au_import::validate_defaults(&values)?;
     }
     if name == "audio_tremolo" {
         for field in ["track", "overwrite"] {
@@ -10206,6 +10212,11 @@ pub fn operation_cancellable(
             let x = operation_input(name, input, false)?;
             crate::audio_declipping_media::operation(&x, Some(cancel))
         }
+        "audio_dereverberation" => {
+            sync_memory_budget_settings()?;
+            let x = operation_input(name, input, false)?;
+            crate::dereverberation::operation(&x, Some(cancel))
+        }
         "lip_sync_correction" => {
             sync_memory_budget_settings()?;
             let x = operation_input(name, input, false)?;
@@ -10854,6 +10865,9 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
     if name == crate::private_data_redaction::NAME && !defaults {
         crate::private_data_redaction::validate_fields(&explicit)?;
     }
+    if name == "audio_dereverberation" && !defaults {
+        crate::dereverberation::validate_request(request)?;
+    }
     if matches!(
         name,
         "video_filters"
@@ -11215,10 +11229,12 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
                 | "actor_director_tag_search"
                 | "live_voice_chain"
                 | "audio_bitcrusher"
+                | "audio_dereverberation"
                 | "audio_vibrato"
                 | "audio_phaser"
                 | "audio_stereo_widening"
                 | "audio_tremolo"
+                | "au_import"
                 | "media_version_grouping"
                 | "portable_device_transfer"
                 | "bloom_effect"
@@ -12740,6 +12756,11 @@ fn run_operation_inner(
             sync_memory_budget_settings()?;
             crate::audio_declipping_media::operation(&x, crate::net::operation_token().as_deref())
         }
+        "audio_dereverberation" => {
+            sync_memory_budget_settings()?;
+            crate::dereverberation::operation(&x, crate::net::operation_token().as_deref())
+        }
+        "au_import" => crate::au_import::operation(&x),
         "audio_stereo_widening" => crate::stereo_media::operation(
             &x, &std::sync::atomic::AtomicBool::new(false),
         ),
