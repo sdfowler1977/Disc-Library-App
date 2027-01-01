@@ -11,7 +11,7 @@ use std::fs;
 use std::path::Path;
 
 use disc_library::audio_codecs::{
-    aiff, alac, flac, mpeg_audio, ogg, opus, order_english_first, resample_f32, AudioFormat,
+    aiff, alac, flac, mpeg_audio, ogg, opus, order_english_first, pvf, resample_f32, AudioFormat,
     PcmTrack,
 };
 use disc_library::media_organizer::{probe_magic, MediaSignature};
@@ -918,7 +918,13 @@ fn read_media_inner(
         return finish_audio(vec![crate::footage::pcm_from_mp2(&bytes)?]);
     }
 
-    // 11. Legacy video/audio containers (AVI, WMV/ASF, MPEG-PS/VOB, MPEG-TS, FLV, Bink, Smacker, DV, etc.)
+    // 11. Portable Voice Format (PVF1 binary or PVF2 ASCII text header)
+    if pvf::looks_like_pvf(prefix) {
+        let bytes = crate::conversion_resources::read(path)?;
+        return finish_audio(vec![pcm_to_soundtrack(pvf::decode_pvf(&bytes)?)]);
+    }
+
+    // 12. Legacy video/audio containers (AVI, WMV/ASF, MPEG-PS/VOB, MPEG-TS, FLV, Bink, Smacker, DV, etc.)
     let clip = crate::footage::read(path)?;
     let video_decoded = if !clip.frames.is_empty() && clip.width > 0 && clip.height > 0 {
         Some(DecodedVideo {
