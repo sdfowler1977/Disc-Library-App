@@ -148,8 +148,82 @@ pub fn interpolation_phases() -> [[f64; OVERSAMPLE_WIDTH]; OVERSAMPLE_PHASES] {
     phases
 }
 
-/// Channel weights for PCM in speaker order. The low-frequency effects
-/// channel is excluded from loudness, but remains in true-peak detection.
+/// A rendered PCM channel's loudspeaker position for advanced loudness
+/// measurement. Angles use the BS.1770 convention: zero azimuth is in front,
+/// positive azimuth is to the right, and positive elevation is above the
+/// listener. LFE channels are excluded from loudness but remain in peak
+/// detection.
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LoudnessChannelPosition {
+    pub azimuth_degrees: f64,
+    pub elevation_degrees: f64,
+    #[serde(default)]
+    pub low_frequency_effect: bool,
+}
+
+/// Metadata for object-based audio that has already been rendered to PCM.
+/// BS.1770-6 Annex 4 measures after rendering and asks that both the
+/// loudspeaker configuration and rendering method be reported.
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LoudnessRenderContext {
+    pub loudspeaker_configuration: String,
+    pub rendering_algorithm: String,
+}
+
+/// ITU-R BS.1770-6 Annex 3 Table 7, in listener-centred spherical coordinates.
+/// One full turn gives azimuth ±180°, the two poles give elevation ±90°.
+/// The middle layer excludes both ±30° elevation boundaries.
+///
+/// A channel is weighted 1.41 when it is in the middle layer, at an absolute
+/// azimuth from 60 through 120 degrees. Other main channels carry weight 1.0;
+/// LFE channels carry 0.0. Supplying a position for every rendered channel is
+/// required so an advanced layout is never silently treated as an equal-weight
+/// array.
+pub fn speaker_measurement_weights(positions: &[LoudnessChannelPosition]) -> R<Vec<f64>> {
+    if positions.is_empty() {
+        return Err("advanced loudness measurement needs at least one speaker position".into());
+    }
+    for (index, position) in positions.iter().enumerate() {
+        if !position.azimuth_degrees.is_finite()
+            || !(-180.0..=180.0).contains(&position.azimuth_degrees)
+        {
+            return Err(format!(
+                "speaker position {index} azimuth must be between -180 and 180 degrees"
+            ));
+        }
+        if !position.elevation_degrees.is_finite()
+            || !(-90.0..=90.0).contains(&position.elevation_degrees)
+        {
+            return Err(format!(
+                "speaker position {index} elevation must be between -90 and 90 degrees"
+            ));
+        }
+    }
+    Ok(positions
+        .iter()
+        .map(|position| {
+            if position.low_frequency_effect {
+                0.0
+            } else if position.elevation_degrees.abs() < 30.0
+                && (60.0..=120.0).contains(&position.azimuth_degrees.abs())
+            {
+                1.41
+            } else {
+                1.0
+            }
+        })
+        .collect())
+}
+
+/// Studio PCM order (see docs/live-loudness.md) defines 1–8 channels up
+/// through 7.1. Quad has two fronts, 5.0 has three, and 5.1–7.1 put LFE
+/// at zero-based index 3. Larger layouts use explicit positions.
+/// Standard channel weights for PCM in the published speaker order. The
+/// low-frequency effects channel is excluded from loudness, but remains in
+/// true-peak detection. Advanced layouts need explicit speaker positions and
+/// return an empty vector here rather than receiving fabricated equal weights.
 pub fn measurement_weights(channels: usize) -> Vec<f64> {
     let mut weights = vec![1.0; channels];
     let surround = match channels {
@@ -159,10 +233,45 @@ pub fn measurement_weights(channels: usize) -> Vec<f64> {
             weights[3] = 0.0;
             4
         }
-        _ => return weights,
+        1..=3 => return weights,
+        _ => return Vec::new(),
     };
     weights[surround..].fill(1.41);
     weights
+}
+
+/// The measurement weights of one programme layout.
+///
+/// A standard layout takes the published weights of its channel order. Any
+/// other layout - an advanced one, or one a caller describes - takes the
+/// Annex 3 weights of the positions supplied for it. A layout that is neither
+/// standard nor described has no weights, because inventing them would move
+/// the measured loudness without anything having chosen it.
+pub fn measurement_weights_for(
+    channels: usize,
+    positions: Option<&[LoudnessChannelPosition]>,
+) -> R<Vec<f64>> {
+    match positions {
+        Some(positions) => {
+            if positions.len() != channels {
+                return Err(format!(
+                    "ITU-R BS.1770-6 Annex 3 needs one speaker position for each of the {channels} channels, got {}",
+                    positions.len()
+                ));
+            }
+            speaker_measurement_weights(positions)
+        }
+        None => {
+            let weights = measurement_weights(channels);
+            if weights.len() == channels {
+                Ok(weights)
+            } else {
+                Err(format!(
+                    "ITU-R BS.1770-6 Annex 3 needs one speaker position for each of the {channels} channels"
+                ))
+            }
+        }
+    }
 }
 
 /// A sound track held in memory: a sample rate and any number of channels.

@@ -420,12 +420,20 @@ fn selection(
     let npu_contended = compute
         .and_then(|c| c.npu.as_ref().err())
         .filter(|e| disc_os_ffi::compute::is_npu_contention_error(e));
+    let npu_shutdown = compute
+        .and_then(|c| c.npu.as_ref().err())
+        .filter(|e| disc_os_ffi::compute::is_npu_shutdown_error(e));
     let gpu = compute.is_some_and(|c| c.gpu.is_ok());
     let dsp = signal.is_some_and(|s| s.unsigned.is_ok());
     let unavailable = |name: &str, result: Option<&Result<String, String>>| match result {
         Some(Err(error)) => format!("{name}: {error}"),
         _ => format!("{name} unavailable"),
     };
+    if let Some(reason) = npu_shutdown {
+        if matches!(backend_name(&o.accelerator), "auto" | "npu") {
+            return ("cpu", format!("NPU aborted during shutdown: {reason}"));
+        }
+    }
     match backend_name(&o.accelerator) {
         "cpu" => ("cpu", "CPU requested".into()),
         "npu" if npu => ("npu", "NPU available".into()),
@@ -1040,6 +1048,12 @@ fn process_frame(
     let mut deferred_compares = Vec::new();
     let mut receipts = Vec::with_capacity(channels);
     for (channel, source) in pixels.chunks_exact(plane).enumerate() {
+        if disc_os_ffi::fs::shutdown_requested() {
+            if let Some(scope) = npu_scope.take() {
+                let _ = scope.close();
+            }
+            return Err("NPU shutdown requested; aborted accelerator frame processing".into());
+        }
         let (result, mut receipt) = process_plane_scoped(
             source,
             width,
@@ -1535,6 +1549,12 @@ fn process_plane_scoped(
     let mut first_selected = "cpu";
     let mut fallback_reason = None;
     for rect in rects.iter() {
+        if disc_os_ffi::fs::shutdown_requested() {
+            if let Some(scope) = npu_scope.take() {
+                let _ = scope.close();
+            }
+            return Err("accelerator tile dispatch aborted due to process shutdown".into());
+        }
         let mut executed_id = None;
         let (p95, retry) = {
             let mut g = state().lock().unwrap();
@@ -1724,11 +1744,22 @@ fn process_plane_scoped(
                     successful_lease = lease;
                     break;
                 }
-                Err(error) => fallback_errors.push(format!(
-                    "tile {}: {}: {error}",
-                    actual_count,
-                    id.as_deref().unwrap_or(&candidate)
-                )),
+                Err(error) => {
+                    if disc_os_ffi::compute::is_npu_shutdown_error(&error)
+                        || disc_os_ffi::fs::shutdown_requested()
+                    {
+                        drop(lease);
+                        if let Some(scope) = npu_scope.take() {
+                            let _ = scope.close();
+                        }
+                        return Err(error);
+                    }
+                    fallback_errors.push(format!(
+                        "tile {}: {}: {error}",
+                        actual_count,
+                        id.as_deref().unwrap_or(&candidate)
+                    ))
+                }
                 _ => fallback_errors.push(format!(
                     "tile {}: {} returned invalid output",
                     actual_count,
@@ -2077,6 +2108,36 @@ mod tests {
         assert!(
             reason.contains("NPU contended") && reason.contains("0x178f"),
             "auto fallback must report contention truthfully: {reason}"
+        );
+
+        // Shutdown-aborted NPU probe falls back cleanly to CPU with truthful
+        // shutdown reason rather than misclassifying shutdown as contention.
+        let shutdown_report = disc_os_ffi::compute::Report {
+            adapters: vec!["Neural Processing Unit".into()],
+            devices: vec![disc_os_ffi::compute::DeviceInfo {
+                id: "0000000000012c88".into(),
+                name: "Neural Processing Unit".into(),
+                backend: "npu".into(),
+                dedicated_bytes: None,
+                shared_bytes: Some(16 * 1024 * 1024 * 1024),
+                available_bytes: None,
+                unified: true,
+                vector_bytes: 128,
+                workgroup: (0, 0, 0),
+            }],
+            npu: Err(
+                "Neural Processing Unit: NPU shutdown: in-flight NPU call exceeded 2000 ms shutdown grace"
+                    .into(),
+            ),
+            gpu: Err("GPU unavailable".into()),
+            direct_ml: Err("GPU unavailable".into()),
+        };
+        let (selected, reason) =
+            selection(&Options::default(), Some(&shutdown_report), None, None);
+        assert_eq!(selected, "cpu");
+        assert!(
+            reason.contains("NPU aborted during shutdown"),
+            "shutdown selection must report shutdown truthfully: {reason}"
         );
     }
 }

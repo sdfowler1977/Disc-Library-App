@@ -1589,6 +1589,43 @@ pub fn unload_shared(name: &str) -> bool {
     ledger.unload(name)
 }
 
+/// Working buffers are pinned while their owner is using them. Treating
+/// them as LRU modules would let a concurrent load evict a live allocation.
+#[derive(Debug)]
+pub struct WorkingSet(u64);
+
+impl WorkingSet {
+    pub fn reserve(bytes: usize) -> Result<Self, String> {
+        let bytes = u64::try_from(bytes).map_err(|_| "Working set size overflow")?;
+        let fresh = measure();
+        let mut ledger = shared_ledger().lock().unwrap_or_else(|e| e.into_inner());
+        ledger.refresh_host_capacity(fresh);
+        if bytes > ledger.headroom_system() {
+            return Err(format!(
+                "Memory budget has {} bytes available, requested {bytes}",
+                ledger.headroom_system()
+            ));
+        }
+        // A physical allocation cannot be backed even in uncapped mode
+        // when it exceeds all remaining usable memory.
+        if fresh.system_available != 0 && bytes > fresh.system_available {
+            return Err(format!("Insufficient available memory for {bytes} bytes"));
+        }
+        ledger.working_bytes = ledger
+            .working_bytes
+            .checked_add(bytes)
+            .ok_or("Working set size overflow")?;
+        Ok(Self(bytes))
+    }
+}
+
+impl Drop for WorkingSet {
+    fn drop(&mut self) {
+        let mut ledger = shared_ledger().lock().unwrap_or_else(|e| e.into_inner());
+        ledger.working_bytes = ledger.working_bytes.saturating_sub(self.0);
+    }
+}
+
 /// Which budget bound a load that did not fit.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BudgetBinding {
@@ -1739,6 +1776,7 @@ impl BudgetStatus {
 /// ceilings in either mode.
 #[derive(Clone, Debug)]
 pub struct ResidencyLedger {
+    working_bytes: u64,
     policy: BudgetPolicy,
     entries: Vec<Entry>,
     /// Live OS-reported process accelerator residency outside ledger-tracked
@@ -1863,6 +1901,39 @@ impl HostMemoryLease {
             ledger.dispatches.retain(|entry| entry.id != self.id);
             self.id = 0;
             self.bytes = 0;
+        } else if let Some(entry) = ledger.dispatches.iter_mut().find(|e| e.id == self.id) {
+            entry.host = new_bytes;
+            self.bytes = new_bytes;
+        }
+    }
+
+    /// Atomically update this live lease to record `new_bytes` in the shared
+    /// ledger (releasing the entry when `new_bytes == 0`) without refusing an
+    /// already-allocated buffer.
+    pub fn set_recorded_bytes(&mut self, new_bytes: u64) {
+        if new_bytes == self.bytes {
+            return;
+        }
+        if new_bytes < self.bytes {
+            self.shrink(new_bytes);
+            return;
+        }
+        let mut ledger = shared_ledger().lock().unwrap_or_else(|e| e.into_inner());
+        if self.id == 0 {
+            if ledger.dispatches.try_reserve(1).is_err() {
+                return;
+            }
+            let Some(id) = ledger.next_dispatch.checked_add(1) else {
+                return;
+            };
+            ledger.next_dispatch = id;
+            ledger.dispatches.push(DispatchReservation {
+                id,
+                host: new_bytes,
+                local: None,
+            });
+            self.id = id;
+            self.bytes = new_bytes;
         } else if let Some(entry) = ledger.dispatches.iter_mut().find(|e| e.id == self.id) {
             entry.host = new_bytes;
             self.bytes = new_bytes;
@@ -2229,6 +2300,7 @@ impl ResidencyLedger {
     /// Build an empty ledger under a policy.
     pub fn new(policy: BudgetPolicy) -> Self {
         Self {
+            working_bytes: 0,
             policy,
             entries: Vec::new(),
             external_accelerator_bytes: 0,
@@ -2449,7 +2521,11 @@ impl ResidencyLedger {
 
     /// Resident system memory.
     pub fn resident_system(&self) -> u64 {
-        self.entries.iter().map(|e| e.system_bytes).sum()
+        self.entries
+            .iter()
+            .fold(self.working_bytes, |sum, entry| {
+                sum.saturating_add(entry.system_bytes)
+            })
     }
 
     /// Resident accelerator memory held by ledger-tracked modules alone.
@@ -3956,5 +4032,40 @@ mod tests {
         let _verify = SharedBudgetTestGuard::lock();
         assert_eq!(shared_config(), baseline_cfg);
         assert_eq!(shared_parallel_encodes(), baseline_pe);
+    }
+
+    #[test]
+    fn host_memory_lease_set_recorded_bytes_grows_shrinks_and_releases() {
+        let _guard = SharedBudgetTestGuard::lock();
+        let base = shared_reserved_host_bytes();
+        let mut lease = HostMemoryLease::empty();
+        assert_eq!(lease.bytes(), 0);
+
+        // Grow from empty (id == 0).
+        lease.set_recorded_bytes(1024);
+        assert_eq!(lease.bytes(), 1024);
+        assert_eq!(shared_reserved_host_bytes(), base + 1024);
+
+        // Grow in-place without transient double-counting.
+        lease.set_recorded_bytes(4096);
+        assert_eq!(lease.bytes(), 4096);
+        assert_eq!(shared_reserved_host_bytes(), base + 4096);
+
+        // Shrink in-place.
+        lease.set_recorded_bytes(512);
+        assert_eq!(lease.bytes(), 512);
+        assert_eq!(shared_reserved_host_bytes(), base + 512);
+
+        // Setting zero releases the ledger entry cleanly.
+        lease.set_recorded_bytes(0);
+        assert_eq!(lease.bytes(), 0);
+        assert_eq!(shared_reserved_host_bytes(), base);
+
+        // Can record again after releasing.
+        lease.set_recorded_bytes(256);
+        assert_eq!(lease.bytes(), 256);
+        assert_eq!(shared_reserved_host_bytes(), base + 256);
+        drop(lease);
+        assert_eq!(shared_reserved_host_bytes(), base);
     }
 }

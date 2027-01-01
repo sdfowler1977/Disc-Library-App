@@ -71,6 +71,7 @@ pub fn effective_worker_limit(configured_workers: u64, policy: &BudgetPolicy) ->
 }
 
 struct ScheduledTask {
+    budget: Option<crate::memory_budget::BudgetConfig>,
     batch_id: Option<u64>,
     limit: Option<usize>,
     run: Box<dyn FnOnce() + Send + 'static>,
@@ -168,6 +169,7 @@ impl SharedWebPageScheduler {
             let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             inner.submitted_jobs = inner.submitted_jobs.saturating_add(1);
             inner.queue.push_back(ScheduledTask {
+                budget: crate::memory_budget::local_config(),
                 batch_id,
                 limit,
                 run,
@@ -225,6 +227,7 @@ impl SharedWebPageScheduler {
             for _ in 0..allowed {
                 inner.submitted_jobs = inner.submitted_jobs.saturating_add(1);
                 inner.queue.push_back(ScheduledTask {
+                    budget: crate::memory_budget::local_config(),
                     batch_id: Some(batch_id),
                     limit,
                     run: make_helper(),
@@ -304,7 +307,12 @@ impl SharedWebPageScheduler {
             let Some(task) = task else {
                 break;
             };
-            let _ = catch_unwind(AssertUnwindSafe(task.run));
+            // A refresh and its nested resource jobs share the submitting
+            // request budget. Restore the worker before it serves another page.
+            {
+                let _budget = task.budget.map(crate::memory_budget::enter_local_config);
+                let _ = catch_unwind(AssertUnwindSafe(task.run));
+            }
             let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             inner.active_jobs = inner.active_jobs.saturating_sub(1);
             inner.completed_jobs = inner.completed_jobs.saturating_add(1);

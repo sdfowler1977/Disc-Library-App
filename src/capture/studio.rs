@@ -103,6 +103,7 @@ const SOURCE_LOST_ATTEMPTS: u32 = 5;
 /// What one session step produced: the composited canvas, the video packet
 /// kind it scheduled and how many packets reached the sinks.
 pub struct StudioStepResult {
+    policy: std::sync::Arc<crate::private_data_redaction::Policy>,
     pub canvas: Frame,
     pub video_kind: PacketKind,
     pub audio_scheduled: bool,
@@ -228,7 +229,7 @@ pub struct StudioSession {
     camera_fx: CameraEffects,
     mic_fx: MicEffects,
     live_vsr: upscale::LiveVsrUpscaler,
-    sdi: SdiSurface,
+    sdi: std::sync::OnceLock<SdiSurface>,
     sdi_telemetry: Vec<std::sync::Arc<std::sync::Mutex<sdi::SdiLiveTelemetry>>>,
     frames: u64,
     pictures: FrameRing,
@@ -237,6 +238,7 @@ pub struct StudioSession {
     last_audio_pts: u64,
     video_processing: StudioVideoProcessing,
     prev_processed_frame: Option<Frame>,
+    previous_protection: Option<std::sync::Arc<crate::private_data_redaction::Policy>>,
     cached_lower_third: Option<(String, u32, u32, disc_library::motion_graphics::Surface)>,
 }
 
@@ -264,7 +266,10 @@ impl StudioSession {
             output_geometry(scene.width, scene.height, settings.studio.upscale_target)?;
         let encoder = EncoderConfig::from_settings(&settings.studio, width, height)?;
         let packetizer = Packetizer::new(encoder, KEY_INTERVAL_SECONDS)?;
-        let sdi = SdiSurface::probe(&settings.studio.sdi_device);
+        // Device discovery can open every camera on the host. A file or
+        // compositor-only session must be able to publish its first picture
+        // without waiting for unrelated capture drivers.
+        let sdi = std::sync::OnceLock::new();
         Ok(Self {
             crop: None,
             settings: settings.clone(),
@@ -285,6 +290,7 @@ impl StudioSession {
             last_audio_pts: 0,
             video_processing: StudioVideoProcessing::default(),
             prev_processed_frame: None,
+            previous_protection: None,
             cached_lower_third: None,
         })
     }
@@ -431,7 +437,8 @@ impl StudioSession {
 
     /// The probed SDI surface and the device the settings selected.
     pub fn sdi(&self) -> &SdiSurface {
-        &self.sdi
+        self.sdi
+            .get_or_init(|| SdiSurface::probe(&self.settings.studio.sdi_device))
     }
 
     /// Attach a live SDI source telemetry handle so `timecode_at` and status
@@ -522,7 +529,7 @@ impl StudioSession {
         let fps = self.settings.studio.fps;
         let frames = pts_ms.saturating_mul(u64::from(fps)) / 1_000;
         let frames = i64::try_from(frames).unwrap_or(i64::MAX);
-        let drop_frame = self.settings.studio.sdi_timecode && self.sdi.timecode_available();
+        let drop_frame = self.settings.studio.sdi_timecode && self.sdi().timecode_available();
         Timecode::from_frames(frames, fps, drop_frame)
     }
 
@@ -585,6 +592,11 @@ impl StudioSession {
         }
         let render_started = std::time::Instant::now();
         let active_idx = self.scenes.active;
+        let policy = crate::private_data_redaction::live()?;
+        if policy.enabled && self.previous_protection.as_ref().is_none_or(|old| !std::sync::Arc::ptr_eq(old, &policy)) {
+            self.prev_processed_frame = None;
+        }
+        self.previous_protection = Some(policy.clone());
         let mut canvas = self.render_scene_frame(active_idx, pts_ms)?;
 
         if let Some(tr) = self.active_transition.clone() {
@@ -642,6 +654,10 @@ impl StudioSession {
             if let Some((_, _, _, ref surf)) = self.cached_lower_third {
                 composite_motion_surface_bgra(&mut canvas, surf);
             }
+        }
+        // Cover text introduced after composition before the ring or any sink sees it.
+        if self.active_transition.is_some() || !self.video_processing.overlay_lower_third.trim().is_empty() {
+            policy.source_text(&mut canvas)?;
         }
         self.prev_processed_frame = Some(canvas.clone());
 
@@ -707,6 +723,7 @@ impl StudioSession {
         }
         self.frames += 1;
         Ok(StudioStepResult {
+            policy,
             canvas,
             video_kind: kind,
             audio_scheduled,
@@ -1355,6 +1372,28 @@ pub fn resize_bgra_frame(src: &Frame, dst_w: u32, dst_h: u32, filter: &str) -> R
     Frame::from_bgra(dst_w, dst_h, src.pts_ms, out)
 }
 
+// Device selection, the data directory and scheduler counters are
+// process-wide. Run only their owners in a fresh process so the suite
+// remains parallel and each owner still drives the real shared state.
+#[cfg(test)]
+pub(super) fn with_private_process(check: fn()) {
+    let thread = std::thread::current();
+    let name = thread.name().expect("studio test name");
+    if std::env::args_os().skip(1).eq(["--exact", name]) {
+        return check();
+    }
+    let result = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", name])
+        .output()
+        .expect("run with private studio state");
+    let stdout = String::from_utf8_lossy(&result.stdout);
+    assert!(
+        result.status.success() && stdout.contains("1 passed"),
+        "{name}: {stdout}\n{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1422,6 +1461,42 @@ mod tests {
     }
 
     #[test]
+    fn private_data_redaction_precedes_preview_record_and_stream() {
+        super::with_private_process(check_redaction_order);
+    }
+
+    fn check_redaction_order() {
+        let dir = crate::overrides::TestDataDir::new("redaction-studio");
+        let mut session = StudioSession::new(&EngineSettings::default(), studio_scene()).unwrap();
+        let original = [17, 88, 205, 255];
+        session.registry_mut().register("backdrop", Box::new(backdrop_source(original, 64, 64)));
+        let (record, recorded, _) = SharedSink::new();
+        let (stream, streamed, _) = SharedSink::new();
+        session.add_sink(Box::new(record));
+        session.add_sink_raw(Box::new(stream));
+        assert_eq!(session.step(0, None).unwrap().canvas.pixel(10, 10), original);
+        let name = crate::private_data_redaction::NAME;
+        use disc_library::settings_registry::{SettingValue, SettingsRegistry};
+        let mut settings = SettingsRegistry::new();
+        settings.set_user(name, SettingValue::Text(r##"{"enabled":true,
+            "protected_windows":["backdrop"],"color":"#123456","workers":2}"##.into())).unwrap();
+        let path = dir.path.join("studio.json");
+        settings.save_file(&path).unwrap();
+        let step = session.step(33, None).unwrap();
+        assert_eq!(step.canvas.pixel(10, 10), [0x56, 0x34, 0x12, 255]);
+        for sink in [recorded, streamed] {
+            let packets = sink.lock().unwrap();
+            let key = packets.iter().find(|p| p.kind == PacketKind::KeyFrame).unwrap();
+            assert_eq!(key.bytes, step.canvas.bgra);
+            assert_eq!(key.pts_ms, 33);
+        }
+        settings.set_user(name, SettingValue::Text(r#"{"enabled":false}"#.into())).unwrap();
+        settings.save_file(&path).unwrap();
+        assert_eq!(session.step(66, None).unwrap().canvas.pixel(10, 10), original);
+        session.finish().unwrap();
+    }
+
+    #[test]
     fn the_session_renders_and_packetises_every_step() {
         let scenes = studio_scene();
         let mut session = StudioSession::new(&EngineSettings::default(), scenes).unwrap();
@@ -1441,6 +1516,10 @@ mod tests {
         let result = session.step(66, None).unwrap();
         assert_eq!(result.video_kind, PacketKind::DeltaFrame);
         assert_eq!(session.frames(), 3);
+        assert!(
+            session.sdi.get().is_none(),
+            "color frames must reach the sink independently of SDI discovery"
+        );
 
         let packets = shared.lock().unwrap();
         assert_eq!(packets.len(), 3);
@@ -1636,6 +1715,9 @@ mod tests {
         assert_eq!(tc.to_frames(30).unwrap(), 30);
         let tc = session.timecode_at(3_661_000).unwrap();
         assert_eq!(tc.format(), "01:01:01.00");
+        assert!(session.sdi.get().is_none());
+        let devices = session.sdi();
+        assert!(std::ptr::eq(devices, session.sdi.get().unwrap()));
     }
 
     #[test]
