@@ -1080,8 +1080,151 @@ pub fn shutdown_requested() -> bool {
 }
 
 #[cfg(unix)]
+mod shutdown_wait {
+    use super::SHUTDOWN_REQUESTED;
+    use std::ffi::{c_int, c_short, c_void};
+    use std::sync::atomic::{AtomicI32, Ordering};
+    use std::sync::Once;
+    use std::time::{Duration, Instant};
+
+    /// POSIX `<fcntl.h>` file descriptor/status flag commands.
+    const F_GETFD: c_int = 1;
+    const F_SETFD: c_int = 2;
+    const FD_CLOEXEC: c_int = 1;
+    const F_GETFL: c_int = 3;
+    const F_SETFL: c_int = 4;
+    /// Linux/POSIX `<fcntl.h>` non-blocking flag (`O_NONBLOCK = 0o4000` on Linux x86_64/aarch64).
+    #[cfg(target_os = "linux")]
+    const O_NONBLOCK: c_int = 0o4000;
+    #[cfg(not(target_os = "linux"))]
+    const O_NONBLOCK: c_int = 0x0004;
+    /// POSIX `<poll.h>` readable event mask (`POLLIN = 0x0001`).
+    const POLLIN: c_short = 0x0001;
+
+    #[repr(C)]
+    struct PollFd {
+        fd: c_int,
+        events: c_short,
+        revents: c_short,
+    }
+
+    extern "C" {
+        fn pipe(fds: *mut c_int) -> c_int;
+        fn fcntl(fd: c_int, cmd: c_int, ...) -> c_int;
+        fn write(fd: c_int, buf: *const c_void, count: usize) -> isize;
+        fn poll(fds: *mut PollFd, nfds: usize, timeout: c_int) -> c_int;
+    }
+
+    static PIPE_INIT: Once = Once::new();
+    static PIPE_READ: AtomicI32 = AtomicI32::new(-1);
+    static PIPE_WRITE: AtomicI32 = AtomicI32::new(-1);
+
+    pub(super) fn ensure_pipe() -> Option<c_int> {
+        PIPE_INIT.call_once(|| {
+            let mut fds = [-1 as c_int; 2];
+            // SAFETY: `fds` is a writable 2-element array for `pipe(2)`.
+            if unsafe { pipe(fds.as_mut_ptr()) } == 0 {
+                for fd in fds {
+                    // SAFETY: each descriptor is open and valid; set FD_CLOEXEC and O_NONBLOCK.
+                    unsafe {
+                        let fd_flags = fcntl(fd, F_GETFD);
+                        if fd_flags >= 0 {
+                            let _ = fcntl(fd, F_SETFD, fd_flags | FD_CLOEXEC);
+                        }
+                        let fl_flags = fcntl(fd, F_GETFL);
+                        if fl_flags >= 0 {
+                            let _ = fcntl(fd, F_SETFL, fl_flags | O_NONBLOCK);
+                        }
+                    }
+                }
+                PIPE_READ.store(fds[0], Ordering::Release);
+                PIPE_WRITE.store(fds[1], Ordering::Release);
+                if SHUTDOWN_REQUESTED.load(Ordering::SeqCst) {
+                    signal_async_safe();
+                }
+            }
+        });
+        let rfd = PIPE_READ.load(Ordering::Acquire);
+        (rfd >= 0).then_some(rfd)
+    }
+
+    /// Async-signal-safe wakeup: writes one byte to the non-blocking self-pipe.
+    /// `write(2)` is POSIX.1-2008 async-signal-safe.
+    pub(super) fn signal_async_safe() {
+        let wfd = PIPE_WRITE.load(Ordering::Acquire);
+        if wfd >= 0 {
+            let byte: u8 = 1;
+            // SAFETY: `wfd` is a process-lifetime non-blocking pipe write descriptor
+            // and `byte` is a valid 1-byte buffer.
+            unsafe {
+                let _ = write(wfd, (&byte as *const u8).cast(), 1);
+            }
+        }
+    }
+
+    pub(super) fn wait_timeout(duration: Duration) -> bool {
+        if SHUTDOWN_REQUESTED.load(Ordering::SeqCst) {
+            return true;
+        }
+        let Some(rfd) = ensure_pipe() else {
+            if !duration.is_zero() {
+                std::thread::sleep(duration);
+            }
+            return SHUTDOWN_REQUESTED.load(Ordering::SeqCst);
+        };
+        let deadline = Instant::now() + duration;
+        loop {
+            if SHUTDOWN_REQUESTED.load(Ordering::SeqCst) {
+                return true;
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return SHUTDOWN_REQUESTED.load(Ordering::SeqCst);
+            }
+            // POSIX `poll(2)` accepts `int timeout >= 0` (`0..=i32::MAX` ms);
+            // negative values request an infinite wait.
+            let timeout_ms = i32::try_from(remaining.as_millis()).unwrap_or(i32::MAX);
+            let mut pfd = PollFd {
+                fd: rfd,
+                events: POLLIN,
+                revents: 0,
+            };
+            // SAFETY: `pfd` is a single valid `pollfd` entry for `poll(2)`.
+            let rc = unsafe { poll(&mut pfd, 1, timeout_ms) };
+            if rc > 0 || SHUTDOWN_REQUESTED.load(Ordering::SeqCst) {
+                return SHUTDOWN_REQUESTED.load(Ordering::SeqCst);
+            }
+            if rc == 0 {
+                return SHUTDOWN_REQUESTED.load(Ordering::SeqCst);
+            }
+            if std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted {
+                return SHUTDOWN_REQUESTED.load(Ordering::SeqCst);
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
 extern "C" fn handle_unix_shutdown_signal(_sig: i32) {
     SHUTDOWN_REQUESTED.store(true, std::sync::atomic::Ordering::SeqCst);
+    shutdown_wait::signal_async_safe();
+}
+
+/// Request process-wide cooperative shutdown and wake any threads waiting on
+/// shutdown-aware synchronization primitives (such as NPU mutex acquisition or
+/// in-flight NPU driver waits).
+#[cfg(unix)]
+pub fn request_shutdown() {
+    SHUTDOWN_REQUESTED.store(true, std::sync::atomic::Ordering::SeqCst);
+    let _ = shutdown_wait::ensure_pipe();
+    shutdown_wait::signal_async_safe();
+}
+
+/// Returns the non-blocking read descriptor of the process shutdown self-pipe
+/// for multiplexing with `poll(2)`.
+#[cfg(unix)]
+pub(crate) fn shutdown_poll_fd() -> Option<std::ffi::c_int> {
+    shutdown_wait::ensure_pipe()
 }
 
 /// Install a process-wide async-signal-safe termination handler for SIGINT and SIGTERM
@@ -1092,10 +1235,12 @@ pub fn install_shutdown_handler() {
     use std::sync::Once;
     static INSTALLED: Once = Once::new();
     INSTALLED.call_once(|| {
+        let _ = shutdown_wait::ensure_pipe();
         use crate::stop_signal::signal;
         const SIGINT: i32 = 2;
         const SIGTERM: i32 = 15;
-        // SAFETY: handle_unix_shutdown_signal only executes an async-signal-safe atomic store.
+        // SAFETY: handle_unix_shutdown_signal only executes an async-signal-safe
+        // atomic store and non-blocking `write(2)` to the shutdown self-pipe.
         unsafe {
             signal(
                 SIGINT,
@@ -1110,8 +1255,101 @@ pub fn install_shutdown_handler() {
 }
 
 #[cfg(windows)]
-pub(crate) fn request_shutdown() {
+mod shutdown_wait {
+    use super::SHUTDOWN_REQUESTED;
+    use std::ffi::c_void;
+    use std::ptr::{null, null_mut};
+    use std::sync::atomic::Ordering;
+    use std::sync::OnceLock;
+    use std::time::Duration;
+
+    /// Win32 `INFINITE` sentinel (`0xFFFF_FFFF`) from `<winbase.h>`.
+    const WIN32_INFINITE: u32 = 0xFFFF_FFFF;
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn CreateEventW(
+            attrs: *mut c_void,
+            manual_reset: i32,
+            initial_state: i32,
+            name: *const u16,
+        ) -> *mut c_void;
+        fn SetEvent(handle: *mut c_void) -> i32;
+        fn WaitForSingleObject(handle: *mut c_void, millis: u32) -> u32;
+    }
+
+    struct ShutdownEvent(*mut c_void);
+    // SAFETY: Win32 kernel event handles are thread-safe and live for process lifetime.
+    unsafe impl Send for ShutdownEvent {}
+    unsafe impl Sync for ShutdownEvent {}
+
+    static EVENT: OnceLock<ShutdownEvent> = OnceLock::new();
+
+    pub(super) fn event_handle() -> Option<*mut c_void> {
+        let handle = EVENT
+            .get_or_init(|| {
+                let initial = i32::from(SHUTDOWN_REQUESTED.load(Ordering::SeqCst));
+                // SAFETY: manual-reset anonymous event with default security attributes.
+                let raw = unsafe { CreateEventW(null_mut(), 1, initial, null()) };
+                ShutdownEvent(raw)
+            })
+            .0;
+        if handle.is_null() {
+            return None;
+        }
+        if SHUTDOWN_REQUESTED.load(Ordering::SeqCst) {
+            // SAFETY: `handle` is a live process-lifetime Win32 event handle.
+            unsafe {
+                let _ = SetEvent(handle);
+            }
+        }
+        Some(handle)
+    }
+
+    pub(super) fn signal() {
+        if let Some(ev) = EVENT.get() {
+            if !ev.0.is_null() {
+                // SAFETY: `ev.0` is a live process-lifetime Win32 event handle.
+                unsafe {
+                    let _ = SetEvent(ev.0);
+                }
+            }
+        }
+    }
+
+    pub(super) fn wait_timeout(duration: Duration) -> bool {
+        if SHUTDOWN_REQUESTED.load(Ordering::SeqCst) {
+            return true;
+        }
+        if let Some(handle) = event_handle() {
+            // Stay strictly below Win32 `INFINITE` (`0xFFFF_FFFF`) for bounded waits.
+            let millis = u32::try_from(duration.as_millis())
+                .map(|ms| ms.min(WIN32_INFINITE - 1))
+                .unwrap_or(WIN32_INFINITE - 1);
+            // SAFETY: `handle` is a live process-lifetime Win32 event handle.
+            unsafe {
+                let _ = WaitForSingleObject(handle, millis);
+            }
+        } else if !duration.is_zero() {
+            std::thread::sleep(duration);
+        }
+        SHUTDOWN_REQUESTED.load(Ordering::SeqCst)
+    }
+}
+
+/// Request process-wide cooperative shutdown and wake any threads waiting on
+/// shutdown-aware synchronization primitives.
+#[cfg(windows)]
+pub fn request_shutdown() {
     SHUTDOWN_REQUESTED.store(true, std::sync::atomic::Ordering::SeqCst);
+    shutdown_wait::signal();
+}
+
+/// Returns the manual-reset Win32 Event handle signaled when process shutdown
+/// is requested, suitable for `WaitForMultipleObjects`.
+#[cfg(windows)]
+pub(crate) fn shutdown_event_handle() -> Option<*mut core::ffi::c_void> {
+    shutdown_wait::event_handle()
 }
 
 #[cfg(windows)]
@@ -1126,6 +1364,7 @@ pub fn install_shutdown_handler() {
     use std::sync::Once;
     static INSTALLED: Once = Once::new();
     INSTALLED.call_once(|| {
+        let _ = shutdown_wait::event_handle();
         #[link(name = "kernel32")]
         extern "system" {
             fn SetConsoleCtrlHandler(
@@ -1133,7 +1372,8 @@ pub fn install_shutdown_handler() {
                 add: i32,
             ) -> i32;
         }
-        // SAFETY: handle_win_ctrl_event only sets an atomic boolean and returns TRUE (1).
+        // SAFETY: handle_win_ctrl_event sets an atomic boolean, signals the
+        // manual-reset shutdown event, and returns TRUE (1).
         unsafe {
             SetConsoleCtrlHandler(handle_win_ctrl_event, 1);
         }
@@ -1141,7 +1381,31 @@ pub fn install_shutdown_handler() {
 }
 
 #[cfg(not(any(unix, windows)))]
+pub fn request_shutdown() {
+    SHUTDOWN_REQUESTED.store(true, std::sync::atomic::Ordering::SeqCst);
+}
+
+#[cfg(not(any(unix, windows)))]
 pub fn install_shutdown_handler() {}
+
+/// Sleep for up to `duration`, waking immediately if process shutdown is
+/// requested. Returns `true` if shutdown has been requested.
+pub fn wait_for_shutdown_timeout(duration: std::time::Duration) -> bool {
+    #[cfg(any(unix, windows))]
+    {
+        shutdown_wait::wait_timeout(duration)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        if shutdown_requested() {
+            return true;
+        }
+        if !duration.is_zero() {
+            std::thread::sleep(duration);
+        }
+        shutdown_requested()
+    }
+}
 
 /// Extract a NUL-terminated UTF-16 drive prefix (`[drive, ':', 0]`) from a
 /// Windows directory path such as `C:\Windows`.
