@@ -36,6 +36,11 @@ fn check(schema: &V, value: &V, path: &str, root: &V) -> Result<(), String> {
                         "Unknown audio_reverb action {value}. It reads render, monitor."
                     ));
                 }
+                "flanger_effect.action" => {
+                    return Err(format!(
+                        "Unknown flanger_effect action {value}. It reads render, monitor."
+                    ));
+                }
                 "recording_recovery_prompt.action"
                 | "radio_recorder.action"
                 | "radio_song_history.action"

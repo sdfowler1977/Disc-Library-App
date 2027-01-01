@@ -27,7 +27,7 @@ use disc_os_ffi::vulkan_video::av1::{
     STD_VIDEO_AV1_FRAME_TYPE_INTRA_ONLY, STD_VIDEO_AV1_FRAME_TYPE_KEY,
     STD_VIDEO_AV1_INTERPOLATION_FILTER_BILINEAR, STD_VIDEO_AV1_INTERPOLATION_FILTER_EIGHTTAP,
     STD_VIDEO_AV1_INTERPOLATION_FILTER_SWITCHABLE, STD_VIDEO_AV1_NUM_REF_FRAMES,
-    STD_VIDEO_AV1_PRIMARY_REF_NONE, STD_VIDEO_AV1_PROFILE_MAIN,
+    STD_VIDEO_AV1_PRIMARY_REF_NONE, STD_VIDEO_AV1_PROFILE_HIGH, STD_VIDEO_AV1_PROFILE_MAIN,
     STD_VIDEO_AV1_PROFILE_PROFESSIONAL, STD_VIDEO_AV1_TX_MODE_LARGEST,
     STD_VIDEO_AV1_TX_MODE_ONLY_4X4, STD_VIDEO_AV1_TX_MODE_SELECT,
 };
@@ -7162,6 +7162,774 @@ impl RealAv1Encoder {
     }
 }
 
+/// Encode a single AV1 still keyframe (`OBU_SEQUENCE_HEADER` + `OBU_FRAME`)
+/// and its ISO/IEC 14496-15 `av1C` configuration record at exact arbitrary
+/// dimensions (`1..=65536`), 8/10/12-bit precision, 4:4:4 or monochrome 4:0:0,
+/// using full AV1 §8.3.2 entropy contexts.
+#[allow(clippy::too_many_arguments)]
+pub fn encode_av1_still_keyframe(
+    width: usize,
+    height: usize,
+    bit_depth: u8,
+    mono_chrome: bool,
+    color_primaries: u8,
+    transfer_characteristics: u8,
+    matrix_coefficients: u8,
+    full_range: bool,
+    y_in: &[u16],
+    u_in: &[u16],
+    v_in: &[u16],
+) -> Result<(Vec<u8>, Vec<u8>), String> {
+    // Exact reference: AV1 specification §5.5.1 uses 16-bit unsigned
+    // `max_frame_width_minus_1` and `max_frame_height_minus_1` (1..=65536).
+    if width == 0 || height == 0 || width > 65_536 || height > 65_536 {
+        return Err(format!(
+            "AV1 still dimensions must be in 1..=65536, got {width}x{height}"
+        ));
+    }
+    // Exact reference: AV1 specification §5.5.2 defines 8-, 10-, and 12-bit
+    // sample precisions.
+    if !matches!(bit_depth, 8 | 10 | 12) {
+        return Err(format!(
+            "AV1 supports 8, 10, or 12 bit depth, got {bit_depth}"
+        ));
+    }
+    let expected = width
+        .checked_mul(height)
+        .ok_or("AV1 still dimensions overflow")?;
+    if y_in.len() != expected {
+        return Err("AV1 still luma plane size mismatch".into());
+    }
+    if !mono_chrome && (u_in.len() != expected || v_in.len() != expected) {
+        return Err("AV1 still 4:4:4 chroma plane size mismatch".into());
+    }
+
+    // Exact reference: AV1 §A.2 profiles: 2 (Professional) for 12-bit,
+    // 0 (Main) for 8/10-bit monochrome, 1 (High) for 8/10-bit 4:4:4.
+    let seq_profile: u32 = if bit_depth == 12 {
+        STD_VIDEO_AV1_PROFILE_PROFESSIONAL
+    } else if mono_chrome {
+        STD_VIDEO_AV1_PROFILE_MAIN
+    } else {
+        STD_VIDEO_AV1_PROFILE_HIGH
+    };
+    let subsampling_x = mono_chrome;
+    let subsampling_y = mono_chrome;
+
+    // Build AV1 §5.5.1 OBU_SEQUENCE_HEADER with exact dimensions and CICP.
+    let w_minus_1 = (width - 1) as u32;
+    let h_minus_1 = (height - 1) as u32;
+    let w_bits = (32 - w_minus_1.leading_zeros()).max(1) as u8;
+    let h_bits = (32 - h_minus_1.leading_zeros()).max(1) as u8;
+    // Exact reference: AV1 §A.3 level index 31 signals maximum parameters.
+    let seq_level_idx: u8 = 31;
+    let mut seq_bw = RbspWriter::new();
+    seq_bw.write_bits(seq_profile, 3);
+    seq_bw.write_bit(false); // still_picture
+    seq_bw.write_bit(false); // reduced_still_picture_header
+    seq_bw.write_bit(false); // timing_info_present_flag
+    seq_bw.write_bit(false); // initial_display_delay_present_flag
+    seq_bw.write_bits(0, 5); // operating_points_cnt_minus_1 = 0
+    seq_bw.write_bits(0, 12); // operating_point_idc[0]
+    seq_bw.write_bits(u32::from(seq_level_idx), 5);
+    seq_bw.write_bit(false); // seq_tier[0] = Main
+    seq_bw.write_bits((w_bits - 1) as u32, 4);
+    seq_bw.write_bits((h_bits - 1) as u32, 4);
+    seq_bw.write_bits(w_minus_1, w_bits);
+    seq_bw.write_bits(h_minus_1, h_bits);
+    seq_bw.write_bit(false); // frame_id_numbers_present_flag
+    seq_bw.write_bit(false); // use_128x128_superblock = 0 (64x64)
+    seq_bw.write_bit(false); // enable_filter_intra
+    seq_bw.write_bit(false); // enable_intra_edge_filter
+    seq_bw.write_bit(false); // enable_interintra_compound
+    seq_bw.write_bit(false); // enable_masked_compound
+    seq_bw.write_bit(false); // enable_warped_motion
+    seq_bw.write_bit(false); // enable_dual_filter
+    seq_bw.write_bit(false); // enable_order_hint
+    seq_bw.write_bit(true); // seq_choose_screen_content_tools
+    seq_bw.write_bit(true); // seq_choose_integer_mv
+    seq_bw.write_bit(false); // enable_superres
+    seq_bw.write_bit(false); // enable_cdef
+    seq_bw.write_bit(false); // enable_restoration
+    // color_config() (AV1 §5.5.2)
+    let high_bd = bit_depth >= 10;
+    let twelve_bit = bit_depth == 12;
+    seq_bw.write_bit(high_bd);
+    if seq_profile == STD_VIDEO_AV1_PROFILE_PROFESSIONAL && high_bd {
+        seq_bw.write_bit(twelve_bit);
+    }
+    if seq_profile != STD_VIDEO_AV1_PROFILE_HIGH {
+        seq_bw.write_bit(mono_chrome);
+    }
+    seq_bw.write_bit(true); // color_description_present_flag
+    seq_bw.write_bits(u32::from(color_primaries), 8);
+    seq_bw.write_bits(u32::from(transfer_characteristics), 8);
+    seq_bw.write_bits(u32::from(matrix_coefficients), 8);
+    if mono_chrome {
+        seq_bw.write_bit(full_range);
+    } else if color_primaries == 1 && transfer_characteristics == 13 && matrix_coefficients == 0 {
+        seq_bw.write_bit(false); // separate_uv_delta_q
+    } else {
+        seq_bw.write_bit(full_range);
+        if seq_profile == STD_VIDEO_AV1_PROFILE_PROFESSIONAL && twelve_bit {
+            seq_bw.write_bit(false); // subsampling_x = 0 => 4:4:4
+        }
+        seq_bw.write_bit(false); // separate_uv_delta_q
+    }
+    seq_bw.write_bit(false); // film_grain_params_present
+    // Exact reference: AV1 specification §5.3.2 defines OBU_SEQUENCE_HEADER = 1.
+    const OBU_SEQUENCE_HEADER: u8 = 1;
+    let seq_payload = finish_av1_obu_bits(seq_bw);
+    let mut seq_obu = Vec::with_capacity(4 + seq_payload.len());
+    seq_obu.push((OBU_SEQUENCE_HEADER << 3) | 0x02);
+    write_obu_leb128(&mut seq_obu, seq_payload.len());
+    seq_obu.extend_from_slice(&seq_payload);
+
+    // Build ISO/IEC 14496-15 av1C record.
+    let mut av1c = Vec::with_capacity(4 + seq_obu.len());
+    av1c.push(0x81); // marker=1, version=1
+    av1c.push(((seq_profile as u8 & 0x07) << 5) | (seq_level_idx & 0x1F));
+    av1c.push(
+        (u8::from(high_bd) << 6)
+            | (u8::from(twelve_bit) << 5)
+            | (u8::from(mono_chrome) << 4)
+            | (u8::from(subsampling_x) << 3)
+            | (u8::from(subsampling_y) << 2),
+    );
+    av1c.push(0x00);
+    av1c.extend_from_slice(&seq_obu);
+
+    // Pad planes to AV1 8-pixel coded grid (`mi_cols * 4`, `mi_rows * 4`).
+    let coded_w = ((width + 7) >> 3) << 3;
+    let coded_h = ((height + 7) >> 3) << 3;
+    let mid = 1u16 << (u32::from(bit_depth) - 1);
+    let pad_plane = |src: &[u16]| -> Vec<u16> {
+        let mut dst = vec![mid; coded_w * coded_h];
+        for r in 0..coded_h {
+            let sr = r.min(height - 1);
+            for c in 0..coded_w {
+                let sc = c.min(width - 1);
+                dst[r * coded_w + c] = src[sr * width + sc];
+            }
+        }
+        dst
+    };
+    let y_pad = pad_plane(y_in);
+    let u_pad = if mono_chrome {
+        Vec::new()
+    } else {
+        pad_plane(u_in)
+    };
+    let v_pad = if mono_chrome {
+        Vec::new()
+    } else {
+        pad_plane(v_in)
+    };
+
+    // Exact reference: AV1 §5.9.15 tile limits (max tile width = 64 SBs =
+    // 4096 px, max tile area = 2304 SBs = 4096 x 2304 px).
+    let tile_log2 = |blk_size: usize, target: usize| -> u8 {
+        let mut k = 0u8;
+        while (blk_size << k) < target {
+            k += 1;
+        }
+        k
+    };
+    let sb_cols = coded_w.div_ceil(64);
+    let sb_rows = coded_h.div_ceil(64);
+    let min_log2_tc = tile_log2(64, sb_cols);
+    let max_log2_tc = tile_log2(1, sb_cols.min(64));
+    let min_log2_tiles = tile_log2(2304, sb_cols * sb_rows).max(min_log2_tc);
+    let min_log2_tr = min_log2_tiles.saturating_sub(min_log2_tc);
+    let max_log2_tr = tile_log2(1, sb_rows.min(64));
+    let tile_cols_log2 = min_log2_tc;
+    let tile_rows_log2 = min_log2_tr;
+
+    let tile_width_sb = (sb_cols + (1 << tile_cols_log2) - 1) >> tile_cols_log2;
+    let tile_height_sb = (sb_rows + (1 << tile_rows_log2) - 1) >> tile_rows_log2;
+    let mut col_ranges = Vec::new();
+    let mut start_sb = 0usize;
+    while start_sb < sb_cols {
+        let x0 = start_sb * 64;
+        let tw = (tile_width_sb * 64).min(coded_w - x0);
+        col_ranges.push((x0, tw));
+        start_sb += tile_width_sb;
+    }
+    let mut row_ranges = Vec::new();
+    let mut start_sbr = 0usize;
+    while start_sbr < sb_rows {
+        let y0 = start_sbr * 64;
+        let th = (tile_height_sb * 64).min(coded_h - y0);
+        row_ranges.push((y0, th));
+        start_sbr += tile_height_sb;
+    }
+    let num_tiles = row_ranges.len() * col_ranges.len();
+
+    // Exact reference: base_q_idx = 1 is the lowest non-zero AV1 DCT quantizer
+    // index (AV1 §5.9.12 quantization_params range 1..=255 for DCT coding).
+    let base_q_idx: u8 = 1;
+    let (dq_y_dc, dq_y_ac) = get_dq_dc_ac(bit_depth, base_q_idx, 0, 0);
+    let (dq_c_dc, dq_c_ac) = get_dq_dc_ac(bit_depth, base_q_idx, 0, 0);
+
+    let mut encoded_tiles: Vec<Vec<u8>> = Vec::with_capacity(num_tiles);
+    for &(ty0, th) in &row_ranges {
+        for &(tx0, tw) in &col_ranges {
+            let mut enc = Av1SymbolEncoder::new(false);
+            let mut cdfs = TileCdfs::default_for_q(base_q_idx);
+            let mut ty_buf = vec![mid; tw * th];
+            let mut tu_buf = if mono_chrome {
+                Vec::new()
+            } else {
+                vec![mid; tw * th]
+            };
+            let mut tv_buf = if mono_chrome {
+                Vec::new()
+            } else {
+                vec![mid; tw * th]
+            };
+            let mi_w = tw / 4;
+            let mi_h = th / 4;
+            let mut y_modes = vec![DC_PRED; mi_w * mi_h];
+            let mut bsize_w_log2 = vec![0u8; mi_w * mi_h];
+            let mut bsize_h_log2 = vec![0u8; mi_w * mi_h];
+            let mut above_level = [vec![0u8; mi_w], vec![0u8; mi_w], vec![0u8; mi_w]];
+            let mut left_level = [vec![0u8; mi_h], vec![0u8; mi_h], vec![0u8; mi_h]];
+            let mut above_dc = [vec![0u8; mi_w], vec![0u8; mi_w], vec![0u8; mi_w]];
+            let mut left_dc = [vec![0u8; mi_h], vec![0u8; mi_h], vec![0u8; mi_h]];
+
+            let mut encode_square_block =
+                |enc: &mut Av1SymbolEncoder,
+                 cdfs: &mut TileCdfs,
+                 bsize_w_log2: &mut [u8],
+                 bsize_h_log2: &mut [u8],
+                 bx: usize,
+                 by: usize,
+                 bs: usize| {
+                    let mi_r = by / 4;
+                    let mi_c = bx / 4;
+                    let w4 = bs / 4;
+                    let bs_log2 = bs.trailing_zeros() as usize;
+                    let mi_log2 = w4.trailing_zeros() as u8;
+                    let tx_sz = if bs == 16 { TX_16X16 } else { TX_8X8 };
+                    if bx == 0 && by % 64 == 0 {
+                        for p in 0..3 {
+                            left_level[p].fill(0);
+                            left_dc[p].fill(0);
+                        }
+                    }
+                    let avail_u = mi_r > 0;
+                    let avail_l = mi_c > 0;
+                    enc.write_symbol(0, &mut cdfs.skip[0]);
+
+                    let above_mode = if avail_u {
+                        y_modes[(mi_r - 1) * mi_w + mi_c]
+                    } else {
+                        DC_PRED
+                    };
+                    let left_mode = if avail_l {
+                        y_modes[mi_r * mi_w + (mi_c - 1)]
+                    } else {
+                        DC_PRED
+                    };
+                    enc.write_symbol(
+                        usize::from(DC_PRED),
+                        &mut cdfs.kf_y_mode[intra_mode_ctx(above_mode)][intra_mode_ctx(left_mode)],
+                    );
+                    if !mono_chrome {
+                        enc.write_symbol(usize::from(DC_PRED), &mut cdfs.uv_mode_cfl[0]);
+                    }
+                    predict_intra_plane(
+                        &mut ty_buf,
+                        tw,
+                        tw - 1,
+                        th - 1,
+                        bx,
+                        by,
+                        bs_log2,
+                        bs_log2,
+                        avail_l,
+                        avail_u,
+                        false,
+                        false,
+                        DC_PRED,
+                        0,
+                        false,
+                        0,
+                        false,
+                        false,
+                        bit_depth,
+                    );
+                    if !mono_chrome {
+                        predict_intra_plane(
+                            &mut tu_buf,
+                            tw,
+                            tw - 1,
+                            th - 1,
+                            bx,
+                            by,
+                            bs_log2,
+                            bs_log2,
+                            avail_l,
+                            avail_u,
+                            false,
+                            false,
+                            DC_PRED,
+                            0,
+                            false,
+                            0,
+                            false,
+                            false,
+                            bit_depth,
+                        );
+                        predict_intra_plane(
+                            &mut tv_buf,
+                            tw,
+                            tw - 1,
+                            th - 1,
+                            bx,
+                            by,
+                            bs_log2,
+                            bs_log2,
+                            avail_l,
+                            avail_u,
+                            false,
+                            false,
+                            DC_PRED,
+                            0,
+                            false,
+                            0,
+                            false,
+                            false,
+                            bit_depth,
+                        );
+                    }
+
+                    for r in mi_r..mi_r + w4 {
+                        for c in mi_c..mi_c + w4 {
+                            let idx = r * mi_w + c;
+                            y_modes[idx] = DC_PRED;
+                            bsize_w_log2[idx] = mi_log2;
+                            bsize_h_log2[idx] = mi_log2;
+                        }
+                    }
+
+                    let dc_ctx_for = |above_dc_p: &[u8],
+                                      left_dc_p: &[u8],
+                                      x4: usize,
+                                      y4: usize,
+                                      n4: usize|
+                     -> usize {
+                        let mut s = 0i32;
+                        for k in 0..n4 {
+                            if x4 + k < above_dc_p.len() {
+                                match above_dc_p[x4 + k] {
+                                    1 => s -= 1,
+                                    2 => s += 1,
+                                    _ => {}
+                                }
+                            }
+                        }
+                        for k in 0..n4 {
+                            if y4 + k < left_dc_p.len() {
+                                match left_dc_p[y4 + k] {
+                                    1 => s -= 1,
+                                    2 => s += 1,
+                                    _ => {}
+                                }
+                            }
+                        }
+                        if s < 0 {
+                            1
+                        } else if s > 0 {
+                            2
+                        } else {
+                            0
+                        }
+                    };
+
+                    let len = bs * bs;
+                    let mut res_y = vec![0i32; len];
+                    for r in 0..bs {
+                        for c in 0..bs {
+                            res_y[r * bs + c] = i32::from(y_pad[(ty0 + by + r) * coded_w + (tx0 + bx + c)])
+                                - i32::from(ty_buf[(by + r) * tw + (bx + c)]);
+                        }
+                    }
+                    let mut coeff_y = vec![0i32; len];
+                    let mut quant_y = vec![0i32; len];
+                    forward_dct_2d(&res_y, bs, bs, &mut coeff_y);
+                    let y_dc_ctx = dc_ctx_for(&above_dc[0], &left_dc[0], mi_c, mi_r, w4);
+                    let (y_cul, y_dc_sign) = encode_tx_block_coeffs(
+                        enc,
+                        cdfs,
+                        tx_sz,
+                        0,
+                        0,
+                        y_dc_ctx,
+                        false,
+                        DC_PRED,
+                        true,
+                        false,
+                        dq_y_dc,
+                        dq_y_ac,
+                        &coeff_y,
+                        &mut quant_y,
+                    );
+                    let y_dc_code = if y_dc_sign < 0 {
+                        1u8
+                    } else if y_dc_sign > 0 {
+                        2u8
+                    } else {
+                        0u8
+                    };
+                    for k in 0..w4 {
+                        above_level[0][mi_c + k] = y_cul;
+                        above_dc[0][mi_c + k] = y_dc_code;
+                        left_level[0][mi_r + k] = y_cul;
+                        left_dc[0][mi_r + k] = y_dc_code;
+                    }
+                    if y_cul > 0 {
+                        reconstruct_tx_block(
+                            &mut ty_buf,
+                            tw,
+                            th,
+                            bx,
+                            by,
+                            tx_sz,
+                            DCT_DCT,
+                            false,
+                            bit_depth,
+                            dq_y_dc,
+                            dq_y_ac,
+                            &quant_y,
+                        );
+                    }
+
+                    if !mono_chrome {
+                        for (plane_idx, src_c, dst_c) in [
+                            (1usize, u_pad.as_slice(), &mut tu_buf),
+                            (2usize, v_pad.as_slice(), &mut tv_buf),
+                        ] {
+                            let mut res_c = vec![0i32; len];
+                            for r in 0..bs {
+                                for c in 0..bs {
+                                    res_c[r * bs + c] =
+                                        i32::from(src_c[(ty0 + by + r) * coded_w + (tx0 + bx + c)])
+                                            - i32::from(dst_c[(by + r) * tw + (bx + c)]);
+                                }
+                            }
+                            let mut coeff_c = vec![0i32; len];
+                            let mut quant_c = vec![0i32; len];
+                            forward_dct_2d(&res_c, bs, bs, &mut coeff_c);
+                            let mut ab = 0u8;
+                            for k in 0..w4 {
+                                ab |= above_level[plane_idx][mi_c + k] | above_dc[plane_idx][mi_c + k];
+                            }
+                            let mut lf = 0u8;
+                            for k in 0..w4 {
+                                lf |= left_level[plane_idx][mi_r + k] | left_dc[plane_idx][mi_r + k];
+                            }
+                            let c_txb_ctx = usize::from(ab != 0) + usize::from(lf != 0) + 7;
+                            let c_dc_ctx = dc_ctx_for(&above_dc[plane_idx], &left_dc[plane_idx], mi_c, mi_r, w4);
+                            let (c_cul, c_dc_sign) = encode_tx_block_coeffs(
+                                enc,
+                                cdfs,
+                                tx_sz,
+                                1,
+                                c_txb_ctx,
+                                c_dc_ctx,
+                                false,
+                                DC_PRED,
+                                true,
+                                false,
+                                dq_c_dc,
+                                dq_c_ac,
+                                &coeff_c,
+                                &mut quant_c,
+                            );
+                            let c_dc_code = if c_dc_sign < 0 {
+                                1u8
+                            } else if c_dc_sign > 0 {
+                                2u8
+                            } else {
+                                0u8
+                            };
+                            for k in 0..w4 {
+                                above_level[plane_idx][mi_c + k] = c_cul;
+                                above_dc[plane_idx][mi_c + k] = c_dc_code;
+                                left_level[plane_idx][mi_r + k] = c_cul;
+                                left_dc[plane_idx][mi_r + k] = c_dc_code;
+                            }
+                            if c_cul > 0 {
+                                reconstruct_tx_block(
+                                    dst_c,
+                                    tw,
+                                    th,
+                                    bx,
+                                    by,
+                                    tx_sz,
+                                    DCT_DCT,
+                                    false,
+                                    bit_depth,
+                                    dq_c_dc,
+                                    dq_c_ac,
+                                    &quant_c,
+                                );
+                            }
+                        }
+                    }
+                };
+
+            let write_part = |enc: &mut Av1SymbolEncoder,
+                              cdfs: &mut TileCdfs,
+                              bsize_w_log2: &[u8],
+                              bsize_h_log2: &[u8],
+                              mi_r: usize,
+                              mi_c: usize,
+                              bsize: usize,
+                              has_r: bool,
+                              has_c: bool,
+                              sym: usize| {
+                let bsl = MI_WIDTH_LOG2[bsize] as u8;
+                let above = mi_r > 0 && bsize_w_log2[(mi_r - 1) * mi_w + mi_c] < bsl;
+                let left = mi_c > 0 && bsize_h_log2[mi_r * mi_w + (mi_c - 1)] < bsl;
+                let pctx = usize::from(left) * 2 + usize::from(above);
+                if has_r && has_c {
+                    let cdf: &mut [u16] = match bsize {
+                        BLOCK_64X64 => &mut cdfs.partition_w64[pctx],
+                        BLOCK_32X32 => &mut cdfs.partition_w32[pctx],
+                        BLOCK_16X16 => &mut cdfs.partition_w16[pctx],
+                        _ => &mut cdfs.partition_w8[pctx],
+                    };
+                    enc.write_symbol(sym, cdf);
+                } else if has_c {
+                    let base: &[u16] = match bsize {
+                        BLOCK_64X64 => &cdfs.partition_w64[pctx],
+                        BLOCK_32X32 => &cdfs.partition_w32[pctx],
+                        BLOCK_16X16 => &cdfs.partition_w16[pctx],
+                        _ => &cdfs.partition_w8[pctx],
+                    };
+                    let mut edge = partition_edge_cdf(base, true, bsize);
+                    let prev = enc.disable_cdf_update;
+                    enc.disable_cdf_update = true;
+                    enc.write_symbol(usize::from(sym == PARTITION_SPLIT), &mut edge);
+                    enc.disable_cdf_update = prev;
+                } else if has_r {
+                    let base: &[u16] = match bsize {
+                        BLOCK_64X64 => &cdfs.partition_w64[pctx],
+                        BLOCK_32X32 => &cdfs.partition_w32[pctx],
+                        BLOCK_16X16 => &cdfs.partition_w16[pctx],
+                        _ => &cdfs.partition_w8[pctx],
+                    };
+                    let mut edge = partition_edge_cdf(base, false, bsize);
+                    let prev = enc.disable_cdf_update;
+                    enc.disable_cdf_update = true;
+                    enc.write_symbol(usize::from(sym == PARTITION_SPLIT), &mut edge);
+                    enc.disable_cdf_update = prev;
+                }
+            };
+
+            for sby in (0..th).step_by(64) {
+                for sbx in (0..tw).step_by(64) {
+                    write_part(
+                        &mut enc,
+                        &mut cdfs,
+                        &bsize_w_log2,
+                        &bsize_h_log2,
+                        sby / 4,
+                        sbx / 4,
+                        BLOCK_64X64,
+                        sby + 32 < th,
+                        sbx + 32 < tw,
+                        PARTITION_SPLIT,
+                    );
+                    for qy in [0usize, 32] {
+                        for qx in [0usize, 32] {
+                            let by32 = sby + qy;
+                            let bx32 = sbx + qx;
+                            if by32 >= th || bx32 >= tw {
+                                continue;
+                            }
+                            write_part(
+                                &mut enc,
+                                &mut cdfs,
+                                &bsize_w_log2,
+                                &bsize_h_log2,
+                                by32 / 4,
+                                bx32 / 4,
+                                BLOCK_32X32,
+                                by32 + 16 < th,
+                                bx32 + 16 < tw,
+                                PARTITION_SPLIT,
+                            );
+                            for suby in [0usize, 16] {
+                                for subx in [0usize, 16] {
+                                    let by16 = by32 + suby;
+                                    let bx16 = bx32 + subx;
+                                    if by16 >= th || bx16 >= tw {
+                                        continue;
+                                    }
+                                    let has_r16 = by16 + 8 < th;
+                                    let has_c16 = bx16 + 8 < tw;
+                                    if has_r16 && has_c16 {
+                                        write_part(
+                                            &mut enc,
+                                            &mut cdfs,
+                                            &bsize_w_log2,
+                                            &bsize_h_log2,
+                                            by16 / 4,
+                                            bx16 / 4,
+                                            BLOCK_16X16,
+                                            true,
+                                            true,
+                                            PARTITION_NONE,
+                                        );
+                                        encode_square_block(
+                                            &mut enc,
+                                            &mut cdfs,
+                                            &mut bsize_w_log2,
+                                            &mut bsize_h_log2,
+                                            bx16,
+                                            by16,
+                                            16,
+                                        );
+                                    } else {
+                                        write_part(
+                                            &mut enc,
+                                            &mut cdfs,
+                                            &bsize_w_log2,
+                                            &bsize_h_log2,
+                                            by16 / 4,
+                                            bx16 / 4,
+                                            BLOCK_16X16,
+                                            has_r16,
+                                            has_c16,
+                                            PARTITION_SPLIT,
+                                        );
+                                        for suby8 in [0usize, 8] {
+                                            for subx8 in [0usize, 8] {
+                                                let by8 = by16 + suby8;
+                                                let bx8 = bx16 + subx8;
+                                                if by8 >= th || bx8 >= tw {
+                                                    continue;
+                                                }
+                                                write_part(
+                                                    &mut enc,
+                                                    &mut cdfs,
+                                                    &bsize_w_log2,
+                                                    &bsize_h_log2,
+                                                    by8 / 4,
+                                                    bx8 / 4,
+                                                    BLOCK_8X8,
+                                                    true,
+                                                    true,
+                                                    PARTITION_NONE,
+                                                );
+                                                encode_square_block(
+                                                    &mut enc,
+                                                    &mut cdfs,
+                                                    &mut bsize_w_log2,
+                                                    &mut bsize_h_log2,
+                                                    bx8,
+                                                    by8,
+                                                    8,
+                                                );
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            encoded_tiles.push(enc.finish());
+        }
+    }
+
+    let max_tile_sz = encoded_tiles
+        .iter()
+        .take(num_tiles.saturating_sub(1))
+        .map(|t| t.len())
+        .max()
+        .unwrap_or(1);
+    let tile_size_bytes_minus_1: u8 = if max_tile_sz <= 256 {
+        0
+    } else if max_tile_sz <= 65_536 {
+        1
+    } else if max_tile_sz <= 16_777_216 {
+        2
+    } else {
+        3
+    };
+
+    // Uncompressed KEY_FRAME header (AV1 §5.9.2).
+    let mut bw = RbspWriter::new();
+    bw.write_bit(false); // show_existing_frame = 0
+    bw.write_bits(STD_VIDEO_AV1_FRAME_TYPE_KEY, 2);
+    bw.write_bit(true); // show_frame = 1
+    bw.write_bit(false); // disable_cdf_update = 0
+    bw.write_bit(false); // allow_screen_content_tools = 0
+    bw.write_bit(false); // frame_size_override_flag = 0
+    bw.write_bit(false); // render_and_frame_size_different = 0
+    bw.write_bit(true); // disable_frame_end_update_cdf = 1
+    // tile_info()
+    bw.write_bit(true); // uniform_tile_spacing_flag
+    if tile_cols_log2 < max_log2_tc {
+        bw.write_bit(false); // increment_tile_cols_log2 = 0
+    }
+    if tile_rows_log2 < max_log2_tr {
+        bw.write_bit(false); // increment_tile_rows_log2 = 0
+    }
+    if tile_cols_log2 > 0 || tile_rows_log2 > 0 {
+        bw.write_bits(0, tile_cols_log2 + tile_rows_log2);
+        bw.write_bits(u32::from(tile_size_bytes_minus_1), 2);
+    }
+    // quantization_params()
+    bw.write_bits(u32::from(base_q_idx), 8);
+    bw.write_bit(false); // DeltaQYDc
+    if !mono_chrome {
+        bw.write_bit(false); // DeltaQUDc
+        bw.write_bit(false); // DeltaQUAc
+    }
+    bw.write_bit(false); // using_qmatrix
+    // segmentation_params()
+    bw.write_bit(false); // segmentation_enabled
+    // delta_q_params()
+    bw.write_bit(false); // delta_q_present
+    // loop_filter_params()
+    bw.write_bits(0, 6); // loop_filter_level[0]
+    bw.write_bits(0, 6); // loop_filter_level[1]
+    bw.write_bits(0, 3); // loop_filter_sharpness
+    bw.write_bit(false); // loop_filter_delta_enabled
+    // tx_mode()
+    bw.write_bit(false); // TX_MODE_LARGEST
+    // reduced_tx_set
+    bw.write_bit(true);
+
+    let mut frame_payload = bw.finish_byte_aligned();
+    if num_tiles > 1 {
+        frame_payload.push(0x00);
+    }
+    let sz_bytes = usize::from(tile_size_bytes_minus_1) + 1;
+    for (idx, tile) in encoded_tiles.iter().enumerate() {
+        if idx + 1 < num_tiles {
+            let sz_m1 = (tile.len() - 1) as u32;
+            for b in 0..sz_bytes {
+                frame_payload.push(((sz_m1 >> (b * 8)) & 0xFF) as u8);
+            }
+        }
+        frame_payload.extend_from_slice(tile);
+    }
+
+    let mut coded = Vec::with_capacity(seq_obu.len() + frame_payload.len() + 8);
+    coded.extend_from_slice(&seq_obu);
+    coded.push((OBU_FRAME << 3) | 0x02);
+    write_obu_leb128(&mut coded, frame_payload.len());
+    coded.extend_from_slice(&frame_payload);
+    Ok((av1c, coded))
+}
+
 #[cfg(test)]
 #[path = "av1_test_vectors.rs"]
 pub(crate) mod av1_test_vectors;
@@ -8017,6 +8785,85 @@ mod tests {
                     .to_rgb24(1, false)
                     .unwrap_or_else(|e| panic!("{label} {tag}: to_rgb24 failed: {e}"));
                 assert_eq!(rgb24.len(), w * h * 3);
+            }
+        }
+    }
+
+    #[test]
+    fn encode_av1_still_keyframe_roundtrips_8bit_12bit_444_and_monochrome() {
+        for &(w, h, bd, mono) in &[
+            (1usize, 1usize, 8u8, false),
+            (13, 9, 8, false),
+            (50, 38, 8, false),
+            (36, 28, 12, false),
+            (36, 28, 12, true),
+            (25, 19, 8, true),
+        ] {
+            let max_v = (1u32 << bd) - 1;
+            let mut y = Vec::with_capacity(w * h);
+            let mut u = Vec::new();
+            let mut v = Vec::new();
+            for r in 0..h {
+                for c in 0..w {
+                    let yv = if c < w / 3 {
+                        0u16
+                    } else if c < (2 * w) / 3 {
+                        (max_v / 2) as u16
+                    } else {
+                        max_v as u16
+                    };
+                    y.push(yv);
+                    if !mono {
+                        let uv = ((c * max_v as usize) / w.max(1)) as u16;
+                        let vv = ((r * max_v as usize) / h.max(1)) as u16;
+                        u.push(uv);
+                        v.push(vv);
+                    }
+                }
+            }
+            let (av1c, coded) = encode_av1_still_keyframe(
+                w, h, bd, mono, 1, 13, 1, true, &y, &u, &v,
+            )
+            .unwrap_or_else(|e| panic!("encode {w}x{h} {bd}b mono={mono}: {e}"));
+            assert_eq!(av1c[0], 0x81);
+            let mut dec = SoftwareAv1Decoder::from_sequence_obu(&coded)
+                .unwrap_or_else(|e| panic!("init decoder {w}x{h} {bd}b mono={mono}: {e}"));
+            let frames = dec
+                .decode_temporal_unit(&coded)
+                .unwrap_or_else(|e| panic!("decode {w}x{h} {bd}b mono={mono}: {e}"));
+            assert_eq!(frames.len(), 1);
+            let frame = &frames[0];
+            assert_eq!((frame.width, frame.height, frame.bit_depth), (w, h, bd));
+            let tol = if bd == 12 { 16u16 } else { 3u16 };
+            for i in 0..(w * h) {
+                let got_y = if bd > 8 {
+                    frame.y16[i]
+                } else {
+                    u16::from(frame.y[i])
+                };
+                assert!(
+                    got_y.abs_diff(y[i]) <= tol,
+                    "{w}x{h} {bd}b mono={mono} px {i}: expected Y={}, got {got_y}",
+                    y[i]
+                );
+                if !mono {
+                    let got_u = if bd > 8 {
+                        frame.u16_plane[i]
+                    } else {
+                        u16::from(frame.u[i])
+                    };
+                    let got_v = if bd > 8 {
+                        frame.v16_plane[i]
+                    } else {
+                        u16::from(frame.v[i])
+                    };
+                    assert!(
+                        got_u.abs_diff(u[i]) <= tol && got_v.abs_diff(v[i]) <= tol,
+                        "{w}x{h} {bd}b px {i}: expected UV=({},{}), got ({got_u},{got_v})",
+                        u[i],
+                        v[i]
+                    );
+                }
             }
         }
     }

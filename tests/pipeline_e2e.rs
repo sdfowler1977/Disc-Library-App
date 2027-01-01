@@ -103,8 +103,16 @@ mod media_pipeline {
     #[allow(dead_code)]
     #[path = "../../src/media_pipeline/av1.rs"]
     pub mod av1;
+    #[path = "../../src/media_pipeline/av1_comparison_codec.rs"]
+    pub mod av1_comparison_codec;
+    #[path = "../../src/media_pipeline/av1_cpu.rs"]
+    pub mod av1_cpu;
+    #[path = "../../src/media_pipeline/av1_tables.rs"]
+    pub(crate) mod av1_tables;
     #[path = "../../src/media_pipeline/hardware_decode.rs"]
     pub mod hardware_decode;
+    #[path = "../../src/media_pipeline/hw_decode.rs"]
+    pub mod hw_decode;
     #[path = "../../src/media_pipeline/h264_cabac.rs"]
     mod h264_cabac;
     #[path = "../../src/media_pipeline/h264_deblock.rs"]
@@ -148,6 +156,8 @@ mod media_pipeline {
     pub mod source;
     #[path = "../../src/media_pipeline/types.rs"]
     pub mod types;
+    #[path = "../../src/media_pipeline/video_track.rs"]
+    pub mod video_track;
     #[path = "../../src/media_pipeline/vorbis.rs"]
     pub mod vorbis;
     #[path = "../../src/media_pipeline/vp8.rs"]
@@ -160,7 +170,7 @@ mod media_pipeline {
 pub use source::{probe, SourceKind};
 pub use types::{MarkerSpan, MediaTags};
 // The legacy footage shim decodes AAC through the pipeline-level name.
-#[cfg(windows)]
+#[allow(unused_imports)]
 pub use aac_lc::decode_audio;
 
 use types::MemoryPolicy;
@@ -196,6 +206,16 @@ mod topology;
 pub use topology::{active_memory_policy, active_topology};
 
 type R<T> = Result<T, String>;
+
+/// The engine that treats each decoded picture.
+///
+/// The engine is handed the luma, the two chroma planes and the geometry of
+/// the picture at the size of the source, and answers with the three planes
+/// that are written. It is the directional relief, and it keeps the size of
+/// the picture it is handed.
+pub type PictureHook = Box<
+    dyn FnMut(&[u8], &[u8], &[u8], usize, usize) -> Result<(Vec<u8>, Vec<u8>, Vec<u8>), String>,
+>;
 
 /// What to encode and how.
 pub struct EncodeRequest<'a> {
@@ -260,6 +280,12 @@ pub struct EncodeRequest<'a> {
     /// answers with the part of it the delivery keeps. It is the automatic
     /// reframe, and it never lets the delivery carry a black bar.
     pub reframe: Option<reframe::ReframeHook>,
+    /// The engine that treats each decoded picture.
+    ///
+    /// The engine is given each decoded picture at the size of the source and
+    /// answers with the picture that is written. It is the directional
+    /// relief, and it keeps the size of the picture it is handed.
+    pub picture_hook: Option<PictureHook>,
     /// Called with the fraction of the source that has been read.
     pub progress: &'a mut dyn FnMut(f32) -> R<()>,
 }
@@ -333,6 +359,7 @@ struct PictureState<'a> {
     grain: Option<grain_dither::Settings>,
     neural: Option<&'a mut dyn FnMut(&[u8], usize, usize, usize, usize) -> R<Vec<u8>>>,
     reframe: Option<reframe::ReframeHook>,
+    picture_hook: Option<PictureHook>,
     rescale: scale::Scratch,
     out_y: Vec<u8>,
     out_u: Vec<u8>,
@@ -348,6 +375,7 @@ impl<'a> PictureState<'a> {
             grain,
             neural,
             reframe: None,
+            picture_hook: None,
             rescale: scale::Scratch::new(),
             out_y: Vec::new(),
             out_u: Vec::new(),
@@ -362,6 +390,17 @@ impl<'a> PictureState<'a> {
     /// cleaned up, scaled or written.
     fn with_reframe(mut self, reframe: Option<reframe::ReframeHook>) -> Self {
         self.reframe = reframe;
+        self
+    }
+
+    /// Carry a picture engine with the pictures.
+    ///
+    /// The engine treats each decoded picture. It is given the picture at
+    /// the size of the source and answers before the picture is cleaned up,
+    /// scaled or written, so the treatment it casts lands on the picture the
+    /// delivery carries.
+    fn with_picture_hook(mut self, picture_hook: Option<PictureHook>) -> Self {
+        self.picture_hook = picture_hook;
         self
     }
 }
@@ -533,6 +572,25 @@ fn prepare<'s>(
         source_height = cut_height;
     }
     let (luma_in, cb_in, cr_in): (&[u8], &[u8], &[u8]) = match &cut_planes {
+        Some((luma, cb, cr)) => (luma, cb, cr),
+        None => (luma_in, cb_in, cr_in),
+    };
+    // The picture engine treats the picture before the clean-up, the scale
+    // and the write, so the treatment it casts lands on the picture the
+    // delivery carries.
+    let mut treated_planes: Option<(Vec<u8>, Vec<u8>, Vec<u8>)> = None;
+    let mut hook = state.picture_hook.take();
+    if let Some(picture_hook) = hook.as_mut() {
+        treated_planes = Some(picture_hook(
+            luma_in,
+            cb_in,
+            cr_in,
+            source_width,
+            source_height,
+        )?);
+    }
+    state.picture_hook = hook;
+    let (luma_in, cb_in, cr_in): (&[u8], &[u8], &[u8]) = match &treated_planes {
         Some((luma, cb, cr)) => (luma, cb, cr),
         None => (luma_in, cb_in, cr_in),
     };
@@ -1472,7 +1530,8 @@ fn encode_program_stream(
     };
 
     let mut state = PictureState::new(request.detail, request.grain.clone(), request.neural.take())
-        .with_reframe(request.reframe.take());
+        .with_reframe(request.reframe.take())
+        .with_picture_hook(request.picture_hook.take());
     let source_path = request.source.to_path_buf();
     let audio_stream = effective_audio_stream;
     let deinterlace = request.deinterlace;
@@ -2654,7 +2713,8 @@ fn encode_mpeg2_elementary(request: &mut EncodeRequest) -> R<String> {
 
     let mut reader = Mpeg2Reader::new();
     let mut state = PictureState::new(request.detail, request.grain.clone(), request.neural.take())
-        .with_reframe(request.reframe.take());
+        .with_reframe(request.reframe.take())
+        .with_picture_hook(request.picture_hook.take());
     let mut pictures = Pictures::new(request.deinterlace);
     let mut frame_index = 0u64;
     let mut pictures_written = 0u64;
@@ -2868,7 +2928,8 @@ fn encode_movie(
             None
         };
     let mut state = PictureState::new(request.detail, request.grain.clone(), neural_cb)
-        .with_reframe(request.reframe.take());
+        .with_reframe(request.reframe.take())
+        .with_picture_hook(request.picture_hook.take());
     let total = video.sizes.len().max(1) as f32;
     let mut pictures_written = 0u64;
     let cleanup = request.cleanup;
@@ -3102,7 +3163,8 @@ fn encode_matroska_from(
             None
         };
     let mut state = PictureState::new(request.detail, request.grain.clone(), neural_cb)
-        .with_reframe(request.reframe.take());
+        .with_reframe(request.reframe.take())
+        .with_picture_hook(request.picture_hook.take());
     let cleanup = request.cleanup;
     let resampler = request.resampler;
 
@@ -3610,6 +3672,12 @@ mod native;
 #[cfg(windows)]
 #[path = "../src/capture.rs"]
 mod capture;
+#[allow(dead_code)]
+#[path = "../src/comparison.rs"]
+mod comparison;
+#[allow(dead_code)]
+#[path = "../src/post_save_verification.rs"]
+mod post_save_verification;
 #[cfg(windows)]
 #[path = "../src/capture_select.rs"]
 mod capture_select;
@@ -3731,7 +3799,7 @@ mod capture_performance;
 
 pub use disc_library::{
     audio_track_splitter, interchange_atoms, layout_scaling, live_chapter_markers, media_organizer,
-    settings_registry, tape_media, vhs_restore, web_page,
+    settings_registry, studio_compositor, tape_media, vhs_restore, web_page,
 };
 // The browser source resolves a redirect with the product's own URL rules,
 // and a camera layer registers the capture device behind it. The capture
@@ -3770,6 +3838,12 @@ mod speech_boost;
 mod output_audit;
 #[path = "../src/hevc_av1.rs"]
 mod hevc_av1;
+// The video track reaches the legacy HEVC syntax and decoder through the
+// library's hevc_root, so this harness carries the same root.
+#[path = "../src/legacy_footage"]
+mod hevc_root {
+    pub mod hevc;
+}
 #[path = "../src/crash_safe_mp4.rs"]
 mod crash_safe_mp4;
 #[path = "../src/container_recording.rs"]
@@ -3778,32 +3852,34 @@ mod container_recording;
 mod recording_recovery_prompt;
 use disc_library::recording_pause;
 
-#[cfg(windows)]
+#[allow(dead_code)]
 mod playback {
     use crate::disc::R;
     use serde_json::json;
     use std::{fs, path::Path};
     include!("../src/audio_route.rs");
 }
-#[cfg(windows)]
+#[allow(dead_code)]
 #[path = "../src/dvd_reader.rs"]
 mod dvd_reader;
-#[cfg(windows)]
+#[allow(dead_code)]
 #[path = "../src/css.rs"]
 mod css;
 // The legacy footage decoder uses explicit paths for its path-loaded children.
-#[cfg(windows)]
 #[path = "../src"]
 mod readers {
+    #[cfg(windows)]
     pub mod ad_breaks;
+    #[allow(dead_code)]
     pub mod legacy_footage;
 }
 #[cfg(windows)]
-use readers::{ad_breaks, legacy_footage};
-#[cfg(windows)]
+use readers::ad_breaks;
+use readers::legacy_footage;
+#[allow(dead_code)]
 #[path = "../src/color_scopes.rs"]
 mod color_scopes;
-#[cfg(windows)]
+#[allow(dead_code)]
 #[path = "../src/footage.rs"]
 mod footage;
 #[cfg(windows)]
@@ -4067,6 +4143,34 @@ mod engine_cli {
     pub(crate) fn load_streaming_outputs_secrets_snapshot(
     ) -> Result<std::collections::BTreeMap<String, String>, String> {
         Ok(std::collections::BTreeMap::new())
+    }
+
+    pub(crate) fn operation_input(
+        name: &str,
+        input: &str,
+        _gui: bool,
+    ) -> Result<serde_json::Value, String> {
+        let mut parsed: serde_json::Value =
+            serde_json::from_str(input).map_err(|e| e.to_string())?;
+        let prefix = match name {
+            crate::post_save_verification::OPERATION => Some(crate::post_save_verification::SETTINGS_PREFIX),
+            "ad_breaks" => Some("ad_breaks."),
+            _ => None,
+        };
+        if let (Some(prefix), Some(fields)) = (prefix, parsed.as_object_mut()) {
+            if let Ok(settings) = runtime_settings() {
+                for descriptor in settings.descriptors() {
+                    if let Some(field) = descriptor.key.strip_prefix(prefix) {
+                        if !fields.contains_key(field) {
+                            if let Ok(value) = settings.get(descriptor.key) {
+                                fields.insert(field.to_owned(), value.to_json());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Ok(parsed)
     }
 
     #[cfg(windows)]
@@ -5825,6 +5929,7 @@ fn av1_mp4_transcode_and_lossless_remux_end_to_end() {
         audio_out: None,
         neural: None,
         reframe: None,
+        picture_hook: None,
         progress: &mut progress,
     };
     let summary = media_pipeline::transcode(&mut req).expect("AV1 MP4 transcode succeeds");
@@ -5855,6 +5960,7 @@ fn av1_mp4_transcode_and_lossless_remux_end_to_end() {
         audio_out: None,
         neural: None,
         reframe: None,
+        picture_hook: None,
         progress: &mut remux_progress,
     };
     media_pipeline::remux(&mut remux_req).expect("AV1 MP4 lossless remux succeeds");
@@ -5918,4 +6024,17 @@ fn pipeline_e2e_wires_real_ad_breaks_tracker_into_studio_recorder() {
     assert_eq!(gate, Some(true));
     assert!(tracker.in_ad_break());
     assert!(tracker.ads_skipped_frames() >= 1);
+}
+
+#[test]
+fn pipeline_e2e_resolves_studio_compositor_surface_and_blend_modes() {
+    assert_eq!(
+        studio_compositor::BlendMode::parse("normal"),
+        Some(studio_compositor::BlendMode::Normal)
+    );
+    let work = studio_compositor::surface::Render::new(None);
+    let surface = studio_compositor::surface::Surface::new(&work, 4, 4, [0.25, 0.5, 0.75, 1.0])
+        .expect("studio_compositor surface allocates cleanly");
+    assert_eq!(surface.width, 4);
+    assert_eq!(surface.height, 4);
 }
