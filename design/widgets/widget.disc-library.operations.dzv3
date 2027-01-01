@@ -4,7 +4,7 @@
   "id": "widget.disc-library.operations",
   "surface_identity": "page.disc-library.operations",
   "title": "Operations",
-  "content_digest": "sha256:f77ba54b8562a6cce20077dd1f4eeabe57e13306ff7ba5f19c376495e67bdd05",
+  "content_digest": "sha256:5ac84992b493359d37ef8ec1a5522fac8bbfaa0923f39cf97e9ba274c87eebb9",
   "controls": {
     "teletext_subtitles": {
       "label": "Teletext subtitles",
@@ -1682,6 +1682,42 @@
         "pressed:bool",
         "source:path",
         "test_pattern:bool"
+      ]
+    },
+    "composition_outputs": {
+      "label": "Composition outputs",
+      "actions": [
+        "status",
+        "list",
+        "add",
+        "remove",
+        "rename",
+        "enable",
+        "disable",
+        "bind",
+        "unbind",
+        "budget",
+        "start",
+        "stop",
+        "restart",
+        "check"
+      ],
+      "fields": [
+        "id:text",
+        "name:text",
+        "scene:text",
+        "kind:choice:streaming|recording|preview",
+        "target:text",
+        "workers:uint",
+        "width:uint",
+        "height:uint",
+        "frame_rate:uint",
+        "video_bitrate_kbps:uint",
+        "audio_bitrate_kbps:uint",
+        "sample_rate:uint",
+        "buffer_frames:uint",
+        "shared_preview:choice:viewport|multiview|virtual_camera|monitor|program",
+        "shared_program:text"
       ]
     },
     "stream_health": {
@@ -4031,6 +4067,10 @@
     },
     "library_search": {
       "label": "Library search",
+      "description": "Turning off NFO stops reading NFO files; applied credits stay.",
+      "field_descriptions": {
+        "include_nfo": "Read sibling and single-movie folder NFO sidecar credits. Setting false stops reading NFO files but keeps credits already applied via apply_credits or edit_credits."
+      },
       "actions": [
         "search",
         "save",
@@ -4994,6 +5034,24 @@
         "digits:uint"
       ]
     },
+    "verified_copy_repair": {
+      "label": "Verified copy repair",
+      "actions": [
+        "preview",
+        "repair"
+      ],
+      "fields": [
+        "source:path",
+        "copies:list:copies.path",
+        "output:path",
+        "workers:uint",
+        "block_size:uint",
+        "min_match_percent:uint",
+        "expected_sha256:text",
+        "overwrite:bool",
+        "resource_mode:choice:standard|performance|yolo"
+      ]
+    },
     "subtitle_image_recognition": {
       "label": "Subtitle image recognition",
       "fields": [
@@ -5028,6 +5086,24 @@
         "kind:choice:audio|video",
         "output_dir:path",
         "output:path"
+      ]
+    },
+    "copy_repair": {
+      "label": "Copy repair",
+      "actions": [
+        "preview",
+        "repair"
+      ],
+      "fields": [
+        "source:path",
+        "copies:list:copies.path",
+        "output:path",
+        "workers:uint",
+        "block_size:uint",
+        "min_match_percent:uint",
+        "expected_sha256:text",
+        "overwrite:bool",
+        "resource_mode:choice:standard|performance|yolo"
       ]
     },
     "post_save_verification": {

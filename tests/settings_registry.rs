@@ -3915,6 +3915,46 @@ fn wave64_import_settings_keep_the_output_choice_and_the_requested_workers() {
 }
 
 #[test]
+fn composition_outputs_registers_one_operation_over_the_saved_show() {
+    let key = "composition_outputs";
+    let registry = SettingsRegistry::new();
+    let defaults: Value = serde_json::from_str(&registry.get_text(key).unwrap()).unwrap();
+    assert_eq!(defaults, json!({}), "the composition show starts out empty");
+    let entry = settings_registry::OPERATIONS
+        .iter()
+        .find(|operation| operation.0 == key)
+        .unwrap_or_else(|| panic!("the {key} operation is registered"));
+    assert_eq!(entry.2, "{}", "the registered defaults are not the empty show");
+    for action in [
+        "status",
+        "list",
+        "add",
+        "remove",
+        "rename",
+        "enable",
+        "disable",
+        "bind",
+        "unbind",
+        "budget",
+        "start",
+        "stop",
+        "restart",
+        "check",
+    ] {
+        assert!(
+            entry.1.contains(action),
+            "the {key} description does not name {action}: {}",
+            entry.1
+        );
+    }
+    assert_eq!(
+        settings_registry::setting_category(key),
+        "broadcast_output",
+        "the {key} operation is not filed with the outputs"
+    );
+}
+
+#[test]
 fn library_search_settings_validate_the_default_sort_and_saved_path() {
     let mut reg = SettingsRegistry::new();
 
@@ -5111,6 +5151,21 @@ fn actor_director_tag_search_settings_validate_sources_conflict_policy_and_defau
     assert!(
         lib_search_desc.contains("include_nfo"),
         "library_search descriptor must mention include_nfo: {lib_search_desc}"
+    );
+    assert!(
+        lib_search_desc.contains("stops reading NFO files")
+            && lib_search_desc.contains("apply_credits")
+            && lib_search_desc.contains("edit_credits"),
+        "library_search descriptor must explain include_nfo=false keeps applied credits: {lib_search_desc}"
+    );
+    let include_nfo_desc = reg
+        .view("library.credits.include_nfo")
+        .expect("library.credits.include_nfo view")
+        .label;
+    assert!(
+        include_nfo_desc.contains("stops reading NFO files")
+            && include_nfo_desc.contains("already applied"),
+        "library.credits.include_nfo description must clarify applied credits precedence: {include_nfo_desc}"
     );
 
     // Operation key defaults round-trip and reject unknown or unsafe keys.
