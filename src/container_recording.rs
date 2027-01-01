@@ -8381,6 +8381,19 @@ impl ContainerMediaSink {
         }
     }
 
+    /// Studio audio covers the interval ending at this compositor timestamp.
+    /// The mux clock rounds pictures to slots and includes the current slot's
+    /// duration. Its rounding jitter looks like device drift, especially when
+    /// a long audio block arrives after a missed picture. Keep the timestamp
+    /// clock for primary and stem resampling, including across cuts.
+    fn audio_reference_us(&self) -> u64 {
+        if self.capture_clock.submitted != 0 {
+            self.capture_clock.elapsed_us
+        } else {
+            self.current_video_pts_us()
+        }
+    }
+
     /// Snapshot of continuous primary audio clock drift tracking and resync telemetry.
     pub fn audio_resync_stats(&self) -> LiveAudioResyncStats {
         self.audio_resync.stats()
@@ -8394,7 +8407,7 @@ impl ContainerMediaSink {
     /// Encode and mux interleaved `f32` (`-1.0..=1.0`) audio samples, applying
     /// continuous live drift correction against the current video timeline PTS.
     pub fn push_audio(&mut self, samples: &[f32]) -> R<()> {
-        let v_us = self.current_video_pts_us();
+        let v_us = self.audio_reference_us();
         self.push_audio_internal(samples, (v_us > 0).then_some(v_us))
     }
 
@@ -8504,7 +8517,7 @@ impl ContainerMediaSink {
 
     /// Encode and mux interleaved little-endian `i16` PCM audio bytes.
     pub fn push_audio_i16_le(&mut self, bytes: &[u8]) -> R<()> {
-        let v_us = self.current_video_pts_us();
+        let v_us = self.audio_reference_us();
         self.push_audio_i16_le_with_pts(bytes, v_us)
     }
 
@@ -8547,7 +8560,7 @@ impl ContainerMediaSink {
 
     /// Encode and mux interleaved `i16` PCM audio bytes for a secondary audio track.
     pub fn push_extra_audio_i16_le(&mut self, extra_index: usize, bytes: &[u8]) -> R<()> {
-        let v_us = self.current_video_pts_us();
+        let v_us = self.audio_reference_us();
         self.push_extra_audio_i16_le_with_pts(extra_index, bytes, v_us)
     }
 
@@ -8584,7 +8597,7 @@ impl ContainerMediaSink {
 
     pub fn push_extra_audio(&mut self, extra_index: usize, samples: &[f32]) -> R<()> {
         self.reject_derived_extra_index(extra_index)?;
-        let v_us = self.current_video_pts_us();
+        let v_us = self.audio_reference_us();
         self.push_extra_audio_internal(extra_index, samples, (v_us > 0).then_some(v_us))
     }
 
@@ -8691,7 +8704,7 @@ impl ContainerMediaSink {
         let zero_chunk = vec![0.0f32; remaining.min(CHUNK_FRAMES) * in_ch];
         while remaining > 0 {
             let step = remaining.min(CHUNK_FRAMES);
-            let v_us = self.current_video_pts_us();
+            let v_us = self.audio_reference_us();
             self.push_extra_audio_internal(
                 extra_index,
                 &zero_chunk[..step * in_ch],
@@ -16643,6 +16656,38 @@ mod tests {
         assert_eq!(audio_names, vec!["Sound", "Mic", "Speech Boost"]);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn live_audio_uses_elapsed_time_across_irregular_picture_arrivals() {
+        let path = std::env::temp_dir().join(format!("capture-clock-{}.mp4", std::process::id()));
+        let opts = ContainerEncodeOptions::basic_default(
+            RecordingContainer::Mp4,
+            64,
+            48,
+            (30, 1),
+            1_500,
+            Some((48_000, 2)),
+        );
+        let mut sink = ContainerMediaSink::create(&path, opts).unwrap();
+        let frame = test_frame_bgra(64, 48, 0);
+        sink.push_capture_picture(&frame, 0).unwrap();
+        let mut elapsed_ms = 0;
+        // At 30 Hz the first two arrivals are rounded to slots 2 and 5.
+        // The audio source follows the exact 48 samples/ms compositor clock.
+        for delta_ms in [68, 87, 4_000] {
+            elapsed_ms += delta_ms;
+            sink.push_capture_picture(&frame, elapsed_ms).unwrap();
+            let pcm = vec![0; delta_ms as usize * 48 * 2 * 2]; // stereo PCM16
+            sink.push_audio_i16_le(&pcm).unwrap();
+            assert_eq!(sink.primary_audio_frames_pushed(), elapsed_ms * 48);
+        }
+        sink.finish().unwrap();
+        let tracks = crate::media_pipeline::mp4::read_tracks(&path).unwrap();
+        let video = tracks.iter().find(|track| track.is_video()).unwrap();
+        // 4155 ms × 30 Hz rounds to slot 125, counting slot zero as well.
+        assert_eq!(video.sizes.len(), 126);
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]

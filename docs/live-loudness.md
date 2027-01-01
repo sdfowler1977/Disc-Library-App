@@ -36,6 +36,13 @@ nominal frame. Round elapsed time to the nearest CFR slot, with a half
 slot rounding up. A VFR sample runs until the next timestamp and the
 last one gets one nominal period.
 
+Live primary audio and stems use the unrounded elapsed compositor timestamp
+for drift correction. A 48 kHz source contributes 48 samples per millisecond.
+For example, intervals of 68, 87 and 4000 ms yield 199,440 samples at 4155 ms.
+At 30 Hz the corresponding final picture is in slot 125, or 126 pictures
+counting slot zero. Feeding rounded slots to the drift controller can cause
+an incorrect rate adjustment on a long block.
+
 For frame rate N/D and audio rate R, the last required CFR slot count is
 `ceil(PCM frames × N / (R × D))`. Count the output of resampling, drift
 correction and configured sync delay before packetization. ISO/IEC 14496-3
