@@ -277,3 +277,95 @@ fn distinct_sibling_files_are_not_aliases_while_hard_links_and_replacements_are_
         .expect("replaced file must fail unchanged()");
     assert!(changed_err.contains("File changed"), "{changed_err}");
 }
+
+fn non_extensible_multichannel_wav(
+    channels: u16,
+    sample_rate: u32,
+    frames: usize,
+    amp: f64,
+) -> Vec<u8> {
+    let block_align = channels * 2;
+    let byte_rate = sample_rate * u32::from(block_align);
+    let data_bytes = (frames * usize::from(block_align)) as u32;
+    let mut bytes = Vec::with_capacity(44 + data_bytes as usize);
+    bytes.extend_from_slice(b"RIFF");
+    bytes.extend_from_slice(&(36 + data_bytes).to_le_bytes());
+    bytes.extend_from_slice(b"WAVE");
+    // Standard 16-byte non-extensible PCM fmt chunk (format tag 1, no channel mask).
+    bytes.extend_from_slice(b"fmt ");
+    bytes.extend_from_slice(&16u32.to_le_bytes());
+    bytes.extend_from_slice(&1u16.to_le_bytes());
+    bytes.extend_from_slice(&channels.to_le_bytes());
+    bytes.extend_from_slice(&sample_rate.to_le_bytes());
+    bytes.extend_from_slice(&byte_rate.to_le_bytes());
+    bytes.extend_from_slice(&block_align.to_le_bytes());
+    bytes.extend_from_slice(&16u16.to_le_bytes());
+    bytes.extend_from_slice(b"data");
+    bytes.extend_from_slice(&data_bytes.to_le_bytes());
+    for frame in 0..frames {
+        let s = ((std::f64::consts::TAU * frame as f64 * 1000.0 / f64::from(sample_rate)).sin()
+            * amp
+            * 32767.0)
+            .round() as i16;
+        for _ in 0..channels {
+            bytes.extend_from_slice(&s.to_le_bytes());
+        }
+    }
+    bytes
+}
+
+#[test]
+fn nine_channel_non_extensible_wav_returns_scoped_error_instead_of_zero_gain() {
+    let _lock = test_env_lock();
+    let tmp = TestDataDir::new("gain-nine-channel");
+    let nine_ch = tmp.path.join("nine_ch.wav");
+    let out = tmp.path.join("nine_ch_tagged.wav");
+    let original = non_extensible_multichannel_wav(9, 48_000, 24_000, 0.25);
+    fs::write(&nine_ch, &original).unwrap();
+    let cancel = AtomicBool::new(false);
+
+    for action in ["analyze", "write"] {
+        let req = if action == "write" {
+            json!({"action": action, "source": nine_ch, "output": out, "workers": 2})
+        } else {
+            json!({"action": action, "source": nine_ch, "workers": 2})
+        };
+        let err = operation(&req, &cancel)
+            .err()
+            .expect("9-channel non-extensible WAV must return a scoped error");
+        assert!(
+            err.contains("9 channels") && err.contains("BS.1770-6"),
+            "unexpected error for {action}: {err}"
+        );
+    }
+    assert!(
+        !out.exists(),
+        "failed write must not create a tagged output"
+    );
+    assert_eq!(fs::read(&nine_ch).unwrap(), original);
+
+    // Scoped failure isolation: a standard stereo WAV still analyzes cleanly.
+    let stereo = tmp.path.join("stereo.wav");
+    fs::write(
+        &stereo,
+        non_extensible_multichannel_wav(2, 48_000, 24_000, 0.25),
+    )
+    .unwrap();
+    let ok = operation(
+        &json!({"action": "analyze", "source": stereo, "workers": 2}),
+        &cancel,
+    )
+    .expect("stereo WAV analyzes after 9-channel refusal");
+    assert!(
+        ok["tracks"][0]["integrated_lufs"].as_f64().is_some(),
+        "stereo track must report a measured integrated loudness: {ok}"
+    );
+    assert!(
+        ok["tracks"][0]["analysis"]["track_gain_db"]
+            .as_f64()
+            .unwrap()
+            .abs()
+            > 0.5,
+        "stereo gain must be a genuine measured value, not zero: {ok}"
+    );
+}
