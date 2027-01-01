@@ -3782,6 +3782,34 @@ fn library_tag_naming_preferences_round_trip_without_the_library_folder() {
 }
 
 #[test]
+fn portable_device_transfer_preferences_round_trip_without_selections() {
+    let mut reg = SettingsRegistry::new();
+    let key = "portable_device_transfer";
+    let defaults: Value = serde_json::from_str(&reg.get_text(key).unwrap()).unwrap();
+    assert_eq!(defaults["format"], "source");
+    assert_eq!(defaults["collision"], "rename");
+    assert_eq!(defaults["verify"], true);
+    assert!(defaults.get("items").is_none());
+    assert!(defaults.get("destination").is_none());
+    let options = json!({
+        "format": "mp4",
+        "height": 720,
+        "folder_template": "{show}/{title}",
+        "file_template": "{title}",
+        "include_subtitles": false,
+        "include_artwork": true,
+        "collision": "fail",
+        "verify": false,
+        "workers": 3,
+        "reserve_bytes": 1024
+    });
+    reg.set_user(key, SettingValue::Text(options.to_string())).unwrap();
+    let loaded = SettingsRegistry::from_json(&reg.to_json_string()).unwrap();
+    let saved: Value = serde_json::from_str(&loaded.get_text(key).unwrap()).unwrap();
+    assert_eq!(saved, options);
+}
+
+#[test]
 fn audio_stereo_widening_settings_retain_band_gains_and_requested_workers() {
     let key = "audio_stereo_widening";
     let mut registry = SettingsRegistry::new();

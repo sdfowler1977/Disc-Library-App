@@ -14905,6 +14905,165 @@ fn operation_result_lines(
     None
 }
 
+/// Renders a portable transfer report as readable lines. The outcome headline
+/// comes first so the result of the run is visible before any per-file detail.
+fn format_portable_transfer_lines(resp: &OperationValue) -> Vec<String> {
+    // IEC 80000-13 binary prefixes (1024-byte steps covering the full u64 range: B..EiB).
+    let bytes = |value: u64| -> String {
+        const UNITS: [&str; 7] = ["B", "KiB", "MiB", "GiB", "TiB", "PiB", "EiB"];
+        let mut value = value as f64;
+        let mut unit = 0;
+        while value >= 1024.0 && unit < UNITS.len() - 1 {
+            value /= 1024.0;
+            unit += 1;
+        }
+        if unit == 0 {
+            format!("{value:.0} {}", UNITS[unit])
+        } else {
+            format!("{value:.1} {}", UNITS[unit])
+        }
+    };
+    let text = |value: &OperationValue| value.as_str().unwrap_or_default().to_owned();
+    let count = |value: &OperationValue| value.as_array().map_or(0, Vec::len);
+    let mut lines = Vec::new();
+    match resp["action"].as_str().unwrap_or_default() {
+        "scan" => {
+            push_wrapped(
+                &mut lines,
+                format!("Portable destinations: {}", count(&resp["destinations"])),
+            );
+            for destination in resp["destinations"].as_array().into_iter().flatten() {
+                let free = destination["free_bytes"]
+                    .as_u64()
+                    .map(|value| format!("{} free", bytes(value)))
+                    .unwrap_or_else(|| "free space unknown".to_owned());
+                push_wrapped(
+                    &mut lines,
+                    format!(
+                        "{}  ·  {}  ·  {free}",
+                        text(&destination["path"]),
+                        text(&destination["kind"])
+                    ),
+                );
+            }
+        }
+        "plan" => {
+            let capacity = &resp["capacity"];
+            let headline = if capacity["fits"].as_bool().unwrap_or(false) {
+                format!(
+                    "Transfer plan for {}: {} file(s), {} required, {} free",
+                    text(&resp["destination"]),
+                    resp["totals"]["files"].as_u64().unwrap_or_default(),
+                    bytes(capacity["required_bytes"].as_u64().unwrap_or_default()),
+                    bytes(capacity["free_bytes"].as_u64().unwrap_or_default())
+                )
+            } else {
+                format!(
+                    "Transfer plan for {}: short by {} ({} required, {} free, {} reserve)",
+                    text(&resp["destination"]),
+                    bytes(capacity["shortfall_bytes"].as_u64().unwrap_or_default()),
+                    bytes(capacity["required_bytes"].as_u64().unwrap_or_default()),
+                    bytes(capacity["free_bytes"].as_u64().unwrap_or_default()),
+                    bytes(capacity["reserve_bytes"].as_u64().unwrap_or_default())
+                )
+            };
+            push_wrapped(&mut lines, headline);
+            for file in resp["files"].as_array().into_iter().flatten() {
+                let note = if file["status"].as_str() == Some("skipped") {
+                    " (exists, skipped)"
+                } else {
+                    ""
+                };
+                push_wrapped(
+                    &mut lines,
+                    format!(
+                        "{}  ·  {}  ·  {}{note}",
+                        text(&file["source"]),
+                        text(&file["destination"]),
+                        text(&file["action"])
+                    ),
+                );
+            }
+        }
+        "transfer" => {
+            let totals = &resp["totals"];
+            push_wrapped(
+                &mut lines,
+                format!(
+                    "Transfer to {}: {} transferred, {} resumed, {} skipped, {} failed, {} cancelled ({} copied)",
+                    text(&resp["destination"]),
+                    totals["transferred"].as_u64().unwrap_or_default(),
+                    totals["resumed"].as_u64().unwrap_or_default(),
+                    totals["skipped"].as_u64().unwrap_or_default(),
+                    totals["failed"].as_u64().unwrap_or_default(),
+                    totals["cancelled"].as_u64().unwrap_or_default(),
+                    bytes(totals["bytes"].as_u64().unwrap_or_default())
+                ),
+            );
+            for file in resp["files"].as_array().into_iter().flatten() {
+                let mut line = format!(
+                    "{}  ·  {}  ·  {}",
+                    text(&file["source"]),
+                    text(&file["destination"]),
+                    text(&file["status"])
+                );
+                if let Some(error) = file["error"].as_str().filter(|error| !error.is_empty()) {
+                    line.push_str(&format!("  ·  {error}"));
+                }
+                push_wrapped(&mut lines, line);
+            }
+            if resp["cancelled"].as_bool().unwrap_or(false) {
+                push_wrapped(
+                    &mut lines,
+                    "The run was cancelled; a later run resumes it.".to_owned(),
+                );
+            }
+        }
+        "status" => {
+            let state = &resp["state"];
+            if state.is_null() {
+                push_wrapped(&mut lines, "No transfer has run yet.".to_owned());
+            } else {
+                let cancelled = if state["cancelled"].as_bool().unwrap_or(false) {
+                    " · cancelled"
+                } else {
+                    ""
+                };
+                push_wrapped(
+                    &mut lines,
+                    format!(
+                        "Last transfer to {} ({} entries){cancelled}",
+                        text(&state["destination"]),
+                        count(&state["entries"])
+                    ),
+                );
+            }
+        }
+        "profile_list" => {
+            push_wrapped(
+                &mut lines,
+                format!("Transfer profiles: {}", count(&resp["profiles"])),
+            );
+            for profile in resp["profiles"].as_array().into_iter().flatten() {
+                push_wrapped(
+                    &mut lines,
+                    format!("{}  ·  {}", text(&profile["name"]), text(&profile["destination"])),
+                );
+            }
+        }
+        _ => {
+            push_wrapped(
+                &mut lines,
+                serde_json::to_string_pretty(resp).unwrap_or_else(|_| resp.to_string()),
+            );
+        }
+    }
+    for warning in resp["warnings"].as_array().into_iter().flatten() {
+        push_wrapped(&mut lines, text(warning));
+    }
+    lines
+}
+
 fn format_dlna_lines(resp: &OperationValue) -> Vec<String> {
     let mut lines = Vec::new();
     if let Some(status) = resp["status"].as_str() {
@@ -15559,6 +15718,7 @@ struct OperationPanel {
     tremolo_stop: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     silence_stop: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     vibrato_cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    transfer_cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     watch_folder_stop: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     watch_folder_progress_rx: Option<Receiver<OperationValue>>,
 }
@@ -15586,6 +15746,9 @@ impl Drop for OperationPanel {
             cancel.store(true, std::sync::atomic::Ordering::Release);
         }
         if let Some(cancel) = &self.vibrato_cancel {
+            cancel.store(true, std::sync::atomic::Ordering::Release);
+        }
+        if let Some(cancel) = &self.transfer_cancel {
             cancel.store(true, std::sync::atomic::Ordering::Release);
         }
         if let Some(stop) = &self.subtitle_cancel {
@@ -15772,6 +15935,7 @@ impl Default for OperationPanel {
             silence_stop: None,
             bitcrusher_stop: None,
             vibrato_cancel: None,
+            transfer_cancel: None,
             watch_folder_stop: None,
             watch_folder_progress_rx: None,
         }
@@ -16033,6 +16197,10 @@ impl OperationPanel {
                     let key = spec.split(':').next().unwrap_or_default();
                     allowed.iter().any(|field| field == key)
                 });
+            }
+        } else if self.kind == "portable_device_transfer" {
+            if let Ok(allowed) = crate::portable_device_transfer::allowed_fields_for_action(self.action) {
+                fields.retain(|spec| allowed.contains(&spec.split(':').next().unwrap_or_default()));
             }
         } else if self.kind == "library_catalog" {
             fields.retain(|field| {
@@ -17420,6 +17588,7 @@ impl OperationPanel {
                 | "library_export"
                 | "media_version_grouping"
                 | "library_tag_naming"
+                | "portable_device_transfer"
                 | "captions"
                 | "timecode_slate"
                 | "animated_gif"
@@ -17475,6 +17644,22 @@ impl OperationPanel {
             let kind = parts.next().unwrap_or("text");
             if self.kind == "media_version_grouping" && key == "members" {
                 values.insert(key.into(), serde_json::json!(self.versions.selected));
+                continue;
+            }
+            if self.kind == "portable_device_transfer" && key == "items" {
+                // The items field takes one library path, title or file per
+                // line, or several separated by commas or semicolons.
+                let items: Vec<String> = self
+                    .field("items")
+                    .split([',', ';', '\n'])
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+                    .collect();
+                if items.is_empty() {
+                    return Err("Enter the items to transfer, separated by commas or new lines.".into());
+                }
+                values.insert(key.into(), serde_json::json!(items));
                 continue;
             }
             if self.kind == "photo_slideshow" && key == "controls" {
@@ -19622,6 +19807,13 @@ impl App {
             }
             return Ok(());
         }
+        if key == "op:cancel-transfer" {
+            if let Some(cancel) = &self.operation.transfer_cancel {
+                cancel.store(true, std::sync::atomic::Ordering::Release);
+                self.operation.result = "Cancelling…".into();
+            }
+            return Ok(());
+        }
         if key == "op:cancel-analysis" {
             if let Some(progress) = &self.operation.generation {
                 progress.cancel.store(true, std::sync::atomic::Ordering::Release);
@@ -20298,7 +20490,7 @@ impl App {
             } else if value == "media_metadata" {
                 self.operation.workers.clear();
                 "inspect"
-            } else if matches!(value, "library_export" | "media_version_grouping") {
+            } else if matches!(value, "library_export" | "media_version_grouping" | "portable_device_transfer") {
                 "scan"
             } else if value == "library_tag_naming" {
                 "list"
@@ -20546,6 +20738,14 @@ impl App {
                             .fields
                             .insert("video_dir".into(), video.display().to_string());
                     }
+                }
+            }
+            if value == "portable_device_transfer" {
+                // Pre-fill the library root so the scan action works without
+                // typing the path by hand; the operation falls back to the
+                // configured movie folder when this field stays empty.
+                if let Some(root) = self.library_catalog_root() {
+                    self.operation.fields.insert("root".into(), root.display().to_string());
                 }
             }
             if value == "generation_loss_detection" {
@@ -21938,6 +22138,11 @@ impl App {
                 self.operation.versions.options = false;
                 self.operation.versions.details = None;
             }
+            if self.operation.kind == "portable_device_transfer" {
+                crate::portable_device_transfer::allowed_fields_for_action(value)?;
+                self.operation.last_response = None;
+                self.operation.result.clear();
+            }
             if self.operation.kind == "silence_splitting" && self.operation.action != value {
                 self.operation.output.clear();
                 self.operation.fields.remove("overwrite");
@@ -22691,6 +22896,13 @@ impl App {
                             crate::media_version_grouping::operation(&input, Some(&cancel))
                         });
                     let _ = tx.send(result);
+                });
+            } else if name == "portable_device_transfer" {
+                let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+                self.operation.transfer_cancel = Some(cancel.clone());
+                thread::spawn(move || {
+                    let _ = tx
+                        .send(crate::engine_cli::operation_cancellable(&name, &payload, &cancel));
                 });
             } else if name == "teletext_subtitles" {
                 let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -24265,6 +24477,7 @@ impl App {
                 self.operation.tremolo_stop = None;
                 self.operation.silence_stop = None;
                 self.operation.vibrato_cancel = None;
+                self.operation.transfer_cancel = None;
                 self.operation.watch_folder_stop = None;
                 self.operation.watch_folder_progress_rx = None;
                 self.operation.refreshing = false;
@@ -24382,6 +24595,8 @@ impl App {
                             format_sgi_rgb_sequence_lines(&v).join("\n")
                         } else if self.operation.kind == "dlna" {
                             format_dlna_lines(&v).join("\n")
+                        } else if self.operation.kind == "portable_device_transfer" {
+                            format_portable_transfer_lines(&v).join("\n")
                         } else {
                             serde_json::to_string_pretty(&v).unwrap_or_else(|_| v.to_string())
                         }
@@ -25537,6 +25752,14 @@ impl App {
             ("library_tag_naming", "load_preset") => "Make a saved rule set the one the next request uses.",
             ("library_tag_naming", "delete_preset") => "Take a saved rule set away.",
             ("library_tag_naming", "reset") => "Clear the saved rule set. The library keeps the layout it already has.",
+            ("portable_device_transfer", "scan") => "List the portable, removable and network destinations connected to this machine.",
+            ("portable_device_transfer", "plan") => "Resolve the selection and preview every file the transfer would publish, with the capacity and collision decisions.",
+            ("portable_device_transfer", "transfer") => "Copy or convert the selection to the destination, verifying each published file. Cancel stops before the next file.",
+            ("portable_device_transfer", "status") => "Show the last transfer report and its resumption state.",
+            ("portable_device_transfer", "profile_save") => "Save the transfer fields as a named profile that later transfers can reuse.",
+            ("portable_device_transfer", "profile_list") => "List the saved transfer profiles.",
+            ("portable_device_transfer", "profile_delete") => "Delete a saved transfer profile by name.",
+            ("portable_device_transfer", _) => "Transfer selected library items, playlists or collections to a connected portable or network destination.",
             ("photo_slideshow", _) => "Choose a folder or add photos in order. Fill crops the edges. Fit keeps the whole photo.",
             ("sdi_input", "probe") | ("sdi_input", "status") => "Inspect broadcast SDI hardware endpoints, active format, key/fill matte mode, embedded audio channels, and SMPTE timecode.",
             ("sdi_input", "configure") => "Configure SDI fill/key devices, format, key/fill matte mode, embedded audio channels, and timecode defaults.",
@@ -27957,6 +28180,17 @@ impl App {
                     "extract_art" => "Extract artwork",
                     _ => "Scan library",
                 }
+            } else if self.operation.kind == "portable_device_transfer" {
+                match self.operation.action {
+                    "transfer" => "Transfer",
+                    "plan" => "Preview plan",
+                    "scan" => "Scan destinations",
+                    "status" => "Show status",
+                    "profile_save" => "Save profile",
+                    "profile_list" => "List profiles",
+                    "profile_delete" => "Delete profile",
+                    _ => "Run operation",
+                }
             } else {
                 "Run operation"
             },
@@ -27998,6 +28232,8 @@ impl App {
             self.btn(c, x + 198, submit_y, 160, 40, "op:cancel-vibrato", "Cancel vibrato", 0);
         } else if self.operation.stereo_cancel.is_some() {
             self.btn(c, x + 198, submit_y, 160, 40, "op:cancel-stereo", "Cancel", 0);
+        } else if self.operation.transfer_cancel.is_some() {
+            self.btn(c, x + 198, submit_y, 160, 40, "op:cancel-transfer", "Cancel transfer", 0);
         } else if self.operation.bloom_cancel.is_some() {
             self.btn(c, x + 198, submit_y, 160, 40, "op:cancel-bloom", "Cancel bloom", 0);
         } else if self.operation.restoration_stop.is_some() {
@@ -55724,5 +55960,64 @@ mod operation_tests {
         assert_eq!(app.lib.search_director, "Denis Villeneuve");
         assert_eq!(app.library_search_filter_count(), 2);
         app.draw(&mut canvas);
+    }
+
+    #[test]
+    fn portable_device_transfer_gui_panel_renders_plans_and_transfers_real_audio() {
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("portable-transfer-gui");
+        let library = data.path.join("library");
+        let dest = data.path.join("usb");
+        fs::create_dir_all(&library).unwrap();
+        fs::create_dir_all(&dest).unwrap();
+        let rate = 8_000u32;
+        let samples: Vec<f32> = (0..rate)
+            .map(|i| (i as f32 * 440.0 / rate as f32 * std::f32::consts::TAU).sin() * 0.25)
+            .collect();
+        let track = crate::audio_track_splitter::audio_codecs::PcmTrack::new(rate, 1, samples);
+        let wav_bytes = crate::audio_track_splitter::stream::write_wav(&track).unwrap();
+        fs::write(library.join("Track.wav"), &wav_bytes).unwrap();
+        fs::write(
+            library.join("Track.srt"),
+            b"1\n00:00:00,000 --> 00:00:01,000\nHello\n",
+        )
+        .unwrap();
+
+        let mut app = App::new(start(true));
+        let mut canvas = Canvas::new(1440, 900);
+        app.action("operations_page").unwrap();
+        app.action("op:kind:portable_device_transfer").unwrap();
+        app.draw(&mut canvas);
+        let scan_hits: BTreeSet<String> = app.hits.iter().map(|h| h.action.clone()).collect();
+        assert!(scan_hits.contains("op:field:destination"), "{scan_hits:?}");
+        assert!(scan_hits.contains("op:execute"), "{scan_hits:?}");
+
+        app.action("op:action:transfer").unwrap();
+        app.draw(&mut canvas);
+        for (field, value) in [
+            ("root", library.to_str().unwrap()),
+            ("destination", dest.to_str().unwrap()),
+            ("items", "Track.wav"),
+            ("file_template", "Renamed"),
+            ("workers", "1"),
+        ] {
+            app.operation.fields.insert(field.into(), value.into());
+        }
+        app.action("op:choice:collision:overwrite").unwrap();
+        execute(&mut app, &mut canvas);
+        let report = app
+            .operation
+            .last_response
+            .as_ref()
+            .expect(&app.operation.result);
+        assert_eq!(report["totals"]["transferred"], 2, "{report}");
+        assert_eq!(report["totals"]["failed"], 0, "{report}");
+        assert!(
+            app.operation.result.contains("2 transferred"),
+            "{}",
+            app.operation.result
+        );
+        assert!(dest.join("Track").join("Renamed.wav").is_file());
+        assert!(dest.join("Track").join("Renamed.srt").is_file());
     }
 }

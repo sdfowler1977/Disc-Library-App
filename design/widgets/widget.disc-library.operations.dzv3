@@ -4,7 +4,7 @@
   "id": "widget.disc-library.operations",
   "surface_identity": "page.disc-library.operations",
   "title": "Operations",
-  "content_digest": "sha256:eda5395ac83b171e1d179618c48bfffeb3fab8754046a3e2c626b94bebb604dc",
+  "content_digest": "sha256:9aa6385c1d9ba6ab53c2a93a0d9377479ffebaf1d7accd8beb42c561e5545815",
   "controls": {
     "teletext_subtitles": {
       "label": "Teletext subtitles",
@@ -3799,6 +3799,38 @@
         "template:text",
         "folder_template:text",
         "preset:text"
+      ]
+    },
+    "portable_device_transfer": {
+      "label": "Portable device transfer",
+      "actions": [
+        "scan",
+        "plan",
+        "transfer",
+        "status",
+        "profile_save",
+        "profile_list",
+        "profile_delete"
+      ],
+      "fields": [
+        "root:path",
+        "items:array",
+        "playlist:text",
+        "collection:text",
+        "profile:text",
+        "name:text",
+        "destination:path",
+        "format:choice:source|mp4|mov|mkv|wav|flac|m4a|ac3",
+        "height:uint",
+        "folder_template:text",
+        "file_template:text",
+        "include_subtitles:bool",
+        "include_artwork:bool",
+        "collision:choice:rename|skip|overwrite|fail",
+        "verify:bool",
+        "restart:bool",
+        "workers:uint",
+        "reserve_bytes:uint"
       ]
     },
     "library_export": {
