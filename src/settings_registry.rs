@@ -7600,7 +7600,7 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
     (
         "iss_audio_import",
         "In-house import and decode of FunCom Interactive Sound System (.iss) streams, whose textual header names either adaptive differential pulse-code modulation packets or raw pulse-code modulation. Blocks decode independently across worker threads, the declared stream length trims the constant-padding tails the adaptive decoders append, and the samples reach the library through the ordinary audio writers with no resampling, gain or dithering. Point source at one stream or at a folder of them, choose the destination file or folder, and let the destination extension select the format (source, output, format, bitrate_kbps, start_frame, end_frame, trim_to_declared, workers, resource_mode, overwrite)",
-        r#"{"format":"auto","bitrate_kbps":0,"start_frame":0,"end_frame":0,"trim_to_declared":true,"workers":0,"resource_mode":"auto","overwrite":false}"#,
+        r#"{"format":"auto","bitrate_kbps":0,"start_frame":0,"end_frame":0,"trim_to_declared":true,"workers":0,"resource_mode":"auto"}"#,
     ),
     (
         "audio_reverb",

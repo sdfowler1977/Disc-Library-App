@@ -41,7 +41,9 @@ use crate::audio_mastering::Soundtrack;
 use crate::disc::Io;
 use crate::media_pipeline::compute::ConversionSchedule;
 use crate::memory_budget::{self, ResourceMode};
-use disc_library::audio_codecs::{AudioFormat, FORMAT_CHOICES, PcmTrack};
+use disc_library::audio_codecs::{AudioFormat, FORMAT_CHOICES};
+#[cfg(test)]
+use disc_library::audio_codecs::PcmTrack;
 use serde_json::{json, Map, Value};
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};
@@ -113,7 +115,7 @@ pub fn is_iss(bytes: &[u8]) -> bool {
 }
 
 fn checkpoint(cancel: &AtomicBool) -> R<()> {
-    if cancel.load(Ordering::Relaxed) {
+    if cancel.load(Ordering::Relaxed) || disc_os_ffi::fs::shutdown_requested() {
         return Err("ISS decode cancelled".into());
     }
     Ok(())
@@ -374,34 +376,11 @@ fn decode_blocks(
     Ok(())
 }
 
-/// Decode the whole file on the calling thread.
-pub fn decode_iss(bytes: &[u8]) -> R<PcmTrack> {
-    let decoded = decode_iss_parallel(bytes, 1, &AtomicBool::new(false))?;
-    Ok(scale(&decoded))
-}
-
-fn scale(decoded: &IssDecoded) -> PcmTrack {
-    let samples = decoded
-        .samples
-        .iter()
-        .map(|&value| f32::from(value) / 32768.0)
-        .collect();
-    PcmTrack::new(decoded.header.sample_rate, decoded.header.channels, samples)
-}
-
 /// Decode the whole file, splitting independent blocks across `workers`
-/// threads. Zero workers keeps everything on the calling thread.
-pub fn decode_iss_parallel(
-    bytes: &[u8],
-    workers: usize,
-    cancel: &AtomicBool,
-) -> R<IssDecoded> {
-    decode_iss_stream(bytes, workers, true, cancel)
-}
-
-/// As [`decode_iss_parallel`], with the trim to the declared output length
-/// left to the caller. Adaptive decoders append a constant-padding tail past
-/// the real audio, so keeping it is only ever a deliberate choice.
+/// threads. Zero workers keeps everything on the calling thread. The trim to
+/// the declared output length is the caller's choice, because the adaptive
+/// decoders append a constant-padding tail past the real audio and keeping it
+/// is only ever a deliberate one.
 pub fn decode_iss_stream(
     bytes: &[u8],
     workers: usize,
@@ -448,20 +427,15 @@ pub fn decode_iss_stream(
             let span = starts[block_end] - starts[block_start];
             let (head, tail) = rest.split_at_mut(span);
             rest = tail;
+            // Bound before `block_start` advances, so the worker sees its own
+            // range rather than the one the next job starts from.
+            let range = block_start..block_end;
             block_start = block_end;
             handles.push(
                 thread::Builder::new()
                     .name(format!("iss-decode-{job}"))
                     .spawn_scoped(scope, move || {
-                        decode_blocks(
-                            payload,
-                            block_size,
-                            channels,
-                            pcm,
-                            head,
-                            block_start..block_end,
-                            cancel,
-                        )
+                        decode_blocks(payload, block_size, channels, pcm, head, range, cancel)
                     })
                     .map_err(|_| "Could not start an ISS decode worker")?,
             );
@@ -674,6 +648,26 @@ impl Config {
     fn resolve(&self, output: &Path) -> R<AudioFormat> {
         let format = AudioFormat::resolve_output(output, self.format.as_deref())
             .map_err(|error| format!("Invalid ISS import format: {error}"))?;
+        self.check_bitrate(format)
+    }
+
+    /// A folder has no extension to infer a format from, so a folder import
+    /// has to name the one it writes.
+    fn resolve_named(&self, output: &Path) -> R<AudioFormat> {
+        let unnamed = || {
+            format!(
+                "A folder import needs a format, because {} has no extension to infer one from",
+                output.display()
+            )
+        };
+        let text = self.format.as_deref().ok_or_else(unnamed)?;
+        let format = AudioFormat::parse_option(text)
+            .map_err(|error| format!("Invalid ISS import format: {error}"))?
+            .ok_or_else(unnamed)?;
+        self.check_bitrate(format)
+    }
+
+    fn check_bitrate(&self, format: AudioFormat) -> R<AudioFormat> {
         if self.bitrate_kbps != 0 && !format.uses_lossy_bitrate() {
             return Err(format!(
                 "The {} output does not accept bitrate_kbps",
@@ -728,6 +722,7 @@ fn plan(source: &Path, output: &Path, config: &Config) -> R<Vec<Job>> {
         fs::create_dir_all(output).msg()?;
         output.to_path_buf()
     };
+    let audio = config.resolve_named(output)?;
     let mut found: Vec<PathBuf> = fs::read_dir(source)
         .msg()?
         .flatten()
@@ -749,12 +744,8 @@ fn plan(source: &Path, output: &Path, config: &Config) -> R<Vec<Job>> {
                 .and_then(|text| text.to_str())
                 .filter(|text| !text.is_empty())
                 .unwrap_or("stream");
-            let name = format!("{stem}.{}", config.resolve(&folder.join(format!("{stem}.iss")))?
-                .extension());
-            Ok(Job {
-                source: file,
-                output: folder.join(name),
-            })
+            let output = folder.join(format!("{stem}.{}", audio.extension()));
+            Ok(Job { source: file, output })
         })
         .collect()
 }
@@ -838,7 +829,13 @@ fn import_stream(job: &Job, config: &Config, workers: usize, stop: &AtomicBool) 
     let channels = decoded.header.channels;
     let frames = decoded.samples.len() / channels;
     let start = config.start_frame.min(frames);
-    let end = config.end_frame.min(frames).max(start);
+    // A zero end selects the end of the stream, which is the default.
+    let end = if config.end_frame == 0 {
+        frames
+    } else {
+        config.end_frame.min(frames)
+    }
+    .max(start);
     if start == end {
         return Err(format!(
             "The frame window {start}..{end} selects nothing from {frames} frames"
@@ -992,7 +989,20 @@ mod tests {
     }
 
     fn serial(bytes: &[u8]) -> IssDecoded {
-        decode_iss_parallel(bytes, 1, &AtomicBool::new(false)).expect("decode")
+        decode(bytes).expect("decode")
+    }
+
+    fn decode(bytes: &[u8]) -> R<IssDecoded> {
+        decode_iss_stream(bytes, 1, true, &AtomicBool::new(false))
+    }
+
+    fn scale(decoded: &IssDecoded) -> PcmTrack {
+        let samples = decoded
+            .samples
+            .iter()
+            .map(|&value| f32::from(value) / 32768.0)
+            .collect();
+        PcmTrack::new(decoded.header.sample_rate, decoded.header.channels, samples)
     }
 
     #[test]
@@ -1040,7 +1050,7 @@ mod tests {
         let block = mono_block(-2, 0, &[0x09, 0x00, 0x00, 0x00]);
         let mut file = header(8, "010203", 9, 0, 1, block.len());
         file.extend(block);
-        let track = decode_iss(&file).expect("scale");
+        let track = scale(&decode(&file).expect("scale"));
         assert_eq!(track.channels, 1);
         assert_eq!(track.sample_rate, 44100);
         assert_eq!(track.samples[0], -2.0 / 32768.0);
@@ -1056,25 +1066,25 @@ mod tests {
         file.extend(block);
         let expected = serial(&file).samples;
         for workers in [1, 2, 3, 7] {
-            let parallel = decode_iss_parallel(&file, workers, &AtomicBool::new(false)).expect("parallel");
+            let parallel = decode_iss_stream(&file, workers, true, &AtomicBool::new(false)).expect("parallel");
             assert_eq!(parallel.samples, expected, "workers {workers}");
         }
     }
 
     #[test]
     fn rejects_bad_identifiers_and_headers() {
-        let error = decode_iss(b"RIFFxxxxWAVEfmt ").expect_err("magic");
+        let error = decode(b"RIFFxxxxWAVEfmt ").expect_err("magic");
         assert!(error.contains("IMA_ADPCM_Sound"), "{error}");
 
         let mut short = b"IMA_ADPCM_Sound 512 x 1 0 1 0 1.000 ".to_vec();
         short.extend(mono_block(0, 0, &[0; 4]));
-        let error = decode_iss(&short).expect_err("truncated header");
+        let error = decode(&short).expect_err("truncated header");
         assert!(error.contains("ten space-separated fields"), "{error}");
 
         // The identifier prefix holds but the full field does not.
         let mut wrong_id = b"IMA_ADPCM_SoundX 8 010203\x00 9 0 1 1 0 1.000 12 ".to_vec();
         wrong_id.extend(mono_block(0, 0, &[0; 4]));
-        let error = decode_iss(&wrong_id).expect_err("identifier");
+        let error = decode(&wrong_id).expect_err("identifier");
         assert!(error.contains("expected IMA_ADPCM_Sound"), "{error}");
     }
 
@@ -1082,22 +1092,22 @@ mod tests {
     fn rejects_bad_numbers() {
         let mut zero_divisor = header(8, "010203", 9, 0, 0, 8);
         zero_divisor.extend(mono_block(0, 0, &[0; 4]));
-        let error = decode_iss(&zero_divisor).expect_err("rate divisor");
+        let error = decode(&zero_divisor).expect_err("rate divisor");
         assert!(error.contains("RateDivisor"), "{error}");
 
         let mut huge_divisor = header(8, "010203", 9, 0, 99999, 8);
         huge_divisor.extend(mono_block(0, 0, &[0; 4]));
-        let error = decode_iss(&huge_divisor).expect_err("rate divisor");
+        let error = decode(&huge_divisor).expect_err("rate divisor");
         assert!(error.contains("no whole sample rate"), "{error}");
 
         let mut tiny_block = header(3, "010203", 9, 0, 1, 8);
         tiny_block.extend(mono_block(0, 0, &[0; 4]));
-        let error = decode_iss(&tiny_block).expect_err("block size");
+        let error = decode(&tiny_block).expect_err("block size");
         assert!(error.contains("BlockSize"), "{error}");
 
         let mut non_numeric = b"IMA_ADPCM_Sound eight 010203\x00 9 0 1 2 0 1.000 8 ".to_vec();
         non_numeric.extend(mono_block(0, 0, &[0; 4]));
-        let error = decode_iss(&non_numeric).expect_err("block size");
+        let error = decode(&non_numeric).expect_err("block size");
         assert!(error.contains("not a whole number"), "{error}");
     }
 
@@ -1106,7 +1116,7 @@ mod tests {
         let block = mono_block(0, 89, &[0; 4]);
         let mut file = header(8, "010203", 9, 0, 1, block.len());
         file.extend(block);
-        let error = decode_iss(&file).expect_err("step index");
+        let error = decode(&file).expect_err("step index");
         assert!(error.contains("step index 89"), "{error}");
     }
 
@@ -1115,17 +1125,17 @@ mod tests {
         let block = mono_block(0, 0, &[0; 4]);
         let mut file = header(8, "010203", 9, 0, 1, 32);
         file.extend(block.clone());
-        let error = decode_iss(&file).expect_err("truncated");
+        let error = decode(&file).expect_err("truncated");
         assert!(error.contains("truncated"), "{error}");
 
         // An 8-byte stream over an 8-byte block decodes to 9 frames.
         let mut oversized = header(8, "010203", 99, 0, 1, block.len());
         oversized.extend(block);
-        let error = decode_iss(&oversized).expect_err("oversized");
+        let error = decode(&oversized).expect_err("oversized");
         assert!(error.contains("exceeds the 9 frames"), "{error}");
 
         let empty = header(8, "010203", 0, 0, 1, 0);
-        let error = decode_iss(&empty).expect_err("empty");
+        let error = decode(&empty).expect_err("empty");
         assert!(error.contains("empty audio stream"), "{error}");
     }
 
@@ -1135,7 +1145,7 @@ mod tests {
         let mut file = header(8, "010203", 9, 0, 1, block.len());
         file.extend(block);
         file.extend([0xFF, 0xFE]);
-        let decoded = decode_iss(&file).expect("decode");
+        let decoded = decode(&file).expect("decode");
         assert_eq!(decoded.samples.len(), 9);
     }
 
@@ -1148,7 +1158,7 @@ mod tests {
         let mut file = header(64, "010203", 0, 0, 1, block.len());
         file.extend(block);
         let cancel = AtomicBool::new(true);
-        let error = decode_iss_parallel(&file, 4, &cancel).expect_err("cancelled");
+        let error = decode_iss_stream(&file, 4, true, &cancel).expect_err("cancelled");
         assert!(error.contains("cancelled"), "{error}");
     }
 }

@@ -12319,6 +12319,11 @@ fn run_operation_inner(
             sync_memory_budget_settings()?;
             crate::vibrato::operation(&x, None)
         }
+        "iss_audio_import" => {
+            sync_memory_budget_settings()?;
+            let stop = crate::net::operation_token().unwrap_or_default();
+            crate::iss_audio::operation(&x, &stop)
+        }
         "audio_reverb" => {
             sync_memory_budget_settings()?;
             crate::audio_reverb::operation(&x)

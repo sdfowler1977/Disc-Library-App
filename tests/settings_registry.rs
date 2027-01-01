@@ -4786,3 +4786,70 @@ fn speech_boost_enabled_reflects_flv_single_track_default_and_explicit_override(
     assert_eq!(mkv_view.origin, Origin::BuiltInDefault);
     assert!(mkv_view.notice.is_none());
 }
+
+#[test]
+fn iss_import_preferences_persist_tuning_and_refuse_requests_and_permissions() {
+    let key = "iss_audio_import";
+    let mut reg = SettingsRegistry::new();
+
+    // The built-in default carries tuning only, never a path or a permission.
+    let defaults: Value = serde_json::from_str(
+        settings_registry::OPERATIONS
+            .iter()
+            .find(|op| op.0 == key)
+            .expect("the ISS import operation is registered")
+            .2,
+    )
+    .unwrap();
+    for request_field in ["source", "output", "overwrite"] {
+        assert!(
+            defaults.get(request_field).is_none(),
+            "the saved default carries the request field {request_field}"
+        );
+    }
+    assert_eq!(
+        serde_json::from_str::<Value>(&reg.get_text(key).unwrap()).unwrap(),
+        defaults
+    );
+
+    // Tuning survives a round trip through the saved document.
+    let tuning = json!({
+        "format": "flac",
+        "bitrate_kbps": 0,
+        "start_frame": 12,
+        "end_frame": 0,
+        "trim_to_declared": false,
+        "workers": memory_budget::host_cpu_cores() + 3,
+        "resource_mode": "performance",
+    });
+    reg.set_user(key, SettingValue::Text(tuning.to_string()))
+        .expect("valid ISS import tuning");
+    let reloaded = SettingsRegistry::from_json(&reg.to_json_string()).unwrap();
+    assert_eq!(
+        serde_json::from_str::<Value>(&reloaded.get_text(key).unwrap()).unwrap(),
+        tuning
+    );
+
+    // A request field and a permission are refused, and a refusal leaves the
+    // stored tuning untouched rather than half-applied.
+    let refuses = |registry: &mut SettingsRegistry, body: &str, expected: &str| {
+        let error = registry
+            .set_user(key, SettingValue::Text(body.into()))
+            .expect_err("the registry refuses it")
+            .to_string();
+        assert!(error.contains(expected), "{error} does not name {expected}");
+    };
+    refuses(&mut reg, r#"{"source":"voice.iss"}"#, "Cannot save source");
+    refuses(&mut reg, r#"{"overwrite":true}"#, "Cannot save overwrite");
+    refuses(&mut reg, r#"{"format":"silk"}"#, "Invalid ISS import preference format");
+    refuses(
+        &mut reg,
+        r#"{"resource_mode":"turbo"}"#,
+        "Invalid ISS import preference resource_mode",
+    );
+    refuses(&mut reg, r#"{"workers":-1}"#, "Invalid ISS import preference workers");
+    assert_eq!(
+        serde_json::from_str::<Value>(&reg.get_text(key).unwrap()).unwrap(),
+        tuning
+    );
+}

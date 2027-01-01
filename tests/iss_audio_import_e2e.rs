@@ -5,6 +5,9 @@
 //! The ADPCM fixtures are encoded with the same IMA tables the decoder
 //! expands, which keeps the expected audio independent of the product.
 
+#[path = "support/movie_rpc.rs"]
+mod movie_rpc;
+
 use serde_json::{json, Value};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -168,12 +171,23 @@ fn adpcm_stream(frames: usize, out_length: usize) -> Vec<u8> {
     )
 }
 
-fn pcm_stream(samples: &[i16], out_length: usize) -> Vec<u8> {
-    let mut payload = Vec::with_capacity(samples.len() * 2);
-    for sample in samples {
-        payload.extend_from_slice(&sample.to_le_bytes());
+/// Encode `blocks` independent blocks of `frames_per_block` frames each. Every
+/// block carries its own anchor, which is what lets a decoder split the work
+/// across threads, so this is the shape a multicore run actually sees.
+fn blocked_adpcm(frames_per_block: usize, blocks: usize) -> Vec<u8> {
+    let samples = tone(frames_per_block * blocks);
+    let block_size = adpcm(&samples[..frames_per_block]).len();
+    let mut payload = Vec::with_capacity(block_size * blocks);
+    for chunk in samples.chunks(frames_per_block) {
+        payload.extend_from_slice(&adpcm(chunk));
     }
-    stream("PCM_Sound", 1, 2, payload.len().max(4), out_length, &payload)
+    stream("IMA_ADPCM_Sound", 1, 2, block_size, samples.len(), &payload)
+}
+
+/// Wrap raw little-endian sample bytes, whatever count they hold, so an odd
+/// one can be expressed as well.
+fn pcm_stream(payload: &[u8], out_length: usize) -> Vec<u8> {
+    stream("PCM_Sound", 1, 2, payload.len().max(4), out_length, payload)
 }
 
 /// Read the samples of a RIFF wave, converting whatever depth it carries.
@@ -244,6 +258,53 @@ fn imports_an_adpcm_stream_through_the_library_pipeline() {
         })
         .sum();
     let mean_error = error / samples.len() as f64;
+    assert!(mean_error < 0.02, "mean error {mean_error}");
+}
+
+#[test]
+fn a_multiblock_stream_imports_identically_on_any_worker_count() {
+    let dir = Scratch::new("parallel");
+    // Six blocks of sixty-four frames. Each block resets from its own anchor,
+    // so this is the shape that spreads over threads.
+    fs::write(dir.path("blocked.iss"), blocked_adpcm(64, 6)).unwrap();
+
+    let parallel = dir.ok(&[
+        "--iss-audio-import",
+        "blocked.iss",
+        "parallel.wav",
+        "--workers",
+        "4",
+    ]);
+    assert_eq!(parallel["imports"][0]["imported_frames"], 384);
+    assert_eq!(parallel["workers"], 4);
+    dir.ok(&[
+        "--iss-audio-import",
+        "blocked.iss",
+        "serial.wav",
+        "--workers",
+        "1",
+    ]);
+
+    // Handing the blocks to several threads must not change one sample.
+    assert_eq!(
+        fs::read(dir.path("parallel.wav")).unwrap(),
+        fs::read(dir.path("serial.wav")).unwrap(),
+        "the parallel import differs from the single-threaded one"
+    );
+
+    let (rate, channels, samples) = wave(&dir.path("parallel.wav"));
+    assert_eq!((rate, channels), (22_050, 1));
+    assert_eq!(samples.len(), 384);
+    // Every block decodes to one frame more than it encodes, so only the first
+    // block lines up with a positional comparison against the tone.
+    let error: f64 = samples[..64]
+        .iter()
+        .zip(tone(64))
+        .map(|(actual, expected)| {
+            (f64::from(*actual) - f64::from(expected) / 32768.0).abs()
+        })
+        .sum();
+    let mean_error = error / 64.0;
     assert!(mean_error < 0.02, "mean error {mean_error}");
 }
 
@@ -343,12 +404,15 @@ fn the_frame_window_and_the_declared_length_are_honoured() {
     assert_eq!(trimmed["imports"][0]["imported_frames"], 128);
     assert!(trimmed["imports"][0]["trimmed_frames"].as_u64().unwrap_or_default() > 0);
 
+    // Two hundred and fifty-six frames encode to one hundred and twenty-eight
+    // packet bytes, which decode to one frame more than were encoded.
     let full = dir.import(&json!({
         "source": "voice.iss",
         "output": "full.wav",
         "trim_to_declared": false,
     }));
-    assert_eq!(full["imports"][0]["imported_frames"], 256);
+    assert_eq!(full["imports"][0]["decoded_frames"], 257);
+    assert_eq!(full["imports"][0]["imported_frames"], 257);
     assert_eq!(full["imports"][0]["trimmed_frames"], 0);
 
     let window = dir.import(&json!({
@@ -381,11 +445,13 @@ fn malformed_and_truncated_streams_are_reported_not_decoded() {
         "truncated",
     );
 
-    fs::write(dir.path("odd.iss"), pcm_stream(&[1, 2, 3], 3)).unwrap();
+    // Three whole samples plus one stray byte leaves a sample half-written.
+    fs::write(dir.path("odd.iss"), pcm_stream(&[1, 0, 2, 0, 3], 3)).unwrap();
     dir.fail(
         &["--iss-audio-import", "odd.iss", "odd.wav"],
         "odd count",
     );
+    assert!(!dir.path("odd.wav").exists());
 
     dir.fail(
         &["--iss-audio-import", "missing.iss", "missing.wav"],
@@ -490,4 +556,85 @@ fn the_published_contract_and_the_saved_preferences_agree() {
     let receipt = dir.import(&json!({"source": "voice.iss", "output": "saved.wav"}));
     assert_eq!(receipt["workers"], 4);
     assert_eq!(receipt["trim_to_declared"], false);
+}
+
+#[test]
+fn the_served_tool_imports_a_stream_and_reports_a_scoped_failure() {
+    let dir = Scratch::new("serve");
+    let source = dir.path("voice.iss");
+    let output = dir.path("voice.wav");
+    fs::write(&source, adpcm_stream(128, 128)).unwrap();
+    movie_rpc::enable_mcp_settings(&dir.0);
+    let (_server, port, key) = movie_rpc::start_serve(&dir.0);
+
+    // The published tool carries this operation's own schema, not the shape
+    // the other operations derive from the widget declaration. The engine
+    // publishes every operation as a direct call or a wrapped `input` object.
+    let catalog = movie_rpc::rpc_call(port, &key, "tools/list", json!({}));
+    let tool = catalog["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|tool| tool["name"] == "iss_audio_import")
+        .expect("the operation is served");
+    let schema = &tool["inputSchema"];
+    assert_eq!(schema["additionalProperties"], json!(false));
+    assert_eq!(schema["oneOf"][0]["required"], json!(["source", "output"]));
+    assert_eq!(schema["oneOf"][1]["required"], json!(["input"]));
+    let wrapped = &schema["oneOf"][1]["properties"]["input"]["anyOf"][0];
+    assert_eq!(wrapped["required"], json!(["source", "output"]));
+    assert_eq!(wrapped["additionalProperties"], json!(false));
+    assert_eq!(
+        wrapped["properties"]["resource_mode"]["enum"],
+        json!(["auto", "standard", "performance", "yolo"])
+    );
+
+    let receipt = movie_rpc::tool_call(
+        port,
+        &key,
+        "iss_audio_import",
+        json!({"source": source, "output": output, "format": "wav", "workers": 2}),
+    );
+    assert_eq!(receipt["count"], 1);
+    assert_eq!(receipt["workers"], 2);
+    assert_eq!(receipt["imports"][0]["identifier"], "IMA_ADPCM_Sound");
+    let (rate, channels, samples) = wave(&output);
+    assert_eq!(channels, 1);
+    assert_eq!(rate, 22_050);
+    assert_eq!(samples.len(), 128);
+
+    let failure = movie_rpc::rpc_call(
+        port,
+        &key,
+        "tools/call",
+        json!({"name": "iss_audio_import",
+            "arguments": {"source": dir.path("missing.iss"), "output": output}}),
+    );
+    assert_eq!(failure["isError"], true, "{failure}");
+    assert!(
+        failure["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("Cannot read"),
+        "{failure}"
+    );
+
+    // A damaged stream is refused before any output appears.
+    fs::write(dir.path("broken.iss"), b"IMA_ADPCM_Sound 512 x 1 0 1 0 1.000 ").unwrap();
+    let damaged = movie_rpc::rpc_call(
+        port,
+        &key,
+        "tools/call",
+        json!({"name": "iss_audio_import",
+            "arguments": {"source": dir.path("broken.iss"), "output": dir.path("broken.wav")}}),
+    );
+    assert_eq!(damaged["isError"], true, "{damaged}");
+    assert!(
+        damaged["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("ten space-separated fields"),
+        "{damaged}"
+    );
+    assert!(!dir.path("broken.wav").exists());
 }
