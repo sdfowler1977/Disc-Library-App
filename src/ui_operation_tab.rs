@@ -56996,6 +56996,177 @@ mod operation_tests {
     }
 
     #[test]
+    fn library_search_saved_searches_persist_and_restore_include_nfo_in_operations_and_library_ui() {
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("library-search-nfo-saved-gui");
+        let lib_root = data.path.join("library");
+        std::fs::create_dir_all(&lib_root).unwrap();
+
+        let nfo_only = lib_root.join("Past Lives (2023).mkv");
+        std::fs::write(&nfo_only, b"untagged-video-bytes").unwrap();
+        std::fs::write(
+            nfo_only.with_extension("nfo"),
+            "<movie><title>Past Lives</title><year>2023</year><director>Celine Song</director><actor><name>Greta Lee</name></actor></movie>",
+        )
+        .unwrap();
+
+        let broken = lib_root.join("Broken Sidecar (2024).mkv");
+        std::fs::write(&broken, b"untagged-broken-bytes").unwrap();
+        std::fs::write(
+            broken.with_extension("nfo"),
+            "<movie><director>Corrupted</actor></movie>",
+        )
+        .unwrap();
+
+        let mut app = App::new(start(true));
+        app.cfg.dest = lib_root.display().to_string();
+        let mut canvas = Canvas::new(1440, 900);
+
+        // 1. Operations UI `save` action exposes and persists include_nfo (both false and true).
+        app.page = Page::Operations;
+        app.action("op:kind:library_search").unwrap();
+        app.action("op:action:save").unwrap();
+        assert!(
+            app.operation.visible_fields().iter().any(|f| *f == "include_nfo:bool"),
+            "Operations save action must expose include_nfo:bool"
+        );
+        *app.operation.field_mut("name").unwrap() = "Ops No NFO".into();
+        *app.operation.field_mut("actor").unwrap() = "Greta Lee".into();
+        app.action("op:toggle:include_nfo").unwrap();
+        assert!(!app.operation.effective_bool("include_nfo"));
+        let save_off_payload = app.operation.payload().unwrap();
+        let save_off_resp =
+            crate::engine_cli::gui_operation("library_search", &save_off_payload).unwrap();
+        assert_eq!(save_off_resp["query"]["include_nfo"], false);
+
+        *app.operation.field_mut("name").unwrap() = "Ops With NFO".into();
+        app.action("op:toggle:include_nfo").unwrap();
+        assert!(app.operation.effective_bool("include_nfo"));
+        let save_on_payload = app.operation.payload().unwrap();
+        let save_on_resp =
+            crate::engine_cli::gui_operation("library_search", &save_on_payload).unwrap();
+        assert_eq!(save_on_resp["query"]["include_nfo"], true);
+        app.draw(&mut canvas);
+
+        // Apply both saved searches via a fresh Operations `search` panel (no explicit include_nfo override).
+        app.action("op:kind:library_search").unwrap();
+        *app.operation.field_mut("root").unwrap() = lib_root.display().to_string();
+        *app.operation.field_mut("saved").unwrap() = "Ops No NFO".into();
+        let run_ops_off = crate::engine_cli::gui_operation(
+            "library_search",
+            &app.operation.payload().unwrap(),
+        )
+        .unwrap();
+        assert_eq!(run_ops_off["include_nfo"], false);
+        assert_eq!(run_ops_off["matched"], 0);
+        assert_eq!(run_ops_off["nfo_errors"], json!([]));
+
+        // Flip runtime setting to false and confirm "Ops With NFO" still restores true.
+        crate::engine_cli::settings_command(&[
+            "--settings-set".to_owned(),
+            "library.credits.include_nfo=false".to_owned(),
+        ])
+        .unwrap();
+        *app.operation.field_mut("saved").unwrap() = "Ops With NFO".into();
+        let run_ops_on = crate::engine_cli::gui_operation(
+            "library_search",
+            &app.operation.payload().unwrap(),
+        )
+        .unwrap();
+        assert_eq!(run_ops_on["include_nfo"], true);
+        assert_eq!(run_ops_on["matched"], 1);
+        assert_eq!(run_ops_on["nfo_errors"].as_array().unwrap().len(), 1);
+
+        // Invalid include_nfo value is rejected via gui_operation without altering saved searches.
+        let bad = crate::engine_cli::gui_operation(
+            "library_search",
+            &json!({"action": "save", "name": "Invalid", "include_nfo": "yes"}).to_string(),
+        );
+        assert!(bad.is_err());
+
+        // Restore runtime setting to true for Library UI checks.
+        crate::engine_cli::settings_command(&[
+            "--settings-set".to_owned(),
+            "library.credits.include_nfo=true".to_owned(),
+        ])
+        .unwrap();
+
+        // 2. Native Library UI saves and restores include_nfo (true, false, and Setting/legacy).
+        app.page = Page::Library;
+        app.lib.library_view = true;
+        app.lib.search_filters_open = true;
+        app.action("lib:edit:library-search-director").unwrap();
+        app.input("Celine Song");
+        app.action("lib:library-filter-nfo-off").unwrap();
+        app.action("lib:library-saved").unwrap();
+        app.action("lib:edit:library-saved-name").unwrap();
+        app.input("Lib NFO Off");
+        app.action("lib:library-saved-save").unwrap();
+
+        app.action("lib:library-filters").unwrap();
+        app.action("lib:library-filter-nfo-on").unwrap();
+        app.action("lib:library-saved").unwrap();
+        app.action("lib:edit:library-saved-name").unwrap();
+        app.input("Lib NFO On");
+        app.action("lib:library-saved-save").unwrap();
+
+        app.action("lib:library-filters").unwrap();
+        app.action("lib:library-filter-nfo-default").unwrap();
+        app.action("lib:library-saved").unwrap();
+        app.action("lib:edit:library-saved-name").unwrap();
+        app.input("Lib NFO Setting");
+        app.action("lib:library-saved-save").unwrap();
+
+        let idx_off = app
+            .lib
+            .search_saved_list
+            .iter()
+            .position(|item| item["name"] == "Lib NFO Off")
+            .expect("Lib NFO Off listed");
+        let idx_on = app
+            .lib
+            .search_saved_list
+            .iter()
+            .position(|item| item["name"] == "Lib NFO On")
+            .expect("Lib NFO On listed");
+        let idx_setting = app
+            .lib
+            .search_saved_list
+            .iter()
+            .position(|item| item["name"] == "Lib NFO Setting")
+            .expect("Lib NFO Setting listed");
+        assert_eq!(app.lib.search_saved_list[idx_off]["query"]["include_nfo"], false);
+        assert_eq!(app.lib.search_saved_list[idx_on]["query"]["include_nfo"], true);
+        assert!(app.lib.search_saved_list[idx_setting]["query"]
+            .get("include_nfo")
+            .is_none());
+        app.draw(&mut canvas);
+
+        // Apply "Lib NFO On" -> restores Some(true) and matches NFO-only movie.
+        app.action("lib:library-search-clear").unwrap();
+        app.action("lib:library-saved").unwrap();
+        app.action(&format!("lib:library-saved-run:{idx_on}")).unwrap();
+        assert_eq!(app.lib.search_json["include_nfo"], true);
+        assert_eq!(app.lib.search_json["matched"], 1);
+        assert_eq!(app.lib.search_include_nfo, Some(true));
+
+        // Immediately apply "Lib NFO Off" without clearing -> stale Some(true) must NOT clobber it.
+        app.action("lib:library-saved").unwrap();
+        app.action(&format!("lib:library-saved-run:{idx_off}")).unwrap();
+        assert_eq!(app.lib.search_json["include_nfo"], false);
+        assert_eq!(app.lib.search_json["matched"], 0);
+        assert_eq!(app.lib.search_include_nfo, Some(false));
+
+        // Immediately apply "Lib NFO Setting" -> resets UI to None and inherits runtime setting (true).
+        app.action("lib:library-saved").unwrap();
+        app.action(&format!("lib:library-saved-run:{idx_setting}")).unwrap();
+        assert_eq!(app.lib.search_json["include_nfo"], true);
+        assert_eq!(app.lib.search_json["matched"], 1);
+        assert_eq!(app.lib.search_include_nfo, None);
+        app.draw(&mut canvas);
+    }
+
+    #[test]
     fn actor_director_tag_search_secret_widget_masks_token_protects_and_uses_credential() {
         use std::io::{Read, Write};
         use std::net::TcpListener;
