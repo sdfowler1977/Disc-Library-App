@@ -12,7 +12,7 @@ use std::fs;
 use std::path::Path;
 
 use disc_library::audio_codecs::{
-    aiff, alac, flac, ircam, mpeg_audio, ogg, opus, order_english_first, pvf, resample_f32,
+    aiff, alac, au, flac, ircam, mpeg_audio, ogg, opus, order_english_first, pvf, resample_f32,
     AudioFormat,
     PcmTrack,
 };
@@ -919,7 +919,21 @@ fn read_media_inner(
         return finish_audio(vec![pcm_to_soundtrack(pvf::decode_pvf(&bytes)?)]);
     }
 
-    // 12. Legacy video/audio containers (AVI, WMV/ASF, MPEG-PS/VOB, MPEG-TS, FLV, Bink, Smacker, DV, etc.)
+    // 12. Sun/NeXT AU (.au / .snd) — mu-law, A-law and big-endian PCM/float
+    if au::looks_like_au(prefix) {
+        let bytes = crate::conversion_resources::read(path)?;
+        let header = au::parse(&bytes)?;
+        let mut sound = pcm_to_soundtrack(au::decode(&bytes)?);
+        let (bits, float) = au::encoding_fidelity(header.encoding);
+        sound.source_pcm_bits = bits;
+        sound.source_pcm_float = float;
+        if header.encoding == au::ENCODING_FLOAT64 {
+            sound.source_f64_samples = au::decode_f64(&bytes)?;
+        }
+        return finish_audio(vec![sound]);
+    }
+
+    // 13. Legacy video/audio containers (AVI, WMV/ASF, MPEG-PS/VOB, MPEG-TS, FLV, Bink, Smacker, DV, etc.)
     let clip = crate::footage::read(path)?;
     let video_decoded = if !clip.frames.is_empty() && clip.width > 0 && clip.height > 0 {
         Some(DecodedVideo {

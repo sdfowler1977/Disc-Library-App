@@ -422,11 +422,13 @@ fn mu_law_to_linear16(u: u8) -> i16 {
 
 /// ITU-T G.711 A-law expansion (8-bit A-law to linear 16-bit PCM).
 ///
-/// For every `u8`, the formula produces a magnitude in `[8, 32256]`, which
-/// fits inside `i16` (`[-32768, 32767]`) without clamping.
+/// Per ITU-T G.711 Tables 1a and 1b, the stored octet is unscrambled with
+/// `0x55`, bit 7 is 1 for positive samples and 0 for negative samples, and
+/// for every `u8` the magnitude stays in `[8, 32256]`, which fits inside
+/// `i16` (`[-32768, 32767]`) without clamping.
 fn a_law_to_linear16(a: u8) -> i16 {
     let a = a ^ 0x55;
-    let sign = (a & 0x80) != 0;
+    let positive = (a & 0x80) != 0;
     let exponent = ((a >> 4) & 0x07) as i32;
     let mantissa = (a & 0x0F) as i32;
     let sample = if exponent == 0 {
@@ -434,10 +436,10 @@ fn a_law_to_linear16(a: u8) -> i16 {
     } else {
         ((mantissa << 4) + 0x108) << (exponent - 1)
     };
-    if sign {
-        (-sample) as i16
-    } else {
+    if positive {
         sample as i16
+    } else {
+        (-sample) as i16
     }
 }
 
@@ -648,17 +650,30 @@ mod tests {
 
     #[test]
     fn decodes_a_law() {
-        let bytes = [0x00u8, 0x55, 0xAA, 0x2A, 0xD5];
+        let bytes = [0x00u8, 0x55, 0xAA, 0x2A, 0xD5, 0x80, 0x7F, 0xFF];
         let file = build_sf(false, ENCODING_ALAW, 8000.0, 1, &bytes);
         let track = decode_ircam(&file).unwrap();
         for (i, &b) in bytes.iter().enumerate() {
             assert_eq!(track.samples[i], f32::from(a_law_to_linear16(b)) / 32768.0);
         }
-        assert_eq!(a_law_to_linear16(0x00), 5504);
-        assert_eq!(a_law_to_linear16(0xAA), -32256);
-        assert_eq!(a_law_to_linear16(0x2A), 32256);
-        assert_eq!(a_law_to_linear16(0x55), 8);
-        assert_eq!(a_law_to_linear16(0xD5), -8);
+        // ITU-T G.711 Table 1a/1b landmark values (bit 7 of unscrambled octet = 1 positive).
+        assert_eq!(a_law_to_linear16(0x00), -5504);
+        assert_eq!(a_law_to_linear16(0x80), 5504);
+        assert_eq!(a_law_to_linear16(0xAA), 32256);
+        assert_eq!(a_law_to_linear16(0x2A), -32256);
+        assert_eq!(a_law_to_linear16(0x55), -8);
+        assert_eq!(a_law_to_linear16(0xD5), 8);
+        assert_eq!(a_law_to_linear16(0x7F), -848);
+        assert_eq!(a_law_to_linear16(0xFF), 848);
+        for byte in 0u8..=u8::MAX {
+            let v = a_law_to_linear16(byte);
+            if byte < 0x80 {
+                assert!(v < 0, "A-law 0x{byte:02X} = {v}");
+            } else {
+                assert!(v > 0, "A-law 0x{byte:02X} = {v}");
+            }
+            assert_eq!(a_law_to_linear16(byte ^ 0x80), -v);
+        }
     }
 
     #[test]

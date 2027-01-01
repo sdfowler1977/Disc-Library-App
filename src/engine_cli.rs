@@ -9335,6 +9335,9 @@ fn operation_defaults_inner(
     if name == "ircam_audio_import" {
         crate::ircam_audio_import::validate_defaults(&values)?;
     }
+    if name == "au_import" {
+        crate::au_import::validate_defaults(&values)?;
+    }
     if name == "audio_tremolo" {
         for field in ["track", "overwrite"] {
             if values.contains_key(field) {
@@ -11231,6 +11234,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
                 | "audio_stereo_widening"
                 | "ircam_audio_import"
                 | "audio_tremolo"
+                | "au_import"
                 | "media_version_grouping"
                 | "portable_device_transfer"
                 | "bloom_effect"
@@ -12756,6 +12760,7 @@ fn run_operation_inner(
             sync_memory_budget_settings()?;
             crate::dereverberation::operation(&x, crate::net::operation_token().as_deref())
         }
+        "au_import" => crate::au_import::operation(&x),
         "audio_stereo_widening" => crate::stereo_media::operation(
             &x, &std::sync::atomic::AtomicBool::new(false),
         ),
