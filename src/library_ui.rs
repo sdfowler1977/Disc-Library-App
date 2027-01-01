@@ -175,6 +175,7 @@ struct Librarian {
     search_json: DiscPlan,
     search_view: bool,
     search_filters_open: bool,
+    search_filters_page: usize,
     search_saved_open: bool,
     search_format: String,
     search_year_min: String,
@@ -726,6 +727,7 @@ impl App {
         self.lib.search_offset.clear();
         self.lib.search_workers.clear();
         self.lib.search_active_saved = None;
+        self.lib.search_filters_page = 0;
     }
     fn parse_library_search_int(&self, raw: &str, key: &str) -> R<Option<i64>> {
         let trimmed = raw.trim();
@@ -1831,6 +1833,18 @@ impl App {
                     self.lib.search_filters_open = false;
                     self.lib.field.clear();
                 }
+                "library-filters-page-credits" => {
+                    self.lib.search_filters_page = 0;
+                    self.lib.field.clear();
+                }
+                "library-filters-page-media" => {
+                    self.lib.search_filters_page = 1;
+                    self.lib.field.clear();
+                }
+                "library-filters-page-ranges" => {
+                    self.lib.search_filters_page = 2;
+                    self.lib.field.clear();
+                }
                 "library-filters-reset" => {
                     self.clear_library_search_filters();
                     self.lib.note = "Filters and sort reset to defaults.".into();
@@ -2378,6 +2392,38 @@ impl App {
                 false,
             );
         }
+    }
+    /// Compute the logical `(label_x, label_w, buttons_x)` geometry for the
+    /// `"NFO files"` control group in the Library search filters popup.
+    ///
+    /// At small window sizes (such as the 640x480 minimum), physical font height
+    /// floors at 9 px while logical coordinates shrink by `c.scale`. Measuring
+    /// the rendered text width on `c` keeps the complete `"NFO files"` label
+    /// visible without clipping or overlapping adjacent controls.
+    fn library_filter_nfo_layout(
+        c: &mut Canvas,
+        dup_end_x: i32,
+        right: i32,
+        button_widths: &[i32],
+    ) -> (i32, i32, i32) {
+        const LABEL: &str = "NFO files";
+        const MIN_LABEL_W: i32 = 82;
+        const LABEL_GAP: i32 = 4;
+        const BTN_GAP: i32 = 8;
+
+        let label_x = dup_end_x + 18;
+        let buttons_w: i32 = button_widths.iter().copied().sum::<i32>()
+            + BTN_GAP * i32::try_from(button_widths.len().saturating_sub(1)).unwrap_or(0);
+        let max_label_w = (right - label_x - buttons_w - LABEL_GAP).max(MIN_LABEL_W);
+        let measured_px = c.text_size(LABEL, max_label_w, 13, true).0;
+        let measured_logical = if c.scale > 0.0 {
+            (measured_px as f32 / c.scale).ceil() as i32
+        } else {
+            MIN_LABEL_W
+        };
+        let label_w = (measured_logical + 8).clamp(MIN_LABEL_W, max_label_w);
+        let buttons_x = label_x + label_w + LABEL_GAP;
+        (label_x, label_w, buttons_x)
     }
     fn library_panel(&mut self, c: &mut Canvas, w: i32, h: i32) {
         let sw = (w - 44).min(960);
@@ -3618,59 +3664,76 @@ impl App {
                     self.btn(c, dx, t + 94, width, 30, action, label, if active { 2 } else { 0 });
                     dx += width + 8;
                 }
-                let nfo_label_x = dx + 18;
-                c.txt(nfo_label_x, t + 100, 92, "NFO credits", 13, true, CYAN);
                 let default_nfo_label = if crate::library_search::include_nfo_setting() {
                     "Setting (On)"
                 } else {
                     "Setting (Off)"
                 };
-                let mut nx = nfo_label_x + 96;
-                for (val, label, action, width) in [
+                let nfo_opts = [
                     (None, default_nfo_label, "lib:library-filter-nfo-default", 110),
                     (Some(true), "Include", "lib:library-filter-nfo-on", 78),
-                    (Some(false), "Exclude", "lib:library-filter-nfo-off", 78),
-                ] {
-                    let active = self.lib.search_include_nfo == val;
-                    self.btn(c, nx, t + 94, width, 30, action, label, if active { 2 } else { 0 });
-                    nx += width + 8;
-                }
-                c.txt(x, t + 136, 96, "Sort by", 13, true, CYAN);
-                let active_sort = self.library_search_sort_field();
-                let mut sx = x + 100;
-                for (idx, field) in crate::library_search::SORT_FIELDS.iter().enumerate() {
-                    let row_y = t + 130 + 34 * i32::try_from(idx / 5).unwrap_or(0);
-                    if idx % 5 == 0 {
-                        sx = x + 100;
-                    }
-                    let btn_w = 104;
-                    let active = active_sort == *field;
-                    self.btn(
-                        c,
-                        sx,
-                        row_y,
-                        btn_w,
-                        28,
-                        &format!("lib:library-sort-field-{field}"),
-                        field,
-                        if active { 2 } else { 0 },
-                    );
-                    sx += btn_w + 8;
-                }
-                self.btn(
-                    c,
-                    right - 132,
-                    t + 130,
-                    132,
-                    28,
-                    "lib:library-sort-dir",
-                    if self.lib.search_sort_desc {
-                        "Order: Desc"
-                    } else {
-                        "Order: Asc"
-                    },
-                    if self.lib.search_sort_desc { 2 } else { 0 },
+                    (Some(false), "Skip NFO", "lib:library-filter-nfo-off", 86),
+                ];
+                let nfo_widths = nfo_opts.map(|(_, _, _, width)| width);
+                let nfo_buttons_w: i32 = nfo_widths.iter().copied().sum::<i32>()
+                    + 8 * i32::try_from(nfo_widths.len().saturating_sub(1)).unwrap_or(0);
+                let (wide_nfo_label_x, wide_nfo_label_w, wide_nfo_buttons_x) =
+                    Self::library_filter_nfo_layout(c, dx, right, &nfo_widths);
+                let wide_nfo_end_x = (wide_nfo_buttons_x - x) + nfo_buttons_w;
+                let wide_note_w = disc_library::ui_font::measure_width(
+                    crate::library_search::INCLUDE_NFO_POPUP_NOTE_WIDE,
+                    13,
+                    false,
                 );
+                // Wide layout places the final field row at y = t + 541 (disc_field height 34,
+                // wide row pitch 41 => 7 px vertical gap) above the footer buttons at y = bottom - 58.
+                let wide_fits_h = t + 541 + 34 + 7 <= bottom - 58;
+                let compact = span < wide_nfo_end_x || span < wide_note_w || !wide_fits_h;
+                if compact {
+                    let (_, measured_compact_w, _) =
+                        Self::library_filter_nfo_layout(c, x - 18, right, &nfo_widths);
+                    let compact_max_w = (right - x - nfo_buttons_w - 4).max(96);
+                    let compact_label_w = measured_compact_w.clamp(96, compact_max_w);
+                    c.txt(x, t + 136, compact_label_w, "NFO files", 13, true, CYAN);
+                    let mut nx = x + compact_label_w + 4;
+                    for (val, label, action, width) in nfo_opts {
+                        let active = self.lib.search_include_nfo == val;
+                        self.btn(c, nx, t + 130, width, 30, action, label, if active { 2 } else { 0 });
+                        nx += width + 8;
+                    }
+                    let nfo_note = if wide_note_w <= span {
+                        crate::library_search::INCLUDE_NFO_POPUP_NOTE_WIDE
+                    } else {
+                        crate::library_search::INCLUDE_NFO_POPUP_NOTE_COMPACT
+                    };
+                    c.txt(x, t + 165, span, nfo_note, 13, false, SOFT);
+                } else {
+                    c.txt(
+                        wide_nfo_label_x,
+                        t + 100,
+                        wide_nfo_label_w,
+                        "NFO files",
+                        13,
+                        true,
+                        CYAN,
+                    );
+                    let mut nx = wide_nfo_buttons_x;
+                    for (val, label, action, width) in nfo_opts {
+                        let active = self.lib.search_include_nfo == val;
+                        self.btn(c, nx, t + 94, width, 30, action, label, if active { 2 } else { 0 });
+                        nx += width + 8;
+                    }
+                    c.txt(
+                        x,
+                        t + 128,
+                        span,
+                        crate::library_search::INCLUDE_NFO_POPUP_NOTE_WIDE,
+                        13,
+                        false,
+                        SOFT,
+                    );
+                }
+                let active_sort = self.library_search_sort_field();
                 let col_w = (span - 24) / 2;
                 let col2 = x + col_w + 24;
                 let half_w = (col_w - 10) / 2;
@@ -3694,46 +3757,197 @@ impl App {
                 let limit = self.lib.search_limit.clone();
                 let offset = self.lib.search_offset.clone();
                 let workers = self.lib.search_workers.clone();
-                self.disc_field(c, x, t + 248, col_w, "library-search-genre", &genre, "Genre (e.g. Drama, Science Fiction)");
-                self.disc_field(c, x, t + 290, col_w, "library-search-collection", &collection, "Collection / series / album");
-                self.disc_field(c, x, t + 332, col_w, "library-search-person", &person, "Person (director, actor, artist, writer)");
-                self.disc_field(c, x, t + 374, col_w, "library-search-audio-lang", &audio_lang, "Audio language (e.g. English, eng, spa)");
-                self.disc_field(c, x, t + 416, col_w, "library-search-sub-lang", &sub_lang, "Subtitle language (e.g. Spanish, spa)");
-                self.disc_field(c, x, t + 458, col_w, "library-search-codec", &codec, "Codec (e.g. hevc, avc1, mp4a, opus)");
-                self.disc_field(c, x, t + 500, col_w, "library-search-artist", &artist, "Artist (e.g. Miles Davis)");
-                self.disc_field(c, x, t + 542, col_w, "library-search-album", &album, "Album (e.g. Kind of Blue)");
-                self.disc_field(c, col2, t + 248, col_w, "library-search-resolution", &resolution, "Resolution (e.g. 2160p, 1080p, 320x240)");
-                self.disc_field(c, col2, t + 290, half_w, "library-search-year-min", &year_min, "Year min");
-                self.disc_field(c, col2 + half_w + 10, t + 290, half_w, "library-search-year-max", &year_max, "Year max");
-                self.disc_field(c, col2, t + 332, half_w, "library-search-min-dur", &min_dur, "Min duration (s)");
-                self.disc_field(c, col2 + half_w + 10, t + 332, half_w, "library-search-max-dur", &max_dur, "Max duration (s)");
-                self.disc_field(c, col2, t + 374, half_w, "library-search-min-bitrate", &min_bitrate, "Min bitrate (bps)");
-                self.disc_field(c, col2 + half_w + 10, t + 374, half_w, "library-search-max-bitrate", &max_bitrate, "Max bitrate (bps)");
-                self.disc_field(c, col2, t + 416, half_w, "library-search-limit", &limit, "Limit");
-                self.disc_field(c, col2 + half_w + 10, t + 416, half_w, "library-search-offset", &offset, "Offset");
-                self.disc_field(c, col2, t + 458, col_w, "library-search-workers", &workers, "Probe workers (0 = auto, positive = explicit)");
-                self.disc_field(c, col2, t + 500, half_w, "library-search-actor", &actor, "Actor");
-                self.disc_field(c, col2 + half_w + 10, t + 500, half_w, "library-search-director", &director, "Director");
                 let effective_w = crate::library_search::resolve_workers(
                     self.lib.search_workers.trim().parse::<usize>().ok().filter(|n| *n > 0),
                 );
-                c.txt(
-                    col2,
-                    t + 546,
-                    col_w,
-                    &format!(
-                        "{} active filter(s)   ·   effective probe workers: {effective_w}",
-                        self.library_search_filter_count()
-                    ),
-                    13,
-                    false,
-                    SOFT,
-                );
+                if compact {
+                    c.txt(x, t + 190, 72, "Sort by", 13, true, CYAN);
+                    let sort_btn_w = (right - 108 - 8) - (x + 76);
+                    self.btn(
+                        c,
+                        x + 76,
+                        t + 185,
+                        sort_btn_w,
+                        26,
+                        "lib:library-sort-field",
+                        &format!("Sort: {active_sort}"),
+                        2,
+                    );
+                    self.btn(
+                        c,
+                        right - 108,
+                        t + 185,
+                        108,
+                        26,
+                        "lib:library-sort-dir",
+                        if self.lib.search_sort_desc {
+                            "Order: Desc"
+                        } else {
+                            "Order: Asc"
+                        },
+                        if self.lib.search_sort_desc { 2 } else { 0 },
+                    );
+                    let active_page = match self.lib.search_filters_page {
+                        0 => 0,
+                        1 => 1,
+                        _ => 2,
+                    };
+                    c.txt(x, t + 221, 72, "Fields", 13, true, CYAN);
+                    let seg_w = (span - 76 - 16) / 3;
+                    for (idx, (label, action)) in [
+                        ("Credits & Tags", "lib:library-filters-page-credits"),
+                        ("Media & Music", "lib:library-filters-page-media"),
+                        ("Ranges & Limits", "lib:library-filters-page-ranges"),
+                    ]
+                    .iter()
+                    .enumerate()
+                    {
+                        let bx = x + 76 + (seg_w + 8) * idx as i32;
+                        self.btn(
+                            c,
+                            bx,
+                            t + 216,
+                            seg_w,
+                            26,
+                            action,
+                            label,
+                            if active_page == idx { 2 } else { 0 },
+                        );
+                    }
+                    let row1 = t + 248;
+                    let row2 = t + 288;
+                    let row3 = t + 328;
+                    match active_page {
+                        0 => {
+                            self.disc_field(c, x, row1, col_w, "library-search-actor", &actor, "Actor");
+                            self.disc_field(c, col2, row1, col_w, "library-search-director", &director, "Director");
+                            self.disc_field(c, x, row2, col_w, "library-search-person", &person, "Person");
+                            self.disc_field(c, col2, row2, col_w, "library-search-genre", &genre, "Genre");
+                            self.disc_field(c, x, row3, col_w, "library-search-collection", &collection, "Collection");
+                            self.disc_field(c, col2, row3, col_w, "library-search-workers", &workers, "Workers (0=auto)");
+                        }
+                        1 => {
+                            self.disc_field(c, x, row1, col_w, "library-search-audio-lang", &audio_lang, "Audio language");
+                            self.disc_field(c, col2, row1, col_w, "library-search-sub-lang", &sub_lang, "Subtitle language");
+                            self.disc_field(c, x, row2, col_w, "library-search-codec", &codec, "Codec (hevc, avc1, opus)");
+                            self.disc_field(c, col2, row2, col_w, "library-search-resolution", &resolution, "Resolution (2160p, 1080p)");
+                            self.disc_field(c, x, row3, col_w, "library-search-artist", &artist, "Artist");
+                            self.disc_field(c, col2, row3, col_w, "library-search-album", &album, "Album");
+                        }
+                        _ => {
+                            self.disc_field(c, x, row1, half_w, "library-search-year-min", &year_min, "Year min");
+                            self.disc_field(c, x + half_w + 10, row1, half_w, "library-search-year-max", &year_max, "Year max");
+                            self.disc_field(c, col2, row1, half_w, "library-search-min-dur", &min_dur, "Min dur (s)");
+                            self.disc_field(c, col2 + half_w + 10, row1, half_w, "library-search-max-dur", &max_dur, "Max dur (s)");
+                            self.disc_field(c, x, row2, half_w, "library-search-min-bitrate", &min_bitrate, "Min bitrate");
+                            self.disc_field(c, x + half_w + 10, row2, half_w, "library-search-max-bitrate", &max_bitrate, "Max bitrate");
+                            self.disc_field(c, col2, row2, half_w, "library-search-limit", &limit, "Limit");
+                            self.disc_field(c, col2 + half_w + 10, row2, half_w, "library-search-offset", &offset, "Offset");
+                        }
+                    }
+                    c.txt(
+                        x,
+                        t + 366,
+                        span,
+                        &format!(
+                            "{} active filter(s)  ·  effective probe workers: {effective_w}",
+                            self.library_search_filter_count()
+                        ),
+                        12,
+                        false,
+                        SOFT,
+                    );
+                } else {
+                    c.txt(x, t + 154, 96, "Sort by", 13, true, CYAN);
+                    let mut sx = x + 100;
+                    for (idx, field) in crate::library_search::SORT_FIELDS.iter().enumerate() {
+                        let row_y = t + 148 + 34 * i32::try_from(idx / 5).unwrap_or(0);
+                        if idx % 5 == 0 {
+                            sx = x + 100;
+                        }
+                        let btn_w = 104;
+                        let active = active_sort == *field;
+                        self.btn(
+                            c,
+                            sx,
+                            row_y,
+                            btn_w,
+                            28,
+                            &format!("lib:library-sort-field-{field}"),
+                            field,
+                            if active { 2 } else { 0 },
+                        );
+                        sx += btn_w + 8;
+                    }
+                    self.btn(
+                        c,
+                        right - 132,
+                        t + 148,
+                        132,
+                        28,
+                        "lib:library-sort-dir",
+                        if self.lib.search_sort_desc {
+                            "Order: Desc"
+                        } else {
+                            "Order: Asc"
+                        },
+                        if self.lib.search_sort_desc { 2 } else { 0 },
+                    );
+                    self.disc_field(c, x, t + 254, col_w, "library-search-genre", &genre, "Genre (e.g. Drama, Science Fiction)");
+                    self.disc_field(c, x, t + 295, col_w, "library-search-collection", &collection, "Collection / series / album");
+                    self.disc_field(c, x, t + 336, col_w, "library-search-person", &person, "Person (director, actor, artist, writer)");
+                    self.disc_field(c, x, t + 377, col_w, "library-search-audio-lang", &audio_lang, "Audio language (e.g. English, eng, spa)");
+                    self.disc_field(c, x, t + 418, col_w, "library-search-sub-lang", &sub_lang, "Subtitle language (e.g. Spanish, spa)");
+                    self.disc_field(c, x, t + 459, col_w, "library-search-codec", &codec, "Codec (e.g. hevc, avc1, mp4a, opus)");
+                    self.disc_field(c, x, t + 500, col_w, "library-search-artist", &artist, "Artist (e.g. Miles Davis)");
+                    self.disc_field(c, x, t + 541, col_w, "library-search-album", &album, "Album (e.g. Kind of Blue)");
+                    self.disc_field(c, col2, t + 254, col_w, "library-search-resolution", &resolution, "Resolution (e.g. 2160p, 1080p, 320x240)");
+                    self.disc_field(c, col2, t + 295, half_w, "library-search-year-min", &year_min, "Year min");
+                    self.disc_field(c, col2 + half_w + 10, t + 295, half_w, "library-search-year-max", &year_max, "Year max");
+                    self.disc_field(c, col2, t + 336, half_w, "library-search-min-dur", &min_dur, "Min duration (s)");
+                    self.disc_field(c, col2 + half_w + 10, t + 336, half_w, "library-search-max-dur", &max_dur, "Max duration (s)");
+                    self.disc_field(c, col2, t + 377, half_w, "library-search-min-bitrate", &min_bitrate, "Min bitrate (bps)");
+                    self.disc_field(c, col2 + half_w + 10, t + 377, half_w, "library-search-max-bitrate", &max_bitrate, "Max bitrate (bps)");
+                    self.disc_field(c, col2, t + 418, half_w, "library-search-limit", &limit, "Limit");
+                    self.disc_field(c, col2 + half_w + 10, t + 418, half_w, "library-search-offset", &offset, "Offset");
+                    self.disc_field(c, col2, t + 459, col_w, "library-search-workers", &workers, "Probe workers (0 = auto, positive = explicit)");
+                    self.disc_field(c, col2, t + 500, half_w, "library-search-actor", &actor, "Actor");
+                    self.disc_field(c, col2 + half_w + 10, t + 500, half_w, "library-search-director", &director, "Director");
+                    c.txt(
+                        col2,
+                        t + 545,
+                        col_w,
+                        &format!(
+                            "{} active filter(s)   ·   effective probe workers: {effective_w}",
+                            self.library_search_filter_count()
+                        ),
+                        13,
+                        false,
+                        SOFT,
+                    );
+                }
                 self.btn(c, x, bottom - 58, 136, 36, "lib:library-filters-apply", "Apply search", 1);
                 self.btn(c, x + 146, bottom - 58, 126, 36, "lib:library-filters-reset", "Reset filters", 0);
                 self.btn(c, x + 282, bottom - 58, 100, 36, "lib:library-reindex", "Reindex", 0);
                 self.btn(c, x + 392, bottom - 58, 92, 36, "lib:library-filters-close", "Close", 0);
-                c.txt(x + 496, bottom - 50, span - 496, &self.lib.note, 14, false, AMBER);
+                let footer_note_offset = 392 + 92 + 12;
+                let inline_note_w = span - footer_note_offset;
+                if inline_note_w > 0
+                    && disc_library::ui_font::measure_width(&self.lib.note, 14, false)
+                        <= inline_note_w
+                {
+                    c.txt(
+                        x + footer_note_offset,
+                        bottom - 50,
+                        inline_note_w,
+                        &self.lib.note,
+                        14,
+                        false,
+                        AMBER,
+                    );
+                } else {
+                    c.txt(x, bottom - 20, span, &self.lib.note, 12, false, AMBER);
+                }
                 return;
             }
             if self.lib.search_saved_open {
@@ -6225,4 +6439,168 @@ fn audio_resync_gui_view_has_zero_overlap_and_runs_lossless_resync() {
     let synced_copy = tmp.join("movie-synced.mp4");
     assert!(synced_copy.is_file());
     let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn library_filter_nfo_credits_label_fits_at_min_and_large_window_sizes() {
+    let _env_lock = crate::overrides::test_env_lock();
+    let _data = crate::overrides::TestDataDir::new("gui-nfo-small-window-label");
+    let mut app = App::new(start(true));
+    app.page = Page::Library;
+    app.lib.library_view = true;
+    app.lib.search_filters_open = true;
+
+    let sizes = [
+        (640, 480),
+        (800, 600),
+        (1200, 750),
+        (1440, 900),
+        (1920, 1080),
+        (2560, 1440),
+    ];
+
+    for (w, h) in sizes {
+        let mut c = Canvas::new(w, h);
+        app.draw(&mut c);
+
+        // Every control hit must remain in bounds and pairwise non-overlapping.
+        assert!(!app.hits.is_empty(), "filters popup had no hits at {w}x{h}");
+        for (i, r) in app.hits.iter().enumerate() {
+            assert!(
+                r.x >= 0 && r.y >= 0 && c.px(r.x + r.w) <= w && c.px(r.y + r.h) <= h,
+                "filters popup out-of-bounds hit {} at {w}x{h}",
+                r.action
+            );
+            for b in &app.hits[i + 1..] {
+                assert!(
+                    r.x + r.w <= b.x
+                        || b.x + b.w <= r.x
+                        || r.y + r.h <= b.y
+                        || b.y + b.h <= r.y,
+                    "filters popup overlapping hits at {w}x{h}: {} vs {}",
+                    r.action,
+                    b.action
+                );
+            }
+        }
+
+        let dup_no = app
+            .hits
+            .iter()
+            .find(|r| r.action == "lib:library-filter-dup-no")
+            .expect("Unique only button present");
+        let nfo_default = app
+            .hits
+            .iter()
+            .find(|r| r.action == "lib:library-filter-nfo-default")
+            .expect("NFO default button present");
+        let nfo_on = app
+            .hits
+            .iter()
+            .find(|r| r.action == "lib:library-filter-nfo-on")
+            .expect("NFO Include button present");
+        let nfo_off = app
+            .hits
+            .iter()
+            .find(|r| r.action == "lib:library-filter-nfo-off")
+            .expect("NFO Skip NFO button present");
+
+        let log_w = (c.w as f32 / c.scale + 1e-4) as i32;
+        let log_h = (c.h as f32 / c.scale + 1e-4) as i32;
+        let sw = (log_w - 44).min(960);
+        let sh = (log_h - 36).min(770);
+        let l = (log_w - sw) / 2;
+        let t = (log_h - sh) / 2;
+        let x = l + 26;
+        let span = sw - 52;
+        let right = x + span;
+        let dup_end_x = dup_no.x + dup_no.w + 8;
+
+        let (label_x, label_w, buttons_x) =
+            App::library_filter_nfo_layout(&mut c, dup_end_x, right, &[110, 78, 86]);
+
+        // Label sits cleanly between "Unique only" and "Setting (On/Off)" with zero overlap,
+        // and all three NFO buttons stay within the panel's right edge.
+        assert!(
+            label_x > dup_no.x + dup_no.w,
+            "NFO files label overlaps Unique only button at {w}x{h}"
+        );
+        assert!(
+            label_x + label_w < nfo_default.x,
+            "NFO files label overlaps Setting button at {w}x{h}"
+        );
+        assert_eq!(buttons_x, nfo_default.x, "button start mismatch at {w}x{h}");
+        assert!(
+            nfo_default.x + nfo_default.w < nfo_on.x
+                && nfo_on.x + nfo_on.w < nfo_off.x
+                && nfo_off.x + nfo_off.w <= right,
+            "NFO filter buttons out of panel bounds at {w}x{h}"
+        );
+
+        // Measured platform font width must fit completely inside the rendered label box.
+        let measured_px = c.text_size("NFO files", span, 13, true).0;
+        let box_px = c.px(label_x + label_w) - c.px(label_x);
+        assert!(
+            box_px >= measured_px,
+            "NFO files label clipped at {w}x{h}: box={box_px}px < measured={measured_px}px"
+        );
+
+        // Pixel-level proof against an unconstrained wide render: if the label were
+        // ellipsized (e.g. "NFO fi…") or overlapped by another control, pixels would differ.
+        let mut reference = Canvas::new(w, h);
+        reference.data().fill(PANEL);
+        reference.txt(label_x, t + 100, 400, "NFO files", 13, true, CYAN);
+
+        let rx0 = c.px(label_x).max(0);
+        let rx1 = c.px(label_x + label_w).min(w);
+        let ry0 = c.px(t + 100).max(0);
+        let ry1 = c.px(t + 100 + 21).min(h);
+        let wide_x1 = reference.px(label_x + 400).min(w);
+        c.flush();
+        reference.flush();
+        {
+            let actual_px = c.data();
+            let ref_px = reference.data();
+            let mut lit_pixels = 0usize;
+            let mut mismatched = 0usize;
+            for py in ry0..ry1 {
+                let row = (py * w) as usize;
+                for px in rx0..rx1 {
+                    let a = actual_px[row + px as usize];
+                    let r = ref_px[row + px as usize];
+                    if r != PANEL {
+                        lit_pixels += 1;
+                    }
+                    if a != r {
+                        mismatched += 1;
+                    }
+                }
+                for px in rx1..wide_x1 {
+                    assert_eq!(
+                        ref_px[row + px as usize],
+                        PANEL,
+                        "unconstrained NFO files glyph extended past label box at {w}x{h} (px={px}, rx1={rx1})"
+                    );
+                }
+            }
+            assert!(
+                lit_pixels > 0,
+                "expected visible NFO files pixels at {w}x{h}"
+            );
+            assert_eq!(
+                mismatched, 0,
+                "NFO files pixels differed from unconstrained render at {w}x{h} ({mismatched} mismatches)"
+            );
+        }
+
+        if let Some(dir) = std::env::var_os("DISC_NFO_FILTER_SNAPSHOT_DIR") {
+            let out_dir = PathBuf::from(dir);
+            fs::create_dir_all(&out_dir).unwrap();
+            let path = out_dir.join(format!("library-filters-{w}x{h}.png"));
+            c.save_snapshot(
+                path.to_str().unwrap(),
+                &format!("Library filters {w}x{h}"),
+            );
+        }
+    }
 }

@@ -300,9 +300,17 @@ fn scene_listener_records_the_live_program_with_sound() {
     let mixer = sender.call("studio_status", json!({}));
     assert_eq!(
         mixer["source_tracks"][0],
-        json!({"track":2,"source":program})
+        json!({"track":2,"source":"Microphone"})
     );
-    sender.call("audio_gain", json!({"track":2,"gain_db":-3.0}));
+    assert_eq!(
+        mixer["source_tracks"][1],
+        json!({"track":3,"source":"Desktop"})
+    );
+    assert_eq!(
+        mixer["source_tracks"][2],
+        json!({"track":4,"source":program})
+    );
+    sender.call("audio_gain", json!({"track":4,"gain_db":-3.0}));
     receiver.call("capture_start", json!({"name":"incoming"}));
     let started = std::time::Instant::now();
     while UdpSocket::bind(addr).is_ok() {
