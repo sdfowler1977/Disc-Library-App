@@ -1607,9 +1607,6 @@ pub fn expand_url_template(
     }
 }
 
-/// Maximum NFO sidecar size accepted during credit indexing (16 MiB).
-pub const MAX_NFO_SIDECAR_BYTES: u64 = 16 * 1024 * 1024;
-
 /// Actor and director credits extracted from a strictly validated XML NFO
 /// sidecar document, keeping actor and director roles strictly separated.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -1629,94 +1626,1259 @@ pub struct NfoSidecarError {
     pub error: String,
 }
 
+/// W3C Extensible Markup Language (XML) 1.0 (Fifth Edition), Section 2.2
+/// Characters, production `[2] Char`:
+/// `#x9 | #xA | #xD | [#x20-#xD7FF] | [#xE000-#xFFFD] | [#x10000-#x10FFFF]`.
+fn xml_character(c: char) -> bool {
+    matches!(
+        c,
+        '\t' | '\n' | '\r' | '\u{20}'..='\u{d7ff}' | '\u{e000}'..='\u{fffd}' | '\u{10000}'..='\u{10ffff}'
+    )
+}
+
+/// W3C Extensible Markup Language (XML) 1.0 (Fifth Edition), Section 2.3
+/// Common Syntactic Constructs, production `[4] NameStartChar`:
+/// `":" | [A-Z] | "_" | [a-z] | [#xC0-#xD6] | [#xD8-#xF6] | [#xF8-#x2FF] |`
+/// `[#x370-#x37D] | [#x37F-#x1FFF] | [#x200C-#x200D] | [#x2070-#x218F] |`
+/// `[#x2C00-#x2FEF] | [#x3001-#xD7FF] | [#xF900-#xFDCF] | [#xFDF0-#xFFFD] |`
+/// `[#x10000-#xEFFFF]`.
+fn xml_name_start_char(c: char) -> bool {
+    matches!(
+        c,
+        ':' | 'A'..='Z'
+            | '_'
+            | 'a'..='z'
+            | '\u{C0}'..='\u{D6}'
+            | '\u{D8}'..='\u{F6}'
+            | '\u{F8}'..='\u{2FF}'
+            | '\u{370}'..='\u{37D}'
+            | '\u{37F}'..='\u{1FFF}'
+            | '\u{200C}'..='\u{200D}'
+            | '\u{2070}'..='\u{218F}'
+            | '\u{2C00}'..='\u{2FEF}'
+            | '\u{3001}'..='\u{D7FF}'
+            | '\u{F900}'..='\u{FDCF}'
+            | '\u{FDF0}'..='\u{FFFD}'
+            | '\u{10000}'..='\u{EFFFF}'
+    )
+}
+
+/// W3C Extensible Markup Language (XML) 1.0 (Fifth Edition), Section 2.3
+/// Common Syntactic Constructs, production `[4a] NameChar`:
+/// `NameStartChar | "-" | "." | [0-9] | #xB7 | [#x0300-#x036F] | [#x203F-#x2040]`.
+fn xml_name_char(c: char) -> bool {
+    xml_name_start_char(c)
+        || matches!(
+            c,
+            '-' | '.' | '0'..='9' | '\u{B7}' | '\u{0300}'..='\u{036F}' | '\u{203F}'..='\u{2040}'
+        )
+}
+
+/// UTF-8 sequence byte length for a leading byte per RFC 3629 Section 3.
+fn utf8_sequence_len(lead: u8) -> R<usize> {
+    match lead {
+        0x00..=0x7F => Ok(1),
+        0xC2..=0xDF => Ok(2),
+        0xE0..=0xEF => Ok(3),
+        0xF0..=0xF4 => Ok(4),
+        _ => Err("Invalid UTF-8 in XML".into()),
+    }
+}
+
+/// Decode one XML entity reference body (between `&` and `;`) per W3C XML 1.0
+/// (Fifth Edition) Section 4.1 (`[66] CharRef` and Section 4.6 predefined
+/// entities).
+fn decode_xml_entity_body(body: &str) -> R<char> {
+    if let Some(number) = body.strip_prefix('#') {
+        let code = if let Some(hex) = number.strip_prefix('x') {
+            if hex.is_empty() || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return Err(format!("Malformed numeric character reference &#x{hex}"));
+            }
+            u32::from_str_radix(hex, 16)
+                .map_err(|_| format!("Malformed numeric character reference &#x{hex}"))?
+        } else {
+            if number.is_empty() || !number.bytes().all(|b| b.is_ascii_digit()) {
+                return Err(format!("Malformed numeric character reference &#{number}"));
+            }
+            number
+                .parse::<u32>()
+                .map_err(|_| format!("Malformed numeric character reference &#{number}"))?
+        };
+        char::from_u32(code)
+            .filter(|c| xml_character(*c))
+            .ok_or_else(|| format!("Numeric character reference &#{number} is not a character"))
+    } else {
+        match body {
+            "amp" => Ok('&'),
+            "lt" => Ok('<'),
+            "gt" => Ok('>'),
+            "quot" => Ok('"'),
+            "apos" => Ok('\''),
+            other => Err(format!("Unknown character reference &{other};")),
+        }
+    }
+}
+
 fn clean_credit_name(raw: &str) -> String {
     raw.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-fn push_unique_name(list: &mut Vec<String>, name: String) {
-    if !name.is_empty() && !list.iter().any(|existing| existing.eq_ignore_ascii_case(&name)) {
-        list.push(name);
+/// Tracks dynamic resident heap allocations held by the streaming NFO parser
+/// against the shared R16 residency ledger (`crate::memory_budget::BudgetLease`)
+/// so arbitrarily large valid NFO sidecars stream in bounded memory without any
+/// fixed file-size ceiling while still honoring the active R16 memory budget.
+struct NfoStreamMemory {
+    lease: crate::memory_budget::BudgetLease,
+    live_bytes: u64,
+    reserved_bytes: u64,
+}
+
+impl NfoStreamMemory {
+    fn new() -> Self {
+        Self {
+            lease: crate::memory_budget::BudgetLease::empty(),
+            live_bytes: 0,
+            reserved_bytes: 0,
+        }
+    }
+
+    fn add(&mut self, bytes: usize) -> R<()> {
+        if bytes == 0 {
+            return Ok(());
+        }
+        let next = self
+            .live_bytes
+            .checked_add(bytes as u64)
+            .ok_or_else(|| "NFO sidecar memory accounting overflow".to_owned())?;
+        if next > self.reserved_bytes {
+            // Double the reservation to amortize ledger updates, falling back
+            // to the exact required byte count if doubling would exceed the
+            // active R16 budget.
+            let doubled = next.max(self.reserved_bytes.saturating_mul(2));
+            if self
+                .lease
+                .resize("nfo_sidecar_stream", doubled, false)
+                .is_ok()
+            {
+                self.reserved_bytes = doubled;
+            } else {
+                self.lease.resize("nfo_sidecar_stream", next, false)?;
+                self.reserved_bytes = next;
+            }
+        }
+        self.live_bytes = next;
+        Ok(())
+    }
+
+    fn sub(&mut self, bytes: usize) {
+        self.live_bytes = self.live_bytes.saturating_sub(bytes as u64);
+    }
+
+    fn push_str(&mut self, target: &mut String, s: &str) -> R<()> {
+        if s.is_empty() {
+            return Ok(());
+        }
+        self.add(s.len())?;
+        target
+            .try_reserve(s.len())
+            .map_err(|_| "NFO sidecar allocation failed".to_owned())?;
+        target.push_str(s);
+        Ok(())
+    }
+
+    fn push_char(&mut self, target: &mut String, c: char) -> R<()> {
+        let len = c.len_utf8();
+        self.add(len)?;
+        target
+            .try_reserve(len)
+            .map_err(|_| "NFO sidecar allocation failed".to_owned())?;
+        target.push(c);
+        Ok(())
     }
 }
 
-fn collect_nfo_credits_from_node(node: &crate::library_export::XmlNode, out: &mut NfoCredits) {
-    if node.name.eq_ignore_ascii_case("director") {
-        let mut raw_sources: Vec<&str> = Vec::new();
-        for child in &node.children {
-            if child.name.eq_ignore_ascii_case("name") {
-                let text = child.text.trim();
-                if !text.is_empty() {
-                    raw_sources.push(text);
-                }
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum XmlStreamEncoding {
+    Utf8,
+    Utf16Le,
+    Utf16Be,
+}
+
+/// Incremental UTF-8 / UTF-16LE / UTF-16BE XML character stream over any
+/// `io::Read`. Validates encoding and W3C XML 1.0 Section 2.2 characters on
+/// every byte while retaining only a single reusable stream window in RAM.
+struct StreamingXmlCursor<Rd: Read> {
+    reader: BufReader<Rd>,
+    encoding: XmlStreamEncoding,
+    /// Undecoded bytes carried across buffer boundaries: at most 3 trailing
+    /// bytes of a 4-byte UTF-8 sequence (RFC 3629 Section 3) or 3 trailing
+    /// bytes of a 4-byte UTF-16 surrogate pair (RFC 2781 Section 2.1).
+    carry: [u8; 4],
+    carry_len: usize,
+    chunk: String,
+    chunk_accounted: usize,
+    pos: usize,
+    eof: bool,
+}
+
+impl<Rd: Read> StreamingXmlCursor<Rd> {
+    fn new(reader: Rd, mem: &mut NfoStreamMemory) -> R<Self> {
+        let mut buf_reader = match crate::memory_budget::shared_io_chunk_bytes() {
+            Some(cap) => BufReader::with_capacity(cap, reader),
+            None => BufReader::new(reader),
+        };
+        mem.add(buf_reader.capacity())?;
+
+        // Inspect up to 3 leading bytes to detect a 3-byte UTF-8 BOM
+        // (0xEF 0xBB 0xBF, Unicode Standard Section 23.8) or a 2-byte UTF-16
+        // BOM (0xFF 0xFE / 0xFE 0xFF, RFC 2781 Section 3.2).
+        let mut head = [0u8; 3];
+        let mut head_len = 0usize;
+        while head_len < head.len() {
+            match buf_reader.read(&mut head[head_len..]) {
+                Ok(0) => break,
+                Ok(n) => head_len += n,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(format!("cannot read NFO sidecar: {e}")),
             }
         }
-        if raw_sources.is_empty() {
-            for (k, v) in &node.attributes {
-                if k.eq_ignore_ascii_case("tag") || k.eq_ignore_ascii_case("name") {
-                    let text = v.trim();
-                    if !text.is_empty() {
-                        raw_sources.push(text);
+        let mut carry = [0u8; 4];
+        let (encoding, carry_len) = if head_len >= 2 && head[0] == 0xFF && head[1] == 0xFE {
+            if head_len == 3 {
+                carry[0] = head[2];
+                (XmlStreamEncoding::Utf16Le, 1)
+            } else {
+                (XmlStreamEncoding::Utf16Le, 0)
+            }
+        } else if head_len >= 2 && head[0] == 0xFE && head[1] == 0xFF {
+            if head_len == 3 {
+                carry[0] = head[2];
+                (XmlStreamEncoding::Utf16Be, 1)
+            } else {
+                (XmlStreamEncoding::Utf16Be, 0)
+            }
+        } else if head_len == 3 && head == [0xEF, 0xBB, 0xBF] {
+            (XmlStreamEncoding::Utf8, 0)
+        } else {
+            carry[..head_len].copy_from_slice(&head[..head_len]);
+            (XmlStreamEncoding::Utf8, head_len)
+        };
+
+        Ok(Self {
+            reader: buf_reader,
+            encoding,
+            carry,
+            carry_len,
+            chunk: String::new(),
+            chunk_accounted: 0,
+            pos: 0,
+            eof: false,
+        })
+    }
+
+    fn sync_chunk_accounting(&mut self, mem: &mut NfoStreamMemory) -> R<()> {
+        let cap = self.chunk.capacity();
+        if cap > self.chunk_accounted {
+            mem.add(cap - self.chunk_accounted)?;
+            self.chunk_accounted = cap;
+        }
+        Ok(())
+    }
+
+    fn push_validated_utf8(&mut self, text: &str, mem: &mut NfoStreamMemory) -> R<()> {
+        if !text.chars().all(xml_character) {
+            return Err("Invalid XML character".into());
+        }
+        self.chunk
+            .try_reserve(text.len())
+            .map_err(|_| "NFO sidecar allocation failed".to_owned())?;
+        self.chunk.push_str(text);
+        self.sync_chunk_accounting(mem)
+    }
+
+    fn refill_append(&mut self, mem: &mut NfoStreamMemory) -> R<bool> {
+        if self.pos > 0 {
+            if self.pos >= self.chunk.len() {
+                self.chunk.clear();
+            } else {
+                self.chunk.drain(..self.pos);
+            }
+            self.pos = 0;
+        }
+        if self.eof {
+            return Ok(false);
+        }
+        let prev_len = self.chunk.len();
+        loop {
+            let raw = loop {
+                match self.reader.fill_buf() {
+                    Ok(buf) => break buf,
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(e) => return Err(format!("cannot read NFO sidecar: {e}")),
+                }
+            };
+            let raw_len = raw.len();
+            if raw_len == 0 {
+                self.eof = true;
+                if self.carry_len == 0 {
+                    return Ok(false);
+                }
+                match self.encoding {
+                    XmlStreamEncoding::Utf8 => {
+                        let tail = self.carry;
+                        let tail_len = self.carry_len;
+                        let text = std::str::from_utf8(&tail[..tail_len])
+                            .map_err(|_| "Invalid UTF-8 in XML".to_owned())?;
+                        self.carry_len = 0;
+                        self.push_validated_utf8(text, mem)?;
+                    }
+                    XmlStreamEncoding::Utf16Le | XmlStreamEncoding::Utf16Be => {
+                        if self.carry_len % 2 != 0 {
+                            return Err("Truncated UTF-16 in XML".into());
+                        }
+                        let tail = self.carry;
+                        let tail_len = self.carry_len;
+                        let decode = if self.encoding == XmlStreamEncoding::Utf16Le {
+                            u16::from_le_bytes
+                        } else {
+                            u16::from_be_bytes
+                        };
+                        let units = tail[..tail_len]
+                            .chunks_exact(2)
+                            .map(|pair| decode([pair[0], pair[1]]));
+                        for decoded in char::decode_utf16(units) {
+                            let c = decoded.map_err(|_| "Invalid UTF-16 in XML".to_owned())?;
+                            if !xml_character(c) {
+                                return Err("Invalid XML character".into());
+                            }
+                            self.chunk
+                                .try_reserve(c.len_utf8())
+                                .map_err(|_| "NFO sidecar allocation failed".to_owned())?;
+                            self.chunk.push(c);
+                        }
+                        self.carry_len = 0;
+                        self.sync_chunk_accounting(mem)?;
+                    }
+                }
+                return Ok(self.chunk.len() > prev_len);
+            }
+
+            // Copy raw slice ownership out of BufReader borrow by decoding directly
+            // before calling `self.reader.consume(raw_len)`.
+            match self.encoding {
+                XmlStreamEncoding::Utf8 => {
+                    let mut slice_offset = 0usize;
+                    if self.carry_len > 0 {
+                        let mut carry_copy = self.carry;
+                        let mut carry_len = self.carry_len;
+                        match std::str::from_utf8(&carry_copy[..carry_len]) {
+                            Ok(s) => {
+                                if !s.chars().all(xml_character) {
+                                    return Err("Invalid XML character".into());
+                                }
+                                self.chunk
+                                    .try_reserve(s.len())
+                                    .map_err(|_| "NFO sidecar allocation failed".to_owned())?;
+                                self.chunk.push_str(s);
+                                self.carry_len = 0;
+                            }
+                            Err(e) => {
+                                let valid_up_to = e.valid_up_to();
+                                if valid_up_to > 0 {
+                                    let s = std::str::from_utf8(&carry_copy[..valid_up_to])
+                                        .map_err(|_| "Invalid UTF-8 in XML".to_owned())?;
+                                    if !s.chars().all(xml_character) {
+                                        return Err("Invalid XML character".into());
+                                    }
+                                    self.chunk
+                                        .try_reserve(s.len())
+                                        .map_err(|_| "NFO sidecar allocation failed".to_owned())?;
+                                    self.chunk.push_str(s);
+                                    carry_copy.copy_within(valid_up_to..carry_len, 0);
+                                    carry_len -= valid_up_to;
+                                }
+                                if e.error_len().is_some() {
+                                    return Err("Invalid UTF-8 in XML".into());
+                                }
+                                let expected = utf8_sequence_len(carry_copy[0])?;
+                                let need = expected - carry_len;
+                                if raw_len < need {
+                                    carry_copy[carry_len..carry_len + raw_len].copy_from_slice(raw);
+                                    self.carry = carry_copy;
+                                    self.carry_len = carry_len + raw_len;
+                                    self.reader.consume(raw_len);
+                                    self.sync_chunk_accounting(mem)?;
+                                    if self.chunk.len() > prev_len {
+                                        return Ok(true);
+                                    }
+                                    continue;
+                                }
+                                carry_copy[carry_len..expected].copy_from_slice(&raw[..need]);
+                                let s = std::str::from_utf8(&carry_copy[..expected])
+                                    .map_err(|_| "Invalid UTF-8 in XML".to_owned())?;
+                                if !s.chars().all(xml_character) {
+                                    return Err("Invalid XML character".into());
+                                }
+                                self.chunk
+                                    .try_reserve(s.len())
+                                    .map_err(|_| "NFO sidecar allocation failed".to_owned())?;
+                                self.chunk.push_str(s);
+                                self.carry_len = 0;
+                                slice_offset = need;
+                            }
+                        }
+                    }
+
+                    let rem = &raw[slice_offset..];
+                    match std::str::from_utf8(rem) {
+                        Ok(s) => {
+                            if !s.chars().all(xml_character) {
+                                return Err("Invalid XML character".into());
+                            }
+                            self.chunk
+                                .try_reserve(s.len())
+                                .map_err(|_| "NFO sidecar allocation failed".to_owned())?;
+                            self.chunk.push_str(s);
+                        }
+                        Err(e) => {
+                            let valid_up_to = e.valid_up_to();
+                            if valid_up_to > 0 {
+                                let s = std::str::from_utf8(&rem[..valid_up_to])
+                                    .map_err(|_| "Invalid UTF-8 in XML".to_owned())?;
+                                if !s.chars().all(xml_character) {
+                                    return Err("Invalid XML character".into());
+                                }
+                                self.chunk
+                                    .try_reserve(s.len())
+                                    .map_err(|_| "NFO sidecar allocation failed".to_owned())?;
+                                self.chunk.push_str(s);
+                            }
+                            if e.error_len().is_some() {
+                                return Err("Invalid UTF-8 in XML".into());
+                            }
+                            let tail = &rem[valid_up_to..];
+                            self.carry[..tail.len()].copy_from_slice(tail);
+                            self.carry_len = tail.len();
+                        }
+                    }
+                    self.reader.consume(raw_len);
+                    self.sync_chunk_accounting(mem)?;
+                    if self.chunk.len() > prev_len {
+                        return Ok(true);
+                    }
+                }
+                XmlStreamEncoding::Utf16Le | XmlStreamEncoding::Utf16Be => {
+                    let decode = if self.encoding == XmlStreamEncoding::Utf16Le {
+                        u16::from_le_bytes
+                    } else {
+                        u16::from_be_bytes
+                    };
+                    let carry = self.carry;
+                    let carry_len = self.carry_len;
+                    let total = carry_len + raw_len;
+                    let byte_at = |i: usize| -> u8 {
+                        if i < carry_len {
+                            carry[i]
+                        } else {
+                            raw[i - carry_len]
+                        }
+                    };
+                    let mut pairs = total / 2;
+                    if pairs > 0 {
+                        let last = decode([byte_at((pairs - 1) * 2), byte_at((pairs - 1) * 2 + 1)]);
+                        // UTF-16 high surrogate range 0xD800..=0xDBFF per RFC 2781 Section 2.1:
+                        // defer decoding until the following chunk delivers the low surrogate.
+                        if (0xD800..=0xDBFF).contains(&last) {
+                            pairs -= 1;
+                        }
+                    }
+                    let units = (0..pairs).map(|i| decode([byte_at(i * 2), byte_at(i * 2 + 1)]));
+                    for decoded in char::decode_utf16(units) {
+                        let c = decoded.map_err(|_| "Invalid UTF-16 in XML".to_owned())?;
+                        if !xml_character(c) {
+                            return Err("Invalid XML character".into());
+                        }
+                        self.chunk
+                            .try_reserve(c.len_utf8())
+                            .map_err(|_| "NFO sidecar allocation failed".to_owned())?;
+                        self.chunk.push(c);
+                    }
+                    let consumed_total = pairs * 2;
+                    let rem_len = total - consumed_total;
+                    let mut new_carry = [0u8; 4];
+                    for (j, slot) in new_carry.iter_mut().take(rem_len).enumerate() {
+                        *slot = byte_at(consumed_total + j);
+                    }
+                    self.carry = new_carry;
+                    self.carry_len = rem_len;
+                    self.reader.consume(raw_len);
+                    self.sync_chunk_accounting(mem)?;
+                    if self.chunk.len() > prev_len {
+                        return Ok(true);
                     }
                 }
             }
         }
-        if raw_sources.is_empty() && !node.text.trim().is_empty() {
-            raw_sources.push(node.text.as_str());
-        }
-        for raw in raw_sources {
-            for name in split_credit_names(raw) {
-                push_unique_name(&mut out.directors, name);
-            }
-        }
-        return;
     }
 
-    if node.name.eq_ignore_ascii_case("actor") || node.name == "Role" {
-        let child_name = node
-            .children
-            .iter()
-            .find(|c| c.name.eq_ignore_ascii_case("name"))
-            .map(|c| clean_credit_name(&c.text))
-            .filter(|s| !s.is_empty());
-        let attr_name = node
-            .attributes
-            .iter()
-            .find(|(k, _)| k.eq_ignore_ascii_case("tag") || k.eq_ignore_ascii_case("name"))
-            .map(|(_, v)| clean_credit_name(v))
-            .filter(|s| !s.is_empty());
-        let role = node
-            .children
-            .iter()
-            .find(|c| c.name.eq_ignore_ascii_case("role"))
-            .map(|c| clean_credit_name(&c.text))
-            .filter(|s| !s.is_empty())
-            .or_else(|| {
-                node.attributes
-                    .iter()
-                    .find(|(k, _)| k.eq_ignore_ascii_case("role"))
-                    .map(|(_, v)| clean_credit_name(v))
-                    .filter(|s| !s.is_empty())
-            });
-
-        if let Some(name) = child_name.or(attr_name) {
-            push_unique_name(&mut out.actors, name.clone());
-            if let Some(role_text) = role {
-                out.actor_roles.entry(name).or_insert(role_text);
+    fn ensure_bytes(&mut self, n: usize, mem: &mut NfoStreamMemory) -> R<bool> {
+        while self.chunk.len().saturating_sub(self.pos) < n {
+            if !self.refill_append(mem)? {
+                return Ok(false);
             }
-        } else if node.children.is_empty() && !node.text.trim().is_empty() {
-            for name in split_credit_names(&node.text) {
-                push_unique_name(&mut out.actors, name.clone());
-                if let Some(ref role_text) = role {
-                    out.actor_roles.entry(name).or_insert_with(|| role_text.clone());
+        }
+        Ok(true)
+    }
+
+    fn peek_byte(&mut self, mem: &mut NfoStreamMemory) -> R<Option<u8>> {
+        if self.pos < self.chunk.len() || self.refill_append(mem)? {
+            Ok(Some(self.chunk.as_bytes()[self.pos]))
+        } else {
+            Ok(None)
+        }
+    }
+
+    fn next_byte(&mut self, mem: &mut NfoStreamMemory) -> R<Option<u8>> {
+        if let Some(b) = self.peek_byte(mem)? {
+            self.pos += 1;
+            Ok(Some(b))
+        } else {
+            Ok(None)
+        }
+    }
+
+    fn expect_byte(&mut self, expected: u8, mem: &mut NfoStreamMemory) -> R<()> {
+        match self.next_byte(mem)? {
+            Some(b) if b == expected => Ok(()),
+            _ => Err("Malformed markup".into()),
+        }
+    }
+
+    fn consume_if_prefix(&mut self, prefix: &[u8], mem: &mut NfoStreamMemory) -> R<bool> {
+        if self.ensure_bytes(prefix.len(), mem)?
+            && self.chunk.as_bytes()[self.pos..].starts_with(prefix)
+        {
+            self.pos += prefix.len();
+            Ok(true)
+        } else {
+            Ok(false)
+        }
+    }
+
+    fn skip_whitespace(&mut self, mem: &mut NfoStreamMemory) -> R<bool> {
+        let mut skipped = false;
+        loop {
+            let bytes = self.chunk.as_bytes();
+            let start = self.pos;
+            while self.pos < bytes.len() && matches!(bytes[self.pos], b' ' | b'\t' | b'\r' | b'\n')
+            {
+                self.pos += 1;
+            }
+            if self.pos > start {
+                skipped = true;
+            }
+            if self.pos < self.chunk.len() {
+                return Ok(skipped);
+            }
+            if !self.refill_append(mem)? {
+                return Ok(skipped);
+            }
+        }
+    }
+
+    fn peek_char(&mut self, mem: &mut NfoStreamMemory) -> R<Option<char>> {
+        if self.pos < self.chunk.len() || self.refill_append(mem)? {
+            Ok(self.chunk[self.pos..].chars().next())
+        } else {
+            Ok(None)
+        }
+    }
+
+    fn read_name(&mut self, mem: &mut NfoStreamMemory) -> R<String> {
+        let Some(first) = self.peek_char(mem)? else {
+            return Err("Invalid XML name".into());
+        };
+        if !xml_name_start_char(first) {
+            return Err("Invalid XML name".into());
+        }
+        let mut name = String::new();
+        let first_len = first.len_utf8();
+        if let Err(err) = mem.push_str(&mut name, &self.chunk[self.pos..self.pos + first_len]) {
+            mem.sub(name.len());
+            return Err(err);
+        }
+        self.pos += first_len;
+        loop {
+            let start = self.pos;
+            for c in self.chunk[start..].chars() {
+                if xml_name_char(c) {
+                    self.pos += c.len_utf8();
+                } else {
+                    break;
+                }
+            }
+            if self.pos > start {
+                let part = &self.chunk[start..self.pos];
+                if let Err(err) = mem.push_str(&mut name, part) {
+                    mem.sub(name.len());
+                    return Err(err);
+                }
+            }
+            if self.pos < self.chunk.len() {
+                break;
+            }
+            if !self.refill_append(mem)? {
+                break;
+            }
+        }
+        Ok(name)
+    }
+
+    fn skip_processing_instruction(&mut self, mem: &mut NfoStreamMemory) -> R<()> {
+        let target = self.read_name(mem)?;
+        mem.sub(target.len());
+        if !self.consume_if_prefix(b"?>", mem)? {
+            if !self.skip_whitespace(mem)? {
+                return Err("Malformed processing instruction".into());
+            }
+            self.skip_until(b"?>", None, mem)?;
+        }
+        Ok(())
+    }
+
+    fn read_entity(&mut self, mem: &mut NfoStreamMemory) -> R<char> {
+        let mut body = String::new();
+        loop {
+            if self.pos >= self.chunk.len() && !self.refill_append(mem)? {
+                mem.sub(body.len());
+                return Err("Unterminated character reference".into());
+            }
+            let bytes = self.chunk.as_bytes();
+            let start = self.pos;
+            while self.pos < bytes.len()
+                && bytes[self.pos] != b';'
+                && bytes[self.pos] != b'<'
+                && bytes[self.pos] != b'&'
+            {
+                self.pos += 1;
+            }
+            if self.pos > start {
+                let part = &self.chunk[start..self.pos];
+                if let Err(err) = mem.push_str(&mut body, part) {
+                    mem.sub(body.len());
+                    return Err(err);
+                }
+            }
+            if self.pos < self.chunk.len() {
+                let stop = self.chunk.as_bytes()[self.pos];
+                if stop == b';' {
+                    self.pos += 1;
+                    let result = decode_xml_entity_body(&body);
+                    mem.sub(body.len());
+                    return result;
+                }
+                mem.sub(body.len());
+                return Err("Unterminated character reference".into());
+            }
+        }
+    }
+
+    fn read_quoted(
+        &mut self,
+        mut capture: Option<&mut String>,
+        mem: &mut NfoStreamMemory,
+    ) -> R<()> {
+        let Some(quote) = self.peek_byte(mem)? else {
+            return Err("Unterminated attribute value".into());
+        };
+        if quote != b'"' && quote != b'\'' {
+            return Err("An attribute value is not quoted".into());
+        }
+        self.pos += 1;
+        loop {
+            if self.pos >= self.chunk.len() && !self.refill_append(mem)? {
+                return Err("Unterminated attribute value".into());
+            }
+            let bytes = self.chunk.as_bytes();
+            let start = self.pos;
+            while self.pos < bytes.len()
+                && bytes[self.pos] != quote
+                && bytes[self.pos] != b'<'
+                && bytes[self.pos] != b'&'
+            {
+                self.pos += 1;
+            }
+            if self.pos > start {
+                if let Some(out) = capture.as_deref_mut() {
+                    mem.push_str(out, &self.chunk[start..self.pos])?;
+                }
+            }
+            if self.pos < self.chunk.len() {
+                let stop = self.chunk.as_bytes()[self.pos];
+                if stop == quote {
+                    self.pos += 1;
+                    return Ok(());
+                }
+                if stop == b'<' {
+                    return Err("Invalid XML attribute".into());
+                }
+                self.pos += 1; // consume '&'
+                let decoded = self.read_entity(mem)?;
+                if let Some(out) = capture.as_deref_mut() {
+                    mem.push_char(out, decoded)?;
                 }
             }
         }
-        return;
     }
 
-    for child in &node.children {
-        collect_nfo_credits_from_node(child, out);
+    fn read_text_until_lt(
+        &mut self,
+        mut capture: Option<&mut String>,
+        mem: &mut NfoStreamMemory,
+    ) -> R<()> {
+        loop {
+            if self.pos >= self.chunk.len() && !self.refill_append(mem)? {
+                return Ok(());
+            }
+            let bytes = self.chunk.as_bytes();
+            let start = self.pos;
+            while self.pos < bytes.len() && bytes[self.pos] != b'<' && bytes[self.pos] != b'&' {
+                self.pos += 1;
+            }
+            if self.pos > start {
+                if let Some(out) = capture.as_deref_mut() {
+                    mem.push_str(out, &self.chunk[start..self.pos])?;
+                }
+            }
+            if self.pos < self.chunk.len() {
+                let stop = self.chunk.as_bytes()[self.pos];
+                if stop == b'<' {
+                    return Ok(());
+                }
+                self.pos += 1; // consume '&'
+                let decoded = self.read_entity(mem)?;
+                if let Some(out) = capture.as_deref_mut() {
+                    mem.push_char(out, decoded)?;
+                }
+            }
+        }
     }
+
+    fn skip_until(
+        &mut self,
+        terminator: &[u8],
+        mut capture: Option<&mut String>,
+        mem: &mut NfoStreamMemory,
+    ) -> R<()> {
+        let tlen = terminator.len();
+        loop {
+            if !self.ensure_bytes(tlen, mem)? {
+                return Err("Unterminated markup section".into());
+            }
+            let unread = &self.chunk.as_bytes()[self.pos..];
+            if let Some(idx) = unread.windows(tlen).position(|w| w == terminator) {
+                if idx > 0 {
+                    if let Some(out) = capture.as_deref_mut() {
+                        mem.push_str(out, &self.chunk[self.pos..self.pos + idx])?;
+                    }
+                }
+                self.pos += idx + tlen;
+                return Ok(());
+            }
+            // Keep the last `tlen - 1` bytes so a terminator split across a
+            // chunk boundary is matched on the next refill. Advance past any
+            // UTF-8 continuation bytes (`(b & 0xC0) == 0x80`, RFC 3629 §3) so
+            // the cut stays on a UTF-8 boundary without skipping ASCII bytes.
+            let mut cut = unread.len() - (tlen - 1);
+            while cut < unread.len() && (unread[cut] & 0xC0) == 0x80 {
+                cut += 1;
+            }
+            if cut > 0 {
+                if let Some(out) = capture.as_deref_mut() {
+                    mem.push_str(out, &self.chunk[self.pos..self.pos + cut])?;
+                }
+                self.pos += cut;
+            }
+            if !self.refill_append(mem)? {
+                return Err("Unterminated markup section".into());
+            }
+        }
+    }
+}
+
+struct DirectorCapture {
+    child_names: Vec<String>,
+    attr_names: Vec<String>,
+    text: String,
+}
+
+struct ActorCapture {
+    saw_name_child: bool,
+    child_name: Option<String>,
+    attr_name: Option<String>,
+    saw_role_child: bool,
+    child_role: Option<String>,
+    attr_role: Option<String>,
+    has_children: bool,
+    text: String,
+}
+
+enum CaptureKind {
+    Ignore,
+    IgnoreSubtree,
+    Director(DirectorCapture),
+    Actor(ActorCapture),
+    DirectorNameChild(String),
+    ActorNameChild(String),
+    ActorRoleChild(String),
+}
+
+struct ElementFrame {
+    name: String,
+    capture: CaptureKind,
+}
+
+impl ElementFrame {
+    fn text_buf_mut(&mut self) -> Option<&mut String> {
+        match &mut self.capture {
+            CaptureKind::Director(d) => Some(&mut d.text),
+            CaptureKind::Actor(a) => Some(&mut a.text),
+            CaptureKind::DirectorNameChild(s)
+            | CaptureKind::ActorNameChild(s)
+            | CaptureKind::ActorRoleChild(s) => Some(s),
+            CaptureKind::Ignore | CaptureKind::IgnoreSubtree => None,
+        }
+    }
+}
+
+struct StreamingNfoCollector {
+    credits: NfoCredits,
+    seen_actors: HashSet<String>,
+    seen_directors: HashSet<String>,
+}
+
+impl StreamingNfoCollector {
+    fn new() -> Self {
+        Self {
+            credits: NfoCredits::default(),
+            seen_actors: HashSet::new(),
+            seen_directors: HashSet::new(),
+        }
+    }
+
+    fn push_director(&mut self, name: String, mem: &mut NfoStreamMemory) -> R<()> {
+        if name.is_empty() {
+            return Ok(());
+        }
+        let key = name.to_ascii_lowercase();
+        if self.seen_directors.contains(&key) {
+            return Ok(());
+        }
+        mem.add(name.len() + key.len())?;
+        self.seen_directors
+            .try_reserve(1)
+            .map_err(|_| "NFO sidecar allocation failed".to_owned())?;
+        self.credits
+            .directors
+            .try_reserve(1)
+            .map_err(|_| "NFO sidecar allocation failed".to_owned())?;
+        self.seen_directors.insert(key);
+        self.credits.directors.push(name);
+        Ok(())
+    }
+
+    fn push_actor(&mut self, name: String, role: Option<&str>, mem: &mut NfoStreamMemory) -> R<()> {
+        if name.is_empty() {
+            return Ok(());
+        }
+        let key = name.to_ascii_lowercase();
+        if !self.seen_actors.contains(&key) {
+            mem.add(name.len() + key.len())?;
+            self.seen_actors
+                .try_reserve(1)
+                .map_err(|_| "NFO sidecar allocation failed".to_owned())?;
+            self.credits
+                .actors
+                .try_reserve(1)
+                .map_err(|_| "NFO sidecar allocation failed".to_owned())?;
+            self.seen_actors.insert(key);
+            self.credits.actors.push(name.clone());
+        }
+        if let Some(role_text) = role {
+            if !self.credits.actor_roles.contains_key(&name) {
+                mem.add(name.len() + role_text.len())?;
+                self.credits.actor_roles.insert(name, role_text.to_owned());
+            }
+        }
+        Ok(())
+    }
+}
+
+fn open_nfo_element<Rd: Read>(
+    cursor: &mut StreamingXmlCursor<Rd>,
+    stack: &mut Vec<ElementFrame>,
+    collector: &mut StreamingNfoCollector,
+    mem: &mut NfoStreamMemory,
+) -> R<()> {
+    let name = cursor.read_name(mem)?;
+    let capture = match stack.last_mut() {
+        None
+        | Some(ElementFrame {
+            capture: CaptureKind::Ignore,
+            ..
+        }) => {
+            if name.eq_ignore_ascii_case("director") {
+                CaptureKind::Director(DirectorCapture {
+                    child_names: Vec::new(),
+                    attr_names: Vec::new(),
+                    text: String::new(),
+                })
+            } else if name.eq_ignore_ascii_case("actor") || name == "Role" {
+                CaptureKind::Actor(ActorCapture {
+                    saw_name_child: false,
+                    child_name: None,
+                    attr_name: None,
+                    saw_role_child: false,
+                    child_role: None,
+                    attr_role: None,
+                    has_children: false,
+                    text: String::new(),
+                })
+            } else {
+                CaptureKind::Ignore
+            }
+        }
+        Some(ElementFrame {
+            capture: CaptureKind::Director(_),
+            ..
+        }) => {
+            if name.eq_ignore_ascii_case("name") {
+                CaptureKind::DirectorNameChild(String::new())
+            } else {
+                CaptureKind::IgnoreSubtree
+            }
+        }
+        Some(ElementFrame {
+            capture: CaptureKind::Actor(actor),
+            ..
+        }) => {
+            actor.has_children = true;
+            if name.eq_ignore_ascii_case("name") && !actor.saw_name_child {
+                actor.saw_name_child = true;
+                CaptureKind::ActorNameChild(String::new())
+            } else if name.eq_ignore_ascii_case("role") && !actor.saw_role_child {
+                actor.saw_role_child = true;
+                CaptureKind::ActorRoleChild(String::new())
+            } else {
+                CaptureKind::IgnoreSubtree
+            }
+        }
+        Some(_) => CaptureKind::IgnoreSubtree,
+    };
+
+    let mut frame = ElementFrame { name, capture };
+    let mut seen_attrs: HashSet<String> = HashSet::new();
+    let mut seen_attrs_bytes: usize = 0;
+
+    let self_closing = loop {
+        let had_ws = cursor.skip_whitespace(mem)?;
+        let Some(b) = cursor.peek_byte(mem)? else {
+            mem.sub(seen_attrs_bytes);
+            return Err(format!("The <{}> element is not closed", frame.name));
+        };
+        if b == b'>' {
+            cursor.pos += 1;
+            break false;
+        }
+        if b == b'/' {
+            cursor.pos += 1;
+            cursor.expect_byte(b'>', mem)?;
+            break true;
+        }
+        if !had_ws {
+            mem.sub(seen_attrs_bytes);
+            if seen_attrs.is_empty() {
+                return Err("Invalid XML name".into());
+            }
+            return Err("Malformed markup".into());
+        }
+        let key = cursor.read_name(mem)?;
+        if seen_attrs.contains(&key) {
+            mem.sub(key.len());
+            mem.sub(seen_attrs_bytes);
+            return Err(format!("Duplicate attribute {key}"));
+        }
+        cursor.skip_whitespace(mem)?;
+        cursor.expect_byte(b'=', mem)?;
+        cursor.skip_whitespace(mem)?;
+
+        match &mut frame.capture {
+            CaptureKind::Director(d)
+                if key.eq_ignore_ascii_case("tag") || key.eq_ignore_ascii_case("name") =>
+            {
+                let mut val = String::new();
+                cursor.read_quoted(Some(&mut val), mem)?;
+                if !val.trim().is_empty() {
+                    d.attr_names
+                        .try_reserve(1)
+                        .map_err(|_| "NFO sidecar allocation failed".to_owned())?;
+                    d.attr_names.push(val);
+                } else {
+                    mem.sub(val.len());
+                }
+            }
+            CaptureKind::Actor(a)
+                if a.attr_name.is_none()
+                    && (key.eq_ignore_ascii_case("tag") || key.eq_ignore_ascii_case("name")) =>
+            {
+                let mut val = String::new();
+                cursor.read_quoted(Some(&mut val), mem)?;
+                let cleaned = clean_credit_name(&val);
+                mem.sub(val.len());
+                if !cleaned.is_empty() {
+                    mem.add(cleaned.len())?;
+                    a.attr_name = Some(cleaned);
+                }
+            }
+            CaptureKind::Actor(a) if a.attr_role.is_none() && key.eq_ignore_ascii_case("role") => {
+                let mut val = String::new();
+                cursor.read_quoted(Some(&mut val), mem)?;
+                let cleaned = clean_credit_name(&val);
+                mem.sub(val.len());
+                if !cleaned.is_empty() {
+                    mem.add(cleaned.len())?;
+                    a.attr_role = Some(cleaned);
+                }
+            }
+            _ => {
+                cursor.read_quoted(None, mem)?;
+            }
+        }
+
+        let key_len = key.len();
+        seen_attrs
+            .try_reserve(1)
+            .map_err(|_| "NFO sidecar allocation failed".to_owned())?;
+        seen_attrs.insert(key);
+        seen_attrs_bytes = seen_attrs_bytes.saturating_add(key_len);
+    };
+
+    drop(seen_attrs);
+    mem.sub(seen_attrs_bytes);
+
+    if self_closing {
+        finish_nfo_element(frame, stack.last_mut(), collector, mem)?;
+    } else {
+        mem.add(std::mem::size_of::<ElementFrame>())?;
+        stack
+            .try_reserve(1)
+            .map_err(|_| "NFO sidecar allocation failed".to_owned())?;
+        stack.push(frame);
+    }
+    Ok(())
+}
+
+fn finish_nfo_element(
+    frame: ElementFrame,
+    parent: Option<&mut ElementFrame>,
+    collector: &mut StreamingNfoCollector,
+    mem: &mut NfoStreamMemory,
+) -> R<()> {
+    mem.sub(frame.name.len());
+    match frame.capture {
+        CaptureKind::Ignore | CaptureKind::IgnoreSubtree => {}
+        CaptureKind::DirectorNameChild(text) => {
+            if !text.trim().is_empty() {
+                if let Some(ElementFrame {
+                    capture: CaptureKind::Director(d),
+                    ..
+                }) = parent
+                {
+                    d.child_names
+                        .try_reserve(1)
+                        .map_err(|_| "NFO sidecar allocation failed".to_owned())?;
+                    d.child_names.push(text);
+                } else {
+                    mem.sub(text.len());
+                }
+            } else {
+                mem.sub(text.len());
+            }
+        }
+        CaptureKind::ActorNameChild(text) => {
+            let cleaned = clean_credit_name(&text);
+            mem.sub(text.len());
+            if !cleaned.is_empty() {
+                if let Some(ElementFrame {
+                    capture: CaptureKind::Actor(a),
+                    ..
+                }) = parent
+                {
+                    mem.add(cleaned.len())?;
+                    a.child_name = Some(cleaned);
+                }
+            }
+        }
+        CaptureKind::ActorRoleChild(text) => {
+            let cleaned = clean_credit_name(&text);
+            mem.sub(text.len());
+            if !cleaned.is_empty() {
+                if let Some(ElementFrame {
+                    capture: CaptureKind::Actor(a),
+                    ..
+                }) = parent
+                {
+                    mem.add(cleaned.len())?;
+                    a.child_role = Some(cleaned);
+                }
+            }
+        }
+        CaptureKind::Director(d) => {
+            let released = d
+                .child_names
+                .iter()
+                .map(String::len)
+                .sum::<usize>()
+                .saturating_add(d.attr_names.iter().map(String::len).sum::<usize>())
+                .saturating_add(d.text.len());
+            let raw_sources: Vec<String> = if !d.child_names.is_empty() {
+                d.child_names
+            } else if !d.attr_names.is_empty() {
+                d.attr_names
+            } else if !d.text.trim().is_empty() {
+                vec![d.text]
+            } else {
+                Vec::new()
+            };
+            for raw in &raw_sources {
+                for name in split_credit_names(raw) {
+                    collector.push_director(name, mem)?;
+                }
+            }
+            // Account for every captured string in `d` now being dropped.
+            mem.sub(released);
+        }
+        CaptureKind::Actor(a) => {
+            let role = a.child_role.as_deref().or(a.attr_role.as_deref());
+            if let Some(name) = a.child_name.as_ref().or(a.attr_name.as_ref()) {
+                collector.push_actor(name.clone(), role, mem)?;
+            } else if !a.has_children && !a.text.trim().is_empty() {
+                for name in split_credit_names(&a.text) {
+                    collector.push_actor(name, role, mem)?;
+                }
+            }
+            mem.sub(a.text.len());
+            if let Some(s) = &a.child_name {
+                mem.sub(s.len());
+            }
+            if let Some(s) = &a.attr_name {
+                mem.sub(s.len());
+            }
+            if let Some(s) = &a.child_role {
+                mem.sub(s.len());
+            }
+            if let Some(s) = &a.attr_role {
+                mem.sub(s.len());
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Stream and strictly parse an XML NFO document from any `io::Read`,
+/// extracting distinct actor and director credits without loading the whole
+/// file or building a full DOM tree in memory. Dynamic parser state and
+/// extracted credits are accounted against the shared R16 memory budget.
+///
+/// Returns an error on malformed XML, invalid UTF-8/UTF-16, unclosed or
+/// mismatched tags, duplicate attributes, or invalid character references so
+/// callers can report a scoped failure without affecting other library items.
+pub fn parse_nfo_credits_strict_reader<Rd: Read>(reader: Rd) -> R<NfoCredits> {
+    let mut mem = NfoStreamMemory::new();
+    let mut cursor = StreamingXmlCursor::new(reader, &mut mem)?;
+    let mut collector = StreamingNfoCollector::new();
+    let mut stack: Vec<ElementFrame> = Vec::new();
+    let mut saw_root = false;
+
+    loop {
+        if stack.is_empty() {
+            cursor.skip_whitespace(&mut mem)?;
+            let Some(b) = cursor.peek_byte(&mut mem)? else {
+                break;
+            };
+            if b != b'<' {
+                return Err("Character data outside the document element".into());
+            }
+            cursor.pos += 1;
+            if cursor.consume_if_prefix(b"?", &mut mem)? {
+                cursor.skip_processing_instruction(&mut mem)?;
+                continue;
+            }
+            if cursor.consume_if_prefix(b"!", &mut mem)? {
+                if cursor.consume_if_prefix(b"--", &mut mem)? {
+                    cursor.skip_until(b"-->", None, &mut mem)?;
+                } else {
+                    cursor.skip_until(b">", None, &mut mem)?;
+                }
+                continue;
+            }
+            if saw_root {
+                let extra_name = cursor.read_name(&mut mem)?;
+                return Err(format!(
+                    "The document holds more than one element root at <{extra_name}>"
+                ));
+            }
+            saw_root = true;
+            open_nfo_element(&mut cursor, &mut stack, &mut collector, &mut mem)?;
+        } else {
+            let Some(b) = cursor.peek_byte(&mut mem)? else {
+                let unclosed = stack.last().map(|f| f.name.as_str()).unwrap_or("");
+                return Err(format!("The <{unclosed}> element is not closed"));
+            };
+            if b == b'<' {
+                cursor.pos += 1;
+                if cursor.consume_if_prefix(b"/", &mut mem)? {
+                    let closing = cursor.read_name(&mut mem)?;
+                    let frame = stack.pop().unwrap();
+                    mem.sub(std::mem::size_of::<ElementFrame>());
+                    let matches = closing == frame.name;
+                    mem.sub(closing.len());
+                    if !matches {
+                        return Err(format!(
+                            "The </{closing}> element does not close the <{}> element",
+                            frame.name
+                        ));
+                    }
+                    cursor.skip_whitespace(&mut mem)?;
+                    cursor.expect_byte(b'>', &mut mem)?;
+                    finish_nfo_element(frame, stack.last_mut(), &mut collector, &mut mem)?;
+                    continue;
+                }
+                if cursor.consume_if_prefix(b"!--", &mut mem)? {
+                    cursor.skip_until(b"-->", None, &mut mem)?;
+                    continue;
+                }
+                if cursor.consume_if_prefix(b"![CDATA[", &mut mem)? {
+                    let capture = stack.last_mut().and_then(ElementFrame::text_buf_mut);
+                    cursor.skip_until(b"]]>", capture, &mut mem)?;
+                    continue;
+                }
+                if cursor.consume_if_prefix(b"?", &mut mem)? {
+                    cursor.skip_processing_instruction(&mut mem)?;
+                    continue;
+                }
+                open_nfo_element(&mut cursor, &mut stack, &mut collector, &mut mem)?;
+            } else {
+                let capture = stack.last_mut().and_then(ElementFrame::text_buf_mut);
+                cursor.read_text_until_lt(capture, &mut mem)?;
+            }
+        }
+    }
+
+    if !saw_root {
+        return Err("The document holds no element".into());
+    }
+    Ok(collector.credits)
 }
 
 /// Strictly parse an XML NFO document and extract distinct actor and director
@@ -1724,15 +2886,12 @@ fn collect_nfo_credits_from_node(node: &crate::library_export::XmlNode, out: &mu
 /// or mismatched tags, or invalid entities so callers can report a scoped
 /// failure without affecting other library items.
 pub fn parse_nfo_credits_strict(bytes: &[u8]) -> R<NfoCredits> {
-    let root = crate::library_export::parse_xml(bytes)?;
-    let mut credits = NfoCredits::default();
-    collect_nfo_credits_from_node(&root, &mut credits);
-    Ok(credits)
+    parse_nfo_credits_strict_reader(io::Cursor::new(bytes))
 }
 
 /// Read and strictly validate the NFO credit sidecar associated with one media
 /// file (`<stem>.nfo`, or `<folder>/movie.nfo` only when `allow_folder_movie_nfo`
-/// is true and `<stem>.nfo` is absent).
+/// is true and `<stem>.nfo` is absent) by streaming directly from disk.
 ///
 /// Returns `Ok(None)` when no sidecar exists, `Ok(Some((nfo_path, credits)))`
 /// when a valid sidecar was parsed, or `Err(NfoSidecarError)` when a sidecar
@@ -1780,19 +2939,8 @@ pub fn read_nfo_credits_sidecar(
         if meta.is_dir() {
             continue;
         }
-        if meta.len() > MAX_NFO_SIDECAR_BYTES {
-            return Err(NfoSidecarError {
-                path: media_path.display().to_string(),
-                nfo_path: nfo_path.display().to_string(),
-                error: format!(
-                    "NFO sidecar exceeds {} byte safety limit ({} bytes)",
-                    MAX_NFO_SIDECAR_BYTES,
-                    meta.len()
-                ),
-            });
-        }
-        let bytes = match std::fs::read(&nfo_path) {
-            Ok(bytes) => bytes,
+        let file = match File::open(&nfo_path) {
+            Ok(file) => file,
             Err(e) => {
                 return Err(NfoSidecarError {
                     path: media_path.display().to_string(),
@@ -1801,7 +2949,7 @@ pub fn read_nfo_credits_sidecar(
                 });
             }
         };
-        let credits = parse_nfo_credits_strict(&bytes).map_err(|error| NfoSidecarError {
+        let credits = parse_nfo_credits_strict_reader(file).map_err(|error| NfoSidecarError {
             path: media_path.display().to_string(),
             nfo_path: nfo_path.display().to_string(),
             error,
@@ -3284,6 +4432,362 @@ mod tests {
         assert_eq!(err.nfo_path, broken.with_extension("nfo").display().to_string());
         assert!(!err.error.is_empty());
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parse_nfo_credits_strict_reader_streams_over_16_mib_utf16_and_r16_budget() {
+        use std::io::BufWriter;
+
+        /// Forces arbitrary small reads to exercise UTF-8/UTF-16 multi-byte,
+        /// surrogate-pair, entity, comment, and CDATA chunk boundaries.
+        struct TinyChunkReader<'a> {
+            data: &'a [u8],
+            pos: usize,
+            step: usize,
+        }
+        impl<'a> Read for TinyChunkReader<'a> {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                if self.pos >= self.data.len() {
+                    return Ok(0);
+                }
+                let n = buf.len().min(self.step).min(self.data.len() - self.pos);
+                buf[..n].copy_from_slice(&self.data[self.pos..self.pos + n]);
+                self.pos += n;
+                Ok(n)
+            }
+        }
+
+        // 1. UTF-8 with multi-byte chars, entities, CDATA, comments, attributes,
+        // and nested credit-subtree isolation across tiny 1-byte and 7-byte reads.
+        let xml = concat!(
+            "\u{FEFF}<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n",
+            "<!-- leading comment with é & non-entity -->\n",
+            "<movie note=\"A &amp; B\">\n",
+            "  <plot><![CDATA[Raw & unescaped <director>Ignored</director> text]]></plot>\n",
+            "  <director><name>C\u{00E9}line Sciamma</name></director>\n",
+            "  <actor>\n",
+            "    <name>Timoth&#xE9;e Chalamet</name>\n",
+            "    <role>Paul &amp; Muad&#39;Dib</role>\n",
+            "    <other><director>Nested Must Not Leak</director></other>\n",
+            "  </actor>\n",
+            "  <Role tag=\"Zendaya\" role=\"Chani\" />\n",
+            "</movie>\n"
+        );
+        for step in [1usize, 3, 7] {
+            let parsed = parse_nfo_credits_strict_reader(TinyChunkReader {
+                data: xml.as_bytes(),
+                pos: 0,
+                step,
+            })
+            .expect("chunked UTF-8 NFO must parse");
+            assert_eq!(parsed.directors, vec!["Céline Sciamma"]);
+            assert_eq!(parsed.actors, vec!["Timothée Chalamet", "Zendaya"]);
+            assert_eq!(
+                parsed
+                    .actor_roles
+                    .get("Timothée Chalamet")
+                    .map(String::as_str),
+                Some("Paul & Muad'Dib")
+            );
+            assert_eq!(
+                parsed.actor_roles.get("Zendaya").map(String::as_str),
+                Some("Chani")
+            );
+        }
+
+        // 2. UTF-16 LE and UTF-16 BE with surrogate pairs (U+1F3AC) across 3-byte reads.
+        let utf16_xml = "<movie><plot>\u{1F3AC} Cinema</plot><director>Agn\u{00E8}s Varda</director><actor><name>Sandrine Bonnaire</name></actor></movie>";
+        let mut utf16_le = vec![0xFF, 0xFE];
+        let mut utf16_be = vec![0xFE, 0xFF];
+        for unit in utf16_xml.encode_utf16() {
+            utf16_le.extend_from_slice(&unit.to_le_bytes());
+            utf16_be.extend_from_slice(&unit.to_be_bytes());
+        }
+        for payload in [&utf16_le, &utf16_be] {
+            let parsed = parse_nfo_credits_strict_reader(TinyChunkReader {
+                data: payload,
+                pos: 0,
+                step: 3,
+            })
+            .expect("chunked UTF-16 NFO with surrogate pair must parse");
+            assert_eq!(parsed.directors, vec!["Agnès Varda"]);
+            assert_eq!(parsed.actors, vec!["Sandrine Bonnaire"]);
+        }
+
+        // 3. Strict rejections: duplicate attribute, bare '&', unknown entity,
+        // invalid XML 1.0 control byte, second root, lone UTF-16 surrogate.
+        let mut lone_surrogate = vec![0xFF, 0xFE];
+        lone_surrogate.extend_from_slice(&0xD83Du16.to_le_bytes());
+        for bad in [
+            &b"<movie a=\"1\" a=\"2\"/>"[..],
+            &b"<movie><plot>Tom & Jerry</plot></movie>"[..],
+            &b"<movie><plot>&bogus;</plot></movie>"[..],
+            &b"<movie><plot>\x00</plot></movie>"[..],
+            &b"<movie/><extra/>"[..],
+            lone_surrogate.as_slice(),
+        ] {
+            assert!(
+                parse_nfo_credits_strict(bad).is_err(),
+                "malformed XML must be rejected"
+            );
+        }
+
+        // 4. Real > 16 MiB NFO sidecar on disk succeeds even under a 1 MiB
+        // thread-local R16 budget, proving true streaming without whole-file buffering.
+        let dir = std::env::temp_dir().join(format!(
+            "nfo-sidecar-streaming-over16m-{}-{}",
+            std::process::id(),
+            now_ns()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let large_media = dir.join("Epic_Over_16MiB.mkv");
+        std::fs::write(&large_media, b"media").unwrap();
+        let large_nfo = large_media.with_extension("nfo");
+        {
+            let mut w = BufWriter::new(File::create(&large_nfo).unwrap());
+            w.write_all(
+                b"<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<movie>\n<title>Epic</title>\n<plot>",
+            )
+            .unwrap();
+            let filler = vec![b'A'; 64 * 1024];
+            for _ in 0..272 {
+                w.write_all(&filler).unwrap();
+            }
+            w.write_all(
+                b"</plot>\n<director>Denis Villeneuve</director>\n<actor><name>Timoth&#xE9;e Chalamet</name><role>Paul Atreides</role></actor>\n</movie>\n",
+            )
+            .unwrap();
+            w.flush().unwrap();
+        }
+        let nfo_len = std::fs::metadata(&large_nfo).unwrap().len();
+        assert!(
+            nfo_len > 16 * 1024 * 1024,
+            "test fixture must exceed 16 MiB, got {nfo_len} bytes"
+        );
+
+        {
+            let _tight_budget =
+                crate::memory_budget::enter_local_config(crate::memory_budget::BudgetConfig {
+                    mode: crate::memory_budget::ResourceMode::Standard,
+                    ceiling: crate::memory_budget::Ceiling::Bytes(1024 * 1024),
+                    reserve: None,
+                });
+            let (found_path, credits) = read_nfo_credits_sidecar(&large_media, false)
+                .expect("streaming >16 MiB NFO must succeed under 1 MiB budget")
+                .expect("sidecar must be present");
+            assert_eq!(found_path, large_nfo);
+            assert_eq!(credits.directors, vec!["Denis Villeneuve"]);
+            assert_eq!(credits.actors, vec!["Timothée Chalamet"]);
+            assert_eq!(
+                credits
+                    .actor_roles
+                    .get("Timothée Chalamet")
+                    .map(String::as_str),
+                Some("Paul Atreides")
+            );
+        }
+
+        // 5. Malformed > 16 MiB NFO (unclosed tag at tail) still fails cleanly.
+        let bad_large_media = dir.join("Broken_Over_16MiB.mkv");
+        std::fs::write(&bad_large_media, b"media").unwrap();
+        {
+            let mut w =
+                BufWriter::new(File::create(bad_large_media.with_extension("nfo")).unwrap());
+            w.write_all(b"<movie><actor><name>Before Error</name></actor><plot>")
+                .unwrap();
+            let filler = vec![b'B'; 64 * 1024];
+            for _ in 0..272 {
+                w.write_all(&filler).unwrap();
+            }
+            w.write_all(b"</plot><unclosed></movie>").unwrap();
+            w.flush().unwrap();
+        }
+        let bad_err = read_nfo_credits_sidecar(&bad_large_media, false).unwrap_err();
+        assert_eq!(bad_err.path, bad_large_media.display().to_string());
+        assert!(bad_err.error.contains("does not close"));
+
+        // 6. Retained-credit R16 memory accounting: a file whose retained actor
+        // credits exceed a tiny Standard budget returns a scoped error, while
+        // YOLO mode lifts the software cap and parses the exact same file.
+        let credit_heavy = dir.join("CreditHeavy.mkv");
+        std::fs::write(&credit_heavy, b"media").unwrap();
+        {
+            let mut w = BufWriter::new(File::create(credit_heavy.with_extension("nfo")).unwrap());
+            w.write_all(b"<movie>").unwrap();
+            for i in 0..2000 {
+                writeln!(
+                    w,
+                    "<actor><name>Actor Number {i:05} Extended Name</name></actor>"
+                )
+                .unwrap();
+            }
+            w.write_all(b"</movie>").unwrap();
+            w.flush().unwrap();
+        }
+        {
+            let _tiny_standard =
+                crate::memory_budget::enter_local_config(crate::memory_budget::BudgetConfig {
+                    mode: crate::memory_budget::ResourceMode::Standard,
+                    ceiling: crate::memory_budget::Ceiling::Bytes(16 * 1024),
+                    reserve: None,
+                });
+            let budget_err = read_nfo_credits_sidecar(&credit_heavy, false).unwrap_err();
+            assert!(
+                budget_err.error.contains("memory budget"),
+                "expected R16 memory budget refusal, got: {}",
+                budget_err.error
+            );
+        }
+        {
+            let _yolo =
+                crate::memory_budget::enter_local_config(crate::memory_budget::BudgetConfig {
+                    mode: crate::memory_budget::ResourceMode::Yolo,
+                    ceiling: crate::memory_budget::Ceiling::Bytes(16 * 1024),
+                    reserve: None,
+                });
+            let (_, credits) = read_nfo_credits_sidecar(&credit_heavy, false)
+                .expect("YOLO mode must lift software budget caps")
+                .expect("sidecar present");
+            assert_eq!(credits.actors.len(), 2000);
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parse_nfo_credits_strict_reader_enforces_xml_1_0_name_rules() {
+        struct TinyChunkReader<'a> {
+            data: &'a [u8],
+            pos: usize,
+            step: usize,
+        }
+        impl<'a> Read for TinyChunkReader<'a> {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                if self.pos >= self.data.len() {
+                    return Ok(0);
+                }
+                let n = buf.len().min(self.step).min(self.data.len() - self.pos);
+                buf[..n].copy_from_slice(&self.data[self.pos..self.pos + n]);
+                self.pos += n;
+                Ok(n)
+            }
+        }
+
+        // Exact audit defect case: U+200B is not a valid XML 1.0 NameStartChar or NameChar.
+        let zwsp_start = "<movie><\u{200B}actor><name>Ghost Person</name></\u{200B}actor></movie>";
+        for step in [1usize, 3, zwsp_start.len()] {
+            let err = parse_nfo_credits_strict_reader(TinyChunkReader {
+                data: zwsp_start.as_bytes(),
+                pos: 0,
+                step,
+            })
+            .expect_err("U+200B name-start must be rejected");
+            assert!(
+                err.contains("Invalid XML name"),
+                "expected Invalid XML name, got: {err}"
+            );
+        }
+
+        // UTF-16LE and UTF-16BE encoding of the same malformed name must also fail.
+        let mut zwsp_utf16_le = vec![0xFF, 0xFE];
+        let mut zwsp_utf16_be = vec![0xFE, 0xFF];
+        for unit in zwsp_start.encode_utf16() {
+            zwsp_utf16_le.extend_from_slice(&unit.to_le_bytes());
+            zwsp_utf16_be.extend_from_slice(&unit.to_be_bytes());
+        }
+        assert!(parse_nfo_credits_strict(&zwsp_utf16_le).is_err());
+        assert!(parse_nfo_credits_strict(&zwsp_utf16_be).is_err());
+
+        // Malformed XML 1.0 NameStartChar and NameChar boundaries across elements,
+        // attributes, closing tags, and processing instruction targets.
+        let invalid_cases = [
+            // Invalid NameStartChar: NameChar-only code points and excluded Unicode gaps.
+            "<movie><\u{00B7}tag/></movie>",
+            "<movie><\u{0300}tag/></movie>",
+            "<movie><\u{0301}tag/></movie>",
+            "<movie><\u{203F}tag/></movie>",
+            "<movie><\u{00A0}tag/></movie>",
+            "<movie><\u{00D7}tag/></movie>",
+            "<movie><\u{00F7}tag/></movie>",
+            "<movie><\u{037E}tag/></movie>",
+            "<movie><\u{2605}tag/></movie>",
+            "<movie><\u{3000}tag/></movie>",
+            "<movie><\u{FDD0}tag/></movie>",
+            "<movie><\u{F0000}tag/></movie>",
+            "<movie><0tag/></movie>",
+            "<movie><-tag/></movie>",
+            "<movie><.tag/></movie>",
+            // Invalid NameChar in continuation position.
+            "<movie><actor\u{200B}><name>Ghost</name></actor\u{200B}></movie>",
+            "<movie><actor\u{00D7}/></movie>",
+            "<movie><actor\u{3000}/></movie>",
+            "<movie><actor\u{F0000}/></movie>",
+            // Invalid attribute names and missing whitespace between attributes.
+            "<movie><actor \u{200B}name=\"Ghost\"/></movie>",
+            "<movie><actor name\u{200B}=\"Ghost\"/></movie>",
+            "<movie><actor a=\"1\"b=\"2\"/></movie>",
+            // Invalid closing tag names.
+            "<movie><actor></\u{200B}actor></movie>",
+            "<movie><actor></actor\u{200B}></movie>",
+            // Invalid processing instruction targets.
+            "<?\u{200B}pi data?><movie/>",
+            "<?pi\u{200B} data?><movie/>",
+            "<??><movie/>",
+            // Invalid uppercase hex prefix in XML 1.0 CharRef.
+            "<movie><director>&#X41;</director></movie>",
+        ];
+        for bad in invalid_cases {
+            assert!(
+                parse_nfo_credits_strict(bad.as_bytes()).is_err(),
+                "expected XML 1.0 name/syntax rejection for: {bad:?}"
+            );
+        }
+
+        // Valid XML 1.0 NameStartChar and NameChar boundaries must be accepted,
+        // including across 1-byte chunk boundaries, while extracting credits.
+        let valid_unicode = concat!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>",
+            "<movie>",
+            "<\u{00C0}\u{00D6}\u{00D8}\u{00F6}\u{00F8}\u{02FF}/>",
+            "<\u{0370}\u{037D}\u{037F}\u{1FFF}\u{200C}\u{200D}/>",
+            "<\u{2070}\u{218F}\u{2C00}\u{2FEF}\u{3001}\u{D7FF}/>",
+            "<\u{F900}\u{FDCF}\u{FDF0}\u{FFFD}\u{10000}\u{EFFFF}/>",
+            "<e\u{0301}-\u{00B7}.\u{0300}\u{036F}\u{203F}\u{2040}09 attr_\u{00E9}=\"ok\"/>",
+            "<director>C\u{00E9}line Sciamma</director>",
+            "<actor><name>No\u{00E9}mie Merlant</name></actor>",
+            "</movie>"
+        );
+        for step in [1usize, 3, valid_unicode.len()] {
+            let credits = parse_nfo_credits_strict_reader(TinyChunkReader {
+                data: valid_unicode.as_bytes(),
+                pos: 0,
+                step,
+            })
+            .expect("valid XML 1.0 Unicode names must parse");
+            assert_eq!(credits.directors, vec!["Céline Sciamma"]);
+            assert_eq!(credits.actors, vec!["Noémie Merlant"]);
+        }
+
+        // Sidecar reader returns a scoped NfoSidecarError for malformed names.
+        let dir = std::env::temp_dir().join(format!(
+            "nfo-xml-name-rules-{}-{}",
+            std::process::id(),
+            now_ns()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let bad_media = dir.join("Ghost.mkv");
+        std::fs::write(&bad_media, b"media").unwrap();
+        std::fs::write(bad_media.with_extension("nfo"), zwsp_start).unwrap();
+        let err = read_nfo_credits_sidecar(&bad_media, false)
+            .expect_err("malformed XML name sidecar must return scoped NfoSidecarError");
+        assert_eq!(err.path, bad_media.display().to_string());
+        assert_eq!(
+            err.nfo_path,
+            bad_media.with_extension("nfo").display().to_string()
+        );
+        assert!(err.error.contains("Invalid XML name"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
