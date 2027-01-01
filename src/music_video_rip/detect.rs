@@ -25,6 +25,7 @@ use std::collections::{BTreeMap, VecDeque};
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
+use std::sync::atomic::AtomicBool;
 
 use serde::{Deserialize, Serialize};
 
@@ -1224,10 +1225,61 @@ fn analyse_sound(
         InputFormat::Flac => analyse_sound_flac_stream(path, settings, policy),
         InputFormat::Mp3 => analyse_sound_mp3_stream(path, settings, policy),
         InputFormat::Ogg => analyse_sound_ogg_stream(path, settings, policy),
-        // The in-house SOL decoder has no streaming analysis surface; the
-        // analysis reports honestly empty rather than guessing.
-        InputFormat::Sol => Ok(empty()),
+        InputFormat::Sol => analyse_sound_sol(path, settings, policy),
     }
+}
+
+/// Analyze the sound track of a SOL file with the in-house decoder.
+///
+/// The decoder produces the whole track, so the working set is bounded by
+/// the declared payload size and the samples reach the analyzer in fixed
+/// chunks instead of one buffer holding the whole track.
+fn analyse_sound_sol(
+    path: &Path,
+    settings: &DetectSettings,
+    policy: &BudgetPolicy,
+) -> R<SoundAnalysis> {
+    let empty = || SoundAnalysis {
+        level_hop_ms: settings.level_hop_ms.max(1),
+        spectral_hop_ms: settings.frame_hop_ms.max(1),
+        ..SoundAnalysis::default()
+    };
+    let endianness = crate::sol_audio::PcmEndianness::LittleEndian;
+    let header = crate::sol_audio::probe_file(path, endianness)?;
+    // Decoded DPCM payloads expand to four bytes per payload byte.
+    let work_bytes = header
+        .data_size
+        .saturating_mul(4)
+        .saturating_add(1 << 20);
+    let _lease = super::acquire_budget(policy, "detect_audio_sol", work_bytes)?;
+    let track = crate::sol_audio::decode_file(
+        path,
+        endianness,
+        1,
+        64 * 1024,
+        &AtomicBool::new(false),
+    )?;
+    if track.samples.is_empty() {
+        return Ok(empty());
+    }
+    let mut analyzer = SoundStreamAnalyzer::try_new(
+        track.sample_rate(),
+        usize::from(track.channels()),
+        settings,
+        policy,
+    )?;
+    let mut pcm = Vec::with_capacity(16_384);
+    for sample in &track.samples {
+        pcm.push(f32::from(*sample) / 32768.0);
+        if pcm.len() == pcm.capacity() {
+            analyzer.push_interleaved(&pcm)?;
+            pcm.clear();
+        }
+    }
+    if !pcm.is_empty() {
+        analyzer.push_interleaved(&pcm)?;
+    }
+    analyzer.finish()
 }
 
 /// Stream audio from an MP4 container sample by sample.
@@ -3477,5 +3529,45 @@ mod tests {
         assert!(partial.step_best.is_empty());
         assert!(partial.bins.is_empty());
         assert_eq!(partial.total_changes, 1);
+    }
+
+    #[test]
+    fn a_sol_recording_is_analyzed_with_the_in_house_decoder() {
+        let policy = crate::memory_budget::shared_system_policy();
+        let dir = std::env::temp_dir().join(format!("dl_mvr_sol_sound_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("track.sol");
+
+        // One second of a 440 Hz tone, one second of silence and one more
+        // second of tone, as unsigned 8-bit PCM under the modern header.
+        let rate = 8_000u32;
+        let tone: Vec<u8> = (0..rate as usize)
+            .map(|i| {
+                let value = (2.0 * std::f32::consts::PI * 440.0 * i as f32 / rate as f32).sin();
+                (value * 100.0 + 128.0).round().clamp(0.0, 255.0) as u8
+            })
+            .collect();
+        let mut payload = tone.clone();
+        payload.extend(std::iter::repeat_n(128u8, rate as usize));
+        payload.extend(tone);
+        let mut bytes = vec![0x8Du8, 11u8];
+        bytes.extend_from_slice(b"SOL\0");
+        bytes.extend_from_slice(&(rate as u16).to_le_bytes());
+        bytes.push(0x00);
+        bytes.extend_from_slice(&(payload.len() as u16).to_le_bytes());
+        bytes.extend_from_slice(&payload);
+        std::fs::write(&path, &bytes).unwrap();
+
+        let sound = analyse_sound(&path, &settings(), &policy)
+            .expect("a SOL recording is analyzed with the in-house decoder");
+        assert!(sound.available, "the decoded SOL track is analyzed");
+        assert_eq!(sound.duration_ms, 3_000);
+        assert!(
+            sound.silence_runs.iter().any(|&(_, duration)| duration >= 400),
+            "the silent second of the SOL track is found: {:?}",
+            sound.silence_runs
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -19764,6 +19764,12 @@ impl App {
                 let yolo = self.operation.remap_defaults["yolo"] == true;
                 self.operation.bool_defaults.insert("yolo".into(), yolo);
             }
+            if value == "sol_audio_import" {
+                let low_pass = self.operation.remap_defaults["low_pass_filter"] == true;
+                self.operation
+                    .bool_defaults
+                    .insert("low_pass_filter".into(), low_pass);
+            }
             if value == "audio_stereo_widening" {
                 self.operation.bool_defaults.insert("hardware".into(), true);
             }
@@ -25318,6 +25324,8 @@ impl App {
                     format!("Replace existing file   ·   {}", if enabled { "On" } else { "Off" })
                 } else if self.operation.kind == "sol_audio_import" && key == "overwrite" {
                     format!("Replace existing file   ·   {}", if enabled { "On" } else { "Off" })
+                } else if self.operation.kind == "sol_audio_import" && key == "low_pass_filter" {
+                    format!("Low-pass filter   ·   {}", if enabled { "On" } else { "Off" })
                 } else if self.operation.kind == "silence_splitting" && key == "overwrite" {
                     format!("Replace files   ·   {}", if enabled { "On" } else { "Off" })
                 } else if self.operation.kind == "generation_loss_detection" {

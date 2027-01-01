@@ -55,8 +55,8 @@ pub enum Container {
     Wave,
     /// Free Lossless Audio Codec container.
     Flac,
-    /// Sierra SOL audio.
-    SierraSol,
+    /// SOL audio.
+    Sol,
     /// A raw elementary video or audio stream.
     Elementary,
     /// Not a container this survey recognizes.
@@ -77,7 +77,7 @@ impl Container {
             Self::Ogg => "ogg",
             Self::Wave => "wave",
             Self::Flac => "flac",
-            Self::SierraSol => "sierra-sol",
+            Self::Sol => "sol",
             Self::Elementary => "elementary",
             Self::Unknown => "unknown",
         }
@@ -163,8 +163,8 @@ pub enum AudioCodec {
     Dts,
     Flac,
     Wma,
-    /// Sierra SOL audio.
-    SierraSol,
+    /// SOL audio.
+    Sol,
     #[default]
     Unknown,
 }
@@ -183,7 +183,7 @@ impl AudioCodec {
             Self::Dts => "dts",
             Self::Flac => "flac",
             Self::Wma => "wma",
-            Self::SierraSol => "sierra-sol",
+            Self::Sol => "sol",
             Self::Unknown => "unknown",
         }
     }
@@ -357,7 +357,7 @@ pub fn detect_container(head: &[u8]) -> Container {
         return Container::Ogg;
     }
     if disc_library::sol_audio::is_sol_head(head) {
-        return Container::SierraSol;
+        return Container::Sol;
     }
     if head.len() >= 4 && &head[..4] == [0x00, 0x00, 0x01, 0xB3] {
         return Container::Elementary;
@@ -401,7 +401,7 @@ pub fn probe(path: &Path) -> R<MediaInfo> {
         Container::Ogg => probe_ogg(&head),
         Container::Wave => probe_wave(&head),
         Container::Flac => probe_flac(&head),
-        Container::SierraSol => probe_sol(&head, size),
+        Container::Sol => probe_sol(&head, size),
         Container::Elementary => probe_elementary(path, &head, size),
         Container::Unknown => {
             let mut found = probe_elementary(path, &head, size);
@@ -1567,11 +1567,11 @@ fn probe_wave(head: &[u8]) -> MediaInfo {
     info
 }
 
-/// Report the geometry a Sierra SOL header states. A malformed or truncated
+/// Report the geometry a SOL header states. A malformed or truncated
 /// header leaves the survey without an audio track rather than failing.
 fn probe_sol(head: &[u8], size: u64) -> MediaInfo {
     let mut info = MediaInfo {
-        container: Container::SierraSol,
+        container: Container::Sol,
         ..MediaInfo::default()
     };
     let header = match disc_library::sol_audio::probe(
@@ -1583,7 +1583,7 @@ fn probe_sol(head: &[u8], size: u64) -> MediaInfo {
         Err(_) => return info,
     };
     info.audio = Some(AudioTrack {
-        codec: AudioCodec::SierraSol,
+        codec: AudioCodec::Sol,
         sample_rate: Some(header.sample_rate),
         channels: Some(u32::from(header.channels)),
     });

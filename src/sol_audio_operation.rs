@@ -1,10 +1,12 @@
-//! In-house streaming import and decoding of Sierra SOL (.sol) audio.
+//! In-house streaming import and decoding of SOL (.sol) audio.
 //!
 //! This operation wraps the library [`disc_library::sol_audio`] module: the
 //! `analyze` action parses and reports a source header, while `import`
 //! decodes the payload and publishes a .wav, .flac or .m4a copy through a
 //! hidden staging file. Neither the source nor an existing output is
-//! overwritten unless the caller asks for the replacement.
+//! overwritten unless the caller asks for the replacement. The
+//! `low_pass_filter` setting applies the format reference's low-pass filter
+//! to the decoded samples; it is off unless the caller asks for it.
 use crate::file_convert::{self, AudioTags};
 use crate::memory_budget::{self, BudgetLease};
 use disc_library::sol_audio::{self, PcmEndianness};
@@ -21,7 +23,7 @@ fn io(e: std::io::Error) -> String {
 
 fn check(cancel: &AtomicBool) -> R<()> {
     if cancel.load(Ordering::Acquire) {
-        Err("Sierra SOL import cancelled".into())
+        Err("SOL import cancelled".into())
     } else {
         Ok(())
     }
@@ -86,7 +88,7 @@ impl Stage {
         let file = File::options().write(true).open(&self.0).map_err(io)?;
         let bytes = file.metadata().map_err(io)?.len();
         if bytes == 0 {
-            return Err("Empty Sierra SOL output".into());
+            return Err("Empty SOL output".into());
         }
         file.sync_all().map_err(io)?;
         drop(file);
@@ -121,7 +123,8 @@ pub fn schema() -> Value {
             "pcm_endianness":{"type":"string","enum":["little_endian","little","le","big_endian","big","be"]},
             "workers":count,
             "bitrate_kbps":{"type":"integer","minimum":0,"maximum":u32::MAX},
-            "overwrite":{"type":"boolean"}
+            "overwrite":{"type":"boolean"},
+            "low_pass_filter":{"type":"boolean"}
         }
     })
 }
@@ -129,7 +132,7 @@ pub fn schema() -> Value {
 fn parse_controls(x: &Value) -> R<()> {
     match x["action"].as_str().unwrap_or("analyze") {
         "analyze" | "import" => (),
-        _ => return Err("Unknown Sierra SOL import action".into()),
+        _ => return Err("Unknown SOL import action".into()),
     }
     if let Some(value) = x["pcm_endianness"].as_str() {
         PcmEndianness::from_option(value)?;
@@ -147,7 +150,7 @@ pub fn validate_defaults(values: &Map<String, Value>) -> R<()> {
     let defaults = crate::settings_registry::OPERATIONS
         .iter()
         .find(|op| op.0 == name)
-        .ok_or("Missing Sierra SOL import settings")?
+        .ok_or("Missing SOL import settings")?
         .2;
     let mut merged: Value = serde_json::from_str(defaults).map_err(|e| e.to_string())?;
     for (k, v) in values {
@@ -195,6 +198,7 @@ pub(crate) fn operation(input: &Value, stop: Option<&AtomicBool>) -> R<Value> {
         workers
     };
     let replace = input["overwrite"].as_bool().unwrap_or(false);
+    let low_pass_filter = input["low_pass_filter"].as_bool().unwrap_or(false);
     let bitrate =
         u32::try_from(input["bitrate_kbps"].as_u64().unwrap_or(0)).map_err(|_| "Invalid bitrate_kbps")?;
     let action = input["action"].as_str().unwrap_or("analyze");
@@ -212,7 +216,7 @@ pub(crate) fn operation(input: &Value, stop: Option<&AtomicBool>) -> R<Value> {
         }
         "analyze" => None,
         "import" => Some(path(input, "output")?),
-        _ => return Err("Unknown Sierra SOL import action".into()),
+        _ => return Err("Unknown SOL import action".into()),
     };
     let header = sol_audio::probe_file(source, endianness)?;
     let mut result = json!({
@@ -231,6 +235,7 @@ pub(crate) fn operation(input: &Value, stop: Option<&AtomicBool>) -> R<Value> {
         "frames": header.frames(),
         "duration_ms": header.duration_ms(),
         "pcm_endianness": endianness.label(),
+        "low_pass_filter": low_pass_filter,
         "workers": workers,
     });
     if action == "analyze" {
@@ -241,13 +246,19 @@ pub(crate) fn operation(input: &Value, stop: Option<&AtomicBool>) -> R<Value> {
     validate_destination(source, output, replace)?;
     // Decoded 8-bit DPCM payloads expand to four bytes per payload byte.
     let _lease = BudgetLease::reserve(
-        "sierra sol import",
+        "sol audio import",
         header.data_size.saturating_mul(4).saturating_add(1 << 20),
         memory_budget::effective_config().mode.is_yolo(),
     )?;
-    let track =
+    let mut track =
         sol_audio::decode_file(source, endianness, workers, limits.io_chunk_bytes, cancel)?;
     check(cancel)?;
+    if low_pass_filter {
+        // The reference filter averages each sample with the one two
+        // positions later. The samples are interleaved, so two positions
+        // apart is the same channel of the next frame.
+        sol_audio::apply_low_pass_filter(&mut track.samples);
+    }
     let pcm: Vec<i32> = track.samples.iter().map(|&s| i32::from(s)).collect();
     let mut tags = AudioTags::default();
     tags.title = source

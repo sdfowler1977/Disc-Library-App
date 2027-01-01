@@ -1,32 +1,27 @@
-//! Sierra SOL (.sol) audio: parsing and decoding of Sierra On-Line game audio.
+//! SOL (.sol) game audio: parsing and decoding of the SOL audio container.
 //!
-//! # Format references
+//! # Layout and codings
 //!
-//! - "Sierra Audio" — <https://wiki.multimedia.cx/index.php/Sierra_Audio>
-//! - "Sierra DPCM" — <https://wiki.multimedia.cx/index.php/Sierra_DPCM>
-//!
-//! Both pages carry Valery V. Anisimovsky's format write-up (originally on
-//! wotsit.org). Every constant, flag bit and algorithm below traces to one
-//! of those two pages:
+//! Every constant, flag bit and algorithm below traces to the published
+//! write-ups listed under [Research references](#research-references).
 //!
 //! - The header carries a version byte, a shift byte, the `"SOL\0"` marker at
 //!   offsets 2..6, a little-endian sample rate at 6..8, flag bits at 8 and a
 //!   payload size at 9. Two layouts are documented: the 13-byte classic
-//!   `AUDHeader` (little-endian 32-bit `dwDataSize` at 9, audio data at
-//!   `bShift + 2`) and the 11-byte modern SOL header (16-bit size at 9, data
-//!   at 11). The classic reading is only adopted when its 32-bit size fits
-//!   the file and nearly fills it (within two trailing bytes), which every
-//!   reference sample satisfies; otherwise the modern layout wins.
+//!   header (little-endian 32-bit size at 9, audio data at `bShift + 2`) and
+//!   the 11-byte modern header (16-bit size at 9, data at 11). The reading
+//!   that accounts for the file is adopted; a file whose length neither
+//!   reading explains is reported as truncated rather than decoded.
 //! - Flag bits: `0x01` DPCM compression, `0x04` stereo, `0x10` 16-bit.
-//! - The Sierra Audio page's working scheme routes version byte `0x8D` files
+//! - The audio reference's working scheme routes version byte `0x8D` files
 //!   to the old DPCM variant or plain 8-bit unsigned PCM, and routes every
 //!   other version byte through the 16-bit DPCM / new DPCM / 16-bit PCM /
 //!   8-bit PCM combinations. This module implements exactly that routing;
-//!   the AUDHeader bit meanings (compressed / 16-bit / signed / stereo)
-//!   agree with it.
-//! - The old and new 8-bit DPCM delta tables (Sierra DPCM page) are
+//!   the classic header's bit meanings (compressed / 16-bit / signed /
+//!   stereo) agree with it.
+//! - The old and new 8-bit DPCM delta tables (the DPCM reference) are
 //!   algebraically identical to the sign-magnitude `SOLTable3bit` scheme on
-//!   the Sierra Audio page: `DPCM_OLD[nib]` equals `+T3[nib]` below 8 and
+//!   the audio reference: `DPCM_OLD[nib]` equals `+T3[nib]` below 8 and
 //!   `-T3[0xF - nib]` at 8 and above (the "old" `INDEX4`), and `DPCM_NEW`
 //!   equals `-T3[nib & 7]` at 8 and above (the "new" `INDEX4`). The unit
 //!   tests verify that equivalence against the reference formulation.
@@ -41,11 +36,20 @@
 //!   are stored in little-endian format").
 //! - 8-bit unsigned samples convert into the repository's signed 16-bit PCM
 //!   domain exactly: `(sample - 128) * 256`.
+//! - The audio reference documents a low-pass filter that averages every
+//!   sample with the one two positions later, `FilteredSound[i] =
+//!   (Sound[i] + Sound[i+2]) / 2`. It is offered as the optional
+//!   [`apply_low_pass_filter`] step and is off by default.
 //!
 //! PCM payloads decode in frame-aligned chunks across worker threads through
 //! the repository's own [`ConversionSchedule`]; DPCM payloads are a stateful
 //! recurrence and decode on the calling thread with cancellation checks.
 //! Nothing outside this crate is required.
+//!
+//! # Research references
+//!
+//! - Audio container write-up — <https://wiki.multimedia.cx/index.php/Sierra_Audio>
+//! - DPCM coding write-up — <https://wiki.multimedia.cx/index.php/Sierra_DPCM>
 
 use crate::media_pipeline::compute::ConversionSchedule;
 use std::fs::{self, File};
@@ -100,11 +104,11 @@ pub enum SolEncoding {
     PcmS16Le,
     /// Signed 16-bit big-endian PCM.
     PcmS16Be,
-    /// Old-variant 8-bit DPCM (Sierra DPCM page, "Old DPCM").
+    /// Old-variant 8-bit DPCM (the DPCM reference, "Old DPCM").
     Dpcm8Old,
-    /// New-variant 8-bit DPCM (Sierra DPCM page, "New DPCM").
+    /// New-variant 8-bit DPCM (the DPCM reference, "New DPCM").
     Dpcm8New,
-    /// 16-bit SOL ADPCM (Sierra Audio page, `SOLTable7bit`).
+    /// 16-bit SOL ADPCM (the audio reference, `SOLTable7bit`).
     Dpcm16,
 }
 
@@ -160,10 +164,11 @@ impl SolHeaderVersion {
     }
 }
 
-/// A parsed Sierra SOL header.
+/// A parsed SOL header.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SolHeader {
-    /// The version byte at offset 0 (`0x8D` classic-era, `0x0D` per KQ8).
+    /// The version byte at offset 0 (`0x8D` for the classic era, `0x0D` for
+    /// the later one).
     pub version: u8,
     /// Which header layout the consistency check selected.
     pub header_version: SolHeaderVersion,
@@ -232,59 +237,135 @@ pub fn is_sol_head(head: &[u8]) -> bool {
 /// 16-bit PCM reading for files whose flags carry no byte-order marker.
 pub fn probe(head: &[u8], file_len: u64, endianness: PcmEndianness) -> R<SolHeader> {
     if head.len() < 11 {
-        return Err("Sierra SOL file is too short to carry a header".into());
+        return Err("SOL file is too short to carry a header".into());
     }
     if &head[2..6] != b"SOL\0" {
-        return Err("Not a Sierra SOL file: the SOL\\0 marker is missing at offset 2".into());
+        return Err("Not a SOL audio file: the SOL\\0 marker is missing at offset 2".into());
     }
     let version = head[0];
-    let shift = head[1] as usize;
     let sample_rate = u16::from_le_bytes([head[6], head[7]]) as u32;
     let flags = head[8];
     if sample_rate == 0 {
-        return Err("Sierra SOL header declares a zero sample rate".into());
+        return Err("SOL header declares a zero sample rate".into());
     }
     let channels = if flags & 0x04 != 0 { 2 } else { 1 };
-    // The classic AUDHeader reading is adopted only when its 32-bit size
-    // both fits the file and nearly fills it; a modern 11-byte header
-    // otherwise wins. See the module documentation.
+    let layout = select_layout(head, file_len)?;
+    Ok(SolHeader {
+        version,
+        header_version: layout.header_version,
+        flags,
+        sample_rate,
+        channels,
+        data_start: layout.data_start,
+        data_size: layout.data_size,
+        encoding: encoding_for(version, flags, endianness),
+        trailing_bytes: layout.trailing_bytes,
+    })
+}
+
+/// Bytes the classic reading tolerates past its declared payload.
+const CLASSIC_TRAILING_MAX: u64 = 2;
+/// Bytes the modern reading tolerates past its declared payload. The two
+/// layouts differ by two header bytes, so this covers every file the
+/// classic reading accepts.
+const MODERN_TRAILING_MAX: u64 = CLASSIC_TRAILING_MAX + 2;
+
+/// The header reading the consistency rules select.
+struct Layout {
+    header_version: SolHeaderVersion,
+    data_start: usize,
+    data_size: u64,
+    trailing_bytes: usize,
+}
+
+/// Pick the header reading that accounts for the file.
+///
+/// Both documented layouts are tried. The classic 13-byte header reads a
+/// 32-bit size at offset 9 and starts the payload at `bShift + 2`; the
+/// modern 11-byte header reads a 16-bit size at the same offset and starts
+/// the payload at 11. A reading is credible when its declared payload fits
+/// the file and leaves only a short tail behind.
+///
+/// A file that carries trailing bytes past its payload is ambiguous: both
+/// layouts can explain it, because the modern header starts the payload two
+/// bytes earlier than the classic one. The classic reading is adopted only
+/// when it accounts for the file exactly, so that the file length confirms
+/// its 32-bit size field; otherwise the modern reading wins, as it starts
+/// the payload at the end of its own header and discards nothing. A
+/// classic-layout file whose payload begins with two zero bytes and which
+/// carries exactly two trailing bytes is byte-for-byte identical to the
+/// modern layout with the same payload, so it reads as the classic file it
+/// also is.
+///
+/// A file that neither reading explains is truncated, and the import stops
+/// instead of decoding a payload the header does not describe.
+fn select_layout(head: &[u8], file_len: u64) -> R<Layout> {
+    let shift = head[1] as u64;
+    let modern_size = u16::from_le_bytes([head[9], head[10]]) as u64;
+    let modern_start = 11u64;
+    let modern_end = modern_start + modern_size;
+    let modern_trailing = file_len.saturating_sub(modern_end);
+    let modern_credible = modern_end <= file_len && modern_trailing <= MODERN_TRAILING_MAX;
+
     let classic_size = if head.len() >= 13 {
         u32::from_le_bytes([head[9], head[10], head[11], head[12]]) as u64
     } else {
         0
     };
-    let classic = head.len() >= 13
-        && shift + 2 >= 11
-        && classic_size <= file_len.saturating_sub(shift as u64 + 2)
-        && classic_size + shift as u64 + 2 >= file_len.saturating_sub(2);
-    let (data_start, data_size, header_version) = if classic {
-        (
-            shift + 2,
-            classic_size,
+    // The classic header occupies bytes 0..13, so its payload cannot start
+    // before the header ends.
+    let classic_start = shift + 2;
+    let classic_end = classic_start + classic_size;
+    let classic_trailing = file_len.saturating_sub(classic_end);
+    let classic_credible = head.len() >= 13
+        && classic_start >= 13
+        && classic_end <= file_len
+        && classic_trailing <= CLASSIC_TRAILING_MAX;
+
+    let (header_version, data_start, data_size, trailing) = match (
+        classic_credible,
+        modern_credible,
+    ) {
+        (true, false) => (
             SolHeaderVersion::Classic,
-        )
-    } else {
-        (
-            11usize,
-            u16::from_le_bytes([head[9], head[10]]) as u64,
+            classic_start as usize,
+            classic_size,
+            classic_trailing,
+        ),
+        (false, true) => (
             SolHeaderVersion::Modern,
-        )
+            modern_start as usize,
+            modern_size,
+            modern_trailing,
+        ),
+        (true, true) if classic_trailing == 0 => (
+            SolHeaderVersion::Classic,
+            classic_start as usize,
+            classic_size,
+            classic_trailing,
+        ),
+        (true, true) => (
+            SolHeaderVersion::Modern,
+            modern_start as usize,
+            modern_size,
+            modern_trailing,
+        ),
+        (false, false) => {
+            if head.len() >= 13 {
+                return Err(format!(
+                    "Truncated SOL file: the header declares {classic_size} payload bytes at offset {classic_start} (classic layout) or {modern_size} bytes at offset {modern_start} (modern layout), but the file is only {file_len} bytes"
+                ));
+            }
+            return Err(format!(
+                "Truncated SOL file: the header declares {modern_size} payload bytes at offset {modern_start}, but the file is only {file_len} bytes"
+            ));
+        }
     };
-    if data_start as u64 + data_size > file_len {
-        return Err(format!(
-            "Truncated Sierra SOL file: the header declares {data_size} payload bytes at offset {data_start} but the file is only {file_len} bytes"
-        ));
-    }
-    Ok(SolHeader {
-        version,
+    Ok(Layout {
         header_version,
-        flags,
-        sample_rate,
-        channels,
         data_start,
         data_size,
-        encoding: encoding_for(version, flags, endianness),
-        trailing_bytes: (file_len - data_start as u64 - data_size) as usize,
+        trailing_bytes: trailing as usize,
     })
 }
 
@@ -335,18 +416,18 @@ fn encoding_for(version: u8, flags: u8, endianness: PcmEndianness) -> SolEncodin
     SolEncoding::PcmU8
 }
 
-/// Old-variant 8-bit DPCM delta table (Sierra DPCM page, "Old DPCM").
+/// Old-variant 8-bit DPCM delta table (the DPCM reference, "Old DPCM").
 const DPCM_OLD: [i16; 16] = [
     0, 1, 2, 3, 6, 10, 15, 21, -21, -15, -10, -6, -3, -2, -1, 0,
 ];
 
-/// New-variant 8-bit DPCM delta table (Sierra DPCM page, "New DPCM"): the
+/// New-variant 8-bit DPCM delta table (the DPCM reference, "New DPCM"): the
 /// second half of the old table reversed.
 const DPCM_NEW: [i16; 16] = [
     0, 1, 2, 3, 6, 10, 15, 21, 0, -1, -2, -3, -6, -10, -15, -21,
 ];
 
-/// `SOLTable7bit` from the Sierra Audio page, 128 entries.
+/// `SOLTable7bit` from the audio reference, 128 entries.
 const SOL_T7: [i32; 128] = [
     0x0, 0x8, 0x10, 0x20, 0x30, 0x40, 0x50, 0x60, 0x70, 0x80, 0x90, 0xA0, 0xB0, 0xC0, 0xD0,
     0xE0, 0xF0, 0x100, 0x110, 0x120, 0x130, 0x140, 0x150, 0x160, 0x170, 0x180, 0x190, 0x1A0,
@@ -360,7 +441,7 @@ const SOL_T7: [i32; 128] = [
     0xE00, 0xF00, 0x1000, 0x1400, 0x1800, 0x1C00, 0x2000, 0x3000, 0x4000,
 ];
 
-/// A decoded Sierra SOL track: the parsed header plus its PCM samples.
+/// A decoded SOL track: the parsed header plus its PCM samples.
 #[derive(Clone, Debug)]
 pub struct SolTrack {
     /// The header the payload was parsed with.
@@ -405,7 +486,7 @@ pub fn decode_file(
     cancel: &AtomicBool,
 ) -> R<SolTrack> {
     if cancel.load(Ordering::Acquire) {
-        return Err("Sierra SOL import cancelled".into());
+        return Err("SOL import cancelled".into());
     }
     let bytes =
         fs::read(path).map_err(|e| format!("Cannot read {}: {e}", path.display()))?;
@@ -418,22 +499,41 @@ pub fn decode_file(
         decode_payload(&header, data, Some(cancel))
     };
     if cancel.load(Ordering::Acquire) {
-        return Err("Sierra SOL import cancelled".into());
+        return Err("SOL import cancelled".into());
     }
     Ok(SolTrack { header, samples })
+}
+
+/// Apply the documented low-pass filter to decoded samples.
+///
+/// The reference averages every sample with the one two positions later,
+/// `FilteredSound[i] = (Sound[i] + Sound[i+2]) / 2`, and leaves the last two
+/// output positions undefined. Those two samples pass through unchanged
+/// here, so the filtered track keeps the length of the decoded one. The
+/// average of two samples always fits the 16-bit domain, so no clipping is
+/// needed.
+pub fn apply_low_pass_filter(samples: &mut [i16]) {
+    if samples.len() < 3 {
+        return;
+    }
+    let last = samples.len() - 2;
+    for index in 0..last {
+        let sum = i32::from(samples[index]) + i32::from(samples[index + 2]);
+        samples[index] = (sum / 2) as i16;
+    }
 }
 
 /// The declared payload slice, bounds-checked against the buffer.
 fn payload<'a>(header: &SolHeader, bytes: &'a [u8]) -> R<&'a [u8]> {
     let size = usize::try_from(header.data_size)
-        .map_err(|_| "Sierra SOL payload is too large for this address space".to_string())?;
+        .map_err(|_| "SOL payload is too large for this address space".to_string())?;
     let end = header
         .data_start
         .checked_add(size)
-        .ok_or_else(|| "Sierra SOL payload offset overflows".to_string())?;
+        .ok_or_else(|| "SOL payload offset overflows".to_string())?;
     bytes
         .get(header.data_start..end)
-        .ok_or_else(|| "Truncated Sierra SOL payload".to_string())
+        .ok_or_else(|| "Truncated SOL payload".to_string())
 }
 
 /// Decode one whole payload according to the header's coding.
@@ -495,7 +595,7 @@ fn decode_pcm_parallel(
         if cancel.load(Ordering::Acquire) {
             aborted.store(true, Ordering::Release);
             if let Ok(mut slot) = failure.lock() {
-                *slot = Some("Sierra SOL import cancelled".to_string());
+                *slot = Some("SOL import cancelled".to_string());
             }
             return Vec::new();
         }
@@ -531,7 +631,7 @@ fn step_t7(cur: i32, byte: u8) -> i32 {
 
 /// 8-bit DPCM decode. Mono processes the higher nibble first with one state;
 /// stereo carries the left channel in the higher nibble and the right in the
-/// lower one, each with its own state (Sierra Audio page). Output is the
+/// lower one, each with its own state (the audio reference). Output is the
 /// unsigned 8-bit result converted exactly into the signed 16-bit domain.
 fn dpcm8(data: &[u8], table: &[i16; 16], stereo: bool, cancel: Option<&AtomicBool>) -> Vec<i16> {
     let mut out = Vec::with_capacity(data.len() * 2);
@@ -658,13 +758,15 @@ mod tests {
         assert_eq!(h.sample_rate, 22050);
         assert_eq!(h.channels, 1);
 
-        // The classic reading tolerates trailing bytes.
+        // A classic file whose payload is followed by a tail is ambiguous:
+        // the modern reading starts the payload two bytes earlier, so it
+        // wins unless the classic reading accounts for the file exactly.
         let mut bytes = sol_file(0x8D, 11, 22050, 0x00, 64, &[0; 64]);
         bytes.push(0x00);
         let h = probe(&bytes, bytes.len() as u64, PcmEndianness::LittleEndian).expect("probe");
-        assert_eq!(h.header_version, SolHeaderVersion::Classic);
-        assert_eq!(h.data_start, 13);
-        assert_eq!(h.trailing_bytes, 1);
+        assert_eq!(h.header_version, SolHeaderVersion::Modern);
+        assert_eq!(h.data_start, 11);
+        assert_eq!(h.trailing_bytes, 3);
 
         // The modern reading wins when the classic size cannot fill the file.
         let mut bytes = modern_file(0x8D, 11025, 0x01, 100, &[0xFF; 100]);
@@ -680,6 +782,86 @@ mod tests {
         assert_eq!(bytes.len(), 12);
         let h = probe(&bytes, bytes.len() as u64, PcmEndianness::LittleEndian).expect("probe");
         assert_eq!(h.header_version, SolHeaderVersion::Modern);
+    }
+
+    #[test]
+    fn a_modern_file_leading_with_zero_bytes_keeps_its_modern_reading() {
+        // A modern-layout file whose payload begins with two zero bytes
+        // reads its 32-bit size field as the modern size, so both layouts
+        // can explain it. The modern reading wins, because it starts the
+        // payload at the end of its own header and discards nothing.
+        let mut payload = vec![0x00u8, 0x00];
+        payload.extend_from_slice(&[0x11; 62]);
+        for tail in [1u8, 3, 4] {
+            let mut bytes = modern_file(0x0D, 22050, 0x00, payload.len() as u16, &payload);
+            bytes.extend(std::iter::repeat_n(0xEE, tail as usize));
+            let h = probe(&bytes, bytes.len() as u64, PcmEndianness::LittleEndian)
+                .expect("modern layout");
+            assert_eq!(h.header_version, SolHeaderVersion::Modern, "tail {tail}");
+            assert_eq!(h.data_start, 11, "tail {tail}");
+            assert_eq!(h.data_size, 64, "tail {tail}");
+            assert_eq!(h.trailing_bytes, tail as usize, "tail {tail}");
+        }
+        // A tail of exactly two bytes leaves a file that is byte-for-byte
+        // identical to a classic-layout file carrying the same payload, so
+        // the classic reading is adopted: it accounts for the file exactly.
+        let mut bytes = modern_file(0x0D, 22050, 0x00, payload.len() as u16, &payload);
+        bytes.extend_from_slice(&[0xEE, 0xEE]);
+        let h = probe(&bytes, bytes.len() as u64, PcmEndianness::LittleEndian).expect("classic");
+        assert_eq!(h.header_version, SolHeaderVersion::Classic);
+        assert_eq!(h.data_start, 13);
+        assert_eq!(h.trailing_bytes, 0);
+
+        // The same file without a tail is modern as well.
+        let bytes = modern_file(0x0D, 22050, 0x00, payload.len() as u16, &payload);
+        let h = probe(&bytes, bytes.len() as u64, PcmEndianness::LittleEndian).expect("modern");
+        assert_eq!(h.header_version, SolHeaderVersion::Modern);
+        assert_eq!(h.trailing_bytes, 0);
+    }
+
+    #[test]
+    fn a_truncated_classic_file_is_refused_instead_of_read_as_modern() {
+        // A classic file cut in half no longer fits its 32-bit size, and
+        // the modern reading leaves most of the file unexplained, so the
+        // header describes no payload the file carries.
+        let payload = vec![0x33u8; 4096];
+        let bytes = sol_file(0x8D, 11, 22050, 0x01, payload.len() as u64, &payload);
+        let mut truncated = bytes[..bytes.len() - 2048].to_vec();
+        truncated.truncate(truncated.len() - 16);
+        let err = probe(&truncated, truncated.len() as u64, PcmEndianness::LittleEndian)
+            .expect_err("truncated");
+        assert!(err.contains("Truncated"), "{err}");
+        assert!(err.contains("4096"), "{err}");
+    }
+
+    #[test]
+    fn a_file_neither_layout_explains_is_refused() {
+        // The header declares a 16-bit payload the file does not carry.
+        let bytes = modern_file(0x0D, 22050, 0x00, 400, &[0x00; 100]);
+        let err = probe(&bytes, bytes.len() as u64, PcmEndianness::LittleEndian)
+            .expect_err("truncated");
+        assert!(err.contains("Truncated"), "{err}");
+        assert!(err.contains("400"), "{err}");
+    }
+
+    #[test]
+    fn the_low_pass_filter_averages_each_sample_with_the_one_two_later() {
+        let mut samples: Vec<i16> = (0..8i16).map(|i| i * 1000).collect();
+        apply_low_pass_filter(&mut samples);
+        // FilteredSound[i] = (Sound[i] + Sound[i+2]) / 2, with the last two
+        // positions left as they were.
+        assert_eq!(samples, vec![1000, 2000, 3000, 4000, 5000, 6000, 6000, 7000]);
+
+        // A negative sum truncates toward zero, like the reference's
+        // integer division.
+        let mut samples = vec![-3i16, 0, -4, 0];
+        apply_low_pass_filter(&mut samples);
+        assert_eq!(samples, vec![-3, 0, -4, 0]);
+
+        // Short tracks pass through untouched.
+        let mut samples = vec![7i16, 9];
+        apply_low_pass_filter(&mut samples);
+        assert_eq!(samples, vec![7, 9]);
     }
 
     #[test]
@@ -983,12 +1165,11 @@ mod tests {
         assert_ne!(big.samples, track.samples);
     }
 
-    // Regression fragments taken from real Sierra samples: a King's Quest 6
-    // old-DPCM fragment, an 8-bit PCM fragment, and the opening of a 16-bit
-    // stereo ADPCM track.
+    // Regression fragments taken from real samples: an old-DPCM fragment,
+    // an 8-bit PCM fragment, and the opening of a 16-bit stereo ADPCM track.
 
     #[test]
-    fn kq6_old_dpcm_fragment_matches_the_reference_decoder() {
+    fn old_dpcm_fragment_matches_the_reference_decoder() {
                 const FRAGMENT: [u8; 128] = [
             0xee, 0xfe, 0xf1, 0xf1, 0xff, 0xff, 0xef, 0xff, 0xff, 0x1f, 0xff, 0xff, 0xf1, 0xff, 0xff, 0xff,
             0xff, 0xff, 0x1f, 0x1f, 0xff, 0xff, 0x1f, 0xff, 0x1f, 0xff, 0xff, 0xff, 0x1f, 0xfe, 0xff, 0xfe,

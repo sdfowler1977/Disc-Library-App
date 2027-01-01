@@ -7190,8 +7190,8 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
     ),
     (
         "sol_audio_import",
-        "In-house import of Sierra SOL (.sol) audio. Analyze a source header or import to a .wav, .flac or .m4a copy. Both header versions and the 8-bit and 16-bit PCM and DPCM encodings are detected. pcm_endianness selects the 16-bit byte order. bitrate_kbps sets the M4A bitrate, zero keeps 256. Workers 0 selects all available cores.",
-        r#"{"pcm_endianness":"little_endian","workers":0,"bitrate_kbps":0}"#,
+        "In-house import of SOL (.sol) audio. Analyze a source header or import to a .wav, .flac or .m4a copy. Both header versions and the 8-bit and 16-bit PCM and DPCM encodings are detected. pcm_endianness selects the 16-bit byte order. bitrate_kbps sets the M4A bitrate, zero keeps 256. low_pass_filter applies the format reference's low-pass filter to the decoded samples and is off by default. Workers 0 selects all available cores.",
+        r#"{"pcm_endianness":"little_endian","workers":0,"bitrate_kbps":0,"low_pass_filter":false}"#,
     ),
     (
         "ad_breaks",

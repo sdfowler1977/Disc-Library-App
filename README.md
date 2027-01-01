@@ -208,16 +208,16 @@ single-track Matroska audio, use a .wav destination for decoded float audio.
 The source stays in place. Replacing files requires `"overwrite":true` or
 **Replace files** on that export. Cancel discards the staged set.
 
-## Sierra SOL import
+## SOL audio import
 
-In **Operations → Sierra SOL import**, select a Sierra SOL (.sol) audio file and choose **Analyze file** to review its header, or **Import track** to save a decoded .wav, .flac or .m4a copy. Both header versions and the unsigned 8-bit, signed 16-bit and 8-bit and 16-bit DPCM codings are detected from the header. The source stays in place and an existing destination is never replaced unless the run asks for the replacement.
+In **Operations → SOL audio import**, select a SOL (.sol) audio file and choose **Analyze file** to review its header, or **Import track** to save a decoded .wav, .flac or .m4a copy. Both header versions and the unsigned 8-bit, signed 16-bit and 8-bit and 16-bit DPCM codings are detected from the header. The source stays in place and an existing destination is never replaced unless the run asks for the replacement.
 
 ```sh
 disc-library --sol_audio_import '{"source":"track.sol"}'
 disc-library --sol_audio_import '{"source":"track.sol","action":"import","output":"track.wav"}'
 ```
 
-The served `sol_audio_import` tool takes the same fields plus `action`. Set defaults with `--settings-set 'sol_audio_import={"pcm_endianness":"big_endian"}'` or in Settings. Zero workers selects all available CPU cores; a positive count requests that exact number of workers. The `pcm_endianness` choice sets the byte order of the 16-bit PCM reading, which the format references do not mark. See **[Sierra SOL import](docs/sol-audio-import.md)** for the header layouts, the coding table and the format references.
+The served `sol_audio_import` tool takes the same fields plus `action`. Set defaults with `--settings-set 'sol_audio_import={"pcm_endianness":"big_endian"}'` or in Settings. Zero workers selects all available CPU cores; a positive count requests that exact number of workers. The `pcm_endianness` choice sets the byte order of the 16-bit PCM reading, which the format references do not mark. The `low_pass_filter` choice applies the format reference's low-pass filter to the decoded samples and is off by default. See **[SOL audio import](docs/sol-audio-import.md)** for the header layouts, the coding table and the research references.
 
 ## Photo slideshow movies
 

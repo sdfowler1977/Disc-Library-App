@@ -1,11 +1,11 @@
-//! End-to-end tests for the in-house Sierra SOL (.sol) import.
+//! End-to-end tests for the in-house SOL (.sol) import.
 //!
 //! The tests build synthetic SOL files for both header versions and every
 //! documented coding, then drive the published operation through the command
 //! line and the served RPC: analyze reports, staged publication to .wav,
 //! .flac and .m4a, overwrite protection, worker counts, 16-bit byte order,
-//! and scoped errors for truncated or malformed files. Nothing plays
-//! through a speaker and no system volume is touched.
+//! the low-pass filter, and scoped errors for truncated or malformed files.
+//! Nothing plays through a speaker and no system volume is touched.
 
 #[path = "support/movie_rpc.rs"]
 mod movie_rpc;
@@ -234,17 +234,101 @@ fn analyze_reports_both_header_versions_and_every_documented_encoding() {
     assert_eq!(r["encoding"], "pcm_u8");
     assert_eq!(r["frames"], 64);
 
-    // Trailing bytes past the declared payload are reported honestly. Two
-    // trailing bytes still let the classic reading adopt the header (its
-    // declared size nearly fills the file), and the remainder is reported.
+    // Trailing bytes past the declared payload are reported honestly. The
+    // classic layout's documented file length is exact, so a classic header
+    // with a tail is not a well-formed classic file; the modern reading
+    // explains it and the remainder is reported.
     let mut padded = classic(0x0D, 0x10, &s16_payload(16));
     padded.extend_from_slice(b"le");
     let padded_path = f.file("classic_trailing.sol");
     fs::write(&padded_path, &padded).unwrap();
     let r = f.run(json!({"source": padded_path, "action": "analyze"}));
-    assert_eq!(r["header_version"], "classic");
-    assert_eq!(r["trailing_bytes"], 2);
+    assert_eq!(r["header_version"], "modern");
+    assert_eq!(r["data_start"], 11);
+    assert_eq!(r["trailing_bytes"], 4);
     assert_eq!(r["frames"], 16);
+
+    // A classic file whose size field is decisive keeps the classic reading
+    // even when a tail follows it, and the tail is reported.
+    let mut decisive = classic(0x0D, 0x10, &vec![0x11u8; 70_000]);
+    decisive.extend_from_slice(b"le");
+    let decisive_path = f.file("classic_decisive_trailing.sol");
+    fs::write(&decisive_path, &decisive).unwrap();
+    let r = f.run(json!({"source": decisive_path, "action": "analyze"}));
+    assert_eq!(r["header_version"], "classic");
+    assert_eq!(r["data_start"], 13);
+    assert_eq!(r["data_size"], 70_000);
+    assert_eq!(r["trailing_bytes"], 2);
+
+    assert!(f.staged_leftovers().is_empty());
+}
+
+#[test]
+fn a_modern_file_whose_payload_leads_with_zero_bytes_keeps_its_modern_reading() {
+    let f = Files::new();
+    // A modern file whose payload begins with two zero bytes reads the same
+    // size field as the classic layout, so both readings can explain the
+    // file. The modern reading wins, because it starts the payload at the
+    // end of its own header and discards nothing.
+    let mut payload = vec![0u8, 0];
+    payload.extend_from_slice(&[0x11u8; 62]);
+    for tail in [1usize, 3, 4] {
+        let mut bytes = modern(0x0D, 0x00, &payload);
+        bytes.extend(std::iter::repeat_n(0xEEu8, tail));
+        let path = f.file(&format!("corner_zero_lead_{tail}.sol"));
+        fs::write(&path, &bytes).unwrap();
+        let r = f.run(json!({"source": path, "action": "analyze"}));
+        assert_eq!(r["header_version"], "modern", "tail {tail}");
+        assert_eq!(r["data_start"], 11, "tail {tail}");
+        assert_eq!(r["data_size"], 64, "tail {tail}");
+        assert_eq!(r["trailing_bytes"], tail, "tail {tail}");
+        assert_eq!(r["frames"], 64, "tail {tail}");
+    }
+
+    // A tail of exactly two bytes leaves a file that is byte-for-byte
+    // identical to a classic-layout file carrying the same payload, so the
+    // classic reading is adopted: it accounts for the file exactly.
+    let mut bytes = modern(0x0D, 0x00, &payload);
+    bytes.extend_from_slice(&[0xEE, 0xEE]);
+    let path = f.file("corner_zero_lead_2.sol");
+    fs::write(&path, &bytes).unwrap();
+    let r = f.run(json!({"source": path, "action": "analyze"}));
+    assert_eq!(r["header_version"], "classic");
+    assert_eq!(r["data_start"], 13);
+    assert_eq!(r["trailing_bytes"], 0);
+
+    assert!(f.staged_leftovers().is_empty());
+}
+
+#[test]
+fn the_low_pass_filter_is_off_by_default_and_follows_the_reference_formula() {
+    let f = Files::new();
+    let source = f.file("filter.sol");
+    fs::write(&source, modern(0x0D, 0x10, &s16_payload(64))).unwrap();
+
+    // The filter is off unless the caller asks for it, so the samples reach
+    // the published copy untouched.
+    let plain = f.file("plain.wav");
+    let r = f.run(json!({"source": source, "action": "import", "output": &plain}));
+    assert_eq!(r["low_pass_filter"], false);
+    let (_, _, plain_samples) = wav(&plain);
+
+    // The reference filter averages each sample with the one two positions
+    // later; the last two samples pass through unchanged.
+    let filtered = f.file("filtered.wav");
+    let r = f.run(json!({
+        "source": source, "action": "import", "output": &filtered, "low_pass_filter": true
+    }));
+    assert_eq!(r["low_pass_filter"], true);
+    let (_, _, filtered_samples) = wav(&filtered);
+    assert_eq!(filtered_samples.len(), plain_samples.len());
+    let last = filtered_samples.len() - 2;
+    for i in 0..last {
+        let want = ((i32::from(plain_samples[i]) + i32::from(plain_samples[i + 2])) / 2) as i16;
+        assert_eq!(filtered_samples[i], want, "sample {i}");
+    }
+    assert_eq!(filtered_samples[last], plain_samples[last]);
+    assert_eq!(filtered_samples[last + 1], plain_samples[last + 1]);
 
     assert!(f.staged_leftovers().is_empty());
 }
@@ -370,7 +454,7 @@ fn truncated_and_malformed_files_report_scoped_errors_without_writing() {
     let error = f.refusal(json!({
         "source": truncated_path, "action": "import", "output": f.file("truncated.wav")
     }));
-    assert!(error.contains("Truncated Sierra SOL file"), "{error}");
+    assert!(error.contains("Truncated SOL file"), "{error}");
     assert!(!f.file("truncated.wav").exists());
 
     // A classic header declaring a payload that overruns the file.
@@ -382,7 +466,20 @@ fn truncated_and_malformed_files_report_scoped_errors_without_writing() {
     let error = f.refusal(json!({
         "source": bad_classic_path, "action": "analyze"
     }));
-    assert!(error.contains("Truncated Sierra SOL file"), "{error}");
+    assert!(error.contains("Truncated SOL file"), "{error}");
+
+    // A classic file cut short mid-payload: its declared size no longer
+    // fits the file, so no layout explains it and the import refuses
+    // instead of reading a shorter payload under the other layout.
+    let mut cut = classic(0x8D, 0x00, &vec![128u8; 100]);
+    cut.truncate(cut.len() - 40);
+    let cut_path = f.file("classic_cut.sol");
+    fs::write(&cut_path, &cut).unwrap();
+    let error = f.refusal(json!({
+        "source": cut_path, "action": "import", "output": f.file("classic_cut.wav")
+    }));
+    assert!(error.contains("Truncated SOL file"), "{error}");
+    assert!(!f.file("classic_cut.wav").exists());
 
     // A file too short to carry even the modern header.
     let short_path = f.file("short.sol");
@@ -394,7 +491,7 @@ fn truncated_and_malformed_files_report_scoped_errors_without_writing() {
     let foreign = f.file("notes.bin");
     fs::write(&foreign, [0u8; 512]).unwrap();
     let error = f.refusal(json!({"source": foreign, "action": "analyze"}));
-    assert!(error.contains("Not a Sierra SOL file"), "{error}");
+    assert!(error.contains("Not a SOL audio file"), "{error}");
 
     // A header declaring a zero sample rate.
     let mut zero_rate = modern(0x0D, 0x10, &s16_payload(8));
