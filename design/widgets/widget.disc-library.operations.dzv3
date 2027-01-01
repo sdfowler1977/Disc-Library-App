@@ -4,7 +4,7 @@
   "id": "widget.disc-library.operations",
   "surface_identity": "page.disc-library.operations",
   "title": "Operations",
-  "content_digest": "sha256:d4e9d5561624f6377ef393c778b7799f8d178e2d6946cbbb88b4097bdb08aba0",
+  "content_digest": "sha256:7cf4a2af48e63512afedf593c3a6b1eb9bb3ee75b7728e9407519d5f85ccc2d7",
   "controls": {
     "teletext_subtitles": {
       "label": "Teletext subtitles",
@@ -5141,6 +5141,20 @@
         "hardware:bool",
         "workers:uint",
         "resource_mode:choice:auto|standard|performance|yolo"
+      ]
+    },
+    "au_import": {
+      "label": "AU audio import",
+      "description": "Import Sun/NeXT AU audio (.au / .snd) detected by content: mu-law, A-law, linear PCM and float samples keep their sample rate, channel count and fidelity.",
+      "fields": [
+        "source:path",
+        "output:path",
+        "track:uint",
+        "format:choice:auto|wav|flac|alac|m4a|mp4|mov|mp3|mp2|aac|ac3|aiff|aifc|ogg|opus",
+        "bitrate_kbps:uint",
+        "workers:uint",
+        "resource_mode:choice:auto|standard|performance|yolo",
+        "overwrite:bool"
       ]
     }
   }

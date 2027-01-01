@@ -10802,6 +10802,11 @@ fn operation_tool_audio_stereo_widening(entry: &mut V) {
 }
 
 #[inline(never)]
+fn operation_tool_au_import(entry: &mut V) {
+    entry["inputSchema"] = crate::au_import::schema();
+}
+
+#[inline(never)]
 fn operation_tool_audio_phaser(entry: &mut V) {
                 entry["inputSchema"] = json!({
                     "type":"object", "additionalProperties":false,
@@ -12895,6 +12900,7 @@ static OPERATION_TOOL_SCHEMAS: &[(&str, fn(&mut V))] = &[
     ("audio_reverb", operation_tool_audio_reverb),
     ("audio_dereverberation", operation_tool_audio_dereverberation),
     ("audio_stereo_widening", operation_tool_audio_stereo_widening),
+    ("au_import", operation_tool_au_import),
     ("surround_upmix", operation_tool_surround_upmix),
     ("flanger_effect", operation_tool_flanger_effect),
     ("clip_color_match", operation_tool_clip_color_match),
