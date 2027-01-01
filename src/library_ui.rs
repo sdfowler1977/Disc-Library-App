@@ -809,6 +809,9 @@ impl App {
         if let Some(dup) = self.lib.search_has_duplicate {
             input["has_duplicate"] = dup.into();
         }
+        if let Some(include_nfo) = self.lib.search_include_nfo {
+            input["include_nfo"] = include_nfo.into();
+        }
         if !self.lib.search_sort_field.trim().is_empty() || self.lib.search_sort_desc {
             let field = self.library_search_sort_field();
             let dir = if self.lib.search_sort_desc { "desc" } else { "asc" };
@@ -851,13 +854,18 @@ impl App {
         if let Some(workers) = self.parse_library_search_uint(&self.lib.search_workers, "workers")? {
             input["workers"] = workers.into();
         }
-        if let Some(include_nfo) = self.lib.search_include_nfo {
-            input["include_nfo"] = include_nfo.into();
-        }
         self.lib.search_json =
             crate::engine_cli::gui_operation("library_search", &input.to_string())?;
         self.lib.search_view = true;
         self.lib.search_active_saved = saved.clone();
+        if saved.is_some() {
+            self.lib.search_include_nfo = self
+                .lib
+                .search_json
+                .get("query")
+                .and_then(|q| q.get("include_nfo"))
+                .and_then(serde_json::Value::as_bool);
+        }
         let matched = self.lib.search_json["matched"].as_u64().unwrap_or(0);
         let nfo_errs = self.lib.search_json["nfo_errors"]
             .as_array()
