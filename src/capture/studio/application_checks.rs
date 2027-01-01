@@ -27,13 +27,27 @@ fn application_routes_preserve_private_tracks_and_fader_identity() {
     assert_eq!(mix.vod.as_ref().unwrap().samples()[0], 0.5);
     assert_eq!(desk.stems(&mix)[1], channels[1].samples());
     assert!(desk.stream_channels(&mix)[1].is_empty());
+    let balance = disc_library::studio_audio_mixer::SourceBalanceSyncConfig {
+        smoothing_ms: 0.0,
+        ..Default::default()
+    };
     let solo = desk
-        .mix(&channels, &[(3, (false, -6.0))].into(), &[3].into())
+        .mix_with_balance(
+            &channels,
+            &[(3, (false, -6.0))].into(),
+            &[3].into(),
+            &[(2, balance), (3, balance), (4, balance)].into(),
+        )
         .unwrap();
     assert!((solo.program.samples()[0] - 0.1252968).abs() < 0.00001);
     assert_eq!(solo.stream.peak(), 0.0);
     let muted = desk
-        .mix(&channels, &[(3, (true, 0.0))].into(), &Default::default())
+        .mix_with_balance(
+            &channels,
+            &[(3, (true, 0.0))].into(),
+            &Default::default(),
+            &[(2, balance), (3, balance), (4, balance)].into(),
+        )
         .unwrap();
     let stems = desk.stems(&muted);
     assert_eq!(stems.len(), 2);

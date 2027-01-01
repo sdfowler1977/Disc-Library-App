@@ -368,6 +368,7 @@ struct App {
     aacs_status: Option<crate::aacs::KeyDbStatus>,
     /// Professional Mode Studio Workspace dock states.
     pro_mixer_page: usize,
+    pro_loudness_source: Option<String>,
     pro_scene_page: usize,
     pro_preview_scene: usize,
     pro_solo_tracks: HashSet<u64>,
@@ -440,6 +441,10 @@ struct App {
 }
 impl App {
     fn try_new(win: H) -> R<Self> {
+        Self::try_new_with_options(win, true)
+    }
+
+    fn try_new_with_options(win: H, start_schedulers: bool) -> R<Self> {
         let mut cfg = Config::load();
         let (tx, rx) = mpsc::channel();
         let (notice_tx, notice_rx) = mpsc::channel();
@@ -477,18 +482,18 @@ impl App {
         let cs_bitrate_buf = capture_studio.bitrate_kbps().to_string();
         let cs_web_page_url_buf = capture_studio.web_page_url().to_owned();
         let pad_clip_window_buf = stream_deck.clip_window_seconds().to_string();
-        let cap_displays = crate::capture_select::list_displays();
+        let (cap_displays, cap_windows) = crate::capture_select::list_displays_and_windows();
         let cap_picks = vec![false; cap_displays.len()];
-        let cap_windows = crate::capture_select::list_windows();
         let cap_picker_decl = crate::monitor_picker::load_runtime_declaration()
             .map_err(|e| format!("Cannot read the monitor picker layout: {e}"))?;
         let mut jobs = history();
         sync_folder_saved(&mut jobs, std::path::Path::new(&cfg.dest));
         let audio_mastering =
             crate::audio_sub_widgets::AudioMasteringSurface::new(48_000, vec![Vec::new()]);
-        let stream_scheduler = if studio_settings
-            .get_bool("stream.scheduler_enabled")
-            .unwrap_or(true)
+        let stream_scheduler = if start_schedulers
+            && studio_settings
+                .get_bool("stream.scheduler_enabled")
+                .unwrap_or(true)
         {
             let poll_secs = studio_settings
                 .get_int("stream.scheduler_poll_secs")
@@ -731,6 +736,7 @@ impl App {
             settings_validation,
             aacs_status: None,
             pro_mixer_page: 0,
+            pro_loudness_source: None,
             pro_scene_page: 0,
             pro_preview_scene: 0,
             pro_solo_tracks: HashSet::new(),
@@ -7874,6 +7880,170 @@ mod ui_tests {
         )
         .unwrap();
         assert_eq!(after_settings_edit.region, Some((40, 48, 200, 160)));
+    }
+
+    #[test]
+    fn capture_tab_automation_pane_hitboxes_are_distinct_and_clickable_across_modes_and_resolutions() {
+        let _env_lock = crate::overrides::test_env_lock();
+        let _data = crate::overrides::TestDataDir::new("capture-automation-hitboxes");
+        let mut a = App::new(start(true));
+        a.page = Page::Capture;
+        a.action("capmode:standard").unwrap();
+
+        for details in [false, true] {
+            a.capture_details = details;
+            for &(cw, ch) in &[
+                (920, 610),
+                (1200, 750),
+                (1280, 720),
+                (1920, 1080),
+                (2560, 1440),
+            ] {
+                let mut c = Canvas::new(cw, ch);
+                // Mirror App::draw exactly, including its 0.0001 rounding
+                // correction and the bottom 28 logical pixels reserved for status.
+                let logical_w = (c.w as f32 / c.scale + 1e-4) as i32;
+                let logical_h = (c.h as f32 / c.scale + 1e-4) as i32;
+                a.draw(&mut c);
+
+                for i in 0..a.hits.len() {
+                    for j in (i + 1)..a.hits.len() {
+                        let ha = &a.hits[i];
+                        let hb = &a.hits[j];
+                        let overlap_x = ha.x < hb.x + hb.w && hb.x < ha.x + ha.w;
+                        let overlap_y = ha.y < hb.y + hb.h && hb.y < ha.y + ha.h;
+                        assert!(
+                            !(overlap_x && overlap_y),
+                            "details={details} {cw}x{ch}: overlapping hitboxes '{}' ({},{},{}x{}) and '{}' ({},{},{}x{})",
+                            ha.action, ha.x, ha.y, ha.w, ha.h,
+                            hb.action, hb.x, hb.y, hb.w, hb.h
+                        );
+                    }
+                }
+
+                let find_hit = |name: &str| {
+                    let h = a
+                        .hits
+                        .iter()
+                        .find(|h| h.action == name)
+                        .unwrap_or_else(|| panic!("details={details} {cw}x{ch}: missing {name}"));
+                    (h.action.clone(), h.x, h.y, h.w, h.h)
+                };
+                let capautorec = find_hit("capautorec");
+                let auto = find_hit("auto");
+                let eject = find_hit("eject");
+                let src_mgr = find_hit("cap_src_mgr_open");
+                let radio = find_hit("cap_radio_open");
+
+                for (action, x, y, w, h) in [&capautorec, &auto, &eject, &src_mgr, &radio] {
+                    assert!(
+                        // WCAG 2.2 SC 2.5.8 minimum target, 24 by 24 logical pixels.
+                        *w >= 24 && *h >= 24,
+                        "details={details} {cw}x{ch}: {action} too small ({w}x{h})",
+                    );
+                    assert!(
+                        *x >= 0 && *y >= 0 && *x + *w <= logical_w && *y + *h <= logical_h - 28,
+                        "details={details} {cw}x{ch}: {action} ({x},{y},{w}x{h}) exceeds workspace {}x{}",
+                        logical_w,
+                        logical_h - 28
+                    );
+                }
+
+                assert!(
+                    capautorec.2 + capautorec.4 <= auto.2,
+                    "details={details} {cw}x{ch}: capautorec ({}..{}) overlaps auto ({}..{})",
+                    capautorec.2,
+                    capautorec.2 + capautorec.4,
+                    auto.2,
+                    auto.2 + auto.4
+                );
+                assert!(
+                    auto.2 + auto.4 <= eject.2,
+                    "details={details} {cw}x{ch}: auto ({}..{}) overlaps eject ({}..{})",
+                    auto.2,
+                    auto.2 + auto.4,
+                    eject.2,
+                    eject.2 + eject.4
+                );
+                assert!(
+                    eject.2 + eject.4 <= src_mgr.2 && eject.2 + eject.4 <= radio.2,
+                    "details={details} {cw}x{ch}: eject ({}..{}) overlaps bottom buttons ({}, {})",
+                    eject.2,
+                    eject.2 + eject.4,
+                    src_mgr.2,
+                    radio.2
+                );
+                assert!(
+                    src_mgr.1 + src_mgr.3 <= radio.1,
+                    "details={details} {cw}x{ch}: cap_src_mgr_open overlaps cap_radio_open"
+                );
+
+                // Pointer hit-testing at top, center, and bottom pixel of each control
+                // resolves uniquely to that control.
+                for (action, x, y, w, h) in [&capautorec, &auto, &eject, &src_mgr, &radio] {
+                    let cx = *x + *w / 2;
+                    for py in [*y, *y + *h / 2, *y + *h - 1] {
+                        a.hover = (cx, py);
+                        let resolved = a.at().map(|idx| a.hits[idx].action.as_str());
+                        assert_eq!(
+                            resolved,
+                            Some(action.as_str()),
+                            "details={details} {cw}x{ch}: pointer ({cx},{py}) hit {resolved:?}, expected {action}",
+                        );
+                    }
+                }
+            }
+        }
+
+        // Verify clicking each toggle via its resolved hitbox mutates only its own setting.
+        a.capture_details = false;
+        let mut c = Canvas::new(1200, 750);
+        a.draw(&mut c);
+        let init_autorec = a
+            .studio_settings
+            .get_bool("studio.auto_record_when_streaming")
+            .unwrap_or(false);
+        let init_auto = a.edit.auto;
+        let init_eject = a.edit.eject;
+
+        for expected in ["capautorec", "auto", "eject"] {
+            let (hx, hy, hw, hh) = a
+                .hits
+                .iter()
+                .find(|hit| hit.action == expected)
+                .map(|hit| (hit.x, hit.y, hit.w, hit.h))
+                .unwrap();
+            a.hover = (hx + hw / 2, hy + hh - 1);
+            let action = a.hits[a.at().expect("hitbox found")].action.clone();
+            assert_eq!(action, expected);
+            a.action(&action).unwrap();
+        }
+        assert_eq!(
+            a.studio_settings
+                .get_bool("studio.auto_record_when_streaming")
+                .unwrap_or(false),
+            !init_autorec
+        );
+        assert_eq!(a.edit.auto, !init_auto);
+        assert_eq!(a.edit.eject, !init_eject);
+    }
+
+    #[test]
+    fn snapshot_app_construction_skips_background_scheduler_and_draws_capture_tab() {
+        let _env_lock = crate::overrides::test_env_lock();
+        let _data = crate::overrides::TestDataDir::new("snapshot-no-scheduler");
+        let mut a = App::try_new_with_options(start(true), false).unwrap();
+        assert!(
+            a.stream_scheduler.is_none(),
+            "one-shot snapshot construction must not spawn background stream scheduler threads"
+        );
+        a.page = Page::Capture;
+        let mut c = a.create_canvas();
+        a.draw(&mut c);
+        assert!(
+            a.hits.iter().any(|h| h.action == "cap_src_mgr_open"),
+            "capture tab must remain fully drawn in snapshot mode"
+        );
     }
 
     /// True when `text` is a standard three-part `full.lfe.height` surround

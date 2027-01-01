@@ -604,19 +604,22 @@ pub fn qpc_delta_to_hns(delta_ticks: i64, freq: i64) -> i64 {
 }
 
 #[cfg(not(windows))]
-pub fn list_sources() -> Vec<CaptureSource> {
-    let mut out = Vec::new();
-    for display in crate::capture_select::list_displays() {
+pub(crate) fn sources_from_inventory(
+    displays: &[crate::capture_select::DisplayRecord],
+    windows: &[crate::capture_select::WindowRecord],
+) -> Vec<CaptureSource> {
+    let mut out = Vec::with_capacity(displays.len() + windows.len());
+    for display in displays {
         out.push(CaptureSource {
             id: format!("monitor:{}", display.index),
-            label: display.name,
+            label: display.name.clone(),
             hwnd: -(display.index as isize),
         });
     }
-    for window in crate::capture_select::list_windows() {
+    for window in windows {
         out.push(CaptureSource {
             id: format!("hwnd:{}", window.id),
-            label: window.title,
+            label: window.title.clone(),
             hwnd: window.id as isize,
         });
     }
@@ -628,6 +631,12 @@ pub fn list_sources() -> Vec<CaptureSource> {
         });
     }
     out
+}
+
+#[cfg(not(windows))]
+pub fn list_sources() -> Vec<CaptureSource> {
+    let (displays, windows) = crate::capture_select::list_displays_and_windows();
+    sources_from_inventory(&displays, &windows)
 }
 
 fn cfr_slot_time_ns(slot: u64, fps_num: u128, fps_den: u128) -> u128 {
@@ -2975,5 +2984,48 @@ mod tests {
             let expected = ((c as i16) + 1) * 1500;
             assert!((dst[200 * 8 + c] - expected).abs() <= 1, "channel {c} drifted");
         }
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn sources_from_inventory_reuses_displays_and_windows_with_headless_fallback() {
+        let empty = sources_from_inventory(&[], &[]);
+        assert_eq!(empty.len(), 1);
+        assert_eq!(empty[0].id, "screen:0");
+        assert_eq!(empty[0].label, "Primary Display");
+        assert_eq!(empty[0].hwnd, 0);
+
+        let displays = vec![crate::capture_select::DisplayRecord {
+            id: "x11-output-0".into(),
+            index: 0,
+            name: "DP-1".into(),
+            x: 0,
+            y: 0,
+            width: 1920,
+            height: 1080,
+            primary: true,
+            scale_percent: 100,
+            dpi_x1000: 96_000,
+            bounds_are_logical: false,
+        }];
+        let windows = vec![crate::capture_select::WindowRecord {
+            id: 42,
+            title: "Preview".into(),
+            pid: 7,
+            x: 10,
+            y: 20,
+            width: 800,
+            height: 600,
+            visible: true,
+            monitor_index: Some(0),
+        }];
+        let populated = sources_from_inventory(&displays, &windows);
+        assert_eq!(populated.len(), 2);
+        assert_eq!(populated[0].id, "monitor:0");
+        assert_eq!(populated[0].label, "DP-1");
+        assert_eq!(populated[0].hwnd, 0);
+        assert_eq!(populated[1].id, "hwnd:42");
+        assert_eq!(populated[1].label, "Preview");
+        assert_eq!(populated[1].hwnd, 42);
     }
 }

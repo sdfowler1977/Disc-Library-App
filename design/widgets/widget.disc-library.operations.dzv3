@@ -4,7 +4,7 @@
   "id": "widget.disc-library.operations",
   "surface_identity": "page.disc-library.operations",
   "title": "Operations",
-  "content_digest": "sha256:6488d78fb161f2c31a313a3f78c6a1a694edba33c7e55d2f27a63484a354e6bc",
+  "content_digest": "sha256:f343ba1b3b9718df5fbc32b5dbafa717f7c0fbf57f23c9a861590107f64fa22d",
   "controls": {
     "teletext_subtitles": {
       "label": "Teletext subtitles",
@@ -2356,6 +2356,7 @@
         "voice_de_esser_release_ms:float",
         "voice_de_esser_mix:float",
         "voice_loudness_enabled:bool",
+        "voice_loudness_channel_positions:text",
         "voice_target_lufs:float",
         "voice_ceiling_dbtp:float",
         "voice_limiter_release_ms:float",

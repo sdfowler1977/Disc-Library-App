@@ -149,6 +149,10 @@ pub struct LoudnessSettings {
     pub max_boost_db: f64,
     /// The largest cut the ride applies, in decibels.
     pub max_cut_db: f64,
+    /// The rendered position of every channel of the live programme, for a
+    /// layout no standard channel order covers. Left empty, the published
+    /// weights of the channel count are used.
+    pub channel_positions: Vec<crate::audio_restoration::LoudnessChannelPosition>,
 }
 
 impl Default for LoudnessSettings {
@@ -166,6 +170,7 @@ impl Default for LoudnessSettings {
             // still reaches the target a preset is named for.
             max_boost_db: 15.0,
             max_cut_db: 15.0,
+            channel_positions: Vec::new(),
         }
     }
 }
@@ -345,7 +350,56 @@ pub const FIELD_NAMES: &[&str] = &[
     "voice_max_boost_db",
     "voice_max_cut_db",
     "voice_limiter_attack_ms",
+    "voice_loudness_channel_positions",
 ];
+
+/// Read one rendered speaker position from the value a surface carries.
+fn channel_position(
+    value: &Value,
+    index: usize,
+) -> R<crate::audio_restoration::LoudnessChannelPosition> {
+    let object = value.as_object().ok_or_else(|| {
+        format!("voice_loudness_channel_positions entry {index} must be an object")
+    })?;
+    let angle = |name: &str| -> R<f64> {
+        object.get(name).and_then(Value::as_f64).ok_or_else(|| {
+            format!("voice_loudness_channel_positions entry {index} needs a {name}")
+        })
+    };
+    let low_frequency_effect = match object.get("low_frequency_effect") {
+        None => false,
+        Some(Value::Bool(flag)) => *flag,
+        Some(other) => {
+            return Err(format!(
+                "voice_loudness_channel_positions entry {index} low_frequency_effect must be true or false, it is {other}"
+            ));
+        }
+    };
+    Ok(crate::audio_restoration::LoudnessChannelPosition {
+        azimuth_degrees: angle("azimuth_degrees")?,
+        elevation_degrees: angle("elevation_degrees")?,
+        low_frequency_effect,
+    })
+}
+
+/// Read the rendered positions of a live programme from the value a surface
+/// carries. An absent or empty value leaves the published weights of the
+/// channel count in charge.
+fn channel_positions(
+    value: Option<&Value>,
+) -> R<Vec<crate::audio_restoration::LoudnessChannelPosition>> {
+    let Some(value) = value else {
+        return Ok(Vec::new());
+    };
+    let Value::Array(entries) = value else {
+        return Err("voice_loudness_channel_positions must be a JSON array".to_string());
+    };
+    entries
+        .iter()
+        .enumerate()
+        .map(|(index, entry)| channel_position(entry, index))
+        .collect()
+}
 
 impl VoiceChainSettings {
     fn validate(&self) -> R<()> {
@@ -391,6 +445,24 @@ impl VoiceChainSettings {
         ] {
             if !value.is_finite() || value < 0.0 {
                 return Err(format!("{name} must be finite and non-negative"));
+            }
+        }
+        // Match speaker_measurement_weights: a full turn spans ±180° and
+        // listener-centred elevation runs from the lower to upper pole (±90°).
+        for (index, position) in loud.channel_positions.iter().enumerate() {
+            if !position.azimuth_degrees.is_finite()
+                || !(-180.0..=180.0).contains(&position.azimuth_degrees)
+            {
+                return Err(format!(
+                    "voice_loudness_channel_positions entry {index} azimuth must be between -180 and 180 degrees"
+                ));
+            }
+            if !position.elevation_degrees.is_finite()
+                || !(-90.0..=90.0).contains(&position.elevation_degrees)
+            {
+                return Err(format!(
+                    "voice_loudness_channel_positions entry {index} elevation must be between -90 and 90 degrees"
+                ));
             }
         }
         Ok(())
@@ -570,6 +642,9 @@ impl VoiceChainSettings {
             settings.loudness.attack_ms =
                 value.as_f64().ok_or("Invalid voice_limiter_attack_ms")?;
         }
+        if let Some(value) = values.get("voice_loudness_channel_positions") {
+            settings.loudness.channel_positions = channel_positions(Some(value))?;
+        }
         settings.validate()?;
         Ok(settings)
     }
@@ -666,6 +741,31 @@ impl VoiceChainSettings {
         values.insert(
             "voice_limiter_attack_ms".into(),
             number_value(self.loudness.attack_ms),
+        );
+        values.insert(
+            "voice_loudness_channel_positions".into(),
+            Value::Array(
+                self.loudness
+                    .channel_positions
+                    .iter()
+                    .map(|position| {
+                        let mut entry = Map::new();
+                        entry.insert(
+                            "azimuth_degrees".into(),
+                            number_value(position.azimuth_degrees),
+                        );
+                        entry.insert(
+                            "elevation_degrees".into(),
+                            number_value(position.elevation_degrees),
+                        );
+                        entry.insert(
+                            "low_frequency_effect".into(),
+                            Value::Bool(position.low_frequency_effect),
+                        );
+                        Value::Object(entry)
+                    })
+                    .collect(),
+            ),
         );
         values
     }
@@ -802,6 +902,18 @@ impl VoiceChainSettings {
         if let Some(v) = chosen("audio.voice_limiter_attack_ms").and_then(|value| value.as_float())
         {
             settings.loudness.attack_ms = v;
+        }
+        if let Some(value) = chosen("audio.voice_loudness_channel_positions") {
+            // The registry rule has already checked this value; a profile
+            // written by an older build falls back to the preset rather than
+            // refusing the rest of the chain.
+            if let Some(text) = value.as_text().filter(|text| !text.trim().is_empty()) {
+                if let Ok(parsed) = serde_json::from_str::<Value>(text) {
+                    if let Ok(positions) = channel_positions(Some(&parsed)) {
+                        settings.loudness.channel_positions = positions;
+                    }
+                }
+            }
         }
         settings
     }
@@ -1464,10 +1576,25 @@ struct LoudnessMeter {
 }
 
 impl LoudnessMeter {
-    /// A meter for a programme of the given rate and channel count.
-    fn new(rate: u32, channels: usize) -> R<Self> {
+    /// A meter for a programme of the given rate and channel count, measured on
+    /// the given rendered speaker positions when the layout is not one the
+    /// published channel orders cover.
+    fn new(
+        rate: u32,
+        channels: usize,
+        positions: &[crate::audio_restoration::LoudnessChannelPosition],
+    ) -> R<Self> {
         let (shelf, rumble) = weighting_filters(rate as f64);
-        let weights = crate::audio_restoration::measurement_weights(channels);
+        let weights = if positions.is_empty() {
+            crate::audio_restoration::measurement_weights(channels)
+        } else {
+            crate::audio_restoration::measurement_weights_for(channels, Some(positions))?
+        };
+        if weights.len() != channels {
+            return Err(format!(
+                "ITU-R BS.1770-6 Annex 3 needs speaker positions for a {channels}-channel live voice source"
+            ));
+        }
         let length = (rate as usize)
             .checked_mul(3)
             .ok_or("Loudness window overflow")?;
@@ -1549,7 +1676,7 @@ impl LoudnessStage {
         let ceiling = 10f64.powf(settings.ceiling_dbtp / 20.0);
         Ok(Self {
             channels,
-            input_meter: LoudnessMeter::new(rate, channels)?,
+            input_meter: LoudnessMeter::new(rate, channels, &settings.channel_positions)?,
             plane: vec![0.0; channels.max(1)],
             ride_db: 0.0,
             ride_coefficient: 1.0 - (-1.0 / (ride_ms / 1000.0 * rate as f64)).exp(),
@@ -1729,7 +1856,7 @@ impl VoiceChain {
             de_esser_settings: None,
             alignment: Vec::new(),
             programme: None,
-            output_meter: LoudnessMeter::new(rate, channels)?,
+            output_meter: LoudnessMeter::new(rate, channels, &settings.loudness.channel_positions)?,
             output_detectors: (0..channels).map(|_| TruePeakDetector::new()).collect(),
             output_true_peak: 0.0,
             report: VoiceChainReport::default(),
@@ -2199,6 +2326,133 @@ mod live_voice_chain_tests {
         );
         assert!(!VoicePreset::Off.settings().active());
         assert!(VoicePreset::Podcast.settings().active());
+    }
+
+    /// Eleven speakers spread round the listener, a layout no published channel
+    /// order covers.
+    fn eleven_speaker_positions() -> Vec<crate::audio_restoration::LoudnessChannelPosition> {
+        (0..11)
+            .map(|index| crate::audio_restoration::LoudnessChannelPosition {
+                azimuth_degrees: -180.0 + 36.0 * index as f64,
+                elevation_degrees: 0.0,
+                low_frequency_effect: false,
+            })
+            .collect()
+    }
+
+    /// A voice chain that reports the level it was given, so a test can read
+    /// what the declared layout measured.
+    fn measured_live_settings(
+        positions: Vec<crate::audio_restoration::LoudnessChannelPosition>,
+    ) -> VoiceChainSettings {
+        let mut settings = VoiceChainSettings::from_preset(VoicePreset::Broadcast);
+        settings.loudness.enabled = true;
+        // The ride is held flat so the reading is the layout's, not the ride's.
+        settings.loudness.max_boost_db = 0.0;
+        settings.loudness.max_cut_db = 0.0;
+        settings.loudness.channel_positions = positions;
+        settings
+    }
+
+    fn live_voice_loudness(
+        positions: Vec<crate::audio_restoration::LoudnessChannelPosition>,
+    ) -> f64 {
+        let settings = measured_live_settings(positions);
+        let mut chain = VoiceChain::new(RATE, 11, &settings).expect("chain");
+        let mut samples = vec![0.0f64; RATE as usize * 11];
+        for (index, value) in samples.iter_mut().enumerate() {
+            *value = 0.3 * (2.0 * PI * 440.0 * (index / 11) as f64 / RATE as f64).sin();
+        }
+        chain.process_programme(&mut samples).expect("programme");
+        chain.report().momentary_lufs
+    }
+
+    #[test]
+    fn a_live_voice_source_beyond_eight_channels_is_measured_on_its_positions() {
+        let spread = eleven_speaker_positions();
+        let loudness = live_voice_loudness(spread.clone());
+        assert!(
+            loudness.is_finite(),
+            "an advanced live layout must be measured, not refused"
+        );
+
+        // Ten of the eleven speakers handed to the low-frequency effects
+        // channel drop out of the measurement, which no channel count alone
+        // could have said.
+        let mostly_lfe: Vec<crate::audio_restoration::LoudnessChannelPosition> = (0..11)
+            .map(|index| crate::audio_restoration::LoudnessChannelPosition {
+                azimuth_degrees: -180.0 + 36.0 * index as f64,
+                elevation_degrees: 0.0,
+                low_frequency_effect: index > 0,
+            })
+            .collect();
+        // The weight each of those two layouts asks a channel to carry: a
+        // middle-layer speaker counts for more than one, and a channel handed
+        // to the low-frequency effects channel counts for nothing.
+        let declared_power = |positions: &[crate::audio_restoration::LoudnessChannelPosition]| {
+            positions
+                .iter()
+                .map(|position| {
+                    if position.low_frequency_effect {
+                        0.0
+                    } else if position.elevation_degrees.abs() < 30.0
+                        && (60.0..=120.0).contains(&position.azimuth_degrees.abs())
+                    {
+                        1.41
+                    } else {
+                        1.0
+                    }
+                })
+                .sum::<f64>()
+        };
+        let apart = 10.0 * (declared_power(&spread) / declared_power(&mostly_lfe)).log10();
+        let quiet = live_voice_loudness(mostly_lfe);
+        assert!(
+            (loudness - quiet - apart).abs() < 0.1,
+            "the declared layout reads {loudness} against {quiet}, {apart} LU apart"
+        );
+
+        // The same source without declared positions has no published weights
+        // to fall back on, so it must be refused rather than weighted equally.
+        let undeclared = measured_live_settings(Vec::new());
+        undeclared.validate().expect("no positions is valid");
+        assert!(
+            VoiceChain::new(RATE, 11, &undeclared).is_err(),
+            "eleven channels without positions have no published weights"
+        );
+    }
+
+    #[test]
+    fn the_rendered_positions_travel_with_the_settings() {
+        let positions = eleven_speaker_positions();
+        let settings = measured_live_settings(positions.clone());
+
+        let values = settings.to_values();
+        assert_eq!(values.len(), FIELD_NAMES.len());
+        assert!(values
+            .get("voice_loudness_channel_positions")
+            .and_then(Value::as_array)
+            .is_some_and(|entries| entries.len() == 11));
+
+        let read_back = VoiceChainSettings::from_values(&values).expect("the settings round-trip");
+        assert_eq!(read_back.loudness.channel_positions, positions);
+        assert_eq!(read_back, settings);
+
+        // A value that is not a list of positions is refused rather than
+        // quietly read as the published layout.
+        for bad in [
+            serde_json::json!({"azimuth_degrees": 0.0}),
+            serde_json::json!([{"azimuth_degrees": 0.0}]),
+            serde_json::json!([{"azimuth_degrees": 0.0, "elevation_degrees": 120.0}]),
+            serde_json::json!([{"azimuth_degrees": 0.0, "elevation_degrees": 0.0, "low_frequency_effect": "yes"}]),
+        ] {
+            let mut values = settings.to_values();
+            values.insert("voice_loudness_channel_positions".into(), bad.clone());
+            assert!(
+                VoiceChainSettings::from_values(&values).is_err(),
+                "{bad} must be refused"
+            );
+        }
     }
 
     #[test]
