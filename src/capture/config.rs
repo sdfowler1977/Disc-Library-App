@@ -893,6 +893,16 @@ impl EngineSettings {
         if self.studio.output_height == 0 || self.studio.output_height % 2 != 0 {
             return Err("The studio output height must be a positive even number".into());
         }
+        for (mode, bf) in [("basic", self.basic.bframes), ("studio", self.studio.bframes)] {
+            // Bounded by the unsigned 8-bit encoder field (`u8::MIN..=u8::MAX`, 0..=255)
+            // in `ContainerEncodeOptions::bframes` and `H264Config::b_frames`.
+            if bf > u32::from(u8::MAX) {
+                return Err(format!(
+                    "The {mode} bframes value {bf} is outside the 0..={} u8 encoder field range",
+                    u8::MAX
+                ));
+            }
+        }
         if self.basic.video_bitrate_kbps == 0 {
             return Err("The basic video bitrate must be positive".into());
         }

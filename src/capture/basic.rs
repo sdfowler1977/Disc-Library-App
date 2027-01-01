@@ -3785,29 +3785,24 @@ mod tests {
             assert!(out_path.is_file());
         }
 
-        // Values outside the u8 encoder field range fail cleanly instead of clamping.
+        // Values outside the u8 encoder field range fail at save/registry validation time
+        // instead of waiting until capture time or silently clamping.
         let mut bad_reg = SettingsRegistry::new();
-        bad_reg
+        let reg_err = bad_reg
             .set_user("output.bframes", SettingValue::Int(256))
-            .unwrap();
-        let err = match build_basic_container_options(
-            RecordingContainer::Mp4,
-            64,
-            48,
-            30,
-            1_500,
-            Some((48_000, 2)),
-            true,
-            EncoderPreference::Software,
-            "h264",
-            "vbr",
-            30,
-            Some(&bad_reg),
-        ) {
-            Ok(_) => panic!("output.bframes=256 exceeds u8 storage and must fail cleanly"),
-            Err(err) => err,
-        };
-        assert!(err.contains("output.bframes"), "{err}");
+            .expect_err("output.bframes=256 exceeds u8 storage and must fail at save time")
+            .to_string();
+        assert!(
+            reg_err.contains("output.bframes") || reg_err.contains("255"),
+            "{reg_err}"
+        );
+
+        let mut bad_engine = EngineSettings::default();
+        bad_engine.basic.bframes = 256;
+        let engine_err = bad_engine
+            .validate()
+            .expect_err("EngineSettings::validate must reject bframes > u8::MAX");
+        assert!(engine_err.contains("255"), "{engine_err}");
 
         let _ = fs::remove_dir_all(&dir);
     }

@@ -4252,3 +4252,28 @@ fn speech_boost_enabled_reflects_flv_single_track_default_and_explicit_override(
     assert_eq!(mkv_view.origin, Origin::BuiltInDefault);
     assert!(mkv_view.notice.is_none());
 }
+
+#[test]
+fn output_bframes_enforces_u8_encoder_field_range() {
+    let mut reg = SettingsRegistry::new();
+    for valid in [0i128, 2, 16, 255] {
+        reg.set_user("output.bframes", SettingValue::Int(valid))
+            .unwrap_or_else(|e| panic!("output.bframes must accept {valid}: {e}"));
+        assert_eq!(reg.get_int("output.bframes").unwrap(), valid as i64);
+    }
+    for invalid in [-1i128, 256, 300] {
+        let err = reg
+            .set_user("output.bframes", SettingValue::Int(invalid))
+            .expect_err(&format!("output.bframes must reject {invalid}"))
+            .to_string();
+        assert!(
+            err.contains("255") || err.contains("0") || err.contains("output.bframes"),
+            "unexpected error for output.bframes={invalid}: {err}"
+        );
+    }
+    let bad_doc = json!({"overrides": {"output.bframes": 256}}).to_string();
+    assert!(
+        SettingsRegistry::from_json(&bad_doc).is_err(),
+        "from_json must refuse output.bframes=256"
+    );
+}

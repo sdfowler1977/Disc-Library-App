@@ -14735,7 +14735,10 @@ static STUDIO_INTS: &[(&str, &str, i64, Unit, Rule)] = &[
         ("output.buffer_size_kbps", "Rate-control VBV buffer (zero auto)", 0, Unit::KilobitsPerSecond, Rule::NonNegative),
         ("output.qp_crf", "Constant quality QP / CRF level", 18, Unit::Level, Rule::NonNegative),
         ("output.keyframe_interval_sec", "Keyframe interval (zero auto)", 2, Unit::Seconds, Rule::NonNegative),
-        ("output.bframes", "Consecutive B-frames", 2, Unit::Count, Rule::NonNegative),
+        // Bounded by the unsigned 8-bit encoder field (`u8::MIN..=u8::MAX`, 0..=255)
+        // in `ContainerEncodeOptions::bframes` and `H264Config::b_frames`; no video
+        // codec standard in this set defines a separate B-frame count limit.
+        ("output.bframes", "Consecutive B-frames", 2, Unit::Count, Rule::BoundedInt { min: 0, max: u8::MAX as i64 }),
         ("output.lookahead_frames", "Encoder lookahead frames", 4, Unit::Count, Rule::NonNegative),
         ("output.split_minutes", "Split recording interval", 0, Unit::Minutes, Rule::NonNegative),
         ("output.split_megabytes", "Split recording file size", 0, Unit::Megabytes, Rule::NonNegative),

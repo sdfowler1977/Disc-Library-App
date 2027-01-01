@@ -63,7 +63,7 @@ pub use disc_library::content_match;
 mod crash_safe_mp4;
 mod container_recording;
 mod conversion_profiles;
-#[allow(dead_code)] mod delivery_presets;
+mod delivery_presets;
 mod custom_capture_profiles;
 mod recording_recovery_prompt;
 mod queue_widgets;

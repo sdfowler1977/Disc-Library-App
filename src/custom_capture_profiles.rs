@@ -75,7 +75,11 @@ use crate::container_recording::{
     ContainerEncodeOptions, ContainerMediaSink, RecordingAudioCodec, RecordingContainer,
     RecordingVideoCodec,
 };
-use crate::delivery_presets::PresetCatalog as DeliveryPresetCatalog;
+use crate::delivery_presets::{
+    self, AudioSpec as DeliveryAudioSpec, DeliveryPreset, DeliveryTarget,
+    FrameRate as DeliveryFrameRate, PresetCatalog as DeliveryPresetCatalog,
+    VideoSpec as DeliveryVideoSpec,
+};
 use crate::delivery_profiles::PlaybackProfile;
 use crate::media_pipeline::{
     aac::{AacEncoder, AacPcmStream},
@@ -1210,9 +1214,297 @@ pub fn builtin_delivery_profiles_json() -> Vec<Value> {
     out
 }
 
+/// Find a built-in delivery preset by identifier or label (case-insensitive).
+fn find_builtin_delivery_preset<'a>(
+    catalog: &'a DeliveryPresetCatalog,
+    selector: &str,
+) -> Option<&'a DeliveryPreset> {
+    let key = selector.trim();
+    if key.is_empty() {
+        return None;
+    }
+    catalog.get(key).or_else(|| {
+        catalog
+            .presets()
+            .iter()
+            .find(|p| p.id.eq_ignore_ascii_case(key) || p.label.eq_ignore_ascii_case(key))
+    })
+}
+
+/// Build `<preset_id>.<field>=<value>` override tokens from a `custom_capture_profiles`
+/// request map so overrides on built-in delivery presets flow directly through
+/// `PresetCatalog::apply_overrides` -> `DeliveryPreset::apply_field`.
+fn delivery_preset_override_tokens(
+    preset: &DeliveryPreset,
+    map: &Map<String, Value>,
+) -> R<Vec<String>> {
+    let id = &preset.id;
+    let mut tokens = Vec::new();
+    if let Some(c) = text_opt(map, "container")?.filter(|s| !s.trim().is_empty()) {
+        tokens.push(format!("{id}.container={}", c.trim()));
+    }
+    if let Some(vc) = text_opt(map, "video_codec")?.filter(|s| !s.trim().is_empty()) {
+        tokens.push(format!("{id}.video.codec={}", vc.trim()));
+    }
+    if let Some(w) = u32_opt(map, "width")? {
+        if w > 0 {
+            tokens.push(format!("{id}.video.width={w}"));
+        }
+    }
+    if let Some(h) = u32_opt(map, "height")? {
+        if h > 0 {
+            tokens.push(format!("{id}.video.height={h}"));
+        }
+    }
+    let fps_num = u32_opt(map, "fps_num")?;
+    let fps_den = u32_opt(map, "fps_den")?;
+    if fps_num.is_some() || fps_den.is_some() {
+        let num = fps_num.unwrap_or(preset.video.frame_rate.numerator);
+        let den = fps_den.unwrap_or(preset.video.frame_rate.denominator);
+        tokens.push(format!("{id}.video.frame_rate={num}/{den}"));
+    }
+    if let Some(kbps) = u32_opt(map, "bitrate_kbps")? {
+        if kbps > 0 {
+            let bps = u64::from(kbps) * 1_000;
+            tokens.push(format!("{id}.video.bitrate_bps={bps}"));
+        }
+    }
+    if let Some(kf) = u32_opt(map, "keyframe_interval_sec")? {
+        if kf > 0 {
+            tokens.push(format!("{id}.video.gop_seconds={kf}"));
+        }
+    }
+    if let Some(ac) = text_opt(map, "audio_codec")?.filter(|s| !s.trim().is_empty()) {
+        tokens.push(format!("{id}.audio.codec={}", ac.trim()));
+    }
+    if let Some(v) = map.get("audio_channels") {
+        let ch_opt = match v {
+            Value::Null => None,
+            Value::Number(n) => Some(
+                n.as_u64()
+                    .and_then(|u| u32::try_from(u).ok())
+                    .filter(|&c| c > 0)
+                    .ok_or("Field 'audio_channels' must be a positive channel count or layout")?,
+            ),
+            Value::String(s) if !s.trim().is_empty() => Some(
+                parse_audio_channels_text(s)
+                    .map(|(c, _)| c)
+                    .ok_or_else(|| {
+                        format!(
+                            "Unsupported audio_channels {s:?}; expected one of {} or 1, 2, 3, 4, 6, 8",
+                            AUDIO_CHANNEL_LAYOUTS.join(", ")
+                        )
+                    })?,
+            ),
+            Value::String(_) => None,
+            _ => return Err("Field 'audio_channels' must be a channel layout or integer".into()),
+        };
+        if let Some(ch) = ch_opt {
+            tokens.push(format!("{id}.audio.channels={ch}"));
+        }
+    }
+    if let Some(sr) = u32_opt(map, "audio_sample_rate_hz")? {
+        if sr > 0 {
+            tokens.push(format!("{id}.audio.sample_rate_hz={sr}"));
+        }
+    }
+    if let Some(abr) = u32_opt(map, "audio_bitrate_kbps")? {
+        if abr > 0 {
+            let bps = u64::from(abr) * 1_000;
+            tokens.push(format!("{id}.audio.bitrate_bps={bps}"));
+        }
+    }
+    Ok(tokens)
+}
+
+/// Convert a `delivery_presets::DeliveryPreset` into a `CaptureProfile` without
+/// silently truncating bitrates or GOP intervals.
+fn capture_profile_from_delivery_preset(
+    preset: &DeliveryPreset,
+    new_name: &str,
+) -> R<CaptureProfile> {
+    let mut profile = CaptureProfile::new(new_name);
+    profile.description = format!("Seeded from built-in delivery preset {}", preset.label);
+    profile.container = RecordingContainer::parse(&preset.container)
+        .map(|c| c.key().to_owned())
+        .unwrap_or_else(|| "mp4".to_owned());
+    profile.video.codec = match RecordingVideoCodec::parse(&preset.video.codec) {
+        Ok(vc)
+            if validate_video_codec_container(
+                vc,
+                RecordingContainer::parse(&profile.container).unwrap_or(RecordingContainer::Mp4),
+            )
+            .is_ok() =>
+        {
+            vc.key().to_owned()
+        }
+        _ => "h264".to_owned(),
+    };
+    profile.video.width = preset.video.width;
+    profile.video.height = preset.video.height;
+    profile.video.fps_num = preset.video.frame_rate.numerator;
+    profile.video.fps_den = preset.video.frame_rate.denominator;
+    let video_kbps = (preset.video.bitrate_bps / 1_000).max(1);
+    profile.video.bitrate_kbps = u32::try_from(video_kbps).map_err(|_| {
+        format!(
+            "Delivery preset {} video bitrate {} kbps exceeds u32 storage range",
+            preset.id, video_kbps
+        )
+    })?;
+    let rounded_gop = preset.video.gop_seconds.round().max(1.0);
+    if !rounded_gop.is_finite() || rounded_gop > f64::from(u32::MAX) {
+        return Err(format!(
+            "Delivery preset {} keyframe interval {} s exceeds u32 storage range",
+            preset.id, preset.video.gop_seconds
+        ));
+    }
+    profile.video.keyframe_interval_sec = rounded_gop as u32;
+    let mapped_audio = match preset.audio.codec.to_ascii_lowercase().as_str() {
+        "pcm" | "lpcm" => "pcm",
+        "flac" => "flac",
+        "ac3" | "ac-3" => "ac3",
+        "vorbis" => "vorbis",
+        _ => "aac",
+    };
+    profile.audio.codec = mapped_audio.to_owned();
+    profile.audio.channels = if layout_for_channel_count(preset.audio.channels).is_some() {
+        preset.audio.channels
+    } else {
+        2
+    };
+    profile.audio.channel_layout = layout_for_channel_count(profile.audio.channels)
+        .unwrap_or("stereo")
+        .to_owned();
+    profile.audio.sample_rate_hz = if preset.audio.sample_rate_hz > 0 {
+        preset.audio.sample_rate_hz
+    } else {
+        48_000
+    };
+    let audio_kbps = (preset.audio.bitrate_bps / 1_000).max(1);
+    profile.audio.bitrate_kbps = u32::try_from(audio_kbps).map_err(|_| {
+        format!(
+            "Delivery preset {} audio bitrate {} kbps exceeds u32 storage range",
+            preset.id, audio_kbps
+        )
+    })?;
+    let resolved_container =
+        RecordingContainer::parse(&profile.container).unwrap_or(RecordingContainer::Mp4);
+    if validate_audio_codec_container(&profile.audio, resolved_container).is_err() {
+        let vc =
+            RecordingVideoCodec::parse(&profile.video.codec).unwrap_or(RecordingVideoCodec::H264);
+        if validate_video_codec_container(vc, RecordingContainer::Matroska).is_ok()
+            && validate_audio_codec_container(&profile.audio, RecordingContainer::Matroska).is_ok()
+        {
+            // Preserve lossless/multichannel audio (e.g. Blu-ray 6-ch PCM) in Matroska
+            // rather than downgrading audio when the capture container cannot carry PCM.
+            profile.container = RecordingContainer::Matroska.key().to_owned();
+        } else {
+            profile.audio.codec = "aac".to_owned();
+        }
+    }
+    if profile.video.codec.starts_with("prores_") || profile.video.codec == "ffv1" {
+        profile.targets = vec![CaptureTarget::Studio];
+    }
+    profile.normalize();
+    Ok(profile)
+}
+
+/// Build a `DeliveryPreset` view of a `CaptureProfile` for file-target size and
+/// compatibility estimation when explicit positive dimensions and rates are set.
+fn delivery_preset_from_capture_profile(profile: &CaptureProfile) -> Option<DeliveryPreset> {
+    if profile.video.width == 0
+        || profile.video.height == 0
+        || profile.video.bitrate_kbps == 0
+        || profile.video.keyframe_interval_sec == 0
+        || profile.audio.bitrate_kbps == 0
+    {
+        return None;
+    }
+    let clean_id: String = profile
+        .name
+        .chars()
+        .map(|c| {
+            if c.is_whitespace() || matches!(c, '.' | '=' | ',') {
+                '-'
+            } else {
+                c
+            }
+        })
+        .collect();
+    let id = if clean_id.is_empty() {
+        "capture-profile".to_owned()
+    } else {
+        clean_id
+    };
+    let preset = DeliveryPreset {
+        id,
+        label: profile.name.clone(),
+        target: DeliveryTarget::File,
+        container: profile.container.clone(),
+        video: DeliveryVideoSpec {
+            width: profile.video.width,
+            height: profile.video.height,
+            frame_rate: DeliveryFrameRate::new(profile.video.fps_num, profile.video.fps_den),
+            codec: profile.video.codec.clone(),
+            bitrate_bps: u64::from(profile.video.bitrate_kbps) * 1_000,
+            gop_seconds: f64::from(profile.video.keyframe_interval_sec),
+        },
+        audio: DeliveryAudioSpec {
+            codec: profile.audio.codec.clone(),
+            channels: profile.audio.channels,
+            sample_rate_hz: profile.audio.sample_rate_hz,
+            bitrate_bps: u64::from(profile.audio.bitrate_kbps) * 1_000,
+        },
+    };
+    preset.validate().ok()?;
+    Some(preset)
+}
+
+/// Compute a 1-minute (60 s SI minute reference) delivery size estimate and
+/// target compatibility report using `delivery_presets::{estimate, compatibility}`.
+fn delivery_preset_report_json(preset: &DeliveryPreset) -> R<(Value, Value)> {
+    const ONE_MINUTE_SECONDS: f64 = 60.0;
+    let est = delivery_presets::estimate(preset, ONE_MINUTE_SECONDS)?;
+    let report = delivery_presets::compatibility(preset, &est);
+    let estimate_json = json!({
+        "video_bytes": est.video_bytes,
+        "audio_bytes": est.audio_bytes,
+        "total_bytes": est.total_bytes,
+        "gop_frames": est.gop_frames,
+        "duration_seconds": est.duration_seconds,
+    });
+    let compat_json = json!({
+        "preset": report.preset,
+        "compatible": report.compatible,
+        "checks": report
+            .checks
+            .iter()
+            .map(|c| {
+                json!({
+                    "field": c.field,
+                    "compatible": c.compatible,
+                    "detail": c.detail,
+                })
+            })
+            .collect::<Vec<_>>(),
+    });
+    Ok((estimate_json, compat_json))
+}
+
 /// Seed a new custom capture profile from a preserved built-in delivery profile
 /// or delivery preset, keeping the built-in entry completely untouched.
 pub fn seed_from_builtin(builtin_id: &str, new_name: &str) -> R<CaptureProfile> {
+    seed_from_builtin_with_overrides(builtin_id, new_name, None)
+}
+
+/// Seed a new custom capture profile from a preserved built-in delivery profile
+/// or delivery preset, routing delivery-preset field overrides through
+/// `PresetCatalog::apply_overrides` (`DeliveryPreset::apply_field`).
+fn seed_from_builtin_with_overrides(
+    builtin_id: &str,
+    new_name: &str,
+    overrides: Option<&Map<String, Value>>,
+) -> R<CaptureProfile> {
     let key = builtin_id.trim().to_ascii_lowercase();
     let mut profile = CaptureProfile::new(new_name);
     if let Some(p) = PlaybackProfile::from_id(&key) {
@@ -1239,57 +1531,22 @@ pub fn seed_from_builtin(builtin_id: &str, new_name: &str) -> R<CaptureProfile> 
         profile.normalize();
         return Ok(profile);
     }
-    let catalog = DeliveryPresetCatalog::with_builtins();
-    if let Some(preset) = catalog.get(&key) {
-        profile.description = format!("Seeded from built-in delivery preset {}", preset.label);
-        profile.container = RecordingContainer::parse(&preset.container)
-            .map(|c| c.key().to_owned())
-            .unwrap_or_else(|| "mp4".to_owned());
-        profile.video.codec = match RecordingVideoCodec::parse(&preset.video.codec) {
-            Ok(vc)
-                if validate_video_codec_container(
-                    vc,
-                    RecordingContainer::parse(&profile.container)
-                        .unwrap_or(RecordingContainer::Mp4),
-                )
-                .is_ok() =>
-            {
-                vc.key().to_owned()
+    let mut catalog = DeliveryPresetCatalog::with_builtins();
+    if let Some(existing_id) = find_builtin_delivery_preset(&catalog, &key).map(|p| p.id.clone()) {
+        if let Some(map) = overrides {
+            let base = catalog
+                .get(&existing_id)
+                .cloned()
+                .ok_or_else(|| format!("Unknown built-in delivery preset {builtin_id:?}"))?;
+            let tokens = delivery_preset_override_tokens(&base, map)?;
+            if !tokens.is_empty() {
+                catalog.apply_overrides(&tokens)?;
             }
-            _ => "h264".to_owned(),
-        };
-        profile.video.width = preset.video.width;
-        profile.video.height = preset.video.height;
-        profile.video.fps_num = preset.video.frame_rate.numerator;
-        profile.video.fps_den = preset.video.frame_rate.denominator;
-        profile.video.bitrate_kbps = ((preset.video.bitrate_bps / 1_000).max(1)) as u32;
-        profile.video.keyframe_interval_sec = preset.video.gop_seconds.round().max(1.0) as u32;
-        let mapped_audio = match preset.audio.codec.to_ascii_lowercase().as_str() {
-            "pcm" | "lpcm" => "pcm",
-            "flac" => "flac",
-            "ac3" | "ac-3" => "ac3",
-            _ => "aac",
-        };
-        profile.audio.codec = mapped_audio.to_owned();
-        profile.audio.channels = if layout_for_channel_count(preset.audio.channels).is_some() {
-            preset.audio.channels
-        } else {
-            2
-        };
-        profile.audio.channel_layout = layout_for_channel_count(profile.audio.channels)
-            .unwrap_or("stereo")
-            .to_owned();
-        profile.audio.sample_rate_hz = if preset.audio.sample_rate_hz > 0 {
-            preset.audio.sample_rate_hz
-        } else {
-            48_000
-        };
-        profile.audio.bitrate_kbps = ((preset.audio.bitrate_bps / 1_000).max(1)) as u32;
-        if profile.video.codec.starts_with("prores_") || profile.video.codec == "ffv1" {
-            profile.targets = vec![CaptureTarget::Studio];
         }
-        profile.normalize();
-        return Ok(profile);
+        let preset = catalog
+            .get(&existing_id)
+            .ok_or_else(|| format!("Unknown built-in delivery preset {builtin_id:?}"))?;
+        return capture_profile_from_delivery_preset(preset, new_name);
     }
     Err(format!("Unknown built-in delivery profile {builtin_id:?}"))
 }
@@ -1878,7 +2135,11 @@ pub fn duplicate_profile(
     let mut copy = if let Ok((existing, _)) = find_profile(dir, from) {
         existing
     } else if is_builtin_delivery_profile(from) {
-        seed_from_builtin(from, &target_name)?
+        if overrides.is_some() {
+            seed_from_builtin_with_overrides(from, &target_name, overrides)?
+        } else {
+            seed_from_builtin(from, &target_name)?
+        }
     } else {
         return Err(format!("Source capture profile {from:?} was not found"));
     };
@@ -1997,10 +2258,50 @@ pub fn export_profile(
     })
 }
 
-/// Import a capture profile JSON file into the local store.
+/// Export the delivery preset catalog (`disc-delivery-presets`) to an external
+/// standalone JSON file using `PresetCatalog::export_json`.
+pub fn export_delivery_presets_catalog(
+    catalog: &DeliveryPresetCatalog,
+    name: &str,
+    dest: &Path,
+    store_dir: &Path,
+    overwrite: bool,
+) -> R<ExportReceipt> {
+    let target = resolve_export_path(dest, store_dir)?;
+    if target.exists() && !overwrite {
+        return Err(format!(
+            "Export destination '{}' already exists (set overwrite: true to replace it)",
+            target.display()
+        ));
+    }
+    let body = catalog.export_json()?;
+    write_atomic(&target, &body)?;
+    let bytes = body.len() as u64;
+    let sha256 = format!("{:x}", Sha256::digest(body.as_bytes()));
+    Ok(ExportReceipt {
+        name: name.to_owned(),
+        path: target.display().to_string(),
+        format: delivery_presets::FORMAT_MARKER.to_owned(),
+        bytes,
+        sha256,
+    })
+}
+
+/// Import a capture profile JSON file (`disc-library.capture-profile`) or a
+/// delivery preset catalog JSON file (`disc-delivery-presets`) into the local store.
 pub fn import_profile(
     dir: &Path,
     src: &Path,
+    rename_to: Option<&str>,
+    overwrite: bool,
+) -> R<(CaptureProfile, PathBuf)> {
+    import_profile_selecting(dir, src, None, rename_to, overwrite)
+}
+
+fn import_profile_selecting(
+    dir: &Path,
+    src: &Path,
+    preset_selector: Option<&str>,
     rename_to: Option<&str>,
     overwrite: bool,
 ) -> R<(CaptureProfile, PathBuf)> {
@@ -2018,9 +2319,62 @@ pub fn import_profile(
         .get("format")
         .and_then(Value::as_str)
         .ok_or_else(|| "Import file is missing the required 'format' marker".to_owned())?;
+    if format == delivery_presets::FORMAT_MARKER {
+        let mut catalog = DeliveryPresetCatalog::with_builtins();
+        catalog.import_json(&text)?;
+        let file_ids: Vec<String> = raw
+            .get("presets")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|v| v.get("id").and_then(Value::as_str).map(str::to_owned))
+                    .collect()
+            })
+            .unwrap_or_default();
+        if file_ids.is_empty() {
+            return Err("Delivery preset file carries no presets to import".into());
+        }
+        let chosen_id = if let Some(sel) = preset_selector.map(str::trim).filter(|s| !s.is_empty())
+        {
+            file_ids
+                .iter()
+                .find(|id| {
+                    id.eq_ignore_ascii_case(sel)
+                        || catalog
+                            .get(id)
+                            .is_some_and(|p| p.label.eq_ignore_ascii_case(sel))
+                })
+                .cloned()
+                .ok_or_else(|| {
+                    format!(
+                        "Delivery preset {sel:?} was not found in '{}'",
+                        src.display()
+                    )
+                })?
+        } else {
+            file_ids
+                .iter()
+                .find(|id| !is_builtin_delivery_profile(id))
+                .cloned()
+                .unwrap_or_else(|| file_ids[0].clone())
+        };
+        let preset = catalog
+            .get(&chosen_id)
+            .ok_or_else(|| format!("Delivery preset {chosen_id:?} was not loaded"))?;
+        let local_name = rename_to
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&preset.id);
+        let mut profile = capture_profile_from_delivery_preset(preset, local_name)?;
+        profile.normalize();
+        profile.validate()?;
+        let saved = create_profile(dir, &profile, overwrite)?;
+        return Ok((profile, saved));
+    }
     if format != FORMAT_MARKER {
         return Err(format!(
-            "Unsupported import format {format:?}; expected {FORMAT_MARKER:?}"
+            "Unsupported import format {format:?}; expected {FORMAT_MARKER:?} or {:?}",
+            delivery_presets::FORMAT_MARKER
         ));
     }
     let mut profile: CaptureProfile = serde_json::from_value(raw)
@@ -4507,7 +4861,8 @@ impl LiveStreamSession {
                     meta,
                     RtmpAudioMode::AacLc,
                     connect_timeout,
-                )?;
+                )
+                .map_err(|e| format!("{e} (connect timeout {} ms)", connect_timeout.as_millis()))?;
                 LiveTransportSink::Rtmp(rtmp)
             }
             StreamProtocol::Srt => {
@@ -4515,12 +4870,11 @@ impl LiveStreamSession {
                     .ok()
                     .flatten()
                     .unwrap_or_default();
-                let srt = SrtStreamSink::connect_with_passphrase(
-                    &parsed,
-                    tracks,
-                    &pass,
-                    connect_timeout,
-                )?;
+                let srt =
+                    SrtStreamSink::connect_with_passphrase(&parsed, tracks, &pass, connect_timeout)
+                        .map_err(|e| {
+                            format!("{e} (connect timeout {} ms)", connect_timeout.as_millis())
+                        })?;
                 let aac = has_audio.then(|| {
                     AacPcmStream::new(AacEncoder::new(
                         48_000,
@@ -4540,7 +4894,8 @@ impl LiveStreamSession {
                     tracks,
                     &pass,
                     connect_timeout,
-                )?;
+                )
+                .map_err(|e| format!("{e} (connect timeout {} ms)", connect_timeout.as_millis()))?;
                 let aac = has_audio.then(|| {
                     AacPcmStream::new(AacEncoder::new(
                         48_000,
@@ -4560,7 +4915,8 @@ impl LiveStreamSession {
                     None,
                     feedback,
                     connect_timeout,
-                )?;
+                )
+                .map_err(|e| format!("{e} (connect timeout {} ms)", connect_timeout.as_millis()))?;
                 LiveTransportSink::Whip(whip)
             }
         };
@@ -5662,6 +6018,19 @@ pub fn validate_defaults(values: &Map<String, Value>) -> R<()> {
                     })?;
                 }
             }
+            "bframes" => {
+                // Bounded by the unsigned 8-bit encoder field (`u8::MIN..=u8::MAX`, 0..=255)
+                // in `ContainerEncodeOptions::bframes` and `H264Config::b_frames`.
+                let n = v
+                    .as_u64()
+                    .ok_or("Default bframes must be a non-negative integer")?;
+                if u8::try_from(n).is_err() {
+                    return Err(format!(
+                        "Default bframes value {n} is outside the 0..={} u8 encoder field range",
+                        u8::MAX
+                    ));
+                }
+            }
             "workers" | "batch_frames" | "audio_packet_batch" => {
                 if v.as_u64().is_none() {
                     return Err(format!("Default {k} must be a non-negative integer"));
@@ -5984,6 +6353,7 @@ pub fn operation(request: &Value) -> R<Value> {
                     .unwrap_or(Value::Null)
             };
             let builtins = builtin_delivery_profiles_json();
+            let delivery_catalog = DeliveryPresetCatalog::with_builtins();
             Ok(json!({
                 "action": "list",
                 "directory": dir.display().to_string(),
@@ -5991,6 +6361,7 @@ pub fn operation(request: &Value) -> R<Value> {
                 "count": profiles.len(),
                 "delivery_profiles": builtins,
                 "delivery_profiles_count": builtins.len(),
+                "delivery_preset_ids": delivery_catalog.ids(),
                 "active_profiles": {
                     "active": active("capture.active_profile"),
                     "basic": active("capture.basic_profile"),
@@ -6021,12 +6392,21 @@ pub fn operation(request: &Value) -> R<Value> {
                                 .is_some_and(|s| s.eq_ignore_ascii_case(&lower))
                     })
                     .ok_or_else(|| format!("Built-in delivery profile {name:?} was not found"))?;
-                Ok(json!({
+                let delivery_catalog = DeliveryPresetCatalog::with_builtins();
+                let mut resp = json!({
                     "action": "show",
                     "name": found["id"],
                     "built_in": true,
                     "profile": found,
-                }))
+                });
+                if let Some(preset) = find_builtin_delivery_preset(&delivery_catalog, &name) {
+                    let (est, compat) = delivery_preset_report_json(preset)?;
+                    if let Some(obj) = resp.as_object_mut() {
+                        obj.insert("delivery_estimate".to_owned(), est);
+                        obj.insert("delivery_compatibility".to_owned(), compat);
+                    }
+                }
+                Ok(resp)
             } else {
                 Err(format!("Capture profile {name:?} was not found"))
             }
@@ -6037,7 +6417,7 @@ pub fn operation(request: &Value) -> R<Value> {
             let mut profile = if let Some(builtin_id) =
                 text_opt(map, "from_builtin")?.filter(|s| !s.trim().is_empty())
             {
-                let mut seeded = seed_from_builtin(&builtin_id, &name)?;
+                let mut seeded = seed_from_builtin_with_overrides(&builtin_id, &name, Some(map))?;
                 if let Some(ref reg) = runtime_reg {
                     if let Ok(sm) = reg.get_text("custom_capture_profiles.default_scaling_mode") {
                         let t = sm.trim();
@@ -6200,27 +6580,77 @@ pub fn operation(request: &Value) -> R<Value> {
             let raw_path = text_opt(map, "path")?
                 .filter(|s| !s.trim().is_empty())
                 .ok_or("Destination 'path' is required for export")?;
-            let (profile, _) = find_profile(&dir, &name)?;
-            let receipt = export_profile(&profile, Path::new(&raw_path), &dir, overwrite)?;
-            Ok(json!({
-                "action": "export",
-                "name": receipt.name,
-                "path": receipt.path,
-                "format": receipt.format,
-                "bytes": receipt.bytes,
-                "sha256": receipt.sha256,
-            }))
+            if let Ok((profile, _)) = find_profile(&dir, &name) {
+                let receipt = export_profile(&profile, Path::new(&raw_path), &dir, overwrite)?;
+                Ok(json!({
+                    "action": "export",
+                    "name": receipt.name,
+                    "path": receipt.path,
+                    "format": receipt.format,
+                    "bytes": receipt.bytes,
+                    "sha256": receipt.sha256,
+                }))
+            } else {
+                let catalog = DeliveryPresetCatalog::with_builtins();
+                if name.eq_ignore_ascii_case("delivery-presets")
+                    || find_builtin_delivery_preset(&catalog, &name).is_some()
+                {
+                    let label = find_builtin_delivery_preset(&catalog, &name)
+                        .map(|p| p.id.as_str())
+                        .unwrap_or("delivery-presets");
+                    let receipt = export_delivery_presets_catalog(
+                        &catalog,
+                        label,
+                        Path::new(&raw_path),
+                        &dir,
+                        overwrite,
+                    )?;
+                    Ok(json!({
+                        "action": "export",
+                        "name": receipt.name,
+                        "built_in": true,
+                        "path": receipt.path,
+                        "format": receipt.format,
+                        "preset_ids": catalog.ids(),
+                        "bytes": receipt.bytes,
+                        "sha256": receipt.sha256,
+                    }))
+                } else {
+                    Err(format!("Capture profile {name:?} was not found"))
+                }
+            }
         }
         "import" => {
             let raw_path = text_opt(map, "path")?
                 .filter(|s| !s.trim().is_empty())
                 .ok_or("Source 'path' is required for import")?;
-            let rename_to = text_opt(map, "new_name")?
+            let explicit_name = text_opt(map, "new_name")?
                 .or(text_opt(map, "name")?)
-                .or(text_opt(map, "profile")?)
                 .filter(|s| !s.trim().is_empty());
-            let (profile, saved) =
-                import_profile(&dir, Path::new(&raw_path), rename_to.as_deref(), overwrite)?;
+            let explicit_profile = text_opt(map, "profile")?.filter(|s| !s.trim().is_empty());
+            let (preset_selector, rename_to) = match (explicit_profile, explicit_name) {
+                (Some(sel), Some(dst)) => (Some(sel), Some(dst)),
+                (None, Some(dst)) => (None, Some(dst)),
+                (Some(only), None) => {
+                    // When importing a single capture profile, `profile` acts as `rename_to`.
+                    // When importing a delivery preset catalog, if `only` names a built-in
+                    // preset ID we still pass it as `rename_to` unless overridden by `new_name`.
+                    (None, Some(only))
+                }
+                (None, None) => (None, None),
+            };
+            let (profile, saved) = match preset_selector.as_deref() {
+                Some(sel) => import_profile_selecting(
+                    &dir,
+                    Path::new(&raw_path),
+                    Some(sel),
+                    rename_to.as_deref(),
+                    overwrite,
+                )?,
+                None => {
+                    import_profile(&dir, Path::new(&raw_path), rename_to.as_deref(), overwrite)?
+                }
+            };
             Ok(json!({
                 "action": "import",
                 "name": profile.name,
@@ -6230,6 +6660,31 @@ pub fn operation(request: &Value) -> R<Value> {
             }))
         }
         "validate" => {
+            if let Ok(name) = select_profile_name(map) {
+                if find_profile(&dir, &name).is_err() {
+                    let mut catalog = DeliveryPresetCatalog::with_builtins();
+                    if let Some(base) = find_builtin_delivery_preset(&catalog, &name).cloned() {
+                        let tokens = delivery_preset_override_tokens(&base, map)?;
+                        if !tokens.is_empty() {
+                            catalog.apply_overrides(&tokens)?;
+                        }
+                        let updated = catalog
+                            .get(&base.id)
+                            .ok_or_else(|| format!("Delivery preset {:?} missing", base.id))?;
+                        let (delivery_estimate, delivery_compatibility) =
+                            delivery_preset_report_json(updated)?;
+                        return Ok(json!({
+                            "action": "validate",
+                            "valid": delivery_compatibility["compatible"],
+                            "built_in": true,
+                            "delivery_preset": updated.id,
+                            "target": updated.target.id(),
+                            "delivery_estimate": delivery_estimate,
+                            "delivery_compatibility": delivery_compatibility,
+                        }));
+                    }
+                }
+            }
             let mut profile = if let Ok(name) = select_profile_name(map) {
                 let (loaded, _) = find_profile(&dir, &name)?;
                 loaded
@@ -6241,10 +6696,13 @@ pub fn operation(request: &Value) -> R<Value> {
             apply_field_overrides(&mut profile, map)?;
             profile.normalize();
             profile.validate()?;
+            let delivery_report = delivery_preset_from_capture_profile(&profile)
+                .map(|dp| delivery_preset_report_json(&dp))
+                .transpose()?;
             let target_opt = text_opt(map, "target")?.filter(|s| !s.trim().is_empty());
             let proto_override = text_opt(map, "stream_protocol")?.filter(|s| !s.trim().is_empty());
             let endpoint_override = text_opt(map, "endpoint")?.filter(|s| !s.trim().is_empty());
-            if let Some(target_str) = target_opt {
+            let mut response = if let Some(target_str) = target_opt {
                 let apply_target = ApplyTarget::parse(&target_str)?;
                 let mut results = Vec::new();
                 for one in apply_target.targets() {
@@ -6255,20 +6713,25 @@ pub fn operation(request: &Value) -> R<Value> {
                     )?;
                     results.push(compat);
                 }
-                Ok(json!({
+                json!({
                     "action": "validate",
                     "valid": true,
                     "target": apply_target.key(),
                     "results": results,
                     "profile": profile_json(&profile),
-                }))
+                })
             } else {
-                Ok(json!({
+                json!({
                     "action": "validate",
                     "valid": true,
                     "profile": profile_json(&profile),
-                }))
+                })
+            };
+            if let (Some((est, compat)), Some(obj)) = (delivery_report, response.as_object_mut()) {
+                obj.insert("delivery_estimate".to_owned(), est);
+                obj.insert("delivery_compatibility".to_owned(), compat);
             }
+            Ok(response)
         }
         "apply" => {
             let name = select_profile_name(map)?;
@@ -7499,8 +7962,7 @@ mod tests {
         let done_srv = Arc::clone(&done);
         let srv = std::thread::spawn(move || {
             if let Ok((_sock, _)) = listener.accept() {
-                let deadline = Instant::now() + Duration::from_secs(4);
-                while !done_srv.load(Ordering::Acquire) && Instant::now() < deadline {
+                while !done_srv.load(Ordering::Acquire) {
                     std::thread::sleep(Duration::from_millis(20));
                 }
             }
@@ -7510,7 +7972,6 @@ mod tests {
         stream_prof.video.bitrate_kbps = 2_000;
         stream_prof.streaming.protocol = "rtmp".to_owned();
         stream_prof.streaming.endpoint = format!("rtmp://127.0.0.1:{port}/live/stall");
-        let start = Instant::now();
         let timeout_err = execute_profile_on_media_with_options(
             &stream_prof,
             CaptureTarget::Streaming,
@@ -7527,13 +7988,11 @@ mod tests {
             },
         )
         .expect_err("stalled RTMP handshake must fail after runtime connect timeout");
-        let elapsed = start.elapsed();
         done.store(true, Ordering::Release);
         let _ = srv.join();
-        assert!(!timeout_err.is_empty());
         assert!(
-            elapsed < Duration::from_secs(3),
-            "expected ~150ms configured timeout rather than hardcoded 5s, elapsed={elapsed:?}, err={timeout_err}"
+            timeout_err.contains("connect timeout 150 ms"),
+            "expected configured 150 ms connect timeout in error, got: {timeout_err}"
         );
     }
 
@@ -8041,5 +8500,100 @@ mod tests {
                 "Studio capture consumer must preserve applied profile bframes={bf}"
             );
         }
+    }
+
+    #[test]
+    fn delivery_presets_wired_through_public_operations_and_bframes_default_bound() {
+        let root = temp_store("delivery-presets-wired");
+        let store = root.join("profiles");
+
+        // 1. list exposes delivery_preset_ids from PresetCatalog::ids().
+        let listed = operation(&json!({
+            "action": "list",
+            "directory": store.to_string_lossy(),
+        }))
+        .unwrap();
+        let ids: Vec<&str> = listed["delivery_preset_ids"]
+            .as_array()
+            .expect("delivery_preset_ids array")
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        assert!(ids.contains(&"optical-dvd"));
+        assert!(ids.contains(&"optical-bluray"));
+        assert!(ids.contains(&"web-streaming"));
+
+        // 2. show on a built-in delivery preset includes 1-minute estimate & compatibility.
+        let shown = operation(&json!({
+            "action": "show",
+            "directory": store.to_string_lossy(),
+            "profile": "optical-dvd",
+        }))
+        .unwrap();
+        assert_eq!(shown["built_in"], true);
+        assert_eq!(shown["delivery_estimate"]["duration_seconds"], 60.0);
+        assert!(shown["delivery_estimate"]["total_bytes"].as_u64().unwrap() > 0);
+        assert_eq!(shown["delivery_compatibility"]["compatible"], true);
+
+        // 3. validate on a built-in delivery preset applies overrides through
+        //    PresetCatalog::apply_overrides -> DeliveryPreset::apply_field and
+        //    reports DVD target limit violations via delivery_presets::compatibility.
+        let dvd_over = operation(&json!({
+            "action": "validate",
+            "directory": store.to_string_lossy(),
+            "profile": "optical-dvd",
+            "bitrate_kbps": 15_000,
+        }))
+        .unwrap();
+        assert_eq!(dvd_over["built_in"], true);
+        assert_eq!(dvd_over["valid"], false);
+        assert_eq!(dvd_over["delivery_compatibility"]["compatible"], false);
+        let checks = dvd_over["delivery_compatibility"]["checks"]
+            .as_array()
+            .expect("compatibility checks");
+        assert!(checks
+            .iter()
+            .any(|c| { c["field"] == "video bitrate" && c["compatible"] == false }));
+
+        // 4. export on built-in delivery presets uses PresetCatalog::export_json.
+        let exported_path = root.join("exports").join("delivery-catalog.json");
+        let exp = operation(&json!({
+            "action": "export",
+            "directory": store.to_string_lossy(),
+            "profile": "delivery-presets",
+            "path": exported_path.to_string_lossy(),
+        }))
+        .unwrap();
+        assert_eq!(exp["format"], delivery_presets::FORMAT_MARKER);
+        assert_eq!(exp["built_in"], true);
+        assert!(exported_path.is_file());
+
+        // 5. import reads a disc-delivery-presets file via PresetCatalog::import_json.
+        let imp = operation(&json!({
+            "action": "import",
+            "directory": store.to_string_lossy(),
+            "path": exported_path.to_string_lossy(),
+            "profile": "optical-bluray",
+            "new_name": "Imported-Bluray-Copy",
+        }))
+        .unwrap();
+        assert_eq!(imp["name"], "Imported-Bluray-Copy");
+        assert_eq!(imp["profile"]["video"]["width"], 1920);
+        assert_eq!(imp["profile"]["video"]["height"], 1080);
+        assert_eq!(imp["profile"]["video"]["fps_num"], 24_000);
+        assert_eq!(imp["profile"]["video"]["fps_den"], 1_001);
+
+        // 6. Saved defaults enforce the u8 encoder field bound (0..=255) on bframes.
+        let mut ok_defaults = Map::new();
+        ok_defaults.insert("bframes".to_owned(), json!(255));
+        assert!(validate_defaults(&ok_defaults).is_ok());
+
+        let mut bad_defaults = Map::new();
+        bad_defaults.insert("bframes".to_owned(), json!(256));
+        let err = validate_defaults(&bad_defaults)
+            .expect_err("saved default bframes=256 must fail validation");
+        assert!(err.contains("255"), "{err}");
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

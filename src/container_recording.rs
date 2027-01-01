@@ -827,7 +827,8 @@ impl ContainerEncodeOptions {
         if let Ok(bf) = reg.get_int("output.bframes") {
             // No codec standard in this set defines a B-frame count limit, so
             // `output.bframes` is bounded only by its `u8` encoder field range
-            // (0..=255), matching `SettingsRegistry`'s `Rule::NonNegative`.
+            // (`u8::MIN..=u8::MAX`, 0..=255), matching `SettingsRegistry`'s
+            // `Rule::BoundedInt { min: 0, max: 255 }`.
             self.bframes = u8::try_from(bf).map_err(|_| {
                 format!(
                     "output.bframes value {bf} is outside the 0..={} u8 encoder field range",
@@ -7518,6 +7519,9 @@ impl ContainerMediaSink {
                         self.options.height,
                         true,
                         *profile,
+                        // SMPTE RDD 36 ProRes frame header color_primaries,
+                        // transfer_characteristics, and matrix_coefficients carry
+                        // 1-byte unsigned ITU-T H.273 code points (`0..=255`).
                         self.options.color_primaries.min(255) as u8,
                         self.options.transfer_characteristics.min(255) as u8,
                         self.options.matrix_coefficients.min(255) as u8,
@@ -7614,6 +7618,9 @@ impl ContainerMediaSink {
                         self.options.height,
                         true,
                         *profile,
+                        // SMPTE RDD 36 ProRes frame header color_primaries,
+                        // transfer_characteristics, and matrix_coefficients carry
+                        // 1-byte unsigned ITU-T H.273 code points (`0..=255`).
                         self.options.color_primaries.min(255) as u8,
                         self.options.transfer_characteristics.min(255) as u8,
                         self.options.matrix_coefficients.min(255) as u8,
@@ -7690,6 +7697,9 @@ impl ContainerMediaSink {
                         self.options.height,
                         true,
                         *profile,
+                        // SMPTE RDD 36 ProRes frame header color_primaries,
+                        // transfer_characteristics, and matrix_coefficients carry
+                        // 1-byte unsigned ITU-T H.273 code points (`0..=255`).
                         self.options.color_primaries.min(255) as u8,
                         self.options.transfer_characteristics.min(255) as u8,
                         self.options.matrix_coefficients.min(255) as u8,
@@ -7910,6 +7920,8 @@ impl ContainerMediaSink {
             let end_90k =
                 (u128::from(seg_pts_us.saturating_add(clamped_dur_us)) * 90_000 + 500_000)
                     / 1_000_000;
+            // ISO/IEC 14496-12 `stts` `sample_delta` is unsigned int(32) and must be
+            // positive (`1..=u32::MAX`) for monotonic VFR frame presentation intervals.
             let duration_90k = end_90k
                 .saturating_sub(start_90k)
                 .clamp(1, u128::from(u32::MAX)) as u32;
@@ -7929,6 +7941,9 @@ impl ContainerMediaSink {
                         self.options.height,
                         true,
                         *profile,
+                        // SMPTE RDD 36 ProRes frame header color_primaries,
+                        // transfer_characteristics, and matrix_coefficients carry
+                        // 1-byte unsigned ITU-T H.273 code points (`0..=255`).
                         self.options.color_primaries.min(255) as u8,
                         self.options.transfer_characteristics.min(255) as u8,
                         self.options.matrix_coefficients.min(255) as u8,
