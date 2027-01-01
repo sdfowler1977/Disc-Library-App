@@ -4,6 +4,9 @@
 //! the uncapped rate controls, the live record, stream and replay-save state,
 //! the configurable macro grid, the tally, the playbook and the instant clip.
 
+#[path = "support/scene_audio.rs"]
+mod scene_audio;
+
 use disc_library::capture_studio_widgets;
 
 use capture_studio_widgets::{
@@ -1616,12 +1619,20 @@ fn bounded_output(command: &mut std::process::Command) -> std::process::Output {
 }
 
 fn rpc_call(port: u16, key: &str, method: &str, params: Value) -> Value {
+    rpc_with_timeout(port, key, method, params, std::time::Duration::from_secs(30))
+}
+
+fn rpc_with_timeout(
+    port: u16,
+    key: &str,
+    method: &str,
+    params: Value,
+    timeout: std::time::Duration,
+) -> Value {
     use std::io::{Read, Write};
     let body = json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params}).to_string();
     let mut stream = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
-    stream
-        .set_read_timeout(Some(std::time::Duration::from_secs(30)))
-        .unwrap();
+    stream.set_read_timeout(Some(timeout)).unwrap();
     write!(
         stream,
         "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {key}\r\nContent-Length: {}\r\n\r\n{body}",
@@ -1805,6 +1816,7 @@ fn cli_state_persists_across_fresh_processes_and_corrupt_state_fails() {
 #[test]
 fn serve_binds_all_outcomes_surfaces_errors_and_saves_decodable_clip() {
     let dir = scratch_dir("serve-e2e");
+    scene_audio::scene_audio_only(&dir);
     enable_mcp_settings(&dir);
     let playbooks_dir = dir.join("capture-playbooks");
     std::fs::create_dir_all(&playbooks_dir).unwrap();
@@ -2018,13 +2030,19 @@ fn serve_binds_all_outcomes_surfaces_errors_and_saves_decodable_clip() {
     assert_eq!(pad2["keys"][0]["command"], "start_capture");
     assert_eq!(pad2["clip_window_seconds"], 2);
 
+    // Use the sender's srt.timeout_ms (30,000 ms by default) for each
+    // transport phase. The start RPC waits for both handshake and video.
+    let transport_ms = disc_library::settings_registry::SettingsRegistry::new()
+        .get_int("srt.timeout_ms")
+        .unwrap();
+    let phase = std::time::Duration::from_millis(transport_ms.try_into().unwrap());
     let mut receiver = std::process::Command::new(workspace_binary::verified(bin))
         .env("DISC_LIBRARY_DATA", &dir)
         .env("DISC_LIBRARY_SRT_PASSPHRASE", phrase)
         .args([
             "--transport-srt",
             "live-receive",
-            &json!({"role": "listener", "bind": udp.to_string(), "count": 4, "timeout_ms": 20000})
+            &json!({"role": "listener", "bind": udp.to_string(), "count": 4, "timeout_ms": transport_ms})
                 .to_string(),
         ])
         .stdout(std::process::Stdio::piped())
@@ -2034,9 +2052,14 @@ fn serve_binds_all_outcomes_surfaces_errors_and_saves_decodable_clip() {
     let receiver_stderr = drain_stderr(receiver.stderr.take());
     wait_udp_bound(udp);
 
-    let stream_start = call2(
-        "capture_studio_widgets",
-        json!({"commands": [{"widget": CAPTURE_STUDIO_WIDGET, "command": "start_stream"}]}),
+    let stream_start = rpc_with_timeout(
+        port2,
+        &key2,
+        "tools/call",
+        json!({"name": "capture_studio_widgets", "arguments": {
+            "commands": [{"widget": CAPTURE_STUDIO_WIDGET, "command": "start_stream"}]
+        }}),
+        phase + phase,
     );
     assert_eq!(
         stream_start["isError"], false,

@@ -10,6 +10,12 @@ use super::super::h264::{
 use super::super::metadata::{looks_like_provenance, FORBIDDEN_MP4_BOXES};
 use super::*;
 use disc_library::interchange_atoms::{write_chpl, Chapter};
+#[path = "audio_replacement.rs"]
+mod audio_replacement;
+pub use audio_replacement::{
+    presentation_span, replace_soundtrack, replace_soundtrack_with_spec, AudioOutputSpec,
+    OutputBitDepth, OutputCodec,
+};
 
 #[path = "soundtracks.rs"]
 pub mod soundtracks;
@@ -40,11 +46,15 @@ fn required<'a>(data: &'a [u8], id: &[u8; 4]) -> R<&'a [u8]> {
 }
 
 fn avcc_nal_length_size(avcc: &[u8]) -> usize {
-    avcc.get(4).map(|b| usize::from(b & 0x03) + 1).unwrap_or(4)
+    avcc.get(4)
+        .map(|b| usize::from(b & 0x03) + 1)
+        .unwrap_or(4)
 }
 
 fn hvcc_nal_length_size(hvcc: &[u8]) -> usize {
-    hvcc.get(21).map(|b| usize::from(b & 0x03) + 1).unwrap_or(4)
+    hvcc.get(21)
+        .map(|b| usize::from(b & 0x03) + 1)
+        .unwrap_or(4)
 }
 
 fn ebsp_to_rbsp(ebsp: &[u8]) -> Vec<u8> {
@@ -361,9 +371,7 @@ fn timed_header(id: &[u8; 4], bytes: &[u8], duration: u64) -> R<Vec<u8>> {
 fn original_header(id: &[u8; 4], bytes: &[u8]) -> R<Vec<u8>> {
     let mut body = bytes.to_vec();
     let end = if body.first() == Some(&1) { 20 } else { 12 };
-    body.get_mut(4..end)
-        .ok_or("Truncated movie header")?
-        .fill(0);
+    body.get_mut(4..end).ok_or("Truncated movie header")?.fill(0);
     Ok(box_wrap(id, &body))
 }
 
@@ -376,11 +384,11 @@ fn silence_splitting_long_presentation_widens_movie_and_track_headers() {
         header[0] = 0;
         let result = timed_header(id, &header, duration).unwrap();
         let body = &result[8..];
-        assert_eq!(&body[..4], &[1, 5, 5, 5]);
-        assert_eq!(&body[4..20], &[0; 16]);
-        assert_eq!(&body[20..at + 8], &header[12..at]);
-        assert_eq!(&body[at + 8..at + 16], &duration.to_be_bytes());
-        assert_eq!(&body[at + 16..], &header[at + 4..]);
+        assert_eq!(&body[..4], &[1,5,5,5]);
+        assert_eq!(&body[4..20], &[0;16]);
+        assert_eq!(&body[20..at+8], &header[12..at]);
+        assert_eq!(&body[at+8..at+16], &duration.to_be_bytes());
+        assert_eq!(&body[at+16..], &header[at+4..]);
     }
 }
 
@@ -567,26 +575,21 @@ fn track_body(
             ctts_vals
                 .into_iter()
                 .map(|v| {
-                    i32::try_from(v).map(|s| s as u32).map_err(|_| {
-                        "Composition offset exceeds MP4 ctts signed 32-bit range".to_string()
-                    })
+                    i32::try_from(v)
+                        .map(|s| s as u32)
+                        .map_err(|_| "Composition offset exceeds MP4 ctts signed 32-bit range".to_string())
                 })
                 .collect::<R<Vec<u32>>>()?
         } else {
             ctts_vals
                 .into_iter()
                 .map(|v| {
-                    u32::try_from(v).map_err(|_| {
-                        "Composition offset exceeds MP4 ctts unsigned 32-bit range".to_string()
-                    })
+                    u32::try_from(v)
+                        .map_err(|_| "Composition offset exceeds MP4 ctts unsigned 32-bit range".to_string())
                 })
                 .collect::<R<Vec<u32>>>()?
         };
-        tables.extend(timing(
-            b"ctts",
-            u8::from(has_negative),
-            raw_vals.into_iter(),
-        ));
+        tables.extend(timing(b"ctts", u8::from(has_negative), raw_vals.into_iter()));
     }
     if audio.is_none() && !t.sync_samples.is_empty() {
         let mut sync = vec![0u8; 4];
@@ -621,9 +624,7 @@ fn track_body(
             let mut header = mdia[a..b].to_vec();
             if play_limit.is_some() {
                 let at = if header.first() == Some(&1) { 20 } else { 12 };
-                header
-                    .get_mut(at..at + 4)
-                    .ok_or("Truncated media clock")?
+                header.get_mut(at..at + 4).ok_or("Truncated media clock")?
                     .copy_from_slice(&t.timescale.to_be_bytes());
             }
             media.extend(timed_header(b"mdhd", &header, ticks)?);
@@ -697,17 +698,7 @@ pub fn copy_selection(
     edits: &[TrackEdit],
     chapters: &[Chapter],
 ) -> R<()> {
-    copy_tracks(
-        source,
-        output,
-        tracks,
-        edits,
-        chapters,
-        None,
-        None,
-        &|| Ok(()),
-        None,
-    )
+    copy_tracks(source, output, tracks, edits, chapters, None, None, &|| Ok(()), None)
 }
 
 /// Replacement packets with durations in PCM frames. An absent replacement
@@ -731,10 +722,7 @@ impl SoundtrackPackets {
         for frame in samples.chunks(frames.saturating_mul(channels)) {
             let mut data = Vec::new();
             format.encode_f64(frame, &mut data);
-            packets.push((
-                data,
-                u32::try_from(frame.len() / channels).map_err(|_| "PCM packet too large")?,
-            ));
+            packets.push((data, u32::try_from(frame.len() / channels).map_err(|_| "PCM packet too large")?));
         }
         Ok(Self { spec, packets })
     }
@@ -771,14 +759,11 @@ pub fn copy_with_audio(
                 if ticks == t.duration_ticks {
                     break;
                 }
-                frames = frames
-                    .checked_add(u64::from(count))
-                    .ok_or("Soundtrack length overflow")?;
+                frames = frames.checked_add(u64::from(count)).ok_or("Soundtrack length overflow")?;
                 let at = (u128::from(frames) * u128::from(t.timescale) + u128::from(rate / 2))
                     / u128::from(rate);
                 let end = at.min(u128::from(t.duration_ticks)) as u64;
-                let duration =
-                    u32::try_from(end - ticks).map_err(|_| "Packet duration overflow")?;
+                let duration = u32::try_from(end - ticks).map_err(|_| "Packet duration overflow")?;
                 samples.push(SampleEntry::Synthetic { data, duration });
                 ticks = end;
             }
@@ -786,33 +771,14 @@ pub fn copy_with_audio(
             samples
         } else {
             specs.push(None);
-            (0..t.sizes.len())
-                .map(|index| SampleEntry::Copy {
-                    index,
-                    duration: None,
-                })
-                .collect()
+            (0..t.sizes.len()).map(|index| SampleEntry::Copy { index, duration: None }).collect()
         };
-        edits.push(TrackEdit {
-            samples,
-            media_start: t.media_start,
-            delay_movie: t.edit_delay_ticks,
-        });
+        edits.push(TrackEdit { samples, media_start: t.media_start, delay_movie: t.edit_delay_ticks });
     }
     if audio.next().is_some() {
         return Err("Unexpected soundtrack selection".into());
     }
-    copy_tracks(
-        source,
-        output,
-        tracks,
-        &edits,
-        &[],
-        Some(&specs),
-        Some(brand),
-        check,
-        None,
-    )
+    copy_tracks(source, output, tracks, &edits, &[], Some(&specs), Some(brand), check, None)
 }
 
 /// A bounded presentation on a new clock. Durations exclude empty edits.
@@ -826,11 +792,7 @@ pub struct PresentationWindow<'a> {
 /// between pictures. Every source tick becomes an integral number of ticks,
 /// so this preserves variable durations and signed composition offsets.
 pub fn align_presentation_clocks(tracks: &mut BudgetedMp4Tracks, rate: u32) -> R<()> {
-    for t in tracks
-        .tracks
-        .iter_mut()
-        .filter(|t| t.is_video() || t.is_subtitle())
-    {
+    for t in tracks.tracks.iter_mut().filter(|t| t.is_video() || t.is_subtitle()) {
         if t.timescale == 0 || rate == 0 {
             return Err("Invalid presentation clock".into());
         }
@@ -844,34 +806,20 @@ pub fn align_presentation_clocks(tracks: &mut BudgetedMp4Tracks, rate: u32) -> R
         }
         // stts/ctts and mdhd timescales are 32-bit fields. When the common
         // multiple can't be represented, keep the original media clock.
-        let Some(scale) = t.timescale.checked_mul(factor) else {
-            continue;
-        };
+        let Some(scale) = t.timescale.checked_mul(factor) else { continue };
         let signed = t.composition_offsets.iter().any(|&n| n < 0);
-        if t.sample_durations
-            .iter()
-            .any(|n| n.checked_mul(factor).is_none())
+        if t.sample_durations.iter().any(|n| n.checked_mul(factor).is_none())
             || t.composition_offsets.iter().any(|&n| {
                 let wide = i128::from(n) * i128::from(factor);
-                if signed {
-                    i32::try_from(wide).is_err()
-                } else {
-                    u32::try_from(wide).is_err()
-                }
+                if signed { i32::try_from(wide).is_err() } else { u32::try_from(wide).is_err() }
             })
         {
             continue;
         }
-        let widen = |n: u64| {
-            n.checked_mul(u64::from(factor))
-                .ok_or("Media clock overflow")
-        };
+        let widen = |n: u64| n.checked_mul(u64::from(factor)).ok_or("Media clock overflow");
         t.duration_ticks = widen(t.duration_ticks)?;
         t.media_start = widen(t.media_start)?;
-        t.sample_delta = t
-            .sample_delta
-            .checked_mul(factor)
-            .ok_or("Sample duration overflow")?;
+        t.sample_delta = t.sample_delta.checked_mul(factor).ok_or("Sample duration overflow")?;
         for duration in &mut t.sample_durations {
             *duration *= factor;
         }
@@ -893,17 +841,7 @@ pub fn copy_window(
     if window.clock == 0 || window.durations.len() != tracks.len() {
         return Err("Invalid presentation window".into());
     }
-    copy_tracks(
-        source,
-        output,
-        tracks,
-        edits,
-        &[],
-        None,
-        None,
-        &|| Ok(()),
-        Some(window),
-    )
+    copy_tracks(source, output, tracks, edits, &[], None, None, &|| Ok(()), Some(window))
 }
 
 /// Media portion of each source edit, in movie ticks. Decode duration
@@ -911,9 +849,7 @@ pub fn copy_window(
 pub fn presentation_lengths(moov: &[u8]) -> R<Vec<Option<u64>>> {
     let mut lengths = Vec::new();
     for (tag, (a, b)) in iter_boxes(moov) {
-        if &tag != b"trak" {
-            continue;
-        }
+        if &tag != b"trak" { continue; }
         let trak = &moov[a..b];
         validate_source_elst(trak)?;
         let mut length = None;
@@ -1002,24 +938,17 @@ fn copy_tracks(
                     prev_copy = Some(*index);
                 }
                 SampleEntry::Synthetic { data, duration } => {
-                    let pcm_slice = window.is_some()
-                        && t.pcm.is_some_and(|fmt| {
-                            t.timescale == t.sample_rate
-                                && t.channels != 0
-                                && data.len() as u64
-                                    == u64::from(*duration)
-                                        * u64::from(t.channels)
-                                        * u64::from(fmt.depth.bits() / 8)
-                        });
-                    if !(t.is_subtitle() || (audio.is_some() && t.is_audio()) || pcm_slice)
-                        || *duration == 0
-                    {
+                    let pcm_slice = window.is_some() && t.pcm.is_some_and(|fmt| {
+                        t.timescale == t.sample_rate && t.channels != 0 &&
+                        data.len() as u64 == u64::from(*duration) * u64::from(t.channels)
+                            * u64::from(fmt.depth.bits() / 8)
+                    });
+                    if !(t.is_subtitle() || (audio.is_some() && t.is_audio()) || pcm_slice) || *duration == 0 {
                         return Err(if audio.is_some() {
                             "Invalid synthetic sample or duration"
                         } else {
                             "Invalid partial sample for the selected track"
-                        }
-                        .into());
+                        }.into());
                     }
                     u32::try_from(data.len()).map_err(|_| "Movie size overflow")?;
                 }
@@ -1057,9 +986,7 @@ fn copy_tracks(
         let mut actual_sizes = Vec::with_capacity(edit.samples.len());
         for entry in &edit.samples {
             check()?;
-            if let Some(w) = &window {
-                (w.check)()?;
-            }
+            if let Some(w) = &window { (w.check)()?; }
             match entry {
                 SampleEntry::Copy { index, .. } => {
                     read_sample_into(&mut reader, t, *index, &mut buf)?;
@@ -1083,14 +1010,7 @@ fn copy_tracks(
         }
         let spec = audio.and_then(|specs| specs[index].as_ref());
         let (trak, duration) = track_body(
-            &moov[a..b],
-            t,
-            edit,
-            &actual_sizes,
-            track_offset,
-            clock,
-            audio.is_some(),
-            spec,
+            &moov[a..b], t, edit, &actual_sizes, track_offset, clock, audio.is_some(), spec,
             window.as_ref().map(|w| w.durations[index]),
         )?;
         max_duration = max_duration.max(duration);
@@ -1127,7 +1047,9 @@ fn copy_tracks(
         .map_err(|e| e.to_string())?;
     writer.flush().map_err(|e| e.to_string())?;
 
-    let mdat_size = offset.checked_sub(mdat_pos).ok_or("Movie size underflow")?;
+    let mdat_size = offset
+        .checked_sub(mdat_pos)
+        .ok_or("Movie size underflow")?;
     let mut file = writer.into_inner().map_err(|e| e.to_string())?;
     file.seek(SeekFrom::Start(mdat_pos + 8))
         .map_err(|e| e.to_string())?;

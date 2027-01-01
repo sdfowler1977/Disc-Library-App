@@ -228,7 +228,7 @@ pub struct StudioSession {
     camera_fx: CameraEffects,
     mic_fx: MicEffects,
     live_vsr: upscale::LiveVsrUpscaler,
-    sdi: SdiSurface,
+    sdi: std::sync::OnceLock<SdiSurface>,
     sdi_telemetry: Vec<std::sync::Arc<std::sync::Mutex<sdi::SdiLiveTelemetry>>>,
     frames: u64,
     pictures: FrameRing,
@@ -264,7 +264,10 @@ impl StudioSession {
             output_geometry(scene.width, scene.height, settings.studio.upscale_target)?;
         let encoder = EncoderConfig::from_settings(&settings.studio, width, height)?;
         let packetizer = Packetizer::new(encoder, KEY_INTERVAL_SECONDS)?;
-        let sdi = SdiSurface::probe(&settings.studio.sdi_device);
+        // Device discovery can open every camera on the host. A file or
+        // compositor-only session must be able to publish its first picture
+        // without waiting for unrelated capture drivers.
+        let sdi = std::sync::OnceLock::new();
         Ok(Self {
             crop: None,
             settings: settings.clone(),
@@ -431,7 +434,8 @@ impl StudioSession {
 
     /// The probed SDI surface and the device the settings selected.
     pub fn sdi(&self) -> &SdiSurface {
-        &self.sdi
+        self.sdi
+            .get_or_init(|| SdiSurface::probe(&self.settings.studio.sdi_device))
     }
 
     /// Attach a live SDI source telemetry handle so `timecode_at` and status
@@ -522,7 +526,7 @@ impl StudioSession {
         let fps = self.settings.studio.fps;
         let frames = pts_ms.saturating_mul(u64::from(fps)) / 1_000;
         let frames = i64::try_from(frames).unwrap_or(i64::MAX);
-        let drop_frame = self.settings.studio.sdi_timecode && self.sdi.timecode_available();
+        let drop_frame = self.settings.studio.sdi_timecode && self.sdi().timecode_available();
         Timecode::from_frames(frames, fps, drop_frame)
     }
 
@@ -1441,6 +1445,10 @@ mod tests {
         let result = session.step(66, None).unwrap();
         assert_eq!(result.video_kind, PacketKind::DeltaFrame);
         assert_eq!(session.frames(), 3);
+        assert!(
+            session.sdi.get().is_none(),
+            "color frames must reach the sink independently of SDI discovery"
+        );
 
         let packets = shared.lock().unwrap();
         assert_eq!(packets.len(), 3);
@@ -1636,6 +1644,9 @@ mod tests {
         assert_eq!(tc.to_frames(30).unwrap(), 30);
         let tc = session.timecode_at(3_661_000).unwrap();
         assert_eq!(tc.format(), "01:01:01.00");
+        assert!(session.sdi.get().is_none());
+        let devices = session.sdi();
+        assert!(std::ptr::eq(devices, session.sdi.get().unwrap()));
     }
 
     #[test]
