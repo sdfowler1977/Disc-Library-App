@@ -1607,6 +1607,211 @@ pub fn expand_url_template(
     }
 }
 
+/// Maximum NFO sidecar size accepted during credit indexing (16 MiB).
+pub const MAX_NFO_SIDECAR_BYTES: u64 = 16 * 1024 * 1024;
+
+/// Actor and director credits extracted from a strictly validated XML NFO
+/// sidecar document, keeping actor and director roles strictly separated.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NfoCredits {
+    pub actors: Vec<String>,
+    pub directors: Vec<String>,
+    pub actor_roles: BTreeMap<String, String>,
+}
+
+/// Scoped failure recorded when one item's sibling NFO sidecar cannot be read
+/// or fails XML validation. Does not prevent other library items from being
+/// indexed or found.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NfoSidecarError {
+    pub path: String,
+    pub nfo_path: String,
+    pub error: String,
+}
+
+fn clean_credit_name(raw: &str) -> String {
+    raw.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn push_unique_name(list: &mut Vec<String>, name: String) {
+    if !name.is_empty() && !list.iter().any(|existing| existing.eq_ignore_ascii_case(&name)) {
+        list.push(name);
+    }
+}
+
+fn collect_nfo_credits_from_node(node: &crate::library_export::XmlNode, out: &mut NfoCredits) {
+    if node.name.eq_ignore_ascii_case("director") {
+        let mut raw_sources: Vec<&str> = Vec::new();
+        for child in &node.children {
+            if child.name.eq_ignore_ascii_case("name") {
+                let text = child.text.trim();
+                if !text.is_empty() {
+                    raw_sources.push(text);
+                }
+            }
+        }
+        if raw_sources.is_empty() {
+            for (k, v) in &node.attributes {
+                if k.eq_ignore_ascii_case("tag") || k.eq_ignore_ascii_case("name") {
+                    let text = v.trim();
+                    if !text.is_empty() {
+                        raw_sources.push(text);
+                    }
+                }
+            }
+        }
+        if raw_sources.is_empty() && !node.text.trim().is_empty() {
+            raw_sources.push(node.text.as_str());
+        }
+        for raw in raw_sources {
+            for name in split_credit_names(raw) {
+                push_unique_name(&mut out.directors, name);
+            }
+        }
+        return;
+    }
+
+    if node.name.eq_ignore_ascii_case("actor") || node.name == "Role" {
+        let child_name = node
+            .children
+            .iter()
+            .find(|c| c.name.eq_ignore_ascii_case("name"))
+            .map(|c| clean_credit_name(&c.text))
+            .filter(|s| !s.is_empty());
+        let attr_name = node
+            .attributes
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("tag") || k.eq_ignore_ascii_case("name"))
+            .map(|(_, v)| clean_credit_name(v))
+            .filter(|s| !s.is_empty());
+        let role = node
+            .children
+            .iter()
+            .find(|c| c.name.eq_ignore_ascii_case("role"))
+            .map(|c| clean_credit_name(&c.text))
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                node.attributes
+                    .iter()
+                    .find(|(k, _)| k.eq_ignore_ascii_case("role"))
+                    .map(|(_, v)| clean_credit_name(v))
+                    .filter(|s| !s.is_empty())
+            });
+
+        if let Some(name) = child_name.or(attr_name) {
+            push_unique_name(&mut out.actors, name.clone());
+            if let Some(role_text) = role {
+                out.actor_roles.entry(name).or_insert(role_text);
+            }
+        } else if node.children.is_empty() && !node.text.trim().is_empty() {
+            for name in split_credit_names(&node.text) {
+                push_unique_name(&mut out.actors, name.clone());
+                if let Some(ref role_text) = role {
+                    out.actor_roles.entry(name).or_insert_with(|| role_text.clone());
+                }
+            }
+        }
+        return;
+    }
+
+    for child in &node.children {
+        collect_nfo_credits_from_node(child, out);
+    }
+}
+
+/// Strictly parse an XML NFO document and extract distinct actor and director
+/// credits. Returns an error on malformed XML, invalid UTF-8/UTF-16, unclosed
+/// or mismatched tags, or invalid entities so callers can report a scoped
+/// failure without affecting other library items.
+pub fn parse_nfo_credits_strict(bytes: &[u8]) -> R<NfoCredits> {
+    let root = crate::library_export::parse_xml(bytes)?;
+    let mut credits = NfoCredits::default();
+    collect_nfo_credits_from_node(&root, &mut credits);
+    Ok(credits)
+}
+
+/// Read and strictly validate the NFO credit sidecar associated with one media
+/// file (`<stem>.nfo`, or `<folder>/movie.nfo` only when `allow_folder_movie_nfo`
+/// is true and `<stem>.nfo` is absent).
+///
+/// Returns `Ok(None)` when no sidecar exists, `Ok(Some((nfo_path, credits)))`
+/// when a valid sidecar was parsed, or `Err(NfoSidecarError)` when a sidecar
+/// exists but cannot be read or is malformed XML.
+pub fn read_nfo_credits_sidecar(
+    media_path: &Path,
+    allow_folder_movie_nfo: bool,
+) -> Result<Option<(PathBuf, NfoCredits)>, NfoSidecarError> {
+    let mut candidates: Vec<PathBuf> = Vec::with_capacity(2);
+    let sibling = media_path.with_extension("nfo");
+    if sibling != media_path {
+        candidates.push(sibling);
+    }
+    if allow_folder_movie_nfo {
+        if let Some(parent) = media_path.parent() {
+            let folder_movie = parent.join("movie.nfo");
+            if folder_movie != media_path && !candidates.contains(&folder_movie) {
+                candidates.push(folder_movie);
+            }
+        }
+    }
+
+    for nfo_path in candidates {
+        match std::fs::symlink_metadata(&nfo_path) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            Err(e) => {
+                return Err(NfoSidecarError {
+                    path: media_path.display().to_string(),
+                    nfo_path: nfo_path.display().to_string(),
+                    error: format!("cannot inspect NFO sidecar: {e}"),
+                });
+            }
+            Ok(_) => {}
+        }
+        let meta = match std::fs::metadata(&nfo_path) {
+            Ok(meta) => meta,
+            Err(e) => {
+                return Err(NfoSidecarError {
+                    path: media_path.display().to_string(),
+                    nfo_path: nfo_path.display().to_string(),
+                    error: format!("cannot access NFO sidecar: {e}"),
+                });
+            }
+        };
+        if meta.is_dir() {
+            continue;
+        }
+        if meta.len() > MAX_NFO_SIDECAR_BYTES {
+            return Err(NfoSidecarError {
+                path: media_path.display().to_string(),
+                nfo_path: nfo_path.display().to_string(),
+                error: format!(
+                    "NFO sidecar exceeds {} byte safety limit ({} bytes)",
+                    MAX_NFO_SIDECAR_BYTES,
+                    meta.len()
+                ),
+            });
+        }
+        let bytes = match std::fs::read(&nfo_path) {
+            Ok(bytes) => bytes,
+            Err(e) => {
+                return Err(NfoSidecarError {
+                    path: media_path.display().to_string(),
+                    nfo_path: nfo_path.display().to_string(),
+                    error: format!("cannot read NFO sidecar: {e}"),
+                });
+            }
+        };
+        let credits = parse_nfo_credits_strict(&bytes).map_err(|error| NfoSidecarError {
+            path: media_path.display().to_string(),
+            nfo_path: nfo_path.display().to_string(),
+            error,
+        })?;
+        return Ok(Some((nfo_path, credits)));
+    }
+
+    Ok(None)
+}
+
 /// Extract actor and director credits from a standard XML NFO document
 /// (matching the schema produced by `library_export`).
 pub fn parse_nfo_credits(xml: &str) -> (Vec<String>, Vec<String>, BTreeMap<String, String>) {
@@ -2988,6 +3193,96 @@ mod tests {
             Some(legacy_token_a)
         );
         assert!(!vault_after.contains_key("metadata_source:auth_beta"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parse_nfo_credits_strict_separates_roles_and_rejects_malformed_xml() {
+        let valid = br#"<?xml version="1.0" encoding="UTF-8"?>
+<movie>
+  <title>Dune</title>
+  <director>Denis Villeneuve</director>
+  <credits>Jon Spaihts</credits>
+  <actor>
+    <name>Timoth&#xE9;e Chalamet</name>
+    <role>Paul Atreides</role>
+  </actor>
+  <Role tag="Zendaya" role="Chani" />
+</movie>"#;
+        let parsed = parse_nfo_credits_strict(valid).expect("valid NFO must parse");
+        assert_eq!(parsed.directors, vec!["Denis Villeneuve"]);
+        assert_eq!(parsed.actors, vec!["Timothée Chalamet", "Zendaya"]);
+        assert_eq!(
+            parsed.actor_roles.get("Timothée Chalamet").map(String::as_str),
+            Some("Paul Atreides")
+        );
+        assert_eq!(
+            parsed.actor_roles.get("Zendaya").map(String::as_str),
+            Some("Chani")
+        );
+        assert!(
+            !parsed.actors.iter().any(|a| a.contains("Villeneuve")),
+            "director must never appear in actors"
+        );
+        assert!(
+            !parsed.directors.iter().any(|d| d.contains("Spaihts") || d.contains("Zendaya")),
+            "writer or actor must never appear in directors"
+        );
+
+        // Malformed NFO cases must fail strictly instead of silently yielding partial credits.
+        for bad in [
+            &b"<movie><director>Denis Villeneuve</actor></movie>"[..],
+            &b"<movie><actor><name>Unclosed"[..],
+            &b"not xml at all"[..],
+            &b""[..],
+            &[0xFF, 0xFE, 0x00],
+        ] {
+            assert!(
+                parse_nfo_credits_strict(bad).is_err(),
+                "malformed NFO input must return Err"
+            );
+        }
+    }
+
+    #[test]
+    fn read_nfo_credits_sidecar_returns_none_when_absent_and_scoped_error_when_malformed() {
+        let dir = std::env::temp_dir().join(format!(
+            "nfo-sidecar-unit-{}-{}",
+            std::process::id(),
+            now_ns()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let no_nfo = dir.join("Clean.mkv");
+        std::fs::write(&no_nfo, b"media").unwrap();
+        assert!(read_nfo_credits_sidecar(&no_nfo, false).unwrap().is_none());
+
+        let good = dir.join("Valid.mkv");
+        std::fs::write(&good, b"media").unwrap();
+        std::fs::write(
+            good.with_extension("nfo"),
+            "<movie><director>Greta Gerwig</director><actor><name>Saoirse Ronan</name></actor></movie>",
+        )
+        .unwrap();
+        let (path, credits) = read_nfo_credits_sidecar(&good, false)
+            .unwrap()
+            .expect("valid sidecar should load");
+        assert_eq!(path, good.with_extension("nfo"));
+        assert_eq!(credits.directors, vec!["Greta Gerwig"]);
+        assert_eq!(credits.actors, vec!["Saoirse Ronan"]);
+
+        let broken = dir.join("Broken.mkv");
+        std::fs::write(&broken, b"media").unwrap();
+        std::fs::write(
+            broken.with_extension("nfo"),
+            "<movie><director>Broken Name</actor></movie>",
+        )
+        .unwrap();
+        let err = read_nfo_credits_sidecar(&broken, false).unwrap_err();
+        assert_eq!(err.path, broken.display().to_string());
+        assert_eq!(err.nfo_path, broken.with_extension("nfo").display().to_string());
+        assert!(!err.error.is_empty());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -9178,6 +9178,7 @@ fn operation_tool_library_search(entry: &mut V) {
         ("min_duration_seconds", json!({"type": "integer", "minimum": 0})),
         ("max_duration_seconds", json!({"type": "integer", "minimum": 0})),
         ("has_duplicate", json!({"type": "boolean"})),
+        ("include_nfo", json!({"type": ["boolean", "null"]})),
         ("refresh", json!({"type": ["string", "boolean"]})),
         ("fields", json!({"type": "string"})),
         ("sort", json!({"type": ["string", "array", "object"]})),

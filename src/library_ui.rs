@@ -195,6 +195,7 @@ struct Librarian {
     search_min_duration: String,
     search_max_duration: String,
     search_has_duplicate: Option<bool>,
+    search_include_nfo: Option<bool>,
     search_sort_field: String,
     search_sort_desc: bool,
     search_limit: String,
@@ -693,6 +694,9 @@ impl App {
         if self.lib.search_has_duplicate.is_some() {
             count += 1;
         }
+        if self.lib.search_include_nfo.is_some() {
+            count += 1;
+        }
         count
     }
     fn clear_library_search_filters(&mut self) {
@@ -715,6 +719,7 @@ impl App {
         self.lib.search_min_duration.clear();
         self.lib.search_max_duration.clear();
         self.lib.search_has_duplicate = None;
+        self.lib.search_include_nfo = None;
         self.lib.search_sort_field.clear();
         self.lib.search_sort_desc = false;
         self.lib.search_limit.clear();
@@ -846,26 +851,38 @@ impl App {
         if let Some(workers) = self.parse_library_search_uint(&self.lib.search_workers, "workers")? {
             input["workers"] = workers.into();
         }
+        if let Some(include_nfo) = self.lib.search_include_nfo {
+            input["include_nfo"] = include_nfo.into();
+        }
         self.lib.search_json =
             crate::engine_cli::gui_operation("library_search", &input.to_string())?;
         self.lib.search_view = true;
         self.lib.search_active_saved = saved.clone();
         let matched = self.lib.search_json["matched"].as_u64().unwrap_or(0);
+        let nfo_errs = self.lib.search_json["nfo_errors"]
+            .as_array()
+            .map(Vec::len)
+            .unwrap_or(0);
+        let nfo_suffix = if nfo_errs > 0 {
+            format!(" ({nfo_errs} malformed NFO skipped)")
+        } else {
+            String::new()
+        };
         if let Some(name) = saved {
-            self.lib.note = format!("{matched} match(es) for saved search {name:?}.");
+            self.lib.note = format!("{matched} match(es) for saved search {name:?}.{nfo_suffix}");
         } else {
             let query = self.lib.search_query.trim();
             let filters = self.library_search_filter_count();
             if !query.is_empty() && filters == 0 {
                 self.lib.note = format!(
-                    "{matched} match(es) for {query:?}. The index updates incrementally on every search."
+                    "{matched} match(es) for {query:?}. The index updates incrementally on every search.{nfo_suffix}"
                 );
             } else if !query.is_empty() {
                 self.lib.note = format!(
-                    "{matched} match(es) for {query:?} with {filters} filter(s)."
+                    "{matched} match(es) for {query:?} with {filters} filter(s).{nfo_suffix}"
                 );
             } else {
-                self.lib.note = format!("{matched} match(es) with {filters} filter(s).");
+                self.lib.note = format!("{matched} match(es) with {filters} filter(s).{nfo_suffix}");
             }
         }
         Ok(())
@@ -1851,6 +1868,15 @@ impl App {
                 "library-filter-dup-no" => {
                     self.lib.search_has_duplicate = Some(false);
                 }
+                "library-filter-nfo-default" => {
+                    self.lib.search_include_nfo = None;
+                }
+                "library-filter-nfo-on" => {
+                    self.lib.search_include_nfo = Some(true);
+                }
+                "library-filter-nfo-off" => {
+                    self.lib.search_include_nfo = Some(false);
+                }
                 "library-sort-field" => {
                     let fields = crate::library_search::SORT_FIELDS;
                     let current = self.library_search_sort_field();
@@ -1878,14 +1904,23 @@ impl App {
                     if let Some(workers) = self.parse_library_search_uint(&self.lib.search_workers, "workers")? {
                         input["workers"] = workers.into();
                     }
+                    if let Some(include_nfo) = self.lib.search_include_nfo {
+                        input["include_nfo"] = include_nfo.into();
+                    }
                     let report = crate::engine_cli::gui_operation(
                         "library_search",
                         &input.to_string(),
                     )?;
                     let docs = report["documents"].as_u64().unwrap_or(0);
                     let workers = report["workers"].as_u64().unwrap_or(1);
+                    let nfo_errs = report["nfo_errors"].as_array().map(Vec::len).unwrap_or(0);
+                    let nfo_suffix = if nfo_errs > 0 {
+                        format!(" ({nfo_errs} malformed NFO skipped)")
+                    } else {
+                        String::new()
+                    };
                     self.lib.note = format!(
-                        "Reindexed {docs} file(s) using {workers} worker(s)."
+                        "Reindexed {docs} file(s) using {workers} worker(s).{nfo_suffix}"
                     );
                 }
                 "library-saved" => {
@@ -3574,6 +3609,23 @@ impl App {
                     let active = self.lib.search_has_duplicate == val;
                     self.btn(c, dx, t + 94, width, 30, action, label, if active { 2 } else { 0 });
                     dx += width + 8;
+                }
+                let nfo_label_x = dx + 18;
+                c.txt(nfo_label_x, t + 100, 92, "NFO credits", 13, true, CYAN);
+                let default_nfo_label = if crate::library_search::include_nfo_setting() {
+                    "Setting (On)"
+                } else {
+                    "Setting (Off)"
+                };
+                let mut nx = nfo_label_x + 96;
+                for (val, label, action, width) in [
+                    (None, default_nfo_label, "lib:library-filter-nfo-default", 110),
+                    (Some(true), "Include", "lib:library-filter-nfo-on", 78),
+                    (Some(false), "Exclude", "lib:library-filter-nfo-off", 78),
+                ] {
+                    let active = self.lib.search_include_nfo == val;
+                    self.btn(c, nx, t + 94, width, 30, action, label, if active { 2 } else { 0 });
+                    nx += width + 8;
                 }
                 c.txt(x, t + 136, 96, "Sort by", 13, true, CYAN);
                 let active_sort = self.library_search_sort_field();

@@ -2537,3 +2537,341 @@ fn widget_diagnostics_accepts_the_wider_operations_declaration() {
         String::from_utf8_lossy(&output.stderr)
     );
 }
+
+#[test]
+fn library_search_finds_nfo_only_actor_and_director_credits_via_cli_and_served_rpc_with_scoped_malformed_nfo_failure() {
+    let scratch = ScratchDir::new("nfo-only-credits-e2e");
+    let root = scratch.path().join("library");
+    let directory = scratch.path().join("catalog");
+    fs::create_dir_all(&root).unwrap();
+
+    // 1. Existing MKV container carrying real DIRECTOR and ACTOR tags (no NFO).
+    let container_mkv = root.join("Container Tagged (2021).mkv");
+    fs::write(
+        &container_mkv,
+        search_mkv(
+            "Container Tagged",
+            120.0,
+            &[
+                video_track(1, "V_MPEGH/ISO/HEVC", 1920, 1080),
+                audio_track(2, "A_AAC", *b"eng"),
+            ],
+            &[
+                ("DIRECTOR", "Hayao Miyazaki"),
+                ("ACTOR", "Chieko Baisho"),
+            ],
+        ),
+    )
+    .unwrap();
+
+    // 2. NFO-only movie whose actor and director exist solely in its sibling .nfo file.
+    let nfo_only = root.join("Aftersun (2022).mkv");
+    fs::write(&nfo_only, b"untagged-mkv-payload").unwrap();
+    fs::write(
+        nfo_only.with_extension("nfo"),
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<movie>
+  <title>Aftersun</title>
+  <year>2022</year>
+  <director>Charlotte Wells</director>
+  <actor><name>Paul Mescal</name><role>Calum</role></actor>
+  <actor><name>Frankie Corio</name><role>Sophie</role></actor>
+</movie>"#,
+    )
+    .unwrap();
+
+    // 3. Single-movie folder with Kodi movie.nfo sidecar.
+    let single_folder = root.join("Anatomy of a Fall (2023)");
+    fs::create_dir_all(&single_folder).unwrap();
+    let folder_movie = single_folder.join("Anatomy of a Fall (2023).mkv");
+    fs::write(&folder_movie, b"untagged-folder-mkv").unwrap();
+    fs::write(
+        single_folder.join("movie.nfo"),
+        "<movie><director>Justine Triet</director><actor><name>Sandra Hüller</name></actor></movie>",
+    )
+    .unwrap();
+
+    // 4. NFO-backed movie that will receive a user edit via actor_director_tag_search.
+    let edited_movie = root.join("Edited Sidecar (2020).mkv");
+    fs::write(&edited_movie, b"edited-mkv-payload").unwrap();
+    fs::write(
+        edited_movie.with_extension("nfo"),
+        "<movie><director>Old Sidecar Director</director><actor><name>Old Sidecar Actor</name></actor></movie>",
+    )
+    .unwrap();
+
+    // 5. Movie paired with a malformed NFO sidecar (must remain a scoped failure).
+    let broken_movie = root.join("Malformed Sidecar (2024).mkv");
+    fs::write(&broken_movie, b"malformed-nfo-mkv").unwrap();
+    fs::write(
+        broken_movie.with_extension("nfo"),
+        "<movie><director>Corrupted Credit</actor></movie>",
+    )
+    .unwrap();
+
+    // Apply a user edit to `edited_movie` so we prove user edits take precedence over NFO.
+    let edit_out = bin_cmd(scratch.path())
+        .args([
+            "--actor-director-tag-search",
+            "edit_credits",
+            &json!({
+                "root": root,
+                "directory": directory,
+                "item": edited_movie,
+                "actors": ["User Chosen Actor"],
+                "directors": ["User Chosen Director"]
+            })
+            .to_string(),
+        ])
+        .output()
+        .expect("run edit_credits");
+    assert!(
+        edit_out.status.success(),
+        "edit_credits failed: {}",
+        String::from_utf8_lossy(&edit_out.stderr)
+    );
+
+    // CLI ordinary success: library.credits.include_nfo defaults to true.
+    let cli_actor = cli_shorthand_ok(
+        scratch.path(),
+        "search",
+        &json!({
+            "root": root,
+            "directory": directory,
+            "actor": "Paul Mescal",
+            "workers": 3
+        }),
+    );
+    assert_eq!(cli_actor["include_nfo"], true);
+    assert_eq!(cli_actor["workers"], 3);
+    assert_eq!(cli_actor["matched"], 1);
+    assert_eq!(cli_actor["results"][0]["path"], nfo_only.display().to_string());
+    assert_eq!(cli_actor["results"][0]["directors"], json!(["Charlotte Wells"]));
+    let nfo_errors = cli_actor["nfo_errors"].as_array().unwrap();
+    assert_eq!(nfo_errors.len(), 1, "{nfo_errors:?}");
+    assert_eq!(nfo_errors[0]["path"], broken_movie.display().to_string());
+    assert!(
+        nfo_errors[0]["nfo_path"]
+            .as_str()
+            .unwrap_or("")
+            .ends_with("Malformed Sidecar (2024).nfo"),
+        "{nfo_errors:?}"
+    );
+
+    let cli_director = cli_shorthand_ok(
+        scratch.path(),
+        "search",
+        &json!({
+            "root": root,
+            "directory": directory,
+            "director": "Justine Triet"
+        }),
+    );
+    assert_eq!(cli_director["matched"], 1);
+    assert_eq!(cli_director["results"][0]["path"], folder_movie.display().to_string());
+
+    // Role separation: director name must not match actor filter, and vice versa.
+    let wrong_role = cli_shorthand_ok(
+        scratch.path(),
+        "search",
+        &json!({
+            "root": root,
+            "directory": directory,
+            "actor": "Charlotte Wells"
+        }),
+    );
+    assert_eq!(wrong_role["matched"], 0);
+    let wrong_dir = cli_shorthand_ok(
+        scratch.path(),
+        "search",
+        &json!({
+            "root": root,
+            "directory": directory,
+            "director": "Paul Mescal"
+        }),
+    );
+    assert_eq!(wrong_dir["matched"], 0);
+
+    // Existing container-tagged credits and user edits are preserved.
+    let container_match = cli_shorthand_ok(
+        scratch.path(),
+        "search",
+        &json!({
+            "root": root,
+            "directory": directory,
+            "director": "Hayao Miyazaki",
+            "actor": "Chieko Baisho"
+        }),
+    );
+    assert_eq!(container_match["matched"], 1);
+    assert_eq!(
+        container_match["results"][0]["path"],
+        container_mkv.display().to_string()
+    );
+
+    let stale_sidecar = cli_shorthand_ok(
+        scratch.path(),
+        "search",
+        &json!({
+            "root": root,
+            "directory": directory,
+            "actor": "Old Sidecar Actor"
+        }),
+    );
+    assert_eq!(stale_sidecar["matched"], 0);
+    let user_edit_match = cli_shorthand_ok(
+        scratch.path(),
+        "search",
+        &json!({
+            "root": root,
+            "directory": directory,
+            "actor": "User Chosen Actor",
+            "director": "User Chosen Director"
+        }),
+    );
+    assert_eq!(user_edit_match["matched"], 1);
+    assert_eq!(
+        user_edit_match["results"][0]["path"],
+        edited_movie.display().to_string()
+    );
+
+    // Setting library.credits.include_nfo=false via CLI immediately stops NFO-only hits
+    // while keeping container credits and user edits intact and emitting zero NFO errors.
+    let set_off = bin_cmd(scratch.path())
+        .args(["--settings-set", "library.credits.include_nfo=false"])
+        .output()
+        .expect("disable library.credits.include_nfo");
+    assert!(
+        set_off.status.success(),
+        "settings-set failed: {}",
+        String::from_utf8_lossy(&set_off.stderr)
+    );
+
+    let cli_off = cli_shorthand_ok(
+        scratch.path(),
+        "search",
+        &json!({
+            "root": root,
+            "directory": directory,
+            "actor": "Paul Mescal"
+        }),
+    );
+    assert_eq!(cli_off["include_nfo"], false);
+    assert_eq!(cli_off["matched"], 0);
+    assert_eq!(cli_off["nfo_errors"], json!([]));
+
+    // Container-tagged search still succeeds when include_nfo is disabled.
+    let container_off = cli_shorthand_ok(
+        scratch.path(),
+        "search",
+        &json!({
+            "root": root,
+            "directory": directory,
+            "director": "Hayao Miyazaki"
+        }),
+    );
+    assert_eq!(container_off["matched"], 1);
+
+    // Re-enable library.credits.include_nfo=true for served RPC checks.
+    let set_on = bin_cmd(scratch.path())
+        .args(["--settings-set", "library.credits.include_nfo=true"])
+        .output()
+        .expect("re-enable library.credits.include_nfo");
+    assert!(set_on.status.success());
+
+    // Served RPC E2E: schema advertises include_nfo, ordinary success + scoped failure pass.
+    let harness = ServeHarness::start(scratch.path());
+    let tools = harness.list_tools();
+    let lib_tool = tools
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["name"] == "library_search")
+        .expect("library_search published");
+    assert_eq!(
+        lib_tool["inputSchema"]["properties"]["include_nfo"]["type"],
+        json!(["boolean", "null"])
+    );
+
+    let rpc_director = harness.call_tool(
+        "library_search",
+        json!({
+            "input": {
+                "action": "search",
+                "root": root,
+                "directory": directory,
+                "director": "Charlotte Wells",
+                "workers": 2
+            }
+        }),
+    );
+    assert_eq!(rpc_director["isError"], false, "{}", rpc_error_text(&rpc_director));
+    let body = &rpc_director["structuredContent"];
+    assert_eq!(body["include_nfo"], true);
+    assert_eq!(body["workers"], 2);
+    assert_eq!(body["matched"], 1);
+    assert_eq!(body["results"][0]["actors"], json!(["Paul Mescal", "Frankie Corio"]));
+    assert_eq!(body["nfo_errors"].as_array().unwrap().len(), 1);
+    assert_eq!(body["nfo_errors"][0]["path"], broken_movie.display().to_string());
+
+    // Per-request include_nfo: false override works over served RPC too.
+    let rpc_override_off = harness.call_tool(
+        "library_search",
+        json!({
+            "input": {
+                "action": "search",
+                "root": root,
+                "directory": directory,
+                "director": "Charlotte Wells",
+                "include_nfo": false
+            }
+        }),
+    );
+    assert_eq!(
+        rpc_override_off["isError"],
+        false,
+        "{}",
+        rpc_error_text(&rpc_override_off)
+    );
+    assert_eq!(rpc_override_off["structuredContent"]["include_nfo"], false);
+    assert_eq!(rpc_override_off["structuredContent"]["matched"], 0);
+    assert_eq!(rpc_override_off["structuredContent"]["nfo_errors"], json!([]));
+
+    // Scoped failure isolation: the malformed-NFO file stays findable by title, and
+    // invalid include_nfo type is cleanly refused without breaking subsequent requests.
+    let rpc_bad_type = harness.call_tool(
+        "library_search",
+        json!({
+            "input": {
+                "action": "search",
+                "root": root,
+                "directory": directory,
+                "include_nfo": "yes"
+            }
+        }),
+    );
+    assert_eq!(rpc_bad_type["isError"], true);
+
+    let rpc_still_healthy = harness.call_tool(
+        "library_search",
+        json!({
+            "input": {
+                "action": "search",
+                "root": root,
+                "directory": directory,
+                "query": "Malformed Sidecar"
+            }
+        }),
+    );
+    assert_eq!(
+        rpc_still_healthy["isError"],
+        false,
+        "{}",
+        rpc_error_text(&rpc_still_healthy)
+    );
+    assert_eq!(rpc_still_healthy["structuredContent"]["matched"], 1);
+    assert_eq!(
+        rpc_still_healthy["structuredContent"]["results"][0]["path"],
+        broken_movie.display().to_string()
+    );
+}
