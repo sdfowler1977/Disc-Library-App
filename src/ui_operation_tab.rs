@@ -43807,6 +43807,7 @@ mod operation_tests {
         fs::write(&big_source, build_ircam_file(true, 44_100.0, 2, 2_000_000)).unwrap();
         let original = fs::read(&out).unwrap();
         app.action("op:field:source").unwrap();
+        app.input(&"\u{8}".repeat(source.to_str().unwrap().len()));
         app.input(big_source.to_str().unwrap());
         app.action("op:toggle:overwrite").unwrap();
         app.action("op:execute").unwrap();
@@ -43821,8 +43822,10 @@ mod operation_tests {
         fs::write(&plain, b"RIFF\0\0\0\0WAVEfmt ").unwrap();
         let plain_out = data.path.join("plain-out.wav");
         app.action("op:field:source").unwrap();
+        app.input(&"\u{8}".repeat(big_source.to_str().unwrap().len()));
         app.input(plain.to_str().unwrap());
         app.action("op:field:output").unwrap();
+        app.input(&"\u{8}".repeat(out.to_str().unwrap().len()));
         app.input(plain_out.to_str().unwrap());
         execute(&mut app, &mut canvas);
         assert!(app.operation.last_response.is_none());
