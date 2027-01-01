@@ -17,7 +17,9 @@ use disc_library::memory_budget::{
     apply_shared_config, shared_config, shared_reserved_host_bytes, BudgetConfig, Ceiling,
     ResourceMode,
 };
-use disc_library::pcx::{self, Compression, Decoded, Encoded, Image, PixelFormat};
+use disc_library::pcx::{
+    self, Compression, Decoded, Encoded, Image, LeasedBytes, LeasedImage, PixelFormat,
+};
 
 /// The width of the fixture picture.
 const WIDTH: u32 = 64;
@@ -313,10 +315,11 @@ fn the_preview_frame_takes_over_the_reservation() {
     );
 }
 
-/// `Decoded` preserves full public `Clone`, `&Image`, mutable buffer access
-/// (`decoded.image` and `decoded.image_mut()`), and owned-image extraction
-/// (`decoded.into_image()` and moving `decoded.image`) while recording live
-/// buffer usage in the shared R16 ledger.
+/// `Decoded` preserves public `Clone` (zero-copy `Arc` sharing so infallible
+/// cloning never exceeds the active Standard ceiling), `&Image`, budget-checked
+/// mutable access (`try_rgb_mut`, `try_alpha_mut`, CoW), and owned-image
+/// extraction (`into_image() -> LeasedImage`) while keeping memory tracked for
+/// the entire lifetime of transferred buffers.
 #[test]
 fn decoded_preserves_clone_mutable_access_and_owned_extraction_with_accounting() {
     trait CloneCheck {
@@ -338,7 +341,7 @@ fn decoded_preserves_clone_mutable_access_and_owned_extraction_with_accounting()
     );
     assert!(
         CloneProbe::<Decoded>(PhantomData).implements_clone(),
-        "Decoded must preserve Clone while recording memory usage"
+        "Decoded preserves Clone via zero-copy shared leasing"
     );
 
     let _budget = Budget::set(ResourceMode::Standard, Ceiling::Bytes(ROOMY));
@@ -346,7 +349,7 @@ fn decoded_preserves_clone_mutable_access_and_owned_extraction_with_accounting()
     let base = shared_reserved_host_bytes();
     let mut decoded = pcx::decode(&bytes).expect("the picture reads back");
 
-    // Borrowed `&Image` access (including cloning `&Image` and re-encoding it).
+    // Borrowed `&Image` access (including re-encoding it).
     let img_ref: &Image = decoded.image();
     assert_eq!(img_ref.width, WIDTH);
     assert_eq!(img_ref.height, HEIGHT);
@@ -362,121 +365,100 @@ fn decoded_preserves_clone_mutable_access_and_owned_extraction_with_accounting()
     drop(reencoded);
     assert_eq!(shared_reserved_host_bytes(), base + RETAINED);
 
-    // Infallible `Clone` records the cloned image's capacity in the shared
-    // ledger even under a tight Standard ceiling, so subsequent budget-checked
-    // allocations observe it, and releases it immediately on drop.
+    // Under a tight Standard ceiling equal to one retained image:
+    // - `Decoded::clone()` shares the already-leased buffer via `Arc` without
+    //   allocating a second copy, so it NEVER exceeds the Standard ceiling.
+    // - `Decoded::try_clone()` refuses an independent copy over the ceiling.
+    // - Budget-checked CoW mutation (`try_rgb_mut`) refuses while shared under
+    //   the tight ceiling so cloning cannot bypass R16 via mutation either.
     let saved = budget(ResourceMode::Standard, Ceiling::Bytes(RETAINED));
     let cloned = decoded.clone();
     assert_eq!(cloned.retained_bytes() as u64, RETAINED);
     assert_eq!(cloned.leased_bytes() as u64, RETAINED);
     assert_eq!(cloned.unreserved_resident_bytes(), 0);
-    assert_eq!(cloned.image.rgb, decoded.image.rgb);
-    assert_eq!(cloned.image.alpha, decoded.image.alpha);
+    assert_eq!(cloned.rgb(), decoded.rgb());
+    assert_eq!(cloned.alpha(), decoded.alpha());
     assert_eq!(
         shared_reserved_host_bytes(),
-        base + RETAINED * 2,
-        "infallible Decoded::clone must record its own live reservation"
+        base + RETAINED,
+        "Decoded::clone shares the leased buffer with zero over-ceiling allocation"
     );
-    // Budget-checked `try_clone` still refuses when over ceiling.
     assert!(
         decoded.try_clone().is_err(),
         "try_clone refuses when Standard ceiling cannot hold another copy"
     );
-    drop(cloned);
+    assert!(
+        decoded.try_rgb_mut().is_err(),
+        "mutating a shared clone must refuse copy-on-write over the Standard ceiling"
+    );
+    assert_eq!(shared_reserved_host_bytes(), base + RETAINED);
+
+    // Dropping the original while the clone stays alive keeps the shared lease
+    // active until the last owner drops.
+    let mut active = cloned;
+    drop(decoded);
     assert_eq!(
         shared_reserved_host_bytes(),
         base + RETAINED,
-        "dropping the clone releases its recorded reservation"
+        "shared reservation stays live while clone remains alive"
     );
 
     // YOLO mode allows `try_clone` uncapped while accounting bytes truthfully.
     let _ = budget(ResourceMode::Yolo, Ceiling::Bytes(TIGHT));
-    let yolo_copy = decoded
+    let yolo_copy = active
         .try_clone()
         .expect("YOLO mode allows copying uncapped while accounting bytes");
     assert_eq!(
         shared_reserved_host_bytes(),
         base + RETAINED * 2,
-        "YOLO copy still records its live buffers truthfully"
+        "YOLO independent copy records its live buffers truthfully"
     );
     assert_eq!(yolo_copy.unreserved_resident_bytes(), 0);
     drop(yolo_copy);
     assert_eq!(shared_reserved_host_bytes(), base + RETAINED);
     let _ = apply_shared_config(saved);
 
-    // Mutable access via `image_mut()` reconciles buffer growth and shrinkage
-    // into the shared ledger automatically when the guard drops.
+    // Copy-on-write mutation succeeds once headroom allows a detached copy,
+    // leaving the original clone untouched and tracking both buffers.
+    let shared_peer = active.clone();
+    assert_eq!(shared_reserved_host_bytes(), base + RETAINED);
     {
-        let mut guard = decoded.image_mut();
-        guard.rgb.reserve_exact(4096);
-        guard.rgb[0] = 0x5A;
+        let rgb = active
+            .try_rgb_mut()
+            .expect("CoW mutation succeeds with headroom");
+        rgb[0] = 0x5A;
     }
-    let grown = decoded.retained_bytes() as u64;
-    assert!(grown >= RETAINED + 4096);
-    assert_eq!(decoded.leased_bytes() as u64, grown);
-    assert_eq!(decoded.unreserved_resident_bytes(), 0);
-    assert_eq!(shared_reserved_host_bytes(), base + grown);
-    assert_eq!(decoded.image.rgb[0], 0x5A);
+    assert_eq!(shared_reserved_host_bytes(), base + RETAINED * 2);
+    assert_eq!(active.rgb()[0], 0x5A);
+    assert_ne!(shared_peer.rgb()[0], 0x5A);
+    drop(shared_peer);
+    assert_eq!(shared_reserved_host_bytes(), base + RETAINED);
 
-    {
-        let mut guard = decoded.image_mut();
-        guard.rgb.shrink_to_fit();
-    }
-    let shrunk = decoded.retained_bytes() as u64;
-    assert_eq!(decoded.leased_bytes() as u64, shrunk);
-    assert_eq!(decoded.unreserved_resident_bytes(), 0);
-    assert_eq!(shared_reserved_host_bytes(), base + shrunk);
-
-    // Direct mutation through `pub image: Image` is supported and reported via
-    // `unreserved_resident_bytes()` until `sync_memory_accounting()` reconciles.
-    decoded.image.rgb.reserve_exact(2048);
-    let after_direct = decoded.retained_bytes() as u64;
-    assert!(after_direct > shrunk);
-    assert_eq!(
-        decoded.unreserved_resident_bytes() as u64,
-        after_direct - shrunk
-    );
-    decoded.sync_memory_accounting();
-    assert_eq!(decoded.leased_bytes() as u64, after_direct);
-    assert_eq!(decoded.unreserved_resident_bytes(), 0);
-    assert_eq!(shared_reserved_host_bytes(), base + after_direct);
-
-    // Owned-image extraction via `into_image()` returns the exact `Image` and
-    // releases `Decoded`'s reservation.
-    let copy_for_move = decoded.clone();
-    let copy_bytes = copy_for_move.retained_bytes() as u64;
-    assert_eq!(
-        shared_reserved_host_bytes(),
-        base + after_direct + copy_bytes
-    );
-    let extracted: Image = decoded.into_image();
+    // Owned-image extraction via `into_image()` returns a `LeasedImage` that
+    // keeps its R16 reservation alive for its ENTIRE lifetime.
+    let extracted: LeasedImage = active.into_image();
     assert_eq!(extracted.width, WIDTH);
     assert_eq!(extracted.height, HEIGHT);
     assert_eq!(extracted.rgb[0], 0x5A);
+    assert_eq!(extracted.leased_bytes() as u64, RETAINED);
+    assert_eq!(extracted.unreserved_resident_bytes(), 0);
     assert_eq!(
         shared_reserved_host_bytes(),
-        base + copy_bytes,
-        "into_image releases the Decoded wrapper's reservation"
+        base + RETAINED,
+        "into_image transfers the lease into LeasedImage instead of dropping it"
     );
+    let reencoded_from_leased =
+        pcx::encode(&extracted, PixelFormat::Rgba32, Compression::Rle)
+            .expect("LeasedImage derefs to &Image");
+    drop(reencoded_from_leased);
+    assert_eq!(shared_reserved_host_bytes(), base + RETAINED);
 
-    // Owned-image extraction via direct field move `decoded.image` keeps the
-    // remaining lease alive until the binding leaves scope, then releases it.
-    let moved_image: Image = {
-        let holder = copy_for_move;
-        let extracted = holder.image;
-        assert_eq!(
-            shared_reserved_host_bytes(),
-            base + copy_bytes,
-            "partial move keeps the lease active until the binding leaves scope"
-        );
-        extracted
-    };
-    assert_eq!(moved_image.width, WIDTH);
-    assert_eq!(moved_image.rgb[0], 0x5A);
+    // Dropping the transferred LeasedImage releases the reservation cleanly.
+    drop(extracted);
     assert_eq!(
         shared_reserved_host_bytes(),
         base,
-        "moving Decoded::image out of scope releases the wrapper's reservation"
+        "dropping LeasedImage releases its transferred reservation"
     );
 }
 
@@ -489,10 +471,13 @@ fn in_place_buffer_edits_stay_within_the_reservation() {
     let base = shared_reserved_host_bytes();
     let mut decoded = pcx::decode(&bytes).expect("the picture reads back");
 
-    decoded.rgb_mut()[0] = 0xAA;
-    decoded.rgb_mut()[1] = 0xBB;
-    decoded.rgb_mut()[2] = 0xCC;
-    if let Some(alpha) = decoded.alpha_mut() {
+    {
+        let rgb = decoded.try_rgb_mut().expect("unique rgb slice");
+        rgb[0] = 0xAA;
+        rgb[1] = 0xBB;
+        rgb[2] = 0xCC;
+    }
+    if let Some(alpha) = decoded.try_alpha_mut().expect("unique alpha slice") {
         alpha[0] = 0x77;
     }
 
@@ -563,7 +548,9 @@ fn growing_alpha_plane_is_checked_against_the_memory_budget() {
     assert_eq!(decoded.alpha().unwrap()[1], 123);
 
     // Removing the alpha plane shrinks the reservation immediately.
-    decoded.clear_alpha();
+    decoded
+        .clear_alpha()
+        .expect("unique clear_alpha releases alpha plane");
     assert!(decoded.alpha().is_none());
     assert_eq!(decoded.retained_bytes() as u64, RGB_BYTES);
     assert_eq!(decoded.leased_bytes() as u64, RGB_BYTES);
@@ -1293,7 +1280,9 @@ fn vec_capacity_is_accounted_in_constructor_and_replacement_apis() {
     assert_eq!(shared_reserved_host_bytes(), base + 3 + cap_alpha_bytes);
 
     // clear_alpha releases the full over-capacity alpha allocation immediately.
-    decoded.clear_alpha();
+    decoded
+        .clear_alpha()
+        .expect("unique clear_alpha releases alpha plane");
     assert_eq!(decoded.retained_bytes(), 3);
     assert_eq!(decoded.leased_bytes(), 3);
     assert_eq!(shared_reserved_host_bytes(), base + 3);
@@ -1401,10 +1390,11 @@ fn vec_capacity_is_accounted_in_constructor_and_replacement_apis() {
 }
 
 /// `pcx::Encoded` retains a live R16 host-memory lease covering its output
-/// buffer, preserves infallible `Clone` (recording cloned buffer usage),
-/// supports mutable buffer access (`bytes` and `bytes_mut()`) and owned
-/// extraction (`into_bytes()` and moving `bytes`), accounts for `try_clone`,
-/// and releases its lease immediately on drop.
+/// buffer, preserves `Clone` via zero-copy `Arc` sharing (so infallible clones
+/// never exceed the active Standard ceiling), supports budget-checked mutable
+/// access (`try_bytes_mut()`), transfers leases intact through
+/// `into_bytes() -> LeasedBytes`, accounts for `try_clone`, and releases its
+/// lease immediately on drop.
 #[test]
 fn encoded_keeps_its_reservation_and_preserves_clone_mutable_and_owned_access() {
     trait CloneCheck {
@@ -1422,7 +1412,7 @@ fn encoded_keeps_its_reservation_and_preserves_clone_mutable_and_owned_access() 
 
     assert!(
         CloneProbe::<Encoded>(PhantomData).implements_clone(),
-        "Encoded must preserve Clone while recording memory usage"
+        "Encoded preserves Clone via zero-copy shared leasing"
     );
 
     let _budget = Budget::set(ResourceMode::Standard, Ceiling::Bytes(ROOMY));
@@ -1462,8 +1452,11 @@ fn encoded_keeps_its_reservation_and_preserves_clone_mutable_and_owned_access() 
     drop(copy);
     assert_eq!(shared_reserved_host_bytes(), base + retained);
 
-    // Over-budget try_clone is refused cleanly without leaking a lease, while
-    // infallible Clone still succeeds and records its buffer in the ledger.
+    // Under a Standard ceiling equal to one encoded buffer:
+    // - `try_clone` refuses an independent copy cleanly without leaking a lease.
+    // - `Clone::clone()` shares the leased buffer via `Arc` without allocating
+    //   a second copy, so it NEVER exceeds the active Standard ceiling.
+    // - `try_bytes_mut()` refuses CoW while shared under the tight ceiling.
     let saved = budget(ResourceMode::Standard, Ceiling::Bytes(retained));
     let refused = encoded.try_clone();
     assert!(
@@ -1473,15 +1466,18 @@ fn encoded_keeps_its_reservation_and_preserves_clone_mutable_and_owned_access() 
     assert_eq!(shared_reserved_host_bytes(), base + retained);
 
     let cloned = encoded.clone();
-    let cloned_retained = cloned.retained_bytes() as u64;
-    assert_eq!(cloned.bytes, encoded.bytes);
+    assert_eq!(cloned.bytes(), encoded.bytes());
     assert_eq!(cloned.exact, encoded.exact);
-    assert_eq!(cloned.leased_bytes() as u64, cloned_retained);
+    assert_eq!(cloned.leased_bytes() as u64, retained);
     assert_eq!(cloned.unreserved_resident_bytes(), 0);
     assert_eq!(
         shared_reserved_host_bytes(),
-        base + retained + cloned_retained,
-        "infallible Encoded::clone must record its own live reservation"
+        base + retained,
+        "Encoded::clone shares the leased buffer with zero over-ceiling allocation"
+    );
+    assert!(
+        encoded.try_bytes_mut().is_err(),
+        "try_bytes_mut must refuse CoW over the Standard ceiling while shared"
     );
     drop(cloned);
     assert_eq!(shared_reserved_host_bytes(), base + retained);
@@ -1499,12 +1495,27 @@ fn encoded_keeps_its_reservation_and_preserves_clone_mutable_and_owned_access() 
     let _ = apply_shared_config(saved);
     assert_eq!(shared_reserved_host_bytes(), base + retained);
 
-    // Mutable buffer access through `bytes_mut()` records growth/shrinkage on drop.
+    // Budget-checked mutable buffer access through `try_bytes_mut()` enforces
+    // the active R16 ceiling BEFORE growing and releases headroom on shrink.
     let orig_len = encoded.len();
     {
-        let mut guard = encoded.bytes_mut();
-        guard.extend_from_slice(&[0xDE, 0xAD, 0xBE, 0xEF]);
-        guard.reserve_exact(4096);
+        let _ = budget(ResourceMode::Standard, Ceiling::Bytes(retained + 1024));
+        let mut guard = encoded.try_bytes_mut().expect("unique mutable guard");
+        assert!(
+            guard.try_reserve_exact(4096).is_err(),
+            "try_reserve_exact must refuse growth past the Standard ceiling"
+        );
+        assert_eq!(shared_reserved_host_bytes(), base + retained);
+    }
+    let _ = budget(ResourceMode::Standard, Ceiling::Bytes(ROOMY));
+    {
+        let mut guard = encoded.try_bytes_mut().expect("unique mutable guard");
+        guard
+            .try_extend_from_slice(&[0xDE, 0xAD, 0xBE, 0xEF])
+            .expect("extend succeeds with headroom");
+        guard
+            .try_reserve_exact(4096)
+            .expect("reserve succeeds with headroom");
     }
     let grown = encoded.retained_bytes() as u64;
     assert_eq!(encoded.len(), orig_len + 4);
@@ -1514,7 +1525,7 @@ fn encoded_keeps_its_reservation_and_preserves_clone_mutable_and_owned_access() 
     assert_eq!(shared_reserved_host_bytes(), base + grown);
 
     {
-        let mut guard = encoded.bytes_mut();
+        let mut guard = encoded.try_bytes_mut().expect("unique mutable guard");
         guard.truncate(orig_len);
         guard.shrink_to_fit();
     }
@@ -1523,35 +1534,22 @@ fn encoded_keeps_its_reservation_and_preserves_clone_mutable_and_owned_access() 
     assert_eq!(encoded.unreserved_resident_bytes(), 0);
     assert_eq!(shared_reserved_host_bytes(), base + restored_cap);
 
-    // Direct mutable access through `pub bytes: Vec<u8>` + `sync_memory_accounting()`.
-    encoded.bytes.reserve_exact(2048);
-    let direct_cap = encoded.retained_bytes() as u64;
-    assert!(direct_cap > restored_cap);
-    assert_eq!(
-        encoded.unreserved_resident_bytes() as u64,
-        direct_cap - restored_cap
-    );
-    encoded.sync_memory_accounting();
-    assert_eq!(encoded.leased_bytes() as u64, direct_cap);
-    assert_eq!(encoded.unreserved_resident_bytes(), 0);
-    assert_eq!(shared_reserved_host_bytes(), base + direct_cap);
-
     // Encoded::new accounts for full Vec capacity including spare capacity.
     let overcap = over_capacity_vec(16, 2 * 1024 * 1024, 0xAB);
     let overcap_bytes = overcap.capacity() as u64;
     let _ = budget(
         ResourceMode::Standard,
-        Ceiling::Bytes(direct_cap + overcap_bytes - 1),
+        Ceiling::Bytes(restored_cap + overcap_bytes - 1),
     );
     assert!(
         Encoded::new(over_capacity_vec(16, 2 * 1024 * 1024, 0xAB), true).is_err(),
         "Encoded::new must refuse excess Vec capacity above ceiling"
     );
-    assert_eq!(shared_reserved_host_bytes(), base + direct_cap);
+    assert_eq!(shared_reserved_host_bytes(), base + restored_cap);
 
     let _ = budget(
         ResourceMode::Standard,
-        Ceiling::Bytes(direct_cap + overcap_bytes),
+        Ceiling::Bytes(restored_cap + overcap_bytes),
     );
     let leased_overcap =
         Encoded::new(overcap, true).expect("Encoded::new admits exact Vec capacity");
@@ -1560,26 +1558,30 @@ fn encoded_keeps_its_reservation_and_preserves_clone_mutable_and_owned_access() 
     assert_eq!(leased_overcap.unreserved_resident_bytes(), 0);
     assert_eq!(
         shared_reserved_host_bytes(),
-        base + direct_cap + overcap_bytes
+        base + restored_cap + overcap_bytes
     );
 
-    // Owned extraction via `into_bytes()` and direct move of `pub bytes`.
-    let extracted_overcap: Vec<u8> = leased_overcap.into_bytes();
+    // Owned extraction via `into_bytes()` returns a `LeasedBytes` whose R16
+    // reservation stays active until the returned buffer itself drops.
+    let extracted_overcap: LeasedBytes = leased_overcap.into_bytes();
     assert_eq!(extracted_overcap.len(), 16);
-    assert_eq!(shared_reserved_host_bytes(), base + direct_cap);
+    assert_eq!(extracted_overcap.leased_bytes() as u64, overcap_bytes);
+    assert_eq!(
+        shared_reserved_host_bytes(),
+        base + restored_cap + overcap_bytes,
+        "into_bytes must keep the lease active while LeasedBytes is alive"
+    );
     drop(extracted_overcap);
+    assert_eq!(shared_reserved_host_bytes(), base + restored_cap);
 
-    let moved_bytes: Vec<u8> = {
-        let holder = encoded;
-        let extracted = holder.bytes;
-        assert_eq!(
-            shared_reserved_host_bytes(),
-            base + direct_cap,
-            "partial move keeps the lease active until the binding leaves scope"
-        );
-        extracted
-    };
-    assert_eq!(moved_bytes.len(), orig_len);
+    let extracted_encoded: LeasedBytes = encoded.into_bytes();
+    assert_eq!(extracted_encoded.len(), orig_len);
+    assert_eq!(
+        shared_reserved_host_bytes(),
+        base + restored_cap,
+        "transferred LeasedBytes keeps the lease active until dropped"
+    );
+    drop(extracted_encoded);
     assert_eq!(shared_reserved_host_bytes(), base);
 }
 
@@ -1867,5 +1869,98 @@ fn palette8_high_cardinality_accounts_for_colours_and_hashmap_peak() {
         base + yolo.retained_bytes() as u64
     );
     drop(yolo);
+    assert_eq!(shared_reserved_host_bytes(), base);
+}
+
+/// Decoder palette storage (256-colour VGA trailer palette and 1/2/4-bit
+/// header palette) is reserved against the active R16 ledger BEFORE allocating
+/// palette vectors, and released before returning the retained `Decoded`.
+#[test]
+fn decode_reserves_palette_storage_before_allocation() {
+    let _budget = Budget::set(ResourceMode::Standard, Ceiling::Bytes(ROOMY));
+    let base = shared_reserved_host_bytes();
+
+    // 1. 8-bit Palette8 image (2x2): rgb=12 B, scanline=2 B, VGA palette=768 B.
+    let small_rgb = vec![10, 20, 30, 40, 50, 60, 70, 80, 90, 100, 110, 120];
+    let small_img = Image::new(2, 2, small_rgb.clone(), None).expect("2x2 builds");
+    let pal8_bytes = pcx::encode(&small_img, PixelFormat::Palette8, Compression::Rle)
+        .expect("Palette8 encodes")
+        .bytes()
+        .to_vec();
+    let scanline_bytes = 2u64;
+    let rgb_bytes = 12u64;
+    let palette_bytes = pcx::PALETTE_BYTES as u64; // 768 B
+    let exact_working = palette_bytes + scanline_bytes + rgb_bytes;
+
+    // Ceiling covering scanline + RGB alone (omitting palette storage) must refuse.
+    let _ = budget(
+        ResourceMode::Standard,
+        Ceiling::Bytes(scanline_bytes + rgb_bytes),
+    );
+    let err = pcx::decode(&pal8_bytes)
+        .expect_err("Palette8 decode must refuse when ceiling omits palette storage");
+    assert!(
+        err.contains("exceeding the available memory budget"),
+        "refusal names memory budget: {err}"
+    );
+    assert_eq!(shared_reserved_host_bytes(), base);
+
+    // Ceiling 1 byte below palette + scanline + RGB must also refuse.
+    let _ = budget(ResourceMode::Standard, Ceiling::Bytes(exact_working - 1));
+    assert!(
+        pcx::decode(&pal8_bytes).is_err(),
+        "Palette8 decode must refuse 1 byte below palette + scanline + RGB peak"
+    );
+    assert_eq!(shared_reserved_host_bytes(), base);
+
+    // Exact palette + scanline + RGB ceiling succeeds, drops palette and
+    // scanline before returning, and retains only the RGB lease.
+    let _ = budget(ResourceMode::Standard, Ceiling::Bytes(exact_working));
+    let decoded = pcx::decode(&pal8_bytes)
+        .expect("Palette8 decode succeeds at exact palette + scanline + RGB peak");
+    assert_eq!(decoded.rgb(), small_rgb.as_slice());
+    assert_eq!(decoded.retained_bytes() as u64, rgb_bytes);
+    assert_eq!(decoded.leased_bytes() as u64, rgb_bytes);
+    assert_eq!(shared_reserved_host_bytes(), base + rgb_bytes);
+    drop(decoded);
+    assert_eq!(shared_reserved_host_bytes(), base);
+
+    // 2. 4-bit header-palette image (4x1): rgb=12 B, scanline=2 B, 16-colour
+    //    header palette = 48 B.
+    let mut header = [0u8; pcx::HEADER_BYTES];
+    header[0] = pcx::MANUFACTURER;
+    header[1] = 5;
+    header[2] = 0; // uncompressed
+    header[3] = 4; // 4 bpp
+    header[8..10].copy_from_slice(&3u16.to_le_bytes()); // width = 4
+    header[10..12].copy_from_slice(&0u16.to_le_bytes()); // height = 1
+    header[16..19].copy_from_slice(&[11, 22, 33]);
+    header[19..22].copy_from_slice(&[44, 55, 66]);
+    header[65] = 1; // 1 plane
+    header[66..68].copy_from_slice(&2u16.to_le_bytes()); // bytes_per_line = 2
+    header[68..70].copy_from_slice(&1u16.to_le_bytes());
+    let mut pal4_bytes = header.to_vec();
+    pal4_bytes.extend_from_slice(&[0x01, 0x10]); // pixels: 0, 1, 1, 0
+
+    let hdr_palette_bytes = (16 * 3) as u64;
+    let hdr_exact_working = hdr_palette_bytes + 2 + 12;
+    let _ = budget(
+        ResourceMode::Standard,
+        Ceiling::Bytes(hdr_exact_working - 1),
+    );
+    assert!(
+        pcx::decode(&pal4_bytes).is_err(),
+        "4-bit header-palette decode must refuse below palette + scanline + RGB peak"
+    );
+    assert_eq!(shared_reserved_host_bytes(), base);
+
+    let _ = budget(ResourceMode::Standard, Ceiling::Bytes(hdr_exact_working));
+    let decoded4 = pcx::decode(&pal4_bytes)
+        .expect("4-bit header-palette decode succeeds at exact peak");
+    assert_eq!(decoded4.colour(0), [11, 22, 33]);
+    assert_eq!(decoded4.colour(1), [44, 55, 66]);
+    assert_eq!(decoded4.leased_bytes() as u64, 12);
+    assert_eq!(shared_reserved_host_bytes(), base + 12);
+    drop(decoded4);
     assert_eq!(shared_reserved_host_bytes(), base);
 }

@@ -25,6 +25,17 @@ pub const PALETTE_COLOURS: usize = 256;
 /// The size of the palette that follows an 8-bit paletted picture.
 pub const PALETTE_BYTES: usize = PALETTE_COLOURS * 3;
 
+/// Maximum inclusive picture dimension representable by the 16-bit unsigned
+/// PCX header coordinates (`Xmax - Xmin + 1` and `Ymax - Ymin + 1` with
+/// coordinates in `0..=65,535`, representing up to 65,536 columns or rows;
+/// ZSoft PCX File Format Technical Reference Manual, Rev. 5).
+pub const MAX_DIMENSION: usize = u16::MAX as usize + 1;
+
+/// Largest even 16-bit unsigned `BytesPerLine` value representable in a PCX
+/// header (`65,534`; ZSoft PCX File Format Technical Reference Manual, Rev. 5
+/// requires `BytesPerLine` to be an even 16-bit unsigned integer).
+pub const MAX_EVEN_BYTES_PER_LINE: usize = (u16::MAX as usize) & !1;
+
 /// The header version written for PCX pictures (version 5 supports both the
 /// appended 256-colour palette with the 0x0C marker and true-colour planes).
 const VERSION_FIVE: u8 = 5;
@@ -200,58 +211,242 @@ impl Image {
     }
 }
 
-/// Mutable guard over an [`Encoded`] picture's byte buffer that records any
-/// `Vec` capacity changes in the shared R16 host-memory ledger when dropped.
+#[derive(Debug)]
+struct LeasedEncoded {
+    /// Declared before `memory_lease` so the heap buffer drops before the
+    /// ledger reservation is released.
+    bytes: Vec<u8>,
+    memory_lease: crate::memory_budget::HostMemoryLease,
+}
+
+fn clone_leased_encoded(
+    source: &LeasedEncoded,
+    unreserved_resident: usize,
+) -> Result<LeasedEncoded, String> {
+    let mut lease = crate::memory_budget::reserve_host_memory(
+        source.bytes.len() as u64,
+        unreserved_resident as u64,
+    )?;
+    let mut copy = Vec::new();
+    copy.try_reserve_exact(source.bytes.len())
+        .map_err(|e| format!("cannot allocate PCX output buffer: {e}"))?;
+    copy.extend_from_slice(&source.bytes);
+    let retained = copy.capacity() as u64;
+    if retained > lease.bytes() {
+        lease.expand(retained - lease.bytes(), 0)?;
+    }
+    Ok(LeasedEncoded {
+        bytes: copy,
+        memory_lease: lease,
+    })
+}
+
+/// Owned PCX byte buffer paired with its active R16 host-memory lease.
+///
+/// The buffer keeps its reservation alive for its entire lifetime (including
+/// across zero-copy clones via `Arc`). Independent copies reserve a fresh
+/// budget-checked lease through [`LeasedBytes::try_clone`].
+#[derive(Clone, Debug)]
+pub struct LeasedBytes {
+    inner: std::sync::Arc<LeasedEncoded>,
+}
+
+impl LeasedBytes {
+    /// Read-only view of the leased PCX byte buffer.
+    pub fn bytes(&self) -> &[u8] {
+        &self.inner.bytes
+    }
+
+    /// Number of bytes held in the buffer.
+    pub fn len(&self) -> usize {
+        self.inner.bytes.len()
+    }
+
+    /// Whether the buffer is empty.
+    pub fn is_empty(&self) -> bool {
+        self.inner.bytes.is_empty()
+    }
+
+    /// Total allocated byte buffer capacity retained, including spare `Vec`
+    /// capacity.
+    pub fn retained_bytes(&self) -> usize {
+        self.inner.bytes.capacity()
+    }
+
+    /// Host bytes currently reserved in the shared R16 ledger for this buffer.
+    pub fn leased_bytes(&self) -> usize {
+        usize::try_from(self.inner.memory_lease.bytes()).unwrap_or(usize::MAX)
+    }
+
+    /// Bytes retained that are NOT covered by the live R16 ledger reservation
+    /// (`0` whenever the reservation covers the buffer).
+    pub fn unreserved_resident_bytes(&self) -> usize {
+        self.retained_bytes().saturating_sub(self.leased_bytes())
+    }
+
+    /// Reserve and allocate an independent deep copy of this byte buffer
+    /// against the active R16 memory ledger before copying.
+    pub fn try_clone(&self) -> Result<LeasedBytes, String> {
+        let copy = clone_leased_encoded(&self.inner, self.unreserved_resident_bytes())?;
+        Ok(LeasedBytes {
+            inner: std::sync::Arc::new(copy),
+        })
+    }
+
+    /// Obtain a budget-checked mutable guard over the byte buffer, performing
+    /// a budget-checked copy-on-write if the buffer is shared across clones.
+    pub fn try_bytes_mut(&mut self) -> Result<EncodedBytesMut<'_>, String> {
+        if std::sync::Arc::strong_count(&self.inner) > 1 {
+            let unique = clone_leased_encoded(&self.inner, self.unreserved_resident_bytes())?;
+            self.inner = std::sync::Arc::new(unique);
+        }
+        let inner = std::sync::Arc::get_mut(&mut self.inner)
+            .expect("uniquely owned after copy-on-write");
+        Ok(EncodedBytesMut { inner })
+    }
+
+    /// Transfer ownership of the underlying `Vec<u8>` together with its live
+    /// [`crate::memory_budget::HostMemoryLease`] so the buffer never outlives
+    /// its reservation. If this buffer is shared across clones, performs a
+    /// budget-checked copy first so the remaining clones keep their own lease.
+    pub fn try_into_parts(
+        self,
+    ) -> Result<(Vec<u8>, crate::memory_budget::HostMemoryLease), String> {
+        match std::sync::Arc::try_unwrap(self.inner) {
+            Ok(leased) => Ok((leased.bytes, leased.memory_lease)),
+            Err(shared) => {
+                let copy = clone_leased_encoded(&shared, 0)?;
+                Ok((copy.bytes, copy.memory_lease))
+            }
+        }
+    }
+}
+
+impl std::ops::Deref for LeasedBytes {
+    type Target = [u8];
+
+    fn deref(&self) -> &Self::Target {
+        self.bytes()
+    }
+}
+
+impl AsRef<[u8]> for LeasedBytes {
+    fn as_ref(&self) -> &[u8] {
+        self.bytes()
+    }
+}
+
+/// Budget-checked mutable guard over a leased PCX byte buffer.
+///
+/// In-place slice edits operate on existing bytes without changing allocation
+/// size. Any growth method reserves headroom against the shared R16 memory
+/// ledger before allocating, and shrinking immediately releases headroom.
 #[derive(Debug)]
 pub struct EncodedBytesMut<'a> {
-    encoded: &'a mut Encoded,
+    inner: &'a mut LeasedEncoded,
+}
+
+impl EncodedBytesMut<'_> {
+    /// Read-only view of the byte buffer.
+    pub fn as_slice(&self) -> &[u8] {
+        &self.inner.bytes
+    }
+
+    /// Fixed-length mutable slice over the existing bytes.
+    pub fn as_mut_slice(&mut self) -> &mut [u8] {
+        &mut self.inner.bytes
+    }
+
+    /// Current byte length.
+    pub fn len(&self) -> usize {
+        self.inner.bytes.len()
+    }
+
+    /// Whether the buffer is empty.
+    pub fn is_empty(&self) -> bool {
+        self.inner.bytes.is_empty()
+    }
+
+    /// Current allocated `Vec` capacity.
+    pub fn capacity(&self) -> usize {
+        self.inner.bytes.capacity()
+    }
+
+    /// Reserve capacity for at least `additional` more bytes against the active
+    /// R16 memory ledger before allocating.
+    pub fn try_reserve_exact(&mut self, additional: usize) -> Result<(), String> {
+        let target_cap = self
+            .inner
+            .bytes
+            .len()
+            .checked_add(additional)
+            .ok_or_else(|| "PCX output buffer capacity overflows".to_owned())?;
+        if target_cap <= self.inner.bytes.capacity() {
+            return Ok(());
+        }
+        let prev_lease = self.inner.memory_lease.bytes();
+        let target_bytes = target_cap as u64;
+        if target_bytes > prev_lease {
+            self.inner.memory_lease.expand(target_bytes - prev_lease, 0)?;
+        }
+        if let Err(err) = self.inner.bytes.try_reserve_exact(additional) {
+            self.inner.memory_lease.shrink(prev_lease);
+            return Err(format!("cannot allocate PCX output buffer: {err}"));
+        }
+        let actual_bytes = self.inner.bytes.capacity() as u64;
+        if actual_bytes > self.inner.memory_lease.bytes() {
+            self.inner
+                .memory_lease
+                .expand(actual_bytes - self.inner.memory_lease.bytes(), 0)?;
+        }
+        Ok(())
+    }
+
+    /// Append one byte after reserving any needed growth against the R16 budget.
+    pub fn try_push(&mut self, byte: u8) -> Result<(), String> {
+        if self.inner.bytes.len() == self.inner.bytes.capacity() {
+            self.try_reserve_exact(1)?;
+        }
+        self.inner.bytes.push(byte);
+        Ok(())
+    }
+
+    /// Append a slice of bytes after reserving any needed growth against the
+    /// R16 budget.
+    pub fn try_extend_from_slice(&mut self, slice: &[u8]) -> Result<(), String> {
+        if !slice.is_empty() {
+            self.try_reserve_exact(slice.len())?;
+            self.inner.bytes.extend_from_slice(slice);
+        }
+        Ok(())
+    }
+
+    /// Shorten the buffer to `len` bytes without changing capacity.
+    pub fn truncate(&mut self, len: usize) {
+        self.inner.bytes.truncate(len);
+    }
+
+    /// Shrink the backing `Vec` capacity and immediately release freed headroom
+    /// back to the shared R16 ledger.
+    pub fn shrink_to_fit(&mut self) {
+        self.inner.bytes.shrink_to_fit();
+        self.inner
+            .memory_lease
+            .shrink(self.inner.bytes.capacity() as u64);
+    }
 }
 
 impl std::ops::Deref for EncodedBytesMut<'_> {
-    type Target = Vec<u8>;
+    type Target = [u8];
 
     fn deref(&self) -> &Self::Target {
-        &self.encoded.bytes
+        &self.inner.bytes
     }
 }
 
 impl std::ops::DerefMut for EncodedBytesMut<'_> {
     fn deref_mut(&mut self) -> &mut Self::Target {
-        &mut self.encoded.bytes
-    }
-}
-
-impl Drop for EncodedBytesMut<'_> {
-    fn drop(&mut self) {
-        self.encoded.sync_memory_accounting();
-    }
-}
-
-/// Mutable guard over a [`Decoded`] picture's [`Image`] that records any
-/// pixel-buffer capacity changes in the shared R16 host-memory ledger when
-/// dropped.
-#[derive(Debug)]
-pub struct DecodedImageMut<'a> {
-    decoded: &'a mut Decoded,
-}
-
-impl std::ops::Deref for DecodedImageMut<'_> {
-    type Target = Image;
-
-    fn deref(&self) -> &Self::Target {
-        &self.decoded.image
-    }
-}
-
-impl std::ops::DerefMut for DecodedImageMut<'_> {
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        &mut self.decoded.image
-    }
-}
-
-impl Drop for DecodedImageMut<'_> {
-    fn drop(&mut self) {
-        self.decoded.sync_memory_accounting();
+        &mut self.inner.bytes
     }
 }
 
@@ -260,22 +455,20 @@ impl Drop for DecodedImageMut<'_> {
 /// The encoded file buffer holds an RAII reservation against the process-wide
 /// R16 memory ledger for as long as it is alive, so encoded outputs retained
 /// across parallel workers or callers stay accounted for until dropped.
-/// Cloning records the cloned buffer's allocated capacity in the shared ledger
-/// (while [`Encoded::try_clone`] checks headroom before allocating). Callers
-/// retain full mutable buffer access through [`Encoded::bytes`] or
-/// [`Encoded::bytes_mut`] (which reconciles the ledger automatically on drop)
-/// and owned buffer extraction through [`Encoded::into_bytes`] or moving
-/// [`Encoded::bytes`].
-#[derive(Debug)]
+/// Cloning (`Clone`) shares the already-leased buffer via `Arc` without
+/// allocating a second copy (so infallible cloning never exceeds the active
+/// ceiling), while [`Encoded::try_clone`] reserves headroom before allocating
+/// an independent copy. Budget-checked mutable access goes through
+/// [`Encoded::try_bytes_mut`], and owned extraction through
+/// [`Encoded::into_bytes`] returns a [`LeasedBytes`] that keeps the buffer
+/// tracked for its entire lifetime.
+#[derive(Clone, Debug)]
 pub struct Encoded {
-    /// The bytes of the written file. Declared before `memory_lease` so the
-    /// heap buffer drops before the ledger reservation is released.
-    pub bytes: Vec<u8>,
+    /// Shared leased encoded file buffer.
+    inner: std::sync::Arc<LeasedEncoded>,
     /// The picture changed no sample: every colour of the picture is in the
     /// palette, or the format stores the colour samples themselves.
     pub exact: bool,
-    /// The reservation covering the retained encoded file buffer.
-    memory_lease: crate::memory_budget::HostMemoryLease,
 }
 
 impl Encoded {
@@ -296,62 +489,59 @@ impl Encoded {
         let lease =
             crate::memory_budget::reserve_host_memory(bytes.capacity() as u64, resident as u64)?;
         Ok(Encoded {
-            bytes,
+            inner: std::sync::Arc::new(LeasedEncoded {
+                bytes,
+                memory_lease: lease,
+            }),
             exact,
-            memory_lease: lease,
         })
     }
 
     /// Read-only view of the encoded PCX file bytes.
     pub fn bytes(&self) -> &[u8] {
-        &self.bytes
+        &self.inner.bytes
     }
 
-    /// Mutable guard over the encoded PCX byte buffer that reconciles this
-    /// picture's ledger reservation with the final `Vec` capacity when dropped.
-    pub fn bytes_mut(&mut self) -> EncodedBytesMut<'_> {
-        EncodedBytesMut { encoded: self }
+    /// Budget-checked mutable guard over the encoded PCX byte buffer.
+    ///
+    /// Performs a budget-checked copy-on-write if this `Encoded` shares its
+    /// buffer with another clone.
+    pub fn try_bytes_mut(&mut self) -> Result<EncodedBytesMut<'_>, String> {
+        if std::sync::Arc::strong_count(&self.inner) > 1 {
+            let unique = clone_leased_encoded(&self.inner, self.unreserved_resident_bytes())?;
+            self.inner = std::sync::Arc::new(unique);
+        }
+        let inner = std::sync::Arc::get_mut(&mut self.inner)
+            .expect("uniquely owned after copy-on-write");
+        Ok(EncodedBytesMut { inner })
     }
 
-    /// Extract the owned encoded PCX byte buffer, releasing this wrapper's
-    /// ledger reservation.
-    pub fn into_bytes(self) -> Vec<u8> {
-        let Encoded {
-            bytes,
-            memory_lease,
-            ..
-        } = self;
-        drop(memory_lease);
-        bytes
-    }
-
-    /// Reconcile this picture's ledger reservation with its current allocated
-    /// buffer capacity after direct mutations to [`Encoded::bytes`].
-    pub fn sync_memory_accounting(&mut self) {
-        self.memory_lease
-            .set_recorded_bytes(self.retained_bytes() as u64);
+    /// Transfer ownership of the encoded PCX byte buffer as a [`LeasedBytes`]
+    /// whose R16 memory lease stays live until the returned buffer drops.
+    pub fn into_bytes(self) -> LeasedBytes {
+        LeasedBytes { inner: self.inner }
     }
 
     /// Number of encoded bytes in the written picture.
     pub fn len(&self) -> usize {
-        self.bytes.len()
+        self.inner.bytes.len()
     }
 
     /// Whether the encoded buffer holds no bytes.
     pub fn is_empty(&self) -> bool {
-        self.bytes.is_empty()
+        self.inner.bytes.is_empty()
     }
 
     /// Total allocated byte buffer capacity this encoded picture retains,
     /// including any spare `Vec` capacity.
     pub fn retained_bytes(&self) -> usize {
-        self.bytes.capacity()
+        self.inner.bytes.capacity()
     }
 
     /// Host bytes currently reserved in the shared R16 ledger for this encoded
     /// picture.
     pub fn leased_bytes(&self) -> usize {
-        usize::try_from(self.memory_lease.bytes()).unwrap_or(usize::MAX)
+        usize::try_from(self.inner.memory_lease.bytes()).unwrap_or(usize::MAX)
     }
 
     /// Bytes this encoded picture retains that are NOT covered by its live R16
@@ -360,39 +550,15 @@ impl Encoded {
         self.retained_bytes().saturating_sub(self.leased_bytes())
     }
 
-    /// Clone this encoded picture, reserving its buffer against the shared R16
-    /// memory ledger before allocating, so an over-budget copy is refused
-    /// instead of quietly exceeding the ceiling.
+    /// Clone this encoded picture into an independent buffer, reserving its
+    /// bytes against the shared R16 memory ledger before allocating, so an
+    /// over-budget copy is refused instead of quietly exceeding the ceiling.
     pub fn try_clone(&self) -> Result<Encoded, String> {
-        let mut lease = crate::memory_budget::reserve_host_memory(
-            self.bytes.len() as u64,
-            self.unreserved_resident_bytes() as u64,
-        )?;
-        let mut copy = Vec::new();
-        copy.try_reserve_exact(self.bytes.len())
-            .map_err(|e| format!("cannot allocate PCX output buffer: {e}"))?;
-        copy.extend_from_slice(&self.bytes);
-        let retained = copy.capacity() as u64;
-        if retained > lease.bytes() {
-            lease.expand(retained - lease.bytes(), 0)?;
-        }
+        let copy = clone_leased_encoded(&self.inner, self.unreserved_resident_bytes())?;
         Ok(Encoded {
-            bytes: copy,
+            inner: std::sync::Arc::new(copy),
             exact: self.exact,
-            memory_lease: lease,
         })
-    }
-}
-
-impl Clone for Encoded {
-    fn clone(&self) -> Self {
-        let bytes = self.bytes.clone();
-        let memory_lease = crate::memory_budget::record_host_memory(bytes.capacity() as u64);
-        Encoded {
-            bytes,
-            exact: self.exact,
-            memory_lease,
-        }
     }
 }
 
@@ -402,9 +568,152 @@ impl AsRef<[u8]> for Encoded {
     }
 }
 
-impl AsMut<[u8]> for Encoded {
-    fn as_mut(&mut self) -> &mut [u8] {
-        &mut self.bytes
+#[derive(Debug)]
+struct LeasedDecoded {
+    /// Declared before `memory_lease` so heap buffers drop before the ledger
+    /// reservation is released.
+    image: Image,
+    memory_lease: crate::memory_budget::HostMemoryLease,
+}
+
+fn clone_leased_decoded(
+    source: &LeasedDecoded,
+    unreserved_resident: usize,
+) -> Result<LeasedDecoded, String> {
+    let copy_bytes = source
+        .image
+        .rgb
+        .len()
+        .saturating_add(source.image.alpha.as_ref().map_or(0, Vec::len));
+    let mut lease = crate::memory_budget::reserve_host_memory(
+        copy_bytes as u64,
+        unreserved_resident as u64,
+    )?;
+    let mut rgb = Vec::new();
+    rgb.try_reserve_exact(source.image.rgb.len())
+        .map_err(|e| format!("cannot allocate PCX RGB buffer: {e}"))?;
+    rgb.extend_from_slice(&source.image.rgb);
+    let alpha = match &source.image.alpha {
+        Some(plane) => {
+            let mut copy = Vec::new();
+            copy.try_reserve_exact(plane.len())
+                .map_err(|e| format!("cannot allocate PCX alpha buffer: {e}"))?;
+            copy.extend_from_slice(plane);
+            Some(copy)
+        }
+        None => None,
+    };
+    let image = Image {
+        width: source.image.width,
+        height: source.image.height,
+        rgb,
+        alpha,
+    };
+    let retained = image.retained_bytes() as u64;
+    if retained > lease.bytes() {
+        lease.expand(retained - lease.bytes(), 0)?;
+    }
+    Ok(LeasedDecoded {
+        image,
+        memory_lease: lease,
+    })
+}
+
+/// Owned decoded PCX [`Image`] paired with its active R16 host-memory lease.
+///
+/// The pixel buffers keep their reservation alive for their entire lifetime
+/// (including across zero-copy clones via `Arc`). Independent copies reserve a
+/// fresh budget-checked lease through [`LeasedImage::try_clone`].
+#[derive(Clone, Debug)]
+pub struct LeasedImage {
+    inner: std::sync::Arc<LeasedDecoded>,
+}
+
+impl LeasedImage {
+    /// Borrow the retained [`Image`].
+    pub fn image(&self) -> &Image {
+        &self.inner.image
+    }
+
+    /// Width of the picture in pixels.
+    pub fn width(&self) -> u32 {
+        self.inner.image.width
+    }
+
+    /// Height of the picture in pixels.
+    pub fn height(&self) -> u32 {
+        self.inner.image.height
+    }
+
+    /// Read-only view of the retained colour samples.
+    pub fn rgb(&self) -> &[u8] {
+        &self.inner.image.rgb
+    }
+
+    /// Read-only view of the retained alpha samples, when present.
+    pub fn alpha(&self) -> Option<&[u8]> {
+        self.inner.image.alpha.as_deref()
+    }
+
+    /// Colour of one pixel.
+    pub fn colour(&self, pixel: usize) -> [u8; 3] {
+        self.inner.image.colour(pixel)
+    }
+
+    /// Total allocated pixel buffer bytes retained, including spare `Vec`
+    /// capacity.
+    pub fn retained_bytes(&self) -> usize {
+        self.inner.image.retained_bytes()
+    }
+
+    /// Host bytes currently reserved in the shared R16 ledger for this image.
+    pub fn leased_bytes(&self) -> usize {
+        usize::try_from(self.inner.memory_lease.bytes()).unwrap_or(usize::MAX)
+    }
+
+    /// Bytes retained that are NOT covered by the live R16 ledger reservation
+    /// (`0` whenever the reservation covers every retained buffer).
+    pub fn unreserved_resident_bytes(&self) -> usize {
+        self.retained_bytes().saturating_sub(self.leased_bytes())
+    }
+
+    /// Reserve and allocate an independent deep copy of this image against the
+    /// active R16 memory ledger before copying.
+    pub fn try_clone(&self) -> Result<LeasedImage, String> {
+        let copy = clone_leased_decoded(&self.inner, self.unreserved_resident_bytes())?;
+        Ok(LeasedImage {
+            inner: std::sync::Arc::new(copy),
+        })
+    }
+
+    /// Transfer ownership of the underlying [`Image`] together with its live
+    /// [`crate::memory_budget::HostMemoryLease`] so the buffers never outlive
+    /// their reservation. If this image is shared across clones, performs a
+    /// budget-checked copy first so remaining clones keep their own lease.
+    pub fn try_into_parts(
+        self,
+    ) -> Result<(Image, crate::memory_budget::HostMemoryLease), String> {
+        match std::sync::Arc::try_unwrap(self.inner) {
+            Ok(leased) => Ok((leased.image, leased.memory_lease)),
+            Err(shared) => {
+                let copy = clone_leased_decoded(&shared, 0)?;
+                Ok((copy.image, copy.memory_lease))
+            }
+        }
+    }
+}
+
+impl std::ops::Deref for LeasedImage {
+    type Target = Image;
+
+    fn deref(&self) -> &Self::Target {
+        self.image()
+    }
+}
+
+impl AsRef<Image> for LeasedImage {
+    fn as_ref(&self) -> &Image {
+        self.image()
     }
 }
 
@@ -413,24 +722,22 @@ impl AsMut<[u8]> for Encoded {
 /// The picture holds an RAII reservation against the process-wide R16 memory
 /// ledger for as long as its colour and alpha buffers are alive, so a retained
 /// preview or sequence picture stays accounted for until it is dropped or
-/// replaced. Cloning records the cloned image's allocated buffer capacity in
-/// the shared ledger (while [`Decoded::try_clone`] checks headroom before
-/// allocating). Callers retain full access to [`Decoded::image`], mutable
-/// access through [`Decoded::image_mut`] (which reconciles the ledger
-/// automatically on drop) or checked mutators (`replace_image`, `set_rgb`,
-/// `set_alpha`, `ensure_alpha`, `clear_alpha`), and owned extraction through
-/// [`Decoded::into_image`] or moving [`Decoded::image`].
-#[derive(Debug)]
+/// replaced. Cloning (`Clone`) shares the already-leased buffers via `Arc`
+/// without allocating a second copy (so infallible cloning never exceeds the
+/// active ceiling), while [`Decoded::try_clone`] reserves headroom before
+/// allocating an independent copy. Budget-checked mutations go through
+/// `try_rgb_mut`, `try_alpha_mut`, `replace_image`, `set_rgb`, `set_alpha`,
+/// `ensure_alpha`, and `clear_alpha`, and owned extraction through
+/// [`Decoded::into_image`] returns a [`LeasedImage`] that keeps the buffers
+/// tracked for their entire lifetime.
+#[derive(Clone, Debug)]
 pub struct Decoded {
-    /// The picture the file carries. Declared before `memory_lease` so heap
-    /// buffers drop before the ledger reservation is released.
-    pub image: Image,
+    /// Shared leased picture buffers.
+    inner: std::sync::Arc<LeasedDecoded>,
     /// The format the file carried.
     pub format: PixelFormat,
     /// The storage the file carried.
     pub compression: Compression,
-    /// The reservation covering the retained colour and alpha buffers.
-    memory_lease: crate::memory_budget::HostMemoryLease,
 }
 
 impl Decoded {
@@ -460,83 +767,79 @@ impl Decoded {
             resident as u64,
         )?;
         Ok(Decoded {
-            image,
+            inner: std::sync::Arc::new(LeasedDecoded {
+                image,
+                memory_lease: lease,
+            }),
             format,
             compression,
-            memory_lease: lease,
         })
+    }
+
+    fn ensure_unique(&mut self) -> Result<&mut LeasedDecoded, String> {
+        if std::sync::Arc::strong_count(&self.inner) > 1 {
+            let unique = clone_leased_decoded(&self.inner, self.unreserved_resident_bytes())?;
+            self.inner = std::sync::Arc::new(unique);
+        }
+        Ok(std::sync::Arc::get_mut(&mut self.inner)
+            .expect("uniquely owned after copy-on-write"))
     }
 
     /// Borrow the retained [`Image`].
     pub fn image(&self) -> &Image {
-        &self.image
+        &self.inner.image
     }
 
-    /// Mutable guard over the retained [`Image`] that reconciles this
-    /// picture's ledger reservation with the final buffer capacities when
-    /// dropped.
-    pub fn image_mut(&mut self) -> DecodedImageMut<'_> {
-        DecodedImageMut { decoded: self }
-    }
-
-    /// Extract the owned [`Image`], releasing this wrapper's ledger
-    /// reservation.
-    pub fn into_image(self) -> Image {
-        let Decoded {
-            image,
-            memory_lease,
-            ..
-        } = self;
-        drop(memory_lease);
-        image
-    }
-
-    /// Reconcile this picture's ledger reservation with its current allocated
-    /// pixel buffer capacities after direct mutations to [`Decoded::image`].
-    pub fn sync_memory_accounting(&mut self) {
-        self.memory_lease
-            .set_recorded_bytes(self.retained_bytes() as u64);
+    /// Transfer ownership of the retained [`Image`] as a [`LeasedImage`] whose
+    /// R16 memory lease stays live until the returned image drops.
+    pub fn into_image(self) -> LeasedImage {
+        LeasedImage { inner: self.inner }
     }
 
     /// The width of the retained picture in pixels.
     pub fn width(&self) -> u32 {
-        self.image.width
+        self.inner.image.width
     }
 
     /// The height of the retained picture in pixels.
     pub fn height(&self) -> u32 {
-        self.image.height
+        self.inner.image.height
     }
 
     /// Read-only view of the retained colour samples.
     pub fn rgb(&self) -> &[u8] {
-        &self.image.rgb
+        &self.inner.image.rgb
     }
 
     /// Read-only view of the retained alpha samples, when present.
     pub fn alpha(&self) -> Option<&[u8]> {
-        self.image.alpha.as_deref()
+        self.inner.image.alpha.as_deref()
     }
 
     /// The colour of one pixel.
     pub fn colour(&self, pixel: usize) -> [u8; 3] {
-        self.image.colour(pixel)
+        self.inner.image.colour(pixel)
     }
 
     /// Fixed-length mutable slice of the retained colour samples.
     ///
     /// Samples can be updated in place without growing the buffer past its
-    /// active memory reservation.
-    pub fn rgb_mut(&mut self) -> &mut [u8] {
-        &mut self.image.rgb
+    /// active memory reservation. If this picture is shared across clones,
+    /// performs a budget-checked copy-on-write before granting mutable access.
+    pub fn try_rgb_mut(&mut self) -> Result<&mut [u8], String> {
+        Ok(&mut self.ensure_unique()?.image.rgb)
     }
 
     /// Fixed-length mutable slice of the retained alpha samples, when present.
     ///
     /// Samples can be updated in place without growing the buffer past its
-    /// active memory reservation.
-    pub fn alpha_mut(&mut self) -> Option<&mut [u8]> {
-        self.image.alpha.as_deref_mut()
+    /// active memory reservation. If this picture is shared across clones,
+    /// performs a budget-checked copy-on-write before granting mutable access.
+    pub fn try_alpha_mut(&mut self) -> Result<Option<&mut [u8]>, String> {
+        if self.inner.image.alpha.is_none() {
+            return Ok(None);
+        }
+        Ok(self.ensure_unique()?.image.alpha.as_deref_mut())
     }
 
     /// Replace the retained picture after validating its buffers and reserving
@@ -547,14 +850,23 @@ impl Decoded {
     pub fn replace_image(&mut self, image: Image) -> Result<(), String> {
         image.validate_buffers()?;
         let next_bytes = image.retained_bytes() as u64;
-        if next_bytes > 0 {
-            self.memory_lease
-                .expand(next_bytes, self.unreserved_resident_bytes() as u64)?;
+        let unreserved = self.unreserved_resident_bytes() as u64;
+        if let Some(inner) = std::sync::Arc::get_mut(&mut self.inner) {
+            if next_bytes > 0 {
+                inner.memory_lease.expand(next_bytes, unreserved)?;
+            }
+            let old_image = std::mem::replace(&mut inner.image, image);
+            drop(old_image);
+            inner.memory_lease.shrink(next_bytes);
+            Ok(())
+        } else {
+            let lease = crate::memory_budget::reserve_host_memory(next_bytes, unreserved)?;
+            self.inner = std::sync::Arc::new(LeasedDecoded {
+                image,
+                memory_lease: lease,
+            });
+            Ok(())
         }
-        let old_image = std::mem::replace(&mut self.image, image);
-        drop(old_image);
-        self.memory_lease.set_recorded_bytes(next_bytes);
-        Ok(())
     }
 
     /// Replace the colour samples while reserving peak simultaneous allocated
@@ -563,6 +875,7 @@ impl Decoded {
     /// buffer and shrinking the reservation to the new retained capacity.
     pub fn set_rgb(&mut self, rgb: Vec<u8>) -> Result<(), String> {
         let expected = self
+            .inner
             .image
             .pixels()
             .checked_mul(3)
@@ -571,15 +884,49 @@ impl Decoded {
             return Err("the picture holds a wrong number of colour samples".into());
         }
         let incoming_bytes = rgb.capacity() as u64;
-        if incoming_bytes > 0 {
-            self.memory_lease
-                .expand(incoming_bytes, self.unreserved_resident_bytes() as u64)?;
+        let unreserved = self.unreserved_resident_bytes() as u64;
+        if let Some(inner) = std::sync::Arc::get_mut(&mut self.inner) {
+            if incoming_bytes > 0 {
+                inner.memory_lease.expand(incoming_bytes, unreserved)?;
+            }
+            let old_rgb = std::mem::replace(&mut inner.image.rgb, rgb);
+            drop(old_rgb);
+            inner
+                .memory_lease
+                .shrink(inner.image.retained_bytes() as u64);
+            Ok(())
+        } else {
+            let alpha_len = self.inner.image.alpha.as_ref().map_or(0, Vec::len);
+            let total_new = incoming_bytes
+                .checked_add(alpha_len as u64)
+                .ok_or_else(|| "the picture buffer size overflows".to_owned())?;
+            let mut lease = crate::memory_budget::reserve_host_memory(total_new, unreserved)?;
+            let alpha = match &self.inner.image.alpha {
+                Some(plane) => {
+                    let mut copy = Vec::new();
+                    copy.try_reserve_exact(plane.len())
+                        .map_err(|e| format!("cannot allocate PCX alpha buffer: {e}"))?;
+                    copy.extend_from_slice(plane);
+                    Some(copy)
+                }
+                None => None,
+            };
+            let image = Image {
+                width: self.inner.image.width,
+                height: self.inner.image.height,
+                rgb,
+                alpha,
+            };
+            let retained = image.retained_bytes() as u64;
+            if retained > lease.bytes() {
+                lease.expand(retained - lease.bytes(), 0)?;
+            }
+            self.inner = std::sync::Arc::new(LeasedDecoded {
+                image,
+                memory_lease: lease,
+            });
+            Ok(())
         }
-        let old_rgb = std::mem::replace(&mut self.image.rgb, rgb);
-        drop(old_rgb);
-        self.memory_lease
-            .set_recorded_bytes(self.retained_bytes() as u64);
-        Ok(())
     }
 
     /// Replace, add, or remove the alpha plane while reserving peak
@@ -589,50 +936,125 @@ impl Decoded {
     /// retained capacity.
     pub fn set_alpha(&mut self, alpha: Option<Vec<u8>>) -> Result<(), String> {
         if let Some(plane) = &alpha {
-            if plane.len() != self.image.pixels() {
+            if plane.len() != self.inner.image.pixels() {
                 return Err("the picture holds a wrong number of alpha samples".into());
             }
         }
         let incoming_bytes = alpha.as_ref().map_or(0, Vec::capacity) as u64;
-        if incoming_bytes > 0 {
-            self.memory_lease
-                .expand(incoming_bytes, self.unreserved_resident_bytes() as u64)?;
+        let unreserved = self.unreserved_resident_bytes() as u64;
+        if let Some(inner) = std::sync::Arc::get_mut(&mut self.inner) {
+            if incoming_bytes > 0 {
+                inner.memory_lease.expand(incoming_bytes, unreserved)?;
+            }
+            let old_alpha = std::mem::replace(&mut inner.image.alpha, alpha);
+            drop(old_alpha);
+            inner
+                .memory_lease
+                .shrink(inner.image.retained_bytes() as u64);
+            Ok(())
+        } else {
+            let rgb_len = self.inner.image.rgb.len();
+            let total_new = incoming_bytes
+                .checked_add(rgb_len as u64)
+                .ok_or_else(|| "the picture buffer size overflows".to_owned())?;
+            let mut lease = crate::memory_budget::reserve_host_memory(total_new, unreserved)?;
+            let mut rgb = Vec::new();
+            rgb.try_reserve_exact(rgb_len)
+                .map_err(|e| format!("cannot allocate PCX RGB buffer: {e}"))?;
+            rgb.extend_from_slice(&self.inner.image.rgb);
+            let image = Image {
+                width: self.inner.image.width,
+                height: self.inner.image.height,
+                rgb,
+                alpha,
+            };
+            let retained = image.retained_bytes() as u64;
+            if retained > lease.bytes() {
+                lease.expand(retained - lease.bytes(), 0)?;
+            }
+            self.inner = std::sync::Arc::new(LeasedDecoded {
+                image,
+                memory_lease: lease,
+            });
+            Ok(())
         }
-        let old_alpha = std::mem::replace(&mut self.image.alpha, alpha);
-        drop(old_alpha);
-        self.memory_lease
-            .set_recorded_bytes(self.retained_bytes() as u64);
-        Ok(())
     }
 
     /// Ensure an alpha plane exists, reserving its bytes against the R16
     /// memory ledger before allocating it, and return a fixed-length mutable
     /// slice to the alpha samples.
     pub fn ensure_alpha(&mut self, fill: u8) -> Result<&mut [u8], String> {
-        if self.image.alpha.is_none() {
-            let pixels = self.image.pixels();
-            let prev_bytes = self.memory_lease.bytes();
-            self.memory_lease
-                .expand(pixels as u64, self.unreserved_resident_bytes() as u64)?;
+        let pixels = self.inner.image.pixels();
+        let unreserved = self.unreserved_resident_bytes();
+        if std::sync::Arc::strong_count(&self.inner) > 1 {
+            if self.inner.image.alpha.is_some() {
+                let unique = clone_leased_decoded(&self.inner, unreserved)?;
+                self.inner = std::sync::Arc::new(unique);
+            } else {
+                let rgb_len = self.inner.image.rgb.len();
+                let total_new = (rgb_len as u64)
+                    .checked_add(pixels as u64)
+                    .ok_or_else(|| "the picture buffer size overflows".to_owned())?;
+                let mut lease =
+                    crate::memory_budget::reserve_host_memory(total_new, unreserved as u64)?;
+                let mut rgb = Vec::new();
+                rgb.try_reserve_exact(rgb_len)
+                    .map_err(|e| format!("cannot allocate PCX RGB buffer: {e}"))?;
+                rgb.extend_from_slice(&self.inner.image.rgb);
+                let mut plane = Vec::new();
+                plane
+                    .try_reserve_exact(pixels)
+                    .map_err(|e| format!("cannot allocate PCX alpha buffer: {e}"))?;
+                plane.resize(pixels, fill);
+                let image = Image {
+                    width: self.inner.image.width,
+                    height: self.inner.image.height,
+                    rgb,
+                    alpha: Some(plane),
+                };
+                let retained = image.retained_bytes() as u64;
+                if retained > lease.bytes() {
+                    lease.expand(retained - lease.bytes(), 0)?;
+                }
+                self.inner = std::sync::Arc::new(LeasedDecoded {
+                    image,
+                    memory_lease: lease,
+                });
+            }
+            return Ok(std::sync::Arc::get_mut(&mut self.inner)
+                .expect("uniquely owned")
+                .image
+                .alpha
+                .as_deref_mut()
+                .expect("alpha plane initialized"));
+        }
+
+        let inner = std::sync::Arc::get_mut(&mut self.inner).expect("uniquely owned");
+        if inner.image.alpha.is_none() {
+            let prev_bytes = inner.memory_lease.bytes();
+            inner
+                .memory_lease
+                .expand(pixels as u64, unreserved as u64)?;
             let mut plane = Vec::new();
             if let Err(err) = plane.try_reserve_exact(pixels) {
-                self.memory_lease.shrink(prev_bytes);
+                inner.memory_lease.shrink(prev_bytes);
                 return Err(format!("cannot allocate PCX alpha buffer: {err}"));
             }
             plane.resize(pixels, fill);
             let extra = plane.capacity().saturating_sub(pixels) as u64;
             if extra > 0 {
-                if let Err(err) = self.memory_lease.expand(extra, 0) {
+                if let Err(err) = inner.memory_lease.expand(extra, 0) {
                     drop(plane);
-                    self.memory_lease.shrink(prev_bytes);
+                    inner.memory_lease.shrink(prev_bytes);
                     return Err(err);
                 }
             }
-            self.image.alpha = Some(plane);
-            self.memory_lease
-                .set_recorded_bytes(self.retained_bytes() as u64);
+            inner.image.alpha = Some(plane);
+            inner
+                .memory_lease
+                .shrink(inner.image.retained_bytes() as u64);
         }
-        Ok(self
+        Ok(inner
             .image
             .alpha
             .as_deref_mut()
@@ -640,23 +1062,33 @@ impl Decoded {
     }
 
     /// Remove the alpha plane (if any) and release its reserved bytes from the
-    /// live ledger reservation.
-    pub fn clear_alpha(&mut self) {
-        let old_alpha = self.image.alpha.take();
-        drop(old_alpha);
-        self.memory_lease
-            .set_recorded_bytes(self.retained_bytes() as u64);
+    /// live ledger reservation. If shared across clones, performs a
+    /// budget-checked copy of the colour plane so remaining clones stay intact.
+    pub fn clear_alpha(&mut self) -> Result<(), String> {
+        if self.inner.image.alpha.is_none() {
+            return Ok(());
+        }
+        if let Some(inner) = std::sync::Arc::get_mut(&mut self.inner) {
+            let old_alpha = inner.image.alpha.take();
+            drop(old_alpha);
+            inner
+                .memory_lease
+                .shrink(inner.image.retained_bytes() as u64);
+            Ok(())
+        } else {
+            self.set_alpha(None)
+        }
     }
 
     /// Total allocated pixel buffer bytes this picture currently retains,
     /// including any spare `Vec` capacity.
     pub fn retained_bytes(&self) -> usize {
-        self.image.retained_bytes()
+        self.inner.image.retained_bytes()
     }
 
     /// Host bytes currently reserved in the shared R16 ledger for this picture.
     pub fn leased_bytes(&self) -> usize {
-        usize::try_from(self.memory_lease.bytes()).unwrap_or(usize::MAX)
+        usize::try_from(self.inner.memory_lease.bytes()).unwrap_or(usize::MAX)
     }
 
     /// Bytes this picture retains that are NOT covered by its live R16 ledger
@@ -665,62 +1097,16 @@ impl Decoded {
         self.retained_bytes().saturating_sub(self.leased_bytes())
     }
 
-    /// Clone this picture, reserving its buffers against the shared R16 memory
-    /// ledger before allocating, so an over-budget copy is refused instead of
-    /// quietly exceeding the ceiling.
+    /// Clone this picture into independent buffers, reserving its buffers
+    /// against the shared R16 memory ledger before allocating, so an
+    /// over-budget copy is refused instead of quietly exceeding the ceiling.
     pub fn try_clone(&self) -> Result<Decoded, String> {
-        let copy_bytes = self
-            .image
-            .rgb
-            .len()
-            .saturating_add(self.image.alpha.as_ref().map_or(0, Vec::len));
-        let mut lease = crate::memory_budget::reserve_host_memory(
-            copy_bytes as u64,
-            self.unreserved_resident_bytes() as u64,
-        )?;
-        let mut rgb = Vec::new();
-        rgb.try_reserve_exact(self.image.rgb.len())
-            .map_err(|e| format!("cannot allocate PCX RGB buffer: {e}"))?;
-        rgb.extend_from_slice(&self.image.rgb);
-        let alpha = match &self.image.alpha {
-            Some(plane) => {
-                let mut copy = Vec::new();
-                copy.try_reserve_exact(plane.len())
-                    .map_err(|e| format!("cannot allocate PCX alpha buffer: {e}"))?;
-                copy.extend_from_slice(plane);
-                Some(copy)
-            }
-            None => None,
-        };
-        let image = Image {
-            width: self.image.width,
-            height: self.image.height,
-            rgb,
-            alpha,
-        };
-        let retained = image.retained_bytes() as u64;
-        if retained > lease.bytes() {
-            lease.expand(retained - lease.bytes(), 0)?;
-        }
+        let copy = clone_leased_decoded(&self.inner, self.unreserved_resident_bytes())?;
         Ok(Decoded {
-            image,
+            inner: std::sync::Arc::new(copy),
             format: self.format,
             compression: self.compression,
-            memory_lease: lease,
         })
-    }
-}
-
-impl Clone for Decoded {
-    fn clone(&self) -> Self {
-        let image = self.image.clone();
-        let memory_lease = crate::memory_budget::record_host_memory(image.retained_bytes() as u64);
-        Decoded {
-            image,
-            format: self.format,
-            compression: self.compression,
-            memory_lease,
-        }
     }
 }
 
@@ -816,12 +1202,13 @@ pub fn probe_header(bytes: &[u8]) -> Result<HeaderInfo, String> {
 /// Worst-case host memory (in bytes) leased simultaneously by [`encode`] for
 /// one picture of the given dimensions, pixel format, and compression.
 ///
-/// Enforces the ZSoft PCX Technical Reference Manual Rev. 5 16-bit header
-/// coordinate and even `BytesPerLine` limits (`u16::MAX`), accounts for the
-/// raw planar scanline buffer and worst-case encoded output buffer (up to 2x
-/// expansion for PCX RLE when every byte is `>= 0xC0`, plus the 128-byte
-/// header and optional 769-byte VGA palette trailer), as well as palette
-/// quantisation temporaries for `Palette8`.
+/// Enforces the ZSoft PCX Technical Reference Manual Rev. 5 inclusive 16-bit
+/// header coordinate limit (`MAX_DIMENSION = 65,536`, representing `0..=65,535`)
+/// and even 16-bit `BytesPerLine` limit (`MAX_EVEN_BYTES_PER_LINE = 65,534`),
+/// accounts for the raw planar scanline buffer and worst-case encoded output
+/// buffer (up to 2x expansion for PCX RLE when every byte is `>= 0xC0`, plus
+/// the 128-byte header and optional 769-byte VGA palette trailer), as well as
+/// palette quantisation temporaries for `Palette8`.
 pub fn encode_peak_bytes(
     width: u32,
     height: u32,
@@ -833,11 +1220,11 @@ pub fn encode_peak_bytes(
     if width == 0 || height == 0 {
         return Err("the picture holds no pixels".into());
     }
-    if width > u16::MAX as usize || height > u16::MAX as usize {
+    if width > MAX_DIMENSION || height > MAX_DIMENSION {
         return Err("the picture is larger than the format holds".into());
     }
     let bytes_per_line = width.next_multiple_of(2);
-    if bytes_per_line > u16::MAX as usize {
+    if bytes_per_line > MAX_EVEN_BYTES_PER_LINE {
         return Err("a picture row is longer than the format holds".into());
     }
     let pixels = width
@@ -1079,7 +1466,7 @@ pub fn encode_with_resident(
     if width == 0 || height == 0 {
         return Err("the picture holds no pixels".into());
     }
-    if width > u16::MAX as usize || height > u16::MAX as usize {
+    if width > MAX_DIMENSION || height > MAX_DIMENSION {
         return Err("the picture is larger than the format holds".into());
     }
     let pixels = width
@@ -1097,7 +1484,7 @@ pub fn encode_with_resident(
         }
     }
     let bytes_per_line = width.next_multiple_of(2);
-    if bytes_per_line > u16::MAX as usize {
+    if bytes_per_line > MAX_EVEN_BYTES_PER_LINE {
         return Err("a picture row is longer than the format holds".into());
     }
     let planes = format.planes();
@@ -1256,9 +1643,11 @@ pub fn encode_with_resident(
     drop(data);
     drop(scanline_lease);
     Ok(Encoded {
+        inner: std::sync::Arc::new(LeasedEncoded {
+            bytes,
+            memory_lease: output_lease,
+        }),
         exact,
-        bytes,
-        memory_lease: output_lease,
     })
 }
 
@@ -1304,57 +1693,40 @@ pub fn decode_with_resident(bytes: &[u8], resident: usize) -> Result<Decoded, St
     let bytes_per_line = info.bytes_per_line;
     let total_bits = usize::from(bits) * planes;
 
+    enum PaletteSource {
+        None,
+        Trailer { marker: usize },
+        Header { num_colors: usize },
+    }
+
     let mut data_end = bytes.len();
-    let palette = if info.format == PixelFormat::Palette8 {
+    let (palette_source, palette_entries) = if info.format == PixelFormat::Palette8 {
         if total_bits >= 6 {
             if bytes.len() >= HEADER_BYTES + PALETTE_BYTES + 1 {
                 let marker = bytes.len() - PALETTE_BYTES - 1;
                 if bytes[marker] == PALETTE_MARKER {
-                    let mut entries = Vec::with_capacity(PALETTE_COLOURS);
-                    for index in 0..PALETTE_COLOURS {
-                        let at = marker + 1 + index * 3;
-                        entries.push([bytes[at], bytes[at + 1], bytes[at + 2]]);
-                    }
                     data_end = marker;
-                    Some(entries)
+                    (PaletteSource::Trailer { marker }, PALETTE_COLOURS)
                 } else {
-                    None
+                    (PaletteSource::None, 0)
                 }
             } else {
-                None
+                (PaletteSource::None, 0)
             }
         } else {
             let num_colors = 1usize << total_bits;
-            let entries = if bits == 1 && planes == 1 {
-                let c0 = [bytes[16], bytes[17], bytes[18]];
-                let c1 = [bytes[19], bytes[20], bytes[21]];
-                if matches!(info.version, 2 | 4 | 5) && c0 != c1 {
-                    vec![c0, c1]
-                } else {
-                    vec![[0, 0, 0], [255, 255, 255]]
-                }
-            } else {
-                let header_slice = &bytes[16..16 + num_colors * 3];
-                if matches!(info.version, 2 | 4 | 5) && header_slice.iter().any(|&b| b != 0) {
-                    (0..num_colors)
-                        .map(|i| {
-                            let at = 16 + i * 3;
-                            [bytes[at], bytes[at + 1], bytes[at + 2]]
-                        })
-                        .collect()
-                } else {
-                    EGA_PALETTE[..num_colors].to_vec()
-                }
-            };
-            Some(entries)
+            (PaletteSource::Header { num_colors }, num_colors)
         }
     } else {
-        None
+        (PaletteSource::None, 0)
     };
 
     let pixels = width
         .checked_mul(height)
         .ok_or_else(|| "the picture size overflows".to_owned())?;
+    let palette_bytes = palette_entries
+        .checked_mul(std::mem::size_of::<[u8; 3]>())
+        .ok_or_else(|| "the palette buffer size overflows".to_owned())?;
     let scanline_bytes = planes
         .checked_mul(bytes_per_line)
         .ok_or_else(|| "the scanline size overflows".to_owned())?;
@@ -1369,8 +1741,9 @@ pub fn decode_with_resident(bytes: &[u8], resident: usize) -> Result<Decoded, St
     } else {
         0
     };
-    let working_bytes = scanline_bytes
-        .checked_add(rgb_bytes)
+    let working_bytes = palette_bytes
+        .checked_add(scanline_bytes)
+        .and_then(|v| v.checked_add(rgb_bytes))
         .and_then(|v| v.checked_add(alpha_bytes))
         .ok_or_else(|| "the picture buffer size overflows".to_owned())?;
 
@@ -1394,6 +1767,49 @@ pub fn decode_with_resident(bytes: &[u8], resident: usize) -> Result<Decoded, St
         }
     }
 
+    let palette = match palette_source {
+        PaletteSource::None => None,
+        PaletteSource::Trailer { marker } => {
+            let mut entries = Vec::new();
+            entries
+                .try_reserve_exact(PALETTE_COLOURS)
+                .map_err(|e| format!("cannot allocate PCX palette buffer: {e}"))?;
+            for index in 0..PALETTE_COLOURS {
+                let at = marker + 1 + index * 3;
+                entries.push([bytes[at], bytes[at + 1], bytes[at + 2]]);
+            }
+            Some(entries)
+        }
+        PaletteSource::Header { num_colors } => {
+            let mut entries = Vec::new();
+            entries
+                .try_reserve_exact(num_colors)
+                .map_err(|e| format!("cannot allocate PCX palette buffer: {e}"))?;
+            if bits == 1 && planes == 1 {
+                let c0 = [bytes[16], bytes[17], bytes[18]];
+                let c1 = [bytes[19], bytes[20], bytes[21]];
+                if matches!(info.version, 2 | 4 | 5) && c0 != c1 {
+                    entries.push(c0);
+                    entries.push(c1);
+                } else {
+                    entries.push([0, 0, 0]);
+                    entries.push([255, 255, 255]);
+                }
+            } else {
+                let header_slice = &bytes[16..16 + num_colors * 3];
+                if matches!(info.version, 2 | 4 | 5) && header_slice.iter().any(|&b| b != 0) {
+                    for i in 0..num_colors {
+                        let at = 16 + i * 3;
+                        entries.push([bytes[at], bytes[at + 1], bytes[at + 2]]);
+                    }
+                } else {
+                    entries.extend_from_slice(&EGA_PALETTE[..num_colors]);
+                }
+            }
+            Some(entries)
+        }
+    };
+
     let mut scanline = Vec::new();
     scanline
         .try_reserve_exact(scanline_bytes)
@@ -1415,6 +1831,16 @@ pub fn decode_with_resident(bytes: &[u8], resident: usize) -> Result<Decoded, St
     } else {
         None
     };
+
+    let live_working = palette
+        .as_ref()
+        .map_or(0usize, |p| p.capacity() * std::mem::size_of::<[u8; 3]>())
+        .saturating_add(scanline.capacity())
+        .saturating_add(rgb.capacity())
+        .saturating_add(alpha.as_ref().map_or(0, Vec::capacity)) as u64;
+    if live_working > lease.bytes() {
+        lease.expand(live_working - lease.bytes(), resident as u64)?;
+    }
 
     let mut at = 0usize;
     for row in 0..height {
@@ -1485,9 +1911,10 @@ pub fn decode_with_resident(bytes: &[u8], resident: usize) -> Result<Decoded, St
     }
 
     let image = Image::new(info.width, info.height, rgb, alpha)?;
-    // The scanline buffer dies with this frame, so the reservation now covers
-    // only the colour and alpha buffers (including capacity) the picture keeps
-    // alive.
+    // The palette and scanline working buffers die with this frame, so drop
+    // them before shrinking the reservation to the colour and alpha buffers
+    // (including capacity) the picture keeps alive.
+    drop(palette);
     drop(scanline);
     let retained = image.retained_bytes() as u64;
     if retained > lease.bytes() {
@@ -1496,10 +1923,12 @@ pub fn decode_with_resident(bytes: &[u8], resident: usize) -> Result<Decoded, St
         lease.shrink(retained);
     }
     Ok(Decoded {
+        inner: std::sync::Arc::new(LeasedDecoded {
+            image,
+            memory_lease: lease,
+        }),
         format: info.format,
         compression: info.compression,
-        image,
-        memory_lease: lease,
     })
 }
 
@@ -1983,12 +2412,12 @@ mod tests {
         let encoded =
             encode(&image, PixelFormat::Rgb24, Compression::Rle).expect("the write works");
         assert!(encoded.exact);
-        let decoded = decode(&encoded.bytes).expect("the file reads back");
+        let decoded = decode(encoded.bytes()).expect("the file reads back");
         assert_eq!(decoded.format, PixelFormat::Rgb24);
         assert_eq!(decoded.compression, Compression::Rle);
-        assert_eq!(decoded.image.width, 7);
-        assert_eq!(decoded.image.height, 5);
-        assert_eq!(decoded.image.rgb, image.rgb);
+        assert_eq!(decoded.width(), 7);
+        assert_eq!(decoded.height(), 5);
+        assert_eq!(decoded.rgb(), image.rgb.as_slice());
     }
 
     #[test]
@@ -1996,9 +2425,9 @@ mod tests {
         let image = picture(4, 4);
         let encoded =
             encode(&image, PixelFormat::Rgb24, Compression::None).expect("the write works");
-        let decoded = decode(&encoded.bytes).expect("the file reads back");
+        let decoded = decode(encoded.bytes()).expect("the file reads back");
         assert_eq!(decoded.compression, Compression::None);
-        assert_eq!(decoded.image.rgb, image.rgb);
+        assert_eq!(decoded.rgb(), image.rgb.as_slice());
     }
 
     #[test]
@@ -2008,9 +2437,9 @@ mod tests {
         let encoded =
             encode(&image, PixelFormat::Palette8, Compression::Rle).expect("the write works");
         assert!(encoded.exact, "three colours fit in the palette");
-        let decoded = decode(&encoded.bytes).expect("the file reads back");
+        let decoded = decode(encoded.bytes()).expect("the file reads back");
         assert_eq!(decoded.format, PixelFormat::Palette8);
-        assert_eq!(decoded.image.rgb, rgb);
+        assert_eq!(decoded.rgb(), rgb.as_slice());
     }
 
     #[test]
@@ -2025,9 +2454,9 @@ mod tests {
             !encoded.exact,
             "three hundred colours do not fit in the palette"
         );
-        let decoded = decode(&encoded.bytes).expect("the file reads back");
-        assert_eq!(decoded.image.width, 300);
-        assert_eq!(decoded.image.height, 1);
+        let decoded = decode(encoded.bytes()).expect("the file reads back");
+        assert_eq!(decoded.width(), 300);
+        assert_eq!(decoded.height(), 1);
     }
 
     #[test]
@@ -2037,10 +2466,10 @@ mod tests {
         let image = Image::new(2, 1, rgb, Some(alpha)).expect("the picture is built");
         let encoded =
             encode(&image, PixelFormat::Rgba32, Compression::Rle).expect("the write works");
-        let decoded = decode(&encoded.bytes).expect("the file reads back");
+        let decoded = decode(encoded.bytes()).expect("the file reads back");
         assert_eq!(decoded.format, PixelFormat::Rgba32);
-        assert_eq!(decoded.image.alpha, Some(vec![7, 8]));
-        assert_eq!(decoded.image.rgb, vec![1, 2, 3, 4, 5, 6]);
+        assert_eq!(decoded.alpha(), Some([7u8, 8].as_slice()));
+        assert_eq!(decoded.rgb(), [1u8, 2, 3, 4, 5, 6].as_slice());
     }
 
     #[test]
@@ -2048,8 +2477,8 @@ mod tests {
         let image = picture(2, 2);
         let encoded =
             encode(&image, PixelFormat::Rgba32, Compression::Rle).expect("the write works");
-        let decoded = decode(&encoded.bytes).expect("the file reads back");
-        assert_eq!(decoded.image.alpha, Some(vec![255; 4]));
+        let decoded = decode(encoded.bytes()).expect("the file reads back");
+        assert_eq!(decoded.alpha(), Some([255u8; 4].as_slice()));
     }
 
     #[test]
@@ -2072,7 +2501,7 @@ mod tests {
         let image = picture(4, 4);
         let encoded =
             encode(&image, PixelFormat::Rgb24, Compression::Rle).expect("the write works");
-        let cut = &encoded.bytes[..encoded.bytes.len() - 4];
+        let cut = &encoded.bytes()[..encoded.len() - 4];
         assert!(decode(cut).is_err(), "a truncated file is refused");
     }
 
@@ -2087,8 +2516,8 @@ mod tests {
         compression: Compression,
         bits: u8,
         planes: u8,
-        width: u16,
-        height: u16,
+        width: u32,
+        height: u32,
         bytes_per_line: u16,
         header_palette: Option<&[[u8; 3]]>,
         raw_plane_lines: &[u8],
@@ -2098,8 +2527,8 @@ mod tests {
         header[1] = version;
         header[2] = u8::from(compression == Compression::Rle);
         header[3] = bits;
-        header[8..10].copy_from_slice(&(width - 1).to_le_bytes());
-        header[10..12].copy_from_slice(&(height - 1).to_le_bytes());
+        header[8..10].copy_from_slice(&((width - 1) as u16).to_le_bytes());
+        header[10..12].copy_from_slice(&((height - 1) as u16).to_le_bytes());
         if let Some(pal) = header_palette {
             for (i, c) in pal.iter().take(16).enumerate() {
                 header[16 + i * 3..16 + i * 3 + 3].copy_from_slice(c);
@@ -2131,13 +2560,13 @@ mod tests {
             assert!(looks_like_pcx(&bytes));
             let decoded = decode(&bytes).expect("1-bit monochrome PCX decodes");
             assert_eq!(decoded.format, PixelFormat::Palette8);
-            assert_eq!((decoded.image.width, decoded.image.height), (8, 2));
-            assert_eq!(decoded.image.colour(0), [255, 255, 255]);
-            assert_eq!(decoded.image.colour(1), [0, 0, 0]);
-            assert_eq!(decoded.image.colour(2), [255, 255, 255]);
-            assert_eq!(decoded.image.colour(5), [255, 255, 255]);
-            assert_eq!(decoded.image.colour(8), [0, 0, 0]);
-            assert_eq!(decoded.image.colour(9), [255, 255, 255]);
+            assert_eq!((decoded.width(), decoded.height()), (8, 2));
+            assert_eq!(decoded.colour(0), [255, 255, 255]);
+            assert_eq!(decoded.colour(1), [0, 0, 0]);
+            assert_eq!(decoded.colour(2), [255, 255, 255]);
+            assert_eq!(decoded.colour(5), [255, 255, 255]);
+            assert_eq!(decoded.colour(8), [0, 0, 0]);
+            assert_eq!(decoded.colour(9), [255, 255, 255]);
         }
 
         // 1-bit, 4-plane EGA (16 colours): 4x1 pixels with indices 0, 5, 10, 15.
@@ -2164,10 +2593,10 @@ mod tests {
         let ega_bytes = build_low_bit_pcx(5, Compression::Rle, 1, 4, 4, 1, 2, Some(&pal), &ega_raw);
         assert!(looks_like_pcx(&ega_bytes));
         let decoded = decode(&ega_bytes).expect("1-bit 4-plane EGA PCX decodes");
-        assert_eq!(decoded.image.colour(0), pal[0]);
-        assert_eq!(decoded.image.colour(1), pal[5]);
-        assert_eq!(decoded.image.colour(2), pal[10]);
-        assert_eq!(decoded.image.colour(3), pal[15]);
+        assert_eq!(decoded.colour(0), pal[0]);
+        assert_eq!(decoded.colour(1), pal[5]);
+        assert_eq!(decoded.colour(2), pal[10]);
+        assert_eq!(decoded.colour(3), pal[15]);
     }
 
     #[test]
@@ -2197,7 +2626,7 @@ mod tests {
             assert!(looks_like_pcx(&bytes));
             let decoded = decode(&bytes).expect("2-bit PCX decodes");
             for i in 0..4 {
-                assert_eq!(decoded.image.colour(i), pal[i]);
+                assert_eq!(decoded.colour(i), pal[i]);
             }
         }
 
@@ -2207,10 +2636,10 @@ mod tests {
             let bytes = build_low_bit_pcx(5, compression, 4, 1, 4, 1, 2, Some(&pal), &raw_4bit);
             assert!(looks_like_pcx(&bytes));
             let decoded = decode(&bytes).expect("4-bit PCX decodes");
-            assert_eq!(decoded.image.colour(0), pal[1]);
-            assert_eq!(decoded.image.colour(1), pal[9]);
-            assert_eq!(decoded.image.colour(2), pal[14]);
-            assert_eq!(decoded.image.colour(3), pal[15]);
+            assert_eq!(decoded.colour(0), pal[1]);
+            assert_eq!(decoded.colour(1), pal[9]);
+            assert_eq!(decoded.colour(2), pal[14]);
+            assert_eq!(decoded.colour(3), pal[15]);
         }
     }
 
@@ -2221,13 +2650,13 @@ mod tests {
         for compression in [Compression::Rle, Compression::None] {
             let encoded = encode(&image, PixelFormat::Palette8, compression).expect("encode works");
             assert_eq!(
-                encoded.bytes[1], 5,
+                encoded.bytes()[1], 5,
                 "Palette8 with 256-colour palette must write version 5"
             );
-            let marker_at = encoded.bytes.len() - PALETTE_BYTES - 1;
-            assert_eq!(encoded.bytes[marker_at], PALETTE_MARKER);
-            let decoded = decode(&encoded.bytes).expect("decode works");
-            assert_eq!(decoded.image.rgb, rgb);
+            let marker_at = encoded.len() - PALETTE_BYTES - 1;
+            assert_eq!(encoded.bytes()[marker_at], PALETTE_MARKER);
+            let decoded = decode(encoded.bytes()).expect("decode works");
+            assert_eq!(decoded.rgb(), rgb.as_slice());
         }
     }
 
@@ -2237,13 +2666,13 @@ mod tests {
         let image = Image::new(4, 3, vec![42u8; 4 * 3 * 3], None).expect("picture built");
         for format in [PixelFormat::Palette8, PixelFormat::Rgb24] {
             let encoded = encode(&image, format, Compression::Rle).expect("encode works");
-            let info = probe_header(&encoded.bytes).expect("header parses");
+            let info = probe_header(encoded.bytes()).expect("header parses");
             let data_end = if format == PixelFormat::Palette8 {
-                encoded.bytes.len() - PALETTE_BYTES - 1
+                encoded.len() - PALETTE_BYTES - 1
             } else {
-                encoded.bytes.len()
+                encoded.len()
             };
-            let data = &encoded.bytes[HEADER_BYTES..data_end];
+            let data = &encoded.bytes()[HEADER_BYTES..data_end];
             // Verify every single plane-line terminates cleanly on an RLE packet boundary.
             let mut at = 0;
             let total_plane_lines = (info.height as usize) * usize::from(info.planes);
@@ -2307,7 +2736,7 @@ mod tests {
 
         // Even for a small valid PCX, a resident count near budget ceiling is refused.
         let small = encode(&picture(4, 4), PixelFormat::Rgb24, Compression::Rle).unwrap();
-        let err = decode_with_resident(&small.bytes, usize::MAX)
+        let err = decode_with_resident(small.bytes(), usize::MAX)
             .expect_err("resident overflow / over-budget must fail before allocation");
         assert!(!err.is_empty());
     }
@@ -2349,7 +2778,7 @@ mod tests {
     fn a_decoded_picture_accounts_for_its_own_buffers() {
         let encoded = encode(&picture(7, 5), PixelFormat::Rgb24, Compression::Rle)
             .expect("the picture is written");
-        let decoded = decode(&encoded.bytes).expect("the picture reads back");
+        let decoded = decode(encoded.bytes()).expect("the picture reads back");
         assert_eq!(
             decoded.retained_bytes(),
             7 * 5 * 3,
@@ -2466,39 +2895,128 @@ mod tests {
         let mut encoded =
             encode(&picture(4, 3), PixelFormat::Rgb24, Compression::Rle).expect("encode works");
         let cloned_enc = encoded.clone();
-        assert_eq!(cloned_enc.bytes, encoded.bytes);
+        assert_eq!(cloned_enc.bytes(), encoded.bytes());
         assert_eq!(cloned_enc.leased_bytes(), cloned_enc.retained_bytes());
         assert_eq!(cloned_enc.unreserved_resident_bytes(), 0);
         drop(cloned_enc);
 
         let orig_len = encoded.len();
-        encoded.as_mut()[0] = MANUFACTURER;
         {
-            let mut buf = encoded.bytes_mut();
-            buf.push(0xAA);
+            let mut buf = encoded.try_bytes_mut().expect("mutable guard works");
+            buf[0] = MANUFACTURER;
+            buf.try_push(0xAA).expect("budget-checked push works");
         }
         assert_eq!(encoded.len(), orig_len + 1);
         assert_eq!(encoded.leased_bytes(), encoded.retained_bytes());
         assert_eq!(encoded.unreserved_resident_bytes(), 0);
 
-        let mut decoded = decode(&encoded.bytes[..orig_len]).expect("decode works");
+        let mut decoded = decode(&encoded.bytes()[..orig_len]).expect("decode works");
         let cloned_dec = decoded.clone();
-        assert_eq!(cloned_dec.image, decoded.image);
+        assert_eq!(cloned_dec.image(), decoded.image());
         assert_eq!(cloned_dec.leased_bytes(), cloned_dec.retained_bytes());
         assert_eq!(cloned_dec.unreserved_resident_bytes(), 0);
         drop(cloned_dec);
 
         {
-            let mut img = decoded.image_mut();
-            img.rgb[0] ^= 0xFF;
-            img.rgb.reserve_exact(512);
+            let rgb = decoded.try_rgb_mut().expect("mutable rgb slice works");
+            rgb[0] ^= 0xFF;
         }
         assert_eq!(decoded.leased_bytes(), decoded.retained_bytes());
         assert_eq!(decoded.unreserved_resident_bytes(), 0);
 
-        let raw_bytes: Vec<u8> = encoded.into_bytes();
-        assert_eq!(raw_bytes.len(), orig_len + 1);
-        let owned_image: Image = decoded.into_image();
-        assert_eq!((owned_image.width, owned_image.height), (4, 3));
+        let leased_bytes: LeasedBytes = encoded.into_bytes();
+        assert_eq!(leased_bytes.len(), orig_len + 1);
+        assert_eq!(leased_bytes.leased_bytes(), leased_bytes.retained_bytes());
+        let leased_image: LeasedImage = decoded.into_image();
+        assert_eq!((leased_image.width(), leased_image.height()), (4, 3));
+        assert_eq!(leased_image.leased_bytes(), leased_image.retained_bytes());
+    }
+
+    #[test]
+    fn inclusive_65536_rows_and_65536_columns_are_supported() {
+        // 1. 2 x 65,536 rows: Ymin=0, Ymax=65,535 (inclusive 65,536 rows) and
+        //    even BytesPerLine=2 fit the ZSoft PCX Rev. 5 header.
+        let peak_rows =
+            encode_peak_bytes(2, 65_536, PixelFormat::Rgb24, Compression::Rle)
+                .expect("2 x 65,536 must be accepted by encode_peak_bytes");
+        assert!(peak_rows > 0);
+        assert!(encode_peak_bytes(2, 65_536, PixelFormat::Palette8, Compression::Rle).is_ok());
+        assert!(encode_peak_bytes(2, 65_536, PixelFormat::Rgba32, Compression::None).is_ok());
+
+        let rows_rgb: Vec<u8> = (0..(2 * 65_536usize))
+            .flat_map(|p| [(p & 0xFF) as u8, ((p >> 8) & 0xFF) as u8, 0x55])
+            .collect();
+        let tall = Image::new(2, 65_536, rows_rgb, None).expect("2 x 65,536 image builds");
+        let encoded_tall =
+            encode(&tall, PixelFormat::Rgb24, Compression::Rle).expect("2 x 65,536 encodes");
+        let tall_info = probe_header(encoded_tall.bytes()).expect("2 x 65,536 header parses");
+        assert_eq!((tall_info.width, tall_info.height), (2, 65_536));
+        assert_eq!(
+            u16::from_le_bytes([encoded_tall.bytes()[10], encoded_tall.bytes()[11]]),
+            u16::MAX,
+            "Ymax must be 65,535 for 65,536 rows"
+        );
+        let decoded_tall = decode(encoded_tall.bytes()).expect("2 x 65,536 decodes");
+        assert_eq!((decoded_tall.width(), decoded_tall.height()), (2, 65_536));
+        assert_eq!(decoded_tall.colour(0), tall.colour(0));
+        assert_eq!(
+            decoded_tall.colour(2 * 65_536 - 1),
+            tall.colour(2 * 65_536 - 1)
+        );
+
+        // 2. 65,534 x 1 is the maximum 8-bit width fitting an even 16-bit
+        //    BytesPerLine (65,534 <= u16::MAX), and round-trips cleanly.
+        assert!(encode_peak_bytes(65_534, 1, PixelFormat::Rgb24, Compression::Rle).is_ok());
+        let wide8_rgb: Vec<u8> = (0..65_534usize)
+            .flat_map(|x| [(x & 0xFF) as u8, ((x >> 8) & 0xFF) as u8, 0xAA])
+            .collect();
+        let wide8 = Image::new(65_534, 1, wide8_rgb, None).expect("65,534 x 1 image builds");
+        let encoded_wide8 =
+            encode(&wide8, PixelFormat::Rgb24, Compression::Rle).expect("65,534 x 1 encodes");
+        let decoded_wide8 = decode(encoded_wide8.bytes()).expect("65,534 x 1 decodes");
+        assert_eq!((decoded_wide8.width(), decoded_wide8.height()), (65_534, 1));
+        assert_eq!(decoded_wide8.colour(65_533), wide8.colour(65_533));
+
+        // 3. 65,536 columns (Xmin=0, Xmax=65,535) are valid in PCX for 1-, 2-,
+        //    and 4-bit encodings whose even BytesPerLine fits u16 (8,192 /
+        //    16,384 / 32,768 bytes).
+        let mut raw_1bit = vec![0xAAu8; 8_192];
+        raw_1bit[0] = 0b1000_0000;
+        raw_1bit[8_191] = 0b0000_0001;
+        let wide_1bit = build_low_bit_pcx(5, Compression::Rle, 1, 1, 65_536, 1, 8_192, None, &raw_1bit);
+        let wide_1bit_info = probe_header(&wide_1bit).expect("65,536 x 1 1-bit header parses");
+        assert_eq!((wide_1bit_info.width, wide_1bit_info.height), (65_536, 1));
+        let decoded_1bit = decode(&wide_1bit).expect("65,536 x 1 1-bit decodes");
+        assert_eq!((decoded_1bit.width(), decoded_1bit.height()), (65_536, 1));
+        assert_eq!(decoded_1bit.colour(0), [255, 255, 255]);
+        assert_eq!(decoded_1bit.colour(1), [0, 0, 0]);
+        assert_eq!(decoded_1bit.colour(65_535), [255, 255, 255]);
+
+        let pal = [[0u8; 3]; 16];
+        let mut pal4 = pal;
+        pal4[1] = [11, 22, 33];
+        pal4[15] = [244, 233, 222];
+        let mut raw_4bit = vec![0u8; 32_768];
+        raw_4bit[0] = 0x10; // pixel 0 = index 1, pixel 1 = index 0
+        raw_4bit[32_767] = 0x0F; // pixel 65,535 = index 15
+        let wide_4bit =
+            build_low_bit_pcx(5, Compression::Rle, 4, 1, 65_536, 1, 32_768, Some(&pal4), &raw_4bit);
+        let decoded_4bit = decode(&wide_4bit).expect("65,536 x 1 4-bit decodes");
+        assert_eq!((decoded_4bit.width(), decoded_4bit.height()), (65_536, 1));
+        assert_eq!(decoded_4bit.colour(0), pal4[1]);
+        assert_eq!(decoded_4bit.colour(65_535), pal4[15]);
+
+        // 4. 8-bit encoding of 65,535 or 65,536 columns fails the even 16-bit
+        //    BytesPerLine limit (65,536 > 65,534), while 65,537 fails the
+        //    inclusive 16-bit coordinate limit.
+        let bpl_err = encode_peak_bytes(65_536, 1, PixelFormat::Rgb24, Compression::Rle)
+            .expect_err("8-bit 65,536-column row overflows 16-bit BytesPerLine");
+        assert!(bpl_err.contains("row is longer"), "{bpl_err}");
+        let dim_err = encode_peak_bytes(2, 65_537, PixelFormat::Rgb24, Compression::Rle)
+            .expect_err("65,537 rows exceeds 16-bit inclusive coordinate limit");
+        assert!(dim_err.contains("larger than the format"), "{dim_err}");
+        let wide_dim_err = encode_peak_bytes(65_537, 1, PixelFormat::Rgb24, Compression::Rle)
+            .expect_err("65,537 columns exceeds 16-bit inclusive coordinate limit");
+        assert!(wide_dim_err.contains("larger than the format"), "{wide_dim_err}");
     }
 }

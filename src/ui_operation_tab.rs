@@ -41478,6 +41478,7 @@ mod operation_tests {
     #[test]
     fn pcx_sequence_gui_writes_the_sequence_and_names_the_pictures() {
         let _lock = crate::overrides::test_env_lock();
+        let _budget_guard = crate::memory_budget::SharedBudgetTestGuard::lock();
         let data = crate::overrides::TestDataDir::new("pcx-sequence-gui");
         let source = data.path.join("pcx-source.mov");
         {

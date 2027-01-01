@@ -207,6 +207,54 @@ pub struct Report {
     _files_lease: HostMemoryLease,
 }
 
+/// Owned JSON representation of a PCX sequence [`Report`] paired with an
+/// active R16 host-memory lease keeping its serialized file entries and
+/// payload tracked in the shared ledger for its entire lifetime.
+///
+/// `value` is declared before `memory_lease` so the JSON tree drops before its
+/// ledger reservation is released.
+#[derive(Debug)]
+pub struct ReportJson {
+    value: Value,
+    memory_lease: HostMemoryLease,
+}
+
+impl ReportJson {
+    /// Borrow the serialized JSON report value.
+    #[allow(dead_code)]
+    pub fn value(&self) -> &Value {
+        &self.value
+    }
+
+    /// Host bytes currently reserved in the shared R16 ledger for this JSON
+    /// report.
+    #[allow(dead_code)]
+    pub fn leased_bytes(&self) -> u64 {
+        self.memory_lease.bytes()
+    }
+
+    /// Transfer ownership of the JSON [`Value`] together with its live
+    /// [`HostMemoryLease`] so callers integrating with another owner keep the
+    /// reservation attached.
+    pub fn into_parts(self) -> (Value, HostMemoryLease) {
+        (self.value, self.memory_lease)
+    }
+}
+
+impl std::ops::Deref for ReportJson {
+    type Target = Value;
+
+    fn deref(&self) -> &Self::Target {
+        &self.value
+    }
+}
+
+impl AsRef<Value> for ReportJson {
+    fn as_ref(&self) -> &Value {
+        &self.value
+    }
+}
+
 impl Report {
     /// Host bytes currently reserved in the shared R16 ledger for `self.files`.
     #[cfg(test)]
@@ -214,42 +262,297 @@ impl Report {
         self._files_lease.bytes()
     }
 
-    /// The report as the operation result.
-    pub fn to_json(&self) -> Value {
-        json!({
-            "action": self.action.label(),
-            "output": self.output.to_string_lossy(),
-            "files": self.files,
-            "frames": self.frames,
-            "width": self.width,
-            "height": self.height,
-            "pixel_format": self.pixel_format.name(),
-            "compression": self.compression.name(),
-            "alpha": self.alpha.label(),
-            "source_has_alpha": self.source_has_alpha,
-            "alpha_written": self.alpha_written,
-            "exact": self.exact,
-            "fps": self.fps.0,
-            "fps_denominator": self.fps.1,
-            "bytes_written": self.bytes_written,
-            "manifest_write_buffer_bytes": self.manifest_write_buffer_bytes,
+    /// Serialize this report to an owned [`ReportJson`] backed by its own
+    /// independent R16 host-memory lease, reserved before allocating the JSON
+    /// copy so the returned JSON remains tracked even after `self` is dropped.
+    #[allow(dead_code)]
+    pub fn to_json(&self) -> Result<ReportJson, String> {
+        let estimated = report_json_estimated_bytes(self)?;
+        let mut lease = reserve_host_memory(estimated, 0)
+            .map_err(|e| format!("{OPERATION_NAME}: the report: {e}"))?;
+        let value = self.build_json_value()?;
+        let live = report_json_live_bytes(&value)?;
+        if let Err(err) = sync_host_lease(&mut lease, live, "the report") {
+            drop(value);
+            return Err(err);
+        }
+        Ok(ReportJson {
+            value,
+            memory_lease: lease,
         })
     }
+
+    /// Consume this report and transfer its R16 host-memory lease into the
+    /// resulting [`ReportJson`] after reserving peak simultaneous memory for
+    /// both `self.files` and the constructed JSON value, dropping `self.files`
+    /// before shrinking the lease to the live JSON footprint.
+    pub fn into_json(self) -> Result<ReportJson, String> {
+        let estimated_json = report_json_estimated_bytes(&self)?;
+        let live_files = report_files_live_bytes(&self.files)?;
+        let peak = live_files
+            .checked_add(estimated_json)
+            .ok_or_else(|| format!("{OPERATION_NAME}: working size overflow"))?;
+        let Report {
+            action,
+            output,
+            files,
+            frames,
+            width,
+            height,
+            pixel_format,
+            compression,
+            alpha,
+            source_has_alpha,
+            alpha_written,
+            exact,
+            fps,
+            bytes_written,
+            manifest_write_buffer_bytes,
+            mut _files_lease,
+        } = self;
+        if peak > _files_lease.bytes() {
+            _files_lease
+                .expand(peak - _files_lease.bytes(), 0)
+                .map_err(|e| format!("{OPERATION_NAME}: the report: {e}"))?;
+        }
+        let value = build_report_json_value(
+            action,
+            &output,
+            &files,
+            frames,
+            width,
+            height,
+            pixel_format,
+            compression,
+            alpha,
+            source_has_alpha,
+            alpha_written,
+            exact,
+            fps,
+            bytes_written,
+            manifest_write_buffer_bytes,
+        )?;
+        // Drop the Report's own buffers before shrinking the transferred lease
+        // to the live JSON report footprint.
+        drop(files);
+        drop(output);
+        let live_json = report_json_live_bytes(&value)?;
+        if let Err(err) = sync_host_lease(&mut _files_lease, live_json, "the report") {
+            drop(value);
+            return Err(err);
+        }
+        Ok(ReportJson {
+            value,
+            memory_lease: _files_lease,
+        })
+    }
+
+    fn build_json_value(&self) -> Result<Value, String> {
+        build_report_json_value(
+            self.action,
+            &self.output,
+            &self.files,
+            self.frames,
+            self.width,
+            self.height,
+            self.pixel_format,
+            self.compression,
+            self.alpha,
+            self.source_has_alpha,
+            self.alpha_written,
+            self.exact,
+            self.fps,
+            self.bytes_written,
+            self.manifest_write_buffer_bytes,
+        )
+    }
+}
+
+/// Number of top-level keys in a serialized PCX sequence JSON report.
+const REPORT_JSON_KEYS: [&str; 16] = [
+    "action",
+    "output",
+    "files",
+    "frames",
+    "width",
+    "height",
+    "pixel_format",
+    "compression",
+    "alpha",
+    "source_has_alpha",
+    "alpha_written",
+    "exact",
+    "fps",
+    "fps_denominator",
+    "bytes_written",
+    "manifest_write_buffer_bytes",
+];
+
+/// Conservative byte size of one `BTreeMap<String, Value>` internal node used
+/// by `serde_json::Map` (`alloc::collections::btree::node`: `B = 6`).
+const fn json_map_node_bytes() -> usize {
+    let header = 4 * std::mem::size_of::<usize>();
+    let kv_slots = BTREE_MAX_KEYS * std::mem::size_of::<(String, Value)>();
+    let edges = BTREE_MAX_EDGES * std::mem::size_of::<usize>();
+    header + kv_slots + edges
+}
+
+fn json_map_nodes_bytes(entry_count: usize) -> Result<u64, String> {
+    if entry_count == 0 {
+        return Ok(0);
+    }
+    let max_nodes = 1usize
+        .checked_add((entry_count - 1) / (BTREE_B - 1))
+        .ok_or_else(|| format!("{OPERATION_NAME}: working size overflow"))?;
+    let total = max_nodes
+        .checked_mul(json_map_node_bytes())
+        .ok_or_else(|| format!("{OPERATION_NAME}: working size overflow"))?;
+    u64::try_from(total).map_err(|_| format!("{OPERATION_NAME}: working size overflow"))
+}
+
+fn report_files_live_bytes(files: &Vec<PathBuf>) -> Result<u64, String> {
+    let mut total: u128 = (files.capacity() as u128) * (std::mem::size_of::<PathBuf>() as u128);
+    for path in files {
+        let cap = path.capacity().max(path.as_os_str().len());
+        total = total
+            .checked_add(cap as u128)
+            .ok_or_else(|| format!("{OPERATION_NAME}: working size overflow"))?;
+    }
+    bytes(total)
+}
+
+fn report_json_estimated_bytes(report: &Report) -> Result<u64, String> {
+    let mut total: u128 = json_map_nodes_bytes(REPORT_JSON_KEYS.len())? as u128;
+    for key in REPORT_JSON_KEYS {
+        total += key.len() as u128;
+    }
+    total += report.action.label().len() as u128;
+    total += report.output.to_string_lossy().len() as u128;
+    total += report.pixel_format.name().len() as u128;
+    total += report.compression.name().len() as u128;
+    total += report.alpha.label().len() as u128;
+    // Six integer JSON values (arbitrary_precision stores decimal strings up
+    // to 20 digits for u64).
+    total += 6 * 20;
+    total = total
+        .checked_add((report.files.len() as u128) * (std::mem::size_of::<Value>() as u128))
+        .ok_or_else(|| format!("{OPERATION_NAME}: working size overflow"))?;
+    for path in &report.files {
+        total = total
+            .checked_add(path.to_string_lossy().len() as u128)
+            .ok_or_else(|| format!("{OPERATION_NAME}: working size overflow"))?;
+    }
+    bytes(total)
+}
+
+fn json_value_heap_bytes(value: &Value) -> Result<u128, String> {
+    match value {
+        Value::Null | Value::Bool(_) => Ok(0),
+        Value::Number(n) => Ok(n.as_u64().map_or(24, |v| decimal_digits(v) as u128)),
+        Value::String(s) => Ok(s.capacity() as u128),
+        Value::Array(items) => {
+            let mut total = (items.capacity() as u128) * (std::mem::size_of::<Value>() as u128);
+            for item in items {
+                total = total
+                    .checked_add(json_value_heap_bytes(item)?)
+                    .ok_or_else(|| format!("{OPERATION_NAME}: working size overflow"))?;
+            }
+            Ok(total)
+        }
+        Value::Object(map) => {
+            let mut total = json_map_nodes_bytes(map.len())? as u128;
+            for (k, v) in map {
+                total = total
+                    .checked_add(k.capacity() as u128)
+                    .and_then(|t| t.checked_add(json_value_heap_bytes(v).ok()?))
+                    .ok_or_else(|| format!("{OPERATION_NAME}: working size overflow"))?;
+            }
+            Ok(total)
+        }
+    }
+}
+
+fn report_json_live_bytes(value: &Value) -> Result<u64, String> {
+    bytes(json_value_heap_bytes(value)?)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_report_json_value(
+    action: Action,
+    output: &Path,
+    files: &[PathBuf],
+    frames: usize,
+    width: u32,
+    height: u32,
+    pixel_format: PixelFormat,
+    compression: Compression,
+    alpha: AlphaChoice,
+    source_has_alpha: bool,
+    alpha_written: bool,
+    exact: bool,
+    fps: (u32, u32),
+    bytes_written: u64,
+    manifest_write_buffer_bytes: usize,
+) -> Result<Value, String> {
+    let mut json_files: Vec<Value> = Vec::new();
+    json_files
+        .try_reserve_exact(files.len())
+        .map_err(|e| format!("{OPERATION_NAME}: the report: {e}"))?;
+    for path in files {
+        let text = path.to_string_lossy();
+        let mut owned = String::new();
+        owned
+            .try_reserve_exact(text.len())
+            .map_err(|e| format!("{OPERATION_NAME}: the report: {e}"))?;
+        owned.push_str(&text);
+        json_files.push(Value::String(owned));
+    }
+    let output_text = output.to_string_lossy();
+    let mut output_owned = String::new();
+    output_owned
+        .try_reserve_exact(output_text.len())
+        .map_err(|e| format!("{OPERATION_NAME}: the report: {e}"))?;
+    output_owned.push_str(&output_text);
+
+    Ok(json!({
+        "action": action.label(),
+        "output": output_owned,
+        "files": Value::Array(json_files),
+        "frames": frames,
+        "width": width,
+        "height": height,
+        "pixel_format": pixel_format.name(),
+        "compression": compression.name(),
+        "alpha": alpha.label(),
+        "source_has_alpha": source_has_alpha,
+        "alpha_written": alpha_written,
+        "exact": exact,
+        "fps": fps.0,
+        "fps_denominator": fps.1,
+        "bytes_written": bytes_written,
+        "manifest_write_buffer_bytes": manifest_write_buffer_bytes,
+    }))
 }
 
 /// Default manifest write buffer size in Standard mode when
 /// `manifest_write_buffer_bytes` is automatic (`0`) and `compute.io_chunk_bytes`
-/// is unset: 64 KiB, matching the Standard-mode I/O chunk default in
-/// `src/conversion_resources.rs` (`64 << 10`). This is an overridable default,
-/// not an upper bound; positive `manifest_write_buffer_bytes` values are
-/// honoured with no cap, and YOLO mode lifts buffering to the full manifest.
-pub const DEFAULT_STANDARD_MANIFEST_WRITE_BUFFER_BYTES: usize = 64 * 1024;
+/// is unset: 64 KiB, directly referencing
+/// [`crate::conversion_resources::STANDARD_IO_CHUNK_BYTES`] (`64 << 10`, exact
+/// multiple of the 64-byte SHA-256 block size per FIPS 180-4 and 4 KiB page
+/// size). Overridable at runtime with no upper cap, and lifted in YOLO mode.
+pub const DEFAULT_STANDARD_MANIFEST_WRITE_BUFFER_BYTES: usize =
+    crate::conversion_resources::STANDARD_IO_CHUNK_BYTES;
 
 /// Default manifest write buffer size in Performance mode when
 /// `manifest_write_buffer_bytes` is automatic (`0`) and `compute.io_chunk_bytes`
-/// is unset: 256 KiB (4x the 64 KiB Standard I/O chunk default). Overridable at
-/// runtime with no cap, and lifted in YOLO mode.
-pub const DEFAULT_PERFORMANCE_MANIFEST_WRITE_BUFFER_BYTES: usize = 256 * 1024;
+/// is unset: 1 MiB, directly referencing
+/// [`crate::conversion_resources::PERFORMANCE_IO_CHUNK_BYTES`] (`1 << 20`,
+/// matching `memory_budget::BudgetPolicy::runtime_limits` and
+/// `conversion_resources::Profile::plan_with_overrides`; exact multiple of the
+/// 64-byte SHA-256 block size per FIPS 180-4 and 4 KiB page size).
+/// Overridable at runtime with no upper cap, and lifted in YOLO mode.
+pub const DEFAULT_PERFORMANCE_MANIFEST_WRITE_BUFFER_BYTES: usize =
+    crate::conversion_resources::PERFORMANCE_IO_CHUNK_BYTES;
 
 /// Resolve the manifest write buffer size in bytes from the runtime setting,
 /// the active R16 resource mode, any configured global `compute.io_chunk_bytes`
@@ -260,9 +563,9 @@ pub const DEFAULT_PERFORMANCE_MANIFEST_WRITE_BUFFER_BYTES: usize = 256 * 1024;
 /// - In Standard and Performance modes, a positive `requested` value is
 ///   honoured directly with no hard-coded maximum (bounded only by
 ///   `serialized_len` so a small manifest does not reserve unused headroom).
-/// - When `requested == 0`, Standard uses `io_chunk_override` or 64 KiB and
-///   Performance uses `io_chunk_override` or 256 KiB (bounded by
-///   `serialized_len`).
+/// - When `requested == 0`, Standard uses `io_chunk_override` or 64 KiB
+///   (`STANDARD_IO_CHUNK_BYTES`) and Performance uses `io_chunk_override` or
+///   1 MiB (`PERFORMANCE_IO_CHUNK_BYTES`), bounded by `serialized_len`.
 pub fn resolve_manifest_write_buffer_bytes(
     requested: u64,
     mode: ResourceMode,
@@ -2914,14 +3217,16 @@ pub fn options_from_request(request: &Value) -> Result<Options, String> {
     })
 }
 
-/// Run the operation for a request.
-pub fn operation(request: &Value) -> Result<Value, String> {
+/// Run the operation for a request and return a leased [`ReportJson`] whose
+/// R16 host-memory reservation stays active for the full lifetime of the
+/// serialized report data.
+pub fn operation(request: &Value) -> Result<ReportJson, String> {
     let options = options_from_request(request)?;
     let report = match options.action {
         Action::Export => export(&options)?,
         Action::Import => import(&options)?,
     };
-    Ok(report.to_json())
+    report.into_json()
 }
 
 #[cfg(test)]
@@ -3521,7 +3826,7 @@ mod tests {
         }
 
         // Pure resolver unit assertions across all modes and explicit overrides.
-        let large_manifest = 300 * 1024usize;
+        let large_manifest = 2 * 1024 * 1024usize;
         assert_eq!(
             resolve_manifest_write_buffer_bytes(0, ResourceMode::Standard, None, large_manifest),
             DEFAULT_STANDARD_MANIFEST_WRITE_BUFFER_BYTES
@@ -3529,6 +3834,10 @@ mod tests {
         assert_eq!(
             resolve_manifest_write_buffer_bytes(0, ResourceMode::Performance, None, large_manifest),
             DEFAULT_PERFORMANCE_MANIFEST_WRITE_BUFFER_BYTES
+        );
+        assert_eq!(
+            DEFAULT_PERFORMANCE_MANIFEST_WRITE_BUFFER_BYTES,
+            crate::conversion_resources::PERFORMANCE_IO_CHUNK_BYTES
         );
         assert_eq!(
             resolve_manifest_write_buffer_bytes(
@@ -3974,7 +4283,9 @@ mod tests {
 
         let base = shared_reserved_host_bytes();
 
-        // 1. Import keeps `Report.files` tracked until the `Report` drops.
+        // 1. Import keeps `Report.files` tracked until the `Report` drops,
+        //    and `Report::to_json` keeps the copied JSON report tracked under
+        //    its own independent lease even after `Report` is dropped.
         let imported_movie = scratch.path().join("imported.mov");
         let import_opts = Options {
             action: Action::Import,
@@ -3995,30 +4306,60 @@ mod tests {
             base + import_leased,
             "import Report.files must remain reserved in the shared ledger while Report is live"
         );
-        let import_json = import_report.to_json();
+        // Tight ceiling covering only `import_report` refuses copying JSON.
+        apply_shared_config(BudgetConfig {
+            mode: ResourceMode::Standard,
+            ceiling: Ceiling::Bytes(base + import_leased),
+            reserve: None,
+        });
+        assert!(
+            import_report.to_json().is_err(),
+            "Report::to_json must refuse when ceiling has no headroom for the JSON copy"
+        );
+        assert_eq!(shared_reserved_host_bytes(), base + import_leased);
+        apply_shared_config(BudgetConfig {
+            mode: ResourceMode::Standard,
+            ceiling: Ceiling::Bytes(64 * 1024 * 1024),
+            reserve: None,
+        });
+
+        let import_json = import_report.to_json().expect("import to_json succeeds");
+        let import_json_leased = import_json.leased_bytes();
+        assert!(
+            import_json_leased > 0,
+            "import ReportJson must hold a nonzero lease for transferred JSON report data"
+        );
         assert_eq!(
-            import_json["files"].as_array().map(Vec::len),
+            import_json.value()["files"].as_array().map(Vec::len),
             Some(3),
             "import JSON serializes retained files"
         );
         assert_eq!(
             shared_reserved_host_bytes(),
-            base + import_leased,
-            "import Report.files must stay reserved through Report::to_json"
+            base + import_leased + import_json_leased,
+            "both Report and ReportJson must stay reserved while both are live"
         );
         drop(import_report);
         assert_eq!(
             shared_reserved_host_bytes(),
+            base + import_json_leased,
+            "import ReportJson must remain tracked after Report is dropped"
+        );
+        drop(import_json);
+        assert_eq!(
+            shared_reserved_host_bytes(),
             base,
-            "dropping import Report must release its file-list reservation"
+            "dropping import ReportJson must release the remaining reservation"
         );
 
-        // 2. Export keeps `Report.files` tracked until the `Report` drops.
+        // 2. Export keeps `Report.files` tracked until the `Report` drops,
+        //    and `Report::to_json` keeps its transferred JSON tracked until
+        //    `export_json` itself is dropped.
         let export_dir = scratch.path().join("exported");
         let export_opts = Options {
             action: Action::Export,
-            source: imported_movie,
-            output: export_dir,
+            source: imported_movie.clone(),
+            output: export_dir.clone(),
             pixel_format: PixelFormat::Rgb24,
             compression: Compression::Rle,
             ..Options::default()
@@ -4035,7 +4376,12 @@ mod tests {
             base + export_leased,
             "export Report.files must remain reserved in the shared ledger while Report is live"
         );
-        let export_json = export_report.to_json();
+        let export_json = export_report.to_json().expect("export to_json succeeds");
+        let export_json_leased = export_json.leased_bytes();
+        assert!(
+            export_json_leased > 0,
+            "export ReportJson must hold a nonzero lease for transferred JSON report data"
+        );
         assert_eq!(
             export_json["files"].as_array().map(Vec::len),
             Some(3),
@@ -4043,15 +4389,43 @@ mod tests {
         );
         assert_eq!(
             shared_reserved_host_bytes(),
-            base + export_leased,
-            "export Report.files must stay reserved through Report::to_json"
+            base + export_leased + export_json_leased,
+            "both export Report and ReportJson must stay reserved while both are live"
         );
         drop(export_report);
         assert_eq!(
             shared_reserved_host_bytes(),
-            base,
-            "dropping export Report must release its file-list reservation"
+            base + export_json_leased,
+            "export ReportJson must remain tracked after Report is dropped"
         );
+        drop(export_json);
+        assert_eq!(
+            shared_reserved_host_bytes(),
+            base,
+            "dropping export ReportJson must release the remaining reservation"
+        );
+
+        // 3. `operation` returns a leased `ReportJson` whose reservation stays
+        //    live until the returned report data is dropped.
+        let op_dir = scratch.path().join("exported-op");
+        let op_json = operation(&json!({
+            "action": "export",
+            "source": imported_movie.to_string_lossy(),
+            "output": op_dir.to_string_lossy(),
+            "pixel_format": "rgb24",
+            "compression": "rle",
+        }))
+        .expect("operation succeeds");
+        let op_leased = op_json.leased_bytes();
+        assert!(op_leased > 0);
+        assert_eq!(op_json["files"].as_array().map(Vec::len), Some(3));
+        assert_eq!(
+            shared_reserved_host_bytes(),
+            base + op_leased,
+            "operation ReportJson must stay tracked until dropped"
+        );
+        drop(op_json);
+        assert_eq!(shared_reserved_host_bytes(), base);
     }
 
     #[test]
