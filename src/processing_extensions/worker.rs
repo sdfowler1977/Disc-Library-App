@@ -417,6 +417,7 @@ pub fn apply_video(
             outcome.fault = produced.fault;
         }
     }
+    outcome.applied = applied;
     outcome.bypassed = sequence.len() - applied;
     outcome
 }
@@ -687,11 +688,13 @@ pub fn apply_audio(
     let mut samples = block.samples.clone();
     let channels = usize::from(block.channels).max(1);
     let mut applied = 0usize;
+    let mut bypassed = 0usize;
     let mut fault = None;
     for (slot, produced) in collected.into_iter().enumerate() {
         let Some(produced) = produced else {
             fault
                 .get_or_insert(format!("The worker carrying stripe {slot} produced no result"));
+            bypassed += stripes[slot].len();
             continue;
         };
         for (offset, index) in stripes[slot].iter().enumerate() {
@@ -700,11 +703,11 @@ pub fn apply_audio(
             }
         }
         applied += produced.applied;
+        bypassed += produced.bypassed;
         if fault.is_none() {
             fault = produced.fault;
         }
     }
-    let bypassed = stripes.len() - applied;
     AudioOutcome {
         samples,
         applied,

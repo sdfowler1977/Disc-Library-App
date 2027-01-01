@@ -49,7 +49,7 @@ A manifest describing a library names the library file and declares the runtime 
 disc-library --processing-extensions install '{"manifest":"my_filter.json"}'
 ```
 
-The product copies both files into its data directory under `processing_extensions`, so an extension keeps working after the folder you built it in is moved. The identifier is 1 to 64 characters of lower-case letters, digits, `_` and `-`. `kind` is `frame_source`, `video_filter` or `audio_filter`. A manifest for a different revision of the interface is refused before any of its code runs.
+The product copies both files into its data directory under `processing_extensions`, so an extension keeps working after the folder you built it in is moved. The library is named as a bare file sitting beside the manifest, never as a path. The identifier is 1 to 64 characters of lower-case letters, digits, `_` and `-`. `kind` is `frame_source`, `video_filter` or `audio_filter`. A manifest for a different revision of the interface is refused before any of its code runs.
 
 ## Writing an extension
 
@@ -104,7 +104,7 @@ disc-library --processing-extensions process '{"ids":["pattern_source","my_filte
   "output":"filtered.discri","pattern":"checker","width":640,"height":360,"frames":100}'
 ```
 
-The served tool `processing_extensions` accepts the same object directly or under `input`. The action is optional and defaults to `list`. Use `--settings-set processing_extensions.workers=4` for a standing preference. Explicit request values override saved values. The operation name and the output paths stay out of saved defaults.
+The served tool `processing_extensions` accepts the same object directly or under `input`. The action is optional and defaults to `list`. Use `--settings-set processing_extensions.workers=4` for a standing preference. Explicit request values override saved values. The operation name, the action and the output paths travel with the request, so they stay out of saved defaults.
 
 | Field | Default | Meaning |
 | --- | --- | --- |

@@ -113,6 +113,7 @@ pub enum ParameterKind {
 #[serde(rename_all = "snake_case")]
 pub enum Payload {
     /// Shipped with the product.
+    #[serde(rename = "builtin")]
     BuiltIn,
     /// A library the user installed.
     Library,
@@ -718,12 +719,14 @@ fn remove(request: &Value) -> R<Value> {
         .position(|entry| entry.manifest.id == id)
         .ok_or_else(|| format!("{id} is not installed"))?;
     let removed = store.extensions.remove(position);
+    let directory = store_directory();
     if let Payload::Library = removed.manifest.payload {
         if let Some(library) = &removed.manifest.library {
-            let installed = store_directory().join(library);
+            let installed = directory.join(library);
             let _ = std::fs::remove_file(installed);
         }
     }
+    let _ = std::fs::remove_file(directory.join(format!("{}.json", removed.manifest.id)));
     save_store(&store)?;
     Ok(json!({
         "operation": NAME,
@@ -923,7 +926,7 @@ fn process(request: &Value, cancel: &AtomicBool) -> R<Value> {
     if want_picture {
         let output = output.clone().unwrap_or_default();
         media::refuse_existing(&output, "output", overwrite)?;
-        let sequence = build_sequence(&selected, request, source.as_deref(), workers, timeout, frame_rate, cancel, &mut warnings)?;
+        let mut sequence = build_sequence(&selected, request, source.as_deref(), workers, timeout, frame_rate, cancel, &mut warnings)?;
         for entry in &selected {
             if cancel.load(Ordering::Relaxed) {
                 return Err("Cancelled".to_string());
@@ -949,6 +952,10 @@ fn process(request: &Value, cancel: &AtomicBool) -> R<Value> {
                         bypassed: outcome.bypassed,
                         message: outcome.fault.clone(),
                     });
+                    // Whatever the worker handed back is what the next
+                    // extension and the file see: a bypassed or faulted
+                    // extension leaves its pictures exactly as they arrived.
+                    sequence.frames = outcome.frames;
                 }
                 ExtensionKind::AudioFilter => {}
             }
@@ -1283,6 +1290,25 @@ mod tests {
         assert_eq!(Payload::parse("builtin").unwrap(), Payload::BuiltIn);
         assert_eq!(Payload::parse("library").unwrap(), Payload::Library);
         assert!(Payload::parse("script").is_err());
+        for (payload, spelling) in [
+            (Payload::BuiltIn, "builtin"),
+            (Payload::Library, "library"),
+        ] {
+            let written = serde_json::to_value(payload).unwrap();
+            assert_eq!(written, json!(spelling), "the manifest spelling drifted");
+            assert_eq!(
+                serde_json::from_value::<Payload>(written).unwrap(),
+                payload
+            );
+        }
+        let mut manifest = builtin::manifest("pattern_source").unwrap();
+        manifest.payload = Payload::BuiltIn;
+        let document = serde_json::to_value(&manifest).unwrap();
+        assert_eq!(document["payload"], json!("builtin"), "{document}");
+        assert_eq!(
+            read_manifest(&document).unwrap().payload,
+            Payload::BuiltIn
+        );
     }
 
     #[test]
@@ -1314,7 +1340,7 @@ mod tests {
         let error = validate_manifest(&manifest).unwrap_err();
         assert!(error.contains("defaults outside"), "{error}");
         manifest.parameters[0].default = 0.0;
-        manifest.parameters[0].minimum = 4.0;
+        manifest.parameters[0].minimum = 48.0;
         let error = validate_manifest(&manifest).unwrap_err();
         assert!(error.contains("minimum above its maximum"), "{error}");
     }
@@ -1396,10 +1422,18 @@ mod tests {
         assert!(error.contains("declares no parameter"), "{error}");
         let error = saved_settings(&entry, &json!({"gain_db": 96.0})).unwrap_err();
         assert!(error.contains("falls outside"), "{error}");
-        let error = saved_settings(&entry, &json!({"fade_ms": 1.5})).unwrap_err();
-        assert!(error.contains("whole number"), "{error}");
         let saved = saved_settings(&entry, &json!({"gain_db": -3.0})).unwrap();
         assert_eq!(saved["gain_db"], -3.0);
+        let rows = InstalledExtension {
+            manifest: builtin::manifest("scanline_filter").unwrap(),
+            enabled: true,
+            order: 0,
+            settings: BTreeMap::new(),
+        };
+        let error = saved_settings(&rows, &json!({"period": 2.5})).unwrap_err();
+        assert!(error.contains("whole number"), "{error}");
+        let saved = saved_settings(&rows, &json!({"period": 3.0})).unwrap();
+        assert_eq!(saved["period"], 3.0);
     }
 
     #[test]

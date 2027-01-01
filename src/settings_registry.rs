@@ -7170,9 +7170,10 @@ pub const TARGET_QUALITY_DEFAULTS_JSON: &str = concat!(
 
 /// The defaults a processing-extensions run carries when the caller names
 /// none of them: every core, a thirty-second worker budget, a 25 frames per
-/// second clock and a 16-frame generated test pattern.
+/// second clock and a 16-frame generated test pattern. The action names what
+/// the run does, so it travels with the request and is never a saved default.
 pub const PROCESSING_EXTENSIONS_DEFAULTS_JSON: &str = concat!(
-    r#"{"action":"list","workers":0,"timeout_ms":30000,"frame_rate":25.0,"width":640,"#,
+    r#"{"workers":0,"timeout_ms":30000,"frame_rate":25.0,"width":640,"#,
     r#""height":360,"frames":16,"pattern":"bars","overwrite":false}"#
 );
 

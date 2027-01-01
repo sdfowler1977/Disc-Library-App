@@ -4196,7 +4196,11 @@ fn processing_extension_knobs_are_published_and_validate() {
     let built_in_map: serde_json::Map<String, Value> =
         serde_json::from_str(built_in_json).expect("valid built-in defaults JSON");
     let built_in_keys: BTreeSet<&str> = built_in_map.keys().map(String::as_str).collect();
-    assert_eq!(built_in_keys.len(), 9, "the built-in defaults name every knob");
+    assert_eq!(built_in_keys.len(), 8, "the built-in defaults name every knob");
+    assert!(
+        !built_in_keys.contains("action"),
+        "the action names what the run does, so it travels with the request"
+    );
     for key in &built_in_keys {
         assert!(
             registry_fields.contains(key),
