@@ -5,8 +5,7 @@
 //! the --serve RPC. There are no mocks and no external programs beyond the
 //! binary under test itself.
 //!
-//! The format reference is the mgetty / vgetty voice package (`voice/libpvf/`,
-//! `voice/doc/Readme.pvftools`); see `src/audio_codecs/pvf.rs`.
+//! The format contract is documented in `src/audio_codecs/pvf.rs`.
 
 use serde_json::{json, Value};
 use std::{
@@ -306,7 +305,7 @@ fn pvf_is_detected_alongside_the_existing_formats() {
     assert_eq!(track.samples[2], 1.0 / 2147483648.0);
     assert_eq!(track.samples[3], (i32::MAX as f64 / 2147483648.0) as f32);
 
-    // ASCII samples clamp to the declared width like the reference reader.
+    // ASCII samples clamp to the declared width.
     let track = decode_pvf(&pvf_ascii(8000, 16, "-32768 0 32767 40000\n")).unwrap();
     assert_eq!(
         track.samples,

@@ -1,36 +1,37 @@
 //! Pure-Rust Portable Voice Format (PVF) decoder.
 //!
-//! Format reference: the mgetty / vgetty voice package — `voice/libpvf/lib.c`
-//! (`read_pvf_header`, `read_pvf_data_8`, `read_pvf_data_16`,
-//! `read_pvf_data_32`, `read_pvf_data_ascii` by Marc Schaefer),
-//! `voice/include/pvf.h`, and `voice/doc/Readme.pvftools` (Daniel Doering,
-//! January 1999), as shipped with mgetty 1.1.x; the sample-scaling semantics
-//! follow the reference converters in `voice/pvftools/pvftowav.c` and
-//! `voice/pvftools/wavtopvf.c`.
+//! The format has no published standard; the contract below is the one
+//! conventional PVF readers implement.
 //!
 //! A PVF file is a five-byte version marker — `PVF1\n` for binary samples or
 //! `PVF2\n` for ASCII samples — followed by one ASCII header line holding the
-//! channel count, the sample rate (the reference calls it the "speed") and
-//! the sample size in bits, separated by whitespace and terminated by a
-//! newline, followed by the interleaved sample data. Binary samples are
-//! big-endian signed 8-, 16- or 32-bit integers; ASCII samples are decimal
-//! integers clamped to the declared width, exactly as the reference reader
-//! does. The reference header reader parses the three integers with `sscanf`
-//! and ignores any trailing text on the header line; this decoder keeps that
-//! tolerance and preserves the trailing text as the file's comment.
+//! channel count, the sample rate and the sample size in bits, separated by
+//! whitespace and terminated by a newline, followed by the interleaved sample
+//! data. Binary samples are big-endian signed 8-, 16- or 32-bit integers;
+//! ASCII samples are decimal integers, clamped to the declared width for the
+//! 8- and 16-bit forms and saturated into the signed 32-bit range for the
+//! 32-bit form.
+//!
+//! The header grammar is the one conventional PVF readers use: the three
+//! header integers are read from the start of the line and any trailing text
+//! after them is ignored. This decoder keeps that tolerance and preserves the
+//! trailing text as the file's comment. Those readers scan the header line
+//! into a 256-byte buffer; this decoder accepts a header line of up to 1024
+//! bytes, so it reads strictly more header text than they do.
 //!
 //! Sample fidelity: binary and ASCII samples decode to their exact signed
 //! integer values, normalized against their own full scale — 8-bit samples
 //! divide by 128, 16-bit samples by 32768 and 32-bit samples by 2^31 — which
-//! reproduces the amplitude behaviour of the reference converters for
+//! reproduces the amplitude behaviour of the conventional converters for
 //! same-width and narrower output widths and keeps every sample inside
 //! [-1.0, 1.0).
 
 use super::PcmTrack;
 
-/// The longest header line this decoder accepts. The reference reader is
-/// unbounded; a kilobyte is generous for three integers plus a comment and
-/// bounds the scan on malformed files.
+/// The longest header line this decoder accepts. Conventional PVF readers
+/// scan the header line into a 256-byte buffer, so this bound accepts
+/// strictly more header text than they do; a kilobyte is generous for three
+/// integers plus a comment and bounds the scan on malformed files.
 const MAX_HEADER_LINE: usize = 1024;
 
 /// The parsed PVF text header: the version marker, the channel count, the
@@ -40,15 +41,15 @@ const MAX_HEADER_LINE: usize = 1024;
 pub struct PvfHeader {
     /// `1` for a `PVF1` binary file, `2` for a `PVF2` ASCII file.
     pub version: u8,
-    /// Interleaved channel count; the reference accepts 1 through 32.
+    /// Interleaved channel count; conventional readers accept 1 through 32.
     pub channels: usize,
-    /// Samples per second; the reference accepts 0 through 50000.
+    /// Samples per second; conventional readers accept 0 through 50000.
     pub sample_rate: u32,
     /// Sample size in bits: 8, 16 or 32.
     pub bits: u16,
     /// Trailing text on the header line after the three integers, when the
-    /// file carries a comment there. The reference reader tolerates and
-    /// ignores it; this decoder preserves it for diagnostics.
+    /// file carries a comment there. Conventional readers tolerate and
+    /// ignore it; this decoder preserves it for diagnostics.
     pub comments: Option<String>,
     /// Byte offset of the first sample data byte, right after the header
     /// line's newline.
@@ -60,9 +61,10 @@ pub fn looks_like_pvf(prefix: &[u8]) -> bool {
     prefix.len() >= 5 && (prefix.starts_with(b"PVF1\n") || prefix.starts_with(b"PVF2\n"))
 }
 
-/// Parse the PVF text header. Errors use the reference reader's vocabulary
-/// (`PVF file: bad header line`, `bad channel count`, `bad sample rate`,
-/// `bad sample size`) plus scoped truncation messages.
+/// Parse the PVF text header. Failures carry this decoder's own scoped
+/// messages naming the offending condition (`PVF file: bad header line`,
+/// `bad channel count`, `bad sample rate`, `bad sample size`) plus scoped
+/// truncation messages.
 pub fn parse_pvf_header(bytes: &[u8]) -> Result<PvfHeader, String> {
     if bytes.len() < 5 {
         return Err("PVF file is too short to hold a header".into());
@@ -75,8 +77,8 @@ pub fn parse_pvf_header(bytes: &[u8]) -> Result<PvfHeader, String> {
     if bytes[4] != b'\n' {
         return Err("PVF file: malformed version marker".into());
     }
-    // The reference reader scans for the header line's newline; a file that
-    // ends before it is truncated.
+    // The header line ends at its newline; a file that ends before it is
+    // truncated.
     let mut end = 5;
     while end < bytes.len() && bytes[end] != b'\n' {
         end += 1;
@@ -89,7 +91,7 @@ pub fn parse_pvf_header(bytes: &[u8]) -> Result<PvfHeader, String> {
     }
     let line = &bytes[5..end];
 
-    // sscanf("%d %d %d") semantics: skip whitespace, accept an optional
+    // Three-integer header semantics: skip whitespace, accept an optional
     // sign, accumulate digits with saturation, and ignore any text trailing
     // the third integer (the file's comment).
     let mut pos = 0usize;
@@ -211,10 +213,11 @@ fn scan_samples(bytes: &[u8], header: &PvfHeader) -> Result<Vec<i32>, String> {
         }
         return Ok(samples);
     }
-    // PVF2: whitespace-separated decimal integers, clamped to the declared
-    // width exactly as the reference ASCII reader does (the reference clamps
-    // 8- and 16-bit values and reads 32-bit values into an `int`; this
-    // decoder saturates 32-bit values into the `i32` range).
+    // PVF2: whitespace-separated decimal integers. Conventional ASCII
+    // readers clamp 8- and 16-bit values to the declared width and read
+    // 32-bit values into a signed machine integer; this decoder clamps the
+    // 8- and 16-bit values the same way and saturates 32-bit values into the
+    // `i32` range.
     let mut samples = Vec::new();
     let mut i = 0usize;
     while i < data.len() {
@@ -298,8 +301,8 @@ mod tests {
     #[test]
     fn preserves_trailing_comment_text() {
         let mut bytes = binary_header(1, 2, 44100, 16);
-        // The reference reader parses three integers with sscanf and ignores
-        // the rest of the line; keep that text as the comment.
+        // Conventional readers parse three integers and ignore the rest of
+        // the line; keep that text as the comment.
         bytes.splice(
             bytes.len() - 1..bytes.len(),
             "  voicemail from the exchange\n".bytes(),
@@ -398,8 +401,8 @@ mod tests {
 
     #[test]
     fn decodes_ascii_samples_with_reference_clamping() {
-        // PVF2 8-bit: in-range values plus out-of-range clamping like the
-        // reference ASCII reader (-200 -> -128, 300 -> 127).
+        // PVF2 8-bit: in-range values plus out-of-range clamping to the
+        // declared width (-200 -> -128, 300 -> 127).
         let mut bytes = b"PVF2\n1 8000 8\n".to_vec();
         bytes.extend_from_slice(b"-128\n-1\n0\n127\n-200\n300\n");
         let pcm = decode_pvf_pcm(&bytes).unwrap();
