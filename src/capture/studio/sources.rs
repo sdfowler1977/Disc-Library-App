@@ -400,6 +400,7 @@ pub trait FrameSource {
 /// that last released picture on screen until a newer timestamp becomes due,
 /// so color backdrops and still layers never disappear under a global delay.
 pub struct DelayedFrameSource {
+    delay_policy: Option<std::sync::Arc<crate::private_data_redaction::Policy>>,
     inner: Box<dyn FrameSource>,
     buffer: RenderDelayBuffer<Frame>,
     // Declared before `last_released_lease` so the held frame frees its heap
@@ -413,6 +414,7 @@ impl DelayedFrameSource {
     /// Wrap a source so its pictures can be held back.
     pub fn new(inner: Box<dyn FrameSource>) -> Self {
         Self {
+            delay_policy: None,
             inner,
             buffer: RenderDelayBuffer::new(RenderDelaySpec::disabled()),
             last_released: None,
@@ -508,6 +510,14 @@ impl FrameSource for DelayedFrameSource {
             self.clear_last_released();
             return self.inner.read_frame_at(pts_ms);
         }
+        // A newly protected desktop window may have moved since capture.
+        // Never replay an older unprotected picture across a policy change.
+        let policy = crate::private_data_redaction::live()?;
+        if policy.enabled && self.delay_policy.as_ref().is_none_or(|old| !std::sync::Arc::ptr_eq(old, &policy)) {
+            self.buffer.clear();
+            self.clear_last_released();
+        }
+        self.delay_policy = Some(policy);
         self.enforce_last_released_budget();
         // Take the source's newest picture and hold it back until it is due.
         let incoming = self.inner.read_frame()?;
@@ -2805,7 +2815,7 @@ impl FrameSource for ImageFrameSource {
 }
 
 /// 5x7 crisp monochrome bitmap glyph rows (top to bottom, 5 LSB bits, bit 4 = left).
-pub(super) fn glyph_5x7(ch: char) -> [u8; 7] {
+pub(crate) fn glyph_5x7(ch: char) -> [u8; 7] {
     match ch {
         ' ' => [0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00],
         '!' => [0x04, 0x04, 0x04, 0x04, 0x04, 0x00, 0x04],
@@ -3752,6 +3762,7 @@ pub struct GameCaptureSource {
     mock_backend: Option<Box<dyn FrameSource>>,
     bgra_buf: Vec<u8>,
     last_frame: Option<Frame>,
+    frame_policy: Option<Arc<crate::private_data_redaction::Policy>>,
     last_emit: Option<Instant>,
     budget: StudioBudgetGuard,
 }
@@ -3785,6 +3796,7 @@ impl GameCaptureSource {
             mock_backend: None,
             bgra_buf: Vec::new(),
             last_frame: None,
+            frame_policy: None,
             last_emit: None,
             budget,
         }
@@ -3883,6 +3895,24 @@ impl GameCaptureSource {
     }
 
     fn post_process_frame(&mut self, w: u32, h: u32, mut bgra: Vec<u8>, pts_ms: u64) -> R<Frame> {
+        if let Some(policy) = self.frame_policy.as_ref().filter(|p| p.enabled) {
+            let mut original = Frame::from_bgra(w, h, pts_ms, bgra)?;
+            match &self.current_target {
+                Some(ResolvedGameTarget::Window(window)) => {
+                    policy.layer(&mut original, &window.id.to_string())?;
+                }
+                None => {
+                    if let GameCaptureMode::SpecificWindow(id) = &self.mode {
+                        policy.layer(&mut original, id)?;
+                    }
+                }
+                Some(ResolvedGameTarget::Display { .. }) => {}
+            }
+            if self.options.force_scaling.is_some() {
+                policy.source_text(&mut original)?;
+            }
+            bgra = original.bgra;
+        }
         if !self.options.allow_transparency {
             for px in bgra.chunks_exact_mut(4) {
                 px[3] = 255;
@@ -3909,6 +3939,12 @@ impl GameCaptureSource {
 
 impl FrameSource for GameCaptureSource {
     fn read_frame(&mut self) -> R<Option<Frame>> {
+        let policy = crate::private_data_redaction::live()?;
+        if self.frame_policy.as_ref().is_none_or(|old| !Arc::ptr_eq(old, &policy)) {
+            self.last_frame = None;
+            self.last_emit = None;
+            self.frame_policy = Some(policy.clone());
+        }
         if let Some(limit_fps) = self.options.limit_framerate {
             if limit_fps > 0 {
                 let min_gap = Duration::from_millis((1000 / u64::from(limit_fps)).max(1));
@@ -3935,6 +3971,7 @@ impl FrameSource for GameCaptureSource {
 
         #[cfg(windows)]
         if let Some(ref mut gpu) = self.direct_gpu {
+            let positions = policy.observe();
             let (ew, eh) = gpu.dimensions();
             if ew >= 2 && eh >= 2 {
                 self.budget.resize(u64::from(ew) * u64::from(eh) * 4)?;
@@ -3944,8 +3981,12 @@ impl FrameSource for GameCaptureSource {
                     let bytes = u64::from(w) * u64::from(h) * 4;
                     self.budget.resize(bytes)?;
                     let pts_ms = self.clock.load(Ordering::Relaxed);
-                    let pixels = self.bgra_buf[..bytes as usize].to_vec();
-                    return self.post_process_frame(w, h, pixels, pts_ms).map(Some);
+                    let mut frame = Frame::from_bgra(w, h, pts_ms, self.bgra_buf[..bytes as usize].to_vec())?;
+                    let target = self.current_target.as_ref().ok_or("No capture target")?;
+                    if let ResolvedGameTarget::Display { rect, .. } = target {
+                        policy.desktop(&mut frame, *rect, None, &positions, &policy.observe())?;
+                    }
+                    return self.post_process_frame(w, h, frame.bgra, pts_ms).map(Some);
                 }
                 Ok(None) => return Ok(self.last_frame.clone()),
                 Err(_) => {

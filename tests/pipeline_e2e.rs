@@ -3819,6 +3819,9 @@ mod captions_operation;
 #[cfg(windows)]
 #[path = "../src/caption_burn_in.rs"]
 mod caption_burn_in;
+#[cfg(windows)]
+#[path = "../src/private_data_redaction/live.rs"]
+mod private_data_redaction;
 
 #[cfg(windows)]
 #[path = "../src/stream.rs"]

@@ -1330,6 +1330,9 @@ pub enum Rule {
     CineonSourcesJson,
     /// Optional JSON object mapping SGI timeline reel names to media paths.
     SgiSourcesJson,
+    /// Optional JSON array or map of configured online metadata sources for
+    /// actor/director tag search.
+    MetadataSourcesJson,
     /// Single-file SGI output name pattern (no path separators or directory traversal).
     SgiNamePattern,
     /// Optional ISO 639-1/639-2 language specification for recorded audio tracks.
@@ -1734,6 +1737,10 @@ impl Rule {
             Rule::SgiSourcesJson => match value.as_text() {
                 Some(text) => validate_sgi_sources_json(text),
                 None => Err("sgi_rgb_sequence.sources must be JSON text".to_owned()),
+            },
+            Rule::MetadataSourcesJson => match value.as_text() {
+                Some(text) => crate::actor_director_search_core::validate_sources_json(text).map(|_| ()),
+                None => Err("library.credits.sources_json must be JSON text".to_owned()),
             },
             Rule::SgiNamePattern => match value.as_text() {
                 Some(text) => validate_sgi_name_pattern(text),
@@ -5816,6 +5823,26 @@ impl SettingsRegistry {
                 }
             }
         }
+        if descriptor.key == "actor_director_tag_search" {
+            if let Some(raw) = value.as_text() {
+                let parsed: serde_json::Value = serde_json::from_str(raw).map_err(|e| {
+                    RegistryError::Refused {
+                        key: descriptor.key.to_owned(),
+                        reason: format!("actor_director_tag_search must be valid JSON: {e}"),
+                    }
+                })?;
+                let map = parsed.as_object().ok_or_else(|| RegistryError::Refused {
+                    key: descriptor.key.to_owned(),
+                    reason: "actor_director_tag_search must be a JSON object".to_owned(),
+                })?;
+                crate::actor_director_search_core::validate_defaults(map).map_err(|reason| {
+                    RegistryError::Refused {
+                        key: descriptor.key.to_owned(),
+                        reason,
+                    }
+                })?;
+            }
+        }
         if let Some(field) = descriptor.key.strip_prefix("audials_autotag.") {
             crate::audials_autotag::validate_default_field(field, value.to_json()).map_err(
                 |reason| RegistryError::Refused {
@@ -7318,6 +7345,11 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         r#"{"speed":1}"#,
     ),
     (
+        "keyframe_restoration",
+        "Keyframe restoration (source, output, keyframes, keyframe_interval, correction_strength, denoise, sharpen, brightness, contrast, propagation, decay, max_distance, scene_cut_threshold, cuts, consistency, color_tolerance, search_radius, window_radius, refinements, read_cache_frames, workers, accelerator, overwrite). Keyframes are zero-based frame numbers or objects with frame, strength, correction overrides, red, green, blue and optional x, y, width, height.",
+        r#"{"keyframe_interval":0,"correction_strength":1.0,"denoise":0.75,"sharpen":0.15,"brightness":0.0,"contrast":1.0,"propagation":"bidirectional","decay":1.0,"max_distance":0,"scene_cut_threshold":0.24,"consistency":1.5,"color_tolerance":0.2,"search_radius":12,"window_radius":3,"refinements":2,"read_cache_frames":2,"workers":0,"accelerator":"auto"}"#,
+    ),
+    (
         "frame_interpolation",
         "Frame interpolation (source or source_path, output, target_fps, scene_cut_threshold, refinements, search_radius, window_radius, workers, accelerator, container, video_codec, audio_codec, rate_control, bitrate_kbps, max_bitrate_kbps, qp, crf, passes, keyframe_interval, bit_depth, chroma, preserve_alpha, audio_bitrate_kbps, audio_bit_depth)",
         r#"{"target_fps":"source","scene_cut_threshold":0.2,"refinements":4,"search_radius":0,"window_radius":0,"workers":0,"accelerator":"auto","container":"auto","video_codec":"auto","audio_codec":"auto","rate_control":"vbr_1pass","bitrate_kbps":0,"max_bitrate_kbps":0,"qp":18,"crf":18.0,"passes":1,"keyframe_interval":0,"bit_depth":"auto","chroma":"auto","preserve_alpha":true,"audio_bitrate_kbps":0,"audio_bit_depth":"auto"}"#,
@@ -7865,7 +7897,7 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
     ),
     (
         "conversion_profiles",
-        "Batch conversion profiles and NLE XML (list, load, save, validate, apply, export; profile, name, overrides, markers, source, output, reference). CFR, VBR 1/2-pass, CQP/CRF/CBR, intra-frame mezzanine codecs, lossless FFV1 and routed stems",
+        "Batch conversion profiles and NLE marker sidecars (list, load, save, validate, apply, export; profile, name, overrides, markers, source, output, reference, export_format, csv_delimiter, export_frame_rate). CFR, VBR 1/2-pass, CQP/CRF/CBR, intra-frame mezzanine codecs, lossless FFV1 and routed stems; markers as standard XML plus JSON manifest, JSON manifest only, streamed CSV or EDL",
         "{}",
     ),
     (
@@ -7882,6 +7914,11 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         "color_scopes",
         "Colour grading, cube look up tables and picture scopes across MP4/MOV/MKV video and PNG/JPEG/BMP/PPM pictures (measure, grade or export_lut; source, output, report, frame, timestamp_ms, timestamp_seconds, alpha, output_depth, lut, lut_edge, lut_intensity, workers, scopes, vectorscope_cells, histogram_bins, the shadow, midtone and highlight wheels, pivot, curve_points, keys)",
         r#"{"scopes":"all","vectorscope_cells":32,"histogram_bins":256,"lut_intensity":1,"workers":0}"#,
+    ),
+    (
+        "live_private_data_redaction",
+        "Private data redaction for studio preview, recording, streaming and recorded video. Configure live protection, inspect window IDs, preview a frame or export a redacted movie.",
+        r##"{"enabled":false,"emails":true,"phones":true,"cards":true,"protected_windows":[],"regions":[],"style":"solid","color":"#000000","strength":16,"padding":3,"contrast":36,"min_height":5,"tolerance":0.28,"workers":0,"bitrate_kbps":0}"##,
     ),
     (
         "motion_tracking_masks",
@@ -7930,8 +7967,13 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
     ),
     (
         "library_search",
-        "Search the local media library index (search, save, list_saved, delete_saved, index or reindex; root, directory, workers, digest, query, format, year_min, year_max, resolution, codec, audio_language, subtitle_language, genre, collection, person, artist, album_artist, album, composer, track_number, disc_number, min_bitrate_bps, max_bitrate_bps, has_chapters, has_cover_art, min_duration_seconds, max_duration_seconds, has_duplicate, refresh, fields, sort, limit, offset, saved, name)",
+        "Search the local media library index (search, save, list_saved, delete_saved, index or reindex; root, directory, workers, digest, query, format, year_min, year_max, resolution, codec, audio_language, subtitle_language, genre, collection, person, actor, director, artist, album_artist, album, composer, track_number, disc_number, min_bitrate_bps, max_bitrate_bps, has_chapters, has_cover_art, min_duration_seconds, max_duration_seconds, has_duplicate, refresh, fields, sort, limit, offset, saved, name)",
         "{}",
+    ),
+    (
+        "actor_director_tag_search",
+        "Search library media by actor and director (local catalog default with optional user-triggered online metadata search through configurable sources, streaming matches, and conflict-safe credit application that preserves user edits; search, online_search, apply_credits, edit_credits, list_edits, clear_edits, sources, index, reindex)",
+        r#"{"online":false,"role":"any","match_mode":"contains","conflict_policy":"preserve_user_edits","include_nfo":true,"write_nfo":false,"timeout_ms":15000,"workers":0}"#,
     ),
     (
         "media_metadata",
@@ -8514,6 +8556,80 @@ static STUDIO_SPECS_2: &[DescriptorSpec] = &[
         DefaultSpec::Text("auto"),
         Rule::Choice(&["auto", "gpu", "npu", "cpu"]),
         BOTH_MODES, 2,
+    ),
+    DescriptorSpec::new(
+        "keyframe_restoration.correction_strength", "Overall correction strength", ValueType::Float, Unit::Level,
+        DefaultSpec::Float(1.0), Rule::Fraction, BOTH_MODES, 2,
+    ),
+    DescriptorSpec::new(
+        "keyframe_restoration.denoise", "Median noise reduction", ValueType::Float, Unit::Level,
+        DefaultSpec::Float(0.75), Rule::Fraction, BOTH_MODES, 2,
+    ),
+    DescriptorSpec::new(
+        "keyframe_restoration.sharpen", "Detail gain", ValueType::Float, Unit::Level,
+        DefaultSpec::Float(0.15), Rule::NonNegative, BOTH_MODES, 2,
+    ),
+    DescriptorSpec::new(
+        "keyframe_restoration.brightness", "Brightness offset", ValueType::Float, Unit::Level,
+        DefaultSpec::Float(0.0), Rule::BoundedFloat { min: -1.0, max: 1.0 }, BOTH_MODES, 2,
+    ),
+    DescriptorSpec::new(
+        "keyframe_restoration.contrast", "Contrast multiplier", ValueType::Float, Unit::Level,
+        DefaultSpec::Float(1.0), Rule::NonNegative, BOTH_MODES, 2,
+    ),
+    DescriptorSpec::new(
+        "keyframe_restoration.decay", "Correction retained per frame", ValueType::Float, Unit::Level,
+        DefaultSpec::Float(1.0), Rule::Fraction, BOTH_MODES, 2,
+    ),
+    DescriptorSpec::new(
+        "keyframe_restoration.scene_cut_threshold", "Scene change threshold", ValueType::Float, Unit::Ratio,
+        DefaultSpec::Float(0.24), Rule::Fraction, BOTH_MODES, 2,
+    ),
+    DescriptorSpec::new(
+        "keyframe_restoration.consistency", "Round-trip flow tolerance in pixels", ValueType::Float, Unit::Pixels,
+        DefaultSpec::Float(1.5), Rule::NonNegative, BOTH_MODES, 2,
+    ),
+    DescriptorSpec::new(
+        "keyframe_restoration.color_tolerance", "Maximum channel change after alignment", ValueType::Float, Unit::Ratio,
+        DefaultSpec::Float(0.2), Rule::Fraction, BOTH_MODES, 2,
+    ),
+    DescriptorSpec::new(
+        "keyframe_restoration.keyframe_interval", "Automatic spacing in frames (zero for manual or shot starts)", ValueType::Int, Unit::Count,
+        DefaultSpec::Int(0), Rule::NonNegativeU64, BOTH_MODES, 2,
+    ),
+    DescriptorSpec::new(
+        "keyframe_restoration.max_distance", "Propagation distance in frames (zero for entire shot)", ValueType::Int, Unit::Count,
+        DefaultSpec::Int(0), Rule::NonNegativeU64, BOTH_MODES, 2,
+    ),
+    DescriptorSpec::new(
+        "keyframe_restoration.search_radius", "Maximum displacement in pixels", ValueType::Int, Unit::Pixels,
+        DefaultSpec::Int(12), Rule::MinInt { min: 1 }, BOTH_MODES, 2,
+    ),
+    DescriptorSpec::new(
+        "keyframe_restoration.window_radius", "Patch radius in pixels", ValueType::Int, Unit::Pixels,
+        DefaultSpec::Int(3), Rule::MinInt { min: 1 }, BOTH_MODES, 2,
+    ),
+    DescriptorSpec::new(
+        "keyframe_restoration.refinements", "Subpixel motion refinements", ValueType::Int, Unit::Count,
+        DefaultSpec::Int(2), Rule::NonNegativeU64, BOTH_MODES, 2,
+    ),
+    DescriptorSpec::new(
+        "keyframe_restoration.read_cache_frames", "Decoded picture cache in frames", ValueType::Int, Unit::Count,
+        DefaultSpec::Int(2), Rule::MinInt { min: 2 }, BOTH_MODES, 2,
+    ),
+    DescriptorSpec::new(
+        "keyframe_restoration.workers", "Restoration workers (zero for all available cores)", ValueType::Int, Unit::Count,
+        DefaultSpec::Int(0), Rule::NonNegativeU64, BOTH_MODES, 2,
+    ),
+    DescriptorSpec::new(
+        "keyframe_restoration.propagation", "Correction propagation", ValueType::Text, Unit::Choice,
+        DefaultSpec::Text("bidirectional"),
+        Rule::Choice(&["bidirectional", "forward", "backward", "none"]), BOTH_MODES, 2,
+    ),
+    DescriptorSpec::new(
+        "keyframe_restoration.accelerator", "Compute route for keyframe restoration", ValueType::Text, Unit::Choice,
+        DefaultSpec::Text("auto"),
+        Rule::Choice(&["auto", "gpu", "npu", "cpu"]), BOTH_MODES, 2,
     ),
     DescriptorSpec::new(
         "frame_interpolation.target_fps", "Target constant frame rate (source rate when empty)", ValueType::Text, Unit::FramesPerSecond,
@@ -15253,6 +15369,90 @@ static STUDIO_SPECS_19: &[DescriptorSpec] = &[
         3,
     ),
     DescriptorSpec::new(
+        "library.credits.online_enabled",
+        "Default online metadata lookup for actor and director searches (off keeps local catalog default)",
+        ValueType::Bool,
+        Unit::None,
+        DefaultSpec::Bool(false),
+        Rule::Boolean,
+        BOTH_MODES,
+        3,
+    ),
+    DescriptorSpec::new(
+        "library.credits.metadata_source",
+        "Default configured metadata source name or URL template for online actor and director search",
+        ValueType::Text,
+        Unit::None,
+        DefaultSpec::Text(""),
+        Rule::Text,
+        BOTH_MODES,
+        3,
+    ),
+    DescriptorSpec::new(
+        "library.credits.sources_json",
+        "Configured online metadata sources for actor and director search (JSON array or map)",
+        ValueType::Text,
+        Unit::None,
+        DefaultSpec::Text(""),
+        Rule::MetadataSourcesJson,
+        BOTH_MODES,
+        3,
+    ),
+    DescriptorSpec::new(
+        "library.credits.timeout_ms",
+        "Network timeout in milliseconds for optional online actor and director metadata search",
+        ValueType::Int,
+        Unit::Milliseconds,
+        DefaultSpec::Int(15000),
+        Rule::Positive,
+        BOTH_MODES,
+        3,
+    ),
+    DescriptorSpec::new(
+        "library.credits.conflict_policy",
+        "Conflict policy when applying online credits to an item with existing user edits",
+        ValueType::Text,
+        Unit::Choice,
+        DefaultSpec::Text("preserve_user_edits"),
+        Rule::Choice(&[
+            "preserve_user_edits",
+            "merge_missing",
+            "overwrite_confirmed",
+        ]),
+        BOTH_MODES,
+        3,
+    ),
+    DescriptorSpec::new(
+        "library.credits.workers",
+        "Parallel workers for actor and director tag indexing and search (zero for automatic)",
+        ValueType::Int,
+        Unit::Count,
+        DefaultSpec::Int(0),
+        Rule::NonNegative,
+        BOTH_MODES,
+        3,
+    ),
+    DescriptorSpec::new(
+        "library.credits.include_nfo",
+        "Include sibling NFO actor and director credits when indexing local library items",
+        ValueType::Bool,
+        Unit::None,
+        DefaultSpec::Bool(true),
+        Rule::Boolean,
+        BOTH_MODES,
+        3,
+    ),
+    DescriptorSpec::new(
+        "library.credits.write_nfo",
+        "Write applied actor and director credits to sibling NFO sidecars",
+        ValueType::Bool,
+        Unit::None,
+        DefaultSpec::Bool(false),
+        Rule::Boolean,
+        BOTH_MODES,
+        3,
+    ),
+    DescriptorSpec::new(
         "web_page.transparent",
         "Draw the web page source over a transparent background",
         ValueType::Bool,
@@ -15674,6 +15874,8 @@ pub fn setting_category(key: &str) -> &'static str {
         || key == "time_remap"
         || key.starts_with("time_remap.")
         || key == "frame_interpolation"
+        || key == "keyframe_restoration"
+        || key.starts_with("keyframe_restoration.")
         || key.starts_with("frame_interpolation.")
         || key == "generation_loss_detection"
         || key.starts_with("generation_loss_detection.")
@@ -15732,6 +15934,8 @@ pub fn setting_category(key: &str) -> &'static str {
         || key == "dvd_remote"
         || key == "watch_state"
         || key == "media_version_grouping"
+        || key == "actor_director_tag_search"
+        || key.starts_with("library.credits.")
         || key == "library_playlists"
         || key.starts_with("library_playlists.")
         || key.starts_with("watch_state.")

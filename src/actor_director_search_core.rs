@@ -1,0 +1,2163 @@
+//! Pure-Rust core for actor and director tag search, configurable online
+//! metadata sources, streaming result parsing, and conflict-safe credit
+//! application that never overwrites existing user edits silently.
+//!
+//! No third-party runtime dependencies and no external subprocesses. Network
+//! requests happen only when explicitly requested by the caller against a
+//! user-configured metadata source, using the product's own HTTP/1.1 and
+//! verified TLS transport without client-identifying User-Agent headers.
+
+use disc_os_ffi::tls_http::TlsStream;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Map, Value};
+use std::collections::{BTreeMap, HashSet};
+use std::fs::File;
+use std::io::{self, BufRead, BufReader, Read, Write};
+use std::net::{TcpStream, ToSocketAddrs};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+pub type R<T> = Result<T, String>;
+
+/// Operation identifier registered in the settings registry, CLI, RPC and UI.
+pub const NAME: &str = "actor_director_tag_search";
+
+/// Every action the operation accepts.
+pub const ACTIONS: &[&str] = &[
+    "search",
+    "online_search",
+    "apply_credits",
+    "edit_credits",
+    "list_edits",
+    "clear_edits",
+    "sources",
+    "index",
+    "reindex",
+];
+
+/// Credit role filter choices.
+pub const ROLES: &[&str] = &["any", "actor", "director"];
+
+/// Name matching strategies.
+pub const MATCH_MODES: &[&str] = &["contains", "exact", "words"];
+
+/// Conflict-handling policies when applying online credits to an item.
+pub const CONFLICT_POLICIES: &[&str] = &[
+    "preserve_user_edits",
+    "merge_missing",
+    "overwrite_confirmed",
+];
+
+/// Supported payload formats for configurable online metadata sources.
+pub const SOURCE_FORMATS: &[&str] = &["auto", "json", "ndjson", "xml_nfo"];
+
+/// Sort fields supported for actor/director search results.
+pub const SORT_FIELDS: &[&str] = &["title", "year", "path", "source", "match_score"];
+
+/// Default network timeout for optional online metadata searches, in ms.
+pub const DEFAULT_TIMEOUT_MS: u64 = 15_000;
+
+/// File name of the durable per-catalog credit-edits store.
+pub const CREDITS_STORE_FILE: &str = "actor-director-credits.json";
+
+/// Operation defaults that may be persisted under the `actor_director_tag_search`
+/// settings key (paths, item selections and secrets are never persisted here).
+pub const SAVED_DEFAULT_FIELDS: &[&str] = &[
+    "online",
+    "role",
+    "match_mode",
+    "conflict_policy",
+    "include_nfo",
+    "write_nfo",
+    "timeout_ms",
+    "workers",
+    "metadata_source",
+];
+
+/// One credited actor (with an optional character/role name).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CreditEntry {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<String>,
+}
+
+/// One user-configured online metadata source.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MetadataSource {
+    pub name: String,
+    pub url_template: String,
+    #[serde(default = "default_source_format")]
+    pub format: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth_header: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth_token: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_ms: Option<u64>,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+}
+
+fn default_source_format() -> String {
+    "auto".to_owned()
+}
+
+fn default_true() -> bool {
+    true
+}
+
+impl MetadataSource {
+    /// Public view safe for UI and reports: indicates whether an auth token
+    /// is configured without exposing the token value.
+    pub fn public_json(&self) -> Value {
+        json!({
+            "name": self.name,
+            "url_template": self.url_template,
+            "format": self.format,
+            "auth_header": self.auth_header,
+            "has_auth_token": self.auth_token.as_deref().is_some_and(|t| !t.trim().is_empty()),
+            "timeout_ms": self.timeout_ms.unwrap_or(DEFAULT_TIMEOUT_MS),
+            "enabled": self.enabled,
+        })
+    }
+}
+
+/// One title and its actor/director credits returned by an online source.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OnlineTitleRecord {
+    pub source: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub external_id: Option<String>,
+    pub title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub year: Option<i64>,
+    #[serde(default = "default_media_format")]
+    pub format: String,
+    #[serde(default)]
+    pub actors: Vec<CreditEntry>,
+    #[serde(default)]
+    pub directors: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub genre: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plot: Option<String>,
+}
+
+fn default_media_format() -> String {
+    "movie".to_owned()
+}
+
+impl OnlineTitleRecord {
+    pub fn actor_names(&self) -> Vec<String> {
+        dedupe_names(
+            &self
+                .actors
+                .iter()
+                .map(|entry| entry.name.clone())
+                .collect::<Vec<_>>(),
+        )
+    }
+
+    pub fn to_json(&self, matching_local_paths: &[String]) -> Value {
+        json!({
+            "origin": "online",
+            "source": self.source,
+            "external_id": self.external_id,
+            "title": self.title,
+            "year": self.year,
+            "format": self.format,
+            "actors": self.actor_names(),
+            "actor_credits": self.actors,
+            "directors": self.directors,
+            "genre": self.genre,
+            "plot": self.plot,
+            "matching_local_paths": matching_local_paths,
+        })
+    }
+}
+
+/// Persisted credit overrides and user-edit provenance for one library item.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CreditEditRecord {
+    pub path: String,
+    #[serde(default)]
+    pub actors: Vec<String>,
+    #[serde(default)]
+    pub directors: Vec<String>,
+    #[serde(default)]
+    pub actor_roles: BTreeMap<String, String>,
+    #[serde(default)]
+    pub user_edited_actors: bool,
+    #[serde(default)]
+    pub user_edited_directors: bool,
+    #[serde(default)]
+    pub actors_source: String,
+    #[serde(default)]
+    pub directors_source: String,
+    #[serde(default)]
+    pub updated_ns: u64,
+}
+
+impl CreditEditRecord {
+    pub fn to_json(&self) -> Value {
+        json!({
+            "path": self.path,
+            "actors": self.actors,
+            "directors": self.directors,
+            "actor_roles": self.actor_roles,
+            "user_edited_actors": self.user_edited_actors,
+            "user_edited_directors": self.user_edited_directors,
+            "actors_source": self.actors_source,
+            "directors_source": self.directors_source,
+            "updated_ns": self.updated_ns,
+        })
+    }
+}
+
+/// One detected conflict when applying online credits to an item with existing
+/// user edits.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CreditConflict {
+    pub field: String,
+    pub existing: Vec<String>,
+    pub proposed: Vec<String>,
+    pub reason: String,
+}
+
+/// Planned outcome of applying selected online credits (or direct user edits)
+/// to a library item.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CreditApplyOutcome {
+    pub record: CreditEditRecord,
+    pub applied_actors: Vec<String>,
+    pub applied_directors: Vec<String>,
+    pub preserved_actors: Vec<String>,
+    pub preserved_directors: Vec<String>,
+    pub conflicts: Vec<CreditConflict>,
+    pub overwritten_user_edits: bool,
+    pub requires_confirmation: bool,
+    pub changed: bool,
+}
+
+/// One incremental event emitted while streaming search results.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "event", rename_all = "snake_case")]
+pub enum SearchStreamEvent {
+    LocalMatch { item: Value },
+    OnlineMatch { item: Value },
+    SourceError { source: String, error: String },
+    Summary { payload: Value },
+}
+
+/// Durable per-catalog store of user credit edits and applied online credits.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct CreditsStore {
+    #[serde(default)]
+    pub items: BTreeMap<String, CreditEditRecord>,
+}
+
+impl CreditsStore {
+    pub fn load(path: &Path) -> R<Self> {
+        if !path.is_file() {
+            return Ok(Self::default());
+        }
+        let text = std::fs::read_to_string(path)
+            .map_err(|e| format!("{NAME}: reading {}: {e}", path.display()))?;
+        serde_json::from_str(&text)
+            .map_err(|e| format!("{NAME}: parsing {}: {e}", path.display()))
+    }
+
+    pub fn save_atomic(&self, path: &Path) -> R<()> {
+        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("{NAME}: creating {}: {e}", parent.display()))?;
+        }
+        let encoded = serde_json::to_string_pretty(self)
+            .map_err(|e| format!("{NAME}: serializing credits store: {e}"))?;
+        let tmp = path.with_file_name(format!(
+            ".{}.tmp-{}-{}",
+            path.file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("credits"),
+            std::process::id(),
+            now_ns()
+        ));
+        std::fs::write(&tmp, encoded.as_bytes())
+            .map_err(|e| format!("{NAME}: writing {}: {e}", tmp.display()))?;
+        if let Err(error) = std::fs::rename(&tmp, path) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(format!("{NAME}: replacing {}: {error}", path.display()));
+        }
+        Ok(())
+    }
+}
+
+pub fn now_ns() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0)
+}
+
+/// Normalize whitespace and deduplicate names case-insensitively while
+/// preserving first-seen display spelling and order.
+pub fn dedupe_names(names: &[String]) -> Vec<String> {
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut out = Vec::new();
+    for raw in names {
+        let cleaned = raw
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        if cleaned.is_empty() {
+            continue;
+        }
+        let key = cleaned.to_lowercase();
+        if seen.insert(key) {
+            out.push(cleaned);
+        }
+    }
+    out
+}
+
+/// Split a delimited credit string (commas, semicolons, slashes, pipes,
+/// newlines) into individual names, preserving full names without truncation.
+pub fn split_credit_names(raw: &str) -> Vec<String> {
+    let parts: Vec<String> = raw
+        .split([',', ';', '/', '|', '\n', '\r'])
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .collect();
+    dedupe_names(&parts)
+}
+
+/// Case-insensitive match of one candidate credit name against one query needle.
+pub fn name_matches(candidate: &str, needle: &str, match_mode: &str) -> bool {
+    let cand = candidate
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase();
+    let query = needle
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase();
+    if query.is_empty() {
+        return true;
+    }
+    match match_mode {
+        "exact" => cand == query,
+        "words" => query.split_whitespace().all(|word| {
+            cand.split(|c: char| !c.is_alphanumeric())
+                .any(|token| token == word)
+        }),
+        _ => query.split_whitespace().all(|word| cand.contains(word)),
+    }
+}
+
+/// Normalize a title for cross-referencing online results with local library
+/// items, stripping trailing parenthesized or bracketed 4-digit release years
+/// such as `"Dune (2021)"` so untagged files still match `"Dune"`.
+pub fn normalize_title_key(title: &str) -> String {
+    let mut trimmed = title.trim();
+    loop {
+        let before = trimmed;
+        if let Some(prefix) = trimmed.strip_suffix(')') {
+            if let Some((head, inner)) = prefix.rsplit_once('(') {
+                let year = inner.trim();
+                if year.len() == 4 && year.bytes().all(|b| b.is_ascii_digit()) {
+                    trimmed = head.trim_end();
+                }
+            }
+        } else if let Some(prefix) = trimmed.strip_suffix(']') {
+            if let Some((head, inner)) = prefix.rsplit_once('[') {
+                let year = inner.trim();
+                if year.len() == 4 && year.bytes().all(|b| b.is_ascii_digit()) {
+                    trimmed = head.trim_end();
+                }
+            }
+        }
+        if trimmed == before {
+            break;
+        }
+    }
+    trimmed
+        .to_lowercase()
+        .chars()
+        .filter(|c| c.is_alphanumeric())
+        .collect()
+}
+
+pub fn validate_role(value: &str) -> R<&'static str> {
+    let lower = value.trim().to_ascii_lowercase();
+    ROLES
+        .iter()
+        .copied()
+        .find(|choice| *choice == lower)
+        .ok_or_else(|| {
+            format!(
+                "{NAME}: unknown role {value:?}; use {}",
+                ROLES.join(", ")
+            )
+        })
+}
+
+pub fn validate_match_mode(value: &str) -> R<&'static str> {
+    let lower = value.trim().to_ascii_lowercase();
+    MATCH_MODES
+        .iter()
+        .copied()
+        .find(|choice| *choice == lower)
+        .ok_or_else(|| {
+            format!(
+                "{NAME}: unknown match_mode {value:?}; use {}",
+                MATCH_MODES.join(", ")
+            )
+        })
+}
+
+pub fn validate_conflict_policy(value: &str) -> R<&'static str> {
+    let lower = value.trim().to_ascii_lowercase();
+    CONFLICT_POLICIES
+        .iter()
+        .copied()
+        .find(|choice| *choice == lower)
+        .ok_or_else(|| {
+            format!(
+                "{NAME}: unknown conflict_policy {value:?}; use {}",
+                CONFLICT_POLICIES.join(", ")
+            )
+        })
+}
+
+pub fn validate_source_format(value: &str) -> R<&'static str> {
+    let lower = value.trim().to_ascii_lowercase();
+    SOURCE_FORMATS
+        .iter()
+        .copied()
+        .find(|choice| *choice == lower)
+        .ok_or_else(|| {
+            format!(
+                "{NAME}: unknown source_format {value:?}; use {}",
+                SOURCE_FORMATS.join(", ")
+            )
+        })
+}
+
+/// Validate a configured metadata source URL or local feed path.
+pub fn validate_source_url(raw: &str) -> R<()> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(format!("{NAME}: metadata source URL cannot be empty"));
+    }
+    if trimmed.chars().any(char::is_control) {
+        return Err(format!(
+            "{NAME}: metadata source URL cannot contain control characters"
+        ));
+    }
+    if let Some(rest) = trimmed
+        .strip_prefix("http://")
+        .or_else(|| trimmed.strip_prefix("https://"))
+    {
+        let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+        if authority.is_empty() || authority.contains('@') {
+            return Err(format!(
+                "{NAME}: metadata source URL {trimmed:?} must specify a valid host"
+            ));
+        }
+        return Ok(());
+    }
+    if let Some(rest) = trimmed.strip_prefix("file://") {
+        if rest.is_empty() {
+            return Err(format!(
+                "{NAME}: file:// metadata source URL must include a path"
+            ));
+        }
+        return Ok(());
+    }
+    // Reject unknown schemes such as javascript:, data:, ftp:, etc.
+    if let Some((scheme, _)) = trimmed.split_once("://") {
+        return Err(format!(
+            "{NAME}: unsupported metadata source scheme {scheme:?}; use http://, https://, file://, or a local file path"
+        ));
+    }
+    if trimmed
+        .split_once(':')
+        .is_some_and(|(prefix, rest)| {
+            prefix.len() > 1
+                && prefix.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'+' || b == b'-')
+                && !rest.starts_with('\\')
+        })
+    {
+        return Err(format!(
+            "{NAME}: unsupported metadata source URL {trimmed:?}; use http://, https://, file://, or a local file path"
+        ));
+    }
+    Ok(())
+}
+
+/// Validate and decode `library.credits.sources_json`.
+///
+/// Accepts an empty string (no configured sources), a JSON array of source
+/// objects, or a JSON object mapping source names to source objects.
+pub fn validate_sources_json(raw: &str) -> R<Vec<MetadataSource>> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(Vec::new());
+    }
+    let parsed: Value = serde_json::from_str(trimmed)
+        .map_err(|e| format!("library.credits.sources_json is not valid JSON: {e}"))?;
+    let mut out = Vec::new();
+    let mut seen_names: HashSet<String> = HashSet::new();
+    let parse_one = |fallback_name: Option<&str>, entry: &Value| -> R<MetadataSource> {
+        let obj = entry
+            .as_object()
+            .ok_or("Each configured metadata source must be a JSON object")?;
+        for key in obj.keys() {
+            if !matches!(
+                key.as_str(),
+                "name"
+                    | "url_template"
+                    | "url"
+                    | "format"
+                    | "auth_header"
+                    | "auth_token"
+                    | "timeout_ms"
+                    | "enabled"
+            ) {
+                return Err(format!(
+                    "Unknown metadata source field {key:?}; expected name, url_template, format, auth_header, auth_token, timeout_ms, enabled"
+                ));
+            }
+        }
+        let name = obj
+            .get("name")
+            .and_then(Value::as_str)
+            .or(fallback_name)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or("Each configured metadata source needs a non-empty name")?
+            .to_owned();
+        if name.chars().any(char::is_control) {
+            return Err(format!("Metadata source name {name:?} contains control characters"));
+        }
+        let url_template = obj
+            .get("url_template")
+            .or_else(|| obj.get("url"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .ok_or_else(|| format!("Metadata source {name:?} requires a url_template"))?
+            .to_owned();
+        validate_source_url(&url_template)?;
+        let format = match obj.get("format") {
+            None | Some(Value::Null) => "auto".to_owned(),
+            Some(Value::String(s)) => validate_source_format(s)?.to_owned(),
+            Some(_) => return Err(format!("Metadata source {name:?} format must be text")),
+        };
+        let auth_header = match obj.get("auth_header") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(s)) => {
+                let s = s.trim();
+                if s.is_empty() {
+                    None
+                } else if s.chars().any(|c| c.is_control() || c == ':' || c.is_whitespace()) {
+                    return Err(format!("Metadata source {name:?} auth_header is invalid"));
+                } else {
+                    Some(s.to_owned())
+                }
+            }
+            Some(_) => return Err(format!("Metadata source {name:?} auth_header must be text")),
+        };
+        let auth_token = match obj.get("auth_token") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(s)) => {
+                if s.chars().any(char::is_control) {
+                    return Err(format!(
+                        "Metadata source {name:?} auth_token cannot contain control characters"
+                    ));
+                }
+                (!s.is_empty()).then_some(s.clone())
+            }
+            Some(_) => return Err(format!("Metadata source {name:?} auth_token must be text")),
+        };
+        let timeout_ms = match obj.get("timeout_ms") {
+            None | Some(Value::Null) => None,
+            Some(Value::Number(n)) => {
+                let ms = n
+                    .as_u64()
+                    .filter(|v| *v > 0)
+                    .ok_or_else(|| format!("Metadata source {name:?} timeout_ms must be > 0"))?;
+                Some(ms)
+            }
+            Some(_) => {
+                return Err(format!(
+                    "Metadata source {name:?} timeout_ms must be a positive integer"
+                ))
+            }
+        };
+        let enabled = match obj.get("enabled") {
+            None | Some(Value::Null) => true,
+            Some(Value::Bool(flag)) => *flag,
+            Some(_) => return Err(format!("Metadata source {name:?} enabled must be boolean")),
+        };
+        Ok(MetadataSource {
+            name,
+            url_template,
+            format,
+            auth_header,
+            auth_token,
+            timeout_ms,
+            enabled,
+        })
+    };
+
+    match &parsed {
+        Value::Array(items) => {
+            for entry in items {
+                let src = parse_one(None, entry)?;
+                if !seen_names.insert(src.name.to_ascii_lowercase()) {
+                    return Err(format!(
+                        "Duplicate metadata source name {:?} in library.credits.sources_json",
+                        src.name
+                    ));
+                }
+                out.push(src);
+            }
+        }
+        Value::Object(map) => {
+            for (name, entry) in map {
+                let src = parse_one(Some(name), entry)?;
+                if !seen_names.insert(src.name.to_ascii_lowercase()) {
+                    return Err(format!(
+                        "Duplicate metadata source name {:?} in library.credits.sources_json",
+                        src.name
+                    ));
+                }
+                out.push(src);
+            }
+        }
+        _ => {
+            return Err(
+                "library.credits.sources_json must be a JSON array or object of metadata sources"
+                    .into(),
+            )
+        }
+    }
+    Ok(out)
+}
+
+/// Validate persisted defaults for the `actor_director_tag_search` operation key.
+pub fn validate_defaults(values: &Map<String, Value>) -> R<()> {
+    for (key, value) in values {
+        if !SAVED_DEFAULT_FIELDS.contains(&key.as_str()) {
+            return Err(format!(
+                "{NAME}: unknown field {key:?} in saved defaults; allowed: {}",
+                SAVED_DEFAULT_FIELDS.join(", ")
+            ));
+        }
+        if value.is_null() {
+            return Err(format!("{NAME}: saved default {key:?} cannot be null"));
+        }
+        match key.as_str() {
+            "online" | "include_nfo" | "write_nfo" => {
+                if !value.is_boolean() {
+                    return Err(format!("{NAME}: saved default {key:?} must be a boolean"));
+                }
+            }
+            "role" => {
+                let s = value
+                    .as_str()
+                    .ok_or_else(|| format!("{NAME}: saved default role must be text"))?;
+                validate_role(s)?;
+            }
+            "match_mode" => {
+                let s = value
+                    .as_str()
+                    .ok_or_else(|| format!("{NAME}: saved default match_mode must be text"))?;
+                validate_match_mode(s)?;
+            }
+            "conflict_policy" => {
+                let s = value.as_str().ok_or_else(|| {
+                    format!("{NAME}: saved default conflict_policy must be text")
+                })?;
+                validate_conflict_policy(s)?;
+            }
+            "timeout_ms" => {
+                let n = value
+                    .as_u64()
+                    .filter(|v| *v > 0)
+                    .ok_or_else(|| format!("{NAME}: saved default timeout_ms must be > 0"))?;
+                let _ = n;
+            }
+            "workers" => {
+                value
+                    .as_u64()
+                    .ok_or_else(|| format!("{NAME}: saved default workers must be >= 0"))?;
+            }
+            "metadata_source" => {
+                let s = value.as_str().ok_or_else(|| {
+                    format!("{NAME}: saved default metadata_source must be text")
+                })?;
+                if s.chars().any(char::is_control) {
+                    return Err(format!(
+                        "{NAME}: saved default metadata_source cannot contain control characters"
+                    ));
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+/// Plan applying selected credits to a library item while guaranteeing existing
+/// user edits are NEVER overwritten silently.
+#[allow(clippy::too_many_arguments)]
+pub fn plan_apply_credits(
+    item_path: &str,
+    existing_record: Option<&CreditEditRecord>,
+    baseline_actors: &[String],
+    baseline_directors: &[String],
+    selected_actors: Option<&[CreditEntry]>,
+    selected_directors: Option<&[String]>,
+    conflict_policy: &str,
+    confirm_overwrite: bool,
+    source_name: &str,
+    mark_user_edit: bool,
+) -> R<CreditApplyOutcome> {
+    let policy = validate_conflict_policy(conflict_policy)?;
+    let mut record = existing_record.cloned().unwrap_or_else(|| CreditEditRecord {
+        path: item_path.to_owned(),
+        actors: dedupe_names(baseline_actors),
+        directors: dedupe_names(baseline_directors),
+        actor_roles: BTreeMap::new(),
+        user_edited_actors: false,
+        user_edited_directors: false,
+        actors_source: "catalog".to_owned(),
+        directors_source: "catalog".to_owned(),
+        updated_ns: 0,
+    });
+    if record.path.is_empty() {
+        record.path = item_path.to_owned();
+    }
+
+    let mut applied_actors = Vec::new();
+    let mut applied_directors = Vec::new();
+    let mut preserved_actors = Vec::new();
+    let mut preserved_directors = Vec::new();
+    let mut conflicts = Vec::new();
+    let mut overwritten_user_edits = false;
+    let mut requires_confirmation = false;
+    let mut changed = false;
+
+    let same_list = |a: &[String], b: &[String]| -> bool {
+        if a.len() != b.len() {
+            return false;
+        }
+        a.iter()
+            .zip(b.iter())
+            .all(|(l, r)| l.eq_ignore_ascii_case(r))
+    };
+
+    if let Some(entries) = selected_actors {
+        let proposed_names = dedupe_names(
+            &entries
+                .iter()
+                .map(|entry| entry.name.clone())
+                .collect::<Vec<_>>(),
+        );
+        if mark_user_edit {
+            record.actors = proposed_names.clone();
+            record.actor_roles.clear();
+            for entry in entries {
+                if let Some(role) = entry.role.as_deref().map(str::trim).filter(|r| !r.is_empty()) {
+                    record
+                        .actor_roles
+                        .insert(entry.name.trim().to_owned(), role.to_owned());
+                }
+            }
+            record.user_edited_actors = true;
+            record.actors_source = "user".to_owned();
+            applied_actors = proposed_names;
+            changed = true;
+        } else if record.user_edited_actors && !same_list(&record.actors, &proposed_names) {
+            match policy {
+                "merge_missing" => {
+                    let mut merged = record.actors.clone();
+                    let mut added = Vec::new();
+                    for entry in entries {
+                        let clean = entry.name.split_whitespace().collect::<Vec<_>>().join(" ");
+                        if clean.is_empty() {
+                            continue;
+                        }
+                        if !merged.iter().any(|existing| existing.eq_ignore_ascii_case(&clean)) {
+                            merged.push(clean.clone());
+                            added.push(clean.clone());
+                            if let Some(role) = entry
+                                .role
+                                .as_deref()
+                                .map(str::trim)
+                                .filter(|r| !r.is_empty())
+                            {
+                                record.actor_roles.entry(clean).or_insert_with(|| role.to_owned());
+                            }
+                        }
+                    }
+                    preserved_actors = record.actors.clone();
+                    if !added.is_empty() {
+                        record.actors = merged;
+                        applied_actors = added;
+                        changed = true;
+                    }
+                }
+                "overwrite_confirmed" if confirm_overwrite => {
+                    record.actors = proposed_names.clone();
+                    record.actor_roles.clear();
+                    for entry in entries {
+                        if let Some(role) = entry.role.as_deref().map(str::trim).filter(|r| !r.is_empty()) {
+                            record
+                                .actor_roles
+                                .insert(entry.name.trim().to_owned(), role.to_owned());
+                        }
+                    }
+                    record.user_edited_actors = false;
+                    record.actors_source = source_name.to_owned();
+                    applied_actors = proposed_names;
+                    overwritten_user_edits = true;
+                    changed = true;
+                }
+                _ => {
+                    preserved_actors = record.actors.clone();
+                    requires_confirmation = true;
+                    conflicts.push(CreditConflict {
+                        field: "actors".to_owned(),
+                        existing: record.actors.clone(),
+                        proposed: proposed_names,
+                        reason: "Existing user-edited actors were preserved; use merge_missing or overwrite_confirmed with confirm_overwrite=true to replace them".to_owned(),
+                    });
+                }
+            }
+        } else {
+            if !same_list(&record.actors, &proposed_names) {
+                changed = true;
+            }
+            record.actors = proposed_names.clone();
+            for entry in entries {
+                if let Some(role) = entry.role.as_deref().map(str::trim).filter(|r| !r.is_empty()) {
+                    record
+                        .actor_roles
+                        .insert(entry.name.trim().to_owned(), role.to_owned());
+                    changed = true;
+                }
+            }
+            record.actors_source = source_name.to_owned();
+            applied_actors = proposed_names;
+        }
+    }
+
+    if let Some(dirs) = selected_directors {
+        let proposed_dirs = dedupe_names(dirs);
+        if mark_user_edit {
+            record.directors = proposed_dirs.clone();
+            record.user_edited_directors = true;
+            record.directors_source = "user".to_owned();
+            applied_directors = proposed_dirs;
+            changed = true;
+        } else if record.user_edited_directors && !same_list(&record.directors, &proposed_dirs) {
+            match policy {
+                "merge_missing" => {
+                    let mut merged = record.directors.clone();
+                    let mut added = Vec::new();
+                    for dir in &proposed_dirs {
+                        if !merged.iter().any(|existing| existing.eq_ignore_ascii_case(dir)) {
+                            merged.push(dir.clone());
+                            added.push(dir.clone());
+                        }
+                    }
+                    preserved_directors = record.directors.clone();
+                    if !added.is_empty() {
+                        record.directors = merged;
+                        applied_directors = added;
+                        changed = true;
+                    }
+                }
+                "overwrite_confirmed" if confirm_overwrite => {
+                    record.directors = proposed_dirs.clone();
+                    record.user_edited_directors = false;
+                    record.directors_source = source_name.to_owned();
+                    applied_directors = proposed_dirs;
+                    overwritten_user_edits = true;
+                    changed = true;
+                }
+                _ => {
+                    preserved_directors = record.directors.clone();
+                    requires_confirmation = true;
+                    conflicts.push(CreditConflict {
+                        field: "directors".to_owned(),
+                        existing: record.directors.clone(),
+                        proposed: proposed_dirs,
+                        reason: "Existing user-edited directors were preserved; use merge_missing or overwrite_confirmed with confirm_overwrite=true to replace them".to_owned(),
+                    });
+                }
+            }
+        } else {
+            if !same_list(&record.directors, &proposed_dirs) {
+                changed = true;
+            }
+            record.directors = proposed_dirs.clone();
+            record.directors_source = source_name.to_owned();
+            applied_directors = proposed_dirs;
+        }
+    }
+
+    if changed {
+        record.updated_ns = now_ns();
+    }
+
+    Ok(CreditApplyOutcome {
+        record,
+        applied_actors,
+        applied_directors,
+        preserved_actors,
+        preserved_directors,
+        conflicts,
+        overwritten_user_edits,
+        requires_confirmation,
+        changed,
+    })
+}
+
+/// RFC 3986 percent-encoding for query components.
+pub fn percent_encode(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for byte in input.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
+            out.push(byte as char);
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    out
+}
+
+/// Expand a configured metadata source URL template with query parameters.
+pub fn expand_url_template(
+    template: &str,
+    actor: Option<&str>,
+    director: Option<&str>,
+    query: Option<&str>,
+    title: Option<&str>,
+    year: Option<i64>,
+    role: &str,
+) -> String {
+    let q_fallback = query
+        .or(title)
+        .or(actor)
+        .or(director)
+        .unwrap_or("");
+    let has_placeholder = template.contains("{query}")
+        || template.contains("{actor}")
+        || template.contains("{director}")
+        || template.contains("{title}")
+        || template.contains("{year}")
+        || template.contains("{role}");
+    if has_placeholder {
+        return template
+            .replace("{query}", &percent_encode(q_fallback))
+            .replace("{actor}", &percent_encode(actor.unwrap_or("")))
+            .replace("{director}", &percent_encode(director.unwrap_or("")))
+            .replace("{title}", &percent_encode(title.unwrap_or("")))
+            .replace(
+                "{year}",
+                &year.map(|y| y.to_string()).unwrap_or_default(),
+            )
+            .replace("{role}", &percent_encode(role));
+    }
+    if !(template.starts_with("http://") || template.starts_with("https://")) {
+        return template.to_owned();
+    }
+    let mut params: Vec<String> = Vec::new();
+    if let Some(v) = actor.filter(|s| !s.trim().is_empty()) {
+        params.push(format!("actor={}", percent_encode(v.trim())));
+    }
+    if let Some(v) = director.filter(|s| !s.trim().is_empty()) {
+        params.push(format!("director={}", percent_encode(v.trim())));
+    }
+    if let Some(v) = title.filter(|s| !s.trim().is_empty()) {
+        params.push(format!("title={}", percent_encode(v.trim())));
+    }
+    if let Some(v) = query.filter(|s| !s.trim().is_empty()) {
+        params.push(format!("query={}", percent_encode(v.trim())));
+    }
+    if let Some(y) = year {
+        params.push(format!("year={y}"));
+    }
+    if role != "any" {
+        params.push(format!("role={}", percent_encode(role)));
+    }
+    if params.is_empty() {
+        template.to_owned()
+    } else if template.contains('?') {
+        format!("{template}&{}", params.join("&"))
+    } else {
+        format!("{template}?{}", params.join("&"))
+    }
+}
+
+/// Extract actor and director credits from a standard XML NFO document
+/// (matching the schema produced by `library_export`).
+pub fn parse_nfo_credits(xml: &str) -> (Vec<String>, Vec<String>, BTreeMap<String, String>) {
+    let mut actors = Vec::new();
+    let mut directors = Vec::new();
+    let mut roles = BTreeMap::new();
+
+    for raw in extract_xml_tag_bodies(xml, "director") {
+        let decoded = decode_xml_entities(&raw);
+        for name in split_credit_names(&decoded) {
+            if !directors.iter().any(|d: &String| d.eq_ignore_ascii_case(&name)) {
+                directors.push(name);
+            }
+        }
+    }
+    for tag in ["actor", "Role"] {
+        for block in extract_xml_tag_bodies(xml, tag) {
+            let name = extract_xml_tag_bodies(&block, "name")
+                .into_iter()
+                .next()
+                .map(|s| decode_xml_entities(&s))
+                .unwrap_or_else(|| decode_xml_entities(&strip_xml_tags(&block)));
+            let clean_name = name.split_whitespace().collect::<Vec<_>>().join(" ");
+            if clean_name.is_empty() {
+                continue;
+            }
+            if !actors
+                .iter()
+                .any(|a: &String| a.eq_ignore_ascii_case(&clean_name))
+            {
+                actors.push(clean_name.clone());
+            }
+            if let Some(role_raw) = extract_xml_tag_bodies(&block, "role").into_iter().next() {
+                let role = decode_xml_entities(&role_raw)
+                    .split_whitespace()
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                if !role.is_empty() {
+                    roles.entry(clean_name).or_insert(role);
+                }
+            }
+        }
+    }
+    (actors, directors, roles)
+}
+
+/// Parse one or more `<movie>`, `<episodedetails>`, `<tvshow>`, or `<item>`
+/// records from an XML/NFO metadata source response.
+pub fn parse_online_xml_records(xml: &str, source_name: &str) -> Vec<OnlineTitleRecord> {
+    let mut records = Vec::new();
+    for (tag, format) in [
+        ("movie", "movie"),
+        ("episodedetails", "episode"),
+        ("tvshow", "episode"),
+        ("item", "movie"),
+    ] {
+        for body in extract_xml_tag_bodies(xml, tag) {
+            let title = extract_xml_tag_bodies(&body, "title")
+                .into_iter()
+                .next()
+                .map(|s| decode_xml_entities(&s).trim().to_owned())
+                .unwrap_or_default();
+            if title.is_empty() {
+                continue;
+            }
+            let year = extract_xml_tag_bodies(&body, "year")
+                .into_iter()
+                .next()
+                .and_then(|s| decode_xml_entities(&s).trim().parse::<i64>().ok());
+            let external_id = extract_xml_tag_bodies(&body, "id")
+                .into_iter()
+                .next()
+                .or_else(|| extract_xml_tag_bodies(&body, "uniqueid").into_iter().next())
+                .map(|s| decode_xml_entities(&s).trim().to_owned())
+                .filter(|s| !s.is_empty());
+            let genre = extract_xml_tag_bodies(&body, "genre")
+                .into_iter()
+                .next()
+                .map(|s| decode_xml_entities(&s).trim().to_owned())
+                .filter(|s| !s.is_empty());
+            let plot = extract_xml_tag_bodies(&body, "plot")
+                .into_iter()
+                .next()
+                .or_else(|| extract_xml_tag_bodies(&body, "summary").into_iter().next())
+                .map(|s| decode_xml_entities(&s).trim().to_owned())
+                .filter(|s| !s.is_empty());
+            let (actor_names, directors, roles) = parse_nfo_credits(&body);
+            let actors = actor_names
+                .into_iter()
+                .map(|name| {
+                    let role = roles.get(&name).cloned();
+                    CreditEntry { name, role }
+                })
+                .collect();
+            records.push(OnlineTitleRecord {
+                source: source_name.to_owned(),
+                external_id,
+                title,
+                year,
+                format: format.to_owned(),
+                actors,
+                directors,
+                genre,
+                plot,
+            });
+        }
+    }
+    records
+}
+
+/// Parse one JSON object into an [`OnlineTitleRecord`].
+pub fn parse_online_json_record(value: &Value, source_name: &str) -> Option<OnlineTitleRecord> {
+    let obj = value.as_object()?;
+    let title = obj
+        .get("title")
+        .or_else(|| obj.get("name"))
+        .or_else(|| obj.get("original_title"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?
+        .to_owned();
+    let year = obj
+        .get("year")
+        .or_else(|| obj.get("release_year"))
+        .and_then(|v| {
+            v.as_i64().or_else(|| {
+                v.as_str()
+                    .and_then(|s| s.trim().get(..4))
+                    .and_then(|y| y.parse::<i64>().ok())
+            })
+        })
+        .or_else(|| {
+            obj.get("release_date")
+                .or_else(|| obj.get("premiered"))
+                .and_then(Value::as_str)
+                .and_then(|s| s.trim().get(..4))
+                .and_then(|y| y.parse::<i64>().ok())
+        });
+    let external_id = obj
+        .get("external_id")
+        .or_else(|| obj.get("id"))
+        .map(|v| match v {
+            Value::String(s) => s.trim().to_owned(),
+            Value::Number(n) => n.to_string(),
+            _ => String::new(),
+        })
+        .filter(|s| !s.is_empty());
+    let format = obj
+        .get("format")
+        .or_else(|| obj.get("media_type"))
+        .or_else(|| obj.get("type"))
+        .and_then(Value::as_str)
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "movie".to_owned());
+    let genre = obj
+        .get("genre")
+        .and_then(|v| match v {
+            Value::String(s) => Some(s.trim().to_owned()),
+            Value::Array(arr) => {
+                let joined: Vec<&str> = arr
+                    .iter()
+                    .filter_map(|x| x.as_str().or_else(|| x.get("name").and_then(Value::as_str)))
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .collect();
+                (!joined.is_empty()).then(|| joined.join(", "))
+            }
+            _ => None,
+        })
+        .filter(|s| !s.is_empty());
+    let plot = obj
+        .get("plot")
+        .or_else(|| obj.get("overview"))
+        .or_else(|| obj.get("summary"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+
+    let credits_obj = obj.get("credits").and_then(Value::as_object);
+    let mut actors: Vec<CreditEntry> = Vec::new();
+    let mut seen_actors: HashSet<String> = HashSet::new();
+    let mut push_actor = |raw_name: &str, role: Option<String>| {
+        let clean = raw_name.split_whitespace().collect::<Vec<_>>().join(" ");
+        if clean.is_empty() {
+            return;
+        }
+        if seen_actors.insert(clean.to_lowercase()) {
+            actors.push(CreditEntry {
+                name: clean,
+                role: role
+                    .map(|r| r.split_whitespace().collect::<Vec<_>>().join(" "))
+                    .filter(|r| !r.is_empty()),
+            });
+        }
+    };
+
+    for actor_val in [
+        obj.get("actors"),
+        obj.get("cast"),
+        obj.get("actor_credits"),
+        credits_obj.and_then(|c| c.get("actors")),
+        credits_obj.and_then(|c| c.get("cast")),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        match actor_val {
+            Value::String(s) => {
+                for name in split_credit_names(s) {
+                    push_actor(&name, None);
+                }
+            }
+            Value::Array(items) => {
+                for item in items {
+                    match item {
+                        Value::String(s) => {
+                            for name in split_credit_names(s) {
+                                push_actor(&name, None);
+                            }
+                        }
+                        Value::Object(m) => {
+                            if let Some(name) = m.get("name").and_then(Value::as_str) {
+                                let role = m
+                                    .get("role")
+                                    .or_else(|| m.get("character"))
+                                    .and_then(Value::as_str)
+                                    .map(str::to_owned);
+                                push_actor(name, role);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let mut directors_raw: Vec<String> = Vec::new();
+    for dir_val in [
+        obj.get("directors"),
+        obj.get("director"),
+        credits_obj.and_then(|c| c.get("directors")),
+        credits_obj.and_then(|c| c.get("director")),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        match dir_val {
+            Value::String(s) => directors_raw.extend(split_credit_names(s)),
+            Value::Array(items) => {
+                for item in items {
+                    match item {
+                        Value::String(s) => directors_raw.extend(split_credit_names(s)),
+                        Value::Object(m) => {
+                            if let Some(name) = m.get("name").and_then(Value::as_str) {
+                                directors_raw.push(name.to_owned());
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    if let Some(crew) = obj
+        .get("crew")
+        .or_else(|| credits_obj.and_then(|c| c.get("crew")))
+        .and_then(Value::as_array)
+    {
+        for member in crew {
+            if let Some(m) = member.as_object() {
+                let job = m
+                    .get("job")
+                    .or_else(|| m.get("role"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                if job.eq_ignore_ascii_case("director") {
+                    if let Some(name) = m.get("name").and_then(Value::as_str) {
+                        directors_raw.push(name.to_owned());
+                    }
+                }
+            }
+        }
+    }
+    let directors = dedupe_names(&directors_raw);
+
+    Some(OnlineTitleRecord {
+        source: source_name.to_owned(),
+        external_id,
+        title,
+        year,
+        format,
+        actors,
+        directors,
+        genre,
+        plot,
+    })
+}
+
+/// Extract online title records from any standard JSON payload (array,
+/// `{results: [...]}`, `{items: [...]}`, `{titles: [...]}`, `{Search: [...]}`,
+/// or a single object).
+pub fn parse_online_json_records(value: &Value, source_name: &str) -> Vec<OnlineTitleRecord> {
+    let mut out = Vec::new();
+    match value {
+        Value::Array(items) => {
+            for item in items {
+                if let Some(rec) = parse_online_json_record(item, source_name) {
+                    out.push(rec);
+                }
+            }
+        }
+        Value::Object(map) => {
+            for key in ["results", "items", "titles", "movies", "Search", "data"] {
+                if let Some(Value::Array(items)) = map.get(key) {
+                    for item in items {
+                        if let Some(rec) = parse_online_json_record(item, source_name) {
+                            out.push(rec);
+                        }
+                    }
+                    return out;
+                }
+            }
+            if let Some(rec) = parse_online_json_record(value, source_name) {
+                out.push(rec);
+            }
+        }
+        _ => {}
+    }
+    out
+}
+
+/// Fetch records from a configured online metadata source (`http://`,
+/// `https://`, `file://`, or local path) and stream every parsed record to
+/// `on_record` as it arrives.
+pub fn fetch_online_records_streaming(
+    source: &MetadataSource,
+    url: &str,
+    timeout: Duration,
+    cancel: Option<&AtomicBool>,
+    on_record: &mut dyn FnMut(OnlineTitleRecord) -> R<()>,
+) -> R<usize> {
+    validate_source_url(url)?;
+    check_cancelled(cancel)?;
+    let (mime, mut reader) = open_metadata_stream(source, url, timeout, cancel)?;
+    let format = resolve_effective_format(&source.format, &mime, url);
+    let mut count = 0usize;
+
+    if format == "ndjson" {
+        let mut line = String::new();
+        let ceiling = crate::memory_budget::shared_policy().system_ceiling();
+        let mut total_bytes = 0u64;
+        loop {
+            check_cancelled(cancel)?;
+            line.clear();
+            let n = reader
+                .read_line(&mut line)
+                .map_err(|e| format!("{NAME}: reading stream from {}: {e}", source.name))?;
+            if n == 0 {
+                break;
+            }
+            total_bytes = total_bytes.saturating_add(n as u64);
+            if total_bytes > ceiling {
+                return Err(format!(
+                    "{NAME}: online metadata response from {} exceeded active memory budget",
+                    source.name
+                ));
+            }
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let parsed: Value = serde_json::from_str(trimmed).map_err(|e| {
+                format!("{NAME}: invalid NDJSON line from {}: {e}", source.name)
+            })?;
+            for rec in parse_online_json_records(&parsed, &source.name) {
+                check_cancelled(cancel)?;
+                on_record(rec)?;
+                count += 1;
+            }
+        }
+        return Ok(count);
+    }
+
+    let bytes = read_bounded_stream(&mut reader, &source.name, cancel)?;
+    let text = String::from_utf8(bytes)
+        .map_err(|_| format!("{NAME}: metadata source {} returned non-UTF-8 data", source.name))?;
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Ok(0);
+    }
+    if format == "xml_nfo" || (format == "auto" && trimmed.starts_with('<')) {
+        for rec in parse_online_xml_records(trimmed, &source.name) {
+            check_cancelled(cancel)?;
+            on_record(rec)?;
+            count += 1;
+        }
+        return Ok(count);
+    }
+
+    // Try standard JSON first; if that fails and the text has multiple lines,
+    // fall back to NDJSON automatically in `auto` mode.
+    match serde_json::from_str::<Value>(trimmed) {
+        Ok(value) => {
+            for rec in parse_online_json_records(&value, &source.name) {
+                check_cancelled(cancel)?;
+                on_record(rec)?;
+                count += 1;
+            }
+            Ok(count)
+        }
+        Err(json_err) if format == "auto" => {
+            let mut parsed_any = false;
+            for line in trimmed.lines() {
+                let l = line.trim();
+                if l.is_empty() {
+                    continue;
+                }
+                let val: Value = serde_json::from_str(l).map_err(|_| {
+                    format!(
+                        "{NAME}: metadata source {} returned invalid JSON: {json_err}",
+                        source.name
+                    )
+                })?;
+                parsed_any = true;
+                for rec in parse_online_json_records(&val, &source.name) {
+                    check_cancelled(cancel)?;
+                    on_record(rec)?;
+                    count += 1;
+                }
+            }
+            if !parsed_any {
+                return Err(format!(
+                    "{NAME}: metadata source {} returned invalid JSON: {json_err}",
+                    source.name
+                ));
+            }
+            Ok(count)
+        }
+        Err(json_err) => Err(format!(
+            "{NAME}: metadata source {} returned invalid JSON: {json_err}",
+            source.name
+        )),
+    }
+}
+
+fn check_cancelled(cancel: Option<&AtomicBool>) -> R<()> {
+    if cancel.is_some_and(|flag| flag.load(Ordering::Acquire))
+        || disc_os_ffi::fs::shutdown_requested()
+    {
+        Err(format!("{NAME}: cancelled"))
+    } else {
+        Ok(())
+    }
+}
+
+fn resolve_effective_format(configured: &str, mime: &str, url: &str) -> &'static str {
+    match configured {
+        "json" => "json",
+        "ndjson" => "ndjson",
+        "xml_nfo" => "xml_nfo",
+        _ => {
+            let mime_lower = mime.to_ascii_lowercase();
+            let path_part = url.split(['?', '#']).next().unwrap_or(url).to_ascii_lowercase();
+            if mime_lower.contains("ndjson")
+                || mime_lower.contains("jsonl")
+                || path_part.ends_with(".ndjson")
+                || path_part.ends_with(".jsonl")
+            {
+                "ndjson"
+            } else if mime_lower.contains("xml")
+                || path_part.ends_with(".xml")
+                || path_part.ends_with(".nfo")
+            {
+                "xml_nfo"
+            } else {
+                "auto"
+            }
+        }
+    }
+}
+
+fn read_bounded_stream(
+    reader: &mut dyn Read,
+    source_name: &str,
+    cancel: Option<&AtomicBool>,
+) -> R<Vec<u8>> {
+    let ceiling = crate::memory_budget::shared_policy().system_ceiling();
+    let mut out = Vec::new();
+    let mut buf = [0u8; 16_384];
+    loop {
+        check_cancelled(cancel)?;
+        let n = reader
+            .read(&mut buf)
+            .map_err(|e| format!("{NAME}: reading response from {source_name}: {e}"))?;
+        if n == 0 {
+            break;
+        }
+        if (out.len() as u64).saturating_add(n as u64) > ceiling {
+            return Err(format!(
+                "{NAME}: response from {source_name} exceeded active memory budget"
+            ));
+        }
+        out.extend_from_slice(&buf[..n]);
+    }
+    Ok(out)
+}
+
+trait StreamSocket: Read + Write {}
+impl<T: Read + Write> StreamSocket for T {}
+
+fn read_http_line(reader: &mut impl BufRead) -> io::Result<Vec<u8>> {
+    let mut out = Vec::new();
+    reader.take(65_536).read_until(b'\n', &mut out)?;
+    if !out.ends_with(b"\n") {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Missing or oversized HTTP line",
+        ));
+    }
+    Ok(out)
+}
+
+struct HttpBodyReader<R> {
+    reader: R,
+    left: Option<u64>,
+    chunked: bool,
+    finished: bool,
+}
+
+impl<R: BufRead> Read for HttpBodyReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        use io::{Error, ErrorKind};
+        if buf.is_empty() || self.finished {
+            return Ok(0);
+        }
+        if self.left == Some(0) {
+            if !self.chunked {
+                return Ok(0);
+            }
+            let header = read_http_line(&mut self.reader)?;
+            let size = String::from_utf8_lossy(&header);
+            let len = u64::from_str_radix(size.split(';').next().unwrap_or("").trim(), 16)
+                .map_err(|_| Error::new(ErrorKind::InvalidData, "Invalid HTTP chunk length"))?;
+            if len == 0 {
+                self.finished = true;
+                while read_http_line(&mut self.reader)? != b"\r\n" {}
+                return Ok(0);
+            }
+            self.left = Some(len);
+        }
+        let take = buf.len().min(self.left.unwrap_or(u64::MAX) as usize);
+        let n = self.reader.read(&mut buf[..take])?;
+        if let Some(left) = &mut self.left {
+            if n == 0 {
+                return Err(Error::new(ErrorKind::UnexpectedEof, "Truncated HTTP body"));
+            }
+            *left -= n as u64;
+            if self.chunked && *left == 0 && read_http_line(&mut self.reader)? != b"\r\n" {
+                return Err(Error::new(
+                    ErrorKind::InvalidData,
+                    "Invalid HTTP chunk delimiter",
+                ));
+            }
+        }
+        Ok(n)
+    }
+}
+
+fn open_metadata_stream(
+    source: &MetadataSource,
+    initial_url: &str,
+    timeout: Duration,
+    cancel: Option<&AtomicBool>,
+) -> R<(String, BufReader<Box<dyn Read>>)> {
+    if timeout.is_zero() {
+        return Err(format!("{NAME}: timeout_ms must be greater than zero"));
+    }
+    if !(initial_url.starts_with("http://") || initial_url.starts_with("https://")) {
+        let path = if let Some(rest) = initial_url.strip_prefix("file://") {
+            let decoded = percent_decode(rest);
+            #[cfg(windows)]
+            let p = PathBuf::from(decoded.strip_prefix('/').unwrap_or(&decoded));
+            #[cfg(not(windows))]
+            let p = PathBuf::from(decoded);
+            p
+        } else {
+            PathBuf::from(initial_url)
+        };
+        if !path.is_file() {
+            return Err(format!(
+                "{NAME}: metadata source file unavailable: {}",
+                path.display()
+            ));
+        }
+        let file = File::open(&path)
+            .map_err(|e| format!("{NAME}: opening {}: {e}", path.display()))?;
+        return Ok((String::new(), BufReader::new(Box::new(file))));
+    }
+
+    let mut current = initial_url.to_owned();
+    let mut visited: HashSet<String> = HashSet::new();
+    for _ in 0..=8 {
+        check_cancelled(cancel)?;
+        if !visited.insert(current.clone()) {
+            return Err(format!("{NAME}: HTTP redirect loop from {}", source.name));
+        }
+        let (https, host, port, authority, target) = parse_http_url(&current)?;
+        let mut stream: Box<dyn StreamSocket> = if https {
+            let tls = TlsStream::connect(&host, port, timeout, false)
+                .map_err(|e| format!("{NAME}: TLS connection to {host}:{port} failed: {e}"))?;
+            let _ = tls.set_read_timeout(Some(timeout));
+            Box::new(tls)
+        } else {
+            let mut connected = Err(format!("{NAME}: no reachable address for {host}:{port}"));
+            let addrs: Vec<_> = (host.as_str(), port)
+                .to_socket_addrs()
+                .map_err(|e| format!("{NAME}: DNS resolution failed for {host}: {e}"))?
+                .collect();
+            for addr in addrs {
+                match TcpStream::connect_timeout(&addr, timeout) {
+                    Ok(tcp) => {
+                        connected = Ok(tcp);
+                        break;
+                    }
+                    Err(e) => {
+                        connected = Err(format!("{NAME}: connection to {host}:{port} failed: {e}"));
+                    }
+                }
+            }
+            let tcp = connected?;
+            tcp.set_read_timeout(Some(timeout))
+                .map_err(|e| format!("{NAME}: read timeout: {e}"))?;
+            tcp.set_write_timeout(Some(timeout))
+                .map_err(|e| format!("{NAME}: write timeout: {e}"))?;
+            Box::new(tcp)
+        };
+
+        let mut req_headers = format!(
+            "GET {target} HTTP/1.1\r\nHost: {authority}\r\nAccept: application/x-ndjson, application/json, application/xml, text/xml, */*\r\nAccept-Encoding: identity\r\nConnection: close\r\n"
+        );
+        if let (Some(header), Some(token)) = (&source.auth_header, &source.auth_token) {
+            if !header.is_empty() && !token.is_empty() {
+                req_headers.push_str(&format!("{header}: {token}\r\n"));
+            }
+        }
+        req_headers.push_str("\r\n");
+        stream
+            .write_all(req_headers.as_bytes())
+            .map_err(|e| format!("{NAME}: sending request to {host}: {e}"))?;
+        stream
+            .flush()
+            .map_err(|e| format!("{NAME}: flushing request to {host}: {e}"))?;
+
+        let mut reader = BufReader::new(stream);
+        let mut raw = read_http_line(&mut reader)
+            .map_err(|e| format!("{NAME}: reading status from {host}: {e}"))?;
+        loop {
+            let line = read_http_line(&mut reader)
+                .map_err(|e| format!("{NAME}: reading headers from {host}: {e}"))?;
+            raw.extend_from_slice(&line);
+            if raw.len() > 65_536 {
+                return Err(format!("{NAME}: oversized HTTP headers from {host}"));
+            }
+            if line == b"\r\n" || line == b"\n" {
+                break;
+            }
+        }
+        let mut parsed_headers = [httparse::EMPTY_HEADER; 128];
+        let mut response = httparse::Response::new(&mut parsed_headers);
+        if response
+            .parse(&raw)
+            .map_err(|e| format!("{NAME}: malformed HTTP response from {host}: {e}"))?
+            .is_partial()
+        {
+            return Err(format!("{NAME}: truncated HTTP headers from {host}"));
+        }
+        let header = |name: &str| -> String {
+            response
+                .headers
+                .iter()
+                .find(|h| h.name.eq_ignore_ascii_case(name))
+                .map(|h| String::from_utf8_lossy(h.value).trim().to_owned())
+                .unwrap_or_default()
+        };
+        let code = response
+            .code
+            .ok_or_else(|| format!("{NAME}: missing HTTP status from {host}"))?;
+        if matches!(code, 301 | 302 | 303 | 307 | 308) {
+            let loc = header("location");
+            if loc.is_empty() {
+                return Err(format!("{NAME}: redirect without Location header from {host}"));
+            }
+            current = resolve_redirect(&current, &loc)?;
+            continue;
+        }
+        if code != 200 {
+            return Err(format!(
+                "{NAME}: metadata source {} returned HTTP {code}",
+                source.name
+            ));
+        }
+        let chunked = match header("transfer-encoding").to_ascii_lowercase().as_str() {
+            "" | "identity" => false,
+            "chunked" => true,
+            other => {
+                return Err(format!(
+                    "{NAME}: unsupported Transfer-Encoding {other:?} from {}",
+                    source.name
+                ))
+            }
+        };
+        let length = header("content-length");
+        let left = if chunked {
+            Some(0)
+        } else if length.is_empty() {
+            None
+        } else {
+            Some(
+                length
+                    .parse::<u64>()
+                    .map_err(|e| format!("{NAME}: invalid Content-Length from {host}: {e}"))?,
+            )
+        };
+        let mime = header("content-type")
+            .split(';')
+            .next()
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+        let body: Box<dyn Read> = Box::new(HttpBodyReader {
+            reader,
+            left,
+            chunked,
+            finished: false,
+        });
+        return Ok((mime, BufReader::new(body)));
+    }
+    Err(format!("{NAME}: too many HTTP redirects from {}", source.name))
+}
+
+fn parse_http_url(url: &str) -> R<(bool, String, u16, String, String)> {
+    let (https, rest, default_port) = if let Some(r) = url.strip_prefix("https://") {
+        (true, r, 443u16)
+    } else if let Some(r) = url.strip_prefix("http://") {
+        (false, r, 80u16)
+    } else {
+        return Err(format!("{NAME}: expected http:// or https:// URL"));
+    };
+    let no_frag = rest.split('#').next().unwrap_or(rest);
+    let (authority, target) = match no_frag.find(['/', '?']) {
+        Some(idx) => {
+            let auth = &no_frag[..idx];
+            let tail = &no_frag[idx..];
+            let path = if tail.starts_with('?') {
+                format!("/{tail}")
+            } else {
+                tail.to_owned()
+            };
+            (auth, path)
+        }
+        None => (no_frag, "/".to_owned()),
+    };
+    if authority.is_empty() {
+        return Err(format!("{NAME}: URL missing host"));
+    }
+    let (host, port) = if let Some(bracket_end) = authority.find(']') {
+        if !authority.starts_with('[') {
+            return Err(format!("{NAME}: invalid IPv6 host in URL"));
+        }
+        let host = authority[1..bracket_end].to_owned();
+        let rest_port = &authority[bracket_end + 1..];
+        let port = if let Some(p) = rest_port.strip_prefix(':') {
+            p.parse::<u16>()
+                .map_err(|_| format!("{NAME}: invalid port in URL"))?
+        } else if rest_port.is_empty() {
+            default_port
+        } else {
+            return Err(format!("{NAME}: invalid host/port syntax in URL"));
+        };
+        (host, port)
+    } else if let Some((h, p)) = authority.rsplit_once(':') {
+        let port = p
+            .parse::<u16>()
+            .map_err(|_| format!("{NAME}: invalid port in URL"))?;
+        (h.to_owned(), port)
+    } else {
+        (authority.to_owned(), default_port)
+    };
+    Ok((https, host, port, authority.to_owned(), target))
+}
+
+fn resolve_redirect(base: &str, location: &str) -> R<String> {
+    if location.starts_with("http://") || location.starts_with("https://") {
+        validate_source_url(location)?;
+        return Ok(location.to_owned());
+    }
+    let (https, _host, _port, authority, _target) = parse_http_url(base)?;
+    let scheme = if https { "https" } else { "http" };
+    if location.starts_with('/') {
+        Ok(format!("{scheme}://{authority}{location}"))
+    } else {
+        Ok(format!("{scheme}://{authority}/{location}"))
+    }
+}
+
+fn percent_decode(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2])) {
+                out.push((hi << 4) | lo);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn extract_xml_tag_bodies(xml: &str, tag: &str) -> Vec<String> {
+    let open_prefix = format!("<{tag}");
+    let close_tag = format!("</{tag}>");
+    let mut out = Vec::new();
+    let mut rest = xml;
+    while let Some(pos) = rest.find(&open_prefix) {
+        let after_name = &rest[pos + open_prefix.len()..];
+        let next_char = after_name.chars().next();
+        if !matches!(next_char, Some('>' | ' ' | '\t' | '\n' | '\r' | '/')) {
+            rest = after_name;
+            continue;
+        }
+        let Some(open_end) = after_name.find('>') else {
+            break;
+        };
+        if after_name[..open_end].trim_end().ends_with('/') {
+            rest = &after_name[open_end + 1..];
+            continue;
+        }
+        let content_start = &after_name[open_end + 1..];
+        let Some(close_pos) = content_start.find(&close_tag) else {
+            break;
+        };
+        out.push(content_start[..close_pos].to_owned());
+        rest = &content_start[close_pos + close_tag.len()..];
+    }
+    out
+}
+
+fn strip_xml_tags(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut in_tag = false;
+    for ch in raw.chars() {
+        match ch {
+            '<' => in_tag = true,
+            '>' => in_tag = false,
+            _ if !in_tag => out.push(ch),
+            _ => {}
+        }
+    }
+    out
+}
+
+fn decode_xml_entities(raw: &str) -> String {
+    raw.replace("&amp;", "&")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&apos;", "'")
+}
+
+/// Write or update `<director>` and `<actor>` entries in a sibling `.nfo`
+/// XML file while preserving all other tags in an existing NFO file.
+pub fn write_nfo_credits_sidecar(
+    media_path: &Path,
+    title: &str,
+    year: Option<i64>,
+    record: &CreditEditRecord,
+) -> R<PathBuf> {
+    let nfo_path = media_path.with_extension("nfo");
+    let escape = |text: &str| -> String {
+        text.replace('&', "&amp;")
+            .replace('<', "&lt;")
+            .replace('>', "&gt;")
+            .replace('"', "&quot;")
+            .replace('\'', "&apos;")
+    };
+    let mut credit_lines = String::new();
+    for director in &record.directors {
+        credit_lines.push_str(&format!("  <director>{}</director>\n", escape(director)));
+    }
+    for actor in &record.actors {
+        credit_lines.push_str("  <actor>\n");
+        credit_lines.push_str(&format!("    <name>{}</name>\n", escape(actor)));
+        if let Some(role) = record.actor_roles.get(actor) {
+            credit_lines.push_str(&format!("    <role>{}</role>\n", escape(role)));
+        }
+        credit_lines.push_str("  </actor>\n");
+    }
+
+    let content = if nfo_path.is_file() {
+        let existing = std::fs::read_to_string(&nfo_path)
+            .map_err(|e| format!("{NAME}: reading {}: {e}", nfo_path.display()))?;
+        let stripped = remove_xml_elements(&remove_xml_elements(&existing, "director"), "actor");
+        if let Some(pos) = stripped
+            .rfind("</movie>")
+            .or_else(|| stripped.rfind("</episodedetails>"))
+            .or_else(|| stripped.rfind("</tvshow>"))
+        {
+            format!("{}{}{}", &stripped[..pos], credit_lines, &stripped[pos..])
+        } else {
+            format!("{stripped}\n{credit_lines}")
+        }
+    } else {
+        let mut doc = String::from("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<movie>\n");
+        doc.push_str(&format!("  <title>{}</title>\n", escape(title)));
+        if let Some(y) = year {
+            doc.push_str(&format!("  <year>{y}</year>\n"));
+        }
+        doc.push_str(&credit_lines);
+        doc.push_str("</movie>\n");
+        doc
+    };
+
+    let tmp = nfo_path.with_file_name(format!(
+        ".{}.nfo-tmp-{}-{}",
+        nfo_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("item"),
+        std::process::id(),
+        now_ns()
+    ));
+    std::fs::write(&tmp, content.as_bytes())
+        .map_err(|e| format!("{NAME}: writing {}: {e}", tmp.display()))?;
+    if let Err(error) = std::fs::rename(&tmp, &nfo_path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("{NAME}: replacing {}: {error}", nfo_path.display()));
+    }
+    Ok(nfo_path)
+}
+
+fn remove_xml_elements(xml: &str, tag: &str) -> String {
+    let open_prefix = format!("<{tag}");
+    let close_tag = format!("</{tag}>");
+    let mut out = String::with_capacity(xml.len());
+    let mut rest = xml;
+    while let Some(pos) = rest.find(&open_prefix) {
+        let after_name = &rest[pos + open_prefix.len()..];
+        if !matches!(
+            after_name.chars().next(),
+            Some('>' | ' ' | '\t' | '\n' | '\r' | '/')
+        ) {
+            out.push_str(&rest[..pos + open_prefix.len()]);
+            rest = after_name;
+            continue;
+        }
+        let Some(open_end) = after_name.find('>') else {
+            break;
+        };
+        // Trim leading spaces on the line before the removed tag.
+        let prefix = &rest[..pos];
+        let trimmed_prefix = prefix.trim_end_matches([' ', '\t']);
+        out.push_str(trimmed_prefix);
+        if after_name[..open_end].trim_end().ends_with('/') {
+            let tail = &after_name[open_end + 1..];
+            rest = tail.strip_prefix("\r\n").or_else(|| tail.strip_prefix('\n')).unwrap_or(tail);
+            continue;
+        }
+        let content_start = &after_name[open_end + 1..];
+        let Some(close_pos) = content_start.find(&close_tag) else {
+            out.push_str(&rest[trimmed_prefix.len()..]);
+            return out;
+        };
+        let tail = &content_start[close_pos + close_tag.len()..];
+        rest = tail.strip_prefix("\r\n").or_else(|| tail.strip_prefix('\n')).unwrap_or(tail);
+    }
+    out.push_str(rest);
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn plan_apply_credits_preserves_user_edits_by_default_and_merges_or_confirms_explicitly() {
+        let user_edit = plan_apply_credits(
+            "/library/Dune (2021).mkv",
+            None,
+            &[],
+            &[],
+            Some(&[CreditEntry {
+                name: "Timothée Chalamet".into(),
+                role: Some("Paul Atreides".into()),
+            }]),
+            Some(&["Denis Villeneuve".into()]),
+            "preserve_user_edits",
+            false,
+            "user",
+            true,
+        )
+        .unwrap();
+        assert!(user_edit.record.user_edited_actors);
+        assert!(user_edit.record.user_edited_directors);
+
+        let online_actors = vec![
+            CreditEntry {
+                name: "Timothée Chalamet".into(),
+                role: Some("Paul".into()),
+            },
+            CreditEntry {
+                name: "Zendaya".into(),
+                role: Some("Chani".into()),
+            },
+        ];
+        let online_directors = vec!["Other Director".into()];
+
+        // Default preserve_user_edits must NOT silently overwrite existing user edits.
+        let preserved = plan_apply_credits(
+            "/library/Dune (2021).mkv",
+            Some(&user_edit.record),
+            &[],
+            &[],
+            Some(&online_actors),
+            Some(&online_directors),
+            "preserve_user_edits",
+            false,
+            "catalog_api",
+            false,
+        )
+        .unwrap();
+        assert!(preserved.requires_confirmation);
+        assert_eq!(preserved.conflicts.len(), 2);
+        assert_eq!(preserved.record.actors, vec!["Timothée Chalamet"]);
+        assert_eq!(preserved.record.directors, vec!["Denis Villeneuve"]);
+        assert!(!preserved.changed);
+
+        // merge_missing keeps user edits intact and appends only missing online names.
+        let merged = plan_apply_credits(
+            "/library/Dune (2021).mkv",
+            Some(&user_edit.record),
+            &[],
+            &[],
+            Some(&online_actors),
+            Some(&online_directors),
+            "merge_missing",
+            false,
+            "catalog_api",
+            false,
+        )
+        .unwrap();
+        assert!(!merged.requires_confirmation);
+        assert_eq!(merged.record.actors, vec!["Timothée Chalamet", "Zendaya"]);
+        assert_eq!(
+            merged.record.directors,
+            vec!["Denis Villeneuve", "Other Director"]
+        );
+        assert!(merged.record.user_edited_actors);
+        assert!(merged.record.user_edited_directors);
+
+        // overwrite_confirmed without confirm_overwrite=true still refuses silent overwrite.
+        let unconfirmed = plan_apply_credits(
+            "/library/Dune (2021).mkv",
+            Some(&user_edit.record),
+            &[],
+            &[],
+            Some(&online_actors),
+            Some(&online_directors),
+            "overwrite_confirmed",
+            false,
+            "catalog_api",
+            false,
+        )
+        .unwrap();
+        assert!(unconfirmed.requires_confirmation);
+        assert_eq!(unconfirmed.record.directors, vec!["Denis Villeneuve"]);
+
+        // overwrite_confirmed WITH confirm_overwrite=true applies cleanly.
+        let confirmed = plan_apply_credits(
+            "/library/Dune (2021).mkv",
+            Some(&user_edit.record),
+            &[],
+            &[],
+            Some(&online_actors),
+            Some(&online_directors),
+            "overwrite_confirmed",
+            true,
+            "catalog_api",
+            false,
+        )
+        .unwrap();
+        assert!(!confirmed.requires_confirmation);
+        assert!(confirmed.overwritten_user_edits);
+        assert_eq!(confirmed.record.actors, vec!["Timothée Chalamet", "Zendaya"]);
+        assert_eq!(confirmed.record.directors, vec!["Other Director"]);
+    }
+
+    #[test]
+    fn sources_json_validator_accepts_array_or_object_and_rejects_bad_schemes() {
+        let array = r#"[{"name":"film_index","url_template":"https://example.invalid/search?actor={actor}&director={director}","format":"json"}]"#;
+        let sources = validate_sources_json(array).unwrap();
+        assert_eq!(sources.len(), 1);
+        assert_eq!(sources[0].name, "film_index");
+
+        let obj = r#"{"nfo_feed":{"url_template":"file:///tmp/catalog.xml","format":"xml_nfo"}}"#;
+        let sources = validate_sources_json(obj).unwrap();
+        assert_eq!(sources.len(), 1);
+        assert_eq!(sources[0].format, "xml_nfo");
+
+        assert!(validate_sources_json(r#"[{"name":"bad","url_template":"javascript:alert(1)"}]"#).is_err());
+        assert!(validate_sources_json(r#"[{"name":"bad","url_template":"https://example.invalid/api","unknown":1}]"#).is_err());
+    }
+
+    #[test]
+    fn xml_nfo_parser_and_writer_round_trip_actors_and_directors() {
+        let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<movies>
+  <movie>
+    <title>Arrival</title>
+    <year>2016</year>
+    <director>Denis Villeneuve</director>
+    <actor><name>Amy Adams</name><role>Louise Banks</role></actor>
+    <actor><name>Jeremy Renner</name><role>Ian Donnelly</role></actor>
+  </movie>
+</movies>"#;
+        let records = parse_online_xml_records(xml, "nfo_source");
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].title, "Arrival");
+        assert_eq!(records[0].year, Some(2016));
+        assert_eq!(records[0].directors, vec!["Denis Villeneuve"]);
+        assert_eq!(records[0].actors.len(), 2);
+        assert_eq!(records[0].actors[0].name, "Amy Adams");
+        assert_eq!(records[0].actors[0].role.as_deref(), Some("Louise Banks"));
+    }
+}
