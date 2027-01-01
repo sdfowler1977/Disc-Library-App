@@ -1714,6 +1714,7 @@ impl App {
                     | crate::settings_registry::Rule::EqBandsJson
                     | crate::settings_registry::Rule::SourceFiltersJson
                     | crate::settings_registry::Rule::VoiceLoudnessChannelPositions
+                    | crate::settings_registry::Rule::MetadataSourcesJson
                     | crate::settings_registry::Rule::SourceBalanceSyncJson
                     | crate::settings_registry::Rule::RenderDelaySourcesJson
                     | crate::settings_registry::Rule::ScrollSourcesJson

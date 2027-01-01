@@ -1050,7 +1050,7 @@ fn build_cover(mime: String, bytes: Vec<u8>) -> Cover {
 
 // -- MP4 --------------------------------------------------------------------
 
-fn mp4_box_end(data: &[u8], start: usize) -> Option<usize> {
+pub(crate) fn mp4_box_end(data: &[u8], start: usize) -> Option<usize> {
     let size = read_u32_be(data, start)? as usize;
     let header = if size == 1 {
         let mut large = [0u8; 8];
@@ -1067,7 +1067,7 @@ fn mp4_box_end(data: &[u8], start: usize) -> Option<usize> {
     Some(start + header)
 }
 
-fn mp4_body(data: &[u8], start: usize) -> usize {
+pub(crate) fn mp4_body(data: &[u8], start: usize) -> usize {
     start
         + if read_u32_be(data, start) == Some(1) {
             16
@@ -1082,7 +1082,7 @@ fn mp4_box_type(data: &[u8], start: usize) -> Option<[u8; 4]> {
     Some(kind)
 }
 
-fn mp4_child<'a>(data: &'a [u8], kind: &[u8; 4]) -> R<Option<&'a [u8]>> {
+pub(crate) fn mp4_child<'a>(data: &'a [u8], kind: &[u8; 4]) -> R<Option<&'a [u8]>> {
     let mut cursor = 0;
     while cursor < data.len() {
         let end = mp4_box_end(data, cursor).ok_or("Truncated MP4 metadata box")?;
@@ -1242,9 +1242,9 @@ fn mp4_shift_chunk_offsets(body: &[u8], boundary: u64, delta: i64, level: usize)
 
 // Replace only the metadata path. Refuse malformed child spans before the
 // staged file can replace the original, preserving all unrelated bytes.
-fn mp4_metadata(body: &[u8], chain: &[[u8; 4]], cover: &Cover) -> R<Vec<u8>> {
+fn mp4_metadata(body: &[u8], chain: &[[u8; 4]], replace: &mut impl FnMut(&[u8]) -> R<Vec<u8>>) -> R<Vec<u8>> {
     let Some((next, rest)) = chain.split_first() else {
-        return mp4_covr_atom(cover, body);
+        return replace(body);
     };
     let mut cursor = 0;
     let mut result = Vec::new();
@@ -1258,7 +1258,7 @@ fn mp4_metadata(body: &[u8], chain: &[[u8; 4]], cover: &Cover) -> R<Vec<u8>> {
             let children = body
                 .get(start + skip..end)
                 .ok_or("Truncated MP4 metadata header")?;
-            let mut updated = mp4_metadata(children, rest, cover)?;
+            let mut updated = mp4_metadata(children, rest, replace)?;
             if rest.is_empty() {
                 result.extend(updated);
             } else {
@@ -1274,7 +1274,7 @@ fn mp4_metadata(body: &[u8], chain: &[[u8; 4]], cover: &Cover) -> R<Vec<u8>> {
         cursor = end;
     }
     if !found {
-        let updated = mp4_metadata(&[], rest, cover)?;
+        let updated = mp4_metadata(&[], rest, replace)?;
         if rest.is_empty() {
             result.extend(updated);
         } else if next == b"meta" {
@@ -1289,9 +1289,29 @@ fn mp4_metadata(body: &[u8], chain: &[[u8; 4]], cover: &Cover) -> R<Vec<u8>> {
 }
 
 fn mp4_movie(movie: &[u8], boundary: u64, cover: &Cover) -> R<Vec<u8>> {
+    mp4_revision(movie, boundary, &[*b"udta", *b"meta", *b"ilst", *b"covr"],
+        |original| mp4_covr_atom(cover, original))
+}
+
+/// Keep the same metadata path and sample offset corrections for text and art.
+pub(crate) fn mp4_items(data: &[u8], items: &[u8]) -> R<Vec<u8>> {
+    let mut input = std::io::Cursor::new(data);
+    let (start, end) = movie_span(&mut input, data.len())?;
+    let movie = mp4_revision(&data[start..end], end as u64, &[*b"udta", *b"meta", *b"ilst"],
+        |_| Ok(iso_box(b"ilst", items)))?;
+    let mut output = Vec::new();
+    copy_edits(&mut input, &mut output, data.len(), &[(start, end, movie)])?;
+    Ok(output)
+}
+
+fn mp4_revision(
+    movie: &[u8],
+    boundary: u64,
+    hierarchy: &[[u8; 4]],
+    mut replace: impl FnMut(&[u8]) -> R<Vec<u8>>,
+) -> R<Vec<u8>> {
     let original = &movie[mp4_body(movie, 0)..];
-    let hierarchy = [*b"udta", *b"meta", *b"ilst", *b"covr"];
-    let has_cover = |mut data: &[u8]| -> R<bool> {
+    let has_path = |mut data: &[u8]| -> R<bool> {
         for kind in &hierarchy[1..] {
             let Some(child) = mp4_child(data, kind)? else {
                 return Ok(false);
@@ -1301,11 +1321,11 @@ fn mp4_movie(movie: &[u8], boundary: u64, cover: &Cover) -> R<Vec<u8>> {
         Ok(true)
     };
     let direct = !mp4_child(original, b"udta")?
-        .map(has_cover)
+        .map(has_path)
         .transpose()?
         .unwrap_or(false)
-        && has_cover(original)?;
-    let body = mp4_metadata(original, &hierarchy[usize::from(direct)..], cover)?;
+        && has_path(original)?;
+    let body = mp4_metadata(original, &hierarchy[usize::from(direct)..], &mut replace)?;
     // Each promoted table can move another track across the 32-bit boundary.
     // Start with compact tables and always shift from the original offsets.
     // Once headers are normalized, subsequent passes only widen tables.

@@ -11,6 +11,9 @@ mod ai_providers;
 mod unified_pipeline;
 mod guided;
 mod audio_io;
+mod preview_audio;
+mod bitcrusher_media;
+mod audio_declipping_media;
 #[allow(dead_code)]
 mod audio_mastering;
 mod auto_reframe;
@@ -41,15 +44,22 @@ mod drive_widgets;
 #[allow(dead_code)] mod series_widgets;
 mod color_scopes;
 mod halftone_print;
+mod privacy_pixelation;
+mod emboss_effect;
+mod oil_paint;
+mod posterize_effect;
 mod kaleidoscope;
 mod tilt_shift;
 mod motion_blur;
 mod watercolor_effect;
 use disc_library::bloom_effect;
 mod motion_tracking_masks;
+mod private_data_redaction;
 mod loudness_normalizer;
+mod replay_gain_tagging;
 mod audio_phaser;
 mod audio_reverb;
+mod flanger_effect;
 mod stereo_media;
 mod tremolo_media;
 mod vibrato;
@@ -81,6 +91,7 @@ pub use disc_library::ui_font;
 mod library;
 mod library_catalog;
 mod library_search;
+mod actor_director_tag_search;
 mod media_metadata;
 mod media_version_grouping;
 pub use disc_library::library_export;
@@ -93,6 +104,7 @@ mod media_pipeline;
 mod moved_media;
 mod scene_chapters;
 mod ad_breaks;
+mod post_save_verification;
 #[cfg(test)]
 #[path = "../tests/support/recorded_break.rs"]
 mod recorded_break;
@@ -198,7 +210,7 @@ pub mod dvd_remote_window;
 mod dvd_nav;
 mod planner;
 mod picture_clock;
-use disc_library::{design_widgets, preview_viewport};
+use disc_library::{design_widgets, pcx, playback_loops, preview_media_io, preview_stills, preview_viewport, tiff};
 mod studio_viewport;
 mod queue;
 mod queue_device;
@@ -208,7 +220,7 @@ use disc_library::{denoise_grain, capture_playbooks, dispatch_shortcut, hotkey_m
 use disc_library::{scaling_widgets, memory_budget};
 use disc_library::jpeg;
 use disc_library::{simulcast_failover, streaming_outputs, stream_health, jpeg2000, hdr_replay_widgets, monitor_picker, studio_mixer_widgets, studio_shell, scene_transitions, timeline_edl, multicam_sync, quality_guard};
-use disc_library::{video_filters, video_stabilizer, studio_audio_mixer, proxy_smartrender, time_remap, keyframe_motion, interchange_atoms, live_chapter_markers, media_hub, media_organizer, motion_graphics, audio_restoration, audio_track_splitter, audio_ducking, audials_autotag, radio_recorder, broadcast_capture, music_video_rip, desktop_audio_loopback, cd_rip, chroma_key, disc_mastering, iso_archive, render_queue, scene_collections, captions_engine, tape_audio, premiere_ingest, watch_folder_convert, web_page};
+use disc_library::{video_filters, video_stabilizer, studio_audio_mixer, studio_compositor, proxy_smartrender, time_remap, keyframe_motion, interchange_atoms, live_chapter_markers, media_hub, media_organizer, motion_graphics, audio_restoration, audio_track_splitter, audio_ducking, audials_autotag, radio_recorder, broadcast_capture, music_video_rip, desktop_audio_loopback, cd_rip, chroma_key, disc_mastering, iso_archive, render_queue, scene_collections, captions_engine, tape_audio, premiere_ingest, watch_folder_convert, web_page};
 mod ui;
 #[cfg(test)]
 #[path = "../tests/support/remote_disc.rs"]
