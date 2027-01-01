@@ -368,6 +368,7 @@ struct App {
     aacs_status: Option<crate::aacs::KeyDbStatus>,
     /// Professional Mode Studio Workspace dock states.
     pro_mixer_page: usize,
+    pro_loudness_source: Option<String>,
     pro_scene_page: usize,
     pro_preview_scene: usize,
     pro_solo_tracks: HashSet<u64>,
@@ -731,6 +732,7 @@ impl App {
             settings_validation,
             aacs_status: None,
             pro_mixer_page: 0,
+            pro_loudness_source: None,
             pro_scene_page: 0,
             pro_preview_scene: 0,
             pro_solo_tracks: HashSet::new(),

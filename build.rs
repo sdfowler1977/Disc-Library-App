@@ -58,9 +58,9 @@ fn main() {
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
         let source = root.join("crates/disc-os-ffi/dsp/disc_signal.so");
         let catalog = root.join("crates/disc-os-ffi/dsp/libdisc_signal.cat");
-        println!("cargo:rerun-if-changed={}", source.display());
-        println!("cargo:rerun-if-changed={}", catalog.display());
         if source.is_file() && catalog.is_file() {
+            println!("cargo:rerun-if-changed={}", source.display());
+            println!("cargo:rerun-if-changed={}", catalog.display());
             let out = PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
             let profile = out
                 .ancestors()
@@ -78,6 +78,10 @@ fn main() {
                 fs::copy(&catalog, deps.join("libdisc_signal.cat"))
                     .expect("copy DSP catalog beside Windows dependencies");
             }
+        } else {
+            // A missing rerun-if-changed path makes every Cargo invocation
+            // rebuild the application. Watch for the optional pair to arrive.
+            println!("cargo:rerun-if-changed=crates/disc-os-ffi/dsp");
         }
     }
 }
