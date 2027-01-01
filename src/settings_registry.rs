@@ -8089,6 +8089,16 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         r#"{}"#,
     ),
     (
+        "copy_repair",
+        "Repair a damaged media file or disc folder from verified duplicate copies (source, copies, output, action, workers, block_size, min_match_percent, expected_sha256, overwrite, resource_mode)",
+        "{}",
+    ),
+    (
+        "verified_copy_repair",
+        "Verified copy repair compatibility operation (source, copies, output, action, workers, block_size, min_match_percent, expected_sha256, overwrite, resource_mode)",
+        "{}",
+    ),
+    (
         "playback_loops",
         "A-B playback loops (set, list, delete, clear, activate, export). Save and repeat a named span. Export to a new movie or audio file, or set overwrite to replace an existing clip. The source is always protected.",
         r#"{}"#,
@@ -10100,6 +10110,26 @@ static STUDIO_SPECS_8: &[DescriptorSpec] = &[
     DescriptorSpec::new(
         "farbfeld_sequence.yolo", "Lift software thread, queue, and memory caps for farbfeld sequence runs", ValueType::Bool, Unit::None,
         DefaultSpec::Bool(false), Rule::Boolean, BOTH_MODES, 2,
+    ),
+    DescriptorSpec::new(
+        "copy_repair.block_size", "Comparison block size in bytes (minimum 1 byte, smallest positive partition size; default 2048 per ECMA-119 / ISO/IEC 9660:2023, ECMA-267 DVD-ROM, OSTA UDF 2.60; no upper cap)", ValueType::Int, Unit::Bytes,
+        DefaultSpec::Int(2048), Rule::MinInt { min: 1 }, BOTH_MODES, 2,
+    ),
+    DescriptorSpec::new(
+        "copy_repair.min_match_percent", "Minimum strict-majority aligned-block overlap percentage (51-100; smallest integer > 50% strict majority per von Neumann 1956 / Lyons & Vanderkulk 1962 / Boyer & Moore 1991, up to 100% unity per ISO 80000-1) required when no source SHA-256 digest matches", ValueType::Int, Unit::None,
+        DefaultSpec::Int(51), Rule::BoundedInt { min: 51, max: 100 }, BOTH_MODES, 2,
+    ),
+    DescriptorSpec::new(
+        "copy_repair.workers", "Threads that scan the candidate copies (zero follows the resource mode)", ValueType::Int, Unit::None,
+        DefaultSpec::Int(0), Rule::NonNegativeU32, BOTH_MODES, 2,
+    ),
+    DescriptorSpec::new(
+        "copy_repair.overwrite", "Whether an existing different output or the original source may be replaced during copy repair", ValueType::Bool, Unit::None,
+        DefaultSpec::Bool(false), Rule::Boolean, BOTH_MODES, 2,
+    ),
+    DescriptorSpec::new(
+        "copy_repair.resource_mode", "R16 resource mode used to scan candidate copies", ValueType::Text, Unit::Choice,
+        DefaultSpec::Text("standard"), Rule::Choice(&["standard", "performance", "yolo"]), BOTH_MODES, 2,
     ),
     DescriptorSpec::new(
         "dds_sequence.compression", "Compression every written texture carries", ValueType::Text, Unit::Choice,
