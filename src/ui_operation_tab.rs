@@ -52372,6 +52372,7 @@ mod operation_tests {
     #[test]
     fn pcx_sequence_gui_writes_the_sequence_and_names_the_pictures() {
         let _lock = crate::overrides::test_env_lock();
+        let _budget_guard = crate::memory_budget::SharedBudgetTestGuard::lock();
         let data = crate::overrides::TestDataDir::new("pcx-sequence-gui");
         let source = data.path.join("pcx-source.mov");
         {
@@ -52451,6 +52452,26 @@ mod operation_tests {
         app.input(output.to_str().unwrap());
         app.action("op:choice:pixel_format:rgba32").unwrap();
         app.action("op:choice:alpha:keep").unwrap();
+        // Verify the manifest_write_buffer_bytes field is exposed on the
+        // Operations UI (paged fields) and applied to the export.
+        let mut found_buf_field = app
+            .hits
+            .iter()
+            .any(|h| h.action == "op:field:manifest_write_buffer_bytes");
+        if !found_buf_field {
+            app.action("op:fields:1").unwrap();
+            app.draw(&mut canvas);
+            found_buf_field = app
+                .hits
+                .iter()
+                .any(|h| h.action == "op:field:manifest_write_buffer_bytes");
+        }
+        assert!(
+            found_buf_field,
+            "the PCX sequence panel must expose manifest_write_buffer_bytes"
+        );
+        app.action("op:field:manifest_write_buffer_bytes").unwrap();
+        app.input("4096");
         execute(&mut app, &mut canvas);
         assert!(
             output.join("frame0001.pcx").is_file(),
@@ -52466,6 +52487,11 @@ mod operation_tests {
         assert_eq!(response["alpha_written"], true);
         assert_eq!(response["pixel_format"], "rgba32");
         assert_eq!(response["frames"], 3);
+        assert!(
+            response["manifest_write_buffer_bytes"].as_u64().unwrap_or(0) > 0
+                && response["manifest_write_buffer_bytes"].as_u64().unwrap_or(u64::MAX) <= 4096,
+            "the GUI manifest_write_buffer_bytes field must govern manifest saving: {response}"
+        );
         assert_eq!(
             response["exact"], false,
             "narrowing 16-bit ProRes samples to 8-bit must not claim exact: true"
@@ -52473,16 +52499,16 @@ mod operation_tests {
 
         let bytes = std::fs::read(output.join("frame0001.pcx")).unwrap();
         let decoded = disc_library::pcx::decode(&bytes).unwrap();
-        assert_eq!(decoded.image.width, 8);
-        assert_eq!(decoded.image.height, 4);
+        assert_eq!(decoded.width(), 8);
+        assert_eq!(decoded.height(), 4);
         assert!(
-            decoded.image.alpha.is_some(),
+            decoded.alpha().is_some(),
             "the written picture carries its alpha plane"
         );
         let red = ((24_000u32 * 255 + 32768) / 65535) as u8;
         for pixel in 0..32usize {
             assert_eq!(
-                decoded.image.rgb[pixel * 3],
+                decoded.rgb()[pixel * 3],
                 red,
                 "the written picture keeps the colour of the source"
             );

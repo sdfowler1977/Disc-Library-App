@@ -12558,7 +12558,7 @@ fn run_operation_inner(
         "farbfeld_sequence" => crate::farbfeld_sequence::operation(&x),
         "dds_sequence" => crate::dds_sequence::operation(&x),
         "sgi_rgb_sequence" => crate::sgi_rgb_sequence::operation(&x),
-        "pcx_sequence" => crate::pcx_sequence::operation(&x),
+        "pcx_sequence" => crate::pcx_sequence::operation(&x).map(|report| report.into_parts().0),
         "jpeg_xl_sequence_export" => crate::jpegxl::operation(&x),
         "capture_playbooks" => {
             let limits = playbook_limits(&x)?;
