@@ -9209,7 +9209,14 @@ fn operation_tool_actor_director_tag_search(entry: &mut V) {
         ("directory", json!({"type": "string"})),
         ("digest", json!({"type": ["boolean", "null"]})),
         ("workers", json!({"type": "integer", "minimum": 0})),
-        ("source_workers", json!({"type": "integer", "minimum": 0})),
+        (
+            "source_workers",
+            json!({
+                "type": "integer",
+                "minimum": 0,
+                "description": "0 for automatic source worker count (falls back to library.credits.source_workers, then library.credits.workers, then the multicore default)"
+            }),
+        ),
         ("refresh", json!({"type": ["string", "boolean"]})),
         (
             "include_nfo",

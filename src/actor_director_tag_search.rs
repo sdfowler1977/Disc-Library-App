@@ -10,14 +10,13 @@ use crate::library_search::{
 };
 use disc_library::actor_director_search_core::{
     dedupe_names, encode_sources_json, expand_url_template, fetch_multiple_sources_concurrent,
-    fetch_online_records_streaming, load_metadata_credentials, lock_metadata_credentials,
-    metadata_source_secret_ref, name_matches, normalize_title_key, parse_nfo_credits,
-    plan_apply_credits, read_nfo_credits_sidecar, redact_credential_text,
-    save_metadata_credentials, split_credit_names, validate_conflict_policy,
-    validate_match_mode, validate_role, validate_source_format, validate_source_url,
-    validate_sources_json, write_nfo_credits_sidecar, ConcurrentFetchEvent, ConcurrentFetchStats,
-    CreditEditRecord, CreditEntry, CreditsStore, MetadataFetchTask, MetadataSource,
-    NfoSidecarError, OnlineTitleRecord, ProtectedCredential,
+    load_metadata_credentials, lock_metadata_credentials, metadata_source_secret_ref,
+    name_matches, normalize_title_key, plan_apply_credits, read_nfo_credits_sidecar,
+    redact_credential_text, save_metadata_credentials, split_credit_names,
+    validate_conflict_policy, validate_match_mode, validate_role, validate_source_format,
+    validate_source_url, validate_sources_json, write_nfo_credits_sidecar, ConcurrentFetchEvent,
+    ConcurrentFetchStats, CreditEditRecord, CreditEntry, CreditsStore, MetadataFetchTask,
+    MetadataSource, NfoSidecarError, OnlineTitleRecord, ProtectedCredential,
 };
 pub use disc_library::actor_director_search_core::{
     SearchStreamEvent, ACTIONS, CONFLICT_POLICIES, CREDITS_STORE_FILE, DEFAULT_TIMEOUT_MS,
@@ -2638,6 +2637,354 @@ mod tests {
         assert_eq!(parallel["active_source_workers"], 3);
         assert_eq!(serial["results"], parallel["results"]);
         assert_eq!(serial["source_errors"], parallel["source_errors"]);
+
+        stop.store(true, Ordering::Relaxed);
+        let _ = server.join();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn concurrent_metadata_fetch_accounts_aggregate_in_flight_memory_in_the_shared_budget() {
+        use std::io::{Read as _, Write as _};
+        use std::net::TcpListener;
+        use std::sync::{Arc, Condvar, Mutex};
+
+        // Serialize against every other test that mutates the shared budget.
+        let _budget_guard = crate::memory_budget::SharedBudgetTestGuard::lock();
+        let baseline = crate::memory_budget::shared_status().resident_system;
+        let default_ceiling = crate::memory_budget::shared_policy().system_ceiling();
+
+        // Each barrier source returns a ~512 KiB body of 512 records. The
+        // shared ceiling holds one body plus a small margin, so the aggregate
+        // draw of the concurrent workers must contend for it: every worker
+        // draws from ONE shared reservation instead of each multiplying the
+        // ceiling (the F1 repair).
+        let body_records = 512usize;
+        let body_estimate = (body_records * 1024) as u64;
+        let headroom = body_estimate + body_estimate / 4;
+        assert!(
+            default_ceiling >= baseline + headroom,
+            "host must offer enough budget headroom for the test: baseline={baseline}, ceiling={default_ceiling}"
+        );
+        let ceiling_total = baseline + headroom;
+        let _ = crate::memory_budget::apply_shared_config(
+            crate::memory_budget::BudgetConfig {
+                mode: crate::memory_budget::ResourceMode::Standard,
+                ceiling: crate::memory_budget::Ceiling::Bytes(ceiling_total),
+                reserve: None,
+            },
+        );
+        assert_eq!(
+            crate::memory_budget::shared_policy().system_ceiling(),
+            ceiling_total
+        );
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = stop.clone();
+        let rv = Arc::new((Mutex::new((0usize, 0usize)), Condvar::new()));
+        let rv_bg = rv.clone();
+
+        let server = std::thread::spawn(move || {
+            let mut handlers = Vec::new();
+            while !stop_bg.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let rv_conn = rv_bg.clone();
+                        handlers.push(std::thread::spawn(move || {
+                            let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
+                            let mut buf = [0u8; 2048];
+                            let n = stream.read(&mut buf).unwrap_or(0);
+                            let req = String::from_utf8_lossy(&buf[..n]);
+                            let path = req
+                                .lines()
+                                .next()
+                                .and_then(|l| l.split_whitespace().nth(1))
+                                .unwrap_or("/");
+                            if !path.starts_with("/barrier/") {
+                                // The fast source answers immediately with a tiny body.
+                                let body = json!({
+                                    "results": [{
+                                        "title": "Delta Film",
+                                        "year": 2021,
+                                        "actors": [{"name": "Amy Adams", "role": "Lead"}]
+                                    }]
+                                })
+                                .to_string();
+                                let resp = format!(
+                                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                    body.len(),
+                                    body
+                                );
+                                let _ = stream.write_all(resp.as_bytes());
+                                return;
+                            }
+                            // Wait until all three barrier sources are connected so
+                            // their workers read their large bodies simultaneously.
+                            let (lock, cvar) = &*rv_conn;
+                            let mut g = lock.lock().unwrap();
+                            g.0 += 1;
+                            let deadline = std::time::Instant::now() + Duration::from_secs(8);
+                            while g.1 < 3 {
+                                let now = std::time::Instant::now();
+                                if now >= deadline {
+                                    break;
+                                }
+                                let (next_g, _) = cvar.wait_timeout(g, deadline - now).unwrap();
+                                g = next_g;
+                            }
+                            let reached = g.1 >= 3;
+                            g.0 = g.0.saturating_sub(1);
+                            drop(g);
+                            if !reached {
+                                let resp = "HTTP/1.1 504 Gateway Timeout\r\nContent-Length: 7\r\nConnection: close\r\n\r\ntimeout";
+                                let _ = stream.write_all(resp.as_bytes());
+                                return;
+                            }
+                            let results: Vec<Value> = (0..body_records)
+                                .map(|i| {
+                                    json!({
+                                        "title": format!("Barrier Film {i:04}"),
+                                        "year": 2021,
+                                        "actors": [{"name": "Amy Adams", "role": "Lead"}],
+                                        "plot": "x".repeat(900),
+                                    })
+                                })
+                                .collect();
+                            let body = json!({"results": results}).to_string();
+                            let resp = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                body.len(),
+                                body
+                            );
+                            let _ = stream.write_all(resp.as_bytes());
+                        }));
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+            for h in handlers {
+                let _ = h.join();
+            }
+        });
+
+        let make_task = |name: &str, route: &str| MetadataFetchTask {
+            source: MetadataSource {
+                name: name.to_owned(),
+                url_template: format!("http://127.0.0.1:{port}{route}"),
+                format: "json".to_owned(),
+                auth_header: None,
+                has_auth_token: false,
+                auth_token_ref: None,
+                auth_token: None,
+                timeout_ms: Some(15_000),
+                enabled: true,
+            },
+            url: format!("http://127.0.0.1:{port}{route}"),
+            timeout: Duration::from_secs(15),
+        };
+        let tasks = vec![
+            make_task("alpha", "/barrier/alpha"),
+            make_task("beta", "/barrier/beta"),
+            make_task("gamma", "/barrier/gamma"),
+            make_task("delta", "/fast/delta"),
+        ];
+
+        let mut delivered = 0usize;
+        let mut errors: Vec<(String, String)> = Vec::new();
+        let stats = fetch_multiple_sources_concurrent(&tasks, 4, None, &mut |ev| {
+            match ev {
+                ConcurrentFetchEvent::Record { .. } => {
+                    delivered += 1;
+                    Ok(())
+                }
+                ConcurrentFetchEvent::SourceError {
+                    source_name, error, ..
+                } => {
+                    errors.push((source_name, error));
+                    Ok(())
+                }
+            }
+        })
+        .unwrap();
+
+        stop.store(true, Ordering::Relaxed);
+        let _ = server.join();
+
+        // The explicit worker count is honored verbatim; the budget never caps
+        // it, and the barrier still observes the sources running concurrently.
+        assert_eq!(stats.total_sources, 4);
+        assert_eq!(stats.worker_count, 4, "stats: {stats:?}");
+        assert!(
+            stats.peak_in_flight >= 3,
+            "concurrency must be preserved under the shared budget: {stats:?}"
+        );
+        assert_eq!(stats.records_fetched, delivered);
+        assert!(
+            stats.failed_sources >= 2,
+            "the aggregate budget must force contention among concurrent workers: {stats:?}"
+        );
+        assert!(stats.records_fetched >= 1);
+        assert_eq!(errors.len(), stats.failed_sources);
+        for (source_name, err) in &errors {
+            assert!(
+                err.contains("resident memory"),
+                "source {source_name} must fail with a truthful aggregate budget error: {err}"
+            );
+        }
+
+        // The single aggregate reservation is fully released when the run ends.
+        let status = crate::memory_budget::shared_status();
+        assert_eq!(
+            status.resident_system, baseline,
+            "the aggregate reservation must be fully released when the run ends"
+        );
+        assert!(
+            !status
+                .modules
+                .iter()
+                .any(|m| m.name.starts_with("actor-director-metadata-fetch")),
+            "no aggregate reservation module may remain: {:?}",
+            status.modules.iter().map(|m| &m.name).collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn online_status_reports_partial_when_only_some_sources_fail_and_error_when_all_fail() {
+        use std::io::{Read as _, Write as _};
+        use std::net::TcpListener;
+        use std::sync::Arc;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = stop.clone();
+
+        let server = std::thread::spawn(move || {
+            let mut handlers = Vec::new();
+            while !stop_bg.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        handlers.push(std::thread::spawn(move || {
+                            let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+                            let mut buf = [0u8; 2048];
+                            let n = stream.read(&mut buf).unwrap_or(0);
+                            let req = String::from_utf8_lossy(&buf[..n]);
+                            let path = req
+                                .lines()
+                                .next()
+                                .and_then(|l| l.split_whitespace().nth(1))
+                                .unwrap_or("/");
+                            let resp = if path.starts_with("/good") {
+                                let body = json!({
+                                    "results": [{
+                                        "title": "Unrelated Film",
+                                        "year": 2020,
+                                        "actors": [{"name": "Amy Adams", "role": "Lead"}]
+                                    }]
+                                })
+                                .to_string();
+                                format!(
+                                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                    body.len(),
+                                    body
+                                )
+                            } else {
+                                "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 11\r\nConnection: close\r\n\r\nunavailable".to_owned()
+                            };
+                            let _ = stream.write_all(resp.as_bytes());
+                        }));
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+            for h in handlers {
+                let _ = h.join();
+            }
+        });
+
+        let root = scratch_dir("online-status");
+        let cfg = Config {
+            catalog_dir: root.join(".catalog"),
+            scan: ScanOptions::default(),
+            digest_content: false,
+            auto_group_franchises: false,
+        };
+        let good = format!("http://127.0.0.1:{port}/good/catalog");
+        let bad_one = format!("http://127.0.0.1:{port}/bad/one");
+        let bad_two = format!("http://127.0.0.1:{port}/bad/two");
+
+        // search: one source succeeds with zero matches, one fails -> partial,
+        // never "queried" (which would hide the failure) and never "error".
+        let mixed = operation(
+            &json!({
+                "action": "search",
+                "root": root.display().to_string(),
+                "actor": "Nobody Here",
+                "metadata_sources": [good.clone(), bad_one.clone()],
+                "source_workers": 2,
+            }),
+            &cfg,
+        )
+        .unwrap();
+        assert_eq!(mixed["online_status"], "partial");
+        assert_eq!(mixed["online_matched"], 0);
+        assert_eq!(mixed["source_errors"].as_array().unwrap().len(), 1);
+
+        // search: every source fails with zero matches -> error.
+        let all_bad = operation(
+            &json!({
+                "action": "search",
+                "root": root.display().to_string(),
+                "actor": "Nobody Here",
+                "metadata_sources": [bad_one.clone(), bad_two.clone()],
+                "source_workers": 2,
+            }),
+            &cfg,
+        )
+        .unwrap();
+        assert_eq!(all_bad["online_status"], "error");
+        assert_eq!(all_bad["online_matched"], 0);
+        assert_eq!(all_bad["source_errors"].as_array().unwrap().len(), 2);
+
+        // online_search: every source fails -> truthful scoped error.
+        let online_all_bad = operation(
+            &json!({
+                "action": "online_search",
+                "actor": "Nobody Here",
+                "metadata_sources": [bad_one.clone()],
+                "source_workers": 1,
+            }),
+            &cfg,
+        );
+        assert!(
+            online_all_bad.is_err(),
+            "all-failed online_search must return an error: {online_all_bad:?}"
+        );
+
+        // online_search: zero matches with one failing source -> partial.
+        let online_mixed = operation(
+            &json!({
+                "action": "online_search",
+                "actor": "Nobody Here",
+                "metadata_sources": [good.clone(), bad_two.clone()],
+                "source_workers": 2,
+            }),
+            &cfg,
+        )
+        .unwrap();
+        assert_eq!(online_mixed["online_status"], "partial");
+        assert_eq!(online_mixed["matched"], 0);
+        assert_eq!(online_mixed["source_errors"].as_array().unwrap().len(), 1);
 
         stop.store(true, Ordering::Relaxed);
         let _ = server.join();

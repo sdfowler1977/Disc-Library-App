@@ -8,6 +8,7 @@
 //! verified TLS transport without client-identifying User-Agent headers.
 
 use base64::Engine as _;
+use crate::memory_budget::BudgetLease;
 use disc_os_ffi::pure_tls::{open_chacha20_poly1305, random_bytes, seal_chacha20_poly1305};
 use disc_os_ffi::tls_http::TlsStream;
 use serde::{Deserialize, Serialize};
@@ -19,7 +20,7 @@ use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::mpsc;
+use std::sync::{mpsc, Mutex, MutexGuard};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 pub type R<T> = Result<T, String>;
@@ -2183,14 +2184,191 @@ pub struct ConcurrentFetchStats {
     pub failed_sources: usize,
 }
 
+/// Cancel/progress polling interval for the concurrent-fetch consumer loop.
+///
+/// The consumer wakes on this interval while workers are still fetching so a
+/// cancellation request is noticed promptly instead of waiting for the next
+/// event. This reuses the codebase's existing cited cancellation interval:
+/// the 20 ms (1/50 s) real-time frame pace that `bitcrusher_media.rs` paces
+/// hardware playback by — the "RFC 6716 standard 20 ms interactive audio
+/// frame duration" — documented in `docs/audio-bitcrusher.md`.
+const CANCEL_POLL_INTERVAL: Duration = Duration::from_millis(20);
+
+/// Aggregate in-flight metadata memory for one concurrent fetch run, charged
+/// against the existing shared R16 memory budget as a single [`BudgetLease`].
+///
+/// Every concurrent worker draws from this one shared reservation instead of
+/// each multiplying the system ceiling: raw response bytes held by workers and
+/// parsed records queued for the caller are accounted together, so the
+/// aggregate of concurrently resident metadata bytes stays inside the shared
+/// budget at any worker count. The explicit user worker count is never capped
+/// by the budget; a worker that cannot draw enough budget fails with a
+/// truthful scoped error while the other sources continue.
+pub struct AggregateMetadataBudget {
+    state: Mutex<AggregateMetadataState>,
+}
+
+struct AggregateMetadataState {
+    lease: BudgetLease,
+    raw_bytes: u64,
+    queued_bytes: u64,
+}
+
+impl AggregateMetadataBudget {
+    /// Ledger scope identifying this run's aggregate reservation.
+    const SCOPE: &'static str = "actor-director-metadata-fetch";
+
+    /// An empty aggregate reservation; workers draw from it as they read.
+    pub fn new() -> Self {
+        Self {
+            state: Mutex::new(AggregateMetadataState {
+                lease: BudgetLease::empty(),
+                raw_bytes: 0,
+                queued_bytes: 0,
+            }),
+        }
+    }
+
+    /// Charge `bytes` of raw response memory held by a concurrent worker
+    /// against the aggregate reservation. Returns a truthful scoped error
+    /// when the aggregate exceeds the active shared memory budget.
+    pub fn charge_raw(&self, bytes: u64) -> Result<(), String> {
+        self.charge(true, bytes)
+    }
+
+    /// Charge `bytes` of parsed-record memory queued for the caller against
+    /// the same aggregate reservation.
+    pub fn charge_queued(&self, bytes: u64) -> Result<(), String> {
+        self.charge(false, bytes)
+    }
+
+    /// Release `bytes` of raw response memory once the owning source finished.
+    pub fn release_raw(&self, bytes: u64) {
+        self.release(true, bytes)
+    }
+
+    /// Release `bytes` of queued parsed-record memory once the caller
+    /// consumed them.
+    pub fn release_queued(&self, bytes: u64) {
+        self.release(false, bytes)
+    }
+
+    fn charge(&self, raw: bool, bytes: u64) -> Result<(), String> {
+        let mut state = self.lock_state();
+        if raw {
+            state.raw_bytes = state.raw_bytes.saturating_add(bytes);
+        } else {
+            state.queued_bytes = state.queued_bytes.saturating_add(bytes);
+        }
+        let total = state.raw_bytes.saturating_add(state.queued_bytes);
+        if let Err(err) = state.lease.resize(Self::SCOPE, total, false) {
+            // Roll the counters back so they mirror the retained reservation.
+            if raw {
+                state.raw_bytes = state.raw_bytes.saturating_sub(bytes);
+            } else {
+                state.queued_bytes = state.queued_bytes.saturating_sub(bytes);
+            }
+            return Err(err);
+        }
+        Ok(())
+    }
+
+    fn release(&self, raw: bool, bytes: u64) {
+        let mut state = self.lock_state();
+        if raw {
+            state.raw_bytes = state.raw_bytes.saturating_sub(bytes);
+        } else {
+            state.queued_bytes = state.queued_bytes.saturating_sub(bytes);
+        }
+        let total = state.raw_bytes.saturating_add(state.queued_bytes);
+        let _ = state.lease.resize(Self::SCOPE, total, false);
+    }
+
+    fn lock_state(&self) -> MutexGuard<'_, AggregateMetadataState> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+impl Default for AggregateMetadataBudget {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Tracks one source's raw response bytes inside the [`AggregateMetadataBudget`]
+/// and releases exactly those bytes when the source finishes (success or
+/// failure), so a failing source never leaks its draw on the shared budget.
+struct SourceRawCharge<'a> {
+    budget: &'a AggregateMetadataBudget,
+    bytes: u64,
+}
+
+impl<'a> SourceRawCharge<'a> {
+    fn new(budget: &'a AggregateMetadataBudget) -> Self {
+        Self { budget, bytes: 0 }
+    }
+
+    /// Charge `bytes` just read for this source against the aggregate budget.
+    fn charge(&mut self, bytes: u64) -> Result<(), String> {
+        self.budget.charge_raw(bytes)?;
+        self.bytes = self.bytes.saturating_add(bytes);
+        Ok(())
+    }
+}
+
+impl Drop for SourceRawCharge<'_> {
+    fn drop(&mut self) {
+        if self.bytes > 0 {
+            self.budget.release_raw(self.bytes);
+        }
+    }
+}
+
+/// Approximate in-flight heap bytes of one parsed record queued for the
+/// caller: the record struct itself plus every owned string field's UTF-8
+/// length and each actor entry.
+fn record_in_flight_bytes(record: &OnlineTitleRecord) -> u64 {
+    let mut bytes = std::mem::size_of::<OnlineTitleRecord>() as u64;
+    bytes += record.source.len() as u64;
+    bytes += record.title.len() as u64;
+    bytes += record.format.len() as u64;
+    if let Some(id) = &record.external_id {
+        bytes += id.len() as u64;
+    }
+    for entry in &record.actors {
+        bytes += entry.name.len() as u64;
+        if let Some(role) = &entry.role {
+            bytes += role.len() as u64;
+        }
+    }
+    for director in &record.directors {
+        bytes += director.len() as u64;
+    }
+    if let Some(genre) = &record.genre {
+        bytes += genre.len() as u64;
+    }
+    if let Some(plot) = &record.plot {
+        bytes += plot.len() as u64;
+    }
+    bytes
+}
+
 /// Fetch multiple metadata sources concurrently across up to `requested_workers`
 /// threads (honoring explicit user worker counts without capping them to CPU
-/// core count, bounded only by the number of source tasks).
+/// core count, bounded only by the number of source tasks; a zero-worker
+/// request still runs one worker because the pool is never empty).
 ///
 /// Records and per-source errors are streamed to `on_event` on the caller's
 /// thread as soon as they arrive. One failing source emits a scoped
 /// [`ConcurrentFetchEvent::SourceError`] and never discards results from other
 /// sources.
+///
+/// The aggregate in-flight metadata memory of the whole run — raw response
+/// bytes held by every worker plus records queued for the caller — is charged
+/// against the existing shared R16 memory budget as a single
+/// [`AggregateMetadataBudget`] reservation, so the aggregate stays inside the
+/// shared budget at any worker count instead of each worker multiplying the
+/// system ceiling.
 pub fn fetch_multiple_sources_concurrent(
     tasks: &[MetadataFetchTask],
     requested_workers: usize,
@@ -2202,8 +2380,13 @@ pub fn fetch_multiple_sources_concurrent(
     }
     check_cancelled(cancel)?;
 
+    // The worker pool is never empty: even a zero-worker request runs one
+    // worker, and the pool is bounded only by the number of source tasks.
     let pool = requested_workers.max(1).min(tasks.len());
     if pool <= 1 {
+        // A single worker still draws from the same shared-budget reservation
+        // so the serial path accounts its in-flight metadata identically.
+        let budget = AggregateMetadataBudget::new();
         let mut records_fetched = 0usize;
         let mut failed_sources = 0usize;
         for (source_index, task) in tasks.iter().enumerate() {
@@ -2229,6 +2412,7 @@ pub fn fetch_multiple_sources_concurrent(
                     }
                     Ok(())
                 },
+                Some(&budget),
             );
             if let Some(err) = callback_err {
                 return Err(err);
@@ -2259,6 +2443,12 @@ pub fn fetch_multiple_sources_concurrent(
         AtomicBool::new(cancel.is_some_and(|flag| flag.load(Ordering::Acquire)));
     let (tx, rx) = mpsc::channel::<ConcurrentFetchEvent>();
 
+    // One aggregate reservation in the existing shared R16 memory budget
+    // covers the in-flight metadata of every concurrent worker, including
+    // the records queued for the caller, so the aggregate stays inside the
+    // shared budget instead of each worker multiplying the system ceiling.
+    let budget = AggregateMetadataBudget::new();
+
     let mut spawned = 0usize;
     let mut records_fetched = 0usize;
     let mut failed_sources = 0usize;
@@ -2272,6 +2462,7 @@ pub fn fetch_multiple_sources_concurrent(
             let in_flight_ref = &in_flight;
             let peak_ref = &peak_in_flight;
             let cancel_ref = &effective_cancel;
+            let budget_ref = &budget;
             let ext_cancel = cancel;
             let spawn_result = std::thread::Builder::new()
                 .name("metadata-fetch".to_owned())
@@ -2299,6 +2490,17 @@ pub fn fetch_multiple_sources_concurrent(
                         &mut |record| {
                             let seq = record_index;
                             record_index += 1;
+                            // The parsed record occupies memory from the moment
+                            // it is queued for the caller until it is delivered,
+                            // so draw it from the shared aggregate budget too.
+                            budget_ref
+                                .charge_queued(record_in_flight_bytes(&record))
+                                .map_err(|err| {
+                                    format!(
+                                        "{NAME}: queued metadata records from {}: {err}",
+                                        task.source.name
+                                    )
+                                })?;
                             tx_worker
                                 .send(ConcurrentFetchEvent::Record {
                                     source_index,
@@ -2307,6 +2509,7 @@ pub fn fetch_multiple_sources_concurrent(
                                 })
                                 .map_err(|_| format!("{NAME}: cancelled"))
                         },
+                        Some(budget_ref),
                     );
                     in_flight_ref.fetch_sub(1, Ordering::AcqRel);
 
@@ -2361,6 +2564,7 @@ pub fn fetch_multiple_sources_concurrent(
                         }
                         Ok(())
                     },
+                    Some(&budget),
                 );
                 if let Some(err) = local_cb_err {
                     callback_err = Some(err);
@@ -2395,16 +2599,27 @@ pub fn fetch_multiple_sources_concurrent(
                 callback_err = Some(format!("{NAME}: cancelled"));
                 break;
             }
-            match rx.recv_timeout(Duration::from_millis(20)) {
+            match rx.recv_timeout(CANCEL_POLL_INTERVAL) {
                 Ok(event) => {
-                    match &event {
-                        ConcurrentFetchEvent::Record { .. } => records_fetched += 1,
-                        ConcurrentFetchEvent::SourceError { .. } => failed_sources += 1,
-                    }
+                    let queued_bytes = match &event {
+                        ConcurrentFetchEvent::Record { record, .. } => {
+                            records_fetched += 1;
+                            Some(record_in_flight_bytes(record))
+                        }
+                        ConcurrentFetchEvent::SourceError { .. } => {
+                            failed_sources += 1;
+                            None
+                        }
+                    };
                     if let Err(err) = on_event(event) {
                         effective_cancel.store(true, Ordering::Release);
                         callback_err = Some(err);
                         break;
+                    }
+                    // The record left the queue and is now owned by the
+                    // caller, so release its draw on the aggregate budget.
+                    if let Some(bytes) = queued_bytes {
+                        budget.release_queued(bytes);
                     }
                 }
                 Err(mpsc::RecvTimeoutError::Timeout) => continue,
@@ -2438,13 +2653,15 @@ pub fn fetch_online_records_streaming(
     timeout: Duration,
     cancel: Option<&AtomicBool>,
     on_record: &mut dyn FnMut(OnlineTitleRecord) -> R<()>,
+    budget: Option<&AggregateMetadataBudget>,
 ) -> R<usize> {
     let secret_slice = source
         .auth_token
         .as_ref()
         .map(ProtectedCredential::expose)
         .filter(|s| !s.is_empty());
-    let result = fetch_online_records_streaming_inner(source, url, timeout, cancel, on_record);
+    let result =
+        fetch_online_records_streaming_inner(source, url, timeout, cancel, on_record, budget);
     result.map_err(|err| match secret_slice {
         Some(secret) => redact_credential_text(&err, &[secret]),
         None => err,
@@ -2457,9 +2674,14 @@ fn fetch_online_records_streaming_inner(
     timeout: Duration,
     cancel: Option<&AtomicBool>,
     on_record: &mut dyn FnMut(OnlineTitleRecord) -> R<()>,
+    budget: Option<&AggregateMetadataBudget>,
 ) -> R<usize> {
     validate_source_url(url)?;
     check_cancelled(cancel)?;
+    // This source's raw response bytes are charged against the shared
+    // aggregate budget and released exactly when this function returns,
+    // whether it succeeds or fails.
+    let mut raw_charge = budget.map(|b| SourceRawCharge::new(b));
     let (mime, mut reader) = open_metadata_stream(source, url, timeout, cancel)?;
     let format = resolve_effective_format(&source.format, &mime, url);
     let mut count = 0usize;
@@ -2484,6 +2706,11 @@ fn fetch_online_records_streaming_inner(
                     source.name
                 ));
             }
+            if let Some(charge) = raw_charge.as_mut() {
+                charge.charge(n as u64).map_err(|err| {
+                    format!("{NAME}: reading stream from {}: {err}", source.name)
+                })?;
+            }
             let trimmed = line.trim();
             if trimmed.is_empty() {
                 continue;
@@ -2500,7 +2727,7 @@ fn fetch_online_records_streaming_inner(
         return Ok(count);
     }
 
-    let bytes = read_bounded_stream(&mut reader, &source.name, cancel)?;
+    let bytes = read_bounded_stream(&mut reader, &source.name, cancel, raw_charge.as_mut())?;
     let text = String::from_utf8(bytes)
         .map_err(|_| format!("{NAME}: metadata source {} returned non-UTF-8 data", source.name))?;
     let trimmed = text.trim();
@@ -2602,6 +2829,7 @@ fn read_bounded_stream(
     reader: &mut dyn Read,
     source_name: &str,
     cancel: Option<&AtomicBool>,
+    mut charge: Option<&mut SourceRawCharge>,
 ) -> R<Vec<u8>> {
     let ceiling = crate::memory_budget::shared_policy().system_ceiling();
     let mut out = Vec::new();
@@ -2618,6 +2846,13 @@ fn read_bounded_stream(
             return Err(format!(
                 "{NAME}: response from {source_name} exceeded active memory budget"
             ));
+        }
+        // Draw these bytes from the shared aggregate budget as they arrive so
+        // the run fails truthfully instead of reading past the budget.
+        if let Some(charge) = charge.as_mut() {
+            charge.charge(n as u64).map_err(|err| {
+                format!("{NAME}: reading response from {source_name}: {err}")
+            })?;
         }
         out.extend_from_slice(&buf[..n]);
     }
@@ -3419,6 +3654,8 @@ mod tests {
                 url_template: format!("http://127.0.0.1:{port}{route}"),
                 format: "json".to_owned(),
                 auth_header: None,
+                has_auth_token: false,
+                auth_token_ref: None,
                 auth_token: None,
                 timeout_ms: Some(5000),
                 enabled: true,
@@ -3471,6 +3708,78 @@ mod tests {
         let titles: Vec<&str> = records.iter().map(|(_, _, t)| t.as_str()).collect();
         assert_eq!(titles, vec!["Alpha Film", "Beta Film", "Gamma Film"]);
         assert_eq!(errors, vec![(1, "broken".to_owned())]);
+    }
+
+    #[test]
+    fn aggregate_metadata_budget_accounts_in_flight_metadata_in_the_shared_budget() {
+        use crate::memory_budget::{
+            enter_local_config, shared_policy, shared_status, BudgetConfig, Ceiling,
+            ResourceMode, SharedBudgetTestGuard,
+        };
+
+        // Serialize against every other test that mutates the shared budget.
+        let _guard = SharedBudgetTestGuard::lock();
+        let baseline = shared_status().resident_system;
+        // The same exact-fit headroom pattern the shared ledger tests use: a
+        // configured ceiling leaves room for one small draw and no more.
+        let headroom = 32 * 1024u64;
+        let _local = enter_local_config(BudgetConfig {
+            mode: ResourceMode::Standard,
+            ceiling: Ceiling::Bytes(baseline + headroom),
+            reserve: None,
+        });
+        assert_eq!(shared_policy().system_ceiling(), baseline + headroom);
+
+        let budget = AggregateMetadataBudget::new();
+
+        // Two independent draws — the raw stream bytes one worker holds plus
+        // a queued record another worker sent — together consume the entire
+        // shared headroom. This is the F1 repair: every worker draws from ONE
+        // aggregate reservation, so N workers account for N draws against the
+        // shared ceiling instead of N workers each multiplying it.
+        let first = headroom / 2;
+        let second = headroom - first;
+        budget.charge_raw(first).unwrap();
+        budget.charge_queued(second).unwrap();
+
+        // A third draw past the ceiling fails truthfully, and its counters
+        // roll back so they mirror the retained reservation.
+        let err = budget.charge_raw(1).unwrap_err();
+        assert!(
+            err.contains("bytes of resident memory") && err.contains("allows"),
+            "failure must state the requested and allowed bytes: {err}"
+        );
+        assert!(
+            err.contains(&(baseline + headroom).to_string()),
+            "failure must name the active ceiling: {err}"
+        );
+
+        // The aggregate reservation is visible in the shared ledger under the
+        // run's scope while it holds memory.
+        let status = shared_status();
+        assert!(
+            status
+                .modules
+                .iter()
+                .any(|m| m.name.starts_with(AggregateMetadataBudget::SCOPE)),
+            "aggregate reservation must appear in the shared ledger: {:?}",
+            status.modules.iter().map(|m| &m.name).collect::<Vec<_>>()
+        );
+        assert!(status.resident_system >= baseline + headroom);
+
+        // Releasing every draw restores the baseline and leaves no scope
+        // module behind.
+        budget.release_raw(first);
+        budget.release_queued(second);
+        let status = shared_status();
+        assert_eq!(status.resident_system, baseline);
+        assert!(
+            !status
+                .modules
+                .iter()
+                .any(|m| m.name.starts_with(AggregateMetadataBudget::SCOPE)),
+            "released aggregate reservation must leave the shared ledger"
+        );
     }
 
     #[test]
