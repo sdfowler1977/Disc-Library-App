@@ -2777,6 +2777,11 @@ pub(crate) fn validate_strict_operation_fields(
                     return Err("Invalid digest: expected a boolean or null.".into());
                 }
             }
+            if let Some(include_nfo) = fields.get("include_nfo") {
+                if !include_nfo.is_boolean() && !include_nfo.is_null() {
+                    return Err("Invalid include_nfo: expected a boolean or null.".into());
+                }
+            }
             if matches!(action.as_str(), "order_collections") {
                 validate_collection_text_list(fields.get("names"), "names")?;
             }
@@ -2804,6 +2809,18 @@ pub(crate) fn validate_strict_operation_fields(
             if let Some(digest) = fields.get("digest") {
                 if !digest.is_boolean() && !digest.is_null() {
                     return Err("Invalid digest: expected a boolean or null.".into());
+                }
+            }
+            if let Some(include_nfo) = fields.get("include_nfo") {
+                if !include_nfo.is_boolean() && !include_nfo.is_null() {
+                    return Err("Invalid include_nfo: expected a boolean or null.".into());
+                }
+            }
+            if let Some(filters) = fields.get("filters").and_then(Value::as_object) {
+                if let Some(include_nfo) = filters.get("include_nfo") {
+                    if !include_nfo.is_boolean() && !include_nfo.is_null() {
+                        return Err("Invalid include_nfo: expected a boolean or null.".into());
+                    }
                 }
             }
             if let Some(workers) = fields.get("workers") {
@@ -3327,6 +3344,9 @@ list, show, plan, apply, status, save, duplicate, delete, import, export and pre
                 .and_then(Value::as_str)
                 .ok_or("The streaming_outputs action must be text")?;
             crate::streaming_outputs::validate_request(action, fields)?;
+        }
+        "composition_outputs" => {
+            crate::composition_outputs::validate(fields, false)?;
         }
         "broadcast_capture" => {
             crate::broadcast_capture::validate_request(fields)?;
@@ -8443,6 +8463,7 @@ pub fn operation_arguments(name: &str, args: &[String]) -> R<String> {
             | "render_delay"
             | "source_scroll"
             | "streaming_outputs"
+            | "composition_outputs"
             | "ad_breaks"
             | "silence_splitting"
             | "stream_health"
@@ -9251,6 +9272,10 @@ fn operation_defaults_inner(
             text,
             active_streaming_limits(),
         )?;
+        return Ok(values);
+    }
+    if name == "composition_outputs" {
+        crate::composition_outputs::validate(&values, true)?;
         return Ok(values);
     }
     if name == "conversion_profiles" {
@@ -10276,6 +10301,10 @@ pub fn operation_cancellable(
             let x = operation_input(name, input, false)?;
             crate::stereo_media::operation(&x, cancel)
         }
+        "composition_outputs" => {
+            let x = operation_input(name, input, false)?;
+            crate::composition_outputs::operation(&x, Some(cancel))
+        }
         "combing_detection" => {
             sync_memory_budget_settings()?;
             let x = operation_input(name, input, false)?;
@@ -10489,6 +10518,7 @@ pub(crate) fn operation_error(name: &str, request: &Value, error: String) -> Str
         "capture_performance"
         | "captions"
         | "streaming_outputs"
+        | "composition_outputs"
         | "recording_pause"
         | "ab_compare"
         | "library_export" => validate_strict_operation_fields(name, fields),
@@ -10806,6 +10836,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
             | "render_delay"
             | "source_scroll"
             | "streaming_outputs"
+            | "composition_outputs"
             | "stream_health"
             | "jpeg2000"
             | "live_chapter_markers"
@@ -10916,6 +10947,18 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
         let allowed = crate::dds_sequence::allowed_fields_for_action(action)?;
         fields.retain(|key, _| allowed.contains(&key.as_str()));
         Some(allowed)
+    } else if name == "composition_outputs" {
+        // Every composition action reads its own fields, and a saved budget or
+        // destination would otherwise reach an action that never reads one and
+        // be refused there. The fields an action does not read are dropped
+        // before the saved settings are merged in.
+        let action = explicit
+            .get("action")
+            .and_then(Value::as_str)
+            .unwrap_or("status");
+        let allowed = crate::composition_outputs::allowed_fields_for_action(action)?;
+        fields.retain(|key, _| allowed.contains(&key.as_str()));
+        Some(allowed)
     } else {
         None
     };
@@ -11000,6 +11043,26 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
             .filter(|text| !text.is_empty())
             .map(str::to_ascii_lowercase)
             .unwrap_or_else(|| "search".to_owned());
+        let has_saved = explicit
+            .get("saved")
+            .and_then(Value::as_str)
+            .is_some_and(|text| !text.trim().is_empty());
+        let has_explicit_include_nfo = explicit.contains_key("include_nfo")
+            || explicit
+                .get("filters")
+                .and_then(Value::as_object)
+                .is_some_and(|filters| filters.contains_key("include_nfo"));
+        if action == "save" || (action == "search" && has_saved) {
+            if !explicit.contains_key("include_nfo") {
+                fields.remove("include_nfo");
+            }
+        } else if !has_explicit_include_nfo {
+            if let Ok((saved, origin)) = settings.get_with_origin("library.credits.include_nfo") {
+                if origin != Origin::BuiltInDefault {
+                    fields.insert("include_nfo".into(), saved.to_json());
+                }
+            }
+        }
         let allowed = crate::library_search::allowed_fields_for_action(&action)?;
         fields.retain(|key, _| allowed.contains(&key.as_str()));
         Some(allowed)
@@ -11615,6 +11678,8 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
         "psd_sequence" => Some("psd_sequence."),
         "library_playlists" => Some("library_playlists."),
         "farbfeld_sequence" => Some("farbfeld_sequence."),
+        "copy_repair" => Some("copy_repair."),
+        "verified_copy_repair" => Some("copy_repair."),
         "dds_sequence" => Some("dds_sequence."),
         "sgi_rgb_sequence" => Some("sgi_rgb_sequence."),
         "pcx_sequence" => Some("pcx_sequence."),
@@ -12660,6 +12725,8 @@ fn run_operation_inner(
         "dds_sequence" => crate::dds_sequence::operation(&x),
         "sgi_rgb_sequence" => crate::sgi_rgb_sequence::operation(&x),
         "pcx_sequence" => crate::pcx_sequence::operation(&x).map(|report| report.into_parts().0),
+        "verified_copy_repair" => crate::verified_copy_repair::operation(&x),
+        "copy_repair" => crate::copy_repair::operation(&x),
         "jpeg_xl_sequence_export" => crate::jpegxl::operation(&x),
         "capture_playbooks" => {
             let limits = playbook_limits(&x)?;
@@ -12921,6 +12988,7 @@ fn run_operation_inner(
             &crate::media::encoder_families(),
         ),
         "streaming_outputs" => streaming_outputs_operation(&x),
+        "composition_outputs" => crate::composition_outputs::operation(&x, None),
         "stream_health" => stream_health_operation(&x),
         "capture_performance" => capture_performance_operation(&x),
         "jpeg2000" => jpeg2000_operation(&x),

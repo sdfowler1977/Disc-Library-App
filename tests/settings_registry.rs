@@ -3875,6 +3875,46 @@ fn audio_stereo_widening_settings_retain_band_gains_and_requested_workers() {
 }
 
 #[test]
+fn composition_outputs_registers_one_operation_over_the_saved_show() {
+    let key = "composition_outputs";
+    let registry = SettingsRegistry::new();
+    let defaults: Value = serde_json::from_str(&registry.get_text(key).unwrap()).unwrap();
+    assert_eq!(defaults, json!({}), "the composition show starts out empty");
+    let entry = settings_registry::OPERATIONS
+        .iter()
+        .find(|operation| operation.0 == key)
+        .unwrap_or_else(|| panic!("the {key} operation is registered"));
+    assert_eq!(entry.2, "{}", "the registered defaults are not the empty show");
+    for action in [
+        "status",
+        "list",
+        "add",
+        "remove",
+        "rename",
+        "enable",
+        "disable",
+        "bind",
+        "unbind",
+        "budget",
+        "start",
+        "stop",
+        "restart",
+        "check",
+    ] {
+        assert!(
+            entry.1.contains(action),
+            "the {key} description does not name {action}: {}",
+            entry.1
+        );
+    }
+    assert_eq!(
+        settings_registry::setting_category(key),
+        "broadcast_output",
+        "the {key} operation is not filed with the outputs"
+    );
+}
+
+#[test]
 fn library_search_settings_validate_the_default_sort_and_saved_path() {
     let mut reg = SettingsRegistry::new();
 
@@ -5051,6 +5091,27 @@ fn actor_director_tag_search_settings_validate_sources_conflict_policy_and_defau
     assert_eq!(reg.get_u64("library.credits.workers").unwrap(), 0);
     assert!(reg.get_bool("library.credits.include_nfo").unwrap());
     assert!(!reg.get_bool("library.credits.write_nfo").unwrap());
+    reg.set_user("library.credits.include_nfo", SettingValue::Bool(false))
+        .unwrap();
+    assert!(!reg.get_bool("library.credits.include_nfo").unwrap());
+    assert!(reg
+        .set_user(
+            "library.credits.include_nfo",
+            SettingValue::Text("yes".into())
+        )
+        .is_err());
+    reg.set_user("library.credits.include_nfo", SettingValue::Bool(true))
+        .unwrap();
+    assert!(reg.get_bool("library.credits.include_nfo").unwrap());
+    let lib_search_desc = settings_registry::OPERATIONS
+        .iter()
+        .find(|(name, _, _)| *name == "library_search")
+        .map(|(_, desc, _)| *desc)
+        .expect("library_search operation descriptor");
+    assert!(
+        lib_search_desc.contains("include_nfo"),
+        "library_search descriptor must mention include_nfo: {lib_search_desc}"
+    );
 
     // Operation key defaults round-trip and reject unknown or unsafe keys.
     let op_defaults: Value =
