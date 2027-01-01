@@ -12867,6 +12867,9 @@ impl App for Desktop {
         x: &V,
         cancel: &std::sync::atomic::AtomicBool,
     ) -> R<V> {
+        if k == "keyframe_restoration" {
+            return crate::engine_cli::operation_cancellable(k, &x.to_string(), cancel);
+        }
         if k == "audio_bitcrusher" {
             let merged = crate::engine_cli::operation_fields(k, x, false)?;
             return crate::engine_cli::bitcrusher_operation(&merged, Some(cancel));

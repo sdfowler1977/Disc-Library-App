@@ -4,7 +4,7 @@
   "id": "widget.disc-library.operations",
   "surface_identity": "page.disc-library.operations",
   "title": "Operations",
-  "content_digest": "sha256:25ccd480e503e5b6d157fbc11cee001d9cf770c55c551b2dc833e6c487b59c76",
+  "content_digest": "sha256:8bd3598f198cc6e2546ba1402c552192b484e5b3a4b0f116b5919711b77aeda2",
   "controls": {
     "teletext_subtitles": {
       "label": "Teletext subtitles",
@@ -604,6 +604,34 @@
         "accelerator:choice:auto|gpu|npu|cpu",
         "audio_sync_max_offset_ms:uint",
         "audio_resync_horizon_ms:uint"
+      ]
+    },
+    "keyframe_restoration": {
+      "label": "Keyframe restoration",
+      "fields": [
+        "source:path",
+        "output:path",
+        "keyframes:list:frame.uint|strength.float|denoise.float|sharpen.float|brightness.float|contrast.float|red.float|green.float|blue.float|x.uint|y.uint|width.uint|height.uint",
+        "keyframe_interval:uint",
+        "correction_strength:float",
+        "propagation:choice:bidirectional|forward|backward|none",
+        "scene_cut_threshold:float",
+        "cuts:list:frame.uint",
+        "overwrite:bool",
+        "denoise:float",
+        "sharpen:float",
+        "brightness:float",
+        "contrast:float",
+        "decay:float",
+        "max_distance:uint",
+        "consistency:float",
+        "color_tolerance:float",
+        "workers:uint",
+        "accelerator:choice:auto|gpu|npu|cpu",
+        "search_radius:uint",
+        "window_radius:uint",
+        "refinements:uint",
+        "read_cache_frames:uint"
       ]
     },
     "frame_interpolation": {

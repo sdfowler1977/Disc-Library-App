@@ -2385,7 +2385,7 @@ pub fn open_unique_scratch_file(target: &Path, part: &str) -> R<(PathBuf, File)>
             continue;
         }
         let mut opts = OpenOptions::new();
-        opts.write(true).create_new(true);
+        opts.read(true).write(true).create_new(true);
         #[cfg(unix)]
         {
             use std::os::unix::fs::OpenOptionsExt;

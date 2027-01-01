@@ -45,6 +45,7 @@ pub mod studio_compositor;
 pub mod proxy_smartrender;
 pub mod time_remap;
 pub mod frame_interpolation;
+pub mod keyframe_restoration;
 pub mod keyframe_motion;
 pub mod interchange_atoms;
 pub mod legacy_intake;

@@ -20,6 +20,9 @@ use std::time::{Duration, Instant};
 use crate::disc::R;
 use crate::drive_health::{condition_name, BinSeverity, CareArea, GapSeverity};
 
+#[path = "keyframe_restoration/media.rs"]
+pub(crate) mod keyframe_media;
+
 /// Inspect current compute selection with actual device discovery.
 pub fn accelerator_probe(args: &[String]) -> R<String> {
     sync_memory_budget_settings()?;
@@ -9219,6 +9222,14 @@ fn operation_defaults_inner(
     if name == "frame_interpolation" {
         crate::frame_interpolation::validate_defaults(&values)?;
     }
+    if name == "keyframe_restoration" {
+        for key in ["overwrite", "keyframes", "cuts"] {
+            if values.contains_key(key) {
+                return Err(format!("Provide {key} with the source movie"));
+            }
+        }
+        keyframe_media::settings(&Value::Object(values.clone()))?;
+    }
     if name == "spherical_video" {
         crate::spherical_video::validate_defaults(&values)?;
     }
@@ -9985,6 +9996,11 @@ pub fn operation_cancellable(
             let x = operation_input(name, input, false)?;
             crate::private_data_redaction::operation(&x, Some(cancel))
         }
+        "keyframe_restoration" => {
+            sync_memory_budget_settings()?;
+            let x = operation_input(name, input, false)?;
+            keyframe_media::operation(&x, cancel, None)
+        }
         "media_version_grouping" => {
             sync_memory_budget_settings()?;
             let x = operation_input(name, input, false)?;
@@ -10325,6 +10341,19 @@ pub(crate) fn gui_generation_loss(
 
 pub(crate) fn stereo_panel_defaults() -> R<Value> {
     merged_operation_fields("audio_stereo_widening", &json!({}), true, true)
+}
+
+pub(crate) fn keyframe_panel_defaults() -> R<Value> {
+    merged_operation_fields("keyframe_restoration", &json!({}), true, true)
+}
+
+pub(crate) fn gui_keyframe_restoration(
+    input: &str,
+    progress: &keyframe_media::Progress,
+) -> R<Value> {
+    sync_memory_budget_settings()?;
+    let fields = operation_input("keyframe_restoration", input, true)?;
+    keyframe_media::operation(&fields, &progress.cancel, Some(progress))
 }
 
 pub(crate) fn combing_panel_defaults() -> R<Value> {
@@ -10860,6 +10889,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
                 | "recording_recovery_prompt"
                 | "desktop_audio_loopback"
                 | "video_stabilizer"
+                | "keyframe_restoration"
                 | "lip_sync_correction"
                 | "time_remap"
                 | "frame_interpolation"
@@ -11182,6 +11212,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
         "transport_rist" => Some("rist."),
         "time_remap" => Some("time_remap."),
         "frame_interpolation" => Some("frame_interpolation."),
+        "keyframe_restoration" => Some("keyframe_restoration."),
         "motion_blur" => Some("motion_blur."),
         "alpha_channel_export" => Some("alpha_channel_export."),
         "subtitle_image_recognition" => Some("subtitle_image_recognition."),
@@ -12240,6 +12271,10 @@ fn run_operation_inner(
         | "time_remap" | "multicam_sync" | "audio_loudness" | "audio_mastering" | "audio_route"
         | "speech_boost" | "spoken_language" | "audio_ducking" | "live_voice_chain" => {
             sound::operation(name, &x)
+        }
+        "keyframe_restoration" => {
+            let token = crate::net::operation_token().unwrap_or_default();
+            keyframe_media::operation(&x, &token, None)
         }
         "frame_interpolation" => sound::operation(name, &x),
         "ab_compare" => comparison::operation(&x),

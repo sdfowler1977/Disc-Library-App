@@ -31,6 +31,47 @@ fn properties_silence_splitting(_name: &str, props: &mut Value) {
 }
 
 #[inline(never)]
+fn properties_keyframe_restoration(_name: &str, props: &mut Value) {
+    let uint = json!({"type":"integer","minimum":0});
+    let fraction = json!({"type":"number","minimum":0,"maximum":1});
+    let offset = json!({"type":"number","minimum":-1,"maximum":1});
+    let gain = json!({"type":"number","minimum":0});
+    let positive = json!({"type":"integer","minimum":1});
+    for key in ["source", "output"] {
+        props[key]["minLength"] = json!(1);
+    }
+    for key in [
+        "denoise",
+        "correction_strength",
+        "decay",
+        "color_tolerance",
+        "scene_cut_threshold",
+    ] {
+        props[key] = fraction.clone();
+    }
+    for key in ["sharpen", "contrast", "consistency"] {
+        props[key] = gain.clone();
+    }
+    for key in ["search_radius", "window_radius"] {
+        props[key] = positive.clone();
+    }
+    props["read_cache_frames"] = json!({"type":"integer","minimum":2});
+    props["accelerator"] = json!({"type":"string","enum":["auto","gpu","npu","cpu"]});
+    props["brightness"] = offset.clone();
+    let mut keyframe = record(json!({
+        "frame":uint, "strength":fraction, "denoise":fraction,
+        "brightness":offset, "contrast":gain, "sharpen":gain,
+        "red":offset, "green":offset, "blue":offset,
+        "x":uint, "y":uint, "width":positive, "height":positive
+    }));
+    keyframe["required"] = json!(["frame"]);
+    props["keyframes"] = json!({"type":"array","items":{"anyOf":[uint,keyframe]}});
+    let mut cut = record(json!({"frame":positive}));
+    cut["required"] = json!(["frame"]);
+    props["cuts"] = json!({"type":"array","items":{"anyOf":[positive,cut]}});
+}
+
+#[inline(never)]
 fn properties_combing_detection(_name: &str, props: &mut Value) {
     for key in ["source", "report", "output"] {
         props[key] = json!({"type":"string","minLength":1});
@@ -1110,6 +1151,7 @@ static OPERATION_PROPERTY_PATCHERS: &[(&str, fn(&str, &mut Value))] = &[
         "generation_loss_detection",
         properties_generation_loss_detection,
     ),
+    ("keyframe_restoration", properties_keyframe_restoration),
     ("combing_detection", properties_combing_detection),
     ("watch_state", properties_watch_state),
     ("lip_sync_correction", properties_lip_sync_correction),
@@ -1207,8 +1249,12 @@ fn direct(name: &str, description: &str, defaults: &str) -> Value {
             "default":0.05,"description":"Duration of each smoothed edge as a fraction of the period"});
         props["bitrate_kbps"]["maximum"] = json!(u32::MAX);
     }
-    if matches!(name, "target_quality_encoding" | "bloom_effect") {
+    if matches!(
+        name,
+        "target_quality_encoding" | "keyframe_restoration" | "bloom_effect"
+    ) {
         schema["required"] = json!(["source", "output"]);
+        schema["additionalProperties"] = json!(false);
     } else if name == "lip_sync_correction" {
         schema["required"] = json!(["source"]);
     }

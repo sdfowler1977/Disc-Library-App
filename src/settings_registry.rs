@@ -7318,6 +7318,11 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         r#"{"speed":1}"#,
     ),
     (
+        "keyframe_restoration",
+        "Keyframe restoration (source, output, keyframes, keyframe_interval, correction_strength, denoise, sharpen, brightness, contrast, propagation, decay, max_distance, scene_cut_threshold, cuts, consistency, color_tolerance, search_radius, window_radius, refinements, read_cache_frames, workers, accelerator, overwrite). Keyframes are zero-based frame numbers or objects with frame, strength, correction overrides, red, green, blue and optional x, y, width, height.",
+        r#"{"keyframe_interval":0,"correction_strength":1.0,"denoise":0.75,"sharpen":0.15,"brightness":0.0,"contrast":1.0,"propagation":"bidirectional","decay":1.0,"max_distance":0,"scene_cut_threshold":0.24,"consistency":1.5,"color_tolerance":0.2,"search_radius":12,"window_radius":3,"refinements":2,"read_cache_frames":2,"workers":0,"accelerator":"auto"}"#,
+    ),
+    (
         "frame_interpolation",
         "Frame interpolation (source or source_path, output, target_fps, scene_cut_threshold, refinements, search_radius, window_radius, workers, accelerator, container, video_codec, audio_codec, rate_control, bitrate_kbps, max_bitrate_kbps, qp, crf, passes, keyframe_interval, bit_depth, chroma, preserve_alpha, audio_bitrate_kbps, audio_bit_depth)",
         r#"{"target_fps":"source","scene_cut_threshold":0.2,"refinements":4,"search_radius":0,"window_radius":0,"workers":0,"accelerator":"auto","container":"auto","video_codec":"auto","audio_codec":"auto","rate_control":"vbr_1pass","bitrate_kbps":0,"max_bitrate_kbps":0,"qp":18,"crf":18.0,"passes":1,"keyframe_interval":0,"bit_depth":"auto","chroma":"auto","preserve_alpha":true,"audio_bitrate_kbps":0,"audio_bit_depth":"auto"}"#,
@@ -8519,6 +8524,80 @@ static STUDIO_SPECS_2: &[DescriptorSpec] = &[
         DefaultSpec::Text("auto"),
         Rule::Choice(&["auto", "gpu", "npu", "cpu"]),
         BOTH_MODES, 2,
+    ),
+    DescriptorSpec::new(
+        "keyframe_restoration.correction_strength", "Overall correction strength", ValueType::Float, Unit::Level,
+        DefaultSpec::Float(1.0), Rule::Fraction, BOTH_MODES, 2,
+    ),
+    DescriptorSpec::new(
+        "keyframe_restoration.denoise", "Median noise reduction", ValueType::Float, Unit::Level,
+        DefaultSpec::Float(0.75), Rule::Fraction, BOTH_MODES, 2,
+    ),
+    DescriptorSpec::new(
+        "keyframe_restoration.sharpen", "Detail gain", ValueType::Float, Unit::Level,
+        DefaultSpec::Float(0.15), Rule::NonNegative, BOTH_MODES, 2,
+    ),
+    DescriptorSpec::new(
+        "keyframe_restoration.brightness", "Brightness offset", ValueType::Float, Unit::Level,
+        DefaultSpec::Float(0.0), Rule::BoundedFloat { min: -1.0, max: 1.0 }, BOTH_MODES, 2,
+    ),
+    DescriptorSpec::new(
+        "keyframe_restoration.contrast", "Contrast multiplier", ValueType::Float, Unit::Level,
+        DefaultSpec::Float(1.0), Rule::NonNegative, BOTH_MODES, 2,
+    ),
+    DescriptorSpec::new(
+        "keyframe_restoration.decay", "Correction retained per frame", ValueType::Float, Unit::Level,
+        DefaultSpec::Float(1.0), Rule::Fraction, BOTH_MODES, 2,
+    ),
+    DescriptorSpec::new(
+        "keyframe_restoration.scene_cut_threshold", "Scene change threshold", ValueType::Float, Unit::Ratio,
+        DefaultSpec::Float(0.24), Rule::Fraction, BOTH_MODES, 2,
+    ),
+    DescriptorSpec::new(
+        "keyframe_restoration.consistency", "Round-trip flow tolerance in pixels", ValueType::Float, Unit::Pixels,
+        DefaultSpec::Float(1.5), Rule::NonNegative, BOTH_MODES, 2,
+    ),
+    DescriptorSpec::new(
+        "keyframe_restoration.color_tolerance", "Maximum channel change after alignment", ValueType::Float, Unit::Ratio,
+        DefaultSpec::Float(0.2), Rule::Fraction, BOTH_MODES, 2,
+    ),
+    DescriptorSpec::new(
+        "keyframe_restoration.keyframe_interval", "Automatic spacing in frames (zero for manual or shot starts)", ValueType::Int, Unit::Count,
+        DefaultSpec::Int(0), Rule::NonNegativeU64, BOTH_MODES, 2,
+    ),
+    DescriptorSpec::new(
+        "keyframe_restoration.max_distance", "Propagation distance in frames (zero for entire shot)", ValueType::Int, Unit::Count,
+        DefaultSpec::Int(0), Rule::NonNegativeU64, BOTH_MODES, 2,
+    ),
+    DescriptorSpec::new(
+        "keyframe_restoration.search_radius", "Maximum displacement in pixels", ValueType::Int, Unit::Pixels,
+        DefaultSpec::Int(12), Rule::MinInt { min: 1 }, BOTH_MODES, 2,
+    ),
+    DescriptorSpec::new(
+        "keyframe_restoration.window_radius", "Patch radius in pixels", ValueType::Int, Unit::Pixels,
+        DefaultSpec::Int(3), Rule::MinInt { min: 1 }, BOTH_MODES, 2,
+    ),
+    DescriptorSpec::new(
+        "keyframe_restoration.refinements", "Subpixel motion refinements", ValueType::Int, Unit::Count,
+        DefaultSpec::Int(2), Rule::NonNegativeU64, BOTH_MODES, 2,
+    ),
+    DescriptorSpec::new(
+        "keyframe_restoration.read_cache_frames", "Decoded picture cache in frames", ValueType::Int, Unit::Count,
+        DefaultSpec::Int(2), Rule::MinInt { min: 2 }, BOTH_MODES, 2,
+    ),
+    DescriptorSpec::new(
+        "keyframe_restoration.workers", "Restoration workers (zero for all available cores)", ValueType::Int, Unit::Count,
+        DefaultSpec::Int(0), Rule::NonNegativeU64, BOTH_MODES, 2,
+    ),
+    DescriptorSpec::new(
+        "keyframe_restoration.propagation", "Correction propagation", ValueType::Text, Unit::Choice,
+        DefaultSpec::Text("bidirectional"),
+        Rule::Choice(&["bidirectional", "forward", "backward", "none"]), BOTH_MODES, 2,
+    ),
+    DescriptorSpec::new(
+        "keyframe_restoration.accelerator", "Compute route for keyframe restoration", ValueType::Text, Unit::Choice,
+        DefaultSpec::Text("auto"),
+        Rule::Choice(&["auto", "gpu", "npu", "cpu"]), BOTH_MODES, 2,
     ),
     DescriptorSpec::new(
         "frame_interpolation.target_fps", "Target constant frame rate (source rate when empty)", ValueType::Text, Unit::FramesPerSecond,
@@ -15679,6 +15758,8 @@ pub fn setting_category(key: &str) -> &'static str {
         || key == "time_remap"
         || key.starts_with("time_remap.")
         || key == "frame_interpolation"
+        || key == "keyframe_restoration"
+        || key.starts_with("keyframe_restoration.")
         || key.starts_with("frame_interpolation.")
         || key == "generation_loss_detection"
         || key.starts_with("generation_loss_detection.")

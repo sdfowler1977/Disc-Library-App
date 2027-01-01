@@ -280,7 +280,10 @@ fn video_stbl(
             .get(start + 78..end)
             .ok_or("Truncated visual sample")?;
         for (tag, s, e) in children(extra)? {
-            if matches!(&tag, b"pasp" | b"clap" | b"fiel" | b"colr" | b"mdcv" | b"clli" | b"gama")
+            if matches!(
+                &tag,
+                b"pasp" | b"clap" | b"fiel" | b"colr" | b"mdcv" | b"clli" | b"gama" | b"st3d" | b"sv3d"
+            )
             {
                 entry.extend(atom(&tag, &extra[s..e])?);
             }
@@ -629,7 +632,7 @@ pub(crate) fn rewrite_iso(
         ) {
             chunks.extend(audio_chunks(stbl, &media)?);
         } else {
-            return Err("movie contains an unsupported non-audio track".into());
+            return Err("Movie contains an unsupported auxiliary track".into());
         }
     }
     if video_count != 1 {
@@ -650,7 +653,7 @@ pub(crate) fn rewrite_iso(
     out.write_all(&[0; 16]).map_err(|e| e.to_string())?;
     let video_offset = video_header + 16;
     let (format, sizes) = encode(&mut input, out, durations.len())?;
-    if sizes.len() != durations.len() || sizes.contains(&0) {
+    if sizes.is_empty() || sizes.len() != durations.len() || sizes.contains(&0) {
         return Err("Encoded samples do not match the video timeline".into());
     }
     chunks.sort_unstable_by_key(|c| c.0);
@@ -899,6 +902,39 @@ fn matroska_clock(track: &crate::legacy_footage::MatroskaVideoPackets) -> R<(u32
     Ok(((1_000_000_000 / tick_ns) as u32, durations))
 }
 
+pub(super) fn matroska_sound(
+    movie: &mut Mp4Writer,
+    source: &Path,
+    cancelled: &dyn Fn() -> bool,
+) -> R<()> {
+    match crate::legacy_footage::matroska_compressed_audio(source)? {
+        Some(tracks) => {
+            let delay = tracks.iter().map(|t| t.video_delay_ms).max().unwrap_or(0);
+            movie.set_video_delay_ms(delay)?;
+            for track in tracks {
+                let id = movie.add_audio(track.spec);
+                movie.set_audio_lead_ms(id, delay - track.video_delay_ms);
+                movie.set_audio_media_start(id, track.media_start)?;
+                if track.samples.len() != track.durations.len() {
+                    return Err("Audio timing count mismatch".into());
+                }
+                for (sample, duration) in track.samples.iter().zip(track.durations) {
+                    if cancelled() {
+                        return Err("Movie export cancelled".into());
+                    }
+                    movie.write_audio_sample_with_duration(id, sample, duration)?;
+                }
+            }
+        }
+        None => write_sound(
+            movie,
+            &crate::legacy_footage::read_matroska_audio_only(source)?,
+            cancelled,
+        )?,
+    }
+    Ok(())
+}
+
 pub(crate) fn write_sound(
     writer: &mut Mp4Writer,
     audio: &[crate::audio_mastering::Soundtrack],
@@ -991,31 +1027,7 @@ fn render_timeline(
         let mut movie = writer.ok_or("Matroska contains no pictures")?;
         movie.set_picture_rate(scale, durations[0])?;
         movie.set_video_durations(&durations)?;
-        match crate::legacy_footage::matroska_compressed_audio(source)? {
-            Some(tracks) => {
-                let delay = tracks.iter().map(|t| t.video_delay_ms).max().unwrap_or(0);
-                movie.set_video_delay_ms(delay)?;
-                for track in tracks {
-                    let id = movie.add_audio(track.spec);
-                    movie.set_audio_lead_ms(id, delay - track.video_delay_ms);
-                    movie.set_audio_media_start(id, track.media_start)?;
-                    if track.samples.len() != track.durations.len() {
-                        return Err("Audio timing count mismatch".into());
-                    }
-                    for (sample, duration) in track.samples.iter().zip(track.durations) {
-                        if cancelled() {
-                            return Err("Movie grade cancelled".into());
-                        }
-                        movie.write_audio_sample_with_duration(id, sample, duration)?;
-                    }
-                }
-            }
-            None => write_sound(
-                &mut movie,
-                &crate::legacy_footage::read_matroska_audio_only(source)?,
-                cancelled,
-            )?,
-        }
+        matroska_sound(&mut movie, source, cancelled)?;
         movie
     } else {
         let (clip, _leases) = super::scope_legacy_clip(source, format, len)?;
