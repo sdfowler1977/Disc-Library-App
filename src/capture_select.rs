@@ -271,6 +271,20 @@ pub fn list_displays() -> Vec<DisplayRecord> {
         .collect()
 }
 
+/// Every display and window the desktop reports, collected in one platform
+/// probe pass so callers avoid opening redundant display connections.
+pub fn list_displays_and_windows() -> (Vec<DisplayRecord>, Vec<WindowRecord>) {
+    let _ = devices::set_dpi_awareness();
+    let (monitors, windows) = devices::enumerate_monitors_and_windows();
+    let displays = monitors
+        .iter()
+        .enumerate()
+        .map(|(index, monitor)| DisplayRecord::from_monitor(monitor, index))
+        .collect();
+    let windows = windows.iter().map(WindowRecord::from_window).collect();
+    (displays, windows)
+}
+
 /// Every window the desktop reports. Ensures Windows DPI awareness is set
 /// before querying window geometry.
 pub fn list_windows() -> Vec<WindowRecord> {

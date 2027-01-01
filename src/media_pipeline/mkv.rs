@@ -7048,6 +7048,15 @@ mod playback_tests {
             Ceiling, ResourceMode,
         };
         let _test_lock = shared_budget_test_lock();
+        let occupied_system_bytes = || {
+            let status = shared_status();
+            let ceiling = if status.unified {
+                status.combined_ceiling
+            } else {
+                status.system_ceiling
+            };
+            ceiling.saturating_sub(status.headroom_system)
+        };
 
         let dir = std::env::temp_dir().join(format!(
             "disc-lib-mkv-large-codec-id-{}",
@@ -7094,14 +7103,14 @@ mod playback_tests {
                 "{label}: Tracks element ({tracks_len}) must contain the CodecID ({codec_id_len})"
             );
 
-            // 1. Parse-time boundary: ceiling fits `mkv_reader:tracks` alone,
+            // 1. Parse-time boundary: the configured ceiling fits `mkv_reader:tracks` alone,
             //    but cannot fit `tracks + codec_id` while CodecID is copied
             //    beside the live Tracks buffer. Must refuse specifically at
             //    `mkv_reader:codec_id` and leave the ledger clean.
-            let baseline = shared_status().resident_system;
+            let baseline = occupied_system_bytes();
             {
                 let _tight = enter_local_config(BudgetConfig {
-                    mode: ResourceMode::Standard,
+                    mode: ResourceMode::Performance,
                     ceiling: Ceiling::Bytes(baseline + tracks_len + codec_id_len / 2),
                     reserve: None,
                 });
@@ -7136,13 +7145,13 @@ mod playback_tests {
                 );
             }
 
-            // 3. Sufficient Standard ceiling succeeds, releases `mkv_reader:tracks`,
+            // 3. A sufficient configured ceiling succeeds and releases `mkv_reader:tracks`,
             //    and keeps `mkv_reader:codec_id` pinned in the ledger until the
             //    returned `BudgetedMkvVideoStreamIndex` drops.
-            let baseline = shared_status().resident_system;
+            let baseline = occupied_system_bytes();
             {
                 let _fit = enter_local_config(BudgetConfig {
-                    mode: ResourceMode::Standard,
+                    mode: ResourceMode::Performance,
                     ceiling: Ceiling::Bytes(baseline + tracks_len + codec_id_len + 16_384),
                     reserve: None,
                 });
@@ -7183,7 +7192,7 @@ mod playback_tests {
                 );
 
                 // Concurrent allocation cannot double-spend the live codec_id bytes.
-                let live_total = shared_status().resident_system;
+                let live_total = occupied_system_bytes();
                 let _tight_live = enter_local_config(BudgetConfig {
                     mode: ResourceMode::Standard,
                     ceiling: Ceiling::Bytes(live_total + codec_id_len / 2),
@@ -7206,7 +7215,7 @@ mod playback_tests {
             }
 
             // 4. Performance mode honors the same CodecID boundary; YOLO lifts it.
-            let baseline = shared_status().resident_system;
+            let baseline = occupied_system_bytes();
             {
                 let _perf = enter_local_config(BudgetConfig {
                     mode: ResourceMode::Performance,
@@ -7235,7 +7244,7 @@ mod playback_tests {
 
         // 5. Lossy UTF-8 decoding with trailing NUL trimming preserves semantics
         //    and accounts for expanded replacement-character bytes.
-        let baseline = shared_status().resident_system;
+        let baseline = occupied_system_bytes();
         {
             let _std = enter_local_config(BudgetConfig {
                 mode: ResourceMode::Standard,

@@ -5539,6 +5539,7 @@ pub fn audio_master_check(a: &[String]) -> R<String> {
                 .iter()
                 .any(|arg| arg == "--dialogue")
                 .then(crate::planner::CompressionSettings::legacy_dialogue),
+            channel_positions: Vec::new(),
         };
         let samples: Vec<_> = track.samples.iter().copied().map(f64::from).collect();
         let (adjusted, measured) = crate::planner::normalize_soundtrack(
@@ -12060,6 +12061,18 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
                 }
                 None => saved.to_json(),
             };
+            if name == "live_voice_chain" && field == "voice_loudness_channel_positions" {
+                // The registry stores JSON text. The voice request and preset
+                // preview both consume the same typed array as a manual edit.
+                if let Some(raw) = value.as_str() {
+                    if !raw.trim().is_empty() {
+                        let positions =
+                            serde_json::from_str(raw).map_err(|e| format!("audio.{field}: {e}"))?;
+                        fields.insert(field.into(), positions);
+                    }
+                    continue;
+                }
+            }
             if prefix == "audio." && field == "bitrate_kbps" {
                 let fmt_str = explicit
                     .get("format")
