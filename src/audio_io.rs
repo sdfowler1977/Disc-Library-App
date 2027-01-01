@@ -1787,7 +1787,7 @@ mod tests {
         let mut head = Vec::new();
         head.extend_from_slice(b"strk");
         head.extend_from_slice(&40u32.to_le_bytes());
-        for word in [0u32, 2, 0, 0, 1, 0, 1, 22050, 16] {
+        for word in [0u32, 2, 0, 0, 1, 0, 1, 1, 22050, 16] {
             head.extend_from_slice(&word.to_le_bytes());
         }
         let mut out = b"RIFF".to_vec();

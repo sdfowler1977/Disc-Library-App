@@ -883,6 +883,11 @@ impl Picture {
         &self.pixels
     }
 
+    /// Disjoint editing of colour and optional alpha without changing frame geometry.
+    pub fn planes_mut(&mut self) -> (&mut [Colour], Option<&mut [u16]>) {
+        (&mut self.pixels, self.alpha.as_deref_mut())
+    }
+
     /// The brightness of a colour, between nothing and everything.
     fn luma(colour: Colour) -> f64 {
         (0.299 * f64::from(colour.r) + 0.587 * f64::from(colour.g) + 0.114 * f64::from(colour.b))
@@ -2281,6 +2286,10 @@ impl YuvPicture {
     }
     pub fn cr(&self) -> &[u16] {
         &self.cr
+    }
+    /// Mutable sample slices retain the declared size and subsampling.
+    pub fn color_planes_mut(&mut self) -> (&mut [u16], &mut [u16], &mut [u16]) {
+        (&mut self.y, &mut self.cb, &mut self.cr)
     }
     pub fn alpha(&self) -> Option<&[u16]> {
         self.alpha.as_deref()

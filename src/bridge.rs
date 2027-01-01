@@ -7332,7 +7332,7 @@ impl crate::streaming_backend::LiveStudioBridge for Studio {
         let frame = ctrl
             .lock()
             .ok()
-            .and_then(|guard| guard.latest_program_frame.as_deref().cloned());
+            .and_then(|guard| guard.protected_program());
         frame
     }
 
@@ -8051,7 +8051,7 @@ impl State {
             sl,
             sc,
             sa,
-            ctrl.latest_program_frame.as_deref().cloned(),
+            ctrl.protected_program(),
             ctrl.camera.status().detail,
         )
     }
@@ -9140,51 +9140,111 @@ fn operation_tool_library_catalog(entry: &mut V) {
 
 #[inline(never)]
 fn operation_tool_library_search(entry: &mut V) {
+    entry["inputSchema"]["additionalProperties"] = json!(false);
+    let mut props = serde_json::Map::new();
+    for (k, v) in [
+        ("input", json!({"type": ["object", "string"]})),
+        ("action", json!({"type": "string", "enum": ["search", "save", "list_saved", "delete_saved", "index", "reindex"]})),
+        ("root", json!({"type": "string"})),
+        ("directory", json!({"type": "string"})),
+        ("digest", json!({"type": ["boolean", "null"]})),
+        ("workers", json!({"type": "integer", "minimum": 0})),
+        ("query", json!({"type": "string"})),
+        ("text", json!({"type": "string"})),
+        ("q", json!({"type": "string"})),
+        ("filters", json!({"type": "object"})),
+        ("format", json!({"type": "string"})),
+        ("year_min", json!({"type": "integer"})),
+        ("year_max", json!({"type": "integer"})),
+        ("resolution", json!({"type": "string"})),
+        ("codec", json!({"type": "string"})),
+        ("audio_language", json!({"type": "string"})),
+        ("subtitle_language", json!({"type": "string"})),
+        ("genre", json!({"type": "string"})),
+        ("collection", json!({"type": "string"})),
+        ("person", json!({"type": "string"})),
+        ("actor", json!({"type": "string"})),
+        ("director", json!({"type": "string"})),
+        ("artist", json!({"type": "string"})),
+        ("album_artist", json!({"type": "string"})),
+        ("album", json!({"type": "string"})),
+        ("composer", json!({"type": "string"})),
+        ("track_number", json!({"type": "integer", "minimum": 0})),
+        ("disc_number", json!({"type": "integer", "minimum": 0})),
+        ("min_bitrate_bps", json!({"type": "integer", "minimum": 0})),
+        ("max_bitrate_bps", json!({"type": "integer", "minimum": 0})),
+        ("has_chapters", json!({"type": "boolean"})),
+        ("has_cover_art", json!({"type": "boolean"})),
+        ("min_duration_seconds", json!({"type": "integer", "minimum": 0})),
+        ("max_duration_seconds", json!({"type": "integer", "minimum": 0})),
+        ("has_duplicate", json!({"type": "boolean"})),
+        ("refresh", json!({"type": ["string", "boolean"]})),
+        ("fields", json!({"type": "string"})),
+        ("sort", json!({"type": ["string", "array", "object"]})),
+        ("limit", json!({"type": "integer", "minimum": 0})),
+        ("offset", json!({"type": "integer", "minimum": 0})),
+        ("saved", json!({"type": "string"})),
+        ("name", json!({"type": "string"})),
+    ] {
+        props.insert(k.to_owned(), v);
+    }
+    entry["inputSchema"]["properties"] = V::Object(props);
+}
 
-                entry["inputSchema"]["additionalProperties"] = json!(false);
-                entry["inputSchema"]["properties"] = json!({
-                    "input": {"type": ["object", "string"]},
-                    "action": {"type": "string", "enum": ["search", "save", "list_saved", "delete_saved", "index", "reindex"]},
-                    "root": {"type": "string"},
-                    "directory": {"type": "string"},
-                    "digest": {"type": ["boolean", "null"]},
-                    "workers": {"type": "integer", "minimum": 0},
-                    "query": {"type": "string"},
-                    "text": {"type": "string"},
-                    "q": {"type": "string"},
-                    "filters": {"type": "object"},
-                    "format": {"type": "string"},
-                    "year_min": {"type": "integer"},
-                    "year_max": {"type": "integer"},
-                    "resolution": {"type": "string"},
-                    "codec": {"type": "string"},
-                    "audio_language": {"type": "string"},
-                    "subtitle_language": {"type": "string"},
-                    "genre": {"type": "string"},
-                    "collection": {"type": "string"},
-                    "person": {"type": "string"},
-                    "artist": {"type": "string"},
-                    "album_artist": {"type": "string"},
-                    "album": {"type": "string"},
-                    "composer": {"type": "string"},
-                    "track_number": {"type": "integer", "minimum": 0},
-                    "disc_number": {"type": "integer", "minimum": 0},
-                    "min_bitrate_bps": {"type": "integer", "minimum": 0},
-                    "max_bitrate_bps": {"type": "integer", "minimum": 0},
-                    "has_chapters": {"type": "boolean"},
-                    "has_cover_art": {"type": "boolean"},
-                    "min_duration_seconds": {"type": "integer", "minimum": 0},
-                    "max_duration_seconds": {"type": "integer", "minimum": 0},
-                    "has_duplicate": {"type": "boolean"},
-                    "refresh": {"type": ["string", "boolean"]},
-                    "fields": {"type": "string"},
-                    "sort": {"type": ["string", "array", "object"]},
-                    "limit": {"type": "integer", "minimum": 0},
-                    "offset": {"type": "integer", "minimum": 0},
-                    "saved": {"type": "string"},
-                    "name": {"type": "string"}
-                });
-
+#[inline(never)]
+fn operation_tool_actor_director_tag_search(entry: &mut V) {
+    entry["inputSchema"]["additionalProperties"] = json!(false);
+    let mut props = serde_json::Map::new();
+    for (k, v) in [
+        ("input", json!({"type": ["object", "string"]})),
+        ("action", json!({"type": "string", "enum": crate::actor_director_tag_search::ACTIONS})),
+        ("root", json!({"type": "string"})),
+        ("directory", json!({"type": "string"})),
+        ("digest", json!({"type": ["boolean", "null"]})),
+        ("workers", json!({"type": "integer", "minimum": 0})),
+        ("refresh", json!({"type": ["string", "boolean"]})),
+        ("include_nfo", json!({"type": "boolean"})),
+        ("write_nfo", json!({"type": "boolean"})),
+        ("actor", json!({"type": "string"})),
+        ("director", json!({"type": "string"})),
+        ("query", json!({"type": "string"})),
+        ("text", json!({"type": "string"})),
+        ("q", json!({"type": "string"})),
+        ("title", json!({"type": "string"})),
+        ("role", json!({"type": "string", "enum": crate::actor_director_tag_search::ROLES})),
+        ("match_mode", json!({"type": "string", "enum": crate::actor_director_tag_search::MATCH_MODES})),
+        ("year_min", json!({"type": "integer"})),
+        ("year_max", json!({"type": "integer"})),
+        ("sort", json!({"type": "string"})),
+        ("limit", json!({"type": "integer", "minimum": 0})),
+        ("offset", json!({"type": "integer", "minimum": 0})),
+        ("online", json!({"type": "boolean"})),
+        ("metadata_source", json!({"type": "string"})),
+        ("source_url", json!({"type": "string"})),
+        ("source_format", json!({"type": "string", "enum": crate::actor_director_tag_search::SOURCE_FORMATS})),
+        ("source_auth_header", json!({"type": "string"})),
+        ("source_auth_token", json!({"type": "string"})),
+        ("timeout_ms", json!({"type": "integer", "minimum": 1})),
+        ("stream", json!({"type": "boolean"})),
+        ("item", json!({"type": "string"})),
+        ("path", json!({"type": "string"})),
+        ("actors", json!({"type": ["array", "string"]})),
+        ("directors", json!({"type": ["array", "string"]})),
+        ("actor_credits", json!({"type": "array"})),
+        ("source_name", json!({"type": "string"})),
+        ("conflict_policy", json!({"type": "string", "enum": crate::actor_director_tag_search::CONFLICT_POLICIES})),
+        ("confirm_overwrite", json!({"type": "boolean"})),
+        ("source_action", json!({"type": "string", "enum": ["list", "add", "upsert", "remove", "delete"]})),
+        ("name", json!({"type": "string"})),
+        ("url_template", json!({"type": "string"})),
+        ("format", json!({"type": "string", "enum": crate::actor_director_tag_search::SOURCE_FORMATS})),
+        ("auth_header", json!({"type": "string"})),
+        ("auth_token", json!({"type": "string"})),
+        ("enabled", json!({"type": "boolean"})),
+    ] {
+        props.insert(k.to_owned(), v);
+    }
+    entry["inputSchema"]["properties"] = V::Object(props);
 }
 
 #[inline(never)]
@@ -12689,6 +12749,7 @@ static OPERATION_TOOL_SCHEMAS: &[(&str, fn(&mut V))] = &[
     ("memory_budget", operation_tool_memory_budget),
     ("library_catalog", operation_tool_library_catalog),
     ("library_search", operation_tool_library_search),
+    (crate::actor_director_tag_search::NAME, operation_tool_actor_director_tag_search),
     ("media_metadata", operation_tool_media_metadata),
     ("workload_scheduler", operation_tool_workload_scheduler),
     ("accel_kernels", operation_tool_accel_kernels),
@@ -12877,12 +12938,39 @@ impl App for Desktop {
     fn operation_error(&self, name: &str, request: &V, error: String) -> String {
         crate::engine_cli::operation_error(name, request, error)
     }
+    fn dispatch_streaming(
+        &self,
+        k: &str,
+        x: &V,
+        cancel: &std::sync::atomic::AtomicBool,
+        on_event: &mut dyn FnMut(&V) -> R<()>,
+    ) -> R<V> {
+        if k == crate::actor_director_tag_search::NAME {
+            crate::engine_cli::sync_memory_budget_settings()?;
+            let merged = crate::engine_cli::operation_fields(k, x, false)?;
+            return crate::actor_director_tag_search::operation_streaming(
+                &merged,
+                &crate::engine_cli::library_catalog_config(),
+                Some(cancel),
+                &mut |event| {
+                    let value = serde_json::to_value(event).map_err(|e| e.to_string())?;
+                    on_event(&value)
+                },
+            );
+        }
+        let result = self.dispatch_cancellable(k, x, cancel)?;
+        on_event(&json!({"event": "summary", "payload": result}))?;
+        Ok(result)
+    }
     fn dispatch_cancellable(
         &self,
         k: &str,
         x: &V,
         cancel: &std::sync::atomic::AtomicBool,
     ) -> R<V> {
+        if k == "keyframe_restoration" {
+            return crate::engine_cli::operation_cancellable(k, &x.to_string(), cancel);
+        }
         if k == "audio_bitcrusher" {
             let merged = crate::engine_cli::operation_fields(k, x, false)?;
             return crate::engine_cli::bitcrusher_operation(&merged, Some(cancel));
@@ -12906,6 +12994,15 @@ impl App for Desktop {
             crate::engine_cli::sync_memory_budget_settings()?;
             let merged = crate::engine_cli::operation_fields(k, x, false)?;
             return crate::media_version_grouping::operation(&merged, Some(cancel));
+        }
+        if k == crate::actor_director_tag_search::NAME {
+            crate::engine_cli::sync_memory_budget_settings()?;
+            let merged = crate::engine_cli::operation_fields(k, x, false)?;
+            return crate::actor_director_tag_search::operation_cancellable(
+                &merged,
+                &crate::engine_cli::library_catalog_config(),
+                cancel,
+            );
         }
         if k == "teletext_subtitles" {
             let merged = crate::engine_cli::operation_fields(k, x, false)?;

@@ -5566,6 +5566,49 @@ fn format_generation_loss_lines(response: &OperationValue) -> Vec<String> {
     lines
 }
 
+fn format_keyframe_lines(response: &OperationValue) -> Vec<String> {
+    let mut lines = vec![
+        format!(
+            "Frames {}   ·   Shots {}   ·   Keyframes {}   ·   Propagated {}",
+            response["frames"],
+            response["scene_count"],
+            response["keyframes"].as_array().map_or(0, Vec::len),
+            response["propagated_frames"]
+        ),
+        format!(
+            "{} × {}   ·   Audio tracks {}   ·   Flow pairs {}   ·   Workers {}",
+            response["width"],
+            response["height"],
+            response["audio_tracks"],
+            response["flow_pairs"],
+            response["workers_used"]
+        ),
+    ];
+    for (name, label) in [("keyframes", "Keyframes"), ("cuts", "Scene cuts")] {
+        let frames = response[name]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(OperationValue::to_string)
+            .collect::<Vec<_>>();
+        if !frames.is_empty() {
+            push_wrapped(&mut lines, format!("{label}   {}", frames.join(", ")));
+        }
+    }
+    if let Some(path) = response["output"].as_str() {
+        if let Some(name) = std::path::Path::new(path).file_name() {
+            push_wrapped(&mut lines, format!("Movie   {}", name.to_string_lossy()));
+        }
+        if std::path::Path::new(path)
+            .parent()
+            .is_some_and(|p| !p.as_os_str().is_empty())
+        {
+            push_wrapped(&mut lines, path);
+        }
+    }
+    lines
+}
+
 fn format_target_quality_lines(response: &OperationValue) -> Vec<String> {
     let mut lines = Vec::new();
     if let Some(warning) = response["warning"].as_str() {
@@ -8090,6 +8133,62 @@ fn format_playback_loops_lines(response: &OperationValue) -> Vec<String> {
             }
         }
         other => lines.push(format!("Loop action {other:?} completed.")),
+    }
+    lines
+}
+
+fn format_lip_sync_lines(response: &OperationValue) -> Vec<String> {
+    let mut lines = Vec::new();
+    if let Some(ms) = response["offset_ms"].as_f64() {
+        let direction = if ms < 0.0 { "early" } else { "late" };
+        lines.push(format!("Audio {:.1} ms {direction}   ·   Drift {:+.1} ppm   ·   Confidence {:.0}%",
+            ms.abs(), response["drift_ppm"].as_f64().unwrap_or_default(),
+            response["confidence"].as_f64().unwrap_or_default() * 100.0));
+    } else if let Some(note) = response["analysis_note"].as_str() {
+        push_wrapped(&mut lines, note.to_owned());
+    }
+    if let Some(ms) = response["applied_offset_ms"].as_f64() {
+        let direction = if ms < 0.0 { "Delayed" } else { "Advanced" };
+        let codec = response["audio_codec"].as_str().unwrap_or("");
+        let depth = response["audio_bit_depth"].as_str().unwrap_or("");
+        let fmt = if !codec.is_empty() && !depth.is_empty() {
+            format!("   ·   {codec} ({depth})")
+        } else if !codec.is_empty() {
+            format!("   ·   {codec}")
+        } else {
+            String::new()
+        };
+        lines.push(format!("{direction} {:.1} ms   ·   Clock {:+.1} ppm{fmt}",
+            ms.abs(), response["applied_drift_ppm"].as_f64().unwrap_or_default()));
+    }
+    lines.push(format!("{} × {}   ·   {} pictures   ·   Track {}   ·   {} Hz   ·   {} channels",
+        response["width"], response["height"], response["frames"], response["audio_track"],
+        response["sample_rate"], response["channels"]));
+    if let Some(path) = response["output"].as_str() {
+        push_wrapped(&mut lines, path.to_owned());
+    }
+    for seg in response["segments"].as_array().into_iter().flatten() {
+        if let (Some(a), Some(b)) = (seg["start_ms"].as_f64(), seg["end_ms"].as_f64()) {
+            let lag = seg["applied_offset_ms"]
+                .as_f64()
+                .or_else(|| seg["offset_ms"].as_f64())
+                .unwrap_or(0.0);
+            let drift = seg["applied_drift_ppm"]
+                .as_f64()
+                .or_else(|| seg["drift_ppm"].as_f64())
+                .unwrap_or(0.0);
+            lines.push(format!(
+                "Segment {:.2}–{:.2} s   ·   Lag {lag:+.1} ms   ·   Drift {drift:+.1} ppm",
+                a / 1000.0,
+                b / 1000.0
+            ));
+        }
+    }
+    for window in response["observations"].as_array().into_iter().flatten() {
+        if let (Some(time), Some(lag), Some(confidence)) =
+            (window["time_ms"].as_f64(), window["lag_ms"].as_f64(), window["confidence"].as_f64()) {
+            lines.push(format!("{:.2} s   ·   Lag {lag:+.1} ms   ·   Confidence {:.0}%", time / 1000.0, confidence * 100.0));
+        }
     }
     lines
 }
@@ -12674,6 +12773,65 @@ fn operation_result_lines(
             lines.push(format!("CPU workers used   {} of {}",resp["workers_used"],resp["workers"]));
             return Some((lines, "Mix"));
         }
+        if kind == crate::private_data_redaction::NAME {
+            let mut lines = Vec::new();
+            if let Some(windows) = resp["windows"].as_array() {
+                lines.push(format!(
+                    "{} visible windows   ·   Select windows here, then save in Live setup",
+                    windows.len()
+                ));
+                for window in windows {
+                    lines.push(format!(
+                        "{}   ·   Display {}   ·   {} × {} at {}, {}   {}",
+                        window["id"],
+                        window["monitor"],
+                        window["width"],
+                        window["height"],
+                        window["x"],
+                        window["y"],
+                        if window["protected"] == true {
+                            "Protected"
+                        } else {
+                            ""
+                        }
+                    ));
+                }
+            } else if let Some(output) = resp["output"].as_str() {
+                lines.push(format!(
+                    "{} of {} frames masked   ·   {} × {}   ·   {} audio tracks",
+                    resp["frames_redacted"],
+                    resp["frames"],
+                    resp["width"],
+                    resp["height"],
+                    resp["audio_tracks"]
+                ));
+                lines.push(format!(
+                    "Email {}   ·   Phone {}   ·   Card {}   ·   Region {}",
+                    resp["emails"], resp["phones"], resp["cards"], resp["regions"]
+                ));
+                lines.push(output.to_owned());
+            } else {
+                lines.push(format!(
+                    "Live {}   ·   {}   ·   Protected windows or sources {}   ·   Regions {}",
+                    if resp["enabled"] == true { "on" } else { "off" },
+                    resp["style"].as_str().unwrap_or(""),
+                    resp["protected_windows"],
+                    resp["regions"]
+                ));
+                let state = |key: &str| if resp[key] == true { "on" } else { "off" };
+                lines.push(format!(
+                    "Email {}   ·   Phone {}   ·   Card {}   ·   {} workers",
+                    state("emails"),
+                    state("phones"),
+                    state("cards"),
+                    resp["workers"]
+                ));
+            }
+            lines.push(
+                "Check the preview for missed text. Use solid masks for sensitive content.".into(),
+            );
+            return Some((lines, "Redaction"));
+        }
         if kind == "silence_splitting" {
             let mut lines = vec![format!(
                 "{} quiet intervals   ·   {} segments   ·   {} Hz   ·   {} workers",
@@ -12700,6 +12858,192 @@ fn operation_result_lines(
                     "Quiet    {} – {} ms",
                     gap["start_ms"], gap["end_ms"]
                 ));
+            }
+            return Some((lines, "Page"));
+        }
+        if kind == "actor_director_tag_search" {
+            let mut lines = Vec::new();
+            let action = resp["action"].as_str().unwrap_or("search");
+            match action {
+                "search" | "online_search" => {
+                    let scope = resp["scope"].as_str().unwrap_or("local");
+                    let matched = resp["matched"].as_u64().unwrap_or(0);
+                    let online_matched = resp["online_matched"].as_u64().unwrap_or(0);
+                    let workers = resp["workers"].as_u64().unwrap_or(1);
+                    let streamed = resp["streamed_count"].as_u64().unwrap_or(0);
+                    push_wrapped(
+                        &mut lines,
+                        format!(
+                            "Scope: {scope}   ·   Local matches: {matched}   ·   Online matches: {online_matched}   ·   Streamed: {streamed}   ·   Workers: {workers}"
+                        ),
+                    );
+                    for err in resp["source_errors"].as_array().into_iter().flatten() {
+                        let src = err["source"].as_str().unwrap_or("source");
+                        let msg = err["error"].as_str().unwrap_or("error");
+                        push_wrapped(&mut lines, format!("Source error ({src}): {msg}"));
+                    }
+                    for row in resp["results"].as_array().into_iter().flatten() {
+                        let title = row["title"].as_str().unwrap_or("(untitled)");
+                        let year = row["year"]
+                            .as_i64()
+                            .filter(|y| !title.contains(&format!("({y})")))
+                            .map(|y| format!(" ({y})"))
+                            .unwrap_or_default();
+                        let dirs = row["directors"]
+                            .as_array()
+                            .map(|a| {
+                                a.iter()
+                                    .filter_map(OperationValue::as_str)
+                                    .collect::<Vec<_>>()
+                                    .join(", ")
+                            })
+                            .unwrap_or_default();
+                        let actors = row["actors"]
+                            .as_array()
+                            .map(|a| {
+                                a.iter()
+                                    .filter_map(OperationValue::as_str)
+                                    .collect::<Vec<_>>()
+                                    .join(", ")
+                            })
+                            .unwrap_or_default();
+                        let edited = if row["user_edited_actors"] == true
+                            || row["user_edited_directors"] == true
+                        {
+                            "  [user edited]"
+                        } else {
+                            ""
+                        };
+                        push_wrapped(&mut lines, format!("{title}{year}{edited}"));
+                        if !dirs.is_empty() {
+                            push_wrapped(&mut lines, format!("  Director: {dirs}"));
+                        }
+                        if !actors.is_empty() {
+                            push_wrapped(&mut lines, format!("  Actors: {actors}"));
+                        }
+                        if let Some(path) = row["path"].as_str() {
+                            push_wrapped(&mut lines, format!("  File: {path}"));
+                        }
+                    }
+                    if action == "search" {
+                        for row in resp["online_results"].as_array().into_iter().flatten() {
+                            let title = row["title"].as_str().unwrap_or("(untitled)");
+                            let src = row["source"].as_str().unwrap_or("online");
+                            let year = row["year"]
+                                .as_i64()
+                                .map(|y| format!(" ({y})"))
+                                .unwrap_or_default();
+                            let dirs = row["directors"]
+                                .as_array()
+                                .map(|a| {
+                                    a.iter()
+                                        .filter_map(OperationValue::as_str)
+                                        .collect::<Vec<_>>()
+                                        .join(", ")
+                                })
+                                .unwrap_or_default();
+                            let actors = row["actors"]
+                                .as_array()
+                                .map(|a| {
+                                    a.iter()
+                                        .filter_map(OperationValue::as_str)
+                                        .collect::<Vec<_>>()
+                                        .join(", ")
+                                })
+                                .unwrap_or_default();
+                            push_wrapped(&mut lines, format!("[Online: {src}] {title}{year}"));
+                            if !dirs.is_empty() {
+                                push_wrapped(&mut lines, format!("  Director: {dirs}"));
+                            }
+                            if !actors.is_empty() {
+                                push_wrapped(&mut lines, format!("  Actors: {actors}"));
+                            }
+                        }
+                    }
+                    if matched == 0 && online_matched == 0 && lines.len() == 1 {
+                        lines.push("No matching titles found.".into());
+                    }
+                }
+                "apply_credits" | "edit_credits" => {
+                    let title = resp["title"].as_str().unwrap_or("(item)");
+                    let changed = resp["changed"] == true;
+                    let needs_confirm = resp["requires_confirmation"] == true;
+                    let status = if needs_confirm {
+                        "User edits preserved — confirmation required"
+                    } else if changed {
+                        "Credits updated"
+                    } else {
+                        "No changes needed"
+                    };
+                    push_wrapped(&mut lines, format!("{title}   ·   {status}"));
+                    for conflict in resp["conflicts"].as_array().into_iter().flatten() {
+                        let field = conflict["field"].as_str().unwrap_or("field");
+                        let reason = conflict["reason"].as_str().unwrap_or("");
+                        push_wrapped(&mut lines, format!("Conflict ({field}): {reason}"));
+                    }
+                    let dirs = resp["directors"]
+                        .as_array()
+                        .map(|a| {
+                            a.iter()
+                                .filter_map(OperationValue::as_str)
+                                .collect::<Vec<_>>()
+                                .join(", ")
+                        })
+                        .unwrap_or_default();
+                    let actors = resp["actors"]
+                        .as_array()
+                        .map(|a| {
+                            a.iter()
+                                .filter_map(OperationValue::as_str)
+                                .collect::<Vec<_>>()
+                                .join(", ")
+                        })
+                        .unwrap_or_default();
+                    push_wrapped(&mut lines, format!("Directors: {dirs}"));
+                    push_wrapped(&mut lines, format!("Actors: {actors}"));
+                }
+                "sources" => {
+                    let count = resp["count"].as_u64().unwrap_or(0);
+                    push_wrapped(&mut lines, format!("Configured metadata sources: {count}"));
+                    for src in resp["sources"].as_array().into_iter().flatten() {
+                        let name = src["name"].as_str().unwrap_or("");
+                        let url = src["url_template"].as_str().unwrap_or("");
+                        let fmt = src["format"].as_str().unwrap_or("auto");
+                        push_wrapped(&mut lines, format!("{name} ({fmt})   ·   {url}"));
+                    }
+                }
+                "list_edits" => {
+                    let count = resp["count"].as_u64().unwrap_or(0);
+                    push_wrapped(&mut lines, format!("Saved credit edits: {count}"));
+                    for edit in resp["edits"].as_array().into_iter().flatten() {
+                        let path = edit["path"].as_str().unwrap_or("");
+                        push_wrapped(&mut lines, format!("Item: {path}"));
+                    }
+                }
+                "clear_edits" => {
+                    let path = resp["path"].as_str().unwrap_or("");
+                    let removed = resp["removed"] == true;
+                    push_wrapped(
+                        &mut lines,
+                        format!(
+                            "{}: {}",
+                            path,
+                            if removed { "Cleared saved credit edits" } else { "No saved edits found" }
+                        ),
+                    );
+                }
+                _ => {
+                    let docs = resp["documents"].as_u64().unwrap_or(0);
+                    let with_actors = resp["items_with_actors"].as_u64().unwrap_or(0);
+                    let with_directors = resp["items_with_directors"].as_u64().unwrap_or(0);
+                    let workers = resp["workers"].as_u64().unwrap_or(1);
+                    push_wrapped(
+                        &mut lines,
+                        format!(
+                            "Indexed {docs} item(s)   ·   With actors: {with_actors}   ·   With directors: {with_directors}   ·   Workers: {workers}"
+                        ),
+                    );
+                }
             }
             return Some((lines, "Page"));
         }
@@ -13816,6 +14160,9 @@ fn operation_result_lines(
                 return Some((lines, "Match"));
             }
         }
+        if kind == "lip_sync_correction" {
+            return Some((format_lip_sync_lines(resp), "Lag"));
+        }
         if kind == "video_stabilizer" {
             let lines = format_video_stabilizer_lines(resp);
             if !lines.is_empty() {
@@ -13857,10 +14204,22 @@ fn operation_result_lines(
                     );
                 }
             }
+            if let Some(count) = resp.get("exported") {
+                lines.push(format!("{count} exported · {} failed", resp["failed"]));
+                for err in resp["errors"].as_array().into_iter().flatten() {
+                    push_wrapped(
+                        &mut lines,
+                        format!("{} · {}", err["source"].as_str()?, err["error"].as_str()?),
+                    );
+                }
+            }
             for key in ["media", "xml", "manifest"] {
                 if let Some(path) = resp[key].as_str() {
                     push_wrapped(&mut lines, path.to_owned());
                 }
+            }
+            if let Some(path) = resp["marker_export"]["file"].as_str() {
+                push_wrapped(&mut lines, path.to_owned());
             }
             return Some((lines, "Conversion profiles"));
         }
@@ -13899,6 +14258,9 @@ fn operation_result_lines(
         }
         if kind == "generation_loss_detection" {
             return Some((format_generation_loss_lines(resp), "Shots"));
+        }
+        if kind == "keyframe_restoration" {
+            return Some((format_keyframe_lines(resp), "Page"));
         }
         if kind == "target_quality_encoding" {
             return Some((format_target_quality_lines(resp), "QP"));
@@ -14156,6 +14518,7 @@ fn operation_result_lines(
                 | "teletext_subtitles"
                 | "caption_burn_in"
                 | "clip_color_match"
+                | "lip_sync_correction"
                 | "video_stabilizer"
                 | "combing_detection"
                 | "library_export"
@@ -14193,6 +14556,7 @@ fn operation_result_lines(
                 | "disc_mastering"
                 | "dlna"
                 | "motion_tracking_masks"
+                | "live_private_data_redaction"
                 | "watch_folder_auto_convert"
                 | "premiere_ingest"
                 | "playback_loops"
@@ -14859,9 +15223,12 @@ struct OperationPanel {
     bloom_cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     subtitle_cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     quality: Option<std::sync::Arc<crate::scene_cut::target_quality::Progress>>,
+    restoration: Option<std::sync::Arc<crate::engine_cli::keyframe_media::Progress>>,
+    redaction_stop: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     bitcrusher_stop: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     gain_cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     declipping_stop: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    lip_sync_cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     generation: Option<std::sync::Arc<crate::generation_loss_operation::Progress>>,
     stereo_cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     combing: Option<std::sync::Arc<crate::combing_video::Progress>>,
@@ -14873,6 +15240,12 @@ struct OperationPanel {
 }
 impl Drop for OperationPanel {
     fn drop(&mut self) {
+        if let Some(stop) = &self.redaction_stop {
+            stop.store(true, std::sync::atomic::Ordering::Release);
+        }
+        if let Some(progress) = &self.restoration {
+            progress.cancel.store(true, std::sync::atomic::Ordering::Release);
+        }
         if let Some(stop) = &self.bitcrusher_stop {
             stop.store(true, std::sync::atomic::Ordering::Release);
         }
@@ -14881,6 +15254,9 @@ impl Drop for OperationPanel {
         }
         if let Some(stop) = &self.declipping_stop {
             stop.store(true, std::sync::atomic::Ordering::Release);
+        }
+        if let Some(cancel) = &self.lip_sync_cancel {
+            cancel.store(true, std::sync::atomic::Ordering::Release);
         }
         if let Some(cancel) = &self.vibrato_cancel {
             cancel.store(true, std::sync::atomic::Ordering::Release);
@@ -15056,8 +15432,11 @@ impl Default for OperationPanel {
             bloom_cancel: None,
             subtitle_cancel: None,
             quality: None,
+            restoration: None,
+            redaction_stop: None,
             gain_cancel: None,
             declipping_stop: None,
+            lip_sync_cancel: None,
             generation: None,
             stereo_cancel: None,
             combing: None,
@@ -15071,6 +15450,16 @@ impl Default for OperationPanel {
     }
 }
 impl OperationPanel {
+    fn redaction_submit_label(&self) -> &'static str {
+        match self.action {
+            "status" => "Check status",
+            "configure" => "Save setup",
+            "windows" => "List windows",
+            "preview" => "Preview frame",
+            _ => "Export movie",
+        }
+    }
+
     fn notification_settings(
         &mut self,
         preferences: &disc_library::job_notifications::Preferences,
@@ -15095,6 +15484,12 @@ impl OperationPanel {
 
     fn visible_fields(&self) -> Vec<&'static str> {
         let mut fields = widget_list(self.kind, "fields");
+        if self.kind == crate::private_data_redaction::NAME {
+            fields.retain(|s| {
+                crate::private_data_redaction::visible(self.action, s.split(':').next().unwrap())
+            });
+            return fields;
+        }
         if self.kind == "audio_bitcrusher" {
             fields.retain(|field| match field.split(':').next().unwrap_or("") {
                 "hardware" => self.action == "preview",
@@ -15287,6 +15682,12 @@ impl OperationPanel {
             }
         } else if self.kind == "library_search" {
             if let Ok(allowed) = crate::library_search::allowed_fields_for_action(self.action) {
+                fields.retain(|spec| allowed.contains(&spec.split(':').next().unwrap_or_default()));
+            }
+        } else if self.kind == "actor_director_tag_search" {
+            if let Ok(allowed) =
+                crate::actor_director_tag_search::allowed_fields_for_action(self.action)
+            {
                 fields.retain(|spec| allowed.contains(&spec.split(':').next().unwrap_or_default()));
             }
         } else if self.kind == "library_catalog" {
@@ -15786,8 +16187,19 @@ impl OperationPanel {
                 "drift_ppm",
                 "stems",
             ];
+            let export_format = self.display_choice("export_format");
+            let sidecars_disabled = self.action == "apply" && self.field("sidecars") == "false";
             fields.retain(|field| {
                 let key = field.split(':').next().unwrap_or("");
+                let format_visible = match key {
+                    "export_format" => !sidecars_disabled,
+                    "csv_delimiter" => !sidecars_disabled && export_format == "csv",
+                    "export_frame_rate" => !sidecars_disabled && export_format == "edl",
+                    _ => true,
+                };
+                if !format_visible {
+                    return false;
+                }
                 match self.action {
                     "save" => matches!(key, "profile" | "name") || OVERRIDE_KEYS.contains(&key),
                     "validate" => key == "profile" || OVERRIDE_KEYS.contains(&key),
@@ -15799,11 +16211,14 @@ impl OperationPanel {
                             | "source"
                             | "output"
                             | "start_frame"
+                            | "workers"
                             | "markers"
                             | "drop_frame"
-                            | "sidecars"
                             | "detect_scenes"
                             | "scene_threshold"
+                            | "export_format"
+                            | "csv_delimiter"
+                            | "export_frame_rate"
                     ),
                     _ => false,
                 }
@@ -16500,7 +16915,7 @@ impl OperationPanel {
             self.remap_defaults[key].as_str().unwrap_or("")
         } else if raw.is_empty() && self.kind == "live_voice_chain" {
             self.voice_defaults[key].as_str().unwrap_or("")
-        } else if raw.is_empty() && self.kind == "audio_declipping" {
+        } else if raw.is_empty() && matches!(self.kind, "audio_declipping" | "lip_sync_correction") {
             self.remap_defaults[key].as_str().unwrap_or("")
         } else if raw.is_empty() && self.kind == "audio_stereo_widening" {
             self.remap_defaults[key].as_str().unwrap_or("")
@@ -16512,6 +16927,12 @@ impl OperationPanel {
             self.remap_defaults[key].as_str().unwrap_or("")
         } else if raw.is_empty() && self.kind == "audio_vibrato" {
             self.remap_defaults[key].as_str().unwrap_or("")
+        } else if raw.is_empty() && self.kind == "conversion_profiles" {
+            match key {
+                "export_format" => "xml",
+                "csv_delimiter" => "comma",
+                _ => "",
+            }
         } else {
             raw
         }
@@ -16555,9 +16976,11 @@ impl OperationPanel {
             self.kind,
             "per_app_audio"
                 | "target_quality_encoding"
+                | "keyframe_restoration"
                 | "audio_bitcrusher"
                 | "audio_declipping"
                 | "four_xa_audio_import"
+                | "lip_sync_correction"
                 | "audio_tremolo"
                 | "audio_phaser"
                 | "audio_vibrato"
@@ -16606,6 +17029,7 @@ impl OperationPanel {
                 | "autopilot"
                 | "library_catalog"
                 | "library_search"
+                | "actor_director_tag_search"
                 | "preview_viewport"
                 | "per_app_audio"
                 | "game_capture"
@@ -16664,6 +17088,7 @@ impl OperationPanel {
                 | "premiere_ingest"
                 | "broadcast_capture"
                 | "motion_tracking_masks"
+                | "live_private_data_redaction"
                 | "cineon_sequence_export"
                 | "adaptive_stream_export"
                 | "watch_folder_auto_convert"
@@ -16853,6 +17278,14 @@ impl OperationPanel {
                 }
             }
             let raw = match (self.kind, key, self.field(key)) {
+                ("live_private_data_redaction", "protected_windows", raw) => {
+                    values.insert(key.into(), raw.into());
+                    continue;
+                }
+                ("live_private_data_redaction", _, "") if kind == "bool" => {
+                    values.insert(key.to_owned(), self.effective_bool(key).into());
+                    continue;
+                }
                 ("per_app_audio", "bitrate_kbps", "") => self.field("default_bitrate"),
                 // In-place editing and dry runs must follow the visible switches,
                 // even if settings changed after the panel was opened.
@@ -16860,6 +17293,12 @@ impl OperationPanel {
                     if kind == "bool" =>
                 {
                     values.insert(key.to_owned(), self.effective_bool(key).into());
+                    continue;
+                }
+                ("actor_director_tag_search", _, "") if kind == "bool" => {
+                    if self.configured_bools.contains(key) {
+                        values.insert(key.to_owned(), self.effective_bool(key).into());
+                    }
                     continue;
                 }
                 (_, _, raw) => raw,
@@ -16878,6 +17317,20 @@ impl OperationPanel {
             let value = match kind {
                 "choice" if self.kind == "library_export" && key == "kinds" => {
                     OperationValue::String(raw.to_owned())
+                }
+                "array" if self.kind == "actor_director_tag_search" && matches!(key, "actors" | "directors") => {
+                    if raw.trim_start().starts_with('[') {
+                        serde_json::from_str::<OperationValue>(raw)
+                            .map_err(|e| format!("{key} must be valid JSON array or comma-separated names: {e}"))?
+                    } else {
+                        let names: Vec<OperationValue> = raw
+                            .split([',', ';', '|', '\n'])
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(|s| OperationValue::String(s.to_owned()))
+                            .collect();
+                        OperationValue::Array(names)
+                    }
                 }
                 "text" if self.kind == "radio_recorder" && key == "station_ids" => {
                     let ids: Vec<_> = raw
@@ -17447,6 +17900,12 @@ impl OperationPanel {
             crate::per_app_audio::validate_request(&OperationValue::Object(values.clone()))?;
         }
         for (key, rows) in &self.rows {
+            if self.kind == crate::private_data_redaction::NAME {
+                if key == "regions" && crate::private_data_redaction::visible(self.action, key) {
+                    values.insert(key.clone(), OperationValue::Array(rows.clone()));
+                }
+                continue;
+            }
             if self.kind == "library_playlists" && (self.action != "add_item" || key != "items") {
                 continue;
             }
@@ -17731,6 +18190,33 @@ impl OperationPanel {
                     overrides.insert("cfr".into(), serde_json::json!([num, den]));
                 }
             }
+            if self.action == "apply" && self.field("sidecars") == "false" {
+                values.remove("export_format");
+                values.remove("csv_delimiter");
+                values.remove("export_frame_rate");
+            } else {
+                let export_format = self.display_choice("export_format");
+                if export_format != "csv" {
+                    values.remove("csv_delimiter");
+                }
+                if export_format != "edl" {
+                    values.remove("export_frame_rate");
+                }
+            }
+            if let Some(val) = values.remove("export_frame_rate") {
+                if let Some(raw) = val.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                    let (n, d) = raw.split_once('/').unwrap_or((raw, "1"));
+                    let num = n
+                        .trim()
+                        .parse::<u32>()
+                        .map_err(|_| "Enter a valid export frame rate numerator")?;
+                    let den = d
+                        .trim()
+                        .parse::<u32>()
+                        .map_err(|_| "Enter a valid export frame rate denominator")?;
+                    values.insert("export_frame_rate".into(), serde_json::json!([num, den]));
+                }
+            }
             for key in [
                 "target_kbps",
                 "max_kbps",
@@ -17793,7 +18279,7 @@ impl OperationPanel {
             {
                 values.insert("overrides".into(), OperationValue::Object(overrides));
             }
-            if self.action != "apply" {
+            if !matches!(self.action, "apply" | "export") {
                 values.remove("workers");
             }
         }
@@ -18040,6 +18526,9 @@ impl OperationPanel {
         }
         if self.kind == "frame_interpolation" {
             crate::frame_interpolation::validate_request(&OperationValue::Object(values.clone()))?;
+        }
+        if self.kind == "keyframe_restoration" {
+            crate::engine_cli::keyframe_media::settings(&OperationValue::Object(values.clone()))?;
         }
         serde_json::to_string(&OperationValue::Object(values)).map_err(|e| e.to_string())
     }
@@ -18690,6 +19179,53 @@ impl App {
             }
             return Ok(());
         }
+        if key == "op:cancel-lip-sync" {
+            if let Some(cancel) = &self.operation.lip_sync_cancel {
+                cancel.store(true, std::sync::atomic::Ordering::Release);
+                self.operation.result = "Stopping…".into();
+            }
+            return Ok(());
+        }
+        if let Some(raw) = key.strip_prefix("op:protected-window:") {
+            if self.operation.kind != crate::private_data_redaction::NAME
+                || self.operation.action != "windows"
+                || self.operation.running
+            {
+                return Ok(());
+            }
+            let id = raw.parse::<u64>().map_err(|_| "Invalid window ID")?;
+            let mut selected = self
+                .operation
+                .field("protected_windows")
+                .split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .collect::<Vec<_>>();
+            let len = selected.len();
+            selected.retain(|s| crate::private_data_redaction::window_id(s) != Some(id));
+            if selected.len() == len {
+                selected.push(id.to_string());
+            }
+            self.operation
+                .fields
+                .insert("protected_windows".into(), selected.join(", "));
+            return Ok(());
+        }
+        if key == "op:cancel-restoration" {
+            if let Some(progress) = &self.operation.restoration {
+                progress
+                    .cancel
+                    .store(true, std::sync::atomic::Ordering::Release);
+            }
+            return Ok(());
+        }
+        if key == "op:cancel-redaction" {
+            if let Some(stop) = &self.operation.redaction_stop {
+                stop.store(true, std::sync::atomic::Ordering::Release);
+            }
+            return Ok(());
+        }
         if key == "op:cancel-vibrato" {
             if let Some(cancel) = &self.operation.vibrato_cancel {
                 cancel.store(true, std::sync::atomic::Ordering::Release);
@@ -18993,6 +19529,13 @@ impl App {
             return Ok(());
         }
         if let Some(field) = key.strip_prefix("op:list:") {
+            if self.operation.kind == "keyframe_restoration" {
+                self.operation.review_row = None;
+                self.operation.job_page = 0;
+                self.operation
+                    .fields
+                    .retain(|key, _| !key.starts_with("cell."));
+            }
             if self.operation.kind == "ad_breaks" {
                 self.operation.review_row = None;
                 self.operation.job_page = 0;
@@ -19060,7 +19603,7 @@ impl App {
             if field == "__steps" {
                 return Err("Choose a media step action".into());
             }
-            if self.operation.kind == "ad_breaks" {
+            if matches!(self.operation.kind, "ad_breaks" | "keyframe_restoration") {
                 if let Some(index) = key.strip_prefix("op:review:") {
                     let index = index.parse::<usize>().map_err(|_| "Invalid interval")?;
                     let rows = self.operation.rows.entry(field.clone()).or_default();
@@ -19068,6 +19611,10 @@ impl App {
                         return Err("Choose an existing row".into());
                     }
                     self.operation.review_row = Some(index);
+                    self.operation
+                        .fields
+                        .retain(|key, _| !key.starts_with("cell."));
+                    self.operation.dynamic_editing.clear();
                     let row = &rows[index];
                     for (name, value) in row.as_object().ok_or("Invalid row")? {
                         self.operation.fields.insert(
@@ -19197,9 +19744,19 @@ impl App {
                     options.insert(field.clone(), OperationValue::Array(rows));
                     crate::sound::validate_remap_options(&options)?;
                 }
+                if self.operation.kind == "keyframe_restoration" {
+                    let mut rows = self.operation.rows.get(&field).cloned().unwrap_or_default();
+                    if let Some(i) = self.operation.review_row {
+                        rows.remove(i);
+                    }
+                    rows.push(OperationValue::Object(row.clone()));
+                    let mut edited = OperationValue::Object(Default::default());
+                    edited[&field] = OperationValue::Array(rows);
+                    crate::engine_cli::keyframe_media::settings(&edited)?;
+                }
                 let rows = self.operation.rows.entry(field).or_default();
-                if self.operation.kind == "ad_breaks" {
-                    if row.len() != 2 {
+                if matches!(self.operation.kind, "ad_breaks" | "keyframe_restoration") {
+                    if self.operation.kind == "ad_breaks" && row.len() != 2 {
                         return Err("Complete both fields before saving".into());
                     }
                     if let Some(index) = self.operation.review_row.take() {
@@ -19213,7 +19770,9 @@ impl App {
                 }
             } else if key == "op:row-undo" {
                 let rows = self.operation.rows.entry(field).or_default();
-                if self.operation.kind == "ad_breaks" && self.operation.review_row.is_some() {
+                if matches!(self.operation.kind, "ad_breaks" | "keyframe_restoration")
+                    && self.operation.review_row.is_some()
+                {
                     let index = self.operation.review_row.take().unwrap();
                     if index >= rows.len() {
                         return Err("Choose an existing row".into());
@@ -19341,7 +19900,7 @@ impl App {
                 || value == "sdi_input"
             {
                 "status"
-            } else if value == "library_search" {
+            } else if value == "library_search" || value == "actor_director_tag_search" {
                 self.operation.workers.clear();
                 "search"
             } else if value == "media_metadata" {
@@ -19417,6 +19976,8 @@ impl App {
                 // recording, cut each one out and write what is known of
                 // it into the file that was produced.
                 "rip"
+            } else if value == crate::private_data_redaction::NAME {
+                "configure"
             } else if value == "motion_tracking_masks" {
                 "track"
             } else if matches!(
@@ -19446,7 +20007,11 @@ impl App {
             self.operation.fields.clear();
             // Defaults are hints only. Leaving a field untouched lets the
             // engine resolve current settings again at execution time.
-            self.operation.remap_defaults = if value == "audio_bitcrusher" {
+            self.operation.remap_defaults = if value == "keyframe_restoration" {
+                self.operation.workers.clear();
+                self.operation.output.clear();
+                crate::engine_cli::keyframe_panel_defaults()?
+            } else if value == "audio_bitcrusher" {
                 self.operation.output.clear();
                 self.operation.workers.clear();
                 self.operation.bitrate.clear();
@@ -19470,6 +20035,10 @@ impl App {
                 self.operation.workers.clear();
                 self.operation.output.clear();
                 crate::engine_cli::operation_input(value, "{}", true)?
+            } else if value == "lip_sync_correction" {
+                self.operation.workers.clear();
+                self.operation.output.clear();
+                crate::engine_cli::lip_sync_defaults()?
             } else if value == "audio_stereo_widening" {
                 self.operation.output.clear();
                 self.operation.workers.clear();
@@ -19540,6 +20109,28 @@ impl App {
                 if let Some(root) = self.library_catalog_root() {
                     let root = crate::media_version_grouping::normalize_path(&root);
                     self.operation.fields.insert("root".into(), root.display().to_string());
+                }
+            }
+            if value == "actor_director_tag_search" {
+                self.operation.workers.clear();
+                let defaults = crate::engine_cli::operation_input(value, "{}", true)?;
+                for (key, fallback) in [
+                    ("online", false),
+                    ("confirm_overwrite", false),
+                    ("include_nfo", true),
+                    ("write_nfo", false),
+                    ("stream", false),
+                    ("enabled", true),
+                ] {
+                    self.operation.bool_defaults.insert(
+                        key.into(),
+                        defaults[key].as_bool().unwrap_or(fallback),
+                    );
+                }
+                if let Some(root) = self.library_catalog_root() {
+                    self.operation
+                        .fields
+                        .insert("root".into(), root.display().to_string());
                 }
             }
             if value == "generation_loss_detection" {
@@ -20712,6 +21303,26 @@ impl App {
             }
             self.operation.rows.clear();
             self.operation.review_source = None;
+            if value == crate::private_data_redaction::NAME {
+                let defaults = crate::engine_cli::operation_input(value, "{}", true)?;
+                self.operation.workers.clear();
+                self.operation.output.clear();
+                for (key, v) in defaults.as_object().into_iter().flatten() {
+                    if let Some(flag) = v.as_bool() {
+                        self.operation.bool_defaults.insert(key.clone(), flag);
+                    }
+                }
+                self.operation.rows.insert(
+                    "regions".into(),
+                    defaults["regions"].as_array().cloned().unwrap_or_default(),
+                );
+                let ids =
+                    crate::private_data_redaction::selected_ids(&defaults["protected_windows"])?;
+                self.operation
+                    .fields
+                    .insert("protected_windows".into(), ids.join(", "));
+                self.operation.remap_defaults = defaults;
+            }
             self.operation.job_page = 0;
             self.operation.queue_updates = None;
             self.operation.refreshing = false;
@@ -20849,6 +21460,10 @@ impl App {
             self.operation
                 .fields
                 .insert(field.to_owned(), choice.to_owned());
+            if self.operation.kind == "lip_sync_correction" {
+                self.operation.editing = "";
+                self.operation.dynamic_editing.clear();
+            }
             if self.operation.kind == "ab_compare" && matches!(field, "reference" | "alignment") {
                 self.operation.ab_pair = None;
                 crate::comparison::clear_preview();
@@ -20993,7 +21608,11 @@ impl App {
                 }
                 self.operation.last_response = None;
                 self.operation.result.clear();
-            } else if matches!(self.operation.kind, "per_app_audio" | "audio_bitcrusher") && self.operation.action != value {
+            } else if matches!(
+                self.operation.kind,
+                "per_app_audio" | "audio_bitcrusher" | "live_private_data_redaction"
+            ) && self.operation.action != value
+            {
                 self.operation.fields.remove("overwrite");
                 self.operation.last_response = None;
                 self.operation.result.clear();
@@ -21284,6 +21903,8 @@ impl App {
                 "photo_slideshow"
                     | "video_stabilizer"
                     | "target_quality_encoding"
+                    | "keyframe_restoration"
+                    | "lip_sync_correction"
                     | "combing_detection"
             ) && field == "output";
             let declipped = self.operation.kind == "audio_declipping" && field == "output";
@@ -21391,6 +22012,12 @@ impl App {
                     let ext = src.extension().and_then(|s| s.to_str()).unwrap_or("wav");
                     path.push(format!("{stem}-stereo.{ext}"));
                     self.operation.fields.remove("overwrite");
+                } else if self.operation.kind == "keyframe_restoration" && movie {
+                    let stem = std::path::Path::new(&self.operation.source)
+                        .file_stem()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("Video");
+                    path.push(format!("{stem}-restored.mp4"));
                 } else if phaser_output {
                     let source = std::path::Path::new(&self.operation.source);
                     let stem = source
@@ -21428,6 +22055,12 @@ impl App {
                         .and_then(|s| s.to_str())
                         .unwrap_or("Video");
                     path.push(format!("{stem}-quality.mp4"));
+                    self.operation.fields.remove("overwrite");
+                } else if self.operation.kind == "lip_sync_correction" && movie {
+                    let source = std::path::Path::new(&self.operation.source);
+                    let stem = source.file_stem().and_then(|s| s.to_str()).unwrap_or("Video");
+                    let ext = source.extension().and_then(|s| s.to_str()).unwrap_or("mp4");
+                    path.push(format!("{stem}-sync.{ext}"));
                     self.operation.fields.remove("overwrite");
                 } else if self.operation.kind == "video_stabilizer" && movie {
                     let stem = std::path::Path::new(&self.operation.source)
@@ -21517,9 +22150,12 @@ impl App {
                 name.as_str(),
                 "per_app_audio"
                     | "target_quality_encoding"
+                    | "keyframe_restoration"
+                    | "live_private_data_redaction"
                     | "audio_bitcrusher"
                     | "audio_declipping"
                     | "four_xa_audio_import"
+                    | "lip_sync_correction"
                     | "audio_phaser"
                     | "audio_tremolo"
                     | "combing_detection"
@@ -21536,7 +22172,60 @@ impl App {
             self.operation.running = true;
             self.operation.refreshing = false;
             self.operation.result = "Running…".into();
-            if name == "audio_bitcrusher" {
+            if name == "keyframe_restoration" {
+                let progress =
+                    std::sync::Arc::new(crate::engine_cli::keyframe_media::Progress::default());
+                self.operation.restoration = Some(progress.clone());
+                thread::spawn(move || {
+                    let _ = tx.send(crate::engine_cli::gui_keyframe_restoration(
+                        &payload, &progress,
+                    ));
+                });
+            } else if name == crate::private_data_redaction::NAME
+                && matches!(self.operation.action, "apply" | "preview")
+            {
+                let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+                self.operation.redaction_stop = Some(stop.clone());
+                let (frame_tx, frame_rx) = mpsc::channel();
+                self.operation.picture_result = Some(frame_rx);
+                thread::spawn(move || {
+                    let mut frame = None;
+                    let result = crate::engine_cli::operation_input(&name, &payload, true)
+                        .and_then(|input| {
+                            crate::engine_cli::sync_memory_budget_settings()?;
+                            crate::private_data_redaction::operation_with_preview(
+                                &input,
+                                Some(&stop),
+                                Some(&mut |width, height, rgba| {
+                                    let preview_bytes =
+                                        u64::try_from(rgba.len()).map_err(|_| {
+                                            "Preview frame size exceeds the memory representation"
+                                        })?;
+                                    let lease = crate::memory_budget::reserve_host_memory(
+                                        preview_bytes,
+                                        0,
+                                    )?;
+                                    frame = Some(OperationFrame {
+                                        width,
+                                        height,
+                                        channels: 4,
+                                        // The preview framebuffer is 8-bit; the source PNG and
+                                        // recorded output retain their original 16-bit channels.
+                                        pixels: rgba.iter().map(|v| (v >> 8) as u8).collect(),
+                                        _memory_lease: Some(lease),
+                                    });
+                                    Ok(())
+                                }),
+                            )
+                        });
+                    if result.is_ok() {
+                        if let Some(picture) = frame {
+                            let _ = frame_tx.send(picture);
+                        }
+                    }
+                    let _ = tx.send(result);
+                });
+            } else if name == "audio_bitcrusher" {
                 let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
                 self.operation.bitcrusher_stop = Some(stop.clone());
                 thread::spawn(move || {
@@ -21560,6 +22249,12 @@ impl App {
                         crate::engine_cli::gui_operation(&name, &payload)
                     });
                     let _ = tx.send(result);
+                });
+            } else if name == "lip_sync_correction" {
+                let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+                self.operation.lip_sync_cancel = Some(cancel.clone());
+                thread::spawn(move || {
+                    let _ = tx.send(crate::engine_cli::gui_lip_sync(&payload, &cancel));
                 });
             } else if name == "media_version_grouping" {
                 let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -21895,7 +22590,32 @@ impl App {
         let active = self.operation.editing == key || self.operation.dynamic_editing == key;
         let value = self.operation.field(key).to_string();
         let default = self.operation.break_defaults.get(key).cloned();
-        let hint = if self.operation.kind == "audio_bitcrusher" {
+        let hint = if self.operation.kind == "keyframe_restoration" {
+            let value = &self.operation.remap_defaults[key];
+            match key {
+                "source" => "Choose a video".into(),
+                "output" => "New MP4 or MOV path".into(),
+                "keyframe_interval" if value == 0 => "Manual or shot starts (0)".into(),
+                "workers" if value == 0 => "All available cores (0)".into(),
+                "max_distance" if value == 0 => "Entire shot (0)".into(),
+                _ => format!("Default   {value}"),
+            }
+        } else if self.operation.kind == crate::private_data_redaction::NAME {
+            let default = &self.operation.remap_defaults[key];
+            match key {
+                "source" => "Choose video".into(),
+                "output" if self.operation.action == "preview" => "New PNG path".into(),
+                "output" => "New MP4 or MOV path".into(),
+                "protected_windows" => "Window or source IDs, comma separated".into(),
+                "frame" => "First frame (0)".into(),
+                "workers" if default == 0 => "All cores (0)".into(),
+                "bitrate_kbps" if default == 0 => "Lossless (0)".into(),
+                _ => default
+                    .as_str()
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| format!("Default   {default}")),
+            }
+        } else if self.operation.kind == "audio_bitcrusher" {
             let saved = &self.operation.remap_defaults[key];
             match key {
                 "source" => "Audio or video file".into(),
@@ -21921,6 +22641,15 @@ impl App {
                 "negative_threshold" if default.is_null() => "Same as positive".into(),
                 "workers" if default == 0 => "Automatic".into(),
                 "track" => "All soundtracks".into(),
+                _ => format!("Default   {default}"),
+            }
+        } else if self.operation.kind == "lip_sync_correction" {
+            let default = &self.operation.remap_defaults[key];
+            match key {
+                "source" => "MP4, MOV, MKV, WebM or AVI".into(),
+                "output" => "Matching container path".into(),
+                "workers" if default == 0 => "Automatic (0)".into(),
+                "audio_bitrate_kbps" if default == 0 => "Automatic (0)".into(),
                 _ => format!("Default   {default}"),
             }
         } else if self.operation.kind == "media_version_grouping" {
@@ -22153,9 +22882,11 @@ impl App {
                     "photo_slideshow"
                         | "video_stabilizer"
                         | "target_quality_encoding"
+                        | "keyframe_restoration"
                         | "audio_bitcrusher"
                         | "audio_declipping"
                         | "four_xa_audio_import"
+                        | "lip_sync_correction"
                         | "audio_phaser"
                         | "audio_tremolo"
                         | "combing_detection"
@@ -22183,6 +22914,12 @@ impl App {
         let display_value = if self.operation.kind == "audio_bitcrusher" && path_field && !active {
             let reversed: String = value.chars().rev().collect();
             crate::ui_font::fit_text(&reversed, entry_width - 12, 13, true)
+                .chars()
+                .rev()
+                .collect()
+        } else if self.operation.kind == "lip_sync_correction" && path_field && !active {
+            let reversed: String = value.chars().rev().collect();
+            crate::ui_font::fit_text(&reversed, entry_width - 14, 13, true)
                 .chars()
                 .rev()
                 .collect()
@@ -22468,6 +23205,9 @@ impl App {
         }
     }
     fn draw_operations_tab(&mut self, c: &mut Canvas, w: i32, h: i32) {
+        if let Some(progress) = &self.operation.restoration {
+            self.operation.result = progress.status();
+        }
         if let Some(progress) = &self.operation.generation {
             self.operation.result = progress.status();
         }
@@ -23067,9 +23807,12 @@ impl App {
                 self.operation.bloom_cancel = None;
                 self.operation.subtitle_cancel = None;
                 self.operation.quality = None;
+                self.operation.restoration = None;
+                self.operation.redaction_stop = None;
                 self.operation.bitcrusher_stop = None;
                 self.operation.gain_cancel = None;
                 self.operation.declipping_stop = None;
+                self.operation.lip_sync_cancel = None;
                 self.operation.generation = None;
                 self.operation.combing = None;
                 self.operation.tremolo_stop = None;
@@ -23080,6 +23823,14 @@ impl App {
                 self.operation.refreshing = false;
                 self.operation.result = match result {
                     Ok(v) => {
+                        if self.operation.kind == crate::private_data_redaction::NAME
+                            && v["action"] == "configure"
+                        {
+                            if let Ok(settings) = crate::engine_cli::runtime_settings() {
+                                self.studio_settings = settings;
+                            }
+                            self.pro_scene_frame_cache.clear();
+                        }
                         if self.operation.kind == "ad_breaks" && v["action"] == "analyze" {
                             self.operation.review_source = v["source"].as_str().map(str::to_owned);
                             if let Some(cuts) = v["proposed_cuts"].as_array() {
@@ -23118,8 +23869,12 @@ impl App {
                                 .filter(|p| {
                                     p.extension().is_some_and(|e| {
                                         e.eq_ignore_ascii_case("mp4")
-                                            || (self.operation.kind == "combing_detection"
-                                                && e.eq_ignore_ascii_case("mov"))
+                                            || (matches!(
+                                                self.operation.kind,
+                                                "keyframe_restoration" | "combing_detection"
+                                            ) && e.eq_ignore_ascii_case("mov"))
+                                            || (self.operation.kind == "keyframe_restoration"
+                                                && e.eq_ignore_ascii_case("m4v"))
                                     })
                                 });
                         }
@@ -23140,8 +23895,12 @@ impl App {
                                 self.operation.remote_repeat_ms = delay;
                             }
                             format_remote_lines(&v).join("\n")
+                        } else if self.operation.kind == "lip_sync_correction" {
+                            format_lip_sync_lines(&v).join("\n")
                         } else if self.operation.kind == "generation_loss_detection" {
                             format_generation_loss_lines(&v).join("\n")
+                        } else if self.operation.kind == "keyframe_restoration" {
+                            format_keyframe_lines(&v).join("\n")
                         } else if self.operation.kind == "combing_detection" {
                             format_combing_lines(&v).join("\n")
                         } else if self.operation.kind == "target_quality_encoding" {
@@ -23830,7 +24589,12 @@ impl App {
                         }
                     }
                 }
-                c.txt(x + 24, 107, width - 200, "DVD menu", 22, true, WHITE);
+                let title = if self.operation.kind == crate::private_data_redaction::NAME {
+                    "Redacted preview"
+                } else {
+                    "DVD menu"
+                };
+                c.txt(x + 24, 107, width - 200, title, 22, true, WHITE);
                 self.btn(c, x + width - 140, 102, 116, 38, "op:menu-close", "Back", 0);
                 return;
             }
@@ -23937,17 +24701,24 @@ impl App {
             }
             let columns = list_columns(self.operation.kind, &field);
             let count = self.operation.rows.get(&field).map_or(0, Vec::len);
-            c.txt(
-                x + 24,
-                110,
-                width - 48,
-                &format!("{}   ·   {count} rows", field.replace('_', " ")),
-                24,
-                true,
-                WHITE,
-            );
+            let heading = if self.operation.kind == "keyframe_restoration" {
+                let name = if field == "keyframes" {
+                    "Keyframe corrections"
+                } else {
+                    "Shot boundaries"
+                };
+                format!("{name}   ·   {count} saved")
+            } else {
+                format!("{}   ·   {count} rows", field.replace('_', " "))
+            };
+            c.txt(x + 24, 110, width - 48, &heading, 24, true, WHITE);
             let col = (width - 64) / 3;
-            let per_page = ((h - 390) / 76).max(1) as usize * 3;
+            let reserve = if self.operation.kind == "keyframe_restoration" {
+                450
+            } else {
+                390
+            };
+            let per_page = ((h - reserve) / 76).max(1) as usize * 3;
             let max_page = columns.len().saturating_sub(1) / per_page;
             self.operation.list_page = self.operation.list_page.min(max_page);
             let page = self.operation.list_page;
@@ -23984,6 +24755,16 @@ impl App {
                 let key = format!("cell.{name}");
                 let value = self.operation.field(&key).to_owned();
                 let label = match (self.operation.kind, *name) {
+                    ("keyframe_restoration", "frame") => "Frame number (starts at 0)".into(),
+                    ("keyframe_restoration", "strength") => "Local strength (0 to 1)".into(),
+                    ("keyframe_restoration", "denoise") => "Noise reduction (0 to 1)".into(),
+                    ("keyframe_restoration", "sharpen") => "Detail gain".into(),
+                    ("keyframe_restoration", "contrast") => "Contrast multiplier".into(),
+                    ("keyframe_restoration", "brightness") => "Brightness (-1 to 1)".into(),
+                    ("keyframe_restoration", "red") => "Red offset (-1 to 1)".into(),
+                    ("keyframe_restoration", "green") => "Green offset (-1 to 1)".into(),
+                    ("keyframe_restoration", "blue") => "Blue offset (-1 to 1)".into(),
+                    ("keyframe_restoration", _) => format!("Region {name} (pixels)"),
                     ("photo_slideshow", "path") => "Photo".into(),
                     ("photo_slideshow", "duration_ms") => "Time in milliseconds (optional)".into(),
                     ("time_remap", "bezier_first") => "Bezier first speed".into(),
@@ -24013,7 +24794,15 @@ impl App {
                 let toggle = *kind == "bool";
                 let path = *kind == "path";
                 let label = if value.is_empty() {
-                    if toggle {
+                    if self.operation.kind == "keyframe_restoration" {
+                        match *name {
+                            "frame" => "Required",
+                            "x" | "y" | "width" | "height" => "Optional rectangle",
+                            "red" | "green" | "blue" => "Neutral (0)",
+                            "strength" => "Full (1)",
+                            _ => "Use shared value",
+                        }
+                    } else if toggle {
                         "false"
                     } else {
                         "Click to enter"
@@ -24075,8 +24864,8 @@ impl App {
                     .min(per_page)
                     .div_ceil(3) as i32
                     * 76;
-            let editing_row =
-                self.operation.kind == "ad_breaks" && self.operation.review_row.is_some();
+            let reviewable = matches!(self.operation.kind, "ad_breaks" | "keyframe_restoration");
+            let editing_row = reviewable && self.operation.review_row.is_some();
             self.btn(
                 c,
                 x + 24,
@@ -24106,9 +24895,15 @@ impl App {
                 0,
             );
             self.btn(c, x + 344, y, 152, 38, "op:row-close", "Done", 2);
-            if self.operation.kind == "ad_breaks" {
+            if reviewable {
                 c.txt(x + 24, y + 50, width - 48,
-                    "Select a row to change or remove it. Done closes the editor without saving unfinished changes.",
+                    if self.operation.kind == "keyframe_restoration" && field == "keyframes" {
+                        "Select a keyframe to edit it. Leave all four region fields blank to correct the entire frame."
+                    } else if self.operation.kind == "keyframe_restoration" {
+                        "Enter the first frame of each new shot. Automatic scene detection remains active."
+                    } else {
+                        "Select a row to change or remove it. Done closes the editor without saving unfinished changes."
+                    },
                     14, false, SOFT);
                 let limit = ((h - y - 150) / 38).max(1) as usize;
                 let pages = count.div_ceil(limit).max(1);
@@ -24148,7 +24943,15 @@ impl App {
                     .skip(page * limit)
                     .take(limit)
                     .map(|(i, row)| {
-                        let label = if field == "cuts" {
+                        let label = if self.operation.kind == "keyframe_restoration" {
+                            let mut parts = vec![format!("Frame {}", row["frame"])];
+                            for (key, value) in row.as_object().into_iter().flatten() {
+                                if key != "frame" {
+                                    parts.push(format!("{key} {value}"));
+                                }
+                            }
+                            parts.join("   ·   ")
+                        } else if field == "cuts" {
                             format!("{} – {} ms", row["start_ms"], row["end_ms"])
                         } else {
                             format!(
@@ -24230,6 +25033,12 @@ impl App {
         // The declaration carries what the chosen operation does, so the panel
         // says it rather than repeating the chooser's own instruction.
         let hint = match (self.operation.kind, self.operation.action) {
+            ("keyframe_restoration", _) => "Choose keyframes or start at each shot. Corrections follow motion until the next scene cut.",
+            ("actor_director_tag_search", "online_search") => "Query a configured metadata source explicitly by actor, director or title. Local library files remain untouched.",
+            ("actor_director_tag_search", "apply_credits") => "Apply selected online credits to a library item. Existing user edits are preserved unless overwrite is explicitly confirmed.",
+            ("actor_director_tag_search", "edit_credits") => "Save manual actor and director credits on a library item and mark them as protected user edits.",
+            ("actor_director_tag_search", "sources") => "List, add or remove configured online metadata sources for optional credit lookup.",
+            ("actor_director_tag_search", _) => "Search the local catalog by actor or director by default. Turn on online lookup or use Online search to query configured metadata sources.",
             ("media_version_grouping", _) => "Compare recordings and choose a preferred copy. Group changes leave media files untouched.",
             ("generation_loss_detection", _) => "Review compression by shot. Higher sensitivity flags weaker evidence. The source stays unchanged.",
             ("job_notifications", "configure") if self.operation.field_page > 0 =>
@@ -24462,9 +25271,22 @@ impl App {
                 ("library_export", "export") => "Export",
                 ("library_export", "extract_art") => "Extract art",
                 ("library_export", "embed_art") => "Embed art",
+                ("actor_director_tag_search", "search") => "Search",
+                ("actor_director_tag_search", "online_search") => "Online search",
+                ("actor_director_tag_search", "apply_credits") => "Apply credits",
+                ("actor_director_tag_search", "edit_credits") => "Edit credits",
+                ("actor_director_tag_search", "list_edits") => "List edits",
+                ("actor_director_tag_search", "clear_edits") => "Clear edits",
+                ("actor_director_tag_search", "sources") => "Sources",
+                ("actor_director_tag_search", "index") => "Index",
+                ("actor_director_tag_search", "reindex") => "Reindex",
                 ("color_scopes", "measure") => "Measure",
                 ("color_scopes", "grade") => "Grade",
                 ("color_scopes", "export_lut") => "Export LUT",
+                ("live_private_data_redaction", "windows") => "Windows",
+                ("live_private_data_redaction", "configure") => "Live setup",
+                ("live_private_data_redaction", "preview") => "Preview",
+                ("live_private_data_redaction", "apply") => "Export",
                 ("motion_tracking_masks", "track") => "Track",
                 ("motion_tracking_masks", "save_masks") => "Save masks",
                 ("motion_tracking_masks", "load_masks") => "Load masks",
@@ -24863,7 +25685,13 @@ impl App {
             }
             if kind == "list" {
                 let rows = self.operation.rows.get(key).map_or(0, Vec::len);
-                let summary = if self.operation.kind == "ad_breaks" && key == "cuts" {
+                let summary = if self.operation.kind == "keyframe_restoration" {
+                    match (key, rows) {
+                        ("keyframes", 0) => "Automatic   ·   Add keyframes".into(),
+                        ("cuts", 0) => "Automatic   ·   Add cuts".into(),
+                        _ => format!("Edit {key}   ·   {rows}"),
+                    }
+                } else if self.operation.kind == "ad_breaks" && key == "cuts" {
                     match self.operation.rows.get(key) {
                         None => "Automatic cuts".to_owned(),
                         Some(list) if list.is_empty() => "Keep entire recording".to_owned(),
@@ -24874,7 +25702,17 @@ impl App {
                 } else {
                     format!("Edit list   ·   {rows} rows")
                 };
-                let label = if self.operation.kind == "time_remap" {
+                let label = if self.operation.kind == "keyframe_restoration" {
+                    if key == "cuts" {
+                        "Shot boundaries".into()
+                    } else {
+                        "Keyframe corrections".into()
+                    }
+                } else if self.operation.kind == crate::private_data_redaction::NAME
+                    && key == "regions"
+                {
+                    "Protected regions".into()
+                } else if self.operation.kind == "time_remap" {
                     match key {
                         "speed_points" => "Speed points",
                         "segments" => "Timeline segments",
@@ -24887,6 +25725,8 @@ impl App {
                     "Or album in track order".into()
                 } else if self.operation.kind == "clip_color_match" {
                     "Target clips or pictures".into()
+                } else if self.operation.kind == "lip_sync_correction" && key == "segments" {
+                    "Timing segments".into()
                 } else if self.operation.kind == "cineon_sequence_export" && key == "sources" {
                     "Reel sources".into()
                 } else {
@@ -24933,7 +25773,22 @@ impl App {
                 );
             } else if kind == "bool" {
                 let enabled = self.operation.effective_bool(key);
-                let label = if self.operation.kind == "audio_bitcrusher" {
+                let label = if self.operation.kind == "keyframe_restoration" {
+                    format!(
+                        "Replace existing movie   ·   {}",
+                        if enabled { "On" } else { "Off" }
+                    )
+                } else if self.operation.kind == crate::private_data_redaction::NAME {
+                    let label = match key {
+                        "enabled" => "Live protection",
+                        "emails" => "Email addresses",
+                        "phones" => "Phone numbers",
+                        "cards" => "Payment cards",
+                        "overwrite" => "Replace existing output",
+                        _ => key,
+                    };
+                    format!("{label}   ·   {}", if enabled { "On" } else { "Off" })
+                } else if self.operation.kind == "audio_bitcrusher" {
                     let title = if key == "hardware" { "Audio device" } else { "Replace output" };
                     format!("{title}   ·   {}", if enabled { "On" } else { "Off" })
                 } else if self.operation.kind == "replay_gain_tagging" {
@@ -24945,6 +25800,8 @@ impl App {
                         _ => key,
                     };
                     format!("{text}  ·  {}", if enabled { "On" } else { "Off" })
+                } else if self.operation.kind == "lip_sync_correction" && key == "overwrite" {
+                    format!("Replace existing file   ·   {}", if enabled { "On" } else { "Off" })
                 } else if self.operation.kind == "audio_vibrato" && key == "overwrite" {
                     format!("Replace existing file   ·   {}", if enabled { "On" } else { "Off" })
                 } else if self.operation.kind == "silence_splitting" && key == "overwrite" {
@@ -25073,6 +25930,13 @@ impl App {
                     match (self.operation.kind, key) {
                         ("music_video_rip", "container") => "Container".into(),
                         ("target_quality_encoding", "shortfall") => "If below target".into(),
+                        ("keyframe_restoration", "propagation") => "Propagation direction".into(),
+                        ("keyframe_restoration", "accelerator") => "Motion accelerator".into(),
+                        ("lip_sync_correction", "mode") => "Correction".into(),
+                        ("lip_sync_correction", "offset_mode") => "Audio lag".into(),
+                        ("lip_sync_correction", "mouth_mode") => "Mouth location".into(),
+                        ("lip_sync_correction", "audio_codec") => "Output audio codec".into(),
+                        ("lip_sync_correction", "audio_bit_depth") => "Output bit depth".into(),
                         ("combing_detection", "artifacts") => "Artifact types".into(),
                         ("music_video_rip", "cut_mode") => "Cut mode".into(),
                         ("music_video_rip", "lyrics_source") => "Lyrics source".into(),
@@ -25211,6 +26075,9 @@ impl App {
                         ("photo_slideshow", "codec") => "Video codec".into(),
                         ("photo_slideshow", "container") => "Container".into(),
                         ("video_stabilizer", "border") => "Border".into(),
+                        ("conversion_profiles", "export_format") => "Export format".into(),
+                        ("conversion_profiles", "csv_delimiter") => "CSV delimiter".into(),
+                        ("live_private_data_redaction", "style") => "Mask style".into(),
                         ("video_stabilizer", "estimator") => "Motion estimator".into(),
                         _ => key.replace('_', " "),
                     }
@@ -25275,7 +26142,10 @@ impl App {
                             .unwrap_or(usize::MAX)
                     });
                 }
-                let compact_segmented = self.operation.kind == "spherical_video"
+                let compact_segmented = matches!(
+                    self.operation.kind,
+                    "spherical_video" | "keyframe_restoration"
+                )
                     || self.operation.kind == "audio_bitcrusher"
                     || self.operation.kind == "replay_gain_tagging"
                     || self.operation.kind == "audio_declipping"
@@ -25287,7 +26157,9 @@ impl App {
                         && key == "voice_preset"
                         && col >= 320)
                     || (self.operation.kind == "preview_viewport" && key == "fit")
-                    || (self.operation.kind == "posterize_effect" && key == "accelerator");
+                    || (self.operation.kind == "posterize_effect" && key == "accelerator")
+                    || (self.operation.kind == "conversion_profiles"
+                        && matches!(key, "export_format" | "csv_delimiter"));
                 if choices.len() > 3 && !compact_segmented {
                     let current = self.operation.display_choice(key);
                     let next = choices
@@ -25307,6 +26179,28 @@ impl App {
                             "surround_5_1" => "5.1 Surround".to_owned(),
                             "surround_7_1" => "7.1 Surround".to_owned(),
                             other => other.replace('_', " "),
+                        }
+                    } else if self.operation.kind == "lip_sync_correction" && key == "audio_codec" {
+                        match current {
+                            "" | "auto" => "Auto (preserve)".to_owned(),
+                            "pcm" => "PCM".to_owned(),
+                            "alac" => "ALAC".to_owned(),
+                            "flac" => "FLAC".to_owned(),
+                            "aac" => "AAC".to_owned(),
+                            "ac3" => "AC-3".to_owned(),
+                            "opus" => "Opus".to_owned(),
+                            "vorbis" => "Vorbis".to_owned(),
+                            other => other.to_owned(),
+                        }
+                    } else if self.operation.kind == "lip_sync_correction" && key == "audio_bit_depth" {
+                        match current {
+                            "" | "auto" => "Auto (source)".to_owned(),
+                            "16" => "16-bit int".to_owned(),
+                            "24" => "24-bit int".to_owned(),
+                            "32" => "32-bit int".to_owned(),
+                            "32f" => "32-bit float".to_owned(),
+                            "64f" => "64-bit float".to_owned(),
+                            other => other.to_owned(),
                         }
                     } else if matches!(
                         self.operation.kind,
@@ -25361,13 +26255,37 @@ impl App {
                     continue;
                 }
                 for (n, choice) in choices.iter().enumerate() {
-                    let choice_label = if self.operation.kind == "audio_bitcrusher" {
+                    let choice_label = if self.operation.kind == "keyframe_restoration"
+                        && key == "propagation"
+                    {
+                        match *choice {
+                            "bidirectional" => "Both",
+                            "forward" => "Later",
+                            "backward" => "Earlier",
+                            _ => "Off",
+                        }
+                    } else if self.operation.kind == "keyframe_restoration" && key == "accelerator"
+                    {
+                        match *choice {
+                            "auto" => "Auto",
+                            "gpu" => "GPU",
+                            "npu" => "NPU",
+                            "cpu" => "CPU",
+                            other => other,
+                        }
+                    } else if self.operation.kind == "audio_bitcrusher" {
                         match *choice {
                             "off" => "Off", "rectangular" => "Rect", "triangular" => "Tri",
                             "highpass" => "HP Tri", "truncate" => "Trunc", "preserve" => "Keep",
                             "noise" => "Noise", "none" => "Off", "invert" => "Invert",
                             "zero" => "Zero", "copy" => "Copy", "auto" => "Auto",
                             "standard" => "Std", "performance" => "Perf", "yolo" => "YOLO",
+                            other => other,
+                        }
+                    } else if self.operation.kind == "lip_sync_correction" {
+                        match *choice {
+                            "analyze" => "Analyze", "constant" => "Shift", "drift" => "Drift",
+                            "auto" => "Auto", "manual" => "Manual", "region" => "Region",
                             other => other,
                         }
                     } else if self.operation.kind == "teletext_subtitles" {
@@ -25622,6 +26540,26 @@ impl App {
                             "interchange_json" => "Interchange JSON",
                             other => other,
                         }
+                    } else if self.operation.kind == "conversion_profiles"
+                        && key == "export_format"
+                    {
+                        match *choice {
+                            "xml" => "XML",
+                            "json" => "JSON",
+                            "csv" => "CSV",
+                            "edl" => "EDL",
+                            other => other,
+                        }
+                    } else if self.operation.kind == "conversion_profiles"
+                        && key == "csv_delimiter"
+                    {
+                        match *choice {
+                            "comma" => "Comma",
+                            "semicolon" => "Semi",
+                            "tab" => "Tab",
+                            "pipe" => "Pipe",
+                            other => other,
+                        }
                     } else {
                         *choice
                     };
@@ -25662,6 +26600,9 @@ impl App {
                                 "time_remap"
                                     | "video_stabilizer"
                                     | "target_quality_encoding"
+                                    | "keyframe_restoration"
+                                    | "live_private_data_redaction"
+                                    | "lip_sync_correction"
                                     | "teletext_subtitles"
                                     | "combing_detection"
                             ) && self.operation.field(key).is_empty()
@@ -25674,7 +26615,48 @@ impl App {
                     );
                 }
             } else {
-                let label = if self.operation.kind == "audio_bitcrusher" {
+                let label = if self.operation.kind == "keyframe_restoration" {
+                    match key {
+                        "source" => "Source video",
+                        "output" => "Output movie",
+                        "correction_strength" => "Correction strength (0 to 1)",
+                        "keyframe_interval" => "Automatic spacing (frames)",
+                        "scene_cut_threshold" => "Scene cut threshold (0 to 1)",
+                        "max_distance" => "Propagation limit (frames)",
+                        "consistency" => "Round-trip tolerance (pixels)",
+                        "color_tolerance" => "Color tolerance (0 to 1)",
+                        "decay" => "Retained per frame (0 to 1)",
+                        "window_radius" => "Patch radius (pixels)",
+                        "search_radius" => "Search radius (pixels)",
+                        "refinements" => "Subpixel refinements",
+                        "read_cache_frames" => "Decoded frames in cache (2+)",
+                        "workers" => "CPU workers",
+                        "accelerator" => "Motion accelerator",
+                        "denoise" => "Noise reduction (0 to 1)",
+                        "contrast" => "Contrast multiplier",
+                        "sharpen" => "Detail gain",
+                        "brightness" => "Brightness (-1 to 1)",
+                        _ => key,
+                    }
+                    .to_owned()
+                } else if self.operation.kind == crate::private_data_redaction::NAME {
+                    match key {
+                        "source" => "Source video",
+                        "output" => "Output path",
+                        "frame" => "Frame index",
+                        "protected_windows" => "Protected windows and sources",
+                        "color" => "Solid color (#RRGGBB)",
+                        "strength" => "Block size or blur radius (px)",
+                        "padding" => "Mask padding (px)",
+                        "contrast" => "Minimum contrast (>=1; no upper limit)",
+                        "min_height" => "Minimum text height (px)",
+                        "tolerance" => "Glyph tolerance (finite, >=0; no upper limit)",
+                        "workers" => "CPU workers",
+                        "bitrate_kbps" => "Video bitrate (kb/s)",
+                        _ => key,
+                    }
+                    .to_owned()
+                } else if self.operation.kind == "audio_bitcrusher" {
                     match key {
                         "source" => "Source audio or video", "output" => "Output file",
                         "bit_depth" => "Bit depth (>= 1)", "rate_divisor" => "Rate divisor (>= 1)",
@@ -25710,6 +26692,22 @@ impl App {
                         "max_lift_db" => "Maximum peak lift (dB)",
                         "track" => "Soundtrack (first is 0)",
                         "workers" => "Workers (0 = auto)", _ => key,
+                    }.to_owned()
+                } else if self.operation.kind == "lip_sync_correction" {
+                    match key {
+                        "source" => "Source video", "output" => "Output for Shift or Drift",
+                        "offset_ms" => "Manual lag (ms, + late)", "drift_ppm" => "Manual drift (ppm)",
+                        "target_ms" => "Desired lag (ms)", "sensitivity" => "Sensitivity (0–1)",
+                        "max_offset_ms" => "Search either side (ms)", "step_ms" => "Lag step (ms)",
+                        "window_ms" => "Drift window (ms)", "min_confidence" => "Minimum confidence (0–1)",
+                        "analysis_width" => "Analysis width (px, 0 = source)", "audio_track" => "Audio track (first = 0)",
+                        "audio_bitrate_kbps" => "Audio bitrate (kbps, 0 = auto)",
+                        "speech_low_hz" => "Speech band low (Hz)", "speech_high_hz" => "Speech band high (Hz)",
+                        "mouth_x" => "Region left (0–1)", "mouth_y" => "Region top (0–1)",
+                        "mouth_width" => "Region width (0–1)", "mouth_height" => "Region height (0–1)",
+                        "grain_ms" => "Audio grain (ms)", "search_ms" => "Waveform search (ms)",
+                        "fade_ms" => "Segment fade (ms)",
+                        "workers" => "CPU workers", _ => key,
                     }.to_owned()
                 } else if self.operation.kind == "teletext_subtitles" {
                     match key {
@@ -26138,6 +27136,10 @@ impl App {
                         _ => key,
                     }
                     .replace('_', " ")
+                } else if self.operation.kind == "conversion_profiles"
+                    && key == "export_frame_rate"
+                {
+                    "EDL frame rate (fps or num/den)".to_owned()
                 } else if self.operation.kind == "premiere_ingest" && key == "frame_rate" {
                     "Frame rate (fps or num/den)".to_owned()
                 } else if self.operation.kind == "premiere_ingest"
@@ -26207,10 +27209,13 @@ impl App {
             let numbered = matches!(
                 self.operation.kind,
                 "target_quality_encoding"
+                    | "keyframe_restoration"
                     | "audio_fingerprint"
+                    | "live_private_data_redaction"
                     | "replay_gain_tagging"
                     | "audio_declipping"
                     | "four_xa_audio_import"
+                    | "lip_sync_correction"
                     | "teletext_subtitles"
                     | "combing_detection"
                     | "audio_tremolo"
@@ -26303,6 +27308,8 @@ impl App {
             },
             if self.operation.running {
                 "Running…"
+            } else if self.operation.kind == crate::private_data_redaction::NAME {
+                self.operation.redaction_submit_label()
             } else if self.operation.kind == "audio_bitcrusher" {
                 if self.operation.action == "preview" { "Preview audio" } else { "Save media" }
             } else if self.operation.kind == "silence_splitting" {
@@ -26355,12 +27362,19 @@ impl App {
                 "Export movie"
             } else if self.operation.kind == "audio_declipping" {
                 if self.operation.action == "analyze" { "Analyze clipping" } else { "Repair audio" }
+            } else if self.operation.kind == "lip_sync_correction" {
+                let mode = self.operation.field("mode");
+                if mode == "analyze" || (mode.is_empty() && self.operation.remap_defaults["mode"] == "analyze") {
+                    "Analyze timing"
+                } else { "Correct audio" }
             } else if self.operation.kind == "generation_loss_detection" {
                 "Analyze video"
             } else if self.operation.kind == "audio_stereo_widening" {
                 if self.operation.action == "render" { "Save mix" } else { "Run preview" }
             } else if self.operation.kind == "target_quality_encoding" {
                 "Encode MP4"
+            } else if self.operation.kind == "keyframe_restoration" {
+                "Restore movie"
             } else if self.operation.kind == "combing_detection" {
                 if self.operation.action == "preview" {
                     "Export preview"
@@ -26384,12 +27398,36 @@ impl App {
             },
             1,
         );
-        if self.operation.bitcrusher_stop.is_some() {
+        if self.operation.restoration.is_some() {
+            self.btn(
+                c,
+                x + 198,
+                submit_y,
+                160,
+                40,
+                "op:cancel-restoration",
+                "Cancel",
+                0,
+            );
+        } else if self.operation.redaction_stop.is_some() {
+            self.btn(
+                c,
+                x + 198,
+                submit_y,
+                160,
+                40,
+                "op:cancel-redaction",
+                "Cancel redaction",
+                0,
+            );
+        } else if self.operation.bitcrusher_stop.is_some() {
             self.btn(c, x + 198, submit_y, 160, 40, "op:cancel-bitcrusher", "Cancel", 0);
         } else if self.operation.gain_cancel.is_some() {
             self.btn(c, x + 198, submit_y, 160, 40, "op:cancel-gain", "Cancel", 0);
         } else if self.operation.declipping_stop.is_some() {
             self.btn(c, x + 198, submit_y, 160, 40, "op:cancel-declipping", "Cancel", 0);
+        } else if self.operation.lip_sync_cancel.is_some() {
+            self.btn(c, x + 198, submit_y, 160, 40, "op:cancel-lip-sync", "Cancel", 0);
         } else if self.operation.subtitle_cancel.is_some() {
             self.btn(c, x + 198, submit_y, 160, 40, "op:cancel-subtitles", "Cancel", 0);
         } else if self.operation.vibrato_cancel.is_some() {
@@ -26622,7 +27660,10 @@ impl App {
                 0,
             );
         } else if self.operation.picture_frame.is_some() {
-            let label = if self.operation.kind == "preview_viewport" {
+            let label = if matches!(
+                self.operation.kind,
+                "preview_viewport" | "live_private_data_redaction"
+            ) {
                 "View preview"
             } else {
                 "View menu"
@@ -27373,6 +28414,10 @@ impl App {
                     )
                 };
                 if let Some((lines, label)) = rendered {
+                    let picking = self.operation.kind == crate::private_data_redaction::NAME
+                        && self.operation.action == "windows";
+                    let line_height = if picking { 36 } else { 20 };
+                    let per_page = ((h - 68 - lines_y) / line_height).max(1) as usize;
                     let page = self
                         .operation
                         .job_page
@@ -27414,6 +28459,37 @@ impl App {
                         .take(per_page)
                         .enumerate()
                     {
+                        let line_y = lines_y + row as i32 * line_height;
+                        if picking {
+                            let id = (page * per_page + row).checked_sub(1).and_then(|index| {
+                                self.operation
+                                    .last_response
+                                    .as_ref()?
+                                    .get("windows")?
+                                    .get(index)?["id"]
+                                    .as_u64()
+                            });
+                            if let Some(id) = id {
+                                let selected = self
+                                    .operation
+                                    .field("protected_windows")
+                                    .split(',')
+                                    .any(|s| {
+                                        crate::private_data_redaction::window_id(s.trim())
+                                            == Some(id)
+                                    });
+                                self.btn(
+                                    c,
+                                    x + width - 148,
+                                    line_y,
+                                    120,
+                                    32,
+                                    &format!("op:protected-window:{id}"),
+                                    if selected { "Selected" } else { "Select" },
+                                    if selected { 2 } else { 0 },
+                                );
+                            }
+                        }
                         let color = if line.starts_with("Below target")
                             || line.starts_with("Condition: unavailable")
                             || line.starts_with("Condition: unmeasured")
@@ -27457,6 +28533,7 @@ impl App {
                                     | "color_scopes"
                                     | "caption_burn_in"
                                     | "clip_color_match"
+                                    | "lip_sync_correction"
                                     | "video_stabilizer"
                                     | "library_export"
                                     | "timecode_slate"
@@ -27482,8 +28559,8 @@ impl App {
                         };
                         c.txt(
                             x + 24,
-                            lines_y + row as i32 * 20,
-                            width - 48,
+                            line_y,
+                            width - if picking { 186 } else { 48 },
                             line,
                             13,
                             false,
@@ -31179,6 +32256,94 @@ mod operation_tests {
         );
     }
     #[test]
+    fn conversion_profiles_export_action_exposes_only_wired_sidecar_controls() {
+        let _lock = crate::overrides::test_env_lock();
+        let _data = crate::overrides::TestDataDir::new("conversion-export-controls");
+        let mut app = App::new(start(true));
+        let mut canvas = Canvas::new(1440, 900);
+        app.action("operations_page").unwrap();
+        app.action("op:kind:conversion_profiles").unwrap();
+        app.action("op:action:apply").unwrap();
+        let apply_keys: Vec<&str> = app
+            .operation
+            .visible_fields()
+            .into_iter()
+            .map(|f| f.split(':').next().unwrap_or(""))
+            .collect();
+        assert!(apply_keys.contains(&"sidecars"), "{apply_keys:?}");
+        assert!(apply_keys.contains(&"export_format"), "{apply_keys:?}");
+        assert!(!apply_keys.contains(&"csv_delimiter"), "{apply_keys:?}");
+        assert!(!apply_keys.contains(&"export_frame_rate"), "{apply_keys:?}");
+
+        app.action("op:choice:sidecars:false").unwrap();
+        let no_sidecar_keys: Vec<&str> = app
+            .operation
+            .visible_fields()
+            .into_iter()
+            .map(|f| f.split(':').next().unwrap_or(""))
+            .collect();
+        assert!(!no_sidecar_keys.contains(&"export_format"), "{no_sidecar_keys:?}");
+        assert!(!no_sidecar_keys.contains(&"csv_delimiter"), "{no_sidecar_keys:?}");
+        assert!(!no_sidecar_keys.contains(&"export_frame_rate"), "{no_sidecar_keys:?}");
+
+        app.action("op:action:export").unwrap();
+        let export_keys: Vec<&str> = app
+            .operation
+            .visible_fields()
+            .into_iter()
+            .map(|f| f.split(':').next().unwrap_or(""))
+            .collect();
+        assert!(!export_keys.contains(&"sidecars"), "{export_keys:?}");
+        assert!(export_keys.contains(&"drop_frame"), "{export_keys:?}");
+        assert!(export_keys.contains(&"export_format"), "{export_keys:?}");
+        assert!(!export_keys.contains(&"csv_delimiter"), "{export_keys:?}");
+        assert!(!export_keys.contains(&"export_frame_rate"), "{export_keys:?}");
+
+        // Export format renders as a segmented button group on page 0.
+        app.draw(&mut canvas);
+        for fmt in ["xml", "json", "csv", "edl"] {
+            assert!(
+                app.hits.iter().any(|h| h.action == format!("op:choice:export_format:{fmt}")),
+                "missing segmented button for export_format:{fmt}"
+            );
+        }
+
+        // Selecting CSV reveals only csv_delimiter and renders it as segmented buttons.
+        app.action("op:choice:export_format:csv").unwrap();
+        let csv_keys: Vec<&str> = app
+            .operation
+            .visible_fields()
+            .into_iter()
+            .map(|f| f.split(':').next().unwrap_or(""))
+            .collect();
+        assert!(csv_keys.contains(&"csv_delimiter"), "{csv_keys:?}");
+        assert!(!csv_keys.contains(&"export_frame_rate"), "{csv_keys:?}");
+        app.action("op:choice:csv_delimiter:semicolon").unwrap();
+
+        // Switching to EDL hides csv_delimiter, reveals export_frame_rate, and omits stale csv_delimiter.
+        app.action("op:field:source").unwrap();
+        app.input("/media/show.mp4");
+        app.action("op:choice:export_format:edl").unwrap();
+        let edl_keys: Vec<&str> = app
+            .operation
+            .visible_fields()
+            .into_iter()
+            .map(|f| f.split(':').next().unwrap_or(""))
+            .collect();
+        assert!(!edl_keys.contains(&"csv_delimiter"), "{edl_keys:?}");
+        assert!(edl_keys.contains(&"export_frame_rate"), "{edl_keys:?}");
+        app.action("op:choice:drop_frame:false").unwrap();
+        app.action("op:field:export_frame_rate").unwrap();
+        app.input("30000/1001");
+        let payload: OperationValue = serde_json::from_str(&app.operation.payload().unwrap()).unwrap();
+        assert_eq!(payload["action"], "export");
+        assert_eq!(payload["export_format"], "edl");
+        assert_eq!(payload["export_frame_rate"], serde_json::json!([30000, 1001]));
+        assert!(payload.get("csv_delimiter").is_none(), "{payload}");
+        assert_eq!(payload["overrides"]["drop_frame"], false);
+        assert!(payload["overrides"].get("sidecars").is_none(), "{payload}");
+    }
+    #[test]
     fn the_nested_sequences_control_builds_its_placement_payload() {
         let _lock = crate::overrides::test_env_lock();
         let _data = crate::overrides::TestDataDir::new("nested-sequences-fields");
@@ -33526,6 +34691,178 @@ mod operation_tests {
             seg_high_frames > seg_low_frames,
             "expected higher bezier control speeds on play segment to produce more frames ({seg_high_frames} vs {seg_low_frames})"
         );
+    }
+
+    mod lip_sync_fixture {
+        include!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/support/lip_sync_media.rs"));
+    }
+
+    #[test]
+    fn lip_sync_panel_exposes_timing_controls_and_cancels_before_publication() {
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("speech-timing-panel");
+        let source = data.path.join("speech.mov");
+        let output = data.path.join("corrected.mov");
+        lip_sync_fixture::movie(&source, 160, 0, 4);
+        let mut app = App::new(start(true));
+        let mut canvas = Canvas::new(1440, 900);
+        let snapshot = |canvas: &mut Canvas, name: &str| {
+            if let Some(dir) = std::env::var_os("DISC_LIP_SYNC_SNAPSHOTS") {
+                let path = PathBuf::from(dir).join(format!("{name}.png"));
+                canvas.save_snapshot(path.to_str().unwrap(), name);
+            }
+        };
+        app.action(r#"cfg:set:lip_sync_correction:{"mode":"constant","workers":2,"sensitivity":0.8,"audio_codec":"auto","audio_bit_depth":"auto"}"#).unwrap();
+        for invalid in [
+            r#"{"source":"x.mov"}"#,
+            r#"{"overwrite":true}"#,
+            r#"{"min_confidence":1.01}"#,
+            r#"{"audio_codec":"invalid"}"#,
+            r#"{"audio_bit_depth":"99"}"#,
+            r#"{"segments":[{"start_ms":2000,"end_ms":1000}]}"#,
+        ] {
+            assert!(app.action(&format!("cfg:set:lip_sync_correction:{invalid}")).is_err());
+        }
+        app.action("operations_page").unwrap();
+        let page = operation_names().iter().position(|v| *v == "lip_sync_correction").unwrap()/4;
+        app.action(&format!("op:page:{page}")).unwrap();
+        app.draw(&mut canvas);
+        assert!(app.hits.iter().any(|h| h.action == "op:kind:lip_sync_correction"));
+        app.action("op:kind:lip_sync_correction").unwrap();
+        assert_eq!(app.operation.remap_defaults["mode"], "constant");
+        let page_names = ["timing", "output", "mouth", "speech"];
+        for (page, fields) in widget_list("lip_sync_correction", "fields").chunks(9).enumerate() {
+            app.action(&format!("op:fields:{page}")).unwrap();
+            app.draw(&mut canvas);
+            for spec in fields {
+                let parts: Vec<_> = spec.split(':').collect();
+                let controls: Vec<String> = match parts[1] {
+                    "choice" => {
+                        let opts: Vec<_> = parts[2].split('|').collect();
+                        if opts.len() > 3 {
+                            // Compact cycle button advances from active choice to the next option.
+                            vec![format!("op:choice:{}:{}", parts[0], opts[1])]
+                        } else {
+                            opts.iter().map(|v| format!("op:choice:{}:{v}", parts[0])).collect()
+                        }
+                    }
+                    "list" => vec![format!("op:list:{}", parts[0])],
+                    "bool" => vec![format!("op:toggle:{}", parts[0])],
+                    _ => vec![format!("op:field:{}", parts[0])],
+                };
+                for action in controls {
+                    let hit = app.hits.iter().find(|h| h.action == action).expect(&action);
+                    assert!(hit.w > 0 && hit.y + hit.h <= 900, "{action}");
+                }
+            }
+            snapshot(&mut canvas, page_names[page]);
+        }
+        // Exercise output codec/bit-depth cycle buttons and segments list popup.
+        app.action("op:fields:1").unwrap();
+        app.draw(&mut canvas);
+        app.action("op:choice:audio_codec:pcm").unwrap();
+        app.action("op:choice:audio_bit_depth:24").unwrap();
+        assert_eq!(app.operation.field("audio_codec"), "pcm");
+        assert_eq!(app.operation.field("audio_bit_depth"), "24");
+        app.action("op:choice:audio_codec:auto").unwrap();
+        app.action("op:choice:audio_bit_depth:auto").unwrap();
+
+        app.action("op:fields:0").unwrap();
+        app.draw(&mut canvas);
+        app.action("op:list:segments").unwrap();
+        app.draw(&mut canvas);
+        app.action("op:cell:start_ms").unwrap();
+        app.input("0");
+        app.action("op:cell:end_ms").unwrap();
+        app.input("2000");
+        app.action("op:row").unwrap();
+        assert_eq!(app.operation.rows["segments"].len(), 1);
+        app.action("op:row-close").unwrap();
+        app.operation.rows.clear();
+        app.draw(&mut canvas);
+        for (key, path) in [("source", &source), ("output", &output)] {
+            app.action(&format!("op:field:{key}")).unwrap();
+            app.input(path.to_str().unwrap());
+        }
+        app.action("op:choice:offset_mode:manual").unwrap();
+        app.action("op:field:offset_ms").unwrap();
+        app.input("160");
+        std::fs::write(&output, b"existing").unwrap();
+        app.action("op:toggle:overwrite").unwrap();
+        app.action("op:execute").unwrap();
+        app.draw(&mut canvas);
+        assert!(app.hits.iter().any(|h| h.action == "op:cancel-lip-sync"));
+        app.action("op:cancel-lip-sync").unwrap();
+        wait_for_operation(&mut app, &mut canvas);
+        assert!(app.operation.result.contains("cancelled"), "{}", app.operation.result);
+        assert_eq!(std::fs::read(&output).unwrap(), b"existing");
+        app.action("op:toggle:overwrite").unwrap();
+        app.action("op:choice:offset_mode:auto").unwrap();
+        assert!(app.operation.dynamic_editing.is_empty());
+        execute(&mut app, &mut canvas);
+        let result = app.operation.last_response.as_ref().expect(&app.operation.result);
+        assert_eq!(result["workers"], 2);
+        assert_eq!(result["mode"], "constant");
+        assert!((result["applied_offset_ms"].as_f64().unwrap()-160.).abs()<35., "{result}");
+        assert!(app.operation.result.contains("Confidence"));
+        assert!(std::fs::metadata(&output).unwrap().len()>1000);
+        snapshot(&mut canvas, "correction");
+        let (_, label) = operation_result_lines("lip_sync_correction", Some(result), "").unwrap();
+        for arrow in ["‹", "›"] {
+            assert!(disc_library::ui_font::measure_width(&format!("{label} {arrow}"), 13, true) <= 62);
+        }
+        for page in [1, 0] {
+            let key = format!("op:jobs:{page}");
+            assert!(app.hits.iter().any(|hit| hit.action == key));
+            app.action(&key).unwrap();
+            app.draw(&mut canvas);
+            assert_eq!(app.operation.job_page, page);
+            if page == 1 { snapshot(&mut canvas, "observations"); }
+        }
+    }
+
+    #[test]
+    fn lip_sync_coexists_with_merged_operations_and_valid_widget_digest() {
+        use sha2::{Digest, Sha256};
+        let _lock = crate::overrides::test_env_lock();
+        let _data = crate::overrides::TestDataDir::new("lip-sync-merge-coexistence");
+        let widget: OperationValue = serde_json::from_str(OPERATION_WIDGET).expect("widget JSON");
+        let controls = widget["controls"].as_object().expect("controls");
+        for kind in [
+            "lip_sync_correction",
+            "media_version_grouping",
+            "teletext_subtitles",
+            "generation_loss_detection",
+            "audio_stereo_widening",
+        ] {
+            assert!(controls.contains_key(kind), "operations widget lost {kind}");
+            assert!(operation_names().contains(&kind), "operation list lost {kind}");
+        }
+        let mut body = widget.clone();
+        let declared = body
+            .as_object_mut()
+            .unwrap()
+            .remove("content_digest")
+            .expect("content digest");
+        let computed = format!(
+            "sha256:{:x}",
+            Sha256::digest(serde_json::to_string(&body).unwrap().as_bytes())
+        );
+        assert_eq!(declared, computed, "operations widget digest is stale");
+        let mut app = App::new(start(true));
+        let mut canvas = Canvas::new(1440, 900);
+        app.action("operations_page").unwrap();
+        for kind in [
+            "lip_sync_correction",
+            "media_version_grouping",
+            "teletext_subtitles",
+            "generation_loss_detection",
+            "audio_stereo_widening",
+        ] {
+            app.action(&format!("op:kind:{kind}")).unwrap();
+            app.draw(&mut canvas);
+            assert_eq!(app.operation.kind, kind);
+        }
     }
 
     #[test]
@@ -49836,6 +51173,160 @@ mod operation_tests {
     }
 
     #[test]
+    fn keyframe_restoration_panel_edits_retries_and_cancels_a_movie() {
+        use crate::media_pipeline::{
+            mp4::{self, Mp4Writer},
+            MediaTags,
+        };
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("restoration-panel");
+        let source = data.path.join("reel.mov");
+        let output = data.path.join("restored.mov");
+        let mut app = App::new(start(true));
+        let mut canvas = Canvas::new(1440, 900);
+        let snapshot = |canvas: &mut Canvas, name: &str| {
+            if let Some(dir) = std::env::var_os("DISC_LIBRARY_RESTORATION_SNAPSHOTS") {
+                let bytes = crate::snapshot_png::encode(
+                    canvas.w as usize,
+                    canvas.h as usize,
+                    canvas.data(),
+                    &[],
+                );
+                fs::write(std::path::Path::new(&dir).join(name), bytes).unwrap();
+            }
+        };
+        app.action("operations_page").unwrap();
+        app.action("op:kind:keyframe_restoration").unwrap();
+        let mut reached = BTreeSet::new();
+        for page in 0..4 {
+            app.action(&format!("op:fields:{page}")).unwrap();
+            app.draw(&mut canvas);
+            reached.extend(app.hits.iter().map(|h| h.action.clone()));
+        }
+        for spec in widget_list("keyframe_restoration", "fields") {
+            let key = spec.split(':').next().unwrap();
+            let action = match key {
+                "overwrite" => "op:toggle:overwrite".into(),
+                "keyframes" | "cuts" => format!("op:list:{key}"),
+                "propagation" => "op:choice:propagation:backward".into(),
+                "accelerator" => "op:choice:accelerator:cpu".into(),
+                _ => format!("op:field:{key}"),
+            };
+            assert!(reached.contains(&action), "missing {action}");
+        }
+        assert!(reached.contains("op:pick:output") && reached.contains("op:execute"));
+        assert!(reached.contains("op:choice:accelerator:cpu"));
+        app.action("op:fields:2").unwrap();
+        app.draw(&mut canvas);
+        snapshot(&mut canvas, "accelerator.png");
+        app.action("op:fields:0").unwrap();
+        for (key, value) in [
+            ("source", source.to_str().unwrap()),
+            ("output", output.to_str().unwrap()),
+            ("workers", "2"),
+            ("correction_strength", "0.5"),
+        ] {
+            app.action(&format!("op:field:{key}")).unwrap();
+            app.input(value);
+        }
+        app.action("op:choice:propagation:forward").unwrap();
+        app.action("op:choice:accelerator:cpu").unwrap();
+        app.action("op:list:keyframes").unwrap();
+        for (name, value) in [("frame", "1"), ("brightness", "0.1"), ("red", "0.125")] {
+            app.action(&format!("op:cell:{name}")).unwrap();
+            app.input(value);
+        }
+        app.action("op:row").unwrap();
+        app.action("op:review:0").unwrap();
+        app.action("op:cell:brightness").unwrap();
+        app.input("\u{8}25");
+        app.draw(&mut canvas);
+        snapshot(&mut canvas, "keyframe.png");
+        app.action("op:row").unwrap();
+        app.action("op:row-close").unwrap();
+        app.action("op:list:cuts").unwrap();
+        for frame in ["3", "2"] {
+            app.action("op:cell:frame").unwrap();
+            app.input(frame);
+            app.action("op:row").unwrap();
+        }
+        app.action("op:review:1").unwrap();
+        app.action("op:row-undo").unwrap();
+        app.action("op:row-close").unwrap();
+        execute(&mut app, &mut canvas);
+        assert!(
+            app.operation.result.contains("not found"),
+            "{}",
+            app.operation.result
+        );
+        assert!(!output.exists() && app.operation.last_response.is_none());
+
+        let mut writer =
+            Mp4Writer::create(&source, 48, 32, 24, &MediaTags::default(), &[]).unwrap();
+        writer.set_brand(mp4::Mp4Brand::QuickTime);
+        writer.set_video_codec(*b"b64a", [0; 4], Vec::new());
+        let pixel = [40001u16, 10001, 10001, 10001]
+            .map(u16::to_be_bytes)
+            .concat();
+        for _ in 0..4 {
+            writer
+                .write_video_sample(&pixel.repeat(48 * 32), true)
+                .unwrap();
+        }
+        writer.finish().unwrap();
+        execute(&mut app, &mut canvas);
+        let report = app
+            .operation
+            .last_response
+            .as_ref()
+            .expect(&app.operation.result);
+        assert_eq!(report["workers_used"], 2);
+        assert_eq!(report["propagated_frames"], 1);
+        assert_eq!(report["cuts"][0], 3);
+        assert_eq!(report["settings"]["keyframes"][0]["brightness"], 0.25);
+        assert_eq!(report["settings"]["propagation"], "forward");
+        assert_eq!(report["settings"]["accelerator"], "cpu");
+        assert_eq!(report["compute"]["requested"], "cpu");
+        assert_eq!(report["compute"]["selected"], "cpu");
+        assert_eq!(app.operation.preview.as_ref(), Some(&output));
+        let tracks = mp4::read_tracks(&output).unwrap();
+        let mut file = fs::File::open(&output).unwrap();
+        for i in 0..4 {
+            let sample = mp4::read_sample(&mut file, &tracks[0], i).unwrap();
+            let expected = if i == 1 || i == 2 {
+                [40001u16, 22289, 18193, 18193]
+                    .map(u16::to_be_bytes)
+                    .concat()
+            } else {
+                pixel.clone()
+            };
+            assert_eq!(&sample[..8], &expected, "frame {i}");
+        }
+        drop(file);
+        app.draw(&mut canvas);
+        snapshot(&mut canvas, "restoration.png");
+        assert!(app.hits.iter().any(|h| h.action == "op:preview"));
+        if app.hits.iter().any(|h| h.action == "op:jobs:1") {
+            app.action("op:jobs:1").unwrap();
+            app.draw(&mut canvas);
+            assert!(app.hits.iter().any(|h| h.action == "op:jobs:0"));
+        }
+        let before = fs::read(&output).unwrap();
+        app.action("op:toggle:overwrite").unwrap();
+        app.action("op:execute").unwrap();
+        assert!(app.operation.restoration.is_some());
+        app.action("op:cancel-restoration").unwrap();
+        wait_for_operation(&mut app, &mut canvas);
+        assert!(app.operation.restoration.is_none() && app.operation.last_response.is_none());
+        assert!(
+            app.operation.result.contains("cancelled"),
+            "{}",
+            app.operation.result
+        );
+        assert_eq!(before, fs::read(output).unwrap());
+    }
+
+    #[test]
     fn target_quality_encoding_panel_runs_and_recovers_with_measured_results() {
         use crate::media_pipeline::{mp4::Mp4Writer, MediaTags};
         let _lock = crate::overrides::test_env_lock();
@@ -50124,6 +51615,180 @@ mod operation_tests {
         assert!(
             lines.iter().all(|l| !l.trim_start().starts_with('{')),
             "the details must never render raw JSON: {lines:?}"
+        );
+    }
+
+    #[test]
+    fn private_data_redaction_gui_setup_export_and_scoped_failure() {
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("redaction-panel");
+        let source = data.path.join("clip.m2v");
+        fs::write(
+            &source,
+            generate_mpeg2_clip(&Mpeg2ClipSpec {
+                width: 64,
+                height: 48,
+                frame_count: 4,
+                aspect: VideoAspect::Ratio4x3,
+                telecined: false,
+                letterboxed: false,
+                luma_level: 176,
+            }),
+        )
+        .unwrap();
+        let output = data.path.join("protected.mp4");
+        let mut app = App::new(start(true));
+        let mut canvas = Canvas::new(1440, 900);
+        let name = crate::private_data_redaction::NAME;
+        app.action("operations_page").unwrap();
+        let page = operation_names().iter().position(|k| *k == name).unwrap() / 4;
+        app.action(&format!("op:page:{page}")).unwrap();
+        app.draw(&mut canvas);
+        let open = format!("op:kind:{name}");
+        assert!(app.hits.iter().any(|h| h.action == open));
+        app.action(&open).unwrap();
+        app.draw(&mut canvas);
+        let button = app.hits.iter().find(|h| h.action == "op:execute").unwrap();
+        let label = app.operation.redaction_submit_label();
+        assert!(disc_library::ui_font::measure_width(label, 14, true) <= button.w - 8);
+        for key in [
+            "op:action:configure",
+            "op:action:windows",
+            "op:action:preview",
+            "op:action:apply",
+            "op:toggle:enabled",
+            "op:toggle:phones",
+            "op:toggle:cards",
+            "op:toggle:emails",
+            "op:field:protected_windows",
+        ] {
+            assert!(app.hits.iter().any(|h| h.action == key), "{key}");
+        }
+        app.action("op:toggle:enabled").unwrap();
+        app.action("op:toggle:phones").unwrap();
+        app.action("op:field:protected_windows").unwrap();
+        app.input("window:12,slides");
+        app.action("op:action:windows").unwrap();
+        app.action("op:protected-window:12").unwrap();
+        assert_eq!(app.operation.field("protected_windows"), "slides");
+        app.action("op:protected-window:12").unwrap();
+        app.action("op:action:configure").unwrap();
+        app.action("op:list:regions").unwrap();
+        for (key, value) in [("x", "8"), ("y", "8"), ("width", "16"), ("height", "16")] {
+            app.action(&format!("op:cell:{key}")).unwrap();
+            app.input(value);
+        }
+        app.action("op:row").unwrap();
+        app.action("op:row-close").unwrap();
+        app.action("op:choice:style:pixelate").unwrap();
+        app.action("op:fields:1").unwrap();
+        app.draw(&mut canvas);
+        for key in ["padding", "min_height", "contrast", "tolerance", "workers"] {
+            assert!(app
+                .hits
+                .iter()
+                .any(|h| h.action == format!("op:field:{key}")));
+        }
+        app.action("op:field:contrast").unwrap();
+        app.input("512");
+        app.action("op:field:tolerance").unwrap();
+        app.input("2.0");
+        assert_eq!(app.operation.field("contrast"), "512");
+        assert_eq!(app.operation.field("tolerance"), "2.0");
+        app.action("op:field:workers").unwrap();
+        app.input("2");
+        app.action("op:fields:0").unwrap();
+        execute(&mut app, &mut canvas);
+        let response = app
+            .operation
+            .last_response
+            .as_ref()
+            .expect(&app.operation.result);
+        assert_eq!(response["enabled"], true);
+        assert_eq!(response["protected_windows"], 2);
+        assert_eq!(response["regions"], 1);
+        assert_eq!(response["workers"], 2);
+        assert_eq!(response["style"], "pixelate");
+        assert_eq!(response["phones"], false);
+        assert_eq!(response["cards"], true);
+        app.draw(&mut canvas);
+        if let Some(path) = std::env::var_os("DISC_LIBRARY_REDACTION_SNAPSHOT") {
+            fs::write(
+                path,
+                crate::snapshot_png::encode(1440, 900, canvas.data(), &[]),
+            )
+            .unwrap();
+        }
+        app.action("op:action:preview").unwrap();
+        app.action("op:choice:style:solid").unwrap();
+        let preview = data.path.join("protected.png");
+        for (key, path) in [("source", &source), ("output", &preview)] {
+            app.action(&format!("op:field:{key}")).unwrap();
+            app.input(path.to_str().unwrap());
+        }
+        execute(&mut app, &mut canvas);
+        assert!(app.operation.picture_open, "{}", app.operation.result);
+        let picture = app.operation.picture_frame.as_ref().unwrap();
+        assert_eq!((picture.width, picture.height), (64, 48));
+        let mut reader = crate::footage::PrecisionVideoReader::open(&source, 2).unwrap();
+        let original = match reader.load_frame(0).unwrap() {
+            crate::footage::PrecisionFrame::Rgb16(p) => p,
+            crate::footage::PrecisionFrame::Yuv(p) => p.to_picture16(),
+        };
+        // The 16x16 selection has three pixels of padding on each edge.
+        for (i, pixel) in picture.pixels.chunks_exact(4).enumerate() {
+            let (x, y) = (i % 64, i / 64);
+            let c = original.pixels()[i];
+            let expected = if (5..27).contains(&x) && (5..27).contains(&y) {
+                [0, 0, 0, 255]
+            } else {
+                [(c.r >> 8) as u8, (c.g >> 8) as u8, (c.b >> 8) as u8, 255]
+            };
+            assert_eq!(pixel, expected, "preview pixel ({x}, {y})");
+        }
+        app.action("op:menu-close").unwrap();
+        app.action("op:action:apply").unwrap();
+        app.operation.output.clear();
+        app.action("op:field:output").unwrap();
+        app.input(output.to_str().unwrap());
+        let payload = app.operation.payload().unwrap();
+        assert!(!payload.contains("protected_windows"), "{payload}");
+        app.action("op:execute").unwrap();
+        app.action("op:cancel-redaction").unwrap();
+        wait_for_operation(&mut app, &mut canvas);
+        assert!(
+            app.operation.result.contains("cancel"),
+            "{}",
+            app.operation.result
+        );
+        assert!(!output.exists());
+        execute(&mut app, &mut canvas);
+        let response = app
+            .operation
+            .last_response
+            .as_ref()
+            .expect(&app.operation.result);
+        assert_eq!(response["frames_redacted"], 4);
+        assert_eq!(response["style"], "solid");
+        let before = fs::read(&output).unwrap();
+        app.operation.source = data.path.join("missing.mp4").to_string_lossy().into_owned();
+        app.action("op:toggle:overwrite").unwrap();
+        execute(&mut app, &mut canvas);
+        assert!(
+            app.operation.result.starts_with("Error:"),
+            "{}",
+            app.operation.result
+        );
+        assert_eq!(fs::read(&output).unwrap(), before);
+        assert!(!app.operation.effective_bool("overwrite"));
+        app.action("op:action:status").unwrap();
+        execute(&mut app, &mut canvas);
+        assert_eq!(
+            app.operation
+                .last_response
+                .as_ref()
+                .expect(&app.operation.result)["enabled"],
+            true
         );
     }
 
@@ -52901,5 +54566,102 @@ mod operation_tests {
                 "posterize preview button label {label:?} truncated to {fitted:?}"
             );
         }
+    }
+
+    #[test]
+    fn actor_director_tag_search_operations_and_library_ui_wire_all_actions_and_conflicts() {
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("actor-director-ui");
+        let lib_root = data.path.join("library");
+        std::fs::create_dir_all(&lib_root).unwrap();
+        let film = lib_root.join("Arrival (2016).mkv");
+        std::fs::write(&film, b"placeholder").unwrap();
+        std::fs::write(
+            film.with_extension("nfo"),
+            "<movie><title>Arrival</title><year>2016</year><director>Denis Villeneuve</director><actor><name>Amy Adams</name><role>Louise Banks</role></actor></movie>",
+        )
+        .unwrap();
+
+        let mut app = App::new(start(true));
+        app.cfg.dest = lib_root.display().to_string();
+        let mut canvas = Canvas::new(1440, 900);
+
+        // Library toolbar Credits button opens the Operations panel pre-filled with root.
+        app.page = Page::Library;
+        app.action("lib:credits-search").unwrap();
+        assert!(matches!(app.page, Page::Operations));
+        assert_eq!(app.operation.kind, "actor_director_tag_search");
+        assert_eq!(app.operation.action, "search");
+        assert!(!app.operation.effective_bool("online"));
+
+        // Every declared action switches cleanly and filters its visible fields.
+        for action in crate::actor_director_tag_search::ACTIONS {
+            app.action(&format!("op:action:{action}")).unwrap();
+            assert_eq!(app.operation.action, *action);
+            app.draw(&mut canvas);
+        }
+
+        // Run a real local search by director through the Operations UI.
+        app.action("op:action:search").unwrap();
+        *app.operation.field_mut("root").unwrap() = lib_root.display().to_string();
+        *app.operation.field_mut("director").unwrap() = "Denis Villeneuve".into();
+        let payload = app.operation.payload().unwrap();
+        let resp = crate::engine_cli::gui_operation("actor_director_tag_search", &payload).unwrap();
+        assert_eq!(resp["scope"], "local");
+        assert_eq!(resp["matched"], 1);
+        assert!(
+            resp["results"][0]["title"]
+                .as_str()
+                .is_some_and(|t| t.starts_with("Arrival")),
+            "{}",
+            resp["results"][0]
+        );
+        let (lines, _) =
+            operation_result_lines("actor_director_tag_search", Some(&resp), "").unwrap();
+        assert!(lines.iter().any(|l| l.contains("Local matches: 1")), "{lines:?}");
+        assert!(lines.iter().any(|l| l.contains("Arrival (2016)")), "{lines:?}");
+        assert!(lines.iter().any(|l| l.contains("Denis Villeneuve")), "{lines:?}");
+
+        // Edit credits as user, then apply conflicting online credits via UI payload.
+        app.action("op:action:edit_credits").unwrap();
+        *app.operation.field_mut("root").unwrap() = lib_root.display().to_string();
+        *app.operation.field_mut("item").unwrap() = film.display().to_string();
+        *app.operation.field_mut("actors").unwrap() = "Amy Adams, Jeremy Renner".into();
+        *app.operation.field_mut("directors").unwrap() = "Denis Villeneuve".into();
+        let edit_payload = app.operation.payload().unwrap();
+        let edited =
+            crate::engine_cli::gui_operation("actor_director_tag_search", &edit_payload).unwrap();
+        assert_eq!(edited["user_edited_actors"], true);
+
+        app.action("op:action:apply_credits").unwrap();
+        *app.operation.field_mut("root").unwrap() = lib_root.display().to_string();
+        *app.operation.field_mut("item").unwrap() = film.display().to_string();
+        *app.operation.field_mut("directors").unwrap() = "Different Director".into();
+        let apply_payload = app.operation.payload().unwrap();
+        let applied =
+            crate::engine_cli::gui_operation("actor_director_tag_search", &apply_payload).unwrap();
+        assert_eq!(applied["requires_confirmation"], true);
+        assert_eq!(applied["directors"], json!(["Denis Villeneuve"]));
+        let (conflict_lines, _) =
+            operation_result_lines("actor_director_tag_search", Some(&applied), "").unwrap();
+        assert!(
+            conflict_lines
+                .iter()
+                .any(|l| l.contains("User edits preserved")),
+            "{conflict_lines:?}"
+        );
+
+        // Library Search Filters popup exposes distinct Actor and Director inputs.
+        app.page = Page::Library;
+        app.lib.library_view = true;
+        app.lib.search_filters_open = true;
+        app.action("lib:edit:library-search-actor").unwrap();
+        app.input("Amy Adams");
+        app.action("lib:edit:library-search-director").unwrap();
+        app.input("Denis Villeneuve");
+        assert_eq!(app.lib.search_actor, "Amy Adams");
+        assert_eq!(app.lib.search_director, "Denis Villeneuve");
+        assert_eq!(app.library_search_filter_count(), 2);
+        app.draw(&mut canvas);
     }
 }

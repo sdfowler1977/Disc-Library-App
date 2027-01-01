@@ -288,7 +288,9 @@ fn decode_segment(bytes: &[u8], segment: &Segment, channels: usize, out: &mut Ve
         })
         .collect();
     for channel in 0..channels {
-        let step = read_u16(bytes, segment.start + header + 2 * channel) as usize;
+        // Every predictor comes first, then every step index, so the step of
+        // one channel sits behind the whole predictor run.
+        let step = read_u16(bytes, segment.start + 2 * channels + 2 * channel) as usize;
         if step > MAX_STEP_INDEX {
             return Err(format!(
                 "Sound segment at byte {} declares step index {step} for channel {channel}, at most {MAX_STEP_INDEX}",
@@ -400,8 +402,10 @@ pub fn decode(
 mod tests {
     use super::*;
 
-    /// A container holding one mono stream and one segment.
-    fn mono_container(payload: &[u8]) -> Vec<u8> {
+    /// A container holding one stream and one segment. The stream header
+    /// declares `channels`, so the payload must carry that many predictor and
+    /// step pairs ahead of the nibble data.
+    fn container(payload: &[u8], channels: u32) -> Vec<u8> {
         const LIST_CHUNK: u32 = 8 + 4 + 8 + 40;
         let segment_chunk: u32 = 8 + 8 + payload.len() as u32;
         let mut out = Vec::new();
@@ -410,25 +414,25 @@ mod tests {
         out.extend_from_slice(&(4 + LIST_CHUNK + segment_chunk).to_le_bytes());
         out.extend_from_slice(&FORM_TYPE);
         out.extend_from_slice(b"LIST");
-        out.extend_from_slice(&44u32.to_le_bytes());
+        // The list size counts the form type plus the whole stream header.
+        out.extend_from_slice(&52u32.to_le_bytes());
         out.extend_from_slice(b"HEAD");
         out.extend_from_slice(b"strk");
         out.extend_from_slice(&40u32.to_le_bytes());
-        out.extend_from_slice(&0u32.to_le_bytes());
-        out.extend_from_slice(&2u32.to_le_bytes());
-        out.extend_from_slice(&0u32.to_le_bytes());
-        out.extend_from_slice(&0u32.to_le_bytes());
-        out.extend_from_slice(&1u32.to_le_bytes());
-        out.extend_from_slice(&0u32.to_le_bytes());
-        out.extend_from_slice(&1u32.to_le_bytes());
-        out.extend_from_slice(&8000u32.to_le_bytes());
-        out.extend_from_slice(&16u32.to_le_bytes());
+        for word in [0u32, 2, 0, 0, 1, 0, 1, channels, 8000, 16] {
+            out.extend_from_slice(&word.to_le_bytes());
+        }
         out.extend_from_slice(b"snd_");
         out.extend_from_slice(&(8 + payload.len() as u32).to_le_bytes());
         out.extend_from_slice(&0u32.to_le_bytes());
         out.extend_from_slice(&0u32.to_le_bytes());
         out.extend_from_slice(payload);
         out
+    }
+
+    /// A container holding one mono stream and one segment.
+    fn mono_container(payload: &[u8]) -> Vec<u8> {
+        container(payload, 1)
     }
 
     #[test]
@@ -523,7 +527,7 @@ mod tests {
         payload.extend_from_slice(&88u16.to_le_bytes());
         payload.extend_from_slice(&0u16.to_le_bytes());
         payload.extend_from_slice(&[0x00, 0x00, 0x0f, 0xf0]);
-        let bytes = mono_container(&payload);
+        let bytes = container(&payload, 2);
         let container = parse(&bytes).expect("parse");
         let decoded = decode(&bytes, &container, 0, 2, None).expect("decode");
         assert_eq!(decoded.channels, 2);
@@ -577,7 +581,9 @@ mod tests {
     fn nested_container(segments: &[&[u8]]) -> Vec<u8> {
         fn list(kind: &[u8; 4], body: &[u8]) -> Vec<u8> {
             let mut out = b"LIST".to_vec();
-            out.extend_from_slice(&(4 + 4 + body.len() as u32).to_le_bytes());
+            // The declared size covers the list type and the body, not the
+            // chunk header, or the scanner reads past the next chunk.
+            out.extend_from_slice(&(4 + body.len() as u32).to_le_bytes());
             out.extend_from_slice(kind);
             out.extend_from_slice(body);
             out
@@ -593,7 +599,7 @@ mod tests {
         }
         let mut header = b"strk".to_vec();
         header.extend_from_slice(&40u32.to_le_bytes());
-        for word in [0u32, 2, 0, 0, 0, 0, 0, 8000, 16] {
+        for word in [0u32, 2, 0, 0, 0, 0, 0, 1, 8000, 16] {
             header.extend_from_slice(&word.to_le_bytes());
         }
         let mut body = list(b"HEAD", &list(b"TRK_", &header));

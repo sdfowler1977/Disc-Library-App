@@ -38,11 +38,23 @@ fn advance(predictor: i32, step_index: usize, nibble: u8) -> (i32, usize) {
     (sample.clamp(-32768, 32767), index)
 }
 
-/// Encode one channel of a segment, choosing the closest nibble per sample.
-fn encode_channel(samples: &[i16], predictor: i16, step: u16) -> Vec<u8> {
+/// One encoded segment and the samples its bytes decode to.
+///
+/// The codec is lossy: the encoder tracks its own reconstruction, so a nibble
+/// that lands closest to a target still misses it. Tests therefore compare
+/// against `planes`, never against the request that produced them.
+struct Encoded {
+    bytes: Vec<u8>,
+    planes: Vec<Vec<i16>>,
+}
+
+/// Encode one channel of a segment, choosing the closest nibble per sample,
+/// and return both the nibble bytes and the samples they carry.
+fn encode_channel(samples: &[i16], predictor: i16, step: u16) -> (Vec<u8>, Vec<i16>) {
     let mut predictor = i32::from(predictor);
     let mut step = usize::from(step);
     let mut out = Vec::with_capacity(samples.len() / 2);
+    let mut plane = Vec::with_capacity(samples.len());
     for pair in samples.chunks(2) {
         let mut byte = 0u8;
         for (slot, &target) in pair.iter().enumerate() {
@@ -59,16 +71,17 @@ fn encode_channel(samples: &[i16], predictor: i16, step: u16) -> Vec<u8> {
             let (value, index) = advance(predictor, step, best);
             predictor = value;
             step = index;
+            plane.push(value as i16);
             byte |= best << (4 * usize::from(slot == 1) as u32);
         }
         out.push(byte);
     }
-    out
+    (out, plane)
 }
 
 /// Build one encoded segment: per-channel predictors, then step indices, then
 /// the per-channel nibble streams, exactly as the container records them.
-fn segment(channels: &[Vec<i16>], predictor: i16, step: u16) -> Vec<u8> {
+fn segment(channels: &[Vec<i16>], predictor: i16, step: u16) -> Encoded {
     let count = channels.len();
     let mut out = Vec::new();
     for _ in 0..count {
@@ -77,10 +90,16 @@ fn segment(channels: &[Vec<i16>], predictor: i16, step: u16) -> Vec<u8> {
     for _ in 0..count {
         out.extend_from_slice(&step.to_le_bytes());
     }
+    let mut planes = Vec::with_capacity(count);
     for plane in channels {
-        out.extend(encode_channel(plane, predictor, step));
+        let (bytes, decoded) = encode_channel(plane, predictor, step);
+        out.extend(bytes);
+        planes.push(decoded);
     }
-    out
+    Encoded {
+        bytes: out,
+        planes,
+    }
 }
 
 /// The segment carrying `per` frames of every plane starting at `offset`.
@@ -90,7 +109,7 @@ fn slice_segment(
     per: usize,
     predictor: i16,
     step: u16,
-) -> Vec<u8> {
+) -> Encoded {
     let chosen: Vec<Vec<i16>> = planes
         .iter()
         .map(|plane| plane[offset..offset + per].to_vec())
@@ -132,14 +151,14 @@ fn stream_header(channels: usize, rate: u32, frames: u32) -> Vec<u8> {
 
 /// The container bytes: a `strk` under `HEAD` and every segment as a `snd_`
 /// under `MOVI`, nested the way a packed movie nests its frame lists.
-fn container_bytes(rate: u32, channels: usize, segments: &[Vec<u8>]) -> Vec<u8> {
+fn container_bytes(rate: u32, channels: usize, segments: &[Encoded]) -> Vec<u8> {
     let mut sound = Vec::new();
-    for (index, body) in segments.iter().enumerate() {
+    for (index, entry) in segments.iter().enumerate() {
         let mut header = Vec::new();
         header.extend_from_slice(&(index as u32).to_le_bytes());
-        header.extend_from_slice(&(body.len() as u32).to_le_bytes());
+        header.extend_from_slice(&(entry.bytes.len() as u32).to_le_bytes());
         let mut payload = header;
-        payload.extend_from_slice(body);
+        payload.extend_from_slice(&entry.bytes);
         sound.push(chunk(b"snd_", &payload));
     }
     let mut frames = Vec::new();
@@ -159,7 +178,7 @@ fn container_bytes(rate: u32, channels: usize, segments: &[Vec<u8>]) -> Vec<u8> 
     out
 }
 
-fn container(path: &Path, rate: u32, channels: usize, segments: &[Vec<u8>]) {
+fn container(path: &Path, rate: u32, channels: usize, segments: &[Encoded]) {
     fs::write(path, container_bytes(rate, channels, segments)).unwrap();
 }
 
@@ -295,7 +314,7 @@ fn cli_import_decodes_every_segment_and_matches_the_encoder() {
     let work = Work::new();
     let source = work.path("movie.4xa");
     let planes = ramp(1, 1024, 4000);
-    let segments: Vec<Vec<u8>> = (0..4)
+    let segments: Vec<Encoded> = (0..4)
         .map(|index| slice_segment(&planes, index * 256, 256, 1000, 20))
         .collect();
     container(&source, 22050, 1, &segments);
@@ -316,7 +335,11 @@ fn cli_import_decodes_every_segment_and_matches_the_encoder() {
     assert_eq!(reply["written_audio_tracks"], 1);
     let (rate, channels, samples) = wave_samples(&output);
     assert_eq!((rate, channels), (22050, 1));
-    assert_eq!(recovered(&samples), planes[0]);
+    let expected: Vec<i16> = segments
+        .iter()
+        .flat_map(|entry| entry.planes[0].iter().copied())
+        .collect();
+    assert_eq!(recovered(&samples), expected);
     assert!(work.staged().is_empty(), "the delivery must be published");
 
     let analysis = work
@@ -333,14 +356,15 @@ fn cli_worker_counts_do_not_change_the_decoded_audio() {
     let work = Work::new();
     let source = work.path("stereo.4xm");
     let planes = ramp(2, 2048, 900);
-    let segments: Vec<Vec<u8>> = (0..8)
+    let segments: Vec<Encoded> = (0..8)
         .map(|index| slice_segment(&planes, index * 256, 256, 512, 40))
         .collect();
     container(&source, 44100, 2, &segments);
     let mut reference: Vec<i16> = Vec::with_capacity(planes[0].len() * 2);
     for frame in 0..planes[0].len() {
-        reference.push(planes[0][frame]);
-        reference.push(planes[1][frame]);
+        let entry = &segments[frame / 256];
+        reference.push(entry.planes[0][frame % 256]);
+        reference.push(entry.planes[1][frame % 256]);
     }
     for workers in [1usize, 3, 1] {
         let output = work.path(&format!("stereo-{workers}.wav"));
@@ -453,12 +477,9 @@ fn served_rpc_publishes_the_schema_and_imports_a_real_container() {
     let work = Work::new();
     let source = work.path("rpc.4xa");
     let planes = ramp(1, 512, 700);
-    container(
-        &source,
-        22050,
-        1,
-        &[slice_segment(&planes, 0, 512, 1000, 20)],
-    );
+    let segment = slice_segment(&planes, 0, 512, 1000, 20);
+    let expected = segment.planes[0].clone();
+    container(&source, 22050, 1, &[segment]);
     let output = work.path("rpc.wav");
     movie_rpc::enable_mcp_settings(&work.path("data"));
     let (_child, port, key) = movie_rpc::start_serve(&work.path("data"));
@@ -490,7 +511,7 @@ fn served_rpc_publishes_the_schema_and_imports_a_real_container() {
     assert_eq!(reply["audio_tracks"], 1, "{reply}");
     assert_eq!(reply["tracks"][0]["frames"], 512);
     let (_, _, samples) = wave_samples(&output);
-    assert_eq!(recovered(&samples), planes[0]);
+    assert_eq!(recovered(&samples), expected);
 
     let bad = movie_rpc::rpc_reply(
         port,
@@ -511,4 +532,57 @@ fn served_rpc_publishes_the_schema_and_imports_a_real_container() {
     assert_eq!(again["tracks"][0]["frames"], 512, "{again}");
     assert!(movie_rpc::rpc_call(port, &key, "resources/list", json!({}))["resources"]
         .is_array());
+}
+
+/// The reference material kept beside this lane: a packed movie and the
+/// sixteen-bit decode an independent decoder produced from it. `bloat/` is
+/// ignored by git, so the test steps aside when the material is not present.
+#[test]
+fn cli_import_reproduces_the_reference_decode_of_a_packed_movie() {
+    let base = Path::new(env!("CARGO_MANIFEST_DIR")).join("bloat/tmp/4xa");
+    let source = base.join("toy-story2.4xa");
+    let reference = base.join("toy-ref.raw");
+    if !source.exists() || !reference.exists() {
+        eprintln!(
+            "skipped: neither {} nor {} is checked out",
+            source.display(),
+            reference.display()
+        );
+        return;
+    }
+    let work = Work::new();
+    let output = work.path("toy-story2.wav");
+    let reply = work
+        .run(json!({"source":source,"output":output,"workers":4}))
+        .unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(reply["audio_tracks"], 1, "{reply}");
+    let track = &reply["tracks"][0];
+    // The stream header of this movie declares one channel at 7884 Hz.
+    assert_eq!(track["channels"], 1, "{reply}");
+    assert_eq!(track["sample_rate"], 7884, "{reply}");
+    assert_eq!(track["bit_depth"], 16, "{reply}");
+    assert_eq!(track["frames"], 1110072, "{reply}");
+
+    let bytes = fs::read(&reference).unwrap();
+    let expected: Vec<i16> = bytes
+        .chunks_exact(2)
+        .map(|pair| i16::from_le_bytes([pair[0], pair[1]]))
+        .collect();
+    assert_eq!(expected.len(), 1110072);
+
+    let (rate, channels, samples) = wave_samples(&output);
+    assert_eq!((rate, channels), (7884, 1));
+    let got = recovered(&samples);
+    assert_eq!(got.len(), expected.len());
+    let mut differing = Vec::new();
+    for (index, (got, want)) in got.iter().zip(expected.iter()).enumerate() {
+        if got != want && differing.len() < 8 {
+            differing.push(format!("frame {index}: got {got}, reference {want}"));
+        }
+    }
+    assert!(
+        differing.is_empty(),
+        "the decode differs from the reference: {}",
+        differing.join("; ")
+    );
 }

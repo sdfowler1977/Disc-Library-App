@@ -4,7 +4,7 @@
   "id": "widget.disc-library.operations",
   "surface_identity": "page.disc-library.operations",
   "title": "Operations",
-  "content_digest": "sha256:8a7c4d97fcb5e1f36fac30cce62eb43d6004b74b5d5bf20467fb614bb8f18d9b",
+  "content_digest": "sha256:eafc340a5592285e38dac02e7ca4373521a994e79842c75d143b115228546b19",
   "controls": {
     "teletext_subtitles": {
       "label": "Teletext subtitles",
@@ -604,6 +604,34 @@
         "accelerator:choice:auto|gpu|npu|cpu",
         "audio_sync_max_offset_ms:uint",
         "audio_resync_horizon_ms:uint"
+      ]
+    },
+    "keyframe_restoration": {
+      "label": "Keyframe restoration",
+      "fields": [
+        "source:path",
+        "output:path",
+        "keyframes:list:frame.uint|strength.float|denoise.float|sharpen.float|brightness.float|contrast.float|red.float|green.float|blue.float|x.uint|y.uint|width.uint|height.uint",
+        "keyframe_interval:uint",
+        "correction_strength:float",
+        "propagation:choice:bidirectional|forward|backward|none",
+        "scene_cut_threshold:float",
+        "cuts:list:frame.uint",
+        "overwrite:bool",
+        "denoise:float",
+        "sharpen:float",
+        "brightness:float",
+        "contrast:float",
+        "decay:float",
+        "max_distance:uint",
+        "consistency:float",
+        "color_tolerance:float",
+        "workers:uint",
+        "accelerator:choice:auto|gpu|npu|cpu",
+        "search_radius:uint",
+        "window_radius:uint",
+        "refinements:uint",
+        "read_cache_frames:uint"
       ]
     },
     "frame_interpolation": {
@@ -3133,6 +3161,9 @@
         "sidecars:choice:auto|true|false",
         "detect_scenes:choice:auto|true|false",
         "scene_threshold:uint",
+        "export_format:choice:xml|json|csv|edl",
+        "csv_delimiter:choice:comma|semicolon|tab|pipe",
+        "export_frame_rate:text",
         "audio_codec:choice:auto|aac|pcm|flac|ac3",
         "audio_bit_depth:choice:auto|16|24",
         "audio_bitrate_kbps:uint",
@@ -3794,6 +3825,8 @@
         "genre:text",
         "collection:text",
         "person:text",
+        "actor:text",
+        "director:text",
         "artist:text",
         "album_artist:text",
         "album:text",
@@ -3816,6 +3849,55 @@
         "name:text",
         "digest:bool",
         "workers:uint"
+      ]
+    },
+    "actor_director_tag_search": {
+      "label": "Actor and director search",
+      "actions": [
+        "search",
+        "online_search",
+        "apply_credits",
+        "edit_credits",
+        "list_edits",
+        "clear_edits",
+        "sources",
+        "index",
+        "reindex"
+      ],
+      "fields": [
+        "root:path",
+        "directory:path",
+        "actor:text",
+        "director:text",
+        "query:text",
+        "title:text",
+        "role:text",
+        "match_mode:text",
+        "year_min:int",
+        "year_max:int",
+        "online:bool",
+        "metadata_source:text",
+        "source_url:text",
+        "source_format:text",
+        "source_auth_header:text",
+        "source_auth_token:text",
+        "timeout_ms:uint",
+        "item:path",
+        "actors:array",
+        "directors:array",
+        "conflict_policy:text",
+        "confirm_overwrite:bool",
+        "include_nfo:bool",
+        "write_nfo:bool",
+        "stream:bool",
+        "sort:text",
+        "limit:uint",
+        "offset:uint",
+        "workers:uint",
+        "refresh:text",
+        "source_action:text",
+        "source_name:text",
+        "enabled:bool"
       ]
     },
     "media_metadata": {
@@ -4433,6 +4515,41 @@
         "execute:bool"
       ]
     },
+    "lip_sync_correction": {
+      "label": "Lip-sync correction",
+      "fields": [
+        "source:path",
+        "output:path",
+        "mode:choice:analyze|constant|drift",
+        "offset_mode:choice:auto|manual",
+        "offset_ms:float",
+        "drift_ppm:float",
+        "target_ms:float",
+        "segments:list:start_ms.float|end_ms.float|offset_ms.float|drift_ppm.float",
+        "overwrite:bool",
+        "audio_track:uint",
+        "audio_codec:choice:auto|pcm|alac|flac|aac|ac3|opus|vorbis",
+        "audio_bit_depth:choice:auto|16|24|32|32f|64f",
+        "audio_bitrate_kbps:uint",
+        "sensitivity:float",
+        "max_offset_ms:float",
+        "step_ms:float",
+        "window_ms:float",
+        "min_confidence:float",
+        "mouth_mode:choice:auto|region",
+        "analysis_width:uint",
+        "mouth_x:float",
+        "mouth_y:float",
+        "mouth_width:float",
+        "mouth_height:float",
+        "speech_low_hz:float",
+        "speech_high_hz:float",
+        "grain_ms:float",
+        "search_ms:float",
+        "fade_ms:float",
+        "workers:uint"
+      ]
+    },
     "video_stabilizer": {
       "label": "Video stabilisation",
       "fields": [
@@ -4479,6 +4596,37 @@
         "pixel_budget:uint",
         "workers:uint",
         "yolo:bool"
+      ]
+    },
+    "live_private_data_redaction": {
+      "label": "Private data redaction",
+      "actions": [
+        "status",
+        "windows",
+        "configure",
+        "preview",
+        "apply"
+      ],
+      "fields": [
+        "source:path",
+        "output:path",
+        "frame:uint",
+        "enabled:bool",
+        "emails:bool",
+        "phones:bool",
+        "cards:bool",
+        "protected_windows:text",
+        "regions:list:x.uint|y.uint|width.uint|height.uint|start_ms.uint|end_ms.uint",
+        "style:choice:solid|pixelate|blur",
+        "color:text",
+        "strength:uint",
+        "padding:uint",
+        "contrast:uint",
+        "min_height:uint",
+        "tolerance:float",
+        "workers:uint",
+        "bitrate_kbps:uint",
+        "overwrite:bool"
       ]
     },
     "motion_tracking_masks": {
