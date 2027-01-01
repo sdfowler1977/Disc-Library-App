@@ -80,3 +80,12 @@ per pixel. BGRA8 uses four bytes including opaque alpha 255. The existing
 ExtraTrackBlock layout uses 1 through 8 channels per track with
 a two-channel stereo fold for other layouts. The scene audio clock runs
 at 48,000 frames per second.
+
+## Concurrent page fixtures
+
+These local page tests retain the Standard automatic capacity ceiling and
+use a zero-byte reserve, matching the MP4 reader fixtures. The setting is
+local to the request, including its background page and nested resources.
+The budget propagation check uses the Standard page fetch deadline of
+10,000 ms from DEFAULT_FETCH_TIMEOUT_MS in src/web_page.rs. The animation
+cadence and renderer settings of production requests are unchanged.

@@ -5096,8 +5096,46 @@ mod tests {
 }
 
 #[cfg(test)]
+fn page_fixture_budget() -> crate::memory_budget::LocalBudgetGuard {
+    use crate::memory_budget::{enter_local_config, BudgetConfig, ResourceMode};
+    // These tiny local pages exercise scheduler behavior. Use the same
+    // zero-byte reserve as the MP4 reader fixtures, retaining Standard
+    // capacity accounting and actual allocation errors.
+    let mut config = BudgetConfig::new(ResourceMode::Standard);
+    config.reserve = Some(0);
+    enter_local_config(config)
+}
+
+#[test]
+fn page_refresh_and_nested_jobs_inherit_only_the_request_budget() {
+    use crate::memory_budget::local_config;
+    use crate::web_page::scheduler::{run_batch, submit_background};
+
+    let before = local_config();
+    let guard = page_fixture_budget();
+    let expected = local_config();
+    let jobs = ["stylesheet", "image", "frame"];
+    let observed = submit_background(None, move || {
+        (
+            local_config(),
+            run_batch(None, jobs.to_vec(), |_| local_config()),
+        )
+    });
+    drop(guard);
+    assert_eq!(local_config(), before);
+    // Use the Standard page fetch deadline (10,000 ms).
+    let timeout = Duration::from_millis(crate::web_page::DEFAULT_FETCH_TIMEOUT_MS);
+    let (page, resources) = observed.recv_timeout(timeout).unwrap();
+    assert_eq!(page, expected);
+    assert_eq!(resources, vec![expected; jobs.len()]);
+    let next = submit_background(None, local_config);
+    assert_eq!(next.recv_timeout(timeout).unwrap(), before);
+}
+
+#[cfg(test)]
 #[test]
 fn web_page_refresh_survives_failure_and_recovers() {
+    let _budget = page_fixture_budget();
     let path = std::env::temp_dir().join(format!("page-refresh-{}.html",std::process::id()));
     let write = |color: &str| std::fs::write(&path, format!("<body style='background:{color}'></body>")).unwrap();
     write("red");
@@ -5128,6 +5166,7 @@ fn web_page_refresh_survives_failure_and_recovers() {
 #[cfg(test)]
 #[test]
 fn web_page_fps_controls_studio_refresh_cadence() {
+    let _budget = page_fixture_budget();
     let path = std::env::temp_dir().join(format!(
         "page-fps-cadence-{}.html",
         std::process::id()
@@ -5267,6 +5306,7 @@ fn poll_refresh_round(sources: &mut [WebPageFrameSource]) -> bool {
 
 #[test]
 fn multiple_web_page_sources_share_scheduler_instead_of_spawning_per_source() {
+    let _budget = page_fixture_budget();
     use std::time::SystemTime;
     let suffix = SystemTime::now()
         .duration_since(SystemTime::UNIX_EPOCH)
@@ -5347,6 +5387,7 @@ fn multiple_web_page_sources_share_scheduler_instead_of_spawning_per_source() {
 
 #[test]
 fn concurrent_resource_bearing_web_page_refreshes_do_not_deadlock() {
+    let _budget = page_fixture_budget();
     use std::time::SystemTime;
     let suffix = SystemTime::now()
         .duration_since(SystemTime::UNIX_EPOCH)
