@@ -1287,6 +1287,63 @@ fn write_interlaced_picture(path: &Path, width: usize, height: usize, frames: us
     out
 }
 
+/// Write a real interlaced 4:2:0 picture whose luma carries strong high
+/// spatial-frequency detail (fine checkerboard plus a deterministic noise
+/// field) on top of the field-distinct ramps, so that quantised coefficients
+/// are produced across the whole zig-zag order instead of only the lowest
+/// frequencies.
+fn write_textured_interlaced_picture(
+    path: &Path,
+    width: usize,
+    height: usize,
+    frames: usize,
+) -> Vec<u8> {
+    let luma_bytes = width * height;
+    let cw = width / 2;
+    let ch = height / 2;
+    let mut out = Vec::with_capacity(frames * (luma_bytes + 2 * cw * ch));
+    let mut noise = 0x2545_F491_4F6C_DD1Du64;
+    for index in 0..frames {
+        let mut y = vec![0u8; luma_bytes];
+        for row in 0..height {
+            let is_bottom = (row & 1) == 1;
+            for col in 0..width {
+                // Field-distinct base so field interleaving bugs stay visible.
+                let base = if is_bottom {
+                    200usize.saturating_sub(col * 160 / width.max(1))
+                } else {
+                    24 + (col * 160 / width.max(1)) + (row * 24 / height.max(1))
+                };
+                // 8-pixel checkerboard drives the top of the zig-zag order.
+                let checker = if ((col / 8) + (row / 8)) % 2 == 0 {
+                    26
+                } else {
+                    0
+                };
+                // Deterministic per-pixel noise keeps every block's spectrum full.
+                noise = noise
+                    .wrapping_mul(6_364_136_223_846_793_005)
+                    .wrapping_add(1_442_695_040_888_963_407);
+                let grain = ((noise >> 33) % 17) as usize;
+                y[row * width + col] = ((base + checker + grain + index * 5) % 219 + 16) as u8;
+            }
+        }
+        let mut u = vec![0u8; cw * ch];
+        let mut v = vec![0u8; cw * ch];
+        for row in 0..ch {
+            for col in 0..cw {
+                u[row * cw + col] = (80 + (col * 96 / cw.max(1)) + index) as u8;
+                v[row * cw + col] = (80 + (row * 96 / ch.max(1))) as u8;
+            }
+        }
+        out.extend_from_slice(&y);
+        out.extend_from_slice(&u);
+        out.extend_from_slice(&v);
+    }
+    fs::write(path, &out).unwrap();
+    out
+}
+
 /// Independent in-house Rust SMPTE ST 2019-1 (VC-3) parser/decoder, QuickTime
 /// MOV box parser, and 1080i CID 1243 reference writer for cross-verification
 /// without any external tools.
@@ -1439,6 +1496,22 @@ mod smpte_vc3_ref {
                 &tables::CHROMA_WEIGHT_1243,
                 4,
                 4,
+                32,
+                6,
+            ),
+            1244 => (
+                &tables::DC_CODES_8BIT,
+                &tables::DC_BITS_8BIT,
+                &tables::AC_CODES_LB,
+                &tables::AC_BITS_LB,
+                &tables::AC_INFO_LB,
+                &tables::RUN_CODES_LB,
+                &tables::RUN_BITS_LB,
+                &tables::RUN_VALUES_LB,
+                &tables::LUMA_WEIGHT_1244,
+                &tables::CHROMA_WEIGHT_1244,
+                4,
+                3,
                 32,
                 6,
             ),
@@ -2837,6 +2910,110 @@ fn interlaced_1080i_field_coding_round_trips_and_decodes_independently() {
         psnr > 30.0,
         "Disc Library decode of independent 1080i reference had low PSNR: {psnr:.2} dB"
     );
+}
+
+/// Regression: the CID 1244 (1440x1080 8-bit field-coded) quantisation weights
+/// are covered by the independent in-house SMPTE ST 2019-1 decoder, and the
+/// product decode of a real encoded CID 1244 stream agrees with that
+/// independent decode bit for bit on every plane.
+#[test]
+fn cid_1244_independent_reference_decode_matches_product_bit_for_bit() {
+    let scratch = ScratchDir::new("cid_1244_reference");
+    let width = 1440usize;
+    let height = 1080usize;
+    let source = scratch.path().join("src_1440x1080i.yuv");
+    write_textured_interlaced_picture(&source, width, height, 2);
+
+    let stream = scratch.path().join("cid_1244.vc3");
+    let enc = cli_ok(
+        scratch.path(),
+        &json!({
+            "action": "encode",
+            "source": source.to_string_lossy(),
+            "output": stream.to_string_lossy(),
+            "frames": 2,
+            "family": "vc3_hd",
+            "width": width,
+            "height": height,
+            "bit_depth": 8,
+            "chroma": "422",
+            "interlaced": true,
+            "bitrate_mbps": 120,
+            "frame_rate": 25,
+        }),
+    );
+    assert_eq!(enc["report"]["frames"], json!(2), "CID 1244 frame count");
+    assert_eq!(
+        enc["report"]["frames_detail"][0]["cid"],
+        json!(1244),
+        "CID 1244 selection"
+    );
+    assert_eq!(
+        enc["report"]["frames_detail"][0]["interlaced"],
+        json!(true),
+        "CID 1244 interlaced flag"
+    );
+
+    let raw = fs::read(&stream).unwrap();
+
+    // Independent in-house SMPTE ST 2019-1 bitstream parse & decode.
+    let ref_frames = smpte_vc3_ref::decode_vc3_stream(&raw)
+        .unwrap_or_else(|e| panic!("independent SMPTE VC-3 decode failed: {e}"));
+    assert_eq!(ref_frames.len(), 2, "independent parser frame count");
+
+    // Product decode of the very same stream.
+    let decoded = scratch.path().join("cid_1244.raw");
+    let dec = cli_ok(
+        scratch.path(),
+        &json!({
+            "action": "decode",
+            "source": stream.to_string_lossy(),
+            "output": decoded.to_string_lossy(),
+            "reference": source.to_string_lossy(),
+        }),
+    );
+    assert_eq!(dec["frames"], json!(2), "product decode frame count");
+    assert_eq!(dec["width"], json!(width), "product decode width");
+    assert_eq!(dec["height"], json!(height), "product decode height");
+    assert_eq!(dec["interlaced"], json!(true), "product decode interlaced");
+
+    let product = fs::read(&decoded).unwrap();
+    let luma_len = width * height;
+    let chroma_len = (width / 2) * height;
+    let frame_len = luma_len + 2 * chroma_len;
+    assert_eq!(product.len(), 2 * frame_len, "product raw byte length");
+
+    for (index, rf) in ref_frames.iter().enumerate() {
+        assert_eq!(rf.width, width, "frame {index} width");
+        assert_eq!(rf.height, height, "frame {index} height");
+        assert_eq!(rf.cid, 1244, "frame {index} CID");
+        assert_eq!(rf.wire_bit_depth, 8, "frame {index} wire bit depth");
+        assert!(
+            rf.interlaced,
+            "frame {index} must be field-coded interlaced"
+        );
+        assert!(!rf.alpha_present, "frame {index} must not declare alpha");
+        assert_eq!(rf.y_u8.len(), luma_len, "frame {index} luma length");
+        assert_eq!(rf.cb_u8.len(), chroma_len, "frame {index} cb length");
+        assert_eq!(rf.cr_u8.len(), chroma_len, "frame {index} cr length");
+
+        let base = index * frame_len;
+        assert_eq!(
+            &product[base..base + luma_len],
+            &rf.y_u8[..],
+            "frame {index} luma differs from the independent decode"
+        );
+        assert_eq!(
+            &product[base + luma_len..base + luma_len + chroma_len],
+            &rf.cb_u8[..],
+            "frame {index} cb differs from the independent decode"
+        );
+        assert_eq!(
+            &product[base + luma_len + chroma_len..base + frame_len],
+            &rf.cr_u8[..],
+            "frame {index} cr differs from the independent decode"
+        );
+    }
 }
 
 /// Regression: VC-3 alpha must use normative SMPTE ST 2019-1 signaling (bit 0
