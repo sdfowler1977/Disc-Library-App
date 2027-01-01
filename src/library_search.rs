@@ -1207,7 +1207,10 @@ impl SearchIndex {
                         .collect()
                 } else {
                     let cursor = AtomicUsize::new(0);
+                    let local_budget = crate::memory_budget::local_config();
                     let drain = || {
+                        let _budget_guard =
+                            local_budget.map(crate::memory_budget::enter_local_config);
                         let mut local = Vec::new();
                         loop {
                             let idx = cursor.fetch_add(1, Ordering::Relaxed);
@@ -3897,6 +3900,144 @@ mod tests {
         assert_eq!(
             legacy_when_on["results"][0]["path"],
             nfo_only.display().to_string()
+        );
+    }
+
+    #[test]
+    fn library_search_and_saved_searches_match_over_16_mib_nfo_sidecar_with_scoped_malformed_isolation() {
+        use std::io::{BufWriter, Write};
+
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("nfo-over-16-mib-unit");
+        let root = data.path.join("library");
+        std::fs::create_dir_all(&root).unwrap();
+
+        let large_movie = root.join("Dune Epic (2024).mkv");
+        std::fs::write(&large_movie, b"untagged-large-nfo-movie").unwrap();
+        let large_nfo = large_movie.with_extension("nfo");
+        {
+            let mut w = BufWriter::new(std::fs::File::create(&large_nfo).unwrap());
+            w.write_all(b"<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<movie>\n<title>Dune Epic</title>\n<plot>")
+                .unwrap();
+            let chunk = vec![b'X'; 64 * 1024];
+            for _ in 0..272 {
+                w.write_all(&chunk).unwrap();
+            }
+            w.write_all(
+                b"</plot>\n<director>Denis Villeneuve</director>\n<actor><name>Rebecca Ferguson</name><role>Lady Jessica</role></actor>\n</movie>\n",
+            )
+            .unwrap();
+            w.flush().unwrap();
+        }
+        assert!(std::fs::metadata(&large_nfo).unwrap().len() > 16 * 1024 * 1024);
+
+        let broken_movie = root.join("Broken Sibling (2024).mkv");
+        std::fs::write(&broken_movie, b"untagged-broken-movie").unwrap();
+        std::fs::write(
+            broken_movie.with_extension("nfo"),
+            "<movie><director>Unclosed</actor></movie>",
+        )
+        .unwrap();
+
+        let config = Config {
+            catalog_dir: data.path.join("catalog"),
+            scan: ScanOptions::default(),
+            digest_content: false,
+            auto_group_franchises: false,
+        };
+
+        // Direct search finds >16 MiB NFO sidecar by actor and director while
+        // isolating only the malformed sibling in nfo_errors.
+        let by_actor = operation(
+            &json!({
+                "action": "search",
+                "root": root.display().to_string(),
+                "actor": "Rebecca Ferguson",
+                "include_nfo": true,
+                "workers": 2
+            }),
+            &config,
+        )
+        .unwrap();
+        assert_eq!(by_actor["include_nfo"], true);
+        assert_eq!(by_actor["matched"], 1);
+        assert_eq!(
+            by_actor["results"][0]["path"],
+            large_movie.display().to_string()
+        );
+        assert_eq!(
+            by_actor["results"][0]["directors"],
+            json!(["Denis Villeneuve"])
+        );
+        let errs = by_actor["nfo_errors"].as_array().unwrap();
+        assert_eq!(errs.len(), 1);
+        assert_eq!(errs[0]["path"], broken_movie.display().to_string());
+
+        let by_director = operation(
+            &json!({
+                "action": "search",
+                "root": root.display().to_string(),
+                "director": "Denis Villeneuve",
+                "include_nfo": true
+            }),
+            &config,
+        )
+        .unwrap();
+        assert_eq!(by_director["matched"], 1);
+        assert_eq!(
+            by_director["results"][0]["path"],
+            large_movie.display().to_string()
+        );
+
+        // Role separation holds on streamed >16 MiB NFO credits.
+        let wrong_role = operation(
+            &json!({
+                "action": "search",
+                "root": root.display().to_string(),
+                "actor": "Denis Villeneuve",
+                "include_nfo": true
+            }),
+            &config,
+        )
+        .unwrap();
+        assert_eq!(wrong_role["matched"], 0);
+
+        // Saved search with include_nfo=true matches the >16 MiB NFO sidecar
+        // even when global library.credits.include_nfo is false.
+        operation(
+            &json!({
+                "action": "save",
+                "name": "Large NFO Saved",
+                "actor": "Rebecca Ferguson",
+                "include_nfo": true
+            }),
+            &config,
+        )
+        .unwrap();
+        crate::engine_cli::settings_command(&[
+            "--settings-set".to_owned(),
+            "library.credits.include_nfo=false".to_owned(),
+        ])
+        .unwrap();
+        let saved_run = operation(
+            &json!({
+                "action": "search",
+                "saved": "Large NFO Saved",
+                "root": root.display().to_string()
+            }),
+            &config,
+        )
+        .unwrap();
+        assert_eq!(saved_run["include_nfo"], true);
+        assert_eq!(saved_run["matched"], 1);
+        assert_eq!(
+            saved_run["results"][0]["path"],
+            large_movie.display().to_string()
+        );
+        assert_eq!(saved_run["nfo_errors"].as_array().unwrap().len(), 1);
+        assert_eq!(
+            saved_run["nfo_errors"][0]["path"],
+            broken_movie.display().to_string()
         );
     }
 }

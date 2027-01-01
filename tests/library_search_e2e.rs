@@ -3276,3 +3276,218 @@ fn library_search_saved_searches_persist_and_restore_include_nfo_via_cli_and_ser
     );
     assert_eq!(rpc_after_bad["structuredContent"]["matched"], 1);
 }
+
+#[test]
+fn library_search_streams_over_16_mib_nfo_sidecar_for_direct_and_saved_searches_via_cli_and_served_rpc() {
+    use std::io::BufWriter;
+
+    let scratch = ScratchDir::new("nfo-over-16-mib-e2e");
+    let root = scratch.path().join("library");
+    let directory = scratch.path().join("catalog");
+    fs::create_dir_all(&root).unwrap();
+
+    // 1. Real MKV with video/audio tracks and NO embedded actor/director tags,
+    // paired with a valid XML NFO sidecar larger than 16 MiB whose credits sit
+    // after the 16 MiB mark.
+    let large_mkv = root.join("Streaming Epic (2025).mkv");
+    fs::write(
+        &large_mkv,
+        search_mkv(
+            "Streaming Epic",
+            142.0,
+            &[
+                video_track(1, "V_MPEGH/ISO/HEVC", 1920, 1080),
+                audio_track(2, "A_AAC", *b"eng"),
+            ],
+            &[],
+        ),
+    )
+    .unwrap();
+    let large_nfo = large_mkv.with_extension("nfo");
+    {
+        let mut w = BufWriter::new(fs::File::create(&large_nfo).unwrap());
+        w.write_all(
+            b"<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<movie>\n  <title>Streaming Epic</title>\n  <year>2025</year>\n  <plot>",
+        )
+        .unwrap();
+        let filler = vec![b'S'; 64 * 1024];
+        for _ in 0..272 {
+            w.write_all(&filler).unwrap();
+        }
+        w.write_all(
+            b"</plot>\n  <director>Chloe Zhao</director>\n  <actor><name>Frances McDormand</name><role>Fern</role></actor>\n</movie>\n",
+        )
+        .unwrap();
+        w.flush().unwrap();
+    }
+    let nfo_bytes = fs::metadata(&large_nfo).unwrap().len();
+    assert!(
+        nfo_bytes > 16 * 1024 * 1024,
+        "E2E fixture NFO must exceed 16 MiB, got {nfo_bytes} bytes"
+    );
+
+    // 2. Real MKV with a malformed NFO sidecar (scoped failure only).
+    let broken_mkv = root.join("Malformed Sidecar (2025).mkv");
+    fs::write(
+        &broken_mkv,
+        search_mkv(
+            "Malformed Sidecar",
+            95.0,
+            &[
+                video_track(1, "V_MPEGH/ISO/HEVC", 1280, 720),
+                audio_track(2, "A_AAC", *b"eng"),
+            ],
+            &[],
+        ),
+    )
+    .unwrap();
+    fs::write(
+        broken_mkv.with_extension("nfo"),
+        "<movie><director>Malformed</actor></movie>",
+    )
+    .unwrap();
+
+    // Direct CLI library_search matches the >16 MiB NFO sidecar by actor and director
+    // while reporting ONLY the malformed sibling in nfo_errors.
+    let cli_actor = cli_ok(
+        scratch.path(),
+        &json!({
+            "action": "search",
+            "root": root,
+            "directory": directory,
+            "actor": "Frances McDormand",
+            "include_nfo": true,
+            "workers": 2
+        }),
+    );
+    assert_eq!(cli_actor["include_nfo"], true);
+    assert_eq!(cli_actor["matched"], 1);
+    assert_eq!(
+        cli_actor["results"][0]["path"],
+        large_mkv.display().to_string()
+    );
+    assert_eq!(cli_actor["results"][0]["directors"], json!(["Chloe Zhao"]));
+    let cli_errs = cli_actor["nfo_errors"].as_array().unwrap();
+    assert_eq!(cli_errs.len(), 1);
+    assert_eq!(cli_errs[0]["path"], broken_mkv.display().to_string());
+
+    let cli_director = cli_ok(
+        scratch.path(),
+        &json!({
+            "action": "search",
+            "root": root,
+            "directory": directory,
+            "director": "Chloe Zhao",
+            "include_nfo": true
+        }),
+    );
+    assert_eq!(cli_director["matched"], 1);
+    assert_eq!(
+        cli_director["results"][0]["path"],
+        large_mkv.display().to_string()
+    );
+
+    // Connected actor_director_tag_search CLI also streams the >16 MiB sidecar.
+    let tag_out = bin_cmd(scratch.path())
+        .args([
+            "--actor-director-tag-search",
+            "search",
+            &json!({
+                "root": root,
+                "directory": directory,
+                "actor": "Frances McDormand",
+                "include_nfo": true
+            })
+            .to_string(),
+        ])
+        .output()
+        .expect("run actor_director_tag_search");
+    assert!(
+        tag_out.status.success(),
+        "actor_director_tag_search failed: {}",
+        String::from_utf8_lossy(&tag_out.stderr)
+    );
+    let tag_json: Value = serde_json::from_slice(&tag_out.stdout).unwrap();
+    assert_eq!(tag_json["matched"], 1);
+    assert_eq!(
+        tag_json["results"][0]["path"],
+        large_mkv.display().to_string()
+    );
+    assert_eq!(tag_json["nfo_errors"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        tag_json["nfo_errors"][0]["path"],
+        broken_mkv.display().to_string()
+    );
+
+    // Saved search with include_nfo: true matches the >16 MiB NFO sidecar even when
+    // global library.credits.include_nfo is disabled.
+    let saved_on = cli_ok(
+        scratch.path(),
+        &json!({
+            "action": "save",
+            "name": "Over 16MiB NFO",
+            "director": "Chloe Zhao",
+            "include_nfo": true
+        }),
+    );
+    assert_eq!(saved_on["query"]["include_nfo"], true);
+
+    let set_off = bin_cmd(scratch.path())
+        .args(["--settings-set", "library.credits.include_nfo=false"])
+        .output()
+        .expect("disable library.credits.include_nfo");
+    assert!(set_off.status.success());
+
+    let cli_saved = cli_ok(
+        scratch.path(),
+        &json!({
+            "action": "search",
+            "saved": "Over 16MiB NFO",
+            "root": root,
+            "directory": directory
+        }),
+    );
+    assert_eq!(cli_saved["include_nfo"], true);
+    assert_eq!(cli_saved["matched"], 1);
+    assert_eq!(
+        cli_saved["results"][0]["path"],
+        large_mkv.display().to_string()
+    );
+    assert_eq!(cli_saved["nfo_errors"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        cli_saved["nfo_errors"][0]["path"],
+        broken_mkv.display().to_string()
+    );
+
+    // Served RPC E2E: both direct and saved searches match the >16 MiB NFO sidecar
+    // and isolate only the malformed sidecar.
+    let harness = ServeHarness::start(scratch.path());
+    let rpc_saved = harness.call_tool(
+        "library_search",
+        json!({
+            "input": {
+                "action": "search",
+                "saved": "Over 16MiB NFO",
+                "root": root,
+                "directory": directory
+            }
+        }),
+    );
+    assert_eq!(
+        rpc_saved["isError"],
+        false,
+        "{}",
+        rpc_error_text(&rpc_saved)
+    );
+    assert_eq!(rpc_saved["structuredContent"]["include_nfo"], true);
+    assert_eq!(rpc_saved["structuredContent"]["matched"], 1);
+    assert_eq!(
+        rpc_saved["structuredContent"]["results"][0]["path"],
+        large_mkv.display().to_string()
+    );
+    let rpc_errs = rpc_saved["structuredContent"]["nfo_errors"]
+        .as_array()
+        .unwrap();
+    assert_eq!(rpc_errs.len(), 1);
+    assert_eq!(rpc_errs[0]["path"], broken_mkv.display().to_string());
+}
