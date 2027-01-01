@@ -7996,6 +7996,11 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         "{}",
     ),
     (
+        "composition_outputs",
+        "Name the Studio's compositions and give each one its own streaming destination, recording destination, preview sink and resource budget (status, list, add, remove, rename, enable, disable, bind, unbind, budget, start, stop, restart, check); starting, stopping or restarting one composition leaves the others and the shared preview and program output alone",
+        r#"{}"#,
+    ),
+    (
         "stream_health",
         "Live network stream health over SRT, RTMP, RTMPS and WHIP (status, sample, ladder, thresholds, evaluate, window, protocol, clear, reset); a telemetry ring of round-trip time, jitter, packet loss, delivered bitrate and dropped frames drives the adaptive bitrate ladder",
         "{}",
@@ -16130,6 +16135,8 @@ pub fn setting_category(key: &str) -> &'static str {
         || key.starts_with("radio_song_history.")
         || key.starts_with("podcast.")
         || key.starts_with("dlna.")
+        || key == "composition_outputs"
+        || key.starts_with("composition_outputs.")
         || key == MODE_KEY
     {
         "broadcast_output"
