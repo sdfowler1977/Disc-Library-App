@@ -2111,9 +2111,12 @@ fn source_scroll_result(
 }
 /// Validate that every key in an explicit `network_delivery`, `memory_budget`,
 /// `live_chapter_markers`, `audio_loudness`, `audio_mastering`, `audio_route`,
-/// `render_delay`, or `source_scroll` request belongs to the chosen operation
-/// and action.
-fn validate_strict_operation_fields(name: &str, fields: &serde_json::Map<String, Value>) -> R<()> {
+/// `render_delay`, `source_scroll`, or `radio_song_history` request belongs to
+/// the chosen operation and action.
+pub(crate) fn validate_strict_operation_fields(
+    name: &str,
+    fields: &serde_json::Map<String, Value>,
+) -> R<()> {
     match name {
         "game_capture" => {
             let action = match fields.get("action") {
@@ -3247,6 +3250,9 @@ list, show, plan, apply, status, save, duplicate, delete, import, export and pre
             crate::actor_director_tag_search::validate_request_fields(fields)?;
         }
         "media_version_grouping" => crate::media_version_grouping::validate(fields, false)?,
+        "library_tag_naming" => {
+            crate::library_tag_naming::validate_request_fields(fields)?;
+        }
         "captions" => {
             let action = match fields.get("action") {
                 None | Some(Value::Null) => "report",
@@ -4068,6 +4074,7 @@ list, show, plan, apply, status, save, duplicate, delete, import, export and pre
                         "action",
                         "store_path",
                         "station_name",
+                        "station_id",
                         "stream_url",
                         "start_epoch_secs",
                         "duration_secs",
@@ -4087,6 +4094,7 @@ list, show, plan, apply, status, save, duplicate, delete, import, export and pre
                         "store_path",
                         "stream_url",
                         "station_name",
+                        "station_id",
                         "output_dir",
                         "output_format",
                         "duration_secs",
@@ -4153,6 +4161,22 @@ list, show, plan, apply, status, save, duplicate, delete, import, export and pre
                     "radio_recorder",
                     ALLOWED_PODCAST_RADIO,
                 )?;
+            }
+        }
+        "radio_song_history" => {
+            let action = match fields.get("action") {
+                None | Some(Value::Null) => "status",
+                Some(v) => v
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or("The radio song history action must be text")?,
+            };
+            let allowed = crate::radio_song_history::allowed_fields_for_action(action)?;
+            for key in fields.keys() {
+                if !allowed.iter().any(|name| name == key) {
+                    return Err(format!("Unknown radio_song_history field {key:?}"));
+                }
             }
         }
         "per_app_audio" => {
@@ -8139,6 +8163,15 @@ Recovery settings: recording.recovery_prompt_enabled, recording.recovery_scan_di
 --radio-recorder record_station '{"station_id":"jazz-fm","duration_seconds":30,"output_format":"flac"}'
 --radio-recorder schedule_add '{"name":"Morning Jazz","station_id":"jazz-fm","start_utc":"2026-12-27T08:00:00Z","duration_seconds":1800,"recurrence":"daily"}'
 --radio-recorder schedule_run_due '{"now_utc":"2026-12-27T08:00:00Z"}'
+--radio-song-history status
+--radio-song-history record '{"station_id":"jazz-fm","title":"So What","artist":"Miles Davis","duration_seconds":325}'
+--radio-song-history list '{"limit":20}'
+--radio-song-history search '{"query":"jazz"}'
+--radio-song-history export '{"output":"history.json"}'
+--radio-song-history save_audio '{"entry_id":1,"audio_path":"recordings/jazz-fm/0001.flac"}'
+--radio-song-history prune '{"retention_seconds":604800}'
+--radio-song-history filter '{"query":"jazz","workers":4}'
+Song history settings: radio_song_history.retention_seconds, radio_song_history.keep_audio, radio_song_history.workers.
 --podcast-manager status
 --podcast-manager subscribe '{"feed_url":"https://feeds.example/show.xml"}'
 --podcast-manager download_episode '{"subscription_id":"show","episode_index":0,"output_format":"source"}'
@@ -8345,6 +8378,7 @@ pub fn operation_arguments(name: &str, args: &[String]) -> R<String> {
         "transport_srt"
             | "audio_bitcrusher"
             | "job_notifications"
+            | "save_locations"
             | "autopilot"
             | "transport_rist"
             | "render_queue"
@@ -8364,6 +8398,7 @@ pub fn operation_arguments(name: &str, args: &[String]) -> R<String> {
             | "desktop_audio_loopback"
             | "cd_rip"
             | "radio_recorder"
+            | "radio_song_history"
             | "radio_hub"
             | "audials_autotag"
             | "podcast_hub"
@@ -8379,6 +8414,7 @@ pub fn operation_arguments(name: &str, args: &[String]) -> R<String> {
             | "clip_color_match"
             | "library_export"
             | "media_version_grouping"
+            | "library_tag_naming"
             | "library_search"
             | "actor_director_tag_search"
             | "captions"
@@ -9109,6 +9145,9 @@ fn operation_defaults_inner(
     }
     if name == "ad_breaks" {
         crate::ad_breaks::validate_defaults(&values)?;
+    }
+    if name == "library_tag_naming" {
+        crate::library_tag_naming::validate_defaults(&values)?;
     }
     if name == "silence_splitting" && values.contains_key("overwrite") {
         return Err("Set overwrite for each export".into());
@@ -10025,6 +10064,11 @@ pub fn operation_cancellable(
                 cancel,
             )
         }
+        "library_tag_naming" => {
+            sync_memory_budget_settings()?;
+            let x = operation_input(name, input, false)?;
+            crate::library_tag_naming::operation(&x, Some(cancel))
+        }
         "teletext_subtitles" => {
             let x = operation_input(name, input, false)?;
             teletext_operation(&x, cancel)
@@ -10321,6 +10365,12 @@ pub(crate) fn operation_fields(name: &str, request: &Value, gui: bool) -> R<Valu
         crate::operation_contract::check(name, request, false)?;
         return Ok(request.clone());
     }
+    // The save locations are a patch too: a configure call only changes the
+    // locations it names, and a preview or status reads without writing.
+    if name == "save_locations" {
+        crate::operation_contract::check(name, request, false)?;
+        return Ok(request.clone());
+    }
     merged_operation_fields(name, request, gui, false)
 }
 
@@ -10523,6 +10573,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
             | "audio_track_splitter"
             | "music_video_rip"
             | "radio_recorder"
+            | "radio_song_history"
             | "radio_hub"
             | "audials_autotag"
             | "podcast_hub"
@@ -10536,6 +10587,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
             | "clip_color_match"
             | "library_export"
             | "media_version_grouping"
+            | "library_tag_naming"
             | "library_search"
             | "actor_director_tag_search"
             | "captions"
@@ -10707,6 +10759,22 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
     } else {
         None
     };
+    // The library naming rules read a different field set per action, so a
+    // saved default is dropped for the fields the action does not read.
+    let library_tag_naming_allowed = if name == "library_tag_naming" {
+        let action = explicit
+            .get("action")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|text| !text.is_empty())
+            .map(|text| text.to_ascii_lowercase())
+            .unwrap_or_else(|| "list".to_owned());
+        let allowed = crate::library_tag_naming::allowed_fields_for_action(&action)?;
+        fields.retain(|key, _| allowed.contains(&key.as_str()));
+        Some(allowed)
+    } else {
+        None
+    };
     // The library search reads a different field set per action, so a saved
     // default is dropped for the fields the action does not read.
     let library_search_allowed = if name == "library_search" {
@@ -10748,6 +10816,21 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
             .unwrap_or_else(|| "search".to_owned());
         let allowed = crate::actor_director_tag_search::allowed_fields_for_action(&action)?;
         fields.retain(|key, _| allowed.contains(&key.as_str()));
+        Some(allowed)
+    } else {
+        None
+    };
+    // The song history reads a different field set per action, so a saved
+    // default is dropped for the fields the action does not read.
+    let radio_song_history_allowed = if name == "radio_song_history" {
+        let action = explicit
+            .get("action")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|text| !text.is_empty())
+            .unwrap_or("status");
+        let allowed = crate::radio_song_history::allowed_fields_for_action(action)?;
+        fields.retain(|key, _| allowed.iter().any(|allowed_field| allowed_field == key));
         Some(allowed)
     } else {
         None
@@ -10974,6 +11057,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
                 | "generation_loss_detection"
                 | "beat_analysis"
                 | "radio_recorder"
+                | "radio_song_history"
                 | "podcast_manager"
                 | "bmp_sequence"
                 | "psd_sequence"
@@ -11045,6 +11129,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
                 | "cd_rip"
                 | "audials_autotag"
                 | "intro_credits_markers"
+                | "library_tag_naming"
         ) {
             let allowed_saved: &[&str] = match name {
                 "network_delivery" => &[
@@ -11053,6 +11138,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
                     "retry_backoff_ms",
                     "reserve_bytes",
                 ],
+                "library_tag_naming" => crate::library_tag_naming::SAVED_DEFAULT_FIELDS,
                 "memory_budget" => &["mode", "ceiling_bytes", "reserve_bytes"],
                 "ab_compare" => AB_COMPARE_SAVED_FIELDS,
                 "restore_presets" => &[
@@ -11144,6 +11230,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
         }
         if let Some(allowed) = action_allowed
             .or(library_export_allowed)
+            .or(library_tag_naming_allowed)
             .or(library_search_allowed)
         {
             saved_map.retain(|key, _| allowed.contains(&key.as_str()));
@@ -11336,6 +11423,9 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
         "watch_folder_auto_convert" => Some("watch_folder_auto_convert."),
         "iso_archive" => Some("iso_archive."),
         "radio_recorder" if !targets_radio_recorder_store(&explicit) => Some("radio."),
+        // The song history keeps its retention window and its audio-retention
+        // switch beside the operation that writes the history.
+        "radio_song_history" => Some("radio_song_history."),
         "podcast_manager" => Some("podcast."),
         "premiere_ingest" => Some("premiere_ingest."),
         "nested_sequences" => Some("nested_sequences."),
@@ -11515,6 +11605,11 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
             }
             if let Some(allowed) = &library_playlists_allowed {
                 if !allowed.contains(&field) {
+                    continue;
+                }
+            }
+            if let Some(allowed) = &radio_song_history_allowed {
+                if !allowed.iter().any(|allowed_field| allowed_field.as_str() == field) {
                     continue;
                 }
             }
@@ -12245,6 +12340,11 @@ fn run_operation_inner(
     if name == "job_notifications" {
         return notification_operation(&x);
     }
+    // The save locations are settings and previews only: no media policy,
+    // no media work, and no worker pool is consulted for them.
+    if name == "save_locations" {
+        return save_locations_operation(&x);
+    }
     sync_memory_budget_settings()?;
     let result = match name {
         "dvd_nav" => dvd_nav::operation(&x),
@@ -12315,6 +12415,7 @@ fn run_operation_inner(
         "autopilot" => autopilot::operation(&x),
         "library_catalog" => library_catalog::operation(&x, &library_catalog_config()),
         "media_version_grouping" => crate::media_version_grouping::operation(&x, None),
+        "library_tag_naming" => crate::library_tag_naming::operation(&x, None),
         "library_search" => crate::library_search::operation(&x, &library_catalog_config()),
         "actor_director_tag_search" => {
             crate::actor_director_tag_search::operation(&x, &library_catalog_config())
@@ -12502,6 +12603,10 @@ fn run_operation_inner(
             } else {
                 radio_podcast::radio_operation(&x)
             }
+        }
+        "radio_song_history" => {
+            sync_memory_budget_settings()?;
+            crate::radio_song_history::operation(&x)
         }
         "radio_hub" => crate::media_hub::radio_operation(&x),
         "audials_autotag" => {
@@ -13556,6 +13661,82 @@ fn notification_operation(input: &Value) -> R<Value> {
     };
     report["operation"] = json!("job_notifications");
     report["action"] = action;
+    Ok(report)
+}
+
+/// The `save_locations` operation: report the configured audio and video
+/// save locations, change them at runtime, or preview the destination a
+/// completed conversion output would receive. Nothing here touches media.
+fn save_locations_operation(input: &Value) -> R<Value> {
+    use crate::save_locations::{SaveLocations, OPERATION};
+    use crate::settings_registry::SettingValue;
+    let mut fields = input
+        .as_object()
+        .ok_or("Expected save location fields")?
+        .clone();
+    let action = fields
+        .remove("action")
+        .unwrap_or_else(|| json!("status"));
+    let action = action
+        .as_str()
+        .ok_or("The save locations action must be text")?;
+    // Each action's field list is closed, so a misspelled field is refused
+    // here instead of silently changing a different part of the request.
+    let allowed = crate::save_locations::allowed_fields_for_action(action)?;
+    for key in fields.keys() {
+        if !allowed.contains(&key.as_str()) {
+            return Err(format!(
+                "Unknown save_locations field {key:?} for action {action:?}"
+            ));
+        }
+    }
+    let mut report = match action {
+        "configure" => {
+            let audio = match fields.remove("audio_dir") {
+                Some(value) => Some(crate::save_locations::validate_directory(
+                    "audio_dir",
+                    &value,
+                )?),
+                None => None,
+            };
+            let video = match fields.remove("video_dir") {
+                Some(value) => Some(crate::save_locations::validate_directory(
+                    "video_dir",
+                    &value,
+                )?),
+                None => None,
+            };
+            let dir = crate::queue::home();
+            let _lock = lock_studio_settings()?;
+            let mut settings = runtime_settings()?;
+            for (key, value) in [
+                (crate::save_locations::AUDIO_DIR_KEY, audio),
+                (crate::save_locations::VIDEO_DIR_KEY, video),
+            ] {
+                let Some(value) = value else {
+                    // A configure patch only changes the locations it names.
+                    continue;
+                };
+                let kind = settings
+                    .descriptor(key)
+                    .ok_or("Unknown save location setting")?
+                    .kind;
+                let value =
+                    SettingValue::from_json(&Value::String(value), kind).map_err(|e| e.to_string())?;
+                settings.set_user(key, value).map_err(|e| e.to_string())?;
+            }
+            save_studio_settings_unlocked(&settings, &dir)?;
+            crate::save_locations::status(&SaveLocations::from_settings(&settings)?)
+        }
+        "preview" => crate::save_locations::preview(&Value::Object(fields))?,
+        "status" => {
+            let config = SaveLocations::load()?;
+            crate::save_locations::status(&config)
+        }
+        _ => unreachable!("the action was validated above"),
+    };
+    report["operation"] = json!(OPERATION);
+    report["action"] = json!(action);
     Ok(report)
 }
 

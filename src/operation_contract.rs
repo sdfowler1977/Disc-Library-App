@@ -206,6 +206,21 @@ fn properties_generation_loss_detection(_name: &str, props: &mut Value) {
 }
 
 #[inline(never)]
+fn properties_save_locations(_name: &str, props: &mut Value) {
+            props["action"] = json!({"type":"string","enum":["status","configure","preview"]});
+            props["action"]["description"] = json!("Report the configured locations, change them, or preview a destination");
+            // An empty location clears the setting and keeps the existing
+            // output location as the default, so empty text is valid here.
+            props["audio_dir"] = json!({"type":"string","minLength":0,"description":"Separate save location for audio-only conversion outputs (empty uses the existing output location)"});
+            props["video_dir"] = json!({"type":"string","minLength":0,"description":"Separate save location for video conversion outputs (empty uses the existing output location)"});
+            props["name"] = json!({"type":"string","minLength":1,"description":"Output file name to preview, with or without an extension"});
+            props["format"] = json!({"type":"string","minLength":1,"description":"Target format that fixes the output extension, for example flac or mp4"});
+            props["kind"] = json!({"type":"string","enum":["audio","video"],"description":"Declared output kind, checked against the classified kind"});
+            props["output"] = json!({"type":"string","minLength":1,"description":"Explicit per-job output override that wins over both locations"});
+            props["output_dir"] = json!({"type":"string","minLength":0,"description":"Existing output location the flow would use when no location is configured"});
+}
+
+#[inline(never)]
 fn properties_webp_sequence(_name: &str, props: &mut Value) {
     props["prefix"]["description"] = json!("Filename prefix without a path, drive or stream");
     props["quality"] = json!({"type":"integer","minimum":0,"maximum":100});
@@ -1153,6 +1168,7 @@ static OPERATION_PROPERTY_PATCHERS: &[(&str, fn(&str, &mut Value))] = &[
     ),
     ("keyframe_restoration", properties_keyframe_restoration),
     ("combing_detection", properties_combing_detection),
+    ("save_locations", properties_save_locations),
     ("watch_state", properties_watch_state),
     ("lip_sync_correction", properties_lip_sync_correction),
     (

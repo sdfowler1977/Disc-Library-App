@@ -317,6 +317,14 @@ pub struct BatchConvertReport {
     pub outputs: Vec<PathBuf>,
     pub errors: Vec<String>,
     pub parallel_files: usize,
+    /// The audio and video save locations in force during the run, `null`
+    /// when the operator has not configured that location.
+    pub audio_directory: Option<String>,
+    pub video_directory: Option<String>,
+    /// The save-location routing of every completed output, in batch order:
+    /// the requested path, the destination it received, the output kind,
+    /// the rule that decided it, and whether a collision forced a free name.
+    pub routes: Vec<serde_json::Value>,
 }
 
 /// Returns true if a file extension is recognized as a convertible video or audio input.
@@ -413,6 +421,59 @@ pub fn convert_batch(
     }
 
     let mut report = BatchConvertReport::default();
+    // Route every planned output through the configured save locations: an
+    // audio-only output goes to the audio save location and a video output
+    // to the video save location. When neither location is configured the
+    // destination folder stays the default, and a routed destination that
+    // already exists is never silently replaced.
+    let save_locations = crate::save_locations::SaveLocations::load()?;
+    report.audio_directory = save_locations
+        .audio_dir
+        .as_ref()
+        .map(|dir| dir.display().to_string());
+    report.video_directory = save_locations
+        .video_dir
+        .as_ref()
+        .map(|dir| dir.display().to_string());
+    let mut reservations: Vec<PathBuf> = Vec::new();
+    let mut planned_routes: Vec<serde_json::Value> = Vec::with_capacity(total);
+    for out in planned_outputs.iter_mut() {
+        let requested = out.clone();
+        let plan = crate::save_locations::route(out, false, &save_locations)?;
+        let destination = match plan.rule {
+            crate::save_locations::DestinationRule::AudioSaveLocation
+            | crate::save_locations::DestinationRule::VideoSaveLocation => {
+                // Two outputs of one batch can route onto the same name;
+                // keep every routed destination unique before any file is
+                // written, without replacing anything that already exists.
+                crate::save_locations::reserve_in_use(&plan.destination, &mut reservations)
+            }
+            _ => plan.destination.clone(),
+        };
+        let renamed = destination.file_name() != requested.file_name();
+        let explanation = if destination != plan.destination {
+            format!(
+                "{} collides with another output in this batch in the {} save location, so the output is saved as {} instead of being silently overwritten",
+                requested
+                    .file_name()
+                    .unwrap_or_default()
+                    .to_string_lossy(),
+                plan.kind.label(),
+                destination.display()
+            )
+        } else {
+            plan.explanation
+        };
+        planned_routes.push(serde_json::json!({
+            "requested": requested.display().to_string(),
+            "destination": destination.display().to_string(),
+            "kind": plan.kind.label(),
+            "rule": plan.rule.label(),
+            "renamed": renamed,
+            "explanation": explanation,
+        }));
+        *out = destination;
+    }
     let mut requests = Vec::with_capacity(total);
     let mut destinations = std::collections::BTreeSet::new();
     let mut independent = !template.split_chapters && !same_dir;
@@ -510,6 +571,7 @@ pub fn convert_batch(
                 Ok(()) => {
                     report.converted += 1;
                     report.outputs.push(group[index].output.clone());
+                    report.routes.push(planned_routes[start + index].clone());
                 }
                 Err(err) => {
                     report.failed += 1;

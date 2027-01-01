@@ -791,6 +791,165 @@ fn format_radio_recorder_lines(response: &OperationValue) -> Vec<String> {
     lines
 }
 
+fn format_radio_song_history_lines(response: &OperationValue) -> Vec<String> {
+    let mut lines = Vec::new();
+    let action = response["action"].as_str().unwrap_or("status");
+    match action {
+        "status" => {
+            let entries = response["entries"].as_u64().unwrap_or(0);
+            let stations = response["stations"].as_u64().unwrap_or(0);
+            let files = response["retained_audio_files"].as_u64().unwrap_or(0);
+            let bytes = response["retained_audio_bytes"].as_u64().unwrap_or(0);
+            let retention = response["retention_seconds"].as_u64().unwrap_or(0);
+            let keep = response["keep_audio"].as_bool().unwrap_or(false);
+            let window = if retention == 0 {
+                "every entry".to_owned()
+            } else {
+                format!("{retention}s")
+            };
+            push_wrapped(
+                &mut lines,
+                format!(
+                    "Radio song history  ·  Songs: {entries}  ·  Stations: {stations}  ·  Keep: {window}  ·  Keep audio: {keep}"
+                ),
+            );
+            if files > 0 {
+                push_wrapped(
+                    &mut lines,
+                    format!("Retained audio: {files} file(s), {}", format_byte_count(bytes)),
+                );
+            }
+        }
+        "record" => {
+            let entry = &response["entry"];
+            let title = entry["title"].as_str().unwrap_or("Song");
+            let artist = entry["artist"].as_str().unwrap_or("");
+            let station = entry["station_name"].as_str().unwrap_or("");
+            let stamp = entry["recorded_utc"].as_str().unwrap_or("");
+            let byline = if artist.is_empty() {
+                title.to_owned()
+            } else {
+                format!("{artist}: {title}")
+            };
+            push_wrapped(
+                &mut lines,
+                format!("Recorded song {byline}  ·  {station}  ·  {stamp}"),
+            );
+        }
+        "list" | "search" | "filter" => {
+            let total = response["total"].as_u64().unwrap_or(0);
+            let returned = response["returned"].as_u64().unwrap_or(0);
+            let offset = response["offset"].as_u64().unwrap_or(0);
+            push_wrapped(
+                &mut lines,
+                format!("Radio songs: {returned} of {total} shown (from {offset})"),
+            );
+            if let Some(arr) = response["entries"].as_array() {
+                for e in arr {
+                    let st = e["station_name"].as_str().unwrap_or("");
+                    let title = e["title"].as_str().unwrap_or("Song");
+                    let artist = e["artist"].as_str().unwrap_or("");
+                    let started = e["started_epoch_secs"].as_u64().unwrap_or(0);
+                    let stamp = crate::radio_podcast::format_rfc3339_utc(started as i64);
+                    let byline = if artist.is_empty() {
+                        title.to_owned()
+                    } else {
+                        format!("{artist}: {title}")
+                    };
+                    let mut tags = Vec::new();
+                    if e["wishlist_matched"].as_bool().unwrap_or(false) {
+                        tags.push("wishlist");
+                    }
+                    if e["audio_saved"].as_bool().unwrap_or(false) {
+                        tags.push("audio");
+                    }
+                    let tag = if tags.is_empty() {
+                        String::new()
+                    } else {
+                        format!("  ·  {}", tags.join(", "))
+                    };
+                    push_wrapped(
+                        &mut lines,
+                        format!("{stamp}  ·  {st}: {byline}{tag}"),
+                    );
+                }
+            }
+        }
+        "export" => {
+            let output = response["output"].as_str().unwrap_or("");
+            let count = response["count"].as_u64().unwrap_or(0);
+            let bytes = response["bytes"].as_u64().unwrap_or(0);
+            push_wrapped(
+                &mut lines,
+                format!("Exported {count} song(s), {} to {output}", format_byte_count(bytes)),
+            );
+        }
+        "save_audio" => {
+            let entry = &response["entry"];
+            let title = entry["title"].as_str().unwrap_or("Song");
+            let bytes = response["audio_bytes"].as_u64().unwrap_or(0);
+            let moved = response["moved"].as_bool().unwrap_or(false);
+            let replaced = response["replaced"].as_bool().unwrap_or(false);
+            let mut notes = Vec::new();
+            if moved {
+                notes.push("moved");
+            }
+            if replaced {
+                notes.push("replaced");
+            }
+            let note = if notes.is_empty() {
+                String::new()
+            } else {
+                format!("  ·  {}", notes.join(", "))
+            };
+            push_wrapped(
+                &mut lines,
+                format!("Saved audio for {title}: {}{note}", format_byte_count(bytes)),
+            );
+        }
+        "prune" => {
+            let pruned = response["pruned"].as_u64().unwrap_or(0);
+            let entries = response["entries"].as_u64().unwrap_or(0);
+            let note = response["note"].as_str().unwrap_or("");
+            push_wrapped(
+                &mut lines,
+                format!("Pruned {pruned} song(s)  ·  Entries left: {entries}"),
+            );
+            if !note.is_empty() {
+                push_wrapped(&mut lines, note.to_owned());
+            }
+        }
+        "remove" => {
+            let entry = &response["entry"];
+            let title = entry["title"].as_str().unwrap_or("Song");
+            let audio = response["removed_audio"].as_bool().unwrap_or(false);
+            let tag = if audio { "  ·  audio removed" } else { "" };
+            push_wrapped(&mut lines, format!("Removed song: {title}{tag}"));
+        }
+        "clear" => {
+            let removed = response["removed"].as_u64().unwrap_or(0);
+            let bytes = response["removed_audio_bytes"].as_u64().unwrap_or(0);
+            push_wrapped(
+                &mut lines,
+                format!(
+                    "Removed {removed} song(s) and {} of audio",
+                    format_byte_count(bytes)
+                ),
+            );
+        }
+        other => {
+            push_wrapped(&mut lines, format!("Radio song history action completed: {other}"));
+        }
+    }
+    if let Some(retained) = response["retained"].as_u64().filter(|count| *count > 0) {
+        push_wrapped(
+            &mut lines,
+            format!("Kept {retained} song(s) because their audio could not be deleted."),
+        );
+    }
+    lines
+}
+
 fn format_podcast_manager_lines(response: &OperationValue) -> Vec<String> {
     let mut lines = Vec::new();
     let action = response["action"].as_str().unwrap_or("status");
@@ -12640,6 +12799,48 @@ fn format_remote_lines(report: &OperationValue) -> Vec<String> {
     }
     lines
 }
+fn format_save_locations_lines(resp: &OperationValue) -> Vec<String> {
+    let mut lines = Vec::new();
+    if resp["action"].as_str() == Some("preview") {
+        let destination = resp["destination"].as_str().unwrap_or_default();
+        push_wrapped(&mut lines, format!("Destination: {destination}"));
+        let kind = resp["kind"].as_str().unwrap_or_default();
+        let rule = match resp["rule"].as_str().unwrap_or_default() {
+            "explicit_output" => "explicit per-job output override preserved",
+            "audio_save_location" => "audio save location",
+            "video_save_location" => "video save location",
+            "default_output_location" => "existing output location (default)",
+            other => other,
+        };
+        push_wrapped(&mut lines, format!("{kind} output routed by the {rule}"));
+        if resp["renamed"].as_bool().unwrap_or(false) {
+            push_wrapped(
+                &mut lines,
+                "That name was already taken, so a free unique name was chosen instead of replacing the existing file.".to_owned(),
+            );
+        }
+        if let Some(explanation) = resp["explanation"].as_str() {
+            push_wrapped(&mut lines, explanation.to_owned());
+        }
+        return lines;
+    }
+    for (label, key) in [
+        ("Audio outputs", "audio_directory"),
+        ("Video outputs", "video_directory"),
+    ] {
+        match resp[key].as_str() {
+            Some(dir) => push_wrapped(&mut lines, format!("{label}: {dir}")),
+            None => push_wrapped(&mut lines, format!("{label}: the existing output location")),
+        }
+    }
+    if let Some(default) = resp["default_output_location"].as_str() {
+        push_wrapped(&mut lines, default.to_owned());
+    }
+    if let Some(explanation) = resp["explanation"].as_str() {
+        push_wrapped(&mut lines, explanation.to_owned());
+    }
+    lines
+}
 /// Render the native review queue of saved-media verifications: the record
 /// list for `list`, and the per-check results with issues and suggested fixes
 /// for `verify`, `reverify` and `review`. Verification only reads the media;
@@ -12831,6 +13032,9 @@ fn operation_result_lines(
                 "Check the preview for missed text. Use solid masks for sensitive content.".into(),
             );
             return Some((lines, "Redaction"));
+        }
+        if kind == "save_locations" {
+            return Some((format_save_locations_lines(resp), "Page"));
         }
         if kind == "silence_splitting" {
             let mut lines = vec![format!(
@@ -13721,6 +13925,12 @@ fn operation_result_lines(
                 return Some((lines, "Details"));
             }
         }
+        if kind == "radio_song_history" {
+            let lines = format_radio_song_history_lines(resp);
+            if !lines.is_empty() {
+                return Some((lines, "Details"));
+            }
+        }
         if kind == "podcast_manager" {
             let lines = format_podcast_manager_lines(resp);
             if !lines.is_empty() {
@@ -14402,6 +14612,62 @@ fn operation_result_lines(
             }
             return Some((lines, "Library"));
         }
+        if kind == "library_tag_naming" {
+            let count = |key: &str| resp[key].as_u64().unwrap_or(0);
+            let mut lines = vec![match resp["action"].as_str()? {
+                "list" => format!("{} naming rules", count("count")),
+                "presets" => format!("{} saved presets", count("count")),
+                "preview" => format!(
+                    "{} files · {} to rename · {} skipped · {} unchanged",
+                    count("files"),
+                    count("renamed"),
+                    count("skipped"),
+                    count("unchanged")
+                ),
+                "apply" => format!(
+                    "{} renamed · {} skipped · {} failed",
+                    count("renamed"),
+                    count("skipped"),
+                    count("failed")
+                ),
+                _ => "Library naming rules".to_owned(),
+            }];
+            if let Some(root) = resp["root"].as_str().filter(|path| !path.is_empty()) {
+                push_wrapped(&mut lines, root.to_owned());
+            }
+            if let Some(workers) = resp["workers_used"].as_u64() {
+                push_wrapped(&mut lines, format!("{workers} workers"));
+            }
+            for rule in resp["rules"].as_array().into_iter().flatten() {
+                let text = |key: &str| rule[key].as_str().unwrap_or_default();
+                push_wrapped(&mut lines, format!("{} · {} · {}", text("id"), text("scope"), text("name")));
+                push_wrapped(&mut lines, text("description"));
+                push_wrapped(&mut lines, format!("File · {}", text("template")));
+                if let Some(folder) = rule["folder_template"].as_str() {
+                    push_wrapped(&mut lines, format!("Folder · {folder}"));
+                }
+            }
+            for plan in resp["plans"].as_array().into_iter().flatten() {
+                let mut description = format!(
+                    "{} · {}",
+                    plan["rule"].as_str().unwrap_or(""),
+                    plan["state"].as_str().unwrap_or("")
+                );
+                if let Some(note) = plan["note"].as_str().filter(|note| !note.is_empty()) {
+                    description.push_str(&format!(" · {note}"));
+                }
+                push_wrapped(&mut lines, description);
+                if let Some(destination) = plan["destination"].as_str() {
+                    push_wrapped(&mut lines, destination.to_owned());
+                }
+            }
+            for preset in resp["presets"].as_array().into_iter().flatten() {
+                if let Some(name) = preset["name"].as_str() {
+                    push_wrapped(&mut lines, format!("Preset · {name}"));
+                }
+            }
+            return Some((lines, "Naming"));
+        }
         if kind == "timecode_slate" {
             let lines = format_timecode_slate_lines(resp);
             if !lines.is_empty() {
@@ -14484,6 +14750,7 @@ fn operation_result_lines(
                 | "crash_safe_recover"
                 | "recording_recovery_prompt"
                 | "radio_recorder"
+                | "radio_song_history"
                 | "podcast_manager"
                 | "studio_status"
                 | "hw_encoder_tuning"
@@ -15071,6 +15338,21 @@ fn format_audio_operation_lines(kind: &str, resp: &OperationValue) -> Vec<String
     lines
 }
 
+/// The fields the naming operation carries. They hold their own choices, so
+/// nothing another operation typed may stand in for them.
+const NAMING_FIELDS: [&str; 10] = [
+    "root",
+    "rules",
+    "folders",
+    "collision",
+    "case",
+    "separator",
+    "recursive",
+    "template",
+    "folder_template",
+    "preset",
+];
+
 fn operation_names() -> Vec<&'static str> {
     let controls = operation_widget()["controls"]
         .as_object()
@@ -15525,6 +15807,13 @@ impl OperationPanel {
             });
             return fields;
         }
+        if self.kind == "save_locations" {
+            fields.retain(|spec| match spec.split(':').next().unwrap_or_default() {
+                "audio_dir" | "video_dir" => self.action == "configure",
+                _ => self.action == "preview",
+            });
+            return fields;
+        }
         if self.kind == "playback_loops" {
             fields.retain(|field| match *field {
                 "source:path" => true,
@@ -15688,6 +15977,13 @@ impl OperationPanel {
                 crate::actor_director_tag_search::allowed_fields_for_action(self.action)
             {
                 fields.retain(|spec| allowed.contains(&spec.split(':').next().unwrap_or_default()));
+            }
+        } else if self.kind == "radio_song_history" {
+            if let Ok(allowed) = crate::radio_song_history::allowed_fields_for_action(self.action) {
+                fields.retain(|spec| {
+                    let key = spec.split(':').next().unwrap_or_default();
+                    allowed.iter().any(|field| field == key)
+                });
             }
         } else if self.kind == "library_catalog" {
             fields.retain(|field| {
@@ -16747,6 +17043,16 @@ impl OperationPanel {
                 });
             }
         }
+        if self.kind == "library_tag_naming" {
+            // Every naming action carries its own field set, so the panel
+            // shows and sends exactly the fields the action honours.
+            if let Ok(allowed) = crate::library_tag_naming::allowed_fields_for_action(self.action) {
+                fields.retain(|spec| {
+                    let key = spec.split(':').next().unwrap_or("");
+                    allowed.contains(&key)
+                });
+            }
+        }
         if self.kind == "iso_archive" {
             // Every archive action carries its own field set, so the panel
             // shows and sends exactly the fields the action honours.
@@ -17044,6 +17350,7 @@ impl OperationPanel {
                 | "cd_rip"
                 | "recording_recovery_prompt"
                 | "radio_recorder"
+                | "radio_song_history"
                 | "podcast_manager"
                 | "radio_hub"
                 | "video_capture_device"
@@ -17061,6 +17368,7 @@ impl OperationPanel {
                 | "clip_color_match"
                 | "library_export"
                 | "media_version_grouping"
+                | "library_tag_naming"
                 | "captions"
                 | "timecode_slate"
                 | "animated_gif"
@@ -17099,6 +17407,7 @@ impl OperationPanel {
                 | "hdr_metadata"
                 | "generation_loss_detection"
                 | "job_notifications"
+                | "save_locations"
                 | "target_quality_encoding"
                 | "post_save_verification"
         ) || self.kind == "legacy_intake"
@@ -17300,6 +17609,18 @@ impl OperationPanel {
                 }
                 (_, _, raw) => raw,
             };
+            // Configure always names both locations so an emptied field
+            // clears its saved directory instead of being skipped as blank.
+            if self.kind == "save_locations"
+                && self.action == "configure"
+                && matches!(key, "audio_dir" | "video_dir")
+            {
+                values.insert(
+                    key.to_owned(),
+                    OperationValue::String(raw.trim().to_owned()),
+                );
+                continue;
+            }
             if raw.is_empty() {
                 if self.kind == "audio_fingerprint"
                     && key == "audio_track"
@@ -19837,6 +20158,20 @@ impl App {
                 self.operation.workers.clear();
                 self.operation.library_defaults = OperationValue::Null;
             }
+            if self.operation.kind == "library_tag_naming" && selected != "library_tag_naming" {
+                // A naming field must never become the next operation's value.
+                for field in NAMING_FIELDS {
+                    self.operation.fields.remove(field);
+                }
+            }
+            if selected == "library_tag_naming" {
+                // The naming fields carry their own choices, and the naming
+                // work takes every core unless a worker count is asked for.
+                for field in NAMING_FIELDS {
+                    self.operation.fields.remove(field);
+                }
+                self.operation.workers.clear();
+            }
             if self.operation.kind == "output_projector" && selected != "output_projector" {
                 // A projector source names a live target, not a path, and
                 // must not reach another operation's source field.
@@ -19879,6 +20214,7 @@ impl App {
                 || value == "audio_ducking"
                 || value == "cd_rip"
                 || value == "radio_recorder"
+                || value == "radio_song_history"
                 || value == "podcast_manager"
                 || value == "radio_hub"
                 || value == "audials_autotag"
@@ -19895,6 +20231,7 @@ impl App {
                 || value == "jpeg2000"
                 || value == "audio_fingerprint"
                 || value == "sdi_input"
+                || value == "save_locations"
             {
                 "status"
             } else if value == "library_search" || value == "actor_director_tag_search" {
@@ -19905,6 +20242,8 @@ impl App {
                 "inspect"
             } else if matches!(value, "library_export" | "media_version_grouping") {
                 "scan"
+            } else if value == "library_tag_naming" {
+                "list"
             } else if value == "spectral_audio_editor" {
                 "analyze"
             } else if value == "recording_recovery_prompt" {
@@ -20128,6 +20467,22 @@ impl App {
                     self.operation
                         .fields
                         .insert("root".into(), root.display().to_string());
+                }
+            }
+            if value == "save_locations" {
+                // Show the stored directories so a configure run edits what
+                // is actually saved instead of starting from blanks.
+                if let Ok(config) = crate::save_locations::SaveLocations::load() {
+                    if let Some(audio) = &config.audio_dir {
+                        self.operation
+                            .fields
+                            .insert("audio_dir".into(), audio.display().to_string());
+                    }
+                    if let Some(video) = &config.video_dir {
+                        self.operation
+                            .fields
+                            .insert("video_dir".into(), video.display().to_string());
+                    }
                 }
             }
             if value == "generation_loss_detection" {
@@ -21563,6 +21918,13 @@ impl App {
                 if (self.operation.action == "embed_art") != (value == "embed_art") {
                     self.operation.output.clear();
                 }
+                if self.operation.action != value {
+                    self.operation.result.clear();
+                    self.operation.last_response = None;
+                }
+            }
+            if self.operation.kind == "library_tag_naming" {
+                crate::library_tag_naming::allowed_fields_for_action(value)?;
                 if self.operation.action != value {
                     self.operation.result.clear();
                     self.operation.last_response = None;
@@ -25069,11 +25431,24 @@ impl App {
             ("library_export", "extract_art") => "Choose a folder or a media file. Leave output blank to save artwork beside each source.",
             ("library_export", "read") => "Choose a metadata file or a folder of NFO documents.",
             ("library_export", _) => "Choose a library folder or a single media file. Select a kind to narrow the scan.",
+            ("library_tag_naming", "list") => "List rule IDs, scopes and templates. Enter IDs separated by commas in Rules.",
+            ("library_tag_naming", "configure") => "Choose the rules and the handling of folders, collisions and case. The saved set is the one the next request uses.",
+            ("library_tag_naming", "preview") => "Show what the rules would name. Nothing moves until Apply runs.",
+            ("library_tag_naming", "apply") => "Rename the files the rules name. A name that already exists is never overwritten.",
+            ("library_tag_naming", "presets") => "Show the saved rule sets.",
+            ("library_tag_naming", "save_preset") => "Save the rule set under a name. Leave the name blank to refuse.",
+            ("library_tag_naming", "load_preset") => "Make a saved rule set the one the next request uses.",
+            ("library_tag_naming", "delete_preset") => "Take a saved rule set away.",
+            ("library_tag_naming", "reset") => "Clear the saved rule set. The library keeps the layout it already has.",
             ("photo_slideshow", _) => "Choose a folder or add photos in order. Fill crops the edges. Fit keeps the whole photo.",
             ("sdi_input", "probe") | ("sdi_input", "status") => "Inspect broadcast SDI hardware endpoints, active format, key/fill matte mode, embedded audio channels, and SMPTE timecode.",
             ("sdi_input", "configure") => "Configure SDI fill/key devices, format, key/fill matte mode, embedded audio channels, and timecode defaults.",
             ("sdi_input", "capture_frame") | ("sdi_input", "record") => "Capture or record SDI fill+key video with SMPTE timecode and embedded audio channels over an optional backdrop.",
             ("sdi_input", _) => "Manage broadcast SDI input, key/fill compositing, recorded fixtures, and Studio scene sources.",
+            ("save_locations", "status") => "Review where audio-only and video conversion outputs are saved. Empty locations keep the existing output location as the default.",
+            ("save_locations", "configure") => "Set a separate folder for audio-only or video outputs. An emptied field clears that location and restores the existing default.",
+            ("save_locations", "preview") => "Preview the destination a conversion output would receive, including collision renaming and explicit per-job overrides.",
+            ("save_locations", _) => "Choose Status to review the saved locations, Configure to change them, or Preview to test a destination.",
             _ => operation_widget()["controls"][self.operation.kind]["description"]
                 .as_str()
                 .unwrap_or("Choose an operation. Run it now or add a step for the next render or recording."),
@@ -25268,6 +25643,15 @@ impl App {
                 ("actor_director_tag_search", "sources") => "Sources",
                 ("actor_director_tag_search", "index") => "Index",
                 ("actor_director_tag_search", "reindex") => "Reindex",
+                ("library_tag_naming", "list") => "Rules",
+                ("library_tag_naming", "configure") => "Configure",
+                ("library_tag_naming", "preview") => "Preview",
+                ("library_tag_naming", "apply") => "Apply",
+                ("library_tag_naming", "presets") => "Presets",
+                ("library_tag_naming", "save_preset") => "Save preset",
+                ("library_tag_naming", "load_preset") => "Load preset",
+                ("library_tag_naming", "delete_preset") => "Delete preset",
+                ("library_tag_naming", "reset") => "Reset",
                 ("color_scopes", "measure") => "Measure",
                 ("color_scopes", "grade") => "Grade",
                 ("color_scopes", "export_lut") => "Export LUT",
@@ -25378,6 +25762,15 @@ impl App {
                 ("radio_recorder", "wishlist_add") => "Add wish",
                 ("radio_recorder", "wishlist_remove") => "Del wish",
                 ("radio_recorder", "history") => "History",
+                ("radio_song_history", "record") => "Record song",
+                ("radio_song_history", "list") => "List",
+                ("radio_song_history", "search") => "Search",
+                ("radio_song_history", "filter") => "Filter",
+                ("radio_song_history", "export") => "Export",
+                ("radio_song_history", "save_audio") => "Save audio",
+                ("radio_song_history", "prune") => "Prune",
+                ("radio_song_history", "remove") => "Remove",
+                ("radio_song_history", "clear") => "Clear",
                 ("podcast_manager", "list_subscriptions") => "Feeds",
                 ("podcast_manager", "subscribe") => "Subscribe",
                 ("podcast_manager", "unsubscribe") => "Unsub",
@@ -25543,6 +25936,8 @@ impl App {
                     WHITE,
                 );
                 308
+            } else if self.operation.kind == "radio_song_history" {
+                216 + action_rows * action_row_step + 46
             } else if action_rows > 1 {
                 216 + action_rows * action_row_step + if compact_actions { 8 } else { 12 }
             } else {
@@ -26067,6 +26462,11 @@ impl App {
                         ("conversion_profiles", "csv_delimiter") => "CSV delimiter".into(),
                         ("live_private_data_redaction", "style") => "Mask style".into(),
                         ("video_stabilizer", "estimator") => "Motion estimator".into(),
+                        ("save_locations", "audio_dir") => "Audio save location".into(),
+                        ("save_locations", "video_dir") => "Video save location".into(),
+                        ("save_locations", "output_dir") => "Output folder".into(),
+                        ("save_locations", "name") => "Item name".into(),
+                        ("save_locations", "kind") => "Output kind".into(),
                         _ => key.replace('_', " "),
                     }
                 };
@@ -27115,6 +27515,41 @@ impl App {
                         _ => "ID",
                     }
                     .to_owned()
+                } else if self.operation.kind == "radio_song_history" {
+                    match key {
+                        "title" => "Song title",
+                        "artist" => "Artist",
+                        "album" => "Album",
+                        "genre" => "Genre",
+                        "station_name" => "Station",
+                        "station_id" => "Station ID",
+                        "url" => "Stream URL",
+                        "source" => "Source",
+                        "wishlist_matched" => "Wishlist match",
+                        "entry_id" => "Song ID",
+                        "query" => "Search text",
+                        "output" => "Export file",
+                        "overwrite" => "Overwrite an existing file",
+                        "audio_path" => "Audio file",
+                        "started_epoch_secs" => "Started (epoch seconds)",
+                        "ended_epoch_secs" => "Ended (epoch seconds)",
+                        "duration_seconds" => "Length (seconds)",
+                        "from_epoch_secs" => "From (epoch seconds)",
+                        "to_epoch_secs" => "To (epoch seconds)",
+                        "now_epoch_secs" => "Now (epoch seconds)",
+                        "retention_seconds" => "Retention (seconds, 0 = keep all)",
+                        "keep_audio" => "Keep the audio",
+                        "has_audio" => "Only songs with audio",
+                        "audio_saved" => "Only songs with saved audio",
+                        "remove_audio" => "Remove the audio too",
+                        "move" => "Move the file into the history",
+                        "replace" => "Replace saved audio or link",
+                        "offset" => "Start at",
+                        "limit" => "Maximum songs",
+                        "workers" => "Workers (0 = automatic)",
+                        _ => key,
+                    }
+                    .replace('_', " ")
                 } else if self.operation.kind == "dpx_sequence_export" {
                     match key {
                         "mastering_primaries" => "Mastering RGB primaries (x,y)",
@@ -27212,6 +27647,7 @@ impl App {
                     | "audio_bitcrusher"
                     | "generation_loss_detection"
                     | "audio_stereo_widening"
+                    | "radio_song_history"
             );
             if numbered {
                 c.txt(
@@ -28411,7 +28847,7 @@ impl App {
                         .min(lines.len().saturating_sub(1) / per_page);
                     if lines.len() > per_page {
                         let button_width = if self.operation.kind == "dpx_sequence_export" { 110 } else { 70 };
-                        let numbered = self.operation.kind == "audio_vibrato";
+                        let numbered = matches!(self.operation.kind, "audio_vibrato" | "library_tag_naming");
                         if numbered {
                             c.txt(x + width - 307, result_y + 9, 125,
                                 &format!("Page {} of {}", page + 1, lines.len().div_ceil(per_page)),
@@ -28537,6 +28973,7 @@ impl App {
                                     | "audio_route"
                                     | "speech_boost"
                                     | "live_voice_chain"
+                                    | "save_locations"
                                     | "playback_loops"
                             )
                         {
@@ -29684,6 +30121,52 @@ fn format_memory_budget_lines(
 
 #[cfg(test)]
 mod operation_tests {
+    #[test]
+    fn library_tag_naming_catalog_pages_and_rule_input() {
+        let _lock = crate::overrides::test_env_lock();
+        let _data = crate::overrides::TestDataDir::new("naming-panel");
+        let mut app = App::new(start(true));
+        let mut canvas = Canvas::new(1440, 900);
+        app.action("operations_page").unwrap();
+        app.action("op:kind:library_tag_naming").unwrap();
+        app.draw(&mut canvas);
+        execute(&mut app, &mut canvas);
+        app.draw(&mut canvas);
+        let response = app.operation.last_response.as_ref().expect(&app.operation.result);
+        let (lines, _) = operation_result_lines(app.operation.kind, Some(response), "").unwrap();
+        let catalog = lines.join("\n");
+        for rule in crate::library_tag_naming::CATALOG {
+            assert!(catalog.contains(rule.id));
+            assert!(catalog.contains(rule.name));
+            assert!(catalog.contains(rule.file_template));
+            if let Some(folder) = rule.folder_template {
+                assert!(catalog.contains(folder));
+            }
+        }
+        let snapshot = |c: &mut Canvas, name: &str| {
+            if let Some(root) = std::env::var_os("DISC_NAMING_SNAPSHOTS") {
+                fs::write(
+                    PathBuf::from(root).join(name),
+                    crate::snapshot_png::encode(1440, 900, c.data(), &[]),
+                )
+                .unwrap();
+            }
+        };
+        snapshot(&mut canvas, "catalog.png");
+        assert!(app.hits.iter().any(|h| h.action == "op:jobs:1"));
+        app.action("op:jobs:1").unwrap();
+        app.draw(&mut canvas);
+        assert_eq!(app.operation.job_page, 1);
+        snapshot(&mut canvas, "catalog-next.png");
+        app.action("op:action:preview").unwrap();
+        app.draw(&mut canvas);
+        assert!(app.hits.iter().any(|h| h.action == "op:field:rules"));
+        app.action("op:field:rules").unwrap();
+        app.input("movie_title_year,series_show_season_episode");
+        let request: OperationValue = serde_json::from_str(&app.operation.payload().unwrap()).unwrap();
+        assert_eq!(request["rules"], "movie_title_year,series_show_season_episode");
+    }
+
     #[test]
     fn compositor_status_hides_sticky_render_fields_and_formats_missing_sources() {
         let mut panel = OperationPanel::default();
@@ -37378,6 +37861,103 @@ mod operation_tests {
         assert!(tag_keys.contains(&"title"));
         assert!(!tag_keys.contains(&"output_dir"));
         assert!(!tag_keys.contains(&"silence_threshold_db"));
+    }
+
+    #[test]
+    fn save_locations_gui_filters_fields_per_action_and_previews_destinations() {
+        let _lock = crate::overrides::test_env_lock();
+        let _data = crate::overrides::TestDataDir::new("save-locations-gui");
+        let mut app = App::new(start(true));
+        app.action("operations_page").unwrap();
+        app.action("op:kind:save_locations").unwrap();
+
+        // Default action is status: shows zero input fields.
+        assert_eq!(app.operation.action, "status");
+        assert!(
+            app.operation.visible_fields().is_empty(),
+            "status action should show no fields: {:?}",
+            app.operation.visible_fields()
+        );
+
+        app.action("op:action:configure").unwrap();
+        let configure_keys: Vec<&str> = app
+            .operation
+            .visible_fields()
+            .into_iter()
+            .map(|spec| spec.split(':').next().unwrap_or(""))
+            .collect();
+        assert_eq!(configure_keys, vec!["audio_dir", "video_dir"]);
+
+        // Configure always names both locations, so an emptied field
+        // clears its saved directory instead of being skipped as blank.
+        let audio_dir = _data.path.join("audio");
+        app.action("op:field:audio_dir").unwrap();
+        app.input(audio_dir.to_str().unwrap());
+        let payload: OperationValue =
+            serde_json::from_str(&app.operation.payload().unwrap()).unwrap();
+        assert_eq!(payload["action"], "configure");
+        assert_eq!(payload["audio_dir"], audio_dir.display().to_string());
+        assert_eq!(payload["video_dir"], "");
+
+        app.action("op:action:preview").unwrap();
+        let preview_keys: Vec<&str> = app
+            .operation
+            .visible_fields()
+            .into_iter()
+            .map(|spec| spec.split(':').next().unwrap_or(""))
+            .collect();
+        for key in ["name", "format", "kind", "output_dir", "output"] {
+            assert!(preview_keys.contains(&key), "preview should show {key}");
+        }
+        assert!(!preview_keys.contains(&"audio_dir"));
+        assert!(!preview_keys.contains(&"video_dir"));
+
+        // The result formatter renders the previewed destination and its rule.
+        let destination = audio_dir.join("song.wav");
+        let preview = serde_json::json!({
+            "operation": "save_locations",
+            "action": "preview",
+            "kind": "audio",
+            "rule": "audio_save_location",
+            "renamed": false,
+            "destination": destination.display().to_string(),
+            "explanation": "The audio output is saved to the configured audio save location.",
+        });
+        let lines = operation_result_lines("save_locations", Some(&preview), "")
+            .unwrap()
+            .0;
+        // The result formatter wraps long lines, so a long destination can
+        // be split across lines; join them before checking the rendered text.
+        let rendered = lines.concat();
+        assert!(
+            rendered.contains(&destination.display().to_string()),
+            "preview result should name the destination: {lines:?}"
+        );
+        assert!(
+            rendered.contains("audio save location"),
+            "preview result should name the routing rule: {lines:?}"
+        );
+
+        let status = serde_json::json!({
+            "operation": "save_locations",
+            "action": "status",
+            "audio_directory": null,
+            "video_directory": null,
+            "default_output_location": "Unconfigured locations keep the existing output location as the default.",
+            "explanation": "No separate locations are configured.",
+        });
+        let lines = operation_result_lines("save_locations", Some(&status), "")
+            .unwrap()
+            .0;
+        let rendered = lines.concat();
+        assert!(
+            rendered.contains("the existing output location"),
+            "status result should report the default location: {lines:?}"
+        );
+        assert!(
+            rendered.contains("No separate locations"),
+            "status result should report the explanation: {lines:?}"
+        );
     }
 
     #[test]
@@ -47236,6 +47816,160 @@ mod operation_tests {
             )
             .unwrap();
         }
+    }
+
+    #[test]
+    fn radio_song_history_details_distinguish_deletion_failures_from_total_entries() {
+        let partial = serde_json::json!({
+            "action": "prune", "pruned": 3, "entries": 5, "retained": 2
+        });
+        let details = format_radio_song_history_lines(&partial).join(" ");
+        assert!(details.contains("Entries left: 5"), "{details}");
+        assert!(details.contains("Kept 2"), "{details}");
+        let missing = serde_json::json!({
+            "action": "remove", "entry": {"title": "Test"}, "removed_audio": false
+        });
+        let details = format_radio_song_history_lines(&missing).join(" ");
+        assert!(!details.contains("audio removed"), "{details}");
+    }
+
+    #[test]
+    fn radio_song_history_operation_renders_and_records_in_the_gui() {
+        let _lock = crate::overrides::test_env_lock();
+        let _data = crate::overrides::TestDataDir::new("radio-song-history-ui");
+        let mut app = App::new(start(true));
+        let mut canvas = Canvas::new(1200, 750);
+        app.action("operations_page").unwrap();
+        app.action("op:kind:radio_song_history").unwrap();
+        assert_eq!(app.operation.kind, "radio_song_history");
+        assert_eq!(app.operation.action, "status");
+
+        // The panel offers every action of the feature.
+        app.draw(&mut canvas);
+        for action in [
+            "status",
+            "record",
+            "list",
+            "search",
+            "filter",
+            "export",
+            "save_audio",
+            "prune",
+            "remove",
+            "clear",
+        ] {
+            assert!(
+                app.hits.iter().any(|h| h.action == format!("op:action:{action}")),
+                "missing radio_song_history action button {action}"
+            );
+        }
+        assert!(
+            canvas.data().iter().any(|&b| b != 0),
+            "radio song history canvas must not be blank"
+        );
+
+        // Recording a song reaches the backend and the answer is formatted.
+        app.action("op:action:record").unwrap();
+        app.action("op:field:title").unwrap();
+        app.input("So What");
+        app.action("op:field:artist").unwrap();
+        app.input("Miles Davis");
+        app.action("op:field:station_name").unwrap();
+        app.input("Jazz FM");
+        execute(&mut app, &mut canvas);
+        let resp = app.operation.last_response.as_ref().expect("record response");
+        assert_eq!(resp["action"], "record", "{resp}");
+        assert_eq!(resp["entry"]["title"], "So What", "{resp}");
+        assert_eq!(resp["entry"]["artist"], "Miles Davis", "{resp}");
+        assert!(
+            resp["workers"].as_u64().unwrap_or(0) >= 1,
+            "the history must report its worker count: {resp}"
+        );
+        let (lines, _) = operation_result_lines(
+            "radio_song_history",
+            Some(resp),
+            &app.operation.result,
+        )
+        .expect("radio_song_history formatted lines");
+        assert!(lines.iter().any(|l| l.contains("So What")), "{lines:?}");
+        assert!(lines.iter().all(|l| !l.trim_start().starts_with('{')), "{lines:?}");
+        if let Ok(path) = std::env::var("DISC_LIBRARY_RADIO_SONG_HISTORY_PNG") {
+            let mut wide = Canvas::new(1440, 810);
+            app.draw(&mut wide);
+            let (w, h) = (wide.w as usize, wide.h as usize);
+            fs::write(path, crate::snapshot_png::encode(w, h, wide.data(), &[])).unwrap();
+        }
+        // Action buttons and field pagination buttons must never overlap.
+        app.draw(&mut canvas);
+        let action_hits: Vec<_> = app
+            .hits
+            .iter()
+            .filter(|h| h.action.starts_with("op:action:"))
+            .collect();
+        let field_nav_hits: Vec<_> = app
+            .hits
+            .iter()
+            .filter(|h| h.action.starts_with("op:fields:"))
+            .collect();
+        assert!(!field_nav_hits.is_empty(), "record action must paginate fields");
+        for a in &action_hits {
+            for f in &field_nav_hits {
+                let overlaps = a.x < f.x + f.w
+                    && a.x + a.w > f.x
+                    && a.y < f.y + f.h
+                    && a.y + a.h > f.y;
+                assert!(
+                    !overlaps,
+                    "action button {} ({},{},{},{}) overlaps field nav {} ({},{},{},{})",
+                    a.action, a.x, a.y, a.w, a.h, f.action, f.x, f.y, f.w, f.h
+                );
+            }
+        }
+
+        // The workers control is on the panel and its value reaches the request.
+        app.action("op:field:workers").unwrap();
+        app.input("3");
+        let payload: OperationValue =
+            serde_json::from_str(&app.operation.payload().unwrap()).unwrap();
+        assert_eq!(payload["workers"], serde_json::json!(3), "{payload}");
+
+        // Formatting list results does not truncate at 12 entries and marks saved audio.
+        let entries: Vec<OperationValue> = (0..15)
+            .map(|i| {
+                serde_json::json!({
+                    "station_name": "Jazz FM",
+                    "title": format!("Track {i:02}"),
+                    "artist": "Miles Davis",
+                    "started_epoch_secs": 1_700_000_000u64 + i as u64 * 180,
+                    "wishlist_matched": false,
+                    "audio_saved": i == 14,
+                })
+            })
+            .collect();
+        let list_resp = serde_json::json!({
+            "action": "list",
+            "total": 15,
+            "returned": 15,
+            "offset": 0,
+            "entries": entries,
+        });
+        let (list_lines, _) = operation_result_lines("radio_song_history", Some(&list_resp), "")
+            .expect("list formatted lines");
+        assert!(
+            list_lines.iter().any(|l| l.contains("Track 14") && l.contains("audio")),
+            "15th entry and saved-audio tag must not be truncated: {list_lines:?}"
+        );
+
+        // A scoped failure is refused with a readable message.
+        app.action("op:action:record").unwrap();
+        app.action("op:field:title").unwrap();
+        app.input("");
+        execute(&mut app, &mut canvas);
+        assert!(
+            app.operation.result.contains("title"),
+            "a record without a title must name the missing field: {}",
+            app.operation.result
+        );
     }
 
     #[test]
