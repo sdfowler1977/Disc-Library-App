@@ -134,9 +134,7 @@ impl Serve {
     fn raw_rpc(&self, request: Value) -> Value {
         let body = request.to_string();
         let mut stream = TcpStream::connect(("127.0.0.1", self.port)).unwrap();
-        stream
-            .set_read_timeout(Some(RPC_TIMEOUT))
-            .unwrap();
+        stream.set_read_timeout(Some(RPC_TIMEOUT)).unwrap();
         write!(
             stream,
             "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nAuthorization: Bearer {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
@@ -274,10 +272,18 @@ fn write_tone_mp4(path: &Path, amplitude: f64, seconds: u64) -> PathBuf {
     path.to_path_buf()
 }
 
+struct RecordedMeasurement {
+    picture_seconds: f64,
+    sound_seconds: f64,
+    integrated_lufs: Option<f64>,
+    true_peak_dbtp: f64,
+    channels: usize,
+}
+
 /// Measure a real recording the way the product measures sound: the AAC
-/// soundtrack is decoded and the integrated loudness, true peak and channel
-/// count are read back through the library's own measurement.
-fn measure_recording(path: &Path) -> (Option<f64>, f64, usize) {
+/// soundtrack is decoded and the track durations, integrated loudness, true
+/// peak and channel count are read back through the library's own measurement.
+fn measure_recording(path: &Path) -> RecordedMeasurement {
     let tracks = disc_library::media_pipeline::mp4::read_tracks(path).unwrap();
     let duration = |video| {
         let t = tracks
@@ -307,7 +313,13 @@ fn measure_recording(path: &Path) -> (Option<f64>, f64, usize) {
         "{:?} picture={picture:.3}s audio={sound:.3}s channels={} integrated={:?} LUFS peak={:.2} dBTP",
         path.file_name().unwrap(), pcm.channels, report.integrated_lufs, report.true_peak_dbfs
     );
-    (report.integrated_lufs, report.true_peak_dbfs, pcm.channels)
+    RecordedMeasurement {
+        picture_seconds: picture,
+        sound_seconds: sound,
+        integrated_lufs: report.integrated_lufs,
+        true_peak_dbtp: report.true_peak_dbfs,
+        channels: pcm.channels,
+    }
 }
 
 /// The per-source filter chain the runtime settings carry for one media
@@ -352,11 +364,24 @@ fn isolate_os_audio_buses(server: &Serve) {
 
 /// Poll the served studio status until the loudness meter for the filtered
 /// source reports an output within `tolerance` of `target`, or time out. The
-/// meter is the same telemetry the mixer dock draws its badges from.
-fn poll_loudness_meter(server: &Serve, target: f64, tolerance: f64, timeout: Duration) -> Value {
+/// meter is the same telemetry the mixer dock draws its badges from. Also
+/// returns the earliest compositor `pts_ms` observed once recording frames
+/// begin, so callers can measure captured timeline duration from frame zero.
+fn poll_loudness_meter(
+    server: &Serve,
+    target: f64,
+    tolerance: f64,
+    timeout: Duration,
+) -> (Value, Option<u64>) {
     let deadline = Instant::now() + timeout;
+    let mut first_pts_ms: Option<u64> = None;
     loop {
         let status = server.structured("studio_status", json!({}));
+        if status["capture"]["frames"].as_u64().unwrap_or(0) > 0 {
+            if let Some(pts_ms) = status["metrics"]["pts_ms"].as_u64() {
+                first_pts_ms.get_or_insert(pts_ms);
+            }
+        }
         let tracks = status["audio_tracks"]
             .as_array()
             .cloned()
@@ -368,7 +393,7 @@ fn poll_loudness_meter(server: &Serve, target: f64, tolerance: f64, timeout: Dur
             }
             if let Some(output) = loudness["output_lufs"].as_f64() {
                 if (output - target).abs() <= tolerance {
-                    return track.clone();
+                    return (track.clone(), first_pts_ms);
                 }
             }
         }
@@ -410,6 +435,48 @@ fn poll_loudness_reading(server: &Serve, timeout: Duration) -> Value {
             "the loudness meter never reported a reading; last: {last}"
         );
         std::thread::sleep(Duration::from_millis(200));
+    }
+}
+
+/// Poll the served studio status until the running capture's compositor
+/// timeline (`metrics.pts_ms` measured from the first observed recorded frame)
+/// advances by at least `target_ms` milliseconds, or time out.
+fn wait_for_recorded_duration(
+    server: &Serve,
+    mut first_pts_ms: Option<u64>,
+    target_ms: u64,
+    timeout: Duration,
+) -> u64 {
+    let deadline = Instant::now() + timeout;
+    loop {
+        let status = server.structured("studio_status", json!({}));
+        let capture = &status["capture"];
+        assert_eq!(
+            capture["running"],
+            json!(true),
+            "capture stopped before reaching {target_ms} ms: {capture}"
+        );
+        let frames = capture["frames"].as_u64().unwrap_or(0);
+        let pts_ms = status["metrics"]["pts_ms"].as_u64();
+        let elapsed_ms = if frames > 0 {
+            match pts_ms {
+                Some(pts) => {
+                    let origin = *first_pts_ms.get_or_insert(pts);
+                    pts.saturating_sub(origin)
+                }
+                None => 0,
+            }
+        } else {
+            0
+        };
+        if elapsed_ms >= target_ms {
+            return elapsed_ms;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "capture never reached {target_ms} ms (elapsed={elapsed_ms} ms, first_pts_ms={first_pts_ms:?}, pts_ms={pts_ms:?}): {capture}"
+        );
+        std::thread::sleep(Duration::from_millis(100));
     }
 }
 
@@ -476,7 +543,7 @@ fn live_loudness_filter_normalizes_a_quiet_real_source_to_its_target() {
 
     // The meters read the input and the output while the capture runs: the
     // quiet source is measured, and the output holds the target.
-    let meter = poll_loudness_meter(&server, TARGET_LUFS, 1.0, RPC_TIMEOUT);
+    let (meter, first_pts_ms) = poll_loudness_meter(&server, TARGET_LUFS, 1.0, RPC_TIMEOUT);
     let loudness = &meter["loudness"];
     assert_eq!(loudness["target_lufs"], TARGET_LUFS);
     assert_eq!(loudness["active"], true);
@@ -510,10 +577,11 @@ fn live_loudness_filter_normalizes_a_quiet_real_source_to_its_target() {
         "the output peak should stay under the ceiling, got {output_peak}"
     );
 
-    // Let the capture run to its full length, then stop it.
-    std::thread::sleep(Duration::from_millis(
-        (CAPTURE_SECONDS.saturating_sub(2)) * 1000,
-    ));
+    // Let the capture run until its full three-second duration is recorded
+    // (plus one 25 Hz source picture period, 40 ms, so the final encoded frame
+    // and AAC packet cover the full 3.0 s), then stop it.
+    let target_ms = CAPTURE_SECONDS * 1000 + 1_000 / 25;
+    wait_for_recorded_duration(&server, first_pts_ms, target_ms, RPC_TIMEOUT);
     let stopped = server.structured("capture_stop", json!({}));
     assert_eq!(stopped["stopped"], json!(true), "capture_stop: {stopped}");
     let recorded = PathBuf::from(stopped["output"].as_str().expect("the recording path"));
@@ -524,16 +592,31 @@ fn live_loudness_filter_normalizes_a_quiet_real_source_to_its_target() {
     );
 
     // The recording is real material and it carries the normalized sound:
-    // the channel layout survives, the loudness holds the target, and the
-    // recording is clearly louder than the quiet source it came from.
-    let (recorded_lufs, recorded_peak, recorded_channels) = measure_recording(&recorded);
+    // the full three-second take and stereo layout survive, the loudness holds
+    // the target, and the recording is clearly louder than the quiet source.
+    let recorded_metrics = measure_recording(&recorded);
+    let source_metrics = measure_recording(&media);
+    assert!(
+        recorded_metrics.picture_seconds >= CAPTURE_SECONDS as f64,
+        "recorded video duration {:.3}s must cover at least the {CAPTURE_SECONDS}s capture",
+        recorded_metrics.picture_seconds
+    );
+    assert!(
+        recorded_metrics.sound_seconds >= CAPTURE_SECONDS as f64,
+        "recorded audio duration {:.3}s must cover at least the {CAPTURE_SECONDS}s capture",
+        recorded_metrics.sound_seconds
+    );
     assert_eq!(
-        recorded_channels, CHANNELS,
+        recorded_metrics.channels, CHANNELS,
         "the stereo layout survives the capture"
     );
-    let (source_lufs, _, _) = measure_recording(&media);
-    let recorded_lufs = recorded_lufs.expect("the recording measures a level");
-    let source_lufs = source_lufs.expect("the source measures a level");
+    let recorded_lufs = recorded_metrics
+        .integrated_lufs
+        .expect("the recording measures a level");
+    let source_lufs = source_metrics
+        .integrated_lufs
+        .expect("the source measures a level");
+    let recorded_peak = recorded_metrics.true_peak_dbtp;
     assert!(
         (recorded_lufs - TARGET_LUFS).abs() <= 2.0,
         "the recording should hold the {TARGET_LUFS} LUFS target, got {recorded_lufs}"
@@ -567,10 +650,16 @@ fn live_loudness_rpc_applies_explicit_annex_three_positions_to_real_media() {
         "settings_set",
         json!({"key": "audio.source_filters_json", "value": filters.to_string()}),
     );
-    assert_eq!(set["isError"], false, "advanced positions are accepted: {set}");
+    assert_eq!(
+        set["isError"], false,
+        "advanced positions are accepted: {set}"
+    );
 
     let scene = bind_media_scene(&server, "annex-three", &media);
-    let started = server.structured("capture_start", json!({"scene": scene, "name": "annex_three_take"}));
+    let started = server.structured(
+        "capture_start",
+        json!({"scene": scene, "name": "annex_three_take"}),
+    );
     assert_eq!(started["running"], json!(true), "capture_start: {started}");
     let meter = poll_loudness_reading(&server, RPC_TIMEOUT);
     assert_eq!(meter["loudness"]["bypass"], true);
@@ -580,25 +669,33 @@ fn live_loudness_rpc_applies_explicit_annex_three_positions_to_real_media() {
     let output = meter["loudness"]["output_lufs"]
         .as_f64()
         .expect("position-weighted output is reported");
-    assert_eq!(input, output, "bypass keeps the rendered programme unchanged");
+    assert_eq!(
+        input, output,
+        "bypass keeps the rendered programme unchanged"
+    );
 
     let stopped = server.structured("capture_stop", json!({}));
     assert_eq!(stopped["stopped"], json!(true), "capture_stop: {stopped}");
     let recorded = PathBuf::from(stopped["output"].as_str().expect("the recording path"));
-    let (source_lufs, _, source_channels) = measure_recording(&media);
-    let (recorded_lufs, _, recorded_channels) = measure_recording(&recorded);
-    assert_eq!(source_channels, CHANNELS);
-    assert_eq!(recorded_channels, CHANNELS);
+    let source_metrics = measure_recording(&media);
+    let recorded_metrics = measure_recording(&recorded);
+    assert_eq!(source_metrics.channels, CHANNELS);
+    assert_eq!(recorded_metrics.channels, CHANNELS);
     let expected_position_delta = 10.0 * 1.41f64.log10();
-    let meter_delta = input - source_lufs.expect("the real source measures");
+    let source_lufs = source_metrics
+        .integrated_lufs
+        .expect("the real source measures");
+    let meter_delta = input - source_lufs;
     assert!(
         (meter_delta - expected_position_delta).abs() < 0.7,
         "Annex 3 side positions should add {expected_position_delta:.2} LU; meter delta was {meter_delta:.2}"
     );
     assert!(
-        (recorded_lufs.expect("the real recording measures")
-            - source_lufs.expect("the real source measures"))
-        .abs()
+        (recorded_metrics
+            .integrated_lufs
+            .expect("the real recording measures")
+            - source_lufs)
+            .abs()
             < 0.8,
         "bypass must preserve the actual media level"
     );
@@ -716,14 +813,18 @@ fn live_loudness_bad_setting_is_refused_without_disturbing_the_capture() {
 
     // The recording carries the source at its original level: the failed
     // setting never reached the audio, and the bypass kept it untouched.
-    let (recorded_lufs, _, recorded_channels) = measure_recording(&recorded);
-    let (source_lufs, _, _) = measure_recording(&media);
+    let recorded_metrics = measure_recording(&recorded);
+    let source_metrics = measure_recording(&media);
     assert_eq!(
-        recorded_channels, CHANNELS,
+        recorded_metrics.channels, CHANNELS,
         "the stereo layout survives the capture"
     );
-    let recorded_lufs = recorded_lufs.expect("the recording measures a level");
-    let source_lufs = source_lufs.expect("the source measures a level");
+    let recorded_lufs = recorded_metrics
+        .integrated_lufs
+        .expect("the recording measures a level");
+    let source_lufs = source_metrics
+        .integrated_lufs
+        .expect("the source measures a level");
     assert!(
         (recorded_lufs - source_lufs).abs() <= 2.0,
         "a bypassed recording ({recorded_lufs}) must hold the source level ({source_lufs})"

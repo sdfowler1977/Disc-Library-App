@@ -4097,6 +4097,42 @@ impl Default for SourceFilterChainState {
     }
 }
 
+/// Apply the per-source brickwall peak limiter in the filter chain's PCM16
+/// amplitude domain (32768 = full scale, per docs/live-loudness.md). Returns
+/// the configured linear ceiling `32768 * 10^(dB/20)`.
+fn apply_source_peak_limiter(
+    buf: &mut [f64],
+    ch: usize,
+    cfg: &SourceFilterChainConfig,
+    state: &mut SourceFilterChainState,
+) -> f64 {
+    let ceiling_lin = limiter_ceiling(cfg.limiter_ceiling_db);
+    if ch == 0 || buf.len() < ch {
+        return ceiling_lin;
+    }
+    let attack = one_pole_coefficient(cfg.limiter_attack_ms);
+    let release = one_pole_coefficient(cfg.limiter_release_ms);
+    for frame in buf.chunks_exact_mut(ch) {
+        let peak = frame.iter().fold(0.0f64, |m, &s| m.max(s.abs()));
+        let target_db = if peak > ceiling_lin {
+            20.0 * (ceiling_lin / peak).log10()
+        } else {
+            0.0
+        };
+        let coeff = if target_db < state.limiter_gain_db {
+            attack
+        } else {
+            release
+        };
+        state.limiter_gain_db += (target_db - state.limiter_gain_db) * coeff;
+        let gain = 10.0_f64.powf(state.limiter_gain_db / 20.0);
+        for s in frame.iter_mut() {
+            *s = (*s * gain).clamp(-ceiling_lin, ceiling_lin);
+        }
+    }
+    ceiling_lin
+}
+
 fn source_loudness(
     cfg: &SourceFilterChainConfig,
     state: &mut SourceFilterChainState,
@@ -4106,6 +4142,7 @@ fn source_loudness(
 ) -> R<crate::planner::LiveLoudnessReading> {
     let settings = crate::planner::LiveLoudnessSettings {
         target_lufs: cfg.loudness_target_lufs,
+        // The tighter enabled ceiling wins (docs/live-loudness.md).
         ceiling_dbtp: if cfg.limiter_enabled {
             cfg.loudness_ceiling_dbtp.min(cfg.limiter_ceiling_db)
         } else {
@@ -4134,6 +4171,8 @@ fn source_loudness(
 
 // Application taps share the 48 kHz desk clock. Process the original floating
 // point blocks before the desk sends them to program, stream, VOD and stems.
+// Run the configured per-source limiter separately from live loudness so
+// bypassed loudness (or a limiter-only source) still holds peaks under its ceiling.
 fn filter_application_loudness(
     id: u64,
     label: &str,
@@ -4147,7 +4186,7 @@ fn filter_application_loudness(
         .source_filters
         .get(key)
         .or_else(|| dsp.source_filters.get(&format!("track:{id}")))
-        .filter(|c| c.loudness_enabled)
+        .filter(|c| c.loudness_enabled || c.limiter_enabled)
     else {
         state.source_states.remove(&state_key);
         return Ok(None);
@@ -4158,13 +4197,39 @@ fn filter_application_loudness(
         .iter()
         .map(|&v| f64::from(v) * 32768.0)
         .collect();
-    let reading = source_loudness(cfg, filter, &mut pcm, block.channels(), 48_000)?;
-    if !cfg.loudness_bypass {
-        let samples = pcm.into_iter().map(|v| (v / 32768.0) as f32).collect();
-        *block = disc_library::studio_audio_mixer::Block::new(block.channels(), samples)
-            .map_err(|e| e.to_string())?;
+    let ch = block.channels();
+    let mut clamp_lim = if cfg.limiter_enabled {
+        Some(apply_source_peak_limiter(&mut pcm, ch, cfg, filter))
+    } else {
+        filter.limiter_gain_db = 0.0;
+        None
+    };
+    let reading = if cfg.loudness_enabled {
+        let reading = source_loudness(cfg, filter, &mut pcm, ch, 48_000)?;
+        if !cfg.loudness_bypass && cfg.loudness_ceiling_dbtp.is_finite() {
+            // Use the tighter enabled ceiling in PCM16 amplitude units
+            // (32768 * 10^(dBTP/20), docs/live-loudness.md).
+            let loudness_lim = 10.0_f64.powf(cfg.loudness_ceiling_dbtp / 20.0) * 32768.0;
+            clamp_lim = Some(clamp_lim.map_or(loudness_lim, |lim| lim.min(loudness_lim)));
+        }
+        Some(reading)
+    } else {
+        filter.loudness = None;
+        filter.loudness_reading = crate::planner::LiveLoudnessReading::default();
+        None
+    };
+    if cfg.limiter_enabled || (cfg.loudness_enabled && !cfg.loudness_bypass) {
+        let samples = pcm
+            .into_iter()
+            .map(|v| {
+                let bounded = clamp_lim.map_or(v, |lim| v.clamp(-lim, lim));
+                (bounded / 32768.0) as f32
+            })
+            .collect();
+        *block =
+            disc_library::studio_audio_mixer::Block::new(ch, samples).map_err(|e| e.to_string())?;
     }
-    Ok(Some(reading))
+    Ok(reading)
 }
 
 fn apply_source_filter_chain(
@@ -4330,25 +4395,9 @@ fn apply_source_filter_chain(
     // Signed PCM16 spans -32768..=32767. Use the tighter enabled
     // ceiling in amplitude units (32768 * 10^(dB/20)) before conversion.
     let mut clamp_lim = if cfg.limiter_enabled {
-        let ceiling_lin = limiter_ceiling(cfg.limiter_ceiling_db);
-        let attack = one_pole_coefficient(cfg.limiter_attack_ms);
-        let release = one_pole_coefficient(cfg.limiter_release_ms);
-        for frame in buf.chunks_exact_mut(ch) {
-            let peak = frame.iter().fold(0.0f64, |m, &s| m.max(s.abs()));
-            let target_db = if peak > ceiling_lin {
-                20.0 * (ceiling_lin / peak).log10()
-            } else {
-                0.0
-            };
-            let coeff = if target_db < state.limiter_gain_db { attack } else { release };
-            state.limiter_gain_db += (target_db - state.limiter_gain_db) * coeff;
-            let gain = 10.0_f64.powf(state.limiter_gain_db / 20.0);
-            for s in frame.iter_mut() {
-                *s *= gain;
-            }
-        }
-        ceiling_lin
+        apply_source_peak_limiter(&mut buf, ch, cfg, state)
     } else {
+        state.limiter_gain_db = 0.0;
         // Allow the negative full-scale code. The final i16 conversion
         // already saturates positive full scale to 32767.
         -f64::from(i16::MIN)
@@ -13091,6 +13140,144 @@ mod tests {
         assert_eq!(frame.program.samples(), frame.stream.samples());
         assert_eq!(frame.program.frames(), 38400);
         assert!(frame.program.peak() > 0.06);
+    }
+
+    #[test]
+    fn application_limiter_holds_ceiling_when_loudness_is_bypassed() {
+        use disc_library::studio_audio_mixer::{application_inputs, Block};
+        let inputs = application_inputs(r#"[{"label":"Player","executable":"player"}]"#).unwrap();
+        let mut desk = application_audio::ApplicationDesk::new(&inputs, false, 1, None).unwrap();
+        let mut dsp = AudioMixDspConfig::from_registry(None);
+        dsp.source_filters.insert(
+            "track:3".into(),
+            SourceFilterChainConfig {
+                limiter_enabled: true,
+                limiter_ceiling_db: -6.0,
+                loudness_enabled: true,
+                loudness_bypass: true,
+                loudness_response_ms: 0.0,
+                ..Default::default()
+            },
+        );
+        let mut state = AudioMixDspState::default();
+        // 0.9 full-scale stereo tone (~ -0.9 dBFS) exceeds the -6 dB limiter ceiling.
+        let stereo = loudness_tone_chunk(0, 38400, 0.9);
+        let mut block = Block::new(
+            2,
+            stereo
+                .samples
+                .into_iter()
+                .map(|v| v as f32 / 32768.0)
+                .collect(),
+        )
+        .unwrap();
+        assert!(
+            block.peak() > 0.85,
+            "input block must exceed the -6 dB ceiling"
+        );
+
+        let reading = filter_application_loudness(3, "Player", &mut block, &dsp, &mut state)
+            .unwrap()
+            .expect("bypassed loudness still produces meter readings");
+        assert!(reading.bypass);
+        assert!(reading.input_lufs.is_some());
+        assert_eq!(
+            reading.input_lufs, reading.output_lufs,
+            "loudness stage remains bypassed while metering the limited signal"
+        );
+
+        let ceiling_lin = 10.0_f64.powf(-6.0 / 20.0);
+        // IEEE 754 binary32 conversion from f64 rounds by at most f32::EPSILON.
+        let ceiling_tol = f64::from(f32::EPSILON);
+        let peak_db = 20.0 * f64::from(block.peak()).log10();
+        assert!(
+            f64::from(block.peak()) <= ceiling_lin + ceiling_tol,
+            "per-source limiter must hold peaks under -6 dB even with loudness bypass, got {peak_db:.3} dBFS"
+        );
+
+        let frame = desk
+            .mix(&[block], &Default::default(), &Default::default())
+            .unwrap();
+        assert_eq!(frame.program.samples(), frame.stream.samples());
+        assert!(
+            f64::from(frame.program.peak()) <= ceiling_lin + ceiling_tol,
+            "routed program bus must stay under the -6 dB limiter ceiling, got {:.3} dBFS",
+            20.0 * f64::from(frame.program.peak()).log10()
+        );
+
+        // Turning loudness off while keeping the per-source limiter enabled
+        // clears loudness state and still limits the application block.
+        dsp.source_filters
+            .get_mut("track:3")
+            .unwrap()
+            .loudness_enabled = false;
+        let stereo_hot = loudness_tone_chunk(38400, 19200, 0.9);
+        let mut limiter_only = Block::new(
+            2,
+            stereo_hot
+                .samples
+                .into_iter()
+                .map(|v| v as f32 / 32768.0)
+                .collect(),
+        )
+        .unwrap();
+        let reading =
+            filter_application_loudness(3, "Player", &mut limiter_only, &dsp, &mut state).unwrap();
+        assert!(
+            reading.is_none(),
+            "disabled loudness emits no meter reading"
+        );
+        assert!(
+            state.source_states["application:3"].loudness.is_none(),
+            "disabling loudness releases its state"
+        );
+        assert!(
+            f64::from(limiter_only.peak()) <= ceiling_lin + ceiling_tol,
+            "limiter-only application source must stay under -6 dB, got {:.3} dBFS",
+            20.0 * f64::from(limiter_only.peak()).log10()
+        );
+
+        // Regular per-source filter chains also hold the limiter ceiling when
+        // loudness is bypassed.
+        let mut chain_cfg = SourceFilterChainConfig {
+            limiter_enabled: true,
+            limiter_ceiling_db: -6.0,
+            loudness_enabled: true,
+            loudness_bypass: true,
+            loudness_response_ms: 0.0,
+            ..Default::default()
+        };
+        let mut chain_state = SourceFilterChainState::default();
+        let out = apply_source_filter_chain(
+            loudness_tone_chunk(0, 19200, 0.9),
+            &chain_cfg,
+            &mut chain_state,
+            None,
+        )
+        .unwrap();
+        let chain_peak = out
+            .samples
+            .iter()
+            .map(|&s| f64::from(s.abs()) / 32768.0)
+            .fold(0.0f64, f64::max);
+        assert!(
+            chain_peak <= ceiling_lin + 1.0 / 32768.0,
+            "regular source limiter must hold under -6 dB when loudness is bypassed, got {:.3} dBFS",
+            20.0 * chain_peak.log10()
+        );
+        assert_eq!(
+            chain_state.loudness_reading.input_lufs,
+            chain_state.loudness_reading.output_lufs
+        );
+        chain_cfg.limiter_enabled = false;
+        let _ = apply_source_filter_chain(
+            loudness_tone_chunk(19200, 19200, 0.05),
+            &chain_cfg,
+            &mut chain_state,
+            None,
+        )
+        .unwrap();
+        assert_eq!(chain_state.limiter_gain_db, 0.0);
     }
 
     #[test]

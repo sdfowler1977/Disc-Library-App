@@ -70,8 +70,11 @@ These are fixture sizes and comparison budgets. They impose no limits on recordi
 
 * The served capture fixture uses a 64 × 64, 25 Hz source, 48 kHz stereo,
   1 kHz tone at 1000 PCM16 codes and 5 s of media for a 3 s take with
-  2 s of setup allowance. Stream duration skew is allowed one source
-  picture (1/25 s) plus one AAC packet (1024/48000 s). Polls use half
+  2 s of setup allowance. The capture runs until compositor `pts_ms`
+  advances from the first observed recorded frame by 3 s plus one source
+  picture period (1/25 s = 40 ms) and verifies both recorded track durations
+  are at least 3 s. Stream duration skew is allowed one source picture
+  (1/25 s) plus one AAC packet (1024/48000 s). Polls use half
   and quarter blocks (200 and 100 ms). Meter startup shares the Studio
   test RPC read timeout of 120 s, including media decoding. The test
   records the primary program bus with software encoding, monitoring off
@@ -87,6 +90,9 @@ These are fixture sizes and comparison budgets. They impose no limits on recordi
   and the two-channel energy ratio 10 log10(2) ≈ 3.01 LU allows 0.2 LU.
   Tone tests allow 0.2 LU after settling, 0.5 or 0.6 LU offline, 1 LU
   while riding, and 0.5 dB peak error around a −6 dBTP ceiling. The
+  application limiter regression test drives a 0.9 full-scale stereo tone
+  (above 0.85) against a −6 dB ceiling (`10^(−6/20)` plus `f32::EPSILON` for
+  binary32 application blocks and `1 / 32768` for PCM16 source chains). The
   pipeline's eight blocks require over 5 LU improvement, at most 2.5 LU
   target error and at most −0.9 dBTP (0.1 dB above the test ceiling).
 * Shared media fixtures use RIFF 32-bit lengths, 56-byte AVI main and
