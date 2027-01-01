@@ -3535,18 +3535,13 @@ pub fn remux_mp4(
     }
     for (track_index, track) in written_audio {
         if let Some(pcm) = track.pcm {
-            let native_output_order = matches!(
-                (pcm.depth, pcm.order),
-                (mp4::PcmDepth::Bits16, mp4::PcmOrder::Little)
-                    | (mp4::PcmDepth::Bits24, mp4::PcmOrder::Big)
-            );
-            if !native_output_order {
+            if pcm.order != mp4::PcmFormat::output(pcm.depth).order {
                 let mut decoded = Vec::new();
                 let packets = (0..track.sizes.len()).map(|i| (track, i, ()));
                 mp4::visit_samples(request.source, packets, |(), sample| {
                     decoded.clear();
-                    pcm.decode(&sample, usize::from(track.channels.max(1)), &mut decoded)?;
-                    writer.write_pcm_samples(track_index, &decoded)
+                    pcm.decode_f64(&sample, usize::from(track.channels.max(1)), &mut decoded)?;
+                    writer.write_pcm_samples_f64(track_index, &decoded)
                 })?;
                 continue;
             }
