@@ -188,7 +188,7 @@ fn flat_picture(width: u32, height: u32, colour: [u8; 3]) -> Image {
 /// Write a picture as a PCX file with the product's own codec.
 fn write_pcx(path: &Path, image: &Image, format: PixelFormat, compression: Compression) {
     let encoded = pcx::encode(image, format, compression).expect("the picture is encoded");
-    fs::write(path, &encoded.bytes).expect("the picture is written");
+    fs::write(path, encoded.bytes()).expect("the picture is written");
 }
 
 // ---------------------------------------------------------------------------
@@ -307,19 +307,29 @@ fn the_command_line_writes_a_pcx_sequence() {
     // Every picture carries the pixels of its own frame.
     for (frame, name) in names.iter().enumerate() {
         let decoded = read_pcx(&output.join(name));
-        assert_eq!(decoded.format, PixelFormat::Rgba32, "the picture {name} is a 32 bit picture");
-        assert_eq!(decoded.compression, Compression::Rle, "the picture {name} is run length coded");
-        assert_eq!(decoded.image.width, WIDTH, "the picture {name} keeps its width");
-        assert_eq!(decoded.image.height, HEIGHT, "the picture {name} keeps its height");
+        assert_eq!(
+            decoded.format,
+            PixelFormat::Rgba32,
+            "the picture {name} is a 32 bit picture"
+        );
+        assert_eq!(
+            decoded.compression,
+            Compression::Rle,
+            "the picture {name} is run length coded"
+        );
+        assert_eq!(decoded.width(), WIDTH, "the picture {name} keeps its width");
+        assert_eq!(
+            decoded.height(),
+            HEIGHT,
+            "the picture {name} keeps its height"
+        );
         let alpha = decoded
-            .image
-            .alpha
-            .as_ref()
+            .alpha()
             .unwrap_or_else(|| panic!("the picture {name} carries its alpha plane"));
         for pixel in 0..PIXELS {
             let x = (pixel % WIDTH as usize) as u32;
             assert_eq!(
-                decoded.image.rgb[pixel * 3..pixel * 3 + 3],
+                decoded.rgb()[pixel * 3..pixel * 3 + 3],
                 expected_rgb(),
                 "the picture {name} pixel {pixel} keeps its colour"
             );
@@ -361,7 +371,11 @@ fn every_pixel_format_and_storage_choice_writes_the_pictures() {
             let name = &written_names(&answer)[0];
             let path = output.join(name);
             let bytes = fs::read(&path).expect("the picture is there");
-            assert_eq!(bytes[0], pcx::MANUFACTURER, "the picture carries the PCX byte");
+            assert_eq!(
+                bytes[0],
+                pcx::MANUFACTURER,
+                "the picture carries the PCX byte"
+            );
             assert_eq!(
                 bytes[1], 5,
                 "every exported PCX (including palette8 with appended palette) writes version 5"
@@ -389,11 +403,11 @@ fn every_pixel_format_and_storage_choice_writes_the_pictures() {
             );
 
             let decoded = read_pcx(&path);
-            assert_eq!(decoded.image.width, WIDTH);
-            assert_eq!(decoded.image.height, HEIGHT);
+            assert_eq!(decoded.width(), WIDTH);
+            assert_eq!(decoded.height(), HEIGHT);
             for pixel in 0..PIXELS {
                 assert_eq!(
-                    decoded.image.rgb[pixel * 3..pixel * 3 + 3],
+                    decoded.rgb()[pixel * 3..pixel * 3 + 3],
                     expected_rgb(),
                     "the {format} picture pixel {pixel} keeps its colour"
                 );
@@ -402,11 +416,14 @@ fn every_pixel_format_and_storage_choice_writes_the_pictures() {
             // report says so.
             if format == "rgba32" {
                 assert_eq!(answer["alpha_written"], json!(true), "{answer}");
-                assert!(decoded.image.alpha.is_some(), "the {format} picture carries its alpha");
+                assert!(
+                    decoded.alpha().is_some(),
+                    "the {format} picture carries its alpha"
+                );
             } else {
                 assert_eq!(answer["alpha_written"], json!(false), "{answer}");
                 assert!(
-                    decoded.image.alpha.is_none(),
+                    decoded.alpha().is_none(),
                     "the {format} picture carries no alpha plane"
                 );
             }
@@ -434,9 +451,7 @@ fn the_alpha_channel_is_written_only_by_the_format_that_can_hold_it() {
     assert_eq!(answer["alpha_written"], json!(true));
     let decoded = read_pcx(&kept.join("frame0001.pcx"));
     let alpha = decoded
-        .image
-        .alpha
-        .as_ref()
+        .alpha()
         .expect("the picture carries its alpha plane");
     for pixel in 0..PIXELS {
         let x = (pixel % WIDTH as usize) as u32;
@@ -456,11 +471,11 @@ fn the_alpha_channel_is_written_only_by_the_format_that_can_hold_it() {
     assert_eq!(answer["alpha_written"], json!(false));
     let decoded = read_pcx(&dropped.join("frame0001.pcx"));
     assert!(
-        decoded.image.alpha.is_none(),
+        decoded.alpha().is_none(),
         "the picture carries no alpha plane"
     );
     for pixel in 0..PIXELS {
-        assert_eq!(decoded.image.rgb[pixel * 3..pixel * 3 + 3], expected_rgb());
+        assert_eq!(decoded.rgb()[pixel * 3..pixel * 3 + 3], expected_rgb());
     }
 
     // The caller may ask for the alpha channel to be dropped.
@@ -475,16 +490,14 @@ fn the_alpha_channel_is_written_only_by_the_format_that_can_hold_it() {
     assert_eq!(answer["alpha_written"], json!(false));
     let decoded = read_pcx(&discarded.join("frame0001.pcx"));
     let alpha = decoded
-        .image
-        .alpha
-        .as_ref()
+        .alpha()
         .expect("the 32 bit picture carries an alpha plane");
     assert!(
         alpha.iter().all(|sample| *sample == 255),
         "the dropped alpha channel is written as opaque"
     );
     for pixel in 0..PIXELS {
-        assert_eq!(decoded.image.rgb[pixel * 3..pixel * 3 + 3], expected_rgb());
+        assert_eq!(decoded.rgb()[pixel * 3..pixel * 3 + 3], expected_rgb());
     }
 }
 
@@ -512,7 +525,7 @@ fn the_frame_range_picks_the_pictures_the_caller_names() {
     let names = written_names(&answer);
     assert_eq!(names, vec!["frame0001.pcx"]);
     let decoded = read_pcx(&output.join(&names[0]));
-    let alpha = decoded.image.alpha.expect("the picture carries its alpha");
+    let alpha = decoded.alpha().expect("the picture carries its alpha");
     for pixel in 0..PIXELS {
         let x = (pixel % WIDTH as usize) as u32;
         assert_eq!(
@@ -572,8 +585,8 @@ fn another_rate_writes_the_pictures_the_rate_holds() {
     // The half rate holds the first and the last picture of the source.
     let first = read_pcx(&output.join(&names[0]));
     let last = read_pcx(&output.join(&names[1]));
-    let first_alpha = first.image.alpha.expect("the picture carries its alpha");
-    let last_alpha = last.image.alpha.expect("the picture carries its alpha");
+    let first_alpha = first.alpha().expect("the picture carries its alpha");
+    let last_alpha = last.alpha().expect("the picture carries its alpha");
     for pixel in 0..PIXELS {
         let x = (pixel % WIDTH as usize) as u32;
         assert_eq!(
@@ -675,10 +688,7 @@ fn the_refusals_name_the_reason() {
             "the refusal {reason:?} names the reason: {refusal}"
         );
     }
-    assert!(
-        !output.exists(),
-        "no refused export wrote a file"
-    );
+    assert!(!output.exists(), "no refused export wrote a file");
 }
 
 #[test]
@@ -769,6 +779,58 @@ fn a_written_sequence_is_never_destroyed_without_the_overwrite() {
 }
 
 #[test]
+fn a_deeply_nested_unknown_key_does_not_make_the_operation_forget() {
+    let scratch = Scratch::new("deep-manifest");
+    let root = scratch.path();
+    let data = scratch.data();
+    let source = root.join("source.mov");
+    write_uncompressed_rgba(&source, &fixture_pictures());
+    let output = root.join("sequence");
+
+    export(
+        &data,
+        &source,
+        &output,
+        json!({ "pixel_format": "rgba32", "alpha": "keep" }),
+    );
+    assert!(output.join("frame0001.pcx").is_file());
+
+    // Something leaves a key nested far deeper than the old fixed cap beside
+    // the written pictures. The scanner skips it iteratively, so the manifest
+    // still names what the operation wrote and the overwrite policy holds.
+    let manifest = output.join(".pcx-sequence.json");
+    let mut recorded: Value =
+        serde_json::from_str(&fs::read_to_string(&manifest).expect("the manifest is there"))
+            .expect("the manifest is JSON");
+    let mut deep = json!([]);
+    for _ in 0..200 {
+        deep = json!([deep]);
+    }
+    recorded["deep"] = deep;
+    fs::write(&manifest, recorded.to_string()).expect("the manifest is rewritten");
+
+    let answer = export(
+        &data,
+        &source,
+        &output,
+        json!({ "pixel_format": "rgba32", "alpha": "keep", "overwrite": true }),
+    );
+    assert_eq!(answer["frames"], json!(FRAMES));
+
+    // The rewritten manifest names the written pictures again.
+    let rewritten: Value =
+        serde_json::from_str(&fs::read_to_string(&manifest).expect("the manifest is there"))
+            .expect("the manifest is JSON");
+    assert!(
+        rewritten["files"]
+            .as_object()
+            .expect("the manifest names the written files")
+            .contains_key("frame0001.pcx"),
+        "the manifest names the written picture: {rewritten}"
+    );
+}
+
+#[test]
 fn a_saved_setting_names_the_choice() {
     let scratch = Scratch::new("settings");
     let root = scratch.path();
@@ -776,7 +838,10 @@ fn a_saved_setting_names_the_choice() {
     let source = root.join("source.mov");
     write_uncompressed_rgba(&source, &fixture_pictures());
 
-    cli_ok(&data, &["--settings-set", "pcx_sequence.pixel_format=palette8"]);
+    cli_ok(
+        &data,
+        &["--settings-set", "pcx_sequence.pixel_format=palette8"],
+    );
     let output = root.join("saved");
     let answer = export(&data, &source, &output, json!({ "alpha": "discard" }));
     assert_eq!(answer["pixel_format"], json!("palette8"));
@@ -784,7 +849,7 @@ fn a_saved_setting_names_the_choice() {
     let decoded = read_pcx(&output.join("frame0001.pcx"));
     assert_eq!(decoded.format, PixelFormat::Palette8);
     for pixel in 0..PIXELS {
-        assert_eq!(decoded.image.rgb[pixel * 3..pixel * 3 + 3], expected_rgb());
+        assert_eq!(decoded.rgb()[pixel * 3..pixel * 3 + 3], expected_rgb());
     }
 }
 
@@ -835,11 +900,7 @@ fn the_import_reads_the_pictures_back() {
     );
     assert_eq!(
         written_names(&answer),
-        vec![
-            "frame0001.pcx",
-            "frame0002.pcx",
-            "frame0003.pcx",
-        ]
+        vec!["frame0001.pcx", "frame0002.pcx", "frame0003.pcx",]
     );
 
     // The pictures survive the round trip through the imported source.
@@ -853,15 +914,15 @@ fn the_import_reads_the_pictures_back() {
     for (frame, name) in written_names(&answer).iter().enumerate() {
         let before = read_pcx(&sequence.join(name));
         let after = read_pcx(&again.join(name));
-        assert_eq!(before.image.width, after.image.width);
-        assert_eq!(before.image.height, after.image.height);
-        let before_alpha = before.image.alpha.expect("the picture carries its alpha");
-        let after_alpha = after.image.alpha.expect("the picture carries its alpha");
+        assert_eq!(before.width(), after.width());
+        assert_eq!(before.height(), after.height());
+        let before_alpha = before.alpha().expect("the picture carries its alpha");
+        let after_alpha = after.alpha().expect("the picture carries its alpha");
         for pixel in 0..PIXELS {
             let x = (pixel % WIDTH as usize) as u32;
             assert_eq!(
-                after.image.rgb[pixel * 3..pixel * 3 + 3],
-                before.image.rgb[pixel * 3..pixel * 3 + 3],
+                after.rgb()[pixel * 3..pixel * 3 + 3],
+                before.rgb()[pixel * 3..pixel * 3 + 3],
                 "the picture {name} pixel {pixel} keeps its colour through the import"
             );
             assert_eq!(
@@ -870,8 +931,7 @@ fn the_import_reads_the_pictures_back() {
                 "the written picture {name} pixel {pixel} holds the alpha of its frame"
             );
             assert_eq!(
-                after_alpha[pixel],
-                before_alpha[pixel],
+                after_alpha[pixel], before_alpha[pixel],
                 "the picture {name} pixel {pixel} keeps its alpha through the import"
             );
         }
@@ -904,7 +964,10 @@ fn the_import_reads_one_named_picture() {
     assert_eq!(answer["width"], json!(16));
     assert_eq!(answer["height"], json!(8));
     assert_eq!(answer["pixel_format"], json!("rgb24"));
-    assert!(restored.is_file(), "the import writes the source it was asked for");
+    assert!(
+        restored.is_file(),
+        "the import writes the source it was asked for"
+    );
 }
 
 #[test]
@@ -1065,7 +1128,13 @@ fn the_import_never_destroys_a_file_it_does_not_own() {
     // No staging file is left behind by a refused import.
     let leftovers = fs::read_dir(&root)
         .expect("the folder is there")
-        .map(|entry| entry.expect("an entry").file_name().to_string_lossy().to_string())
+        .map(|entry| {
+            entry
+                .expect("an entry")
+                .file_name()
+                .to_string_lossy()
+                .to_string()
+        })
         .filter(|name| name.contains(".tmp"))
         .collect::<Vec<String>>();
     assert!(
@@ -1094,7 +1163,10 @@ fn the_import_never_destroys_a_file_it_does_not_own() {
         }),
     );
     assert_eq!(answer["frames"], json!(1));
-    assert!(owned.is_file(), "the import writes the source it was asked for");
+    assert!(
+        owned.is_file(),
+        "the import writes the source it was asked for"
+    );
 }
 
 #[test]
@@ -1378,14 +1450,14 @@ fn the_served_surface_writes_the_sequence() {
     names.sort();
     assert_eq!(names, vec!["served01.pcx", "served02.pcx", "served03.pcx"]);
     let decoded = read_pcx(&output.join("served01.pcx"));
-    assert_eq!(decoded.image.width, WIDTH);
-    assert_eq!(decoded.image.height, HEIGHT);
+    assert_eq!(decoded.width(), WIDTH);
+    assert_eq!(decoded.height(), HEIGHT);
     assert!(
-        decoded.image.alpha.is_some(),
+        decoded.alpha().is_some(),
         "the served picture carries its alpha plane"
     );
     for pixel in 0..PIXELS {
-        assert_eq!(decoded.image.rgb[pixel * 3..pixel * 3 + 3], expected_rgb());
+        assert_eq!(decoded.rgb()[pixel * 3..pixel * 3 + 3], expected_rgb());
     }
 }
 
@@ -1426,6 +1498,7 @@ fn the_published_fields_round_trip_and_a_misspelled_field_is_refused() {
     request.insert("start_number".into(), json!(1));
     request.insert("digits".into(), json!(2));
     request.insert("overwrite".into(), json!(true));
+    request.insert("manifest_write_buffer_bytes".into(), json!(131_072));
 
     // The published surface and the request agree on the field names.
     let tools = server.tools_list();
@@ -1440,16 +1513,16 @@ fn the_published_fields_round_trip_and_a_misspelled_field_is_refused() {
         .as_object()
         .expect("the published properties are an object");
     for key in request.keys() {
-        assert!(
-            properties.contains_key(key),
-            "the {key} field is published"
-        );
+        assert!(properties.contains_key(key), "the {key} field is published");
     }
 
     // The whole request, every field under its own name, is accepted.
     let answer = server.call("pcx_sequence", Value::Object(request.clone()));
     assert_eq!(answer["isError"], false, "{answer}");
-    assert!(output.join("round01.pcx").is_file(), "the pictures are written");
+    assert!(
+        output.join("round01.pcx").is_file(),
+        "the pictures are written"
+    );
 
     // Every field, spelled wrongly, is refused and named in the refusal.
     for key in request.keys() {
@@ -1477,10 +1550,7 @@ fn the_widget_control_declares_only_fields_the_served_surface_accepts() {
     ))
     .expect("the operations widget declaration parses");
     let control = document["controls"]["pcx_sequence"].clone();
-    assert!(
-        !control.is_null(),
-        "the operation carries a .dzv3 control"
-    );
+    assert!(!control.is_null(), "the operation carries a .dzv3 control");
     let specs = control["fields"]
         .as_array()
         .expect("the control declares fields")
@@ -1604,9 +1674,39 @@ fn finding1_cli_import_and_preview_decode_one_two_and_four_bit_pcx() {
         [225, 235, 245],
     ];
 
-    let one_bit = build_test_pcx(5, Compression::Rle, 1, 1, 8, 2, 2, None, &[0b1010_0101, 0, 0b0101_1010, 0]);
-    let two_bit = build_test_pcx(5, Compression::Rle, 2, 1, 4, 2, 2, Some(&pal), &[0x1B, 0, 0xE4, 0]);
-    let four_bit = build_test_pcx(5, Compression::Rle, 4, 1, 4, 2, 2, Some(&pal), &[0x19, 0xEF, 0x23, 0x45]);
+    let one_bit = build_test_pcx(
+        5,
+        Compression::Rle,
+        1,
+        1,
+        8,
+        2,
+        2,
+        None,
+        &[0b1010_0101, 0, 0b0101_1010, 0],
+    );
+    let two_bit = build_test_pcx(
+        5,
+        Compression::Rle,
+        2,
+        1,
+        4,
+        2,
+        2,
+        Some(&pal),
+        &[0x1B, 0, 0xE4, 0],
+    );
+    let four_bit = build_test_pcx(
+        5,
+        Compression::Rle,
+        4,
+        1,
+        4,
+        2,
+        2,
+        Some(&pal),
+        &[0x19, 0xEF, 0x23, 0x45],
+    );
 
     for (label, bytes, expected_w, expected_h, first_rgb) in [
         ("one-bit", one_bit, 8u32, 2u32, [255u8, 255, 255]),
@@ -1686,11 +1786,14 @@ fn finding3_oversized_pcx_header_is_refused_in_cli_and_preview() {
     );
 
     // Also verify preview_stills accounts for `resident` before allocating.
-    let valid = pcx::encode(&flat_picture(8, 8, [10, 20, 30]), PixelFormat::Rgb24, Compression::Rle)
-        .unwrap()
-        .bytes;
+    let valid = pcx::encode(
+        &flat_picture(8, 8, [10, 20, 30]),
+        PixelFormat::Rgb24,
+        Compression::Rle,
+    )
+    .unwrap();
     assert!(
-        disc_library::preview_stills::decode_pcx_bytes(&valid, usize::MAX).is_err(),
+        disc_library::preview_stills::decode_pcx_bytes(valid.bytes(), usize::MAX).is_err(),
         "preview decoder must refuse when resident exceeds configured budget"
     );
 }
@@ -1704,13 +1807,26 @@ fn finding4_malformed_sidecar_does_not_block_absent_output_or_source_folder() {
     let src_dir = root.join("frames");
     fs::create_dir_all(&src_dir).unwrap();
     let frame = src_dir.join("frame0001.pcx");
-    write_pcx(&frame, &flat_picture(8, 4, [10, 20, 30]), PixelFormat::Rgb24, Compression::Rle);
+    write_pcx(
+        &frame,
+        &flat_picture(8, 4, [10, 20, 30]),
+        PixelFormat::Rgb24,
+        Compression::Rle,
+    );
     // Corrupt the source folder bookkeeping manifest as well.
-    fs::write(src_dir.join(".pcx-sequence.json"), "{corrupt-source-manifest").unwrap();
+    fs::write(
+        src_dir.join(".pcx-sequence.json"),
+        "{corrupt-source-manifest",
+    )
+    .unwrap();
 
     // Corrupt the destination sidecar while the destination itself is absent.
     let dst = root.join("blocked.mov");
-    fs::write(root.join(".blocked.mov.pcx-sequence.json"), "{not-valid-json").unwrap();
+    fs::write(
+        root.join(".blocked.mov.pcx-sequence.json"),
+        "{not-valid-json",
+    )
+    .unwrap();
     assert!(!dst.exists());
 
     let answer = run(
@@ -1722,9 +1838,13 @@ fn finding4_malformed_sidecar_does_not_block_absent_output_or_source_folder() {
         }),
     );
     assert_eq!(answer["frames"], json!(1), "{answer}");
-    assert!(dst.is_file(), "absent output must be created despite malformed sidecar");
+    assert!(
+        dst.is_file(),
+        "absent output must be created despite malformed sidecar"
+    );
     let manifest_text = fs::read_to_string(root.join(".blocked.mov.pcx-sequence.json")).unwrap();
-    let manifest: Value = serde_json::from_str(&manifest_text).expect("rewritten sidecar is valid JSON");
+    let manifest: Value =
+        serde_json::from_str(&manifest_text).expect("rewritten sidecar is valid JSON");
     assert!(manifest["files"]["blocked.mov"].is_string());
 }
 
@@ -1809,8 +1929,14 @@ fn finding6_shorter_overwrite_cleans_stale_frames_and_mid_failure_persists_manif
     );
     assert_eq!(shorter["frames"], json!(1));
     assert!(seq_dir.join("frame0001.pcx").is_file());
-    assert!(!seq_dir.join("frame0002.pcx").exists(), "stale frame0002.pcx must be removed");
-    assert!(!seq_dir.join("frame0003.pcx").exists(), "stale frame0003.pcx must be removed");
+    assert!(
+        !seq_dir.join("frame0002.pcx").exists(),
+        "stale frame0002.pcx must be removed"
+    );
+    assert!(
+        !seq_dir.join("frame0003.pcx").exists(),
+        "stale frame0003.pcx must be removed"
+    );
 
     let imported = root.join("reimported.mov");
     let import_answer = run(
@@ -1821,7 +1947,11 @@ fn finding6_shorter_overwrite_cleans_stale_frames_and_mid_failure_persists_manif
             "output": imported.to_string_lossy(),
         }),
     );
-    assert_eq!(import_answer["frames"], json!(1), "import sees only the 1 current frame");
+    assert_eq!(
+        import_answer["frames"],
+        json!(1),
+        "import sees only the 1 current frame"
+    );
 
     // Part B: mid-export failure persists manifest for already-written files so overwrite retry works.
     let retry_dir = root.join("retry");
@@ -1847,7 +1977,10 @@ fn finding6_shorter_overwrite_cleans_stale_frames_and_mid_failure_persists_manif
         failure.contains("it is not a file this operation wrote"),
         "blocker caused mid-export refusal: {failure}"
     );
-    assert!(retry_dir.join("frame0001.pcx").is_file(), "frame 1 was written before failure");
+    assert!(
+        retry_dir.join("frame0001.pcx").is_file(),
+        "frame 1 was written before failure"
+    );
     assert!(
         retry_dir.join(".pcx-sequence.json").is_file(),
         "manifest must be persisted even after a mid-export failure"
@@ -1932,7 +2065,11 @@ fn finding8_exact_is_truthful_for_8bit_exact_and_16bit_lossy_sources() {
         &root.join("out-exact-rgba32"),
         json!({ "pixel_format": "rgba32", "alpha": "keep" }),
     );
-    assert_eq!(kept["exact"], json!(true), "8-bit-exact RGBA -> rgba32 keep is truly exact");
+    assert_eq!(
+        kept["exact"],
+        json!(true),
+        "8-bit-exact RGBA -> rgba32 keep is truly exact"
+    );
 
     let dropped_by_fmt = export(
         &data,
@@ -1976,7 +2113,11 @@ fn finding8_exact_is_truthful_for_8bit_exact_and_16bit_lossy_sources() {
             &root.join(format!("out-opaque-{fmt}")),
             json!({ "pixel_format": fmt, "alpha": "keep" }),
         );
-        assert_eq!(res["exact"], json!(true), "opaque 8-bit-exact -> {fmt} is exact");
+        assert_eq!(
+            res["exact"],
+            json!(true),
+            "opaque 8-bit-exact -> {fmt} is exact"
+        );
     }
 
     // 3) 16-bit source with non-8-bit alpha (32768) -> truncated -> exact: false.
@@ -1995,5 +2136,1333 @@ fn finding8_exact_is_truthful_for_8bit_exact_and_16bit_lossy_sources() {
         &root.join("out-lossy-alpha"),
         json!({ "pixel_format": "rgba32", "alpha": "keep" }),
     );
-    assert_eq!(res["exact"], json!(false), "16-bit alpha truncation must report exact: false");
+    assert_eq!(
+        res["exact"],
+        json!(false),
+        "16-bit alpha truncation must report exact: false"
+    );
+}
+
+/// The import keeps the pictures it reads inside the memory budget the user
+/// chose, and the uncapped mode the user chooses keeps them uncapped.
+#[test]
+fn the_import_keeps_the_pictures_inside_the_memory_budget() {
+    let scratch = Scratch::new("import-budget");
+    let root = scratch.path();
+    let data = scratch.data();
+
+    // Real pictures written by the product's own encoder.
+    let sequence = root.join("sequence");
+    fs::create_dir_all(&sequence).expect("the folder is created");
+    for index in 0..FRAMES {
+        write_pcx(
+            &sequence.join(format!("frame{:04}.pcx", index + 1)),
+            &flat_picture(WIDTH, HEIGHT, [10, 20, 30]),
+            PixelFormat::Rgb24,
+            Compression::Rle,
+        );
+    }
+
+    // A ceiling with no room refuses the import and names the budget.
+    cli_ok(
+        &data,
+        &[
+            "--memory-budget",
+            &json!({ "action": "configure", "mode": "standard", "ceiling_bytes": 1 }).to_string(),
+        ],
+    );
+    let refusal = cli_fails(
+        &data,
+        &[
+            "--pcx-sequence",
+            &json!({
+                "action": "import",
+                "source": sequence.to_string_lossy(),
+                "output": root.join("refused.mov").to_string_lossy(),
+            })
+            .to_string(),
+        ],
+    );
+    assert!(
+        refusal.contains("memory budget"),
+        "the refusal names the budget: {refusal}"
+    );
+
+    // The YOLO mode the user selects keeps the same import uncapped.
+    cli_ok(
+        &data,
+        &[
+            "--memory-budget",
+            &json!({ "action": "configure", "mode": "yolo", "ceiling_bytes": 1 }).to_string(),
+        ],
+    );
+    let restored = root.join("restored.mov");
+    let answer = run(
+        &data,
+        json!({
+            "action": "import",
+            "source": sequence.to_string_lossy(),
+            "output": restored.to_string_lossy(),
+        }),
+    );
+    assert_eq!(answer["frames"], json!(FRAMES), "{answer}");
+    assert_eq!(answer["width"], json!(WIDTH as usize), "{answer}");
+    assert_eq!(answer["height"], json!(HEIGHT as usize), "{answer}");
+    assert!(
+        restored.is_file(),
+        "the uncapped import writes the source it was asked for"
+    );
+
+    // The pictures that were read back hold the colours they were written with.
+    let picture = read_pcx(&sequence.join("frame0001.pcx"));
+    assert_eq!(picture.width(), WIDTH);
+    assert_eq!(picture.height(), HEIGHT);
+    assert_eq!(&picture.rgb()[0..3], &[10, 20, 30]);
+}
+
+/// Importing a large real PCX file charges the encoded file allocation against
+/// the active R16 budget before reading/decoding, keeps it leased across decode,
+/// isolates the refusal from smaller imports, and succeeds when Standard room
+/// or YOLO mode is configured.
+#[test]
+fn the_import_charges_a_large_pcx_file_against_the_memory_budget() {
+    const LARGE_W: u32 = 1024;
+    const LARGE_H: u32 = 1024;
+    let scratch = Scratch::new("large-pcx-memory-budget");
+    let root = scratch.path();
+    let data = scratch.data();
+
+    // Build a real 1024x1024 RGBA32 PCX with alternating high-bit samples so
+    // the product-encoded RLE file (~8 MiB) is larger than the decoded working
+    // buffers (~4 MiB).
+    let pixels = (LARGE_W * LARGE_H) as usize;
+    let mut rgb = Vec::with_capacity(pixels * 3);
+    let mut alpha = Vec::with_capacity(pixels);
+    for pixel in 0..pixels {
+        let lo = if pixel % 2 == 0 { 0xC0u8 } else { 0xC1u8 };
+        rgb.extend_from_slice(&[lo, lo ^ 0x03, lo ^ 0x05]);
+        alpha.push(lo ^ 0x07);
+    }
+    let large_image = Image::new(LARGE_W, LARGE_H, rgb, Some(alpha)).expect("large image builds");
+    let large_path = root.join("large.pcx");
+    write_pcx(
+        &large_path,
+        &large_image,
+        PixelFormat::Rgba32,
+        Compression::Rle,
+    );
+    let file_len = fs::metadata(&large_path)
+        .expect("large PCX exists on disk")
+        .len();
+    let scanline_bytes = (LARGE_W as u64).next_multiple_of(2) * 4;
+    let working_bytes = scanline_bytes + (pixels as u64) * 4;
+    assert!(
+        file_len > working_bytes,
+        "large PCX file ({file_len} B) must exceed decoded working size ({working_bytes} B)"
+    );
+
+    // A small real PCX file to verify scoped-failure isolation in Standard mode.
+    let small_path = root.join("small.pcx");
+    write_pcx(
+        &small_path,
+        &flat_picture(16, 16, [25, 50, 75]),
+        PixelFormat::Rgb24,
+        Compression::Rle,
+    );
+
+    // 1. Finite Standard ceiling above decoded working size (~4 MiB) but below
+    //    the encoded file size (~8 MiB): import must refuse the file allocation
+    //    before reading or decoding it.
+    let below_file_ceiling = working_bytes + 1_048_576;
+    assert!(below_file_ceiling < file_len);
+    cli_ok(
+        &data,
+        &[
+            "--memory-budget",
+            &json!({
+                "action": "configure",
+                "mode": "standard",
+                "ceiling_bytes": below_file_ceiling
+            })
+            .to_string(),
+        ],
+    );
+    let refused_file_out = root.join("refused-file.mov");
+    let refusal = cli_fails(
+        &data,
+        &[
+            "--pcx-sequence",
+            &json!({
+                "action": "import",
+                "source": large_path.to_string_lossy(),
+                "output": refused_file_out.to_string_lossy(),
+            })
+            .to_string(),
+        ],
+    );
+    assert!(
+        refusal.contains("memory budget") && refusal.contains(&file_len.to_string()),
+        "refusal must charge the encoded file size ({file_len}) against the budget: {refusal}"
+    );
+    assert!(
+        !refused_file_out.exists(),
+        "refused large-file import must not write an output movie"
+    );
+
+    // 2. Scoped failure isolation: a smaller import still succeeds under the
+    //    exact same finite Standard ceiling.
+    let small_out = root.join("small.mov");
+    let small_answer = run(
+        &data,
+        json!({
+            "action": "import",
+            "source": small_path.to_string_lossy(),
+            "output": small_out.to_string_lossy(),
+        }),
+    );
+    assert_eq!(small_answer["frames"], json!(1), "{small_answer}");
+    assert_eq!(small_answer["width"], json!(16), "{small_answer}");
+    assert_eq!(small_answer["height"], json!(16), "{small_answer}");
+    assert!(small_out.is_file(), "smaller import succeeds cleanly");
+
+    // 3. Finite Standard ceiling above file_len (~8 MiB) and above working_bytes
+    //    (~4 MiB), yet below file_len + working_bytes (~12 MiB): file stays
+    //    charged in the ledger while pcx::decode runs, so decode refuses against
+    //    the reduced headroom (ceiling - file_len).
+    let headroom_after_file = 1_048_576u64;
+    let below_peak_ceiling = file_len + headroom_after_file;
+    assert!(below_peak_ceiling < file_len + working_bytes);
+    cli_ok(
+        &data,
+        &[
+            "--memory-budget",
+            &json!({
+                "action": "configure",
+                "mode": "standard",
+                "ceiling_bytes": below_peak_ceiling
+            })
+            .to_string(),
+        ],
+    );
+    let refused_peak_out = root.join("refused-peak.mov");
+    let peak_refusal = cli_fails(
+        &data,
+        &[
+            "--pcx-sequence",
+            &json!({
+                "action": "import",
+                "source": large_path.to_string_lossy(),
+                "output": refused_peak_out.to_string_lossy(),
+            })
+            .to_string(),
+        ],
+    );
+    // Remaining headroom during decode reflects both the encoded file lease and
+    // the live collected file-list lease, so reported headroom is slightly
+    // below `headroom_after_file` (by the single PathBuf entry lease).
+    let reported_headroom = peak_refusal
+        .split('(')
+        .nth(1)
+        .and_then(|rest| rest.split_whitespace().next())
+        .and_then(|num| num.parse::<u64>().ok())
+        .unwrap_or(u64::MAX);
+    assert!(
+        peak_refusal.contains("memory budget")
+            && peak_refusal.contains(&working_bytes.to_string())
+            && reported_headroom <= headroom_after_file
+            && reported_headroom >= headroom_after_file.saturating_sub(4096),
+        "decode refusal must reflect remaining headroom after file + path leases ({reported_headroom} vs {headroom_after_file}): {peak_refusal}"
+    );
+    assert!(
+        !refused_peak_out.exists(),
+        "refused peak import must not write an output movie"
+    );
+
+    // 4. Roomy Standard ceiling covering peak (32 MiB) imports the large PCX cleanly.
+    cli_ok(
+        &data,
+        &[
+            "--memory-budget",
+            &json!({
+                "action": "configure",
+                "mode": "standard",
+                "ceiling_bytes": 32 * 1024 * 1024
+            })
+            .to_string(),
+        ],
+    );
+    let standard_out = root.join("standard-large.mov");
+    let standard_answer = run(
+        &data,
+        json!({
+            "action": "import",
+            "source": large_path.to_string_lossy(),
+            "output": standard_out.to_string_lossy(),
+        }),
+    );
+    assert_eq!(standard_answer["frames"], json!(1), "{standard_answer}");
+    assert_eq!(
+        standard_answer["width"],
+        json!(LARGE_W as usize),
+        "{standard_answer}"
+    );
+    assert_eq!(
+        standard_answer["height"],
+        json!(LARGE_H as usize),
+        "{standard_answer}"
+    );
+    assert_eq!(
+        standard_answer["alpha_written"],
+        json!(true),
+        "{standard_answer}"
+    );
+    assert!(
+        standard_out.is_file() && fs::metadata(&standard_out).unwrap().len() > 0,
+        "roomy Standard import writes a nonempty movie"
+    );
+
+    // 5. YOLO mode with the tight ceiling still configured imports the same
+    //    large PCX uncapped and preserves real pixel and alpha samples.
+    cli_ok(
+        &data,
+        &[
+            "--memory-budget",
+            &json!({
+                "action": "configure",
+                "mode": "yolo",
+                "ceiling_bytes": below_file_ceiling
+            })
+            .to_string(),
+        ],
+    );
+    let yolo_out = root.join("yolo-large.mov");
+    let yolo_answer = run(
+        &data,
+        json!({
+            "action": "import",
+            "source": large_path.to_string_lossy(),
+            "output": yolo_out.to_string_lossy(),
+        }),
+    );
+    assert_eq!(yolo_answer["frames"], json!(1), "{yolo_answer}");
+    assert_eq!(
+        yolo_answer["width"],
+        json!(LARGE_W as usize),
+        "{yolo_answer}"
+    );
+    assert_eq!(
+        yolo_answer["height"],
+        json!(LARGE_H as usize),
+        "{yolo_answer}"
+    );
+    assert_eq!(yolo_answer["alpha_written"], json!(true), "{yolo_answer}");
+    assert!(
+        yolo_out.is_file() && fs::metadata(&yolo_out).unwrap().len() > 0,
+        "YOLO import writes a nonempty movie"
+    );
+
+    // Round-trip the imported large MOV back through PCX export and verify samples.
+    let reexported = root.join("reexported");
+    let export_answer = export(
+        &data,
+        &yolo_out,
+        &reexported,
+        json!({
+            "pixel_format": "rgba32",
+            "compression": "rle",
+            "alpha": "keep",
+        }),
+    );
+    assert_eq!(export_answer["frames"], json!(1), "{export_answer}");
+    let checked =
+        pcx::decode_file(&reexported.join("frame0001.pcx")).expect("re-exported large PCX decodes");
+    assert_eq!(checked.width(), LARGE_W);
+    assert_eq!(checked.height(), LARGE_H);
+    assert_eq!(checked.colour(0), [0xC0, 0xC3, 0xC5]);
+    assert_eq!(checked.colour(1), [0xC1, 0xC2, 0xC4]);
+    let checked_alpha = checked.alpha().expect("re-exported alpha plane");
+    assert_eq!(checked_alpha[0], 0xC7);
+    assert_eq!(checked_alpha[1], 0xC6);
+}
+
+/// Exporting a multi-frame real movie accounts for per-worker batch buffers,
+/// `pcx::encode` scanline and output leases, and live collected `Encoded`
+/// results against the active R16 memory budget:
+/// - refuses cleanly when headroom covers only the reader and cannot fit even
+///   one worker's batch + encode peak;
+/// - isolates that refusal so a smaller movie still exports cleanly under the
+///   same Standard ceiling;
+/// - scales down concurrent worker count when Standard headroom fits a single
+///   worker but not full multicore concurrency;
+/// - runs uncapped in YOLO mode while producing verified round-trip frames.
+#[test]
+fn the_export_accounts_for_encode_buffers_and_worker_count_in_memory_budget() {
+    const EXP_W: u32 = 256;
+    const EXP_H: u32 = 256;
+    const EXP_FRAMES: usize = 4;
+    let scratch = Scratch::new("export-memory-budget");
+    let root = scratch.path();
+    let data = scratch.data();
+
+    // Build a real 4-frame 256x256 uncompressed RGBA movie whose alternating
+    // high-bit samples force worst-case ~2x PCX RLE expansion on every frame.
+    let pixels = (EXP_W * EXP_H) as usize;
+    let mut pictures = Vec::with_capacity(EXP_FRAMES);
+    for frame in 0..EXP_FRAMES {
+        let mut colours = Vec::with_capacity(pixels);
+        let mut alpha = Vec::with_capacity(pixels);
+        let tag = (frame as u8) & 0x07;
+        for pixel in 0..pixels {
+            let lo = if pixel % 2 == 0 { 0xC0u8 } else { 0xC1u8 };
+            let r = lo ^ tag;
+            let g = lo ^ 0x08;
+            let b = lo ^ 0x10;
+            let a = lo ^ 0x18;
+            colours.push(Colour::new(
+                u16::from(r) * 257,
+                u16::from(g) * 257,
+                u16::from(b) * 257,
+            ));
+            alpha.push(u16::from(a) * 257);
+        }
+        pictures.push(
+            Picture::with_alpha(EXP_W, EXP_H, colours, Some(alpha))
+                .expect("export budget fixture picture builds"),
+        );
+    }
+    let large_movie = root.join("large.mov");
+    write_uncompressed_rgba(&large_movie, &pictures);
+
+    // Build a small 1-frame 16x16 movie to verify scoped-failure isolation.
+    let small_pic = Picture::with_alpha(
+        16,
+        16,
+        vec![Colour::new(0x40 * 257, 0x80 * 257, 0xC0 * 257); 256],
+        Some(vec![65_535; 256]),
+    )
+    .expect("small fixture builds");
+    let small_movie = root.join("small.mov");
+    write_uncompressed_rgba(&small_movie, &[small_pic]);
+
+    // Streaming reader base peak for 256x256 (512 KiB/frame):
+    //   reader_peak = 5 * frame (~2.5 MiB) + index (~640 B)
+    //   decode_group_bytes = 1 uncompressed b64a packet (512 KiB)
+    //   total reader_lease ~= 3.0 MiB
+    // One worker slot (streaming cache + batch + RGBA conversion + worst-case
+    // Rgba32 RLE scanline 256 KiB + output 512 KiB) ~= 2.0 MiB.
+    // So 3.5 MiB fits reader_lease (~3.0 MiB) cleanly, yet cannot admit even
+    // 1 worker's batch + encode peak (~2.0 MiB).
+    let reader_only_ceiling = 3_670_016u64; // 3.5 MiB
+    cli_ok(
+        &data,
+        &[
+            "--memory-budget",
+            &json!({
+                "action": "configure",
+                "mode": "standard",
+                "ceiling_bytes": reader_only_ceiling
+            })
+            .to_string(),
+        ],
+    );
+    let refused_dir = root.join("refused-export");
+    let refusal = cli_fails(
+        &data,
+        &[
+            "--pcx-sequence",
+            &json!({
+                "action": "export",
+                "source": large_movie.to_string_lossy(),
+                "output": refused_dir.to_string_lossy(),
+                "pixel_format": "rgba32",
+                "compression": "rle",
+                "alpha": "keep",
+            })
+            .to_string(),
+        ],
+    );
+    assert!(
+        refusal.contains("memory budget") && refusal.contains("encoding"),
+        "export refusal must charge worker encode slot against the memory budget: {refusal}"
+    );
+    assert!(
+        !refused_dir.exists(),
+        "refused export must not create the output folder or partial files"
+    );
+
+    // Scoped failure isolation: the small movie exports cleanly under the exact
+    // same 3.5 MiB Standard ceiling.
+    let small_out = root.join("small-export");
+    let small_answer = export(
+        &data,
+        &small_movie,
+        &small_out,
+        json!({
+            "pixel_format": "rgba32",
+            "compression": "rle",
+            "alpha": "keep",
+        }),
+    );
+    assert_eq!(small_answer["frames"], json!(1), "{small_answer}");
+    let small_decoded = read_pcx(&small_out.join("frame0001.pcx"));
+    assert_eq!(small_decoded.colour(0), [0x40, 0x80, 0xC0]);
+
+    // Single-worker Standard ceiling (~5.5 MiB): fits reader (~3.0 MiB) plus
+    // 1 worker (~2.0 MiB) while staying well below 4 concurrent workers
+    // (~11.0 MiB). Export must scale workers down to fit and write all 4 frames.
+    let single_worker_ceiling = 5_767_168u64; // 5.5 MiB
+    cli_ok(
+        &data,
+        &[
+            "--memory-budget",
+            &json!({
+                "action": "configure",
+                "mode": "standard",
+                "ceiling_bytes": single_worker_ceiling
+            })
+            .to_string(),
+        ],
+    );
+    let budgeted_out = root.join("budgeted-export");
+    let budgeted_answer = export(
+        &data,
+        &large_movie,
+        &budgeted_out,
+        json!({
+            "pixel_format": "rgba32",
+            "compression": "rle",
+            "alpha": "keep",
+        }),
+    );
+    assert_eq!(
+        budgeted_answer["frames"],
+        json!(EXP_FRAMES),
+        "{budgeted_answer}"
+    );
+    assert_eq!(budgeted_answer["width"], json!(EXP_W as usize));
+    assert_eq!(budgeted_answer["height"], json!(EXP_H as usize));
+    assert_eq!(budgeted_answer["exact"], json!(true));
+    for frame in 0..EXP_FRAMES {
+        let decoded = read_pcx(&budgeted_out.join(format!("frame{:04}.pcx", frame + 1)));
+        let tag = (frame as u8) & 0x07;
+        assert_eq!(decoded.colour(0), [0xC0 ^ tag, 0xC0 ^ 0x08, 0xC0 ^ 0x10]);
+        assert_eq!(decoded.colour(1), [0xC1 ^ tag, 0xC1 ^ 0x08, 0xC1 ^ 0x10]);
+        let alpha = decoded.alpha().expect("exported alpha plane");
+        assert_eq!(alpha[0], 0xC0 ^ 0x18);
+        assert_eq!(alpha[1], 0xC1 ^ 0x18);
+    }
+
+    // YOLO mode with a 1-byte ceiling lifts software budget refusals and
+    // exports all 4 frames cleanly.
+    cli_ok(
+        &data,
+        &[
+            "--memory-budget",
+            &json!({
+                "action": "configure",
+                "mode": "yolo",
+                "ceiling_bytes": 1
+            })
+            .to_string(),
+        ],
+    );
+    let yolo_out = root.join("yolo-export");
+    let yolo_answer = export(
+        &data,
+        &large_movie,
+        &yolo_out,
+        json!({
+            "pixel_format": "rgba32",
+            "compression": "rle",
+            "alpha": "keep",
+        }),
+    );
+    assert_eq!(yolo_answer["frames"], json!(EXP_FRAMES), "{yolo_answer}");
+    assert_eq!(yolo_answer["exact"], json!(true));
+    let yolo_last = read_pcx(&yolo_out.join("frame0004.pcx"));
+    assert_eq!(yolo_last.colour(0), [0xC0 ^ 3, 0xC0 ^ 0x08, 0xC0 ^ 0x10]);
+    assert_eq!(yolo_last.alpha().expect("yolo alpha")[0], 0xC0 ^ 0x18);
+}
+
+/// Exporting a high-cardinality movie (every pixel a unique 24-bit colour) in
+/// `palette8` mode through the public CLI operation accounts for the real
+/// Palette8 quantisation peak (`pixel_colour` + `colours` + `HashMap` growth):
+/// - refuses a Standard ceiling that would have fit the old 13 B/px formula
+///   but cannot hold the true Palette8 quantisation peak;
+/// - isolates that refusal so a smaller movie still exports cleanly under the
+///   same Standard ceiling;
+/// - succeeds when the Standard ceiling covers reader + 1 true Palette8 worker
+///   slot, writing valid decodable `Palette8` PCX frames;
+/// - succeeds uncapped in YOLO mode.
+#[test]
+fn the_export_accounts_for_high_cardinality_palette8_peak_in_memory_budget() {
+    const W: u32 = 256;
+    const H: u32 = 256;
+    const EXP_FRAMES: usize = 3;
+    let scratch = Scratch::new("palette8-high-cardinality-budget");
+    let root = scratch.path();
+    let data = scratch.data();
+
+    // Build a real 3-frame 256x256 movie where every frame has 65,536 distinct
+    // 24-bit RGB colours (maximum cardinality for 256x256).
+    let pixels = (W * H) as usize;
+    let mut pictures = Vec::with_capacity(EXP_FRAMES);
+    for frame in 0..EXP_FRAMES {
+        let mut colours = Vec::with_capacity(pixels);
+        let shift = (frame as u8).wrapping_mul(53);
+        for p in 0..pixels {
+            let r = ((p & 0xFF) as u8).wrapping_add(shift);
+            let g = (((p >> 8) & 0xFF) as u8).wrapping_add(shift);
+            let b = (((p.wrapping_mul(37) >> 4) & 0xFF) as u8) ^ shift;
+            colours.push(Colour::new(
+                u16::from(r) * 257,
+                u16::from(g) * 257,
+                u16::from(b) * 257,
+            ));
+        }
+        pictures.push(
+            Picture::with_alpha(W, H, colours, Some(vec![65_535; pixels]))
+                .expect("high-cardinality fixture picture builds"),
+        );
+    }
+    let high_card_movie = root.join("high-cardinality.mov");
+    write_uncompressed_rgba(&high_card_movie, &pictures);
+
+    let small_pic = Picture::with_alpha(
+        16,
+        16,
+        vec![Colour::new(0x20 * 257, 0x60 * 257, 0xA0 * 257); 256],
+        Some(vec![65_535; 256]),
+    )
+    .expect("small picture builds");
+    let small_movie = root.join("small.mov");
+    write_uncompressed_rgba(&small_movie, &[small_pic]);
+
+    // Streaming reader base peak (~3.0 MiB) + non_encode_slot (~1.25 MiB):
+    // - Old 13 B/px Palette8 peak was ~0.81 MiB -> old 1-worker total ~5.06 MiB.
+    // - True Palette8 peak (pixel_colour + colours + HashMap rehash) is ~2.19 MiB
+    //   -> true 1-worker total ~6.44 MiB.
+    // A 5.5 MiB Standard ceiling sits strictly above the old underestimated
+    // single-worker peak yet below the true high-cardinality peak.
+    let pal_peak =
+        pcx::encode_peak_bytes(W, H, PixelFormat::Palette8, Compression::Rle).expect("peak");
+    assert!(
+        pal_peak > (pixels as u64) * 30,
+        "true Palette8 peak is {pal_peak}"
+    );
+    let underestimated_ceiling = 5_767_168u64; // 5.5 MiB
+    cli_ok(
+        &data,
+        &[
+            "--memory-budget",
+            &json!({
+                "action": "configure",
+                "mode": "standard",
+                "ceiling_bytes": underestimated_ceiling
+            })
+            .to_string(),
+        ],
+    );
+    let refused_dir = root.join("refused-pal8");
+    let refusal = cli_fails(
+        &data,
+        &[
+            "--pcx-sequence",
+            &json!({
+                "action": "export",
+                "source": high_card_movie.to_string_lossy(),
+                "output": refused_dir.to_string_lossy(),
+                "pixel_format": "palette8",
+                "compression": "rle",
+                "alpha": "discard",
+            })
+            .to_string(),
+        ],
+    );
+    assert!(
+        refusal.contains("memory budget") && refusal.contains("encoding"),
+        "high-cardinality Palette8 export must refuse underestimated Standard ceiling: {refusal}"
+    );
+    assert!(
+        !refused_dir.exists(),
+        "refused Palette8 export must not create the output folder"
+    );
+
+    // Scoped failure isolation: a smaller movie exports cleanly in palette8
+    // under the exact same 5.5 MiB Standard ceiling.
+    let small_out = root.join("small-pal8");
+    let small_answer = export(
+        &data,
+        &small_movie,
+        &small_out,
+        json!({
+            "pixel_format": "palette8",
+            "compression": "rle",
+            "alpha": "discard",
+        }),
+    );
+    assert_eq!(small_answer["frames"], json!(1), "{small_answer}");
+    assert_eq!(small_answer["exact"], json!(true));
+
+    // A 7.5 MiB Standard ceiling covers reader (~3.0 MiB) + 1 true Palette8
+    // worker (~3.5 MiB), while scaling down concurrency below 3 workers.
+    cli_ok(
+        &data,
+        &[
+            "--memory-budget",
+            &json!({
+                "action": "configure",
+                "mode": "standard",
+                "ceiling_bytes": 7_864_320u64
+            })
+            .to_string(),
+        ],
+    );
+    let standard_out = root.join("standard-pal8");
+    let standard_answer = export(
+        &data,
+        &high_card_movie,
+        &standard_out,
+        json!({
+            "pixel_format": "palette8",
+            "compression": "rle",
+            "alpha": "discard",
+        }),
+    );
+    assert_eq!(
+        standard_answer["frames"],
+        json!(EXP_FRAMES),
+        "{standard_answer}"
+    );
+    assert_eq!(standard_answer["pixel_format"], json!("palette8"));
+    assert_eq!(
+        standard_answer["exact"],
+        json!(false),
+        "65,536 distinct colours require lossy median cut"
+    );
+    for frame in 0..EXP_FRAMES {
+        let decoded = read_pcx(&standard_out.join(format!("frame{:04}.pcx", frame + 1)));
+        assert_eq!(decoded.format, PixelFormat::Palette8);
+        assert_eq!(decoded.width(), W);
+        assert_eq!(decoded.height(), H);
+    }
+
+    // YOLO mode exports the same high-cardinality movie uncapped even under a
+    // 1-byte configured ceiling.
+    cli_ok(
+        &data,
+        &[
+            "--memory-budget",
+            &json!({
+                "action": "configure",
+                "mode": "yolo",
+                "ceiling_bytes": 1
+            })
+            .to_string(),
+        ],
+    );
+    let yolo_out = root.join("yolo-pal8");
+    let yolo_answer = export(
+        &data,
+        &high_card_movie,
+        &yolo_out,
+        json!({
+            "pixel_format": "palette8",
+            "compression": "rle",
+            "alpha": "discard",
+        }),
+    );
+    assert_eq!(yolo_answer["frames"], json!(EXP_FRAMES), "{yolo_answer}");
+    let decoded = read_pcx(&yolo_out.join("frame0003.pcx"));
+    assert_eq!(decoded.format, PixelFormat::Palette8);
+    assert_eq!(decoded.width(), W);
+    assert_eq!(decoded.height(), H);
+}
+
+/// Importing a large folder of real PCX files and/or a large manifest sidecar
+/// through the public CLI operation charges `collect_pcx_files`,
+/// `Manifest::load`, and `Manifest::save` against the active R16 memory
+/// budget, isolates refusals so smaller folders still succeed under the same
+/// ceiling, and runs uncapped in YOLO mode.
+#[test]
+fn the_import_accounts_for_large_folder_and_manifest_in_memory_budget() {
+    const LARGE_COUNT: usize = 1_500;
+    let scratch = Scratch::new("large-folder-manifest-budget");
+    let root = scratch.path();
+    let data = scratch.data();
+
+    // Encode one real 8x8 RGB24 PCX picture once and copy it into a 1,500-file
+    // folder so each individual picture is tiny (~200 B) while the folder's
+    // collected path list + JSON report exceeds 500 KiB.
+    let tiny_encoded = pcx::encode(
+        &flat_picture(8, 8, [30, 90, 150]),
+        PixelFormat::Rgb24,
+        Compression::Rle,
+    )
+    .expect("tiny PCX encodes");
+    let tiny_bytes = tiny_encoded.bytes().to_vec();
+    drop(tiny_encoded);
+
+    let large_dir = root.join("large-folder");
+    fs::create_dir_all(&large_dir).expect("large folder created");
+    for i in 1..=LARGE_COUNT {
+        fs::write(large_dir.join(format!("frame{i:06}.pcx")), &tiny_bytes).expect("frame written");
+    }
+
+    // Small 2-frame folder for scoped-failure isolation.
+    let small_dir = root.join("small-folder");
+    fs::create_dir_all(&small_dir).expect("small folder created");
+    for i in 1..=2usize {
+        fs::write(small_dir.join(format!("frame{i:04}.pcx")), &tiny_bytes)
+            .expect("small frame written");
+    }
+
+    // Small 2-frame folder accompanied by a large (~400 KiB) valid manifest
+    // sidecar recording rate [24, 1] and 4,000 entries.
+    let large_manifest_dir = root.join("large-manifest-folder");
+    fs::create_dir_all(&large_manifest_dir).expect("large manifest folder created");
+    for i in 1..=2usize {
+        fs::write(
+            large_manifest_dir.join(format!("frame{i:04}.pcx")),
+            &tiny_bytes,
+        )
+        .expect("manifest test frame written");
+    }
+    let dummy_hash = "b".repeat(64);
+    let mut manifest_json = String::from("{\n  \"files\": {\n");
+    for i in 0..4_000usize {
+        if i > 0 {
+            manifest_json.push_str(",\n");
+        }
+        manifest_json.push_str(&format!("    \"frame{i:06}.pcx\": \"{dummy_hash}\""));
+    }
+    manifest_json.push_str("\n  },\n  \"rate\": [24, 1]\n}\n");
+    let large_manifest_len = manifest_json.len() as u64;
+    assert!(
+        large_manifest_len > 300 * 1024,
+        "large manifest fixture must exceed 300 KiB ({large_manifest_len})"
+    );
+    fs::write(
+        large_manifest_dir.join(".pcx-sequence.json"),
+        &manifest_json,
+    )
+    .expect("large manifest written");
+
+    // 1. Finite Standard ceiling = 128 KiB: plenty for individual 8x8 PCX
+    //    files (~2 KiB peak), yet smaller than the 1,500-file collected path
+    //    list (~600+ KiB) and smaller than the 400 KiB manifest sidecar.
+    let tight_ceiling = 128 * 1024u64;
+    cli_ok(
+        &data,
+        &[
+            "--memory-budget",
+            &json!({
+                "action": "configure",
+                "mode": "standard",
+                "ceiling_bytes": tight_ceiling
+            })
+            .to_string(),
+        ],
+    );
+
+    // 1a. Large folder import is refused during collect_pcx_files.
+    let refused_folder_out = root.join("refused-large-folder.mov");
+    let folder_refusal = cli_fails(
+        &data,
+        &[
+            "--pcx-sequence",
+            &json!({
+                "action": "import",
+                "source": large_dir.to_string_lossy(),
+                "output": refused_folder_out.to_string_lossy(),
+            })
+            .to_string(),
+        ],
+    );
+    assert!(
+        folder_refusal.contains("the file list") && folder_refusal.contains("memory budget"),
+        "large folder import must refuse collect_pcx_files against memory budget: {folder_refusal}"
+    );
+    assert!(
+        !refused_folder_out.exists(),
+        "refused large-folder import must not write an output movie"
+    );
+
+    // 1b. Large manifest sidecar import is refused during Manifest::load
+    //     (never silently bypassed by load_lenient).
+    let refused_manifest_out = root.join("refused-large-manifest.mov");
+    let manifest_refusal = cli_fails(
+        &data,
+        &[
+            "--pcx-sequence",
+            &json!({
+                "action": "import",
+                "source": large_manifest_dir.to_string_lossy(),
+                "output": refused_manifest_out.to_string_lossy(),
+            })
+            .to_string(),
+        ],
+    );
+    assert!(
+        manifest_refusal.contains("manifest") && manifest_refusal.contains("memory budget"),
+        "large manifest import must refuse Manifest::load against memory budget: {manifest_refusal}"
+    );
+    assert!(
+        !refused_manifest_out.exists(),
+        "refused large-manifest import must not write an output movie"
+    );
+
+    // 1c. Scoped failure isolation: the small 2-frame folder imports cleanly
+    //     under the exact same 128 KiB Standard ceiling.
+    let small_out = root.join("small-folder.mov");
+    let small_answer = run(
+        &data,
+        json!({
+            "action": "import",
+            "source": small_dir.to_string_lossy(),
+            "output": small_out.to_string_lossy(),
+        }),
+    );
+    assert_eq!(small_answer["frames"], json!(2), "{small_answer}");
+    assert_eq!(small_answer["width"], json!(8));
+    assert_eq!(small_answer["height"], json!(8));
+    assert!(small_out.is_file());
+
+    // 2. Roomy Standard ceiling (16 MiB) admits both the large manifest folder
+    //    (preserving its 24/1 rate) and the 1,500-file large folder.
+    cli_ok(
+        &data,
+        &[
+            "--memory-budget",
+            &json!({
+                "action": "configure",
+                "mode": "standard",
+                "ceiling_bytes": 16 * 1024 * 1024
+            })
+            .to_string(),
+        ],
+    );
+    let manifest_ok_out = root.join("large-manifest-ok.mov");
+    let manifest_ok = run(
+        &data,
+        json!({
+            "action": "import",
+            "source": large_manifest_dir.to_string_lossy(),
+            "output": manifest_ok_out.to_string_lossy(),
+        }),
+    );
+    assert_eq!(manifest_ok["frames"], json!(2), "{manifest_ok}");
+    assert_eq!(manifest_ok["fps"], json!(24));
+    assert_eq!(manifest_ok["fps_denominator"], json!(1));
+    assert!(manifest_ok_out.is_file());
+
+    let large_ok_out = root.join("large-folder-ok.mov");
+    let large_ok = run(
+        &data,
+        json!({
+            "action": "import",
+            "source": large_dir.to_string_lossy(),
+            "output": large_ok_out.to_string_lossy(),
+        }),
+    );
+    assert_eq!(large_ok["frames"], json!(LARGE_COUNT), "{large_ok}");
+    assert_eq!(large_ok["width"], json!(8));
+    assert_eq!(large_ok["height"], json!(8));
+    assert!(large_ok_out.is_file() && fs::metadata(&large_ok_out).unwrap().len() > 0);
+    // Verify the destination sidecar manifest written by Manifest::save is valid JSON.
+    let saved_sidecar = fs::read_to_string(root.join(".large-folder-ok.mov.pcx-sequence.json"))
+        .expect("destination sidecar manifest written");
+    let parsed_sidecar: Value =
+        serde_json::from_str(&saved_sidecar).expect("saved sidecar is valid JSON");
+    assert!(parsed_sidecar["files"]["large-folder-ok.mov"].is_string());
+
+    // 3. YOLO mode with a 1-byte ceiling imports the 1,500-file folder uncapped.
+    cli_ok(
+        &data,
+        &[
+            "--memory-budget",
+            &json!({
+                "action": "configure",
+                "mode": "yolo",
+                "ceiling_bytes": 1
+            })
+            .to_string(),
+        ],
+    );
+    let yolo_large_out = root.join("yolo-large-folder.mov");
+    let yolo_large = run(
+        &data,
+        json!({
+            "action": "import",
+            "source": large_dir.to_string_lossy(),
+            "output": yolo_large_out.to_string_lossy(),
+        }),
+    );
+    assert_eq!(yolo_large["frames"], json!(LARGE_COUNT), "{yolo_large}");
+    assert!(yolo_large_out.is_file() && fs::metadata(&yolo_large_out).unwrap().len() > 0);
+}
+
+/// The manifest write buffer is runtime-configurable across CLI, persisted
+/// `settings_registry`, and served RPC (never hard-capped at 64 KiB) and is
+/// uncapped in YOLO mode. Invalid buffer values fail locally without affecting
+/// subsequent valid operations.
+#[test]
+fn the_manifest_write_buffer_is_runtime_configurable_and_uncapped_in_yolo() {
+    let scratch = Scratch::new("manifest-write-buffer-config");
+    let root = scratch.path();
+    let data = scratch.data();
+
+    // Create a 1,000-frame uncompressed movie (tiny 4x4 frames) so the exported
+    // `.pcx-sequence.json` manifest exceeds 64 KiB (~90 KiB) on real media.
+    const FRAME_COUNT: usize = 900;
+    let frame = Picture::with_alpha(4, 4, vec![Colour::new(0x40_00, 0x80_00, 0xC0_00); 16], None)
+        .expect("tiny picture built");
+    let pictures = vec![frame; FRAME_COUNT];
+    let source = root.join("tiny-900.mov");
+    write_uncompressed_rgba(&source, &pictures);
+
+    // 1. Default Standard mode uses 64 KiB for a > 64 KiB manifest.
+    let out_std = root.join("seq-std");
+    let std_answer = export(
+        &data,
+        &source,
+        &out_std,
+        json!({ "pixel_format": "rgb24", "compression": "rle" }),
+    );
+    let manifest_len = fs::metadata(out_std.join(".pcx-sequence.json"))
+        .expect("exported manifest exists")
+        .len();
+    assert!(
+        manifest_len > 64 * 1024,
+        "exported manifest must exceed 64 KiB (actual {manifest_len})"
+    );
+    assert_eq!(
+        std_answer["manifest_write_buffer_bytes"],
+        json!(64 * 1024),
+        "Standard automatic default must use 64 KiB: {std_answer}"
+    );
+
+    // 2. Explicit CLI override > 64 KiB (128 KiB) is honoured with no 64 KiB cap.
+    let out_wide = root.join("seq-wide");
+    let wide_answer = export(
+        &data,
+        &source,
+        &out_wide,
+        json!({
+            "pixel_format": "rgb24",
+            "compression": "rle",
+            "manifest_write_buffer_bytes": 131_072
+        }),
+    );
+    let wide_expected = manifest_len.min(131_072);
+    assert_eq!(
+        wide_answer["manifest_write_buffer_bytes"],
+        json!(wide_expected),
+        "explicit 128 KiB buffer must not be capped at 64 KiB: {wide_answer}"
+    );
+    assert!(wide_expected > 64 * 1024);
+
+    // 3. Persisted `pcx_sequence.manifest_write_buffer_bytes` setting drives
+    //    subsequent CLI and served RPC calls.
+    cli_ok(
+        &data,
+        &[
+            "--settings-set",
+            "pcx_sequence.manifest_write_buffer_bytes=4096",
+        ],
+    );
+    let server = Server::start(&data);
+    let out_rpc_small = root.join("seq-rpc-small");
+    let rpc_answer = server.call(
+        "pcx_sequence",
+        json!({
+            "action": "export",
+            "source": source.to_string_lossy(),
+            "output": out_rpc_small.to_string_lossy(),
+            "pixel_format": "rgb24",
+            "compression": "rle"
+        }),
+    );
+    assert_eq!(rpc_answer["isError"], false, "{rpc_answer}");
+    let rpc_payload: Value =
+        serde_json::from_str(&answer_text(&rpc_answer)).expect("RPC response JSON");
+    assert_eq!(
+        rpc_payload["manifest_write_buffer_bytes"],
+        json!(4096),
+        "persisted 4 KiB buffer setting must govern served RPC export: {rpc_payload}"
+    );
+
+    // 4. Scoped refusal: negative buffer size fails locally without degrading RPC.
+    let bad_rpc = server.call(
+        "pcx_sequence",
+        json!({
+            "action": "export",
+            "source": source.to_string_lossy(),
+            "output": root.join("seq-bad").to_string_lossy(),
+            "manifest_write_buffer_bytes": -5
+        }),
+    );
+    assert_eq!(
+        bad_rpc["isError"], true,
+        "negative buffer size must be refused"
+    );
+    assert!(!root.join("seq-bad").exists());
+
+    // Subsequent valid RPC call succeeds cleanly in the same server process.
+    let out_rpc_after = root.join("seq-rpc-after");
+    let recovered = server.call(
+        "pcx_sequence",
+        json!({
+            "action": "export",
+            "source": source.to_string_lossy(),
+            "output": out_rpc_after.to_string_lossy(),
+            "frame_count": 2,
+            "manifest_write_buffer_bytes": 4096
+        }),
+    );
+    assert_eq!(
+        recovered["isError"], false,
+        "RPC stays healthy after scoped refusal: {recovered}"
+    );
+    drop(server);
+
+    // 5. YOLO mode lifts the buffer cap completely (even with the persisted
+    //    4096 setting still stored), using the full serialized manifest length.
+    cli_ok(
+        &data,
+        &[
+            "--memory-budget",
+            &json!({
+                "action": "configure",
+                "mode": "yolo",
+                "ceiling_bytes": 1
+            })
+            .to_string(),
+        ],
+    );
+    let out_yolo = root.join("seq-yolo");
+    let yolo_answer = export(
+        &data,
+        &source,
+        &out_yolo,
+        json!({ "pixel_format": "rgb24", "compression": "rle" }),
+    );
+    let yolo_manifest_len = fs::metadata(out_yolo.join(".pcx-sequence.json"))
+        .expect("YOLO manifest exists")
+        .len();
+    assert_eq!(
+        yolo_answer["manifest_write_buffer_bytes"],
+        json!(yolo_manifest_len),
+        "YOLO mode must lift manifest write buffer cap to full serialized length: {yolo_answer}"
+    );
+    assert!(yolo_manifest_len > 64 * 1024);
+}
+
+/// Escaped-string manifests are charged before allocation through the public
+/// CLI import path, refused cleanly under a tight Standard ceiling, and
+/// accepted under a roomy ceiling or YOLO mode.
+#[test]
+fn escaped_manifest_strings_are_accounted_in_cli_import() {
+    let scratch = Scratch::new("escaped-manifest-cli-budget");
+    let root = scratch.path();
+    let data = scratch.data();
+
+    let src_dir = root.join("escaped-folder");
+    fs::create_dir_all(&src_dir).expect("folder created");
+    let frame = flat_picture(8, 8, [64, 128, 192]);
+    write_pcx(
+        &src_dir.join("frame0001.pcx"),
+        &frame,
+        PixelFormat::Rgb24,
+        Compression::Rle,
+    );
+
+    // Build a manifest with ~80 KiB of escaped string entries (each entry uses
+    // `\u0061` escapes so it would previously allocate unleased temporaries).
+    let mut entries = Vec::with_capacity(400);
+    let escaped_digest = format!("\\u0061{}", "f".repeat(120));
+    for i in 0..400usize {
+        entries.push(format!("\"frame\\u005f{i:06}.pcx\":\"{escaped_digest}\""));
+    }
+    let manifest_body = format!("{{\"files\":{{{}}},\"rate\":[30,1]}}", entries.join(","));
+    fs::write(src_dir.join(".pcx-sequence.json"), &manifest_body)
+        .expect("escaped manifest written");
+    let manifest_len = manifest_body.len() as u64;
+
+    // Ceiling covers raw manifest + 4 KiB, too small for parsed entries + BTree nodes.
+    cli_ok(
+        &data,
+        &[
+            "--memory-budget",
+            &json!({
+                "action": "configure",
+                "mode": "standard",
+                "ceiling_bytes": manifest_len + 4096
+            })
+            .to_string(),
+        ],
+    );
+    let refused_out = root.join("escaped-refused.mov");
+    let err = cli_fails(
+        &data,
+        &[
+            "--pcx-sequence",
+            &json!({
+                "action": "import",
+                "source": src_dir.to_string_lossy(),
+                "output": refused_out.to_string_lossy(),
+            })
+            .to_string(),
+        ],
+    );
+    assert!(
+        err.contains("manifest") && err.contains("memory budget"),
+        "tight ceiling must refuse escaped manifest against memory budget: {err}"
+    );
+    assert!(!refused_out.exists());
+
+    // Roomy ceiling imports cleanly and preserves the manifest rate (30/1).
+    cli_ok(
+        &data,
+        &[
+            "--memory-budget",
+            &json!({
+                "action": "configure",
+                "mode": "standard",
+                "ceiling_bytes": 16 * 1024 * 1024
+            })
+            .to_string(),
+        ],
+    );
+    let ok_out = root.join("escaped-ok.mov");
+    let ok = run(
+        &data,
+        json!({
+            "action": "import",
+            "source": src_dir.to_string_lossy(),
+            "output": ok_out.to_string_lossy(),
+        }),
+    );
+    assert_eq!(ok["frames"], json!(1), "{ok}");
+    assert_eq!(ok["fps"], json!(30), "{ok}");
+    assert!(ok_out.is_file());
+}
+
+/// Deeply nested skipped JSON containers in `.pcx-sequence.json` reserve their
+/// explicit nesting stack against the active R16 host-memory budget through
+/// the public CLI import path, refusing cleanly under a tight Standard ceiling
+/// and succeeding under a roomy ceiling or YOLO mode.
+#[test]
+fn deeply_nested_manifest_skip_stack_is_accounted_in_cli_import() {
+    let scratch = Scratch::new("deep-manifest-skip-stack-cli");
+    let root = scratch.path();
+    let data = scratch.data();
+
+    let src_dir = root.join("deep-folder");
+    fs::create_dir_all(&src_dir).expect("folder created");
+    let frame = flat_picture(8, 8, [32, 96, 160]);
+    write_pcx(
+        &src_dir.join("frame0001.pcx"),
+        &frame,
+        PixelFormat::Rgb24,
+        Compression::Rle,
+    );
+
+    const DEPTH: usize = 65_536;
+    let mut manifest_body = String::with_capacity(2 * DEPTH + 64);
+    manifest_body.push_str("{\"rate\":[30,1],\"deep\":");
+    for _ in 0..DEPTH {
+        manifest_body.push('[');
+    }
+    for _ in 0..DEPTH {
+        manifest_body.push(']');
+    }
+    manifest_body.push('}');
+    fs::write(src_dir.join(".pcx-sequence.json"), &manifest_body).expect("deep manifest written");
+    let manifest_len = manifest_body.len() as u64;
+
+    // Ceiling admits the raw manifest buffer plus 4 KiB, but NOT the 65 536-byte
+    // explicit skip_value nesting stack (and its doubling transient peak).
+    cli_ok(
+        &data,
+        &[
+            "--memory-budget",
+            &json!({
+                "action": "configure",
+                "mode": "standard",
+                "ceiling_bytes": manifest_len + 4096
+            })
+            .to_string(),
+        ],
+    );
+    let refused_out = root.join("deep-refused.mov");
+    let err = cli_fails(
+        &data,
+        &[
+            "--pcx-sequence",
+            &json!({
+                "action": "import",
+                "source": src_dir.to_string_lossy(),
+                "output": refused_out.to_string_lossy(),
+            })
+            .to_string(),
+        ],
+    );
+    assert!(
+        err.contains("manifest") && err.contains("memory budget"),
+        "tight ceiling must refuse deep skip_value stack against memory budget: {err}"
+    );
+    assert!(!refused_out.exists());
+
+    // Roomy Standard ceiling imports cleanly and preserves the manifest rate.
+    cli_ok(
+        &data,
+        &[
+            "--memory-budget",
+            &json!({
+                "action": "configure",
+                "mode": "standard",
+                "ceiling_bytes": 16 * 1024 * 1024
+            })
+            .to_string(),
+        ],
+    );
+    let ok_out = root.join("deep-ok.mov");
+    let ok = run(
+        &data,
+        json!({
+            "action": "import",
+            "source": src_dir.to_string_lossy(),
+            "output": ok_out.to_string_lossy(),
+        }),
+    );
+    assert_eq!(ok["frames"], json!(1), "{ok}");
+    assert_eq!(ok["fps"], json!(30), "{ok}");
+    assert!(ok_out.is_file());
+
+    // YOLO mode lifts the ceiling and imports cleanly.
+    cli_ok(
+        &data,
+        &[
+            "--memory-budget",
+            &json!({
+                "action": "configure",
+                "mode": "yolo",
+                "ceiling_bytes": 1
+            })
+            .to_string(),
+        ],
+    );
+    let yolo_out = root.join("deep-yolo.mov");
+    let yolo = run(
+        &data,
+        json!({
+            "action": "import",
+            "source": src_dir.to_string_lossy(),
+            "output": yolo_out.to_string_lossy(),
+        }),
+    );
+    assert_eq!(yolo["frames"], json!(1), "{yolo}");
+    assert_eq!(yolo["fps"], json!(30), "{yolo}");
+    assert!(yolo_out.is_file());
 }

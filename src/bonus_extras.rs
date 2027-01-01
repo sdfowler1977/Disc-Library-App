@@ -1205,6 +1205,7 @@ fn remux_to_mkv(source: &Path, output: &Path, title: &str) -> R<()> {
         audio_out: None,
         neural: None,
         reframe: None,
+        picture_hook: None,
         progress: &mut progress,
     };
     crate::media_pipeline::remux(&mut request)?;

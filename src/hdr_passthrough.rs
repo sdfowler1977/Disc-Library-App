@@ -218,6 +218,7 @@ fn preserve(request: &Value) -> R<Value> {
         audio_out: None,
         neural: None,
         reframe: None,
+        picture_hook: None,
         progress: &mut progress,
     };
     let summary = crate::media_pipeline::remux_mp4(&mut copy, mode)?;

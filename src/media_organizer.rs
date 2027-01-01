@@ -65,7 +65,7 @@ pub const DEFAULT_MEDIA_EXTENSIONS: &[&str] = &[
     // Lossless & lossy audio formats
     "flac", "alac", "mp3", "mp2", "aac", "m4a", "m4b", "wav", "wave", "aif", "aiff", "aifc",
     "ogg", "oga", "opus", "wma", "ac3", "eac3", "dts", "mka", "caf", "wv", "ape", "mpc", "amr",
-    "pcm", "au", "snd",
+    "pcm", "au", "snd", "pvf",
 ];
 
 /// The recognized container/bitstream signature read directly from file bytes.
@@ -125,6 +125,8 @@ pub enum MediaSignature {
     WavPack,
     /// Monkey's Audio lossless container (`.ape`).
     MonkeysAudio,
+    /// Portable Voice Format voice file (`PVF1` binary or `PVF2` ASCII).
+    Pvf,
 }
 
 impl MediaSignature {
@@ -158,6 +160,7 @@ impl MediaSignature {
             Self::RealMedia => "rm",
             Self::WavPack => "wavpack",
             Self::MonkeysAudio => "ape",
+            Self::Pvf => "pvf",
         }
     }
 
@@ -190,6 +193,7 @@ impl MediaSignature {
             Self::RealMedia => "rm",
             Self::WavPack => "wv",
             Self::MonkeysAudio => "ape",
+            Self::Pvf => "pvf",
         }
     }
 }
@@ -288,6 +292,11 @@ pub fn probe_magic(bytes: &[u8]) -> Option<MediaSignature> {
     }
     if bytes.len() >= 4 && &bytes[..4] == b"MAC " {
         return Some(MediaSignature::MonkeysAudio);
+    }
+    // Portable Voice Format: a text version marker (`PVF1` binary samples or
+    // `PVF2` ASCII samples) followed by a newline.
+    if bytes.len() >= 5 && (&bytes[..5] == b"PVF1\n" || &bytes[..5] == b"PVF2\n") {
+        return Some(MediaSignature::Pvf);
     }
     if bytes.len() >= 3 && &bytes[..3] == b"ID3" {
         return Some(MediaSignature::Mp3);
@@ -547,7 +556,8 @@ pub enum VideoCodec {
 }
 
 impl MediaKind {
-    fn as_str(&self) -> &'static str {
+    /// The name the kind is written as.
+    pub fn as_str(&self) -> &'static str {
         match self {
             Self::Movie => "movie",
             Self::Series => "series",
@@ -565,7 +575,8 @@ impl MediaKind {
 }
 
 impl HdrFormat {
-    fn as_str(&self) -> &'static str {
+    /// The name the format is written as.
+    pub fn as_str(&self) -> &'static str {
         match self {
             Self::Sdr => "sdr",
             Self::Hdr10 => "hdr10",
@@ -599,7 +610,8 @@ impl HdrFormat {
 }
 
 impl VideoCodec {
-    fn as_str(&self) -> &'static str {
+    /// The name the codec is written as.
+    pub fn as_str(&self) -> &'static str {
         match self {
             Self::Av1 => "av1",
             Self::Hevc => "hevc",

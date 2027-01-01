@@ -100,6 +100,12 @@ pub struct SearchDoc {
     pub year: Option<i64>,
     /// The people the container tags name: directors, actors and the rest.
     pub people: Vec<String>,
+    /// The actors credited by container tags, sidecars, or applied credit edits.
+    #[serde(default)]
+    pub actors: Vec<String>,
+    /// The directors credited by container tags, sidecars, or applied credit edits.
+    #[serde(default)]
+    pub directors: Vec<String>,
     /// The genre the container tags state, when it states one.
     pub genre: Option<String>,
     /// The collection the file belongs to: the container's part-of-set tag,
@@ -203,6 +209,8 @@ impl SearchDoc {
         self.has_cover_art |= previous.has_cover_art;
         for (values, prior) in [
             (&mut self.people, &previous.people),
+            (&mut self.actors, &previous.actors),
+            (&mut self.directors, &previous.directors),
             (&mut self.codecs, &previous.codecs),
             (&mut self.audio_languages, &previous.audio_languages),
             (&mut self.subtitle_languages, &previous.subtitle_languages),
@@ -227,6 +235,8 @@ impl SearchDoc {
             parts.push(year.to_string());
         }
         parts.extend(self.people.iter().cloned());
+        parts.extend(self.actors.iter().cloned());
+        parts.extend(self.directors.iter().cloned());
         if let Some(genre) = &self.genre {
             parts.push(genre.clone());
         }
@@ -375,6 +385,10 @@ pub struct SearchQuery {
     pub collection: Option<String>,
     /// A person substring a match must carry.
     pub person: Option<String>,
+    /// An actor substring a match must carry.
+    pub actor: Option<String>,
+    /// A director substring a match must carry.
+    pub director: Option<String>,
     /// An artist substring a match must carry.
     pub artist: Option<String>,
     /// An album-artist substring a match must carry.
@@ -448,6 +462,8 @@ impl SearchQuery {
             "genre",
             "collection",
             "person",
+            "actor",
+            "director",
             "artist",
             "album_artist",
             "album",
@@ -464,6 +480,8 @@ impl SearchQuery {
                     "genre" => query.genre = Some(text),
                     "collection" => query.collection = Some(text),
                     "person" => query.person = Some(text),
+                    "actor" => query.actor = Some(text),
+                    "director" => query.director = Some(text),
                     "artist" => query.artist = Some(text),
                     "album_artist" => query.album_artist = Some(text),
                     "album" => query.album = Some(text),
@@ -585,6 +603,8 @@ impl SearchQuery {
             ("genre", self.genre.as_deref()),
             ("collection", self.collection.as_deref()),
             ("person", self.person.as_deref()),
+            ("actor", self.actor.as_deref()),
+            ("director", self.director.as_deref()),
             ("artist", self.artist.as_deref()),
             ("album_artist", self.album_artist.as_deref()),
             ("album", self.album.as_deref()),
@@ -1173,7 +1193,27 @@ impl SearchIndex {
                     if !doc
                         .people
                         .iter()
+                        .chain(doc.actors.iter())
+                        .chain(doc.directors.iter())
                         .any(|candidate| candidate.to_lowercase().contains(person.as_str()))
+                    {
+                        return false;
+                    }
+                }
+                if let Some(actor) = &query.actor {
+                    if !doc
+                        .actors
+                        .iter()
+                        .any(|candidate| candidate.to_lowercase().contains(actor.as_str()))
+                    {
+                        return false;
+                    }
+                }
+                if let Some(director) = &query.director {
+                    if !doc
+                        .directors
+                        .iter()
+                        .any(|candidate| candidate.to_lowercase().contains(director.as_str()))
                     {
                         return false;
                     }
@@ -1453,6 +1493,8 @@ fn index_entry(entry: &CatalogEntry, selection: &FieldSelection) -> SearchDoc {
         format,
         year: tags.year.filter(|year| *year > 0).map(i64::from),
         people: Vec::new(),
+        actors: Vec::new(),
+        directors: Vec::new(),
         genre: None,
         collection: None,
         audio_languages: Vec::new(),
@@ -1495,7 +1537,7 @@ fn index_entry(entry: &CatalogEntry, selection: &FieldSelection) -> SearchDoc {
                 other,
                 "mp3" | "mp2" | "flac" | "aac" | "ogg" | "oga" | "opus" | "wav" | "wave"
                 | "wma" | "aif" | "aiff" | "aifc" | "mka" | "amr" | "au" | "snd" | "caf"
-                | "ac3" | "eac3" | "dts" | "wv" | "ape" | "mpc" | "pcm"
+                | "ac3" | "eac3" | "dts" | "wv" | "ape" | "mpc" | "pcm" | "pvf"
             ) {
                 doc.format = "audio".to_owned();
             } else if crate::media_metadata::IMAGE_EXTENSIONS.contains(&other) {
@@ -1599,6 +1641,16 @@ fn fold_extraction(doc: &mut SearchDoc, path: &Path, selection: &FieldSelection)
         for person in &descriptive.people {
             if !doc.people.contains(person) {
                 doc.people.push(person.clone());
+            }
+        }
+        for actor in &descriptive.actors {
+            if !doc.actors.contains(actor) {
+                doc.actors.push(actor.clone());
+            }
+        }
+        for director in &descriptive.directors {
+            if !doc.directors.contains(director) {
+                doc.directors.push(director.clone());
             }
         }
     }
@@ -1716,9 +1768,28 @@ fn probe_mkv(path: &Path, doc: &mut SearchDoc) {
                     doc.title = value.to_owned();
                 }
             }
-            "DIRECTOR" | "DIRECTORS" | "ACTOR" | "ACTORS" | "CAST" | "PERFORMER"
-            | "PERFORMERS" | "WRITER" | "WRITERS" | "SCREENPLAY" | "AUTHOR" | "COMPOSER"
-            | "CREATEDBY" => {
+            "DIRECTOR" | "DIRECTORS" => {
+                for person in split_people(value) {
+                    if !doc.directors.contains(&person) {
+                        doc.directors.push(person.clone());
+                    }
+                    if !doc.people.contains(&person) {
+                        doc.people.push(person);
+                    }
+                }
+            }
+            "ACTOR" | "ACTORS" | "CAST" => {
+                for person in split_people(value) {
+                    if !doc.actors.contains(&person) {
+                        doc.actors.push(person.clone());
+                    }
+                    if !doc.people.contains(&person) {
+                        doc.people.push(person);
+                    }
+                }
+            }
+            "PERFORMER" | "PERFORMERS" | "WRITER" | "WRITERS" | "SCREENPLAY" | "AUTHOR"
+            | "COMPOSER" | "CREATEDBY" => {
                 for person in split_people(value) {
                     if !doc.people.contains(&person) {
                         doc.people.push(person);
@@ -1768,6 +1839,20 @@ fn probe_mp4(path: &Path, doc: &mut SearchDoc) {
             for person in split_people(raw_person) {
                 if !doc.people.contains(&person) {
                     doc.people.push(person);
+                }
+            }
+        }
+        for raw_actor in &meta.actors {
+            for actor in split_people(raw_actor) {
+                if !doc.actors.contains(&actor) {
+                    doc.actors.push(actor);
+                }
+            }
+        }
+        for raw_director in &meta.directors {
+            for director in split_people(raw_director) {
+                if !doc.directors.contains(&director) {
+                    doc.directors.push(director);
                 }
             }
         }
@@ -1927,6 +2012,8 @@ pub fn allowed_fields_for_action(action: &str) -> R<&'static [&'static str]> {
             "genre",
             "collection",
             "person",
+            "actor",
+            "director",
             "artist",
             "album_artist",
             "album",
@@ -1964,6 +2051,8 @@ pub fn allowed_fields_for_action(action: &str) -> R<&'static [&'static str]> {
             "genre",
             "collection",
             "person",
+            "actor",
+            "director",
             "artist",
             "album_artist",
             "album",
@@ -2194,6 +2283,23 @@ fn open_indexed_catalog(
             }
         }
     }
+    if let Ok(credits) = crate::actor_director_tag_search::load_credits_store(&catalog_dir) {
+        for (path, rec) in &credits.items {
+            if let Some(doc) = index.docs.get_mut(path) {
+                if !rec.actors.is_empty() || rec.user_edited_actors {
+                    doc.actors = rec.actors.clone();
+                }
+                if !rec.directors.is_empty() || rec.user_edited_directors {
+                    doc.directors = rec.directors.clone();
+                }
+                for person in doc.actors.iter().chain(doc.directors.iter()) {
+                    if !doc.people.iter().any(|p| p.eq_ignore_ascii_case(person)) {
+                        doc.people.push(person.clone());
+                    }
+                }
+            }
+        }
+    }
     index
         .save_cache(&cache_path)
         .map_err(|e| format!("library_search: writing the search index: {e}"))?;
@@ -2208,6 +2314,8 @@ fn result_json(doc: &SearchDoc) -> Value {
         "format": doc.format,
         "year": doc.year,
         "people": doc.people,
+        "actors": doc.actors,
+        "directors": doc.directors,
         "genre": doc.genre,
         "collection": doc.collection,
         "audio_languages": doc.audio_languages,
