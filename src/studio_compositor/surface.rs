@@ -835,6 +835,9 @@ impl<'a> Render<'a> {
     }
 
     pub fn check(&self) -> R<()> {
+        if disc_os_ffi::fs::shutdown_requested() {
+            self.cancel();
+        }
         if let Some(path) = self.stop {
             if path
                 .try_exists()
@@ -1460,6 +1463,11 @@ impl Surface {
                 Ok(Some(out))
             }
             Err(err) => {
+                if disc_os_ffi::compute::is_npu_shutdown_error(&err)
+                    || disc_os_ffi::fs::shutdown_requested()
+                {
+                    return Err(err);
+                }
                 work.record_fallback(
                     "bicubic_scale_2x",
                     format!("Device dispatch failed ({err}); deterministic multicore CPU fallback"),
@@ -1512,6 +1520,7 @@ impl Surface {
         disc_os_ffi::compute::JOB_DEVICE.set(Some(device_id.clone()));
         let npu_scope = use_npu.then(disc_os_ffi::compute::npu_session_scope);
         let conv_res = (|| -> R<Vec<f32>> {
+            work.check()?;
             let out = disc_os_ffi::compute::convolve(use_npu, &chw, w, h, 3, 3, &weights)?;
             if let Some(scope) = npu_scope {
                 let _ = scope.close();
@@ -1561,6 +1570,11 @@ impl Surface {
                 Ok(None)
             }
             Err(err) => {
+                if disc_os_ffi::compute::is_npu_shutdown_error(&err)
+                    || disc_os_ffi::fs::shutdown_requested()
+                {
+                    return Err(err);
+                }
                 work.record_fallback(
                     "sharpen_3x3",
                     format!("Device convolution failed ({err}); deterministic multicore CPU fallback"),
