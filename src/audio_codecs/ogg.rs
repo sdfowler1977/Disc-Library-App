@@ -1487,6 +1487,60 @@ pub fn encode_ogg_vorbis(tracks: &[PcmTrack], bitrate_kbps: u32) -> Result<Vec<u
     Ok(mux_ogg_streams(&streams))
 }
 
+/// Encode one or more lossless FLAC tracks into Ogg FLAC streams. The FLAC
+/// frames remain unchanged; Ogg carries the mapping header, comment block and
+/// sample-position granules.
+pub fn encode_ogg_flac(tracks: &[PcmTrack]) -> Result<Vec<u8>, String> {
+    if tracks.is_empty() {
+        return Err("Ogg FLAC requires at least one audio track".into());
+    }
+    let mut streams = Vec::with_capacity(tracks.len());
+    for track in tracks {
+        let (mut streaminfo, frames) = super::flac::encode_flac_packets(track)?;
+        streaminfo[4] &= 0x7f;
+        let mut mapping = b"\x7fFLAC\x01\x00\x00\x01".to_vec();
+        mapping.extend_from_slice(&streaminfo);
+
+        let mut comments = Vec::new();
+        if let Ok(language) = std::str::from_utf8(&track.language) {
+            if language != "und" {
+                comments.push(format!("LANGUAGE={}", language.to_ascii_lowercase()));
+            }
+        }
+        if !track.name.is_empty() && track.name != "Sound" {
+            comments.push(format!("TITLE={}", track.name));
+        }
+        let mut body = Vec::new();
+        body.extend_from_slice(&0u32.to_le_bytes());
+        body.extend_from_slice(&(comments.len() as u32).to_le_bytes());
+        for entry in comments {
+            let len: u32 = entry
+                .len()
+                .try_into()
+                .map_err(|_| "Ogg FLAC comment exceeds its field length")?;
+            body.extend_from_slice(&len.to_le_bytes());
+            body.extend_from_slice(entry.as_bytes());
+        }
+        if body.len() > 0xff_ffff {
+            return Err("Ogg FLAC comments exceed the 24-bit block length".into());
+        }
+        let mut comment_block = vec![0x84];
+        comment_block.extend_from_slice(&(body.len() as u32).to_be_bytes()[1..]);
+        comment_block.extend_from_slice(&body);
+
+        let mut granule = 0u64;
+        let packets = frames
+            .into_iter()
+            .map(|(frame, samples)| {
+                granule += u64::from(samples);
+                (frame, granule)
+            })
+            .collect();
+        streams.push((vec![mapping, comment_block], packets));
+    }
+    Ok(mux_ogg_streams(&streams))
+}
+
 // ---------------------------------------------------------------------------
 // Vorbis I Decoder (supports all valid Vorbis I streams: Floor 1, Residue 0/1/2,
 // short & long windows, polar coupling, and multi-channel layouts)

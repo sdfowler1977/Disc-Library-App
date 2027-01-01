@@ -185,9 +185,7 @@ impl ScrollBounds {
                     };
                 }
                 other => {
-                    return Err(format!(
-                        "Unknown scroll bounds axis {other:?}: use x or y"
-                    ));
+                    return Err(format!("Unknown scroll bounds axis {other:?}: use x or y"));
                 }
             }
         }
@@ -201,8 +199,8 @@ impl ScrollBounds {
         if text.is_empty() {
             return Ok(Self::default());
         }
-        let value: V =
-            serde_json::from_str(text).map_err(|e| format!("The scroll bounds are not valid JSON: {e}"))?;
+        let value: V = serde_json::from_str(text)
+            .map_err(|e| format!("The scroll bounds are not valid JSON: {e}"))?;
         Self::from_value(&value)
     }
 
@@ -311,9 +309,7 @@ impl ScrollSpec {
                         .ok_or("The scroll vertical speed must be a number")?;
                 }
                 "edge_mode" => {
-                    let raw = entry
-                        .as_str()
-                        .ok_or("The scroll edge mode must be text")?;
+                    let raw = entry.as_str().ok_or("The scroll edge mode must be text")?;
                     spec.edge_mode = ScrollEdgeMode::parse(raw)?;
                 }
                 "bounds_x" => {
@@ -693,7 +689,10 @@ impl ScrollControl {
 
     /// Ask one scrolling source to take its picture back to its start.
     pub fn request_reset_source(&mut self, source: &str) {
-        let entry = self.source_reset_epochs.entry(source.to_owned()).or_insert(0);
+        let entry = self
+            .source_reset_epochs
+            .entry(source.to_owned())
+            .or_insert(0);
         *entry = entry.wrapping_add(1);
     }
 
@@ -874,17 +873,19 @@ fn spec_from_object(source: &str, value: &V) -> R<ScrollSpec> {
     if let Some(bounds_x) = map.get("bounds_x") {
         spec.bounds.x = match bounds_x {
             V::Null => None,
-            other => Some(ScrollAxisBounds::from_value(other).map_err(|e| {
-                format!("The scroll bounds_x for {source}: {e}")
-            })?),
+            other => Some(
+                ScrollAxisBounds::from_value(other)
+                    .map_err(|e| format!("The scroll bounds_x for {source}: {e}"))?,
+            ),
         };
     }
     if let Some(bounds_y) = map.get("bounds_y") {
         spec.bounds.y = match bounds_y {
             V::Null => None,
-            other => Some(ScrollAxisBounds::from_value(other).map_err(|e| {
-                format!("The scroll bounds_y for {source}: {e}")
-            })?),
+            other => Some(
+                ScrollAxisBounds::from_value(other)
+                    .map_err(|e| format!("The scroll bounds_y for {source}: {e}"))?,
+            ),
         };
     }
     if let Some(paused) = map.get("paused") {
@@ -892,7 +893,8 @@ fn spec_from_object(source: &str, value: &V) -> R<ScrollSpec> {
             .as_bool()
             .ok_or_else(|| format!("The scroll paused flag for {source} must be true or false"))?;
     }
-    spec.validate().map_err(|e| format!("The scroll for {source}: {e}"))?;
+    spec.validate()
+        .map_err(|e| format!("The scroll for {source}: {e}"))?;
     Ok(spec)
 }
 
@@ -1038,7 +1040,11 @@ impl ScrollRequest {
                         .ok_or("The source scroll source must be text")?
                         .trim()
                         .to_owned();
-                    request.source = if source.is_empty() { None } else { Some(source) };
+                    request.source = if source.is_empty() {
+                        None
+                    } else {
+                        Some(source)
+                    };
                 }
                 "speed_x" => {
                     request.speed_x = Some(
@@ -1055,9 +1061,7 @@ impl ScrollRequest {
                     );
                 }
                 "edge_mode" => {
-                    let raw = entry
-                        .as_str()
-                        .ok_or("The scroll edge mode must be text")?;
+                    let raw = entry.as_str().ok_or("The scroll edge mode must be text")?;
                     request.edge_mode = Some(ScrollEdgeMode::parse(raw)?);
                 }
                 "bounds_x" => {
@@ -1193,7 +1197,9 @@ mod tests {
         assert!(ScrollSpec::new(0.0, f64::NEG_INFINITY).validate().is_err());
         assert!(ScrollSpec::new(0.5, -12.25).validate().is_ok());
         assert!(ScrollSpec::new(5000.0, -25_000.0).validate().is_ok());
-        assert!(ScrollSpec::new(1_000_000.0, -1_000_000.0).validate().is_ok());
+        assert!(ScrollSpec::new(1_000_000.0, -1_000_000.0)
+            .validate()
+            .is_ok());
         assert!(ScrollSpec::new(f64::MAX, -f64::MAX).validate().is_ok());
     }
 
@@ -1204,7 +1210,9 @@ mod tests {
         let mut engine = ScrollEngine::new();
         let mut spec = ScrollSpec::new(10_000.0, -50_000.0);
         spec.edge_mode = ScrollEdgeMode::Wrap;
-        engine.set_spec(spec).expect("high finite speed is accepted");
+        engine
+            .set_spec(spec)
+            .expect("high finite speed is accepted");
         engine.advance(0);
         engine.advance(100);
         assert!((engine.offset().0 - 1_000.0).abs() < 1e-9);
@@ -1222,7 +1230,10 @@ mod tests {
         // collapsing columns to a single streak.
         let huge_offset = (1u64 << 54) as f64;
         let wrapped_huge = scroll_pixels(&frame, width, height, &spec, (huge_offset, 0.0));
-        assert_eq!(wrapped_huge, frame, "2^54 is a multiple of 4, so wrap is identity");
+        assert_eq!(
+            wrapped_huge, frame,
+            "2^54 is a multiple of 4, so wrap is identity"
+        );
 
         // Transparent mode at large offsets clears cleanly without panic.
         let mut transparent = ScrollSpec::new(100_000.0, -100_000.0);
@@ -1234,8 +1245,14 @@ mod tests {
         // stay finite (never Inf/NaN) when unbounded.
         let mut bounded_extreme = ScrollSpec::new(f64::MAX, -f64::MAX);
         bounded_extreme.edge_mode = ScrollEdgeMode::Wrap;
-        bounded_extreme.bounds.x = Some(ScrollAxisBounds { min: -10.0, max: 25.0 });
-        bounded_extreme.bounds.y = Some(ScrollAxisBounds { min: -40.0, max: 15.0 });
+        bounded_extreme.bounds.x = Some(ScrollAxisBounds {
+            min: -10.0,
+            max: 25.0,
+        });
+        bounded_extreme.bounds.y = Some(ScrollAxisBounds {
+            min: -40.0,
+            max: 15.0,
+        });
         let mut bounded_engine = ScrollEngine::new();
         bounded_engine
             .set_spec(bounded_extreme)
@@ -1253,7 +1270,10 @@ mod tests {
         unbounded_engine.advance(0);
         unbounded_engine.advance(10_000);
         let (ox, oy) = unbounded_engine.offset();
-        assert!(ox.is_finite() && oy.is_finite(), "offsets stay finite: ({ox}, {oy})");
+        assert!(
+            ox.is_finite() && oy.is_finite(),
+            "offsets stay finite: ({ox}, {oy})"
+        );
         assert_eq!(ox, f64::MAX);
         assert_eq!(oy, -f64::MAX);
         let moved = scroll_pixels(&frame, width, height, &unbounded_extreme, (ox, oy));
@@ -1263,10 +1283,16 @@ mod tests {
     #[test]
     fn a_bounds_span_that_runs_backwards_is_refused() {
         let mut spec = ScrollSpec::new(10.0, 0.0);
-        spec.bounds.x = Some(ScrollAxisBounds { min: 50.0, max: 10.0 });
+        spec.bounds.x = Some(ScrollAxisBounds {
+            min: 50.0,
+            max: 10.0,
+        });
         assert!(spec.validate().is_err());
         let mut good = ScrollSpec::new(10.0, 0.0);
-        good.bounds.y = Some(ScrollAxisBounds { min: -10.0, max: 50.0 });
+        good.bounds.y = Some(ScrollAxisBounds {
+            min: -10.0,
+            max: 50.0,
+        });
         assert!(good.validate().is_ok());
     }
 
@@ -1275,7 +1301,10 @@ mod tests {
         let mut spec = ScrollSpec::new(30.0, -12.5);
         spec.edge_mode = ScrollEdgeMode::Wrap;
         spec.paused = true;
-        spec.bounds.x = Some(ScrollAxisBounds { min: -100.0, max: 500.0 });
+        spec.bounds.x = Some(ScrollAxisBounds {
+            min: -100.0,
+            max: 500.0,
+        });
         let read = ScrollSpec::from_value(&spec.to_json()).expect("the spec reads back");
         assert_eq!(read, spec);
     }
@@ -1285,7 +1314,11 @@ mod tests {
         let mut engine = ScrollEngine::new();
         engine.set_spec(ScrollSpec::new(30.0, -10.0)).expect("spec");
         engine.advance(0);
-        assert_eq!(engine.offset(), (0.0, 0.0), "the first sight starts at the start");
+        assert_eq!(
+            engine.offset(),
+            (0.0, 0.0),
+            "the first sight starts at the start"
+        );
         engine.advance(1000);
         let (offset_x, offset_y) = engine.offset();
         assert!((offset_x - 30.0).abs() < 1e-9);
@@ -1315,7 +1348,10 @@ mod tests {
         engine.set_spec(resumed).expect("resume");
         engine.advance(2000);
         let (offset_x, _) = engine.offset();
-        assert!((offset_x - 20.0).abs() < 1e-9, "resuming carries on from where it stood");
+        assert!(
+            (offset_x - 20.0).abs() < 1e-9,
+            "resuming carries on from where it stood"
+        );
         assert_eq!(engine.elapsed_ms(), 1000, "the paused time is not counted");
     }
 
@@ -1335,7 +1371,10 @@ mod tests {
         engine.advance(5000);
         assert_eq!(engine.offset().0, 0.0, "the reset picture starts over");
         engine.advance(10_000);
-        assert!((engine.offset().0 - 150.0).abs() < 1e-9, "it travels again from the start");
+        assert!(
+            (engine.offset().0 - 150.0).abs() < 1e-9,
+            "it travels again from the start"
+        );
     }
 
     #[test]
@@ -1358,13 +1397,19 @@ mod tests {
     fn the_bounds_pin_how_far_a_picture_may_travel() {
         let mut engine = ScrollEngine::new();
         let mut spec = ScrollSpec::new(30.0, 30.0);
-        spec.bounds.x = Some(ScrollAxisBounds { min: 0.0, max: 60.0 });
+        spec.bounds.x = Some(ScrollAxisBounds {
+            min: 0.0,
+            max: 60.0,
+        });
         engine.set_spec(spec).expect("spec");
         engine.advance(0);
         engine.advance(10_000);
         let (offset_x, offset_y) = engine.offset();
         assert!((offset_x - 60.0).abs() < 1e-9, "the horizontal bound holds");
-        assert!((offset_y - 300.0).abs() < 1e-9, "the axis without a bound runs free");
+        assert!(
+            (offset_y - 300.0).abs() < 1e-9,
+            "the axis without a bound runs free"
+        );
     }
 
     #[test]
@@ -1389,7 +1434,11 @@ mod tests {
         let moved = scroll_pixels(&frame, width, height, &spec, (2.0, 0.0));
         assert_eq!(pixel(&moved, width, 2, 0), pixel(&frame, width, 0, 0));
         assert_eq!(pixel(&moved, width, 3, 0), pixel(&frame, width, 1, 0));
-        assert_eq!(pixel(&moved, width, 0, 0), [0, 0, 0, 0], "the uncovered edge is transparent");
+        assert_eq!(
+            pixel(&moved, width, 0, 0),
+            [0, 0, 0, 0],
+            "the uncovered edge is transparent"
+        );
         assert_eq!(pixel(&moved, width, 1, 0), [0, 0, 0, 0]);
     }
 
@@ -1430,7 +1479,10 @@ mod tests {
         control.request_reset_source("cam");
         control.request_reset_source("screen");
         assert_eq!(control.source_reset_epochs().get("cam").copied(), Some(2));
-        assert_eq!(control.source_reset_epochs().get("screen").copied(), Some(1));
+        assert_eq!(
+            control.source_reset_epochs().get("screen").copied(),
+            Some(1)
+        );
         assert_eq!(control.source_reset_epochs().get("other").copied(), None);
     }
 
@@ -1465,16 +1517,25 @@ mod tests {
             source: Some("cam".into()),
             speed_x: Some(-25.0),
             edge_mode: Some(ScrollEdgeMode::Wrap),
-            bounds_x: Some(ScrollAxisBounds { min: 0.0, max: 200.0 }),
+            bounds_x: Some(ScrollAxisBounds {
+                min: 0.0,
+                max: 200.0,
+            }),
             ..ScrollRequest::default()
         };
         let spec = request.spec(ScrollSpec::new(10.0, 5.0)).expect("the spec");
         assert!((spec.speed_x + 25.0).abs() < 1e-9);
-        assert!((spec.speed_y - 5.0).abs() < 1e-9, "an unnamed field keeps its value");
+        assert!(
+            (spec.speed_y - 5.0).abs() < 1e-9,
+            "an unnamed field keeps its value"
+        );
         assert_eq!(spec.edge_mode, ScrollEdgeMode::Wrap);
         assert_eq!(
             spec.bounds.x,
-            Some(ScrollAxisBounds { min: 0.0, max: 200.0 })
+            Some(ScrollAxisBounds {
+                min: 0.0,
+                max: 200.0
+            })
         );
     }
 
@@ -1511,14 +1572,20 @@ mod tests {
         let mut specs = BTreeMap::new();
         let mut spec = ScrollSpec::new(30.0, -12.5);
         spec.edge_mode = ScrollEdgeMode::Wrap;
-        spec.bounds.y = Some(ScrollAxisBounds { min: -50.0, max: 50.0 });
+        spec.bounds.y = Some(ScrollAxisBounds {
+            min: -50.0,
+            max: 50.0,
+        });
         specs.insert("cam".to_string(), spec);
         let written = sources_to_json(&specs);
         let text = written.to_string();
         let read = parse_sources_json(&text).expect("the sources read back");
         assert_eq!(read.get("cam"), Some(&spec));
         assert!(validate_sources_json(&text).is_ok());
-        assert!(validate_sources_json("").is_ok(), "empty text is no sources");
+        assert!(
+            validate_sources_json("").is_ok(),
+            "empty text is no sources"
+        );
         assert!(validate_sources_json("{broken").is_err());
         assert!(
             validate_sources_json(r#"{"cam": {"speed_x": 9999}}"#).is_ok(),
@@ -1532,11 +1599,17 @@ mod tests {
     #[test]
     fn the_bounds_document_round_trips() {
         let mut bounds = ScrollBounds::default();
-        bounds.x = Some(ScrollAxisBounds { min: -10.0, max: 100.0 });
+        bounds.x = Some(ScrollAxisBounds {
+            min: -10.0,
+            max: 100.0,
+        });
         let written = bounds.to_json();
         let read = ScrollBounds::from_value(&written).expect("the bounds read back");
         assert_eq!(read, bounds);
-        assert!(ScrollBounds::from_json_text("").expect("empty is no bounds") == ScrollBounds::default());
+        assert!(
+            ScrollBounds::from_json_text("").expect("empty is no bounds")
+                == ScrollBounds::default()
+        );
         assert!(ScrollBounds::validate_json_text(r#"{"x": {"min": 5}}"#).is_err());
         assert!(ScrollBounds::validate_json_text(r#"{"z": {}}"#).is_err());
         assert!(ScrollBounds::from_json_text(r#"{"y": {"min": -5, "max": 5}}"#).is_ok());
