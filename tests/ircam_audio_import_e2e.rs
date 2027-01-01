@@ -71,7 +71,13 @@ fn message(output: &Output) -> String {
 
 /// One synthetic IRCAM sound file: the masked marker pair, the three header
 /// fields in the file's endianness, then the sample data.
-fn build_sf(big: bool, encoding_code: u32, sample_rate: f32, channels: u32, data: &[u8]) -> Vec<u8> {
+fn build_sf(
+    big: bool,
+    encoding_code: u32,
+    sample_rate: f32,
+    channels: u32,
+    data: &[u8],
+) -> Vec<u8> {
     let mut head = vec![0u8; HEADER_SIZE];
     if big {
         head[0] = 0x64;
@@ -85,11 +91,21 @@ fn build_sf(big: bool, encoding_code: u32, sample_rate: f32, channels: u32, data
         head[3] = 0x64;
     }
     let rate = sample_rate.to_bits();
-    head[4..8].copy_from_slice(&if big { rate.to_be_bytes() } else { rate.to_le_bytes() });
-    head[8..12].copy_from_slice(&if big { channels.to_be_bytes() } else { channels.to_le_bytes() });
-    head[12..16].copy_from_slice(
-        &if big { encoding_code.to_be_bytes() } else { encoding_code.to_le_bytes() },
-    );
+    head[4..8].copy_from_slice(&if big {
+        rate.to_be_bytes()
+    } else {
+        rate.to_le_bytes()
+    });
+    head[8..12].copy_from_slice(&if big {
+        channels.to_be_bytes()
+    } else {
+        channels.to_le_bytes()
+    });
+    head[12..16].copy_from_slice(&if big {
+        encoding_code.to_be_bytes()
+    } else {
+        encoding_code.to_le_bytes()
+    });
     head.extend_from_slice(data);
     head
 }
@@ -105,7 +121,11 @@ fn pcm16_values() -> Vec<i16> {
 fn pcm16_bytes(big: bool) -> Vec<u8> {
     let mut data = Vec::new();
     for value in pcm16_values() {
-        data.extend_from_slice(&if big { value.to_be_bytes() } else { value.to_le_bytes() });
+        data.extend_from_slice(&if big {
+            value.to_be_bytes()
+        } else {
+            value.to_le_bytes()
+        });
     }
     data
 }
@@ -160,7 +180,11 @@ fn wave(path: &Path) -> (u16, u16, u32, Vec<u8>) {
         }
         at += 8 + len + (len & 1);
     }
-    assert!(!data.is_empty(), "{} carries no sample data", path.display());
+    assert!(
+        !data.is_empty(),
+        "{} carries no sample data",
+        path.display()
+    );
     (code, channels, sample_rate, data.to_vec())
 }
 fn wave_f32(path: &Path) -> (u16, u16, u32, Vec<f32>) {
@@ -190,7 +214,11 @@ fn wave_i16(path: &Path) -> (u16, u16, u32, Vec<i16>) {
 
 fn write_pcm16_sf(f: &Files, name: &str, big: bool) -> PathBuf {
     let source = f.file(name);
-    fs::write(&source, build_sf(big, PCM16, RATE as f32, CHANNELS as u32, &pcm16_bytes(big))).unwrap();
+    fs::write(
+        &source,
+        build_sf(big, PCM16, RATE as f32, CHANNELS as u32, &pcm16_bytes(big)),
+    )
+    .unwrap();
     source
 }
 
@@ -209,7 +237,10 @@ fn command_imports_big_endian_pcm16_and_writes_verified_float_wav() {
     assert_eq!(r["sample_rate"], RATE);
     assert_eq!(r["channels"], CHANNELS);
     assert_eq!(r["frames"], FRAMES);
-    assert_eq!(r["duration_ms"], ((FRAMES as f64 / RATE as f64) * 1000.0).round() as u64);
+    assert_eq!(
+        r["duration_ms"],
+        ((FRAMES as f64 / RATE as f64) * 1000.0).round() as u64
+    );
     assert_eq!(r["audio_tracks"], 1);
     assert_eq!(r["gain_db"], 0.0);
     assert_eq!(r["bitrate_kbps"], 0);
@@ -233,7 +264,11 @@ fn command_imports_big_endian_pcm16_and_writes_verified_float_wav() {
     let leftovers: Vec<_> = fs::read_dir(f.0.join("."))
         .unwrap()
         .filter_map(|e| e.ok())
-        .filter(|e| e.file_name().to_string_lossy().starts_with(".ircam-import-"))
+        .filter(|e| {
+            e.file_name()
+                .to_string_lossy()
+                .starts_with(".ircam-import-")
+        })
         .collect();
     assert!(leftovers.is_empty(), "staging leftovers: {leftovers:?}");
 }
@@ -260,7 +295,11 @@ fn command_detects_little_endian_encodings_and_applies_gain_trim() {
     let factor = 10f64.powf(6.0 / 20.0) as f32;
     let (_, _, _, samples) = wave_f32(&trimmed);
     for (got, want) in samples.iter().zip(&float_values()) {
-        assert!((got - want * factor).abs() < 1e-5, "{got} vs {}", want * factor);
+        assert!(
+            (got - want * factor).abs() < 1e-5,
+            "{got} vs {}",
+            want * factor
+        );
     }
 
     // The telephony and wide-integer encodings match the in-memory decoder
@@ -295,7 +334,10 @@ fn command_refuses_non_ircam_sources_and_scoped_header_failures() {
     // directory stays untouched.
     let plain = f.file("plain.wav");
     fs::write(&plain, b"RIFF\0\0\0\0WAVEfmt ").unwrap();
-    let bad = f.cli(&[FLAG, &json!({"source": plain, "output": output}).to_string()]);
+    let bad = f.cli(&[
+        FLAG,
+        &json!({"source": plain, "output": output}).to_string(),
+    ]);
     assert!(!bad.status.success());
     let refusal = message(&bad);
     assert!(
@@ -335,17 +377,38 @@ fn command_refuses_non_ircam_sources_and_scoped_header_failures() {
     // The request-shape failures stay scoped as well.
     let source = write_pcm16_sf(&f, "scoped.sf", false);
     for (args, expected) in [
-        (json!({"output": output}), "Missing source (ircam_audio_import.source)"),
-        (json!({"source": source}), "Missing output (ircam_audio_import.output)"),
-        (json!({"source": source, "output": output, "gain_db": 99}), "gain_db 99 is out of range"),
-        (json!({"source": source, "output": output, "bitrate_kbps": 192}), "Lossless output does not accept bitrate_kbps"),
-        (json!({"source": source, "output": output, "format": "flac"}), "does not match output extension"),
-        (json!({"source": f.file("missing.sf"), "output": output}), "Cannot read source"),
+        (
+            json!({"output": output}),
+            "Missing source (ircam_audio_import.source)",
+        ),
+        (
+            json!({"source": source}),
+            "Missing output (ircam_audio_import.output)",
+        ),
+        (
+            json!({"source": source, "output": output, "gain_db": 1000}),
+            "gain_db must be finite",
+        ),
+        (
+            json!({"source": source, "output": output, "bitrate_kbps": 192}),
+            "Lossless output does not accept bitrate_kbps",
+        ),
+        (
+            json!({"source": source, "output": output, "format": "flac"}),
+            "does not match output extension",
+        ),
+        (
+            json!({"source": f.file("missing.sf"), "output": output}),
+            "Cannot read source",
+        ),
     ] {
         let bad = f.cli(&[FLAG, &args.to_string()]);
         assert!(!bad.status.success(), "{args}");
         let message = message(&bad);
-        assert!(message.contains(expected), "{expected} missing from {message}");
+        assert!(
+            message.contains(expected),
+            "{expected} missing from {message}"
+        );
     }
     assert!(!output.exists());
 }
@@ -371,7 +434,10 @@ fn command_honors_explicit_workers_and_protects_existing_outputs() {
     // An existing output is refused until overwrite is named, then replaced.
     let second = f.file("second.wav");
     fs::write(&second, b"original").unwrap();
-    let bad = f.cli(&[FLAG, &json!({"source": source, "output": second}).to_string()]);
+    let bad = f.cli(&[
+        FLAG,
+        &json!({"source": source, "output": second}).to_string(),
+    ]);
     assert!(!bad.status.success());
     assert!(message(&bad).contains("Output already exists"));
     assert_eq!(fs::read(&second).unwrap(), b"original");
@@ -383,9 +449,10 @@ fn command_honors_explicit_workers_and_protects_existing_outputs() {
     // once the path resolves to a supported output format, so the aliased
     // source carries a `.wav` name.
     let alias = write_pcm16_sf(&f, "alias.wav", true);
-    let bad = f.cli(
-        &[FLAG, &json!({"source": alias, "output": alias, "overwrite": true}).to_string()],
-    );
+    let bad = f.cli(&[
+        FLAG,
+        &json!({"source": alias, "output": alias, "overwrite": true}).to_string(),
+    ]);
     assert!(!bad.status.success());
     assert!(message(&bad).contains("Output must differ from source"));
 }
@@ -418,8 +485,8 @@ fn saved_controls_fill_missing_fields_and_reject_paths_and_ranges() {
     for bad in [
         r#"{"source":"field.sf"}"#,
         r#"{"output":"field.wav"}"#,
-        r#"{"gain_db":99}"#,
-        r#"{"gain_db":-25}"#,
+        r#"{"gain_db":1000}"#,
+        r#"{"gain_db":"loud"}"#,
         r#"{"format":"mod"}"#,
         r#"{"resource_mode":"turbo"}"#,
         r#"{"unused":1}"#,
@@ -466,8 +533,20 @@ fn served_rpc_imports_and_publishes_the_tool_schema() {
         .find(|t| t["name"] == OP)
         .unwrap_or_else(|| panic!("the tool list misses {OP}: {list}"));
     let props = &tool["inputSchema"]["properties"];
-    for field in ["source", "output", "format", "bitrate_kbps", "gain_db", "workers", "resource_mode", "overwrite"] {
-        assert!(props[field].is_object(), "{field} is missing from the schema");
+    for field in [
+        "source",
+        "output",
+        "format",
+        "bitrate_kbps",
+        "gain_db",
+        "workers",
+        "resource_mode",
+        "overwrite",
+    ] {
+        assert!(
+            props[field].is_object(),
+            "{field} is missing from the schema"
+        );
     }
     let widget: Value = serde_json::from_str(include_str!(
         "../design/widgets/widget.disc-library.operations.dzv3"
@@ -517,4 +596,193 @@ fn served_rpc_imports_and_publishes_the_tool_schema() {
         let want = f32::from(*want) / 32768.0 * factor;
         assert!((got - want).abs() < 1e-5, "{got} vs {want}");
     }
+}
+
+#[test]
+fn library_search_indexes_ircam_files_as_audio_with_actual_codecs() {
+    let f = Files::new();
+    let lib_root = f.file("library");
+    fs::create_dir_all(&lib_root).unwrap();
+
+    let cases = [
+        (
+            "tone-be-pcm16.sf",
+            true,
+            PCM16,
+            48_000.0f32,
+            2u32,
+            pcm16_bytes(true),
+            "pcm",
+        ),
+        (
+            "tone-le-pcm32.sf",
+            false,
+            PCM32,
+            48_000.0f32,
+            2u32,
+            pcm32_bytes(),
+            "pcm",
+        ),
+        (
+            "tone-le-float.sf",
+            false,
+            FLOAT,
+            48_000.0f32,
+            2u32,
+            float_bytes(),
+            "pcm_float",
+        ),
+        (
+            "tone-be-alaw.sf",
+            true,
+            ALAW,
+            8_000.0f32,
+            2u32,
+            compand_bytes(53, 11),
+            "aLaw",
+        ),
+        (
+            "tone-le-ulaw.sf",
+            false,
+            ULAW,
+            8_000.0f32,
+            2u32,
+            compand_bytes(31, 7),
+            "uLaw",
+        ),
+    ];
+    for (name, big, code, rate, ch, bytes, _) in &cases {
+        fs::write(
+            lib_root.join(name),
+            build_sf(*big, *code, *rate, *ch, bytes),
+        )
+        .unwrap();
+    }
+
+    let indexed = f.success(&[
+        "--library-search",
+        &json!({"action": "index", "root": lib_root}).to_string(),
+    ]);
+    assert_eq!(indexed["documents"], cases.len(), "{indexed}");
+
+    // Every IRCAM file appears under format="audio" with its real codec and no movie defaults.
+    let audio_query = f.success(&[
+        "--library-search",
+        &json!({"action": "search", "root": lib_root, "format": "audio"}).to_string(),
+    ]);
+    let results = audio_query["results"]
+        .as_array()
+        .expect("audio search results");
+    assert_eq!(results.len(), cases.len(), "{audio_query}");
+    for (name, _, _, _, _, _, expected_codec) in &cases {
+        let doc = results
+            .iter()
+            .find(|item| item["path"].as_str().is_some_and(|p| p.ends_with(name)))
+            .unwrap_or_else(|| panic!("{name} missing from audio query: {audio_query}"));
+        assert_eq!(doc["format"], "audio", "{name}: {doc}");
+        assert!(doc["resolution"].is_null(), "{name}: {doc}");
+        let codecs: Vec<&str> = doc["codecs"]
+            .as_array()
+            .expect("codecs array")
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        assert!(
+            codecs.contains(expected_codec),
+            "{name} expected codec {expected_codec}, got {codecs:?}"
+        );
+        assert!(
+            !codecs.contains(&"dv"),
+            "{name} must not carry movie/dv codec: {codecs:?}"
+        );
+    }
+
+    // No IRCAM file is indexed as a movie.
+    let movie_query = f.success(&[
+        "--library-search",
+        &json!({"action": "search", "root": lib_root, "format": "movie"}).to_string(),
+    ]);
+    assert_eq!(
+        movie_query["results"].as_array().unwrap().len(),
+        0,
+        "{movie_query}"
+    );
+
+    // Codec filters find the matching IRCAM files.
+    for (codec_filter, expected_name) in [
+        ("pcm_float", "tone-le-float.sf"),
+        ("alaw", "tone-be-alaw.sf"),
+        ("ulaw", "tone-le-ulaw.sf"),
+    ] {
+        let filtered = f.success(&[
+            "--library-search",
+            &json!({
+                "action": "search",
+                "root": lib_root,
+                "format": "audio",
+                "codec": codec_filter
+            })
+            .to_string(),
+        ]);
+        let hits = filtered["results"].as_array().unwrap();
+        assert_eq!(hits.len(), 1, "{codec_filter}: {filtered}");
+        assert!(
+            hits[0]["path"].as_str().unwrap().ends_with(expected_name),
+            "{codec_filter}: {filtered}"
+        );
+    }
+}
+
+#[test]
+fn command_rounds_fractional_sample_rate_and_accepts_unbounded_finite_gain() {
+    let f = Files::new();
+    let source = f.file("fractional.sf");
+    fs::write(
+        &source,
+        build_sf(true, PCM16, 44_100.5, CHANNELS as u32, &pcm16_bytes(true)),
+    )
+    .unwrap();
+    let output = f.file("fractional.wav");
+    let r = f.run(json!({"source": source, "output": output, "gain_db": -36.0}));
+    assert_eq!(r["sample_rate"], 44_101);
+    assert_eq!(r["gain_db"], -36.0);
+    let (_, _, rate, _) = wave_f32(&output);
+    assert_eq!(rate, 44_101);
+}
+
+#[test]
+fn watch_folder_auto_convert_queues_and_converts_ircam_sources() {
+    let f = Files::new();
+    let inbox = f.file("inbox");
+    let out_dir = f.file("delivered");
+    fs::create_dir_all(&inbox).unwrap();
+    fs::create_dir_all(&out_dir).unwrap();
+
+    let source = inbox.join("field.sf");
+    fs::write(
+        &source,
+        build_sf(true, PCM16, 48_000.0, CHANNELS as u32, &pcm16_bytes(true)),
+    )
+    .unwrap();
+
+    let body = json!({
+        "folders": [inbox],
+        "output_dir": out_dir,
+        "delivery_profile": "portable",
+        "settle_ms": 0
+    });
+    let scanned = f.success(&["--watch-folder-auto-convert", "scan", &body.to_string()]);
+    assert_eq!(scanned["counts"]["queued"], 1, "{scanned}");
+
+    let ran = f.success(&["--watch-folder-auto-convert", "run", &body.to_string()]);
+    assert_eq!(ran["counts"]["completed"], 1, "{ran}");
+
+    let delivered = out_dir.join("field.m4a");
+    assert!(delivered.is_file(), "expected {}", delivered.display());
+    let bytes = fs::read(&delivered).unwrap();
+    assert!(
+        bytes.windows(4).any(|w| w == b"ftyp") && bytes.windows(4).any(|w| w == b"mp4a"),
+        "expected valid AAC/M4A container at {}",
+        delivered.display()
+    );
 }

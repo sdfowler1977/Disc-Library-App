@@ -3,11 +3,12 @@
 //! The IRCAM `.sf` container — the sound-file format used by IRCAM's Sporth
 //! and SoundBridge tooling — is a fixed 1024-byte header followed by raw
 //! interleaved sample data. The header's first four bytes hold a marker in
-//! which one byte varies (`0x01..=0x04`), so the reference format is detected
-//! with a marker/mask pair rather than a single fixed magic number:
+//! which one byte varies (conventionally `0x01..=0x04` across architectures),
+//! so the reference format is detected with a marker/mask pair that masks out
+//! that byte completely and accepts any value at that position:
 //!
-//! - big-endian files begin `64 A3 <01..04> 00`
-//! - little-endian files begin `00 <01..04> A3 64`
+//! - big-endian files begin `64 A3 <xx> 00`
+//! - little-endian files begin `00 <xx> A3 64`
 //!
 //! After the marker come the sample rate (IEEE-754 32-bit float), the channel
 //! count (32-bit integer), and the sample encoding code (32-bit integer), all
@@ -28,9 +29,14 @@
 //!   (`0xFF00FFFF`/`0x0000A364`) marker pair, the encoding enum
 //!   (`IRCAM_PCM_16` = 0x00002, `IRCAM_FLOAT` = 0x00004, `IRCAM_ALAW` =
 //!   0x10001, `IRCAM_ULAW` = 0x20001, `IRCAM_PCM_32` = 0x40004), the
-//!   `SF_MAX_CHANNELS` (1024) channel-count sanity bound, and the
-//!   `frames = datalength / blockwidth` truncation arithmetic.
-//! - ITU-T G.711 for the mu-law and A-law 8-bit companding expansions,
+//!   `SF_MAX_CHANNELS` (1024, `src/common.h`) channel-count sanity bound,
+//!   nearest-integer sample-rate rounding (`psf_lrintf(samplerate)`), and
+//!   the frame-count relation `frames = datalength / blockwidth` (where
+//!   upstream truncates trailing bytes, while this decoder requires
+//!   `datalength % blockwidth == 0` and refuses partial trailing frames with
+//!   a scoped `IRCAM: truncated sample data` error).
+//! - ITU-T G.711 for the mu-law and A-law 8-bit companding expansions
+//!   (exact signed linear ranges `±32124` and `±32256`, within `i16`),
 //!   matching the repository's existing telephony primitives in
 //!   `src/capture/studio/whep.rs` and `src/capture/studio/whip.rs`.
 //! - IRCAM's `.sf` sound-file documentation for Sporth/SoundBridge, which
@@ -42,10 +48,12 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use super::PcmTrack;
 
 /// Size of the IRCAM `.sf` header in bytes; sample data begins here.
+/// Exact reference: `IRCAM_DATA_OFFSET = 1024` in libsndfile `src/ircam.c`.
 pub const HEADER_SIZE: usize = 1024;
 
-/// Maximum channel count accepted from an IRCAM header, matching the
-/// reference implementation's `SF_MAX_CHANNELS` sanity bound.
+/// Maximum channel count accepted from an IRCAM header.
+/// Exact reference: `SF_MAX_CHANNELS = 1024` in libsndfile `src/common.h`
+/// (checked in `src/ircam.c` for `SFE_IRCAM_BAD_CHANNELS`).
 pub const MAX_CHANNELS: usize = 1024;
 
 const ENCODING_PCM_16: u32 = 0x0000_0002;
@@ -135,9 +143,12 @@ impl IrcamHeader {
 
 /// Whether `head` begins with an IRCAM `.sf` marker.
 ///
-/// The reference format masks the one varying marker byte, so the fixed
-/// disk-order bytes identify both the format and the file's endianness:
-/// big-endian `64 A3 <01..04> 00`, little-endian `00 <01..04> A3 64`.
+/// The reference format masks out the varying marker byte completely
+/// (`IRCAM_BE_MASK = 0xFFFF00FF` / `IRCAM_BE_MARKER = 0x64A30000`,
+/// `IRCAM_LE_MASK = 0xFF00FFFF` / `IRCAM_LE_MARKER = 0x0000A364`), so the
+/// fixed disk-order bytes identify both the format and the file's endianness
+/// regardless of the varying byte (conventionally `0x01..=0x04`):
+/// big-endian `64 A3 <xx> 00`, little-endian `00 <xx> A3 64`.
 pub fn looks_like_ircam(head: &[u8]) -> bool {
     if head.len() < 4 {
         return false;
@@ -185,13 +196,16 @@ pub fn parse_header(head: &[u8], file_len: u64) -> Result<IrcamHeader, String> {
     let encoding_code = read_u32(12);
 
     let rate = f32::from_bits(rate_bits);
-    if !rate.is_finite() || rate <= 0.0 || rate > u32::MAX as f32 {
+    if !rate.is_finite() || rate <= 0.0 {
         return Err(format!("IRCAM: invalid sample rate {rate}"));
     }
-    let sample_rate = rate as u32;
-    if sample_rate == 0 {
-        return Err("IRCAM: invalid sample rate".to_string());
+    // Round to nearest integer to match libsndfile's `psf_lrintf(samplerate)`
+    // in `src/ircam.c`, checking against the exact `u32` range in f64.
+    let rounded = f64::from(rate).round();
+    if rounded < 1.0 || rounded > f64::from(u32::MAX) {
+        return Err(format!("IRCAM: invalid sample rate {rate}"));
     }
+    let sample_rate = rounded as u32;
 
     let channels = channels_raw as usize;
     if channels == 0 || channels > MAX_CHANNELS {
@@ -390,6 +404,9 @@ fn decode_sample(bytes: &[u8], header: &IrcamHeader, big: bool) -> f32 {
 
 /// ITU-T G.711 mu-law expansion (8-bit mu-law to linear 16-bit PCM), matching
 /// the repository's existing telephony primitive.
+///
+/// For every `u8`, the formula produces a magnitude in `[0, 32124]`, which
+/// fits inside `i16` (`[-32768, 32767]`) without clamping.
 fn mu_law_to_linear16(u: u8) -> i16 {
     let u = !u;
     let sign = (u & 0x80) != 0;
@@ -397,13 +414,16 @@ fn mu_law_to_linear16(u: u8) -> i16 {
     let mantissa = (u & 0x0F) as i32;
     let sample = (((mantissa << 3) + 0x84) << exponent) - 0x84;
     if sign {
-        (-sample).clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16
+        (-sample) as i16
     } else {
-        sample.clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16
+        sample as i16
     }
 }
 
 /// ITU-T G.711 A-law expansion (8-bit A-law to linear 16-bit PCM).
+///
+/// For every `u8`, the formula produces a magnitude in `[8, 32256]`, which
+/// fits inside `i16` (`[-32768, 32767]`) without clamping.
 fn a_law_to_linear16(a: u8) -> i16 {
     let a = a ^ 0x55;
     let sign = (a & 0x80) != 0;
@@ -415,9 +435,9 @@ fn a_law_to_linear16(a: u8) -> i16 {
         ((mantissa << 4) + 0x108) << (exponent - 1)
     };
     if sign {
-        (-sample).clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16
+        (-sample) as i16
     } else {
-        sample.clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16
+        sample as i16
     }
 }
 
@@ -428,12 +448,20 @@ mod tests {
     use std::sync::atomic::AtomicBool;
 
     fn put_f32(head: &mut [u8], off: usize, v: f32, big: bool) {
-        let bytes = if big { v.to_be_bytes() } else { v.to_le_bytes() };
+        let bytes = if big {
+            v.to_be_bytes()
+        } else {
+            v.to_le_bytes()
+        };
         head[off..off + 4].copy_from_slice(&bytes);
     }
 
     fn put_u32(head: &mut [u8], off: usize, v: u32, big: bool) {
-        let bytes = if big { v.to_be_bytes() } else { v.to_le_bytes() };
+        let bytes = if big {
+            v.to_be_bytes()
+        } else {
+            v.to_le_bytes()
+        };
         head[off..off + 4].copy_from_slice(&bytes);
     }
 
@@ -468,11 +496,57 @@ mod tests {
     fn detects_markers() {
         assert!(looks_like_ircam(&[0x64, 0xA3, 0x02, 0x00]));
         assert!(looks_like_ircam(&[0x64, 0xA3, 0x01, 0x00]));
+        assert!(looks_like_ircam(&[0x64, 0xA3, 0x00, 0x00]));
+        assert!(looks_like_ircam(&[0x64, 0xA3, 0xFF, 0x00]));
         assert!(looks_like_ircam(&[0x00, 0x03, 0xA3, 0x64]));
         assert!(looks_like_ircam(&[0x00, 0x04, 0xA3, 0x64]));
+        assert!(looks_like_ircam(&[0x00, 0x00, 0xA3, 0x64]));
+        assert!(looks_like_ircam(&[0x00, 0xFF, 0xA3, 0x64]));
         assert!(!looks_like_ircam(&[0x52, 0x49, 0x46, 0x46]));
         assert!(!looks_like_ircam(&[0x64, 0xA3]));
         assert!(!looks_like_ircam(&[]));
+    }
+
+    #[test]
+    fn rounds_fractional_sample_rate_to_nearest() {
+        let up = build_sf(true, ENCODING_PCM_16, 44100.5, 2, &vec![0u8; 4]);
+        assert_eq!(
+            parse_header(&up, up.len() as u64).unwrap().sample_rate,
+            44101
+        );
+
+        let down = build_sf(false, ENCODING_PCM_16, 44100.4, 2, &vec![0u8; 4]);
+        assert_eq!(
+            parse_header(&down, down.len() as u64).unwrap().sample_rate,
+            44100
+        );
+
+        let tiny_up = build_sf(true, ENCODING_PCM_16, 0.5, 1, &vec![0u8; 2]);
+        assert_eq!(
+            parse_header(&tiny_up, tiny_up.len() as u64)
+                .unwrap()
+                .sample_rate,
+            1
+        );
+
+        let tiny_zero = build_sf(true, ENCODING_PCM_16, 0.4, 1, &vec![0u8; 2]);
+        assert!(parse_header(&tiny_zero, tiny_zero.len() as u64).is_err());
+    }
+
+    #[test]
+    fn g711_tables_stay_within_canonical_linear16_bounds() {
+        for byte in 0u8..=u8::MAX {
+            let ulaw = mu_law_to_linear16(byte);
+            assert!(
+                (-32124..=32124).contains(&ulaw),
+                "mu-law 0x{byte:02X} = {ulaw}"
+            );
+            let alaw = a_law_to_linear16(byte);
+            assert!(
+                (-32256..=32256).contains(&alaw),
+                "A-law 0x{byte:02X} = {alaw}"
+            );
+        }
     }
 
     #[test]
@@ -549,8 +623,14 @@ mod tests {
         }
         let file = build_sf(true, ENCODING_PCM_32, 44100.0, 1, &data);
         let track = decode_ircam(&file).unwrap();
-        assert_eq!(track.samples[0], (f64::from(i32::MIN) / 2_147_483_648.0) as f32);
-        assert_eq!(track.samples[4], (f64::from(i32::MAX) / 2_147_483_648.0) as f32);
+        assert_eq!(
+            track.samples[0],
+            (f64::from(i32::MIN) / 2_147_483_648.0) as f32
+        );
+        assert_eq!(
+            track.samples[4],
+            (f64::from(i32::MAX) / 2_147_483_648.0) as f32
+        );
     }
 
     #[test]
@@ -640,9 +720,13 @@ mod tests {
         let expected = decode_ircam(&file).unwrap();
         for workers in [1usize, 3, 8, 64] {
             let mut cursor = Cursor::new(&file);
-            let got =
-                decode_ircam_streaming(&mut cursor, file.len() as u64, workers, &AtomicBool::new(false))
-                    .unwrap();
+            let got = decode_ircam_streaming(
+                &mut cursor,
+                file.len() as u64,
+                workers,
+                &AtomicBool::new(false),
+            )
+            .unwrap();
             assert_eq!(got.sample_rate, expected.sample_rate);
             assert_eq!(got.channels, expected.channels);
             assert_eq!(got.samples, expected.samples, "workers={workers}");
@@ -677,9 +761,13 @@ mod tests {
         let mut cursor = Cursor::new(&file);
         // Claim a larger file length than the bytes present so the data read
         // hits end-of-stream.
-        let err =
-            decode_ircam_streaming(&mut cursor, (file.len() + 10) as u64, 4, &AtomicBool::new(false))
-                .unwrap_err();
+        let err = decode_ircam_streaming(
+            &mut cursor,
+            (file.len() + 10) as u64,
+            4,
+            &AtomicBool::new(false),
+        )
+        .unwrap_err();
         assert!(err.contains("truncated"), "got: {err}");
     }
 

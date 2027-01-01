@@ -47,9 +47,13 @@ pub fn schema() -> Value {
                 "auto","wav","flac","aiff","aifc","m4a","alac",
                 "mp3","mp2","aac","ac3","ogg","opus"
             ]},
+            // `bitrate_kbps` uses Rust's `u32` capacity (matching
+            // `audio_io::write_media`); 0 selects the output format's default.
             "bitrate_kbps":{"type":"integer","minimum":0,"maximum":u32::MAX},
-            "gain_db":{"type":"number","minimum":-24,"maximum":24},
-            "workers":{"type":"integer","minimum":0,"maximum":u32::MAX},
+            // Unbounded finite decibel gain staging; linear amplitude ratio
+            // `10^(gain_db / 20)` must remain finite in IEEE-754 binary32.
+            "gain_db":{"type":"number"},
+            "workers":{"type":"integer","minimum":0},
             "resource_mode":{"type":"string","enum":["auto","standard","performance","yolo"]},
             "overwrite":{"type":"boolean"}
         }
@@ -81,8 +85,10 @@ fn settings(x: &Value) -> R<Settings> {
     let gain_db = x["gain_db"]
         .as_f64()
         .ok_or_else(|| "Invalid gain_db".to_owned())?;
-    if !(-24.0..=24.0).contains(&gain_db) {
-        return Err("gain_db must be between -24 and 24".to_owned());
+    if !gain_db.is_finite() || !(10.0_f64.powf(gain_db / 20.0) as f32).is_finite() {
+        return Err(
+            "gain_db must be finite with a finite 32-bit linear amplitude ratio".to_owned(),
+        );
     }
     let overwrite = x["overwrite"].as_bool().unwrap_or(false);
     Ok(Settings {
@@ -98,7 +104,9 @@ fn settings(x: &Value) -> R<Settings> {
 pub fn validate_defaults(values: &Map<String, Value>) -> R<()> {
     for key in ["source", "output"] {
         if values.contains_key(key) {
-            return Err(format!("Provide {key} with the operation, not as a saved default"));
+            return Err(format!(
+                "Provide {key} with the operation, not as a saved default"
+            ));
         }
     }
     crate::operation_contract::check(NAME, &Value::Object(values.clone()), true)?;
@@ -110,7 +118,9 @@ pub fn validate_defaults(values: &Map<String, Value>) -> R<()> {
     let mut merged: Value = serde_json::from_str(defaults).map_err(|e| e.to_string())?;
     for (key, value) in values {
         if merged.get(key).is_none() {
-            return Err(format!("Provide {key} with the operation, not as a saved default"));
+            return Err(format!(
+                "Provide {key} with the operation, not as a saved default"
+            ));
         }
         merged[key] = value.clone();
     }
@@ -245,7 +255,9 @@ pub fn operation(x: &Value, stop: &AtomicBool) -> R<Value> {
         budget.mode = mode;
     }
     let _local = memory_budget::enter_local_config(budget);
-    let limits = budget.to_policy(memory_budget::measure_system()).runtime_limits();
+    let limits = budget
+        .to_policy(memory_budget::measure_system())
+        .runtime_limits();
     let requested = count(x, "workers")?;
     let workers = match requested {
         0 if budget.mode.is_yolo() => limits.cpu_cores,
@@ -267,7 +279,7 @@ pub fn operation(x: &Value, stop: &AtomicBool) -> R<Value> {
     let stage = Staging::new(output)?;
     let receipt = audio_io::write_media(&stage.0, &program, None, settings.bitrate_kbps)?;
     stage.publish(output, settings.overwrite, stop)?;
-    let duration_ms = (header.duration_seconds() * 1000.0).round().max(0.0) as u64;
+    let duration_ms = (header.duration_seconds() * 1000.0).round() as u64;
     Ok(json!({
         "operation": NAME,
         "source": source,
@@ -365,7 +377,7 @@ mod tests {
         let err = validate_defaults(&document).unwrap_err();
         assert!(err.contains("source"), "got: {err}");
         let mut document: Map<String, Value> = Map::new();
-        document.insert("gain_db".into(), json!(99.0));
+        document.insert("gain_db".into(), json!(1000.0));
         let err = validate_defaults(&document).unwrap_err();
         assert!(err.contains("gain_db"), "got: {err}");
         let mut document: Map<String, Value> = Map::new();
@@ -382,7 +394,13 @@ mod tests {
             "resource_mode":"auto","overwrite":false
         });
         settings(&x).expect("the defaults are valid");
-        x["gain_db"] = json!(-30.0);
+        // Unbounded finite dB trims with finite 32-bit linear gain are accepted.
+        x["gain_db"] = json!(36.0);
+        settings(&x).expect("positive finite dB beyond 24 dB is valid");
+        x["gain_db"] = json!(-48.0);
+        settings(&x).expect("negative finite dB beyond -24 dB is valid");
+        // Overflowing the 32-bit float amplitude ratio is rejected.
+        x["gain_db"] = json!(1000.0);
         assert!(settings(&x).is_err());
         x["gain_db"] = json!(0.0);
         x["bitrate_kbps"] = json!("loud");
