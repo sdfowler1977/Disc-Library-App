@@ -16,14 +16,15 @@ Three in-house examples install with the product and are used by the tests. Each
 | `scanline_filter` | Video filter | Darkens every other band of rows |
 | `gain_filter` | Audio filter | Applies a gain and a linear fade at the start and the end of a block |
 
-```sh
-disc-library --processing-extensions install '{"manifest":"examples/pattern_source.json"}'
-```
-
-A manifest describing a shipped example carries the identifier and the payload:
+A manifest describing a shipped example carries the identifier and the payload.
+Write that one line into a file of your own and name it:
 
 ```json
 {"id": "pattern_source", "payload": "builtin"}
+```
+
+```sh
+disc-library --processing-extensions install '{"manifest":"pattern_source.json"}'
 ```
 
 ## Installing your own extension
