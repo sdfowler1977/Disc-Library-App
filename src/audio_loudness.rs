@@ -1535,6 +1535,8 @@ impl LiveLoudnessNormalizer {
         self.last_reading.render_context = self.settings.render_context.clone();
         let tau = sample_rate as f64 / 1000.0 * self.settings.response_ms;
         let alpha = if tau > 0.0 { -(-1.0 / tau).exp_m1() } else { 1.0 };
+        // Shared true-peak limiter guard (LIMITER_GUARD = 0.985, src/audio_restoration.rs,
+        // docs/live-loudness.md) holds inter-sample peaks safely beneath ceiling_dbtp.
         let ceiling = 10f64.powf(self.settings.ceiling_dbtp / 20.0) * LIMITER_GUARD;
         let mut remaining = samples;
         while !remaining.is_empty() {

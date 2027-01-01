@@ -1162,7 +1162,7 @@ impl LiveCaptureControl {
 
 /// First mixer track ID reserved for scene audio sources (Track 1 = Program Mix,
 /// Track 2 = Mic / Aux 1, Track 3 = Desktop / Loopback, Tracks 4+ = Scene Sources).
-pub(super) const FIRST_SCENE_SOURCE_TRACK_ID: u64 = 4;
+pub(crate) const FIRST_SCENE_SOURCE_TRACK_ID: u64 = 4;
 
 /// Track one is the program bus. Additional inputs follow the visible
 /// scene layer order, with one fader per distinct source.

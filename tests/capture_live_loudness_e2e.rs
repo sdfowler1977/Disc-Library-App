@@ -362,13 +362,67 @@ fn isolate_os_audio_buses(server: &Serve) {
     }
 }
 
-/// Poll the served studio status until the loudness meter for the filtered
-/// source reports an output within `tolerance` of `target`, or time out. The
-/// meter is the same telemetry the mixer dock draws its badges from. Also
-/// returns the earliest compositor `pts_ms` observed once recording frames
-/// begin, so callers can measure captured timeline duration from frame zero.
+/// Find `source_label`'s row in `studio_status["audio_tracks"]` and assert
+/// that `audio_tracks[].track`, `source_tracks[].track`, and
+/// `loudness_meters[<track>]` all address the exact same mixer track ID.
+fn source_row_and_verify_track_id(status: &Value, source_label: &str) -> (u64, Value) {
+    let tracks = status["audio_tracks"]
+        .as_array()
+        .expect("studio_status lists audio_tracks");
+    let row = tracks
+        .iter()
+        .find(|t| t["label"].as_str() == Some(source_label))
+        .unwrap_or_else(|| panic!("source {source_label:?} missing from audio_tracks: {status}"));
+    let row_id = row["track"]
+        .as_u64()
+        .expect("audio_tracks row carries a numeric mixer track ID");
+    let source_tracks = status["source_tracks"]
+        .as_array()
+        .expect("studio_status lists source_tracks");
+    let source_entry = source_tracks
+        .iter()
+        .find(|entry| entry["source"].as_str() == Some(source_label))
+        .unwrap_or_else(|| panic!("source {source_label:?} missing from source_tracks: {status}"));
+    assert_eq!(
+        source_entry["track"].as_u64(),
+        Some(row_id),
+        "source_tracks track ID must equal audio_tracks row ID: {status}"
+    );
+    if !row["loudness"].is_null() {
+        let meter_key = row_id.to_string();
+        let meter = &status["loudness_meters"][&meter_key];
+        assert!(
+            meter.is_object(),
+            "loudness_meters[{meter_key:?}] must exist for source row track {row_id}: {status}"
+        );
+        assert_eq!(
+            meter["output_lufs"], row["loudness"]["output_lufs"],
+            "loudness_meters[{meter_key:?}] must match audio_tracks row {row_id}: {status}"
+        );
+        assert_eq!(
+            meter["input_lufs"], row["loudness"]["input_lufs"],
+            "loudness_meters[{meter_key:?}] input_lufs must match audio_tracks row {row_id}: {status}"
+        );
+        assert_eq!(
+            meter["target_lufs"], row["loudness"]["target_lufs"],
+            "loudness_meters[{meter_key:?}] target_lufs must match audio_tracks row {row_id}: {status}"
+        );
+        assert_eq!(
+            meter["bypass"], row["loudness"]["bypass"],
+            "loudness_meters[{meter_key:?}] bypass must match audio_tracks row {row_id}: {status}"
+        );
+    }
+    (row_id, row.clone())
+}
+
+/// Poll the served studio status until the loudness meter for `source_label`
+/// (read under its own `audio_tracks` row ID and cross-checked against
+/// `loudness_meters[<row_id>]` and `source_tracks`) reports an output within
+/// `tolerance` of `target`, or time out. Also returns the earliest compositor
+/// `pts_ms` observed once recording frames begin.
 fn poll_loudness_meter(
     server: &Serve,
+    source_label: &str,
     target: f64,
     tolerance: f64,
     timeout: Duration,
@@ -382,57 +436,42 @@ fn poll_loudness_meter(
                 first_pts_ms.get_or_insert(pts_ms);
             }
         }
-        let tracks = status["audio_tracks"]
-            .as_array()
-            .cloned()
-            .unwrap_or_default();
-        for track in &tracks {
-            let loudness = &track["loudness"];
-            if loudness.is_null() {
-                continue;
-            }
+        let (_row_id, row) = source_row_and_verify_track_id(&status, source_label);
+        let loudness = &row["loudness"];
+        if !loudness.is_null() {
             if let Some(output) = loudness["output_lufs"].as_f64() {
                 if (output - target).abs() <= tolerance {
-                    return (track.clone(), first_pts_ms);
+                    return (row, first_pts_ms);
                 }
             }
         }
         if Instant::now() >= deadline {
-            let dump = serde_json::to_string(&tracks).unwrap();
             panic!(
-                "the loudness meter never reached {target} within {tolerance}; \
-                 {} tracks: {dump}",
-                tracks.len()
+                "the loudness meter for {source_label:?} never reached {target} within {tolerance}; last status: {status}"
             );
         }
         std::thread::sleep(Duration::from_millis(200));
     }
 }
 
-/// Poll the served studio status until the loudness meter for the filtered
-/// source reports any reading at all, or time out.
-fn poll_loudness_reading(server: &Serve, timeout: Duration) -> Value {
+/// Poll the served studio status until the loudness meter for `source_label`
+/// (read under its own `audio_tracks` row ID) reports any reading at all.
+fn poll_loudness_reading(server: &Serve, source_label: &str, timeout: Duration) -> Value {
     let deadline = Instant::now() + timeout;
     let mut last = String::from("no status yet");
     loop {
         let status = server.structured("studio_status", json!({}));
-        let tracks = status["audio_tracks"]
-            .as_array()
-            .cloned()
-            .unwrap_or_default();
-        for track in &tracks {
-            let loudness = &track["loudness"];
-            if loudness.is_null() {
-                continue;
-            }
-            last = track.to_string();
+        let (_row_id, row) = source_row_and_verify_track_id(&status, source_label);
+        let loudness = &row["loudness"];
+        if !loudness.is_null() {
+            last = row.to_string();
             if loudness["output_lufs"].as_f64().is_some() {
-                return track.clone();
+                return row;
             }
         }
         assert!(
             Instant::now() < deadline,
-            "the loudness meter never reported a reading; last: {last}"
+            "the loudness meter for {source_label:?} never reported a reading; last: {last}"
         );
         std::thread::sleep(Duration::from_millis(200));
     }
@@ -542,8 +581,15 @@ fn live_loudness_filter_normalizes_a_quiet_real_source_to_its_target() {
     assert_eq!(started["running"], json!(true), "capture_start: {started}");
 
     // The meters read the input and the output while the capture runs: the
-    // quiet source is measured, and the output holds the target.
-    let (meter, first_pts_ms) = poll_loudness_meter(&server, TARGET_LUFS, 1.0, RPC_TIMEOUT);
+    // quiet source is measured under its own mixer track ID (track 4), and
+    // the output holds the target.
+    let source_label = media.to_string_lossy().to_string();
+    let (meter, first_pts_ms) =
+        poll_loudness_meter(&server, &source_label, TARGET_LUFS, 1.0, RPC_TIMEOUT);
+    assert_eq!(
+        meter["track"], 4,
+        "first scene source must carry mixer track ID 4: {meter}"
+    );
     let loudness = &meter["loudness"];
     assert_eq!(loudness["target_lufs"], TARGET_LUFS);
     assert_eq!(loudness["active"], true);
@@ -661,7 +707,11 @@ fn live_loudness_rpc_applies_explicit_annex_three_positions_to_real_media() {
         json!({"scene": scene, "name": "annex_three_take"}),
     );
     assert_eq!(started["running"], json!(true), "capture_start: {started}");
-    let meter = poll_loudness_reading(&server, RPC_TIMEOUT);
+    let meter = poll_loudness_reading(&server, &source, RPC_TIMEOUT);
+    assert_eq!(
+        meter["track"], 4,
+        "first scene source must carry mixer track ID 4: {meter}"
+    );
     assert_eq!(meter["loudness"]["bypass"], true);
     let input = meter["loudness"]["input_lufs"]
         .as_f64()
@@ -756,7 +806,12 @@ fn live_loudness_bad_setting_is_refused_without_disturbing_the_capture() {
     );
     assert_eq!(started["running"], json!(true), "capture_start: {started}");
 
-    let meter = poll_loudness_reading(&server, RPC_TIMEOUT);
+    let source_label = media.to_string_lossy().to_string();
+    let meter = poll_loudness_reading(&server, &source_label, RPC_TIMEOUT);
+    assert_eq!(
+        meter["track"], 4,
+        "first scene source must carry mixer track ID 4: {meter}"
+    );
     assert_eq!(meter["loudness"]["bypass"], true);
     assert_eq!(meter["loudness"]["active"], false);
     let loudness = &meter["loudness"];
@@ -792,8 +847,14 @@ fn live_loudness_bad_setting_is_refused_without_disturbing_the_capture() {
     let deadline = Instant::now() + RPC_TIMEOUT;
     loop {
         let status = server.structured("studio_status", json!({}));
-        let source = &status["loudness_meters"]["4"];
+        let (row_id, row) = source_row_and_verify_track_id(&status, &source_label);
+        assert_eq!(
+            row_id, 4,
+            "scene source must remain on mixer track 4: {status}"
+        );
+        let source = &status["loudness_meters"][row_id.to_string()];
         if source["target_lufs"] == -18.0 {
+            assert_eq!(row["loudness"]["target_lufs"], -18.0);
             assert_eq!(source["bypass"], true);
             assert_eq!(source["input_lufs"], source["output_lufs"]);
             break;
@@ -842,12 +903,24 @@ fn live_loudness_reports_sub_gate_momentary_while_recording_integrated_stays_gat
     let data = dir.join("data");
     let server = Serve::start_in(&data);
     isolate_os_audio_buses(&server);
+    // Record lossless 16-bit PCM in MKV with mic noise-gate effects off so the
+    // ~-75.3 LUFS signal survives into the recorded take as nonzero PCM rather
+    // than being zeroed by the default mic noise gate or the lossy AAC-LC MDCT floor.
+    for (key, value) in [
+        ("cap.pro.mic_effects", "false"),
+        ("output.container", "mkv"),
+        ("output.audio_encoder", "pcm"),
+        ("audio.bit_depth", "16"),
+    ] {
+        let set = server.call("settings_set", json!({"key": key, "value": value}));
+        assert_eq!(set["isError"], false, "setting {key}={value}: {set}");
+    }
 
-    // Attenuate the ~-30 LUFS source by 45 dB in the source filter chain so
-    // the signal entering the live loudness meter sits around -75 LUFS (below
+    // Attenuate the ~-30.3 LUFS source by 45 dB in the source filter chain so
+    // the signal entering the live loudness meter sits around -75.3 LUFS (below
     // the BS.1770-6 -70 LUFS integrated gate). EBU Tech 3341 §2.2 momentary
     // metering must still report a finite reading, while the recorded take's
-    // BS.1770-6 integrated measurement remains gated (None).
+    // nonzero decoded PCM remains gated (None) under BS.1770-6 integrated.
     let mut filters: Value = serde_json::from_str(&source_filter_json(&media, TARGET_LUFS, true))
         .expect("the source filter JSON parses");
     let source = media.to_string_lossy().to_string();
@@ -868,7 +941,11 @@ fn live_loudness_reports_sub_gate_momentary_while_recording_integrated_stays_gat
     );
     assert_eq!(started["running"], json!(true), "capture_start: {started}");
 
-    let meter = poll_loudness_reading(&server, RPC_TIMEOUT);
+    let meter = poll_loudness_reading(&server, &source, RPC_TIMEOUT);
+    assert_eq!(
+        meter["track"], 4,
+        "first scene source must carry mixer track ID 4: {meter}"
+    );
     let loudness = &meter["loudness"];
     let input = loudness["input_lufs"]
         .as_f64()
@@ -889,14 +966,206 @@ fn live_loudness_reports_sub_gate_momentary_while_recording_integrated_stays_gat
         "expected ~-75.3 LUFS after -45 dB gain on -30.3 LUFS source, got {input}"
     );
 
+    // Wait briefly so the recorded MKV carries at least one full 400 ms BS.1770
+    // gating window of nonzero PCM samples, then stop and decode the MKV PCM.
+    std::thread::sleep(Duration::from_millis(600));
     let stopped = server.structured("capture_stop", json!({}));
     assert_eq!(stopped["stopped"], json!(true), "capture_stop: {stopped}");
     let recorded = PathBuf::from(stopped["output"].as_str().expect("the recording path"));
-    let recorded_metrics = measure_recording(&recorded);
-    assert_eq!(recorded_metrics.channels, CHANNELS);
-    assert!(
-        recorded_metrics.integrated_lufs.is_none(),
-        "BS.1770-6 integrated loudness of a ~-75 LUFS take must remain gated to None, got {:?}",
-        recorded_metrics.integrated_lufs
+    assert_eq!(
+        recorded.extension().and_then(|e| e.to_str()),
+        Some("mkv"),
+        "expected lossless PCM MKV take, got {}",
+        recorded.display()
     );
+
+    let mkv = disc_library::media_pipeline::mkv::read_mkv_media(&recorded)
+        .unwrap_or_else(|e| panic!("demux {}: {e}", recorded.display()));
+    let audio_track = mkv
+        .tracks
+        .iter()
+        .find(|t| t.track_type == 2)
+        .expect("MKV recording carries a PCM audio track");
+    assert_eq!(audio_track.codec_id, "A_PCM/INT/LIT");
+    assert_eq!(audio_track.channels as usize, CHANNELS);
+    let sample_rate = audio_track.sample_rate;
+    assert_eq!(sample_rate, SAMPLE_RATE);
+
+    let pcm_samples: Vec<f32> = mkv
+        .blocks
+        .iter()
+        .filter(|b| b.track_number == audio_track.track_number)
+        .flat_map(|b| b.data.chunks_exact(2))
+        .map(|pair| f32::from(i16::from_le_bytes([pair[0], pair[1]])) / 32768.0)
+        .collect();
+    assert!(
+        pcm_samples.len() >= (SAMPLE_RATE as usize * CHANNELS) / 2,
+        "recorded PCM must cover at least one 400 ms BS.1770 gating window, got {} samples",
+        pcm_samples.len()
+    );
+    let max_abs = pcm_samples.iter().fold(0.0f32, |acc, &s| acc.max(s.abs()));
+    assert!(
+        max_abs > 1e-4,
+        "decoded PCM take must contain real nonzero sub-gate signal, got max_abs={max_abs}"
+    );
+
+    let buffer = AudioBuffer::from_f32(&pcm_samples, CHANNELS, sample_rate)
+        .expect("decoded PCM samples form a valid AudioBuffer");
+    let report = audio_waveform_editor::measure(&buffer).expect("measure decoded PCM take");
+    assert!(
+        report.true_peak_dbfs > -90.0 && report.true_peak_dbfs < -70.0,
+        "decoded PCM take must have real sub-gate true peak (not -120 dBTP silence), got {:.2} dBTP",
+        report.true_peak_dbfs
+    );
+    assert!(
+        report.integrated_lufs.is_none(),
+        "BS.1770-6 integrated loudness of nonzero ~-75.3 LUFS decoded PCM must remain gated to None, got {:?}",
+        report.integrated_lufs
+    );
+}
+
+#[test]
+fn live_loudness_mixer_track_ids_match_with_and_without_application_inputs() {
+    let dir = scratch("mixer-track-ids");
+    let media = write_tone_mp4(&dir.join("quiet-tone.mp4"), QUIET_AMPLITUDE, MEDIA_SECONDS);
+    let data = dir.join("data");
+    let server = Serve::start_in(&data);
+    isolate_os_audio_buses(&server);
+
+    let source = media.to_string_lossy().to_string();
+    let filters = source_filter_json(&media, TARGET_LUFS, false);
+    let set = server.call(
+        "settings_set",
+        json!({"key": "audio.source_filters_json", "value": filters}),
+    );
+    assert_eq!(set["isError"], false, "enable loudness filter: {set}");
+
+    // 1. Without application inputs: Track 1 = Program Mix, Track 2 = Microphone,
+    //    Track 3 = Desktop, Track 4 = scene media source.
+    let scene = bind_media_scene(&server, "track-id-check", &media);
+    let started = server.structured(
+        "capture_start",
+        json!({"scene": scene, "name": "track_id_no_apps"}),
+    );
+    assert_eq!(started["running"], json!(true), "capture_start: {started}");
+
+    let meter = poll_loudness_reading(&server, &source, RPC_TIMEOUT);
+    let row_id = meter["track"].as_u64().expect("row track ID");
+    assert_eq!(
+        row_id, 4,
+        "scene source without app inputs must be track 4: {meter}"
+    );
+
+    // Muting track 2 (Microphone) and adjusting gain/solo on row_id (track 4)
+    // must each target their own mixer track ID.
+    server.structured("audio_mute", json!({"track": 2, "mute": true}));
+    server.structured("audio_gain", json!({"track": row_id, "gain_db": -3.0}));
+    server.structured("audio_solo", json!({"track": row_id, "solo": true}));
+
+    let status = server.structured("studio_status", json!({}));
+    let (verified_id, verified_row) = source_row_and_verify_track_id(&status, &source);
+    assert_eq!(verified_id, 4);
+    assert_eq!(verified_row["gain_db"], -3.0);
+    assert_eq!(verified_row["solo"], true);
+    assert_eq!(verified_row["muted"], false);
+    let tracks = status["audio_tracks"].as_array().unwrap();
+    assert_eq!(tracks[0]["track"], 1);
+    assert_eq!(tracks[0]["label"], "Program Mix");
+    assert_eq!(tracks[1]["track"], 2);
+    assert_eq!(tracks[1]["label"], "Microphone");
+    assert_eq!(tracks[1]["muted"], true);
+    assert_eq!(tracks[1]["solo"], false);
+    assert!(tracks[1]["loudness"].is_null());
+    assert!(status["loudness_meters"].get("2").is_none());
+    assert_eq!(tracks[2]["track"], 3);
+    assert_eq!(tracks[2]["label"], "Desktop");
+    assert!(tracks[2]["loudness"].is_null());
+    assert_eq!(
+        status["source_tracks"],
+        json!([
+            {"track": 2, "source": "Microphone"},
+            {"track": 3, "source": "Desktop"},
+            {"track": 4, "source": source},
+        ])
+    );
+
+    let stopped = server.structured("capture_stop", json!({}));
+    assert_eq!(stopped["stopped"], json!(true), "capture_stop: {stopped}");
+
+    // 2. With 2 application inputs configured: Track 1 = Program Mix,
+    //    Track 2 = Microphone, Track 3 = Game, Track 4 = Music, Track 5 = scene source.
+    let apps = json!([
+        {"label": "Game", "window": "Game:Audio:Player", "gain_db": -6.0},
+        {"label": "Music", "window": "Music:Audio:Player", "mute": true}
+    ])
+    .to_string();
+    let set_apps = server.call(
+        "settings_set",
+        json!({"key": "capture.app_audio_inputs", "value": apps}),
+    );
+    assert_eq!(set_apps["isError"], false, "set app inputs: {set_apps}");
+
+    let status_apps = server.structured("studio_status", json!({}));
+    let (app_source_id, app_source_row) = source_row_and_verify_track_id(&status_apps, &source);
+    assert_eq!(
+        app_source_id, 5,
+        "scene source with 2 application inputs must sit at track 3 + 2 = 5: {status_apps}"
+    );
+    assert_eq!(app_source_row["gain_db"], -3.0);
+    assert_eq!(app_source_row["solo"], true);
+    let tracks_apps = status_apps["audio_tracks"].as_array().unwrap();
+    assert_eq!(tracks_apps.len(), 5, "{status_apps}");
+    assert_eq!(tracks_apps[0]["track"], 1);
+    assert_eq!(tracks_apps[0]["label"], "Program Mix");
+    assert_eq!(tracks_apps[1]["track"], 2);
+    assert_eq!(tracks_apps[1]["label"], "Microphone");
+    assert_eq!(tracks_apps[1]["muted"], true);
+    assert_eq!(tracks_apps[2]["track"], 3);
+    assert_eq!(tracks_apps[2]["label"], "Game");
+    assert_eq!(tracks_apps[2]["gain_db"], -6.0);
+    assert_eq!(tracks_apps[3]["track"], 4);
+    assert_eq!(tracks_apps[3]["label"], "Music");
+    assert_eq!(tracks_apps[3]["muted"], true);
+    assert_eq!(
+        status_apps["source_tracks"],
+        json!([
+            {"track": 2, "source": "Microphone"},
+            {"track": 3, "source": "Game"},
+            {"track": 4, "source": "Music"},
+            {"track": 5, "source": source},
+        ])
+    );
+
+    // Mixer controls addressed to track 3 (Game) and track 5 (scene source)
+    // mutate those exact rows and leave track 2 (Microphone) untouched.
+    server.structured("audio_mute", json!({"track": 3, "mute": true}));
+    server.structured("audio_solo", json!({"track": 5, "solo": false}));
+    server.structured("audio_gain", json!({"track": 5, "gain_db": -1.5}));
+    let status_after = server.structured("studio_status", json!({}));
+    let tracks_after = status_after["audio_tracks"].as_array().unwrap();
+    assert_eq!(tracks_after[1]["muted"], true);
+    assert_eq!(tracks_after[1]["gain_db"], 0.0);
+    assert_eq!(tracks_after[2]["muted"], true);
+    assert_eq!(tracks_after[4]["solo"], false);
+    assert_eq!(tracks_after[4]["gain_db"], -1.5);
+
+    // 3. Clearing application inputs shifts the scene source back to track 4
+    //    with its updated fader state intact.
+    let clear_apps = server.call(
+        "settings_set",
+        json!({"key": "capture.app_audio_inputs", "value": "[]"}),
+    );
+    assert_eq!(
+        clear_apps["isError"], false,
+        "clear app inputs: {clear_apps}"
+    );
+    let status_restored = server.structured("studio_status", json!({}));
+    let (restored_id, restored_row) = source_row_and_verify_track_id(&status_restored, &source);
+    assert_eq!(restored_id, 4);
+    assert_eq!(restored_row["gain_db"], -1.5);
+    assert_eq!(restored_row["solo"], false);
+    let tracks_restored = status_restored["audio_tracks"].as_array().unwrap();
+    assert_eq!(tracks_restored[1]["label"], "Microphone");
+    assert_eq!(tracks_restored[1]["muted"], true);
+    assert_eq!(tracks_restored[2]["label"], "Desktop");
 }

@@ -24,7 +24,7 @@ each source. A missing position or an invalid angle gives a local error.
 | Implicit layouts | The Studio PCM order in `measurement_weights` covers 1–3 front channels, quad with two fronts, 5.0 with three fronts, and 5.1 through 7.1 (6–8 channels) with LFE at index 3 counting from zero. Remaining surrounds have weight 1.41. Further layouts require positions and have no fixed channel cap here. |
 | Integration | EBU Tech 3341 (2023) §2.2 defines momentary loudness (`M`) as an ungated sliding 400 ms rectangular window. Live momentary windows count `round(rate × 400 / 1000)` complete PCM frames, at least one frame, the smallest nonempty processing unit. Momentary meter readings report every finite level including sub−70 LUFS signals and return `None` only before 400 ms accumulate or on digital silence (zero energy). BS.1770-6 Annex 1 applies the −70 LUFS absolute gate (and −10 LU relative gate) to integrated loudness; the live normalizer also retains the −70 LUFS programme gate for gain targeting so silence or sub-gate noise holds the last gain. Sample rate and channel count must both be positive, and partial PCM frames (`samples.len() % channels != 0`) are refused with a scoped error without mutating samples or state. Large buffers split at most at one 400 ms window boundary so true-peak limiting stays local. |
 | Settings | EBU R 128 gives a −23 LUFS target, ±1 LU tolerance for live programmes and −1 dBTP maximum for production. The Studio starts with a 400 ms response. The registry accepts finite binary64 targets from `f64::MIN` through `20 log10(f64::MAX) − 70` LUFS, the representable linear gain at the absolute gate. The finite endpoints are ±1.7976931348623157 × 10³⁰⁸. The ceiling spans `f64::MIN` to digital full scale (0 dBTP). Response spans 0 ms (instantaneous) to `f64::MAX` ms. |
-| Peaks | Signed PCM16 has −32768 through +32767 codes. A ceiling in codes is 32768 × 10^(dBTP/20). The lower enabled ceiling wins. Common attenuation ranges from silence (0) to unity (1), taking the minimum allowed by every channel and phase. Maxima start at zero magnitude. A zero peak has no finite logarithm. |
+| Peaks | Signed PCM16 has −32768 through +32767 codes. A ceiling in codes is 32768 × 10^(dBTP/20). The lower enabled ceiling wins. The true-peak limiter targets `10^(ceiling_dbtp/20) × LIMITER_GUARD` (`LIMITER_GUARD = 0.985`, about −0.13 dB headroom) so inter-sample peaks stay below the ceiling. Common attenuation ranges from silence (0) to unity (1), taking the minimum allowed by every channel and phase. Maxima start at zero magnitude. A zero peak has no finite logarithm. |
 | Interpolation | The shared true-peak kernel has 2 × 16 + 1 = 33 taps. Keep 32 previous samples and the current block. Remove only the temporary 32-sample zero extension. Four taps per unrolled iteration plus the scalar remainder cover all 33. |
 
 ## Capture timing
@@ -54,9 +54,12 @@ A ten-second soundtrack needs 300 slots even when capture supplied only 297.
 ## Mixer and panel geometry
 
 Studio starts with four visible track slots. Program is track 1, microphone
-2 and desktop 3. The first scene source follows at 4. With application
-inputs the source list includes the microphone, so its first index maps to
-track 2 and only program is reserved. The dock uses the existing 70 px
+2 and desktop 3. The first scene source follows at 4. With N application
+inputs, track 2 remains microphone, tracks 3 through 2 + N are the
+application inputs, and scene sources start at 3 + N. `audio_tracks[].track`,
+`source_tracks[].track`, `loudness_meters` keys, GUI strips, and the mute,
+solo, and gain controls all address this same mixer track ID space in every
+configuration. The dock uses the existing 70 px
 strip plus a 16 px reading line when meters are present. The name takes
 the remaining nonnegative width after the 56 px gain badge and 6 px gap.
 The LUFS button takes 54 px plus 4 px spacing beside the 116 px controls.
@@ -85,9 +88,15 @@ These are fixture sizes and comparison budgets. They impose no limits on recordi
   peak headroom over −1 dBTP. Side weighting changes energy by 10 log10(1.41)
   LU. The live and rendered comparisons allow 0.7 and 0.8 LU respectively.
   The sub-gate momentary E2E check attenuates the −30.3 LUFS tone by 45 dB
-  to ~−75.3 LUFS (within 2 LU, below −70 LUFS) and verifies that live
-  momentary readings stay finite while the recorded take's BS.1770-6
-  integrated loudness remains gated (`None`).
+  to ~−75.3 LUFS (within 2 LU, below −70 LUFS) and records lossless 16-bit
+  PCM in MKV with `cap.pro.mic_effects=false` (`output.container=mkv`,
+  `output.audio_encoder=pcm`, `audio.bit_depth=16`) so the signal survives
+  into the recorded take as nonzero PCM rather than being zeroed by the
+  default mic noise gate or the lossy AAC-LC MDCT floor. It verifies that
+  live momentary readings stay finite, that the decoded MKV PCM carries
+  nonzero signal (`max_abs > 1e-4` and true peak between −90 and −70 dBTP,
+  not the −120 dBTP silence sentinel), and that the recorded take's
+  BS.1770-6 integrated loudness remains gated (`None`).
 * The unit fixtures exercise 9, 10 and 11 channels above the implicit 8.
   They compare exact positions at 60°, 120° and 30°, including the 29.999°
   interior and 121° exterior cases. Weight comparisons use 0.05 or 0.1 LU
