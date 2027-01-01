@@ -14614,6 +14614,12 @@ fn operation_result_lines(
                 return Some((lines, "Details"));
             }
         }
+        if matches!(kind, "copy_repair" | "verified_copy_repair") {
+            let lines = format_copy_repair_lines(resp);
+            if !lines.is_empty() {
+                return Some((lines, "Regions"));
+            }
+        }
         if matches!(
             kind,
             "audio_loudness"
@@ -14948,6 +14954,8 @@ fn operation_result_lines(
                 | "motion_blur"
                 | "bloom_effect"
                 | "watercolor_effect"
+                | "copy_repair"
+                | "verified_copy_repair"
                 | "emboss_effect"
         ) {
             let mut lines = Vec::new();
@@ -15132,6 +15140,193 @@ fn format_portable_transfer_lines(resp: &OperationValue) -> Vec<String> {
     }
     for warning in resp["warnings"].as_array().into_iter().flatten() {
         push_wrapped(&mut lines, text(warning));
+    }
+    lines
+}
+
+fn format_copy_repair_media_line(label: &str, media: &OperationValue) -> Option<String> {
+    let kind = media["kind"].as_str()?;
+    let mut parts = vec![format!("{label}: {kind}")];
+    if let Some(file) = media["file"].as_str().filter(|s| !s.is_empty()) {
+        parts.push(file.to_owned());
+    }
+    if let Some(playable) = media["playable"].as_bool() {
+        parts.push(if playable {
+            "playable".to_owned()
+        } else {
+            "damaged".to_owned()
+        });
+    }
+    if let Some(frames) = media["frames"].as_u64() {
+        parts.push(format!("{frames} frames"));
+    }
+    if let Some(repaired_playable) = media["repaired_playable"].as_bool() {
+        let repaired_frames = media["repaired_frames"].as_u64().unwrap_or(0);
+        parts.push(format!(
+            "repaired: {} ({repaired_frames} frames)",
+            if repaired_playable {
+                "playable"
+            } else {
+                "damaged"
+            }
+        ));
+    }
+    let concealed = media["concealed_macroblocks"].as_u64().unwrap_or(0);
+    let damaged_pics = media["damaged_pictures"].as_u64().unwrap_or(0);
+    let skipped = media["skipped_packets"].as_u64().unwrap_or(0);
+    let resynced = media["resynced_packets"].as_u64().unwrap_or(0);
+    if concealed > 0 || damaged_pics > 0 || skipped > 0 || resynced > 0 {
+        parts.push(format!(
+            "damage: {damaged_pics} pics, {concealed} MBs, {skipped} skipped, {resynced} resynced"
+        ));
+    }
+    if let Some(err) = media["error"].as_str().filter(|s| !s.is_empty()) {
+        parts.push(format!("error: {err}"));
+    }
+    if let Some(note) = media["note"].as_str().filter(|s| !s.is_empty()) {
+        parts.push(note.to_owned());
+    }
+    Some(parts.join("  ·  "))
+}
+
+fn format_copy_repair_copies_and_regions(
+    lines: &mut Vec<String>,
+    container: &OperationValue,
+    indent: &str,
+) {
+    if let Some(copies) = container["copies"].as_array() {
+        for (idx, copy) in copies.iter().enumerate() {
+            let path = copy["path"].as_str().unwrap_or("(unnamed)");
+            let kind = copy["kind"].as_str().unwrap_or("file");
+            let status = if copy["sidecar_verified"].as_bool().unwrap_or(false) {
+                "source SHA-256 verified"
+            } else if copy["same_content"].as_bool().unwrap_or(false) {
+                "matched"
+            } else {
+                "different"
+            };
+            let agreement = copy["agreement_percent"].as_f64().unwrap_or(0.0);
+            let covered = copy["covered_blocks"].as_u64().unwrap_or(0);
+            let reason = copy["reason"].as_str().unwrap_or("");
+            let mut text = format!(
+                "{indent}Copy {} [{status}] ({kind})  ·  {agreement:.1}% ({covered} blocks)  ·  {path}",
+                idx + 1
+            );
+            if !reason.is_empty() {
+                text.push_str(&format!("  ·  {reason}"));
+            }
+            push_wrapped(lines, text);
+        }
+    }
+    if let Some(regions) = container["regions"].as_array() {
+        for (idx, region) in regions.iter().enumerate() {
+            let start = region["start"].as_u64().unwrap_or(0);
+            let end = region["end"].as_u64().unwrap_or(0);
+            let length = region["length"].as_u64().unwrap_or(end.saturating_sub(start));
+            let state = region["state"].as_str().unwrap_or("unknown");
+            let mut detail = format!(
+                "{indent}Region {} [{state}]  ·  {start}..{end} ({length} B)",
+                idx + 1
+            );
+            if let Some(proof) = region["proof"].as_str().filter(|s| !s.is_empty()) {
+                detail.push_str(&format!("  ·  proof: {proof}"));
+            }
+            if let Some(donor) = region["from"].as_str().filter(|s| !s.is_empty()) {
+                detail.push_str(&format!("  ·  from: {donor}"));
+            }
+            if let Some(reason) = region["reason"].as_str().filter(|s| !s.is_empty()) {
+                detail.push_str(&format!("  ·  {reason}"));
+            }
+            push_wrapped(lines, detail);
+        }
+    }
+}
+
+fn format_copy_repair_lines(resp: &OperationValue) -> Vec<String> {
+    let mut lines = Vec::new();
+    let action = resp["action"].as_str().unwrap_or("preview");
+    let kind = resp["kind"].as_str().unwrap_or("file");
+    let written = resp["written"].as_bool().unwrap_or(false);
+    let preserved = resp["preserved_original"].as_bool().unwrap_or(true);
+    let blocks = &resp["blocks"];
+    let total = blocks["total"].as_u64().unwrap_or(0);
+    let intact = blocks["intact"].as_u64().unwrap_or(0);
+    let repaired = blocks["repaired"].as_u64().unwrap_or(0);
+    let unrecoverable = blocks["unrecoverable"].as_u64().unwrap_or(0);
+    let recovered = resp["bytes_recovered"].as_u64().unwrap_or(0);
+    let action_label = if action == "repair" { "Repair" } else { "Preview" };
+    let write_label = if written {
+        if preserved {
+            "written (original preserved)"
+        } else {
+            "written (in place)"
+        }
+    } else {
+        "not written"
+    };
+    let mut headline = format!(
+        "{action_label} ({kind})  ·  {write_label}  ·  {repaired} repaired / {intact} intact / {unrecoverable} unrecoverable of {total} blocks  ·  {} recovered",
+        format_byte_count(recovered)
+    );
+    if let Some(files_repaired) = resp["files_repaired"].as_u64() {
+        headline.push_str(&format!("  ·  {files_repaired} file(s) repaired"));
+    }
+    push_wrapped(&mut lines, headline);
+
+    if let Some(source) = resp["source"].as_str().filter(|s| !s.is_empty()) {
+        push_wrapped(&mut lines, format!("Source: {source}"));
+    }
+    if let Some(output) = resp["output"].as_str().filter(|s| !s.is_empty()) {
+        push_wrapped(&mut lines, format!("Output: {output}"));
+    }
+    let block_size = resp["block_size"].as_u64().unwrap_or(0);
+    let min_match = resp["min_match_percent"].as_u64().unwrap_or(0);
+    let workers = resp["workers"].as_u64().unwrap_or(0);
+    let resource_mode = resp["resource_mode"].as_str().unwrap_or("standard");
+    push_wrapped(
+        &mut lines,
+        format!(
+            "Settings: sector {block_size} B  ·  min match {min_match}%  ·  {workers} worker(s)  ·  mode {resource_mode}"
+        ),
+    );
+    if let Some(note) = resp["note"].as_str().filter(|s| !s.is_empty()) {
+        push_wrapped(&mut lines, format!("Warning: {note}"));
+    }
+    if let Some(warnings) = resp["warnings"].as_array() {
+        for warning in warnings.iter().filter_map(OperationValue::as_str) {
+            if !warning.is_empty() {
+                push_wrapped(&mut lines, format!("Warning: {warning}"));
+            }
+        }
+    }
+    if let Some(line) = format_copy_repair_media_line("Source media", &resp["media_source"]) {
+        push_wrapped(&mut lines, line);
+    }
+    if let Some(line) = format_copy_repair_media_line("Media", &resp["media"]) {
+        push_wrapped(&mut lines, line);
+    }
+
+    if let Some(files) = resp["files"].as_array() {
+        for (idx, file) in files.iter().enumerate() {
+            let path = file["path"].as_str().unwrap_or("(unnamed)");
+            let size = file["size"].as_u64().unwrap_or(0);
+            let fb = &file["blocks"];
+            let f_intact = fb["intact"].as_u64().unwrap_or(0);
+            let f_repaired = fb["repaired"].as_u64().unwrap_or(0);
+            let f_unrec = fb["unrecoverable"].as_u64().unwrap_or(0);
+            let f_total = fb["total"].as_u64().unwrap_or(0);
+            let f_bytes = file["bytes_recovered"].as_u64().unwrap_or(0);
+            push_wrapped(
+                &mut lines,
+                format!(
+                    "File {}: {path} ({size} B)  ·  {f_repaired} repaired / {f_intact} intact / {f_unrec} unrecoverable of {f_total} blocks  ·  {f_bytes} B recovered",
+                    idx + 1
+                ),
+            );
+            format_copy_repair_copies_and_regions(&mut lines, file, "  ");
+        }
+    } else {
+        format_copy_repair_copies_and_regions(&mut lines, resp, "");
     }
     lines
 }
@@ -17794,6 +17989,8 @@ impl OperationPanel {
                 | "studio_compositor"
                 | "sgi_rgb_sequence"
                 | "contact_sheet"
+                | "verified_copy_repair"
+                | "copy_repair"
                 | "hdr_metadata"
                 | "processing_extensions"
                 | "generation_loss_detection"
@@ -20702,7 +20899,9 @@ impl App {
                 "report"
             } else if value == "iso_archive" {
                 "dump"
-            } else if value == "spherical_video" {
+            } else if value == "spherical_video"
+                || matches!(value, "copy_repair" | "verified_copy_repair")
+            {
                 "preview"
             } else if value == "replay_gain_tagging" {
                 self.operation.output.clear();
@@ -24936,6 +25135,11 @@ impl App {
                             format_dlna_lines(&v).join("\n")
                         } else if self.operation.kind == "portable_device_transfer" {
                             format_portable_transfer_lines(&v).join("\n")
+                        } else if matches!(
+                            self.operation.kind,
+                            "copy_repair" | "verified_copy_repair"
+                        ) {
+                            format_copy_repair_lines(&v).join("\n")
                         } else {
                             serde_json::to_string_pretty(&v).unwrap_or_else(|_| v.to_string())
                         }
@@ -29682,7 +29886,13 @@ impl App {
                         .min(lines.len().saturating_sub(1) / per_page);
                     if lines.len() > per_page {
                         let button_width = if self.operation.kind == "dpx_sequence_export" { 110 } else { 70 };
-                        let numbered = matches!(self.operation.kind, "audio_vibrato" | "library_tag_naming");
+                        let numbered = matches!(
+                            self.operation.kind,
+                            "audio_vibrato"
+                                | "library_tag_naming"
+                                | "copy_repair"
+                                | "verified_copy_repair"
+                        );
                         if numbered {
                             c.txt(x + width - 307, result_y + 9, 125,
                                 &format!("Page {} of {}", page + 1, lines.len().div_ceil(per_page)),
@@ -29809,6 +30019,8 @@ impl App {
                                     | "speech_boost"
                                     | "live_voice_chain"
                                     | "save_locations"
+                                    | "copy_repair"
+                                    | "verified_copy_repair"
                                     | "playback_loops"
                             )
                         {
@@ -57353,5 +57565,190 @@ mod operation_tests {
         );
         assert!(dest.join("Track").join("Renamed.wav").is_file());
         assert!(dest.join("Track").join("Renamed.srt").is_file());
+    }
+
+    #[test]
+    fn copy_repair_and_verified_copy_repair_panels_paginate_complete_reports() {
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("copy-repair-panel");
+
+        // Build a 24-sector source with alternating damaged runs so the report
+        // contains many distinct regions (intact, repaired, and unrecoverable)
+        // that span multiple result pages in the native Operations panel.
+        let mut intact = Vec::with_capacity(24 * 512);
+        for sector in 0..24u8 {
+            intact.extend(std::iter::repeat(sector.wrapping_mul(17).wrapping_add(3)).take(512));
+        }
+        let mut damaged = intact.clone();
+        for sector in [1usize, 3, 5, 7, 9, 11, 13, 15, 17, 19, 23] {
+            damaged[sector * 512..(sector + 1) * 512].fill(0);
+        }
+        let source = data.path.join("source.bin");
+        let copy_a = data.path.join("copy-a.bin");
+        let copy_b = data.path.join("copy-b.bin");
+        let output = data.path.join("repaired.bin");
+        fs::write(&source, &damaged).unwrap();
+        // Truncate donors after sector 22 so sector 23 is unrecoverable.
+        fs::write(&copy_a, &intact[..22 * 512]).unwrap();
+        fs::write(&copy_b, &intact[..22 * 512]).unwrap();
+
+        for kind in ["copy_repair", "verified_copy_repair"] {
+            let mut app = App::new(start(true));
+            let mut canvas = Canvas::new(1440, 900);
+            app.action("operations_page").unwrap();
+            app.action(&format!("op:kind:{kind}")).unwrap();
+            assert_eq!(app.operation.action, "preview");
+
+            let mut reached = BTreeSet::new();
+            for page in 0..3 {
+                app.action(&format!("op:fields:{page}")).unwrap();
+                app.draw(&mut canvas);
+                reached.extend(app.hits.iter().map(|h| h.action.clone()));
+            }
+            for expected_action in [
+                "op:field:source",
+                "op:list:copies",
+                "op:field:output",
+                "op:field:workers",
+                "op:field:block_size",
+                "op:field:min_match_percent",
+                "op:field:expected_sha256",
+                "op:toggle:overwrite",
+                "op:choice:resource_mode:standard",
+                "op:action:preview",
+                "op:action:repair",
+                "op:execute",
+            ] {
+                assert!(
+                    reached.contains(expected_action),
+                    "{kind} missing control {expected_action}"
+                );
+            }
+
+            app.action("op:fields:0").unwrap();
+            app.action("op:field:source").unwrap();
+            app.input(source.to_str().unwrap());
+            app.action("op:field:output").unwrap();
+            app.input(output.to_str().unwrap());
+            app.action("op:field:block_size").unwrap();
+            app.input("\u{8}\u{8}\u{8}\u{8}512");
+            app.action("op:list:copies").unwrap();
+            app.action("op:cell:copies").unwrap();
+            app.input(copy_a.to_str().unwrap());
+            app.action("op:row").unwrap();
+            app.action("op:cell:copies").unwrap();
+            app.input(copy_b.to_str().unwrap());
+            app.action("op:row").unwrap();
+            app.action("op:row-close").unwrap();
+
+            execute(&mut app, &mut canvas);
+            let response = app
+                .operation
+                .last_response
+                .as_ref()
+                .expect(&app.operation.result);
+            let regions = response["regions"].as_array().unwrap();
+            assert!(
+                regions.len() >= 20,
+                "fixture must produce many regions to exercise pagination: {}",
+                regions.len()
+            );
+
+            let (lines, label) = operation_result_lines(
+                kind,
+                Some(response),
+                &app.operation.result,
+            )
+            .expect("copy repair must use a structured paginated formatter");
+            assert_eq!(label, "Regions");
+            let joined = lines.join("\n");
+            assert!(joined.contains("Preview (file)"), "{joined}");
+            assert!(joined.contains("proof: consensus"), "{joined}");
+            assert!(
+                joined.contains(&format!("Region {} [unrecoverable]", regions.len())),
+                "final region must be present in formatted lines: {joined}"
+            );
+
+            // Page 0 shows Next (`op:jobs:1`) and disables Back on page 0.
+            app.draw(&mut canvas);
+            assert!(
+                app.hits.iter().any(|h| h.action == "op:jobs:1"),
+                "{kind} must expose Next pagination button when report exceeds one page"
+            );
+            assert!(
+                !app.hits.iter().any(|h| h.action == "op:jobs:0"),
+                "{kind} Back button must be disabled on page 0"
+            );
+            if let Ok(path) = std::env::var("DISC_LIBRARY_COPY_REPAIR_PANEL_PNG") {
+                if kind == "copy_repair" {
+                    fs::write(
+                        &path,
+                        crate::snapshot_png::encode(
+                            canvas.w as usize,
+                            canvas.h as usize,
+                            canvas.data(),
+                            &[],
+                        ),
+                    )
+                    .unwrap();
+                }
+            }
+
+            // Step forward through pages to verify pagination advances and Back activates.
+            app.action("op:jobs:1").unwrap();
+            app.draw(&mut canvas);
+            assert!(
+                app.hits.iter().any(|h| h.action == "op:jobs:0"),
+                "{kind} must expose Back pagination button on later pages"
+            );
+            if let Ok(path) = std::env::var("DISC_LIBRARY_COPY_REPAIR_PANEL_PNG") {
+                if kind == "copy_repair" {
+                    fs::write(
+                        std::path::Path::new(&path).with_extension("page2.png"),
+                        crate::snapshot_png::encode(
+                            canvas.w as usize,
+                            canvas.h as usize,
+                            canvas.data(),
+                            &[],
+                        ),
+                    )
+                    .unwrap();
+                }
+            }
+
+            // Scoped refusal error renders cleanly without breaking the panel.
+            let zero_src = data.path.join("zero.bin");
+            let bad_copy = data.path.join("bad.bin");
+            fs::write(&zero_src, vec![0u8; 4 * 2048]).unwrap();
+            let mut bad_bytes = vec![0u8; 4 * 2048];
+            bad_bytes[2048..4096].fill(0xff);
+            fs::write(&bad_copy, &bad_bytes).unwrap();
+            let mut refused_app = App::new(start(true));
+            refused_app.action("operations_page").unwrap();
+            refused_app.action(&format!("op:kind:{kind}")).unwrap();
+            refused_app.action("op:action:repair").unwrap();
+            refused_app.action("op:field:source").unwrap();
+            refused_app.input(zero_src.to_str().unwrap());
+            refused_app.action("op:list:copies").unwrap();
+            refused_app.action("op:cell:copies").unwrap();
+            refused_app.input(bad_copy.to_str().unwrap());
+            refused_app.action("op:row").unwrap();
+            refused_app.action("op:row-close").unwrap();
+            execute(&mut refused_app, &mut canvas);
+            assert!(refused_app.operation.last_response.is_none());
+            assert!(
+                refused_app.operation.result.starts_with("Error:"),
+                "{}",
+                refused_app.operation.result
+            );
+            let (err_lines, err_label) =
+                operation_result_lines(kind, None, &refused_app.operation.result)
+                    .expect("copy repair errors must format cleanly");
+            assert_eq!(err_label, "Details");
+            assert!(
+                err_lines.join(" ").contains("can be verified and repaired"),
+                "{err_lines:?}"
+            );
+        }
     }
 }

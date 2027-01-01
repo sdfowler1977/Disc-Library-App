@@ -1179,6 +1179,69 @@ fn properties_adaptive_stream_export(_name: &str, props: &mut Value) {
 }
 
 #[inline(never)]
+fn properties_copy_repair(_name: &str, props: &mut Value) {
+    let text = json!({"type":"string","minLength":1});
+    props["source"] = json!({
+        "type": "string",
+        "minLength": 1,
+        "description": "The damaged media file or disc folder to repair."
+    });
+    props["copies"] = json!({
+        "description": "Candidate duplicate copies: one path, or a list of paths. A folder copy supplies the file named after each damaged file.",
+        "type": ["string", "array"],
+        "minLength": 1,
+        "minItems": 1,
+        "items": {
+            "anyOf": [
+                {"type": "string", "minLength": 1},
+                record(json!({"copies": text.clone()}))
+            ]
+        }
+    });
+    props["output"] = json!({
+        "type": "string",
+        "minLength": 1,
+        "description": "The repaired file or folder to write. The default sits beside the source."
+    });
+    props["action"] = json!({
+        "type": "string",
+        "enum": ["preview", "repair"],
+        "description": "Preview what can be repaired, or write the repaired copy."
+    });
+    props["workers"] = json!({
+        "type": "integer",
+        "minimum": 0,
+        "description": "Scan workers. Zero follows the resource mode."
+    });
+    props["block_size"] = json!({
+        "type": "integer",
+        "minimum": 1,
+        "description": "The comparison block size in bytes (minimum 1 byte, smallest positive integer partition size; default 2048 bytes per ECMA-119 / ISO/IEC 9660:2023, ECMA-267 DVD-ROM, and OSTA UDF 2.60; no upper cap)."
+    });
+    props["min_match_percent"] = json!({
+        "type": "integer",
+        "minimum": 51,
+        "maximum": 100,
+        "description": "Minimum strict-majority aligned-block overlap percentage (51-100; smallest integer > 50% strict majority per von Neumann 1956 / Lyons & Vanderkulk 1962 / Boyer & Moore 1991, up to 100% unity per ISO 80000-1) required when no source SHA-256 digest matches."
+    });
+    props["expected_sha256"] = json!({
+        "type": "string",
+        "minLength": 64,
+        "maxLength": 64,
+        "description": "Optional 64-character hexadecimal SHA-256 digest (NIST FIPS 180-4) of the intact single source file."
+    });
+    props["overwrite"] = json!({
+        "type": "boolean",
+        "description": "Allow replacing an existing different output, or the source in place."
+    });
+    props["resource_mode"] = json!({
+        "type": "string",
+        "enum": ["standard", "performance", "yolo"],
+        "description": "The R16 resource mode for scanning the copies."
+    });
+}
+
+#[inline(never)]
 fn properties_studio_compositor(_name: &str, props: &mut Value) {
     props["action"] = json!({"type": "string", "enum": ["status", "render"]});
     props["show"] = json!({"type": ["object", "string"]});
@@ -1347,6 +1410,8 @@ static OPERATION_PROPERTY_PATCHERS: &[(&str, fn(&str, &mut Value))] = &[
     ("rolling_shutter", properties_rolling_shutter),
     ("tiff_sequence_export", properties_tiff_sequence_export),
     ("adaptive_stream_export", properties_adaptive_stream_export),
+    ("copy_repair", properties_copy_repair),
+    ("verified_copy_repair", properties_copy_repair),
     ("studio_compositor", properties_studio_compositor),
 ];
 
@@ -1547,7 +1612,16 @@ mod tests {
                 })
                 .cloned()
                 .unwrap_or(json!(1)),
-            Some("string") => json!("test"),
+            Some("string") => {
+                let min = schema["minLength"].as_u64().unwrap_or(0) as usize;
+                let max = schema["maxLength"].as_u64().map(|n| n as usize);
+                let len = max.map_or(min.max(4), |limit| min.max(4).min(limit));
+                if len == 4 {
+                    json!("test")
+                } else {
+                    json!("a".repeat(len))
+                }
+            }
             Some("null") => Value::Null,
             _ => panic!("Missing example for {schema}"),
         }
