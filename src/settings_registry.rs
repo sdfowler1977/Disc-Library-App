@@ -910,7 +910,9 @@ pub fn validate_source_filters_json(raw: &str) -> Result<(), String> {
                 | "expander_enabled"
                 | "eq_enabled"
                 | "compressor_enabled"
-                | "limiter_enabled" => check_bool(source_key, field, val)?,
+                | "limiter_enabled"
+                | "loudness_enabled"
+                | "loudness_bypass" => check_bool(source_key, field, val)?,
                 "noise_suppression_method" => {
                     let s = val.as_str().ok_or_else(|| {
                         format!("source filter {source_key:?} field {field:?} must be a string")
@@ -936,6 +938,49 @@ pub fn validate_source_filters_json(raw: &str) -> Result<(), String> {
                 | "expander_release_ms"
                 | "compressor_release_ms"
                 | "limiter_release_ms" => check_num(source_key, field, val, 0.0, 5000.0, true)?,
+                "loudness_target_lufs" => {
+                    // BS.1770-6 Annex 1 gates at -70 LUFS. With gain 10^(dB/20),
+                    // the target cannot exceed -70 + 20 log10(f64::MAX).
+                    // Other endpoints are finite binary64 extrema, digital
+                    // full scale (0 dBTP), and instantaneous response (0 ms).
+                    let max = 20.0 * f64::MAX.log10() - 70.0;
+                    check_num(source_key, field, val, f64::MIN, max, false)?;
+                },
+                "loudness_ceiling_dbtp" => check_num(source_key, field, val, f64::MIN, 0.0, false)?,
+                "loudness_response_ms" => check_num(source_key, field, val, 0.0, f64::MAX, false)?,
+                "loudness_channel_positions" => {
+                    if !val.is_null() {
+                        let positions: Vec<disc_library::audio_restoration::LoudnessChannelPosition> =
+                            serde_json::from_value(val.clone()).map_err(|e| {
+                                format!(
+                                    "source filter {source_key:?} field {field:?} must be an array of speaker positions: {e}"
+                                )
+                            })?;
+                        disc_library::audio_restoration::speaker_measurement_weights(&positions)
+                            .map_err(|e| {
+                                format!(
+                                    "source filter {source_key:?} field {field:?} is invalid: {e}"
+                                )
+                            })?;
+                    }
+                }
+                "loudness_render_context" => {
+                    if !val.is_null() {
+                        let context: disc_library::audio_restoration::LoudnessRenderContext =
+                            serde_json::from_value(val.clone()).map_err(|e| {
+                                format!(
+                                    "source filter {source_key:?} field {field:?} must name the rendered loudspeaker configuration and rendering algorithm: {e}"
+                                )
+                            })?;
+                        if context.loudspeaker_configuration.trim().is_empty()
+                            || context.rendering_algorithm.trim().is_empty()
+                        {
+                            return Err(format!(
+                                "source filter {source_key:?} field {field:?} needs a non-empty loudspeaker_configuration and rendering_algorithm"
+                            ));
+                        }
+                    }
+                }
                 "expander_preset" => {
                     let s = val.as_str().ok_or_else(|| {
                         format!("source filter {source_key:?} field {field:?} must be a string")
@@ -980,6 +1025,23 @@ pub fn validate_source_filters_json(raw: &str) -> Result<(), String> {
             }
         }
     }
+    Ok(())
+}
+
+/// Validate `audio.voice_loudness_channel_positions` (empty leaves the live
+/// voice loudness stage on the published weights of the channel count;
+/// otherwise a JSON array of rendered speaker positions).
+pub fn validate_voice_loudness_channel_positions(raw: &str) -> Result<(), String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(());
+    }
+    let positions: Vec<disc_library::audio_restoration::LoudnessChannelPosition> =
+        serde_json::from_str(trimmed).map_err(|e| {
+            format!("audio.voice_loudness_channel_positions must be a JSON array of speaker positions: {e}")
+        })?;
+    disc_library::audio_restoration::speaker_measurement_weights(&positions)
+        .map_err(|e| format!("audio.voice_loudness_channel_positions is invalid: {e}"))?;
     Ok(())
 }
 
@@ -1329,6 +1391,9 @@ pub enum Rule {
     EqBandsJson,
     /// Optional JSON object mapping source keys to per-source audio filter chains.
     SourceFiltersJson,
+    /// Optional JSON array of rendered speaker positions for the live voice
+    /// loudness stage, describing a layout no published channel order covers.
+    VoiceLoudnessChannelPositions,
     /// Optional JSON object mapping source keys to per-source balance, pan law,
     /// mono downmix, sync offset, and smoothing controls.
     SourceBalanceSyncJson,
@@ -1725,6 +1790,10 @@ impl Rule {
             Rule::SourceFiltersJson => match value.as_text() {
                 Some(text) => validate_source_filters_json(text),
                 None => Err("audio.source_filters_json must be JSON text".to_owned()),
+            },
+            Rule::VoiceLoudnessChannelPositions => match value.as_text() {
+                Some(text) => validate_voice_loudness_channel_positions(text),
+                None => Err("audio.voice_loudness_channel_positions must be JSON text".to_owned()),
             },
             Rule::SourceBalanceSyncJson => match value.as_text() {
                 Some(text) => validate_source_balance_sync_json(text),
@@ -3790,6 +3859,16 @@ static BUILT_IN_SPECS: &[DescriptorSpec] = &[
             Rule::Positive,
             BOTH_MODES,
             1,
+        ),
+        DescriptorSpec::new(
+            "audio.voice_loudness_channel_positions",
+            "Rendered speaker positions for the live voice loudness stage (optional JSON array; empty uses the published weights of the channel count)",
+            ValueType::Text,
+            Unit::None,
+            DefaultSpec::Text(""),
+            Rule::VoiceLoudnessChannelPositions,
+            BOTH_MODES,
+            2,
         ),
         // The extra speech-boost track: whether it is written, how far speech
         // is lifted, which band carries it, how far the rest is pulled down,
@@ -7688,7 +7767,7 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
     ),
     (
         "live_voice_chain",
-        "Live voice chain for podcasts, streaming and gaming: noise suppression, sibilance control, loudness ride and true-peak limiting across audio and media formats: WAV, FLAC, ALAC/M4A, MP3, MP2, AAC, AC-3, AIFF, OGG, Opus, MP4, MKV, MOV (voice_preset, voice_suppression_enabled, voice_suppression_strength, voice_suppression_adaptation, voice_suppression_quality, voice_de_esser_enabled, voice_de_esser_split_hz, voice_de_esser_amount_db, voice_loudness_enabled, voice_target_lufs, voice_ceiling_dbtp, voice_limiter_release_ms, voice_limiter_lookahead_ms, voice_suppression_speech_presence, voice_de_esser_threshold_db, voice_de_esser_max_reduction_db, voice_de_esser_quality, voice_de_esser_attack_ms, voice_de_esser_release_ms, voice_de_esser_mix, voice_ride_ms, voice_max_boost_db, voice_max_cut_db, voice_limiter_attack_ms, track, downmix, format, bitrate_kbps)",
+        "Live voice chain for podcasts, streaming and gaming: noise suppression, sibilance control, loudness ride and true-peak limiting across audio and media formats: WAV, FLAC, ALAC/M4A, MP3, MP2, AAC, AC-3, AIFF, OGG, Opus, MP4, MKV, MOV (voice_preset, voice_suppression_enabled, voice_suppression_strength, voice_suppression_adaptation, voice_suppression_quality, voice_de_esser_enabled, voice_de_esser_split_hz, voice_de_esser_amount_db, voice_loudness_enabled, voice_target_lufs, voice_ceiling_dbtp, voice_limiter_release_ms, voice_limiter_lookahead_ms, voice_suppression_speech_presence, voice_de_esser_threshold_db, voice_de_esser_max_reduction_db, voice_de_esser_quality, voice_de_esser_attack_ms, voice_de_esser_release_ms, voice_de_esser_mix, voice_ride_ms, voice_max_boost_db, voice_max_cut_db, voice_limiter_attack_ms, voice_loudness_channel_positions, track, downmix, format, bitrate_kbps)",
         r#"{"voice_preset":"podcast","format":"auto"}"#,
     ),
     (
@@ -15432,7 +15511,7 @@ static STUDIO_SPECS_19: &[DescriptorSpec] = &[
     ),
     DescriptorSpec::new(
         "audio.source_filters_json",
-        "Per-source audio filter chains JSON (keyed by desktop, mic, track:N, or source ID)",
+        "Per-source audio filter chains JSON (keyed by desktop, mic, track:N, or source ID); each chain may carry gain_db, invert_polarity, noise suppression, noise gate, expander, parametric EQ, compressor, brickwall limiter, and live loudness controls (loudness_enabled, loudness_target_lufs, loudness_ceiling_dbtp, loudness_response_ms, loudness_bypass, loudness_channel_positions for BS.1770-6 Annex 3, loudness_render_context for rendered object audio)",
         ValueType::Text,
         Unit::None,
         DefaultSpec::Text(""),

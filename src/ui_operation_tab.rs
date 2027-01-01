@@ -18216,6 +18216,17 @@ impl OperationPanel {
                 continue;
             }
             let value = match kind {
+                "text"
+                    if self.kind == "live_voice_chain"
+                        && key == "voice_loudness_channel_positions" =>
+                {
+                    let positions: OperationValue = serde_json::from_str(raw)
+                        .map_err(|e| format!("Speaker positions must be a JSON array: {e}"))?;
+                    let mut fields = serde_json::Map::new();
+                    fields.insert(key.into(), positions.clone());
+                    disc_library::live_voice_chain::VoiceChainSettings::from_values(&fields)?;
+                    positions
+                }
                 "choice" if self.kind == "library_export" && key == "kinds" => {
                     OperationValue::String(raw.to_owned())
                 }
@@ -23953,6 +23964,15 @@ impl App {
                 _ => "Click to enter".into(),
             }
         } else if self.operation.kind == "live_voice_chain"
+            && key == "voice_loudness_channel_positions"
+        {
+            let saved = &self.operation.voice_defaults[key];
+            if saved.as_array().is_some_and(|list| !list.is_empty()) {
+                format!("Default   {saved}")
+            } else {
+                r#"[{"azimuth_degrees":0,"elevation_degrees":0}]"#.into()
+            }
+        } else if self.operation.kind == "live_voice_chain"
             && self.operation.voice_defaults[key].is_number()
         {
             format!("Default   {}", self.operation.voice_defaults[key])
@@ -28277,6 +28297,7 @@ impl App {
                         "voice_de_esser_attack_ms" => "De-esser attack (ms)",
                         "voice_de_esser_release_ms" => "De-esser release (ms)",
                         "voice_de_esser_mix" => "De-esser mix (0 to 1)",
+                        "voice_loudness_channel_positions" => "Speaker positions (JSON)",
                         "voice_target_lufs" => "Target (LUFS)",
                         "voice_ceiling_dbtp" => "Ceiling (dBTP)",
                         "voice_limiter_attack_ms" => "Limiter attack (ms)",
@@ -44343,6 +44364,17 @@ mod operation_tests {
     fn live_voice_chain_panel_renders_and_processes_real_flac() {
         let _lock = crate::overrides::test_env_lock();
         let data = crate::overrides::TestDataDir::new("voice-panel");
+        let field = "voice_loudness_channel_positions";
+        let front = serde_json::json!([{"azimuth_degrees":0,"elevation_degrees":0}]);
+        crate::engine_cli::settings_command(&[
+            "--settings-set".to_owned(),
+            format!("audio.{field}={front}"),
+        ])
+        .unwrap();
+        assert_eq!(
+            crate::engine_cli::voice_panel_defaults().unwrap()[field],
+            front
+        );
         let path = data.path.join("input.flac");
         let output = data.path.join("result.wav");
         let track = disc_library::audio_codecs::PcmTrack {
@@ -44375,11 +44407,29 @@ mod operation_tests {
         app.input(output.to_str().unwrap());
         app.draw(&mut canvas);
         audio_panel_snapshot(&mut canvas, "voice-controls");
+        let action = format!("op:field:{field}");
+        // The Operations field grid displays nine controls per page.
+        let page = app
+            .operation
+            .visible_fields()
+            .iter()
+            .position(|spec| spec.split(':').next() == Some(field))
+            .expect("speaker positions control")
+            / 9;
+        app.action(&format!("op:fields:{page}")).unwrap();
+        app.draw(&mut canvas);
+        assert!(app.hits.iter().any(|hit| hit.action == action));
+        app.action(&action).unwrap();
+        let positions = serde_json::json!([{"azimuth_degrees":90,"elevation_degrees":0}]);
+        app.input(&positions.to_string());
+        app.action("op:fields:0").unwrap();
+        app.draw(&mut canvas);
         assert!(app.hits.iter().any(|hit| hit.action == "op:step"));
         app.action("op:step").unwrap();
         let step = &app.operation.steps[0];
         assert_eq!(step["operation"], "live_voice_chain");
         assert_eq!(step["voice_preset"], "streaming");
+        assert_eq!(step[field], positions);
         assert_eq!(step["voice_suppression_enabled"], false);
         assert!(step.get("source").is_none() && step.get("output").is_none());
         app.action("op:undo").unwrap();
