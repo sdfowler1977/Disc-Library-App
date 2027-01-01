@@ -109,6 +109,28 @@ fn audio_bitcrusher_preferences_round_trip_without_destinations_or_overwrite() {
 }
 
 #[test]
+fn audio_dereverberation_preserves_other_filters_and_rejects_bad_source_controls() {
+    let mut registry = SettingsRegistry::new();
+    let document = r#"{"mic":{"gain_db":2,"dereverberation":{"strength":0.7,"decay_mode":"manual","decay_s":0.45,"mix":0.9,"workers":97,"resource_mode":"yolo"}}}"#;
+    let key = "audio.source_filters_json";
+    registry.set_user(key, SettingValue::Text(document.into())).unwrap();
+    for invalid in [
+        json!({"decay_s":0}), json!({"decay_mode":"oops"}), json!({"mix":1.1}),
+        json!({"strength":-0.1}), json!({"workers":-1}), json!({"unknown":1}),
+        json!({"bands":0}), json!({"analysis_ms":0}), json!({"early_ms":0}),
+        json!({"smoothing_ms":-1}), json!({"resource_mode":"other"}),
+    ] {
+        let raw = json!({"mic":{"dereverberation":invalid}}).to_string();
+        assert!(registry.set_user(key,SettingValue::Text(raw)).is_err());
+        assert_eq!(registry.get_text(key).unwrap(),document);
+    }
+    let defaults: Value = serde_json::from_str(&registry.get_text("audio_dereverberation").unwrap()).unwrap();
+    assert_eq!(defaults["decay_mode"], "auto");
+    assert_eq!(defaults["early_ms"], 50);
+    assert_eq!(defaults["workers"], 0);
+}
+
+#[test]
 fn capture_performance_settings_preserve_runtime_periods_and_summary_consent() {
     let mut settings = SettingsRegistry::new();
     assert!(settings.get_bool("capture_performance.enabled").unwrap());
@@ -5174,6 +5196,27 @@ fn actor_director_tag_search_settings_validate_sources_conflict_policy_and_defau
     assert_eq!(reg.get_u64("library.credits.workers").unwrap(), 0);
     assert!(reg.get_bool("library.credits.include_nfo").unwrap());
     assert!(!reg.get_bool("library.credits.write_nfo").unwrap());
+    reg.set_user("library.credits.include_nfo", SettingValue::Bool(false))
+        .unwrap();
+    assert!(!reg.get_bool("library.credits.include_nfo").unwrap());
+    assert!(reg
+        .set_user(
+            "library.credits.include_nfo",
+            SettingValue::Text("yes".into())
+        )
+        .is_err());
+    reg.set_user("library.credits.include_nfo", SettingValue::Bool(true))
+        .unwrap();
+    assert!(reg.get_bool("library.credits.include_nfo").unwrap());
+    let lib_search_desc = settings_registry::OPERATIONS
+        .iter()
+        .find(|(name, _, _)| *name == "library_search")
+        .map(|(_, desc, _)| *desc)
+        .expect("library_search operation descriptor");
+    assert!(
+        lib_search_desc.contains("include_nfo"),
+        "library_search descriptor must mention include_nfo: {lib_search_desc}"
+    );
 
     // Operation key defaults round-trip and reject unknown or unsafe keys.
     let op_defaults: Value =

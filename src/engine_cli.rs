@@ -2777,6 +2777,11 @@ pub(crate) fn validate_strict_operation_fields(
                     return Err("Invalid digest: expected a boolean or null.".into());
                 }
             }
+            if let Some(include_nfo) = fields.get("include_nfo") {
+                if !include_nfo.is_boolean() && !include_nfo.is_null() {
+                    return Err("Invalid include_nfo: expected a boolean or null.".into());
+                }
+            }
             if matches!(action.as_str(), "order_collections") {
                 validate_collection_text_list(fields.get("names"), "names")?;
             }
@@ -2804,6 +2809,18 @@ pub(crate) fn validate_strict_operation_fields(
             if let Some(digest) = fields.get("digest") {
                 if !digest.is_boolean() && !digest.is_null() {
                     return Err("Invalid digest: expected a boolean or null.".into());
+                }
+            }
+            if let Some(include_nfo) = fields.get("include_nfo") {
+                if !include_nfo.is_boolean() && !include_nfo.is_null() {
+                    return Err("Invalid include_nfo: expected a boolean or null.".into());
+                }
+            }
+            if let Some(filters) = fields.get("filters").and_then(Value::as_object) {
+                if let Some(include_nfo) = filters.get("include_nfo") {
+                    if !include_nfo.is_boolean() && !include_nfo.is_null() {
+                        return Err("Invalid include_nfo: expected a boolean or null.".into());
+                    }
                 }
             }
             if let Some(workers) = fields.get("workers") {
@@ -9327,8 +9344,14 @@ fn operation_defaults_inner(
     if name == "audio_declipping" {
         crate::audio_declipping_media::validate_defaults(&values)?;
     }
+    if name == "audio_dereverberation" {
+        crate::dereverberation::validate_defaults(&values)?;
+    }
     if name == "audio_stereo_widening" {
         crate::stereo_media::validate_defaults(&values)?;
+    }
+    if name == "au_import" {
+        crate::au_import::validate_defaults(&values)?;
     }
     if name == "audio_tremolo" {
         for field in ["track", "overwrite"] {
@@ -10202,6 +10225,11 @@ pub fn operation_cancellable(
             let x = operation_input(name, input, false)?;
             crate::audio_declipping_media::operation(&x, Some(cancel))
         }
+        "audio_dereverberation" => {
+            sync_memory_budget_settings()?;
+            let x = operation_input(name, input, false)?;
+            crate::dereverberation::operation(&x, Some(cancel))
+        }
         "lip_sync_correction" => {
             sync_memory_budget_settings()?;
             let x = operation_input(name, input, false)?;
@@ -10848,6 +10876,9 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
     if name == crate::private_data_redaction::NAME && !defaults {
         crate::private_data_redaction::validate_fields(&explicit)?;
     }
+    if name == "audio_dereverberation" && !defaults {
+        crate::dereverberation::validate_request(request)?;
+    }
     if matches!(
         name,
         "video_filters"
@@ -10981,6 +11012,26 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
             .filter(|text| !text.is_empty())
             .map(str::to_ascii_lowercase)
             .unwrap_or_else(|| "search".to_owned());
+        let has_saved = explicit
+            .get("saved")
+            .and_then(Value::as_str)
+            .is_some_and(|text| !text.trim().is_empty());
+        let has_explicit_include_nfo = explicit.contains_key("include_nfo")
+            || explicit
+                .get("filters")
+                .and_then(Value::as_object)
+                .is_some_and(|filters| filters.contains_key("include_nfo"));
+        if action == "save" || (action == "search" && has_saved) {
+            if !explicit.contains_key("include_nfo") {
+                fields.remove("include_nfo");
+            }
+        } else if !has_explicit_include_nfo {
+            if let Ok((saved, origin)) = settings.get_with_origin("library.credits.include_nfo") {
+                if origin != Origin::BuiltInDefault {
+                    fields.insert("include_nfo".into(), saved.to_json());
+                }
+            }
+        }
         let allowed = crate::library_search::allowed_fields_for_action(&action)?;
         fields.retain(|key, _| allowed.contains(&key.as_str()));
         Some(allowed)
@@ -11209,10 +11260,12 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
                 | "actor_director_tag_search"
                 | "live_voice_chain"
                 | "audio_bitcrusher"
+                | "audio_dereverberation"
                 | "audio_vibrato"
                 | "audio_phaser"
                 | "audio_stereo_widening"
                 | "audio_tremolo"
+                | "au_import"
                 | "media_version_grouping"
                 | "portable_device_transfer"
                 | "bloom_effect"
@@ -12740,6 +12793,11 @@ fn run_operation_inner(
             sync_memory_budget_settings()?;
             crate::audio_declipping_media::operation(&x, crate::net::operation_token().as_deref())
         }
+        "audio_dereverberation" => {
+            sync_memory_budget_settings()?;
+            crate::dereverberation::operation(&x, crate::net::operation_token().as_deref())
+        }
+        "au_import" => crate::au_import::operation(&x),
         "audio_stereo_widening" => crate::stereo_media::operation(
             &x, &std::sync::atomic::AtomicBool::new(false),
         ),

@@ -11,7 +11,8 @@ use std::fs;
 use std::path::Path;
 
 use disc_library::audio_codecs::{
-    aiff, alac, flac, mpeg_audio, ogg, opus, order_english_first, pvf, resample_f32, AudioFormat,
+    aiff, alac, au, flac, mpeg_audio, ogg, opus, order_english_first, pvf, resample_f32,
+    AudioFormat,
     PcmTrack,
 };
 use disc_library::media_organizer::{probe_magic, MediaSignature};
@@ -77,9 +78,12 @@ pub(crate) fn render_loop(
     start: u64,
     end: u64,
     output: &Path,
-) -> Result<crate::playback_loops::Exported, String> {
+) -> Result<disc_library::playback_loops::Exported, String> {
     use crate::media_pipeline::source::{detect, SourceKind};
-    use crate::playback_loops::{frame_at, Exported};
+    // The loop exporter travels with the library rather than the crate root
+    // so a test build that path-loads this file resolves the same exporter
+    // the product does instead of needing a second copy of it.
+    use disc_library::playback_loops::{frame_at, Exported};
     let avi = output.extension().is_some_and(|e| e.eq_ignore_ascii_case("avi"));
     let format = if avi {
         None
@@ -622,22 +626,12 @@ pub(crate) fn decode_movie_audio(
                         (f64::from(v) / 8_388_608.0) as f32
                     })
                     .collect(),
-                "in32" => raw
-                    .chunks_exact(4)
-                    .map(|c| i32::from_be_bytes([c[0], c[1], c[2], c[3]]) as f32 / 2_147_483_648.0)
-                    .collect(),
-                "fl64" => {
-                    let exact: Vec<f64> = raw
-                        .chunks_exact(8)
-                        .map(|c| {
-                            let arr = [c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]];
-                            if track.pcm_little_endian {
-                                f64::from_le_bytes(arr)
-                            } else {
-                                f64::from_be_bytes(arr)
-                            }
-                        })
-                        .collect();
+                "in32" | "fl64" => {
+                    let mut exact = Vec::new();
+                    track
+                        .pcm
+                        .ok_or("Invalid wide PCM descriptor")?
+                        .decode_f64(&raw, ch, &mut exact)?;
                     let narrowed = exact.iter().map(|&v| v as f32).collect();
                     f64_samples = Some(exact);
                     narrowed
@@ -654,13 +648,10 @@ pub(crate) fn decode_movie_audio(
                     .collect(),
             };
             let mut sound = Soundtrack::new(rate, ch, pcm);
-            if track.codec == "fl64" {
-                sound.source_pcm_float = true;
-                sound.source_pcm_bits = Some(64);
+            if let Some(format) = track.pcm {
+                sound.source_pcm_float = matches!(track.codec.as_str(), "fl32" | "fl64");
+                sound.source_pcm_bits = Some(format.depth.bits());
                 sound.source_f64_samples = f64_samples;
-            } else if track.codec == "fl32" {
-                sound.source_pcm_float = true;
-                sound.source_pcm_bits = Some(32);
             }
             sound
         } else {
@@ -924,7 +915,21 @@ fn read_media_inner(
         return finish_audio(vec![pcm_to_soundtrack(pvf::decode_pvf(&bytes)?)]);
     }
 
-    // 12. Legacy video/audio containers (AVI, WMV/ASF, MPEG-PS/VOB, MPEG-TS, FLV, Bink, Smacker, DV, etc.)
+    // 12. Sun/NeXT AU (.au / .snd) — mu-law, A-law and big-endian PCM/float
+    if au::looks_like_au(prefix) {
+        let bytes = crate::conversion_resources::read(path)?;
+        let header = au::parse(&bytes)?;
+        let mut sound = pcm_to_soundtrack(au::decode(&bytes)?);
+        let (bits, float) = au::encoding_fidelity(header.encoding);
+        sound.source_pcm_bits = bits;
+        sound.source_pcm_float = float;
+        if header.encoding == au::ENCODING_FLOAT64 {
+            sound.source_f64_samples = au::decode_f64(&bytes)?;
+        }
+        return finish_audio(vec![sound]);
+    }
+
+    // 13. Legacy video/audio containers (AVI, WMV/ASF, MPEG-PS/VOB, MPEG-TS, FLV, Bink, Smacker, DV, etc.)
     let clip = crate::footage::read(path)?;
     let video_decoded = if !clip.frames.is_empty() && clip.width > 0 && clip.height > 0 {
         Some(DecodedVideo {
@@ -1859,8 +1864,8 @@ mod tests {
             // Unbounded full decode for reference crop comparison.
             let (full_sound, full_bytes, full_peak) =
                 crate::footage::read_mp4_audio_track(path, 0, None).unwrap();
-            let first = crate::playback_loops::frame_at(4500, full_sound.sample_rate);
-            let last = crate::playback_loops::frame_at(5000, full_sound.sample_rate);
+            let first = disc_library::playback_loops::frame_at(4500, full_sound.sample_rate);
+            let last = disc_library::playback_loops::frame_at(5000, full_sound.sample_rate);
             let expected =
                 &full_sound.samples[first * full_sound.channels..last * full_sound.channels];
 

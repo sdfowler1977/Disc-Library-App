@@ -1060,6 +1060,7 @@ pub(crate) fn enrich_tool(entry: &mut V) {
                 | "audio_declipping"
                 | "audio_phaser"
                 | "audio_reverb"
+                | "audio_dereverberation"
                 | "audio_vibrato"
                 | "audio_stereo_widening"
                 | "surround_upmix"

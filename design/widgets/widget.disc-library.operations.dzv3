@@ -4,7 +4,7 @@
   "id": "widget.disc-library.operations",
   "surface_identity": "page.disc-library.operations",
   "title": "Operations",
-  "content_digest": "sha256:445f729c2e1a03c32602de47f2aeef8444a7b667ef9e9e6a5e2ae3458eb1c4b9",
+  "content_digest": "sha256:72aa94291ea3520b643355c2af7b80b46d976c8adefacbf97049498f551c4e2b",
   "controls": {
     "teletext_subtitles": {
       "label": "Teletext subtitles",
@@ -2058,6 +2058,34 @@
         "bitrate_kbps:uint"
       ]
     },
+    "audio_dereverberation": {
+      "label": "Audio dereverberation",
+      "actions": [
+        "render",
+        "live",
+        "disable",
+        "status"
+      ],
+      "fields": [
+        "source:path",
+        "output:path",
+        "source_id:text",
+        "track:uint",
+        "strength:float",
+        "mix:float",
+        "decay_mode:choice:auto|manual",
+        "decay_s:float",
+        "early_ms:float",
+        "analysis_ms:float",
+        "smoothing_ms:float",
+        "bands:uint",
+        "workers:uint",
+        "resource_mode:choice:auto|standard|performance|yolo",
+        "format:choice:auto|wav|wave|flac|alac|m4a|m4b|mp3|mp2|aac|ac3|aif|aiff|aifc|ogg|oga|opus|mp4|m4v|mkv|mka|mov",
+        "bitrate_kbps:uint",
+        "overwrite:bool"
+      ]
+    },
     "audio_stereo_widening": {
       "label": "Stereo widening",
       "actions": [
@@ -4061,6 +4089,7 @@
         "min_duration_seconds:uint",
         "max_duration_seconds:uint",
         "has_duplicate:bool",
+        "include_nfo:bool",
         "refresh:text",
         "fields:text",
         "sort:text",
@@ -5145,6 +5174,20 @@
         "hardware:bool",
         "workers:uint",
         "resource_mode:choice:auto|standard|performance|yolo"
+      ]
+    },
+    "au_import": {
+      "label": "AU audio import",
+      "description": "Import Sun/NeXT AU audio (.au / .snd) detected by content: mu-law, A-law, linear PCM and float samples keep their sample rate, channel count and fidelity.",
+      "fields": [
+        "source:path",
+        "output:path",
+        "track:uint",
+        "format:choice:auto|wav|flac|alac|m4a|mp4|mov|mp3|mp2|aac|ac3|aiff|aifc|ogg|opus",
+        "bitrate_kbps:uint",
+        "workers:uint",
+        "resource_mode:choice:auto|standard|performance|yolo",
+        "overwrite:bool"
       ]
     }
   }
