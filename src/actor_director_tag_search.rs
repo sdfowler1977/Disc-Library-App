@@ -11,11 +11,12 @@ use crate::library_search::{
 use disc_library::actor_director_search_core::{
     dedupe_names, encode_sources_json, expand_url_template, fetch_online_records_streaming,
     load_metadata_credentials, lock_metadata_credentials, metadata_source_secret_ref,
-    name_matches, normalize_title_key, parse_nfo_credits, plan_apply_credits,
+    name_matches, normalize_title_key, plan_apply_credits, read_nfo_credits_sidecar,
     redact_credential_text, save_metadata_credentials, split_credit_names,
     validate_conflict_policy, validate_match_mode, validate_role, validate_source_format,
     validate_source_url, validate_sources_json, write_nfo_credits_sidecar, CreditEditRecord,
-    CreditEntry, CreditsStore, MetadataSource, OnlineTitleRecord, ProtectedCredential,
+    CreditEntry, CreditsStore, MetadataSource, NfoSidecarError, OnlineTitleRecord,
+    ProtectedCredential,
 };
 pub use disc_library::actor_director_search_core::{
     SearchStreamEvent, ACTIONS, CONFLICT_POLICIES, CREDITS_STORE_FILE, DEFAULT_TIMEOUT_MS,
@@ -437,11 +438,14 @@ impl LocalItem {
 
 /// Build an enriched local item combining container tags, optional sibling NFO
 /// credits, and persisted credit overrides (user edits take highest precedence).
+/// Returns any scoped NFO parse/read error alongside the item without dropping
+/// container metadata or user edits.
 fn enrich_local_doc(
     doc: &SearchDoc,
     include_nfo: bool,
+    allow_folder_movie_nfo: bool,
     override_record: Option<&CreditEditRecord>,
-) -> LocalItem {
+) -> (LocalItem, Option<NfoSidecarError>) {
     let mut actors = doc.actors.clone();
     let mut directors = doc.directors.clone();
     let mut actor_roles: BTreeMap<String, String> = BTreeMap::new();
@@ -455,13 +459,12 @@ fn enrich_local_doc(
     } else {
         "none".to_owned()
     };
+    let mut nfo_error: Option<NfoSidecarError> = None;
 
     if include_nfo {
-        let nfo_path = Path::new(&doc.path).with_extension("nfo");
-        if nfo_path.is_file() {
-            if let Ok(xml) = std::fs::read_to_string(&nfo_path) {
-                let (nfo_actors, nfo_directors, nfo_roles) = parse_nfo_credits(&xml);
-                for a in nfo_actors {
+        match read_nfo_credits_sidecar(Path::new(&doc.path), allow_folder_movie_nfo) {
+            Ok(Some((_nfo_path, nfo))) => {
+                for a in nfo.actors {
                     if !actors.iter().any(|existing| existing.eq_ignore_ascii_case(&a)) {
                         actors.push(a);
                         if actors_source == "none" {
@@ -469,7 +472,7 @@ fn enrich_local_doc(
                         }
                     }
                 }
-                for d in nfo_directors {
+                for d in nfo.directors {
                     if !directors
                         .iter()
                         .any(|existing| existing.eq_ignore_ascii_case(&d))
@@ -480,9 +483,13 @@ fn enrich_local_doc(
                         }
                     }
                 }
-                for (k, v) in nfo_roles {
+                for (k, v) in nfo.actor_roles {
                     actor_roles.entry(k).or_insert(v);
                 }
+            }
+            Ok(None) => {}
+            Err(err) => {
+                nfo_error = Some(err);
             }
         }
     }
@@ -528,22 +535,25 @@ fn enrich_local_doc(
         }
     }
 
-    LocalItem {
-        path: doc.path.clone(),
-        title: doc.title.clone(),
-        format: doc.format.clone(),
-        year: doc.year,
-        genre: doc.genre.clone(),
-        collection: doc.collection.clone(),
-        actors: dedupe_names(&actors),
-        directors: dedupe_names(&directors),
-        actor_roles,
-        people: dedupe_names(&people),
-        user_edited_actors,
-        user_edited_directors,
-        actors_source,
-        directors_source,
-    }
+    (
+        LocalItem {
+            path: doc.path.clone(),
+            title: doc.title.clone(),
+            format: doc.format.clone(),
+            year: doc.year,
+            genre: doc.genre.clone(),
+            collection: doc.collection.clone(),
+            actors: dedupe_names(&actors),
+            directors: dedupe_names(&directors),
+            actor_roles,
+            people: dedupe_names(&people),
+            user_edited_actors,
+            user_edited_directors,
+            actors_source,
+            directors_source,
+        },
+        nfo_error,
+    )
 }
 
 /// Synchronize the catalog and search index, then enrich all documents in
@@ -555,7 +565,14 @@ fn load_local_items(
     include_nfo: bool,
     workers: usize,
     cancel: Option<&AtomicBool>,
-) -> R<(PathBuf, PathBuf, Vec<LocalItem>, usize, crate::library_search::SyncStats)> {
+) -> R<(
+    PathBuf,
+    PathBuf,
+    Vec<LocalItem>,
+    usize,
+    crate::library_search::SyncStats,
+    Vec<NfoSidecarError>,
+)> {
     check_cancel(cancel)?;
     let root = resolve_root_required(input)?;
     let catalog_dir = catalog_dir_for(input, config)?;
@@ -587,35 +604,19 @@ fn load_local_items(
         .sync_with_options(&catalog, Some(workers), refresh, &selection)
         .map_err(|e| format!("{NAME}: indexing {}: {e}", root.display()))?;
 
-    let store = load_credits_store(&catalog_dir)?;
-    // Apply persisted credit edits back onto SearchIndex documents so both
-    // `library_search` and `actor_director_tag_search` share the same view,
-    // while keeping container tags separate from sibling NFO credits.
-    let docs_vec: Vec<SearchDoc> = index.all().cloned().collect();
-    let enriched = enrich_docs_parallel(&docs_vec, include_nfo, &store, workers, cancel)?;
-    for (path, rec) in &store.items {
-        if let Some(existing) = index.get(path).cloned() {
-            let mut updated = existing;
-            if !rec.actors.is_empty() || rec.user_edited_actors {
-                updated.actors = rec.actors.clone();
-            }
-            if !rec.directors.is_empty() || rec.user_edited_directors {
-                updated.directors = rec.directors.clone();
-            }
-            for person in updated.actors.iter().chain(updated.directors.iter()) {
-                if !updated.people.iter().any(|p| p.eq_ignore_ascii_case(person)) {
-                    updated.people.push(person.clone());
-                }
-            }
-            index.put(updated);
-        }
-    }
+    // Persist container-probed documents without baking dynamic NFO sidecars
+    // or ephemeral overrides into the cache.
     index
         .save_cache(&cache_path)
         .map_err(|e| format!("{NAME}: writing search index: {e}"))?;
 
+    let store = load_credits_store(&catalog_dir)?;
+    let docs_vec: Vec<SearchDoc> = index.all().cloned().collect();
+    let (enriched, nfo_errors) =
+        enrich_docs_parallel(&docs_vec, include_nfo, &store, workers, cancel)?;
+
     let indexed_files = catalog.entries().len();
-    Ok((root, catalog_dir, enriched, indexed_files, stats))
+    Ok((root, catalog_dir, enriched, indexed_files, stats, nfo_errors))
 }
 
 fn enrich_docs_parallel(
@@ -624,23 +625,48 @@ fn enrich_docs_parallel(
     store: &CreditsStore,
     workers: usize,
     cancel: Option<&AtomicBool>,
-) -> R<Vec<LocalItem>> {
+) -> R<(Vec<LocalItem>, Vec<NfoSidecarError>)> {
     if docs.is_empty() {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), Vec::new()));
     }
+    let mut folder_movie_counts: HashMap<PathBuf, usize> = HashMap::new();
+    for doc in docs {
+        if doc.format == "movie" {
+            if let Some(parent) = Path::new(&doc.path).parent() {
+                *folder_movie_counts.entry(parent.to_path_buf()).or_insert(0) += 1;
+            }
+        }
+    }
+    let allow_folder: Vec<bool> = docs
+        .iter()
+        .map(|doc| {
+            doc.format == "movie"
+                && Path::new(&doc.path)
+                    .parent()
+                    .and_then(|p| folder_movie_counts.get(p))
+                    .is_some_and(|count| *count == 1)
+        })
+        .collect();
+
     let pool = workers.max(1).min(docs.len());
     if pool <= 1 {
         let mut out = Vec::with_capacity(docs.len());
-        for doc in docs {
+        let mut errors = Vec::new();
+        for (idx, doc) in docs.iter().enumerate() {
             check_cancel(cancel)?;
-            out.push(enrich_local_doc(doc, include_nfo, store.items.get(&doc.path)));
+            let (item, err) =
+                enrich_local_doc(doc, include_nfo, allow_folder[idx], store.items.get(&doc.path));
+            out.push(item);
+            if let Some(err) = err {
+                errors.push(err);
+            }
         }
-        return Ok(out);
+        return Ok((out, errors));
     }
 
     let next_index = AtomicUsize::new(0);
     let cancelled = AtomicBool::new(false);
-    let work = || -> Vec<(usize, LocalItem)> {
+    let work = || -> Vec<(usize, LocalItem, Option<NfoSidecarError>)> {
         let mut local = Vec::new();
         loop {
             if cancel.is_some_and(|c| c.load(Ordering::Acquire))
@@ -654,15 +680,15 @@ fn enrich_docs_parallel(
                 break;
             }
             let doc = &docs[idx];
-            local.push((
-                idx,
-                enrich_local_doc(doc, include_nfo, store.items.get(&doc.path)),
-            ));
+            let (item, err) =
+                enrich_local_doc(doc, include_nfo, allow_folder[idx], store.items.get(&doc.path));
+            local.push((idx, item, err));
         }
         local
     };
 
-    let mut collected: Vec<(usize, LocalItem)> = Vec::with_capacity(docs.len());
+    let mut collected: Vec<(usize, LocalItem, Option<NfoSidecarError>)> =
+        Vec::with_capacity(docs.len());
     std::thread::scope(|scope| {
         let mut handles = Vec::with_capacity(pool - 1);
         for _ in 1..pool {
@@ -681,8 +707,16 @@ fn enrich_docs_parallel(
     if cancelled.load(Ordering::Acquire) {
         return Err(format!("{NAME}: cancelled"));
     }
-    collected.sort_by_key(|(idx, _)| *idx);
-    Ok(collected.into_iter().map(|(_, item)| item).collect())
+    collected.sort_by_key(|(idx, _, _)| *idx);
+    let mut items = Vec::with_capacity(collected.len());
+    let mut errors = Vec::new();
+    for (_, item, err) in collected {
+        items.push(item);
+        if let Some(err) = err {
+            errors.push(err);
+        }
+    }
+    Ok((items, errors))
 }
 
 #[derive(Clone, Debug)]
@@ -1082,7 +1116,7 @@ fn search_action(
         return Err(format!("{NAME}: timeout_ms must be greater than zero"));
     }
 
-    let (root, catalog_dir, items, indexed_files, stats) =
+    let (root, catalog_dir, items, indexed_files, stats, nfo_errors) =
         load_local_items(input, config, false, include_nfo, effective_workers, cancel)?;
 
     // Parallel match evaluation across local items, assembled deterministically.
@@ -1229,6 +1263,7 @@ fn search_action(
         "results": local_results,
         "online_results": online_results,
         "source_errors": source_errors,
+        "nfo_errors": nfo_errors,
     });
     on_event(&SearchStreamEvent::Summary {
         payload: payload.clone(),
@@ -1262,7 +1297,7 @@ fn online_search_action(
     let local_items: Vec<LocalItem> = if resolve_root_optional(input)?.is_some() {
         let include_nfo = setting_bool("library.credits.include_nfo", true);
         load_local_items(input, config, false, include_nfo, effective_workers, cancel)
-            .map(|(_, _, items, _, _)| items)
+            .map(|(_, _, items, _, _, _)| items)
             .unwrap_or_default()
     } else {
         Vec::new()
@@ -1404,22 +1439,18 @@ fn apply_credits_action(input: &Value, config: &Config, mark_user_edit: bool) ->
 
     // Gather existing container/NFO baseline from index cache if present.
     let cache_path = catalog_dir.join(INDEX_CACHE_FILE);
-    let mut cached_index = SearchIndex::load_cache(&cache_path)?.unwrap_or_default();
+    let cached_index = SearchIndex::load_cache(&cache_path)?.unwrap_or_default();
     let baseline_doc = cached_index.get(&item_key).cloned();
     let (baseline_actors, baseline_directors, title, year) = if let Some(doc) = &baseline_doc {
-        let enriched = enrich_local_doc(doc, include_nfo, None);
+        let (enriched, _) = enrich_local_doc(doc, include_nfo, false, None);
         (enriched.actors, enriched.directors, doc.title.clone(), doc.year)
     } else {
         let mut base_a = Vec::new();
         let mut base_d = Vec::new();
         if include_nfo {
-            let nfo = item_path.with_extension("nfo");
-            if nfo.is_file() {
-                if let Ok(xml) = std::fs::read_to_string(&nfo) {
-                    let (a, d, _) = parse_nfo_credits(&xml);
-                    base_a = a;
-                    base_d = d;
-                }
+            if let Ok(Some((_, nfo))) = read_nfo_credits_sidecar(&item_path, false) {
+                base_a = nfo.actors;
+                base_d = nfo.directors;
             }
         }
         let stem = item_path
@@ -1445,17 +1476,6 @@ fn apply_credits_action(input: &Value, config: &Config, mark_user_edit: bool) ->
     if outcome.changed {
         store.items.insert(item_key.clone(), outcome.record.clone());
         store.save_atomic(&store_path)?;
-        if let Some(mut doc) = baseline_doc {
-            doc.actors = outcome.record.actors.clone();
-            doc.directors = outcome.record.directors.clone();
-            for p in doc.actors.iter().chain(doc.directors.iter()) {
-                if !doc.people.iter().any(|x| x.eq_ignore_ascii_case(p)) {
-                    doc.people.push(p.clone());
-                }
-            }
-            cached_index.put(doc);
-            let _ = cached_index.save_cache(&cache_path);
-        }
     }
 
     let nfo_written = if write_nfo && outcome.changed {
@@ -1760,7 +1780,7 @@ fn index_action(
     let effective_workers = resolve_workers(requested_workers);
     let include_nfo = opt_bool(input, "include_nfo")?
         .unwrap_or_else(|| setting_bool("library.credits.include_nfo", true));
-    let (root, catalog_dir, items, indexed_files, stats) = load_local_items(
+    let (root, catalog_dir, items, indexed_files, stats, nfo_errors) = load_local_items(
         input,
         config,
         force_rebuild,
@@ -1776,6 +1796,7 @@ fn index_action(
         "catalog_dir": catalog_dir.display().to_string(),
         "workers": effective_workers,
         "include_nfo": include_nfo,
+        "nfo_errors": nfo_errors,
         "indexed_files": indexed_files,
         "documents": items.len(),
         "items_with_actors": items_with_actors,
