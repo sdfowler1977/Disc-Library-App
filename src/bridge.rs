@@ -226,6 +226,7 @@ impl AudioTrackState {
 #[derive(Clone, Debug)]
 struct EncodeProfile {
     codec: String,
+    codec_explicit: bool,
     preference: String,
 }
 
@@ -363,6 +364,7 @@ fn load_profile() -> EncodeProfile {
     let Ok(text) = fs::read_to_string(profile_path()) else {
         return EncodeProfile {
             codec: "h264".into(),
+            codec_explicit: false,
             preference: "auto".into(),
         };
     };
@@ -374,6 +376,7 @@ fn load_profile() -> EncodeProfile {
         if matches!(preference, "auto" | "software" | "hardware") { preference } else { "auto" };
     EncodeProfile {
         codec: codec.to_string(),
+        codec_explicit: true,
         preference: preference.to_string(),
     }
 }
@@ -668,9 +671,12 @@ impl StudioState {
             }
             let codec = studio_widget.codec().label().to_owned();
             settings.studio.video_codec = codec.clone();
+            settings.studio.video_codec_explicit = true;
             settings.basic.video_codec = codec.clone();
+            settings.basic.video_codec_explicit = true;
             if !profile_path().exists() {
                 profile.codec = codec;
+                profile.codec_explicit = true;
             }
             let timing = if studio_widget.constant_frame_rate() {
                 "cfr"
@@ -705,6 +711,29 @@ impl StudioState {
             pad_grid = pad_widget.grid_size();
         }
         crate::screen_capture::settings::apply_studio(&mut settings, &limits)?;
+        if let Ok((crate::settings_registry::SettingValue::Text(v), origin)) =
+            limits.get_with_origin("output.video_encoder")
+        {
+            if matches!(
+                origin,
+                crate::settings_registry::Origin::UserOverride
+                    | crate::settings_registry::Origin::Profile
+                    | crate::settings_registry::Origin::CliOrServeSession
+            ) {
+                let trimmed = v.trim();
+                if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("auto") {
+                    profile.codec = settings.studio.video_codec.clone();
+                    profile.codec_explicit = false;
+                } else {
+                    profile.codec = trimmed.to_owned();
+                    profile.codec_explicit = true;
+                }
+            } else if !profile.codec_explicit {
+                profile.codec = settings.studio.video_codec.clone();
+            }
+        } else if !profile.codec_explicit {
+            profile.codec = settings.studio.video_codec.clone();
+        }
         let control = Arc::new(Mutex::new(
             crate::screen_capture::studio::recorder::LiveCaptureControl::default(),
         ));
@@ -2908,6 +2937,42 @@ impl Studio {
             st.transition = limits.get_text("video.transition_kind").map_err(|e| e.to_string())?;
             st.control.lock().unwrap_or_else(|p| p.into_inner()).selected_transition = st.transition.clone();
         }
+        let container_changed =
+            limits.get_with_origin("output.container").ok()
+                != st.limits.get_with_origin("output.container").ok();
+        let encoder_changed =
+            limits.get_with_origin("output.video_encoder").ok()
+                != st.limits.get_with_origin("output.video_encoder").ok();
+        if container_changed || encoder_changed {
+            if encoder_changed {
+                if let Ok((crate::settings_registry::SettingValue::Text(v), origin)) =
+                    limits.get_with_origin("output.video_encoder")
+                {
+                    let explicit_origin = matches!(
+                        origin,
+                        crate::settings_registry::Origin::UserOverride
+                            | crate::settings_registry::Origin::Profile
+                            | crate::settings_registry::Origin::CliOrServeSession
+                    );
+                    let trimmed = v.trim();
+                    if !explicit_origin {
+                        st.settings.studio.video_codec_explicit = false;
+                        st.settings.basic.video_codec_explicit = false;
+                    } else if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("auto") {
+                        st.profile.codec_explicit = false;
+                        st.settings.studio.video_codec_explicit = false;
+                        st.settings.basic.video_codec_explicit = false;
+                    } else {
+                        st.profile.codec = trimmed.to_owned();
+                        st.profile.codec_explicit = true;
+                    }
+                }
+            }
+            crate::screen_capture::settings::apply_studio(&mut st.settings, &limits)?;
+            if !st.profile.codec_explicit {
+                st.profile.codec = st.settings.studio.video_codec.clone();
+            }
+        }
         st.limits = limits;
         st.sync_replay_budget();
         let configured_dir = st
@@ -3018,12 +3083,19 @@ impl Studio {
                     | crate::settings_registry::Origin::Profile
                     | crate::settings_registry::Origin::CliOrServeSession
             ) {
-                st.profile.codec = if v.eq_ignore_ascii_case("auto") {
-                    "h264".to_owned()
+                let trimmed = v.trim();
+                if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("auto") {
+                    st.profile.codec = st.settings.studio.video_codec.clone();
+                    st.profile.codec_explicit = false;
                 } else {
-                    v
-                };
+                    st.profile.codec = trimmed.to_owned();
+                    st.profile.codec_explicit = true;
+                }
+            } else if !st.profile.codec_explicit {
+                st.profile.codec = st.settings.studio.video_codec.clone();
             }
+        } else if !st.profile.codec_explicit {
+            st.profile.codec = st.settings.studio.video_codec.clone();
         }
         Ok(())
     }
@@ -3884,7 +3956,10 @@ impl Studio {
                 "hardware" => EncoderPreference::Hardware,
                 _ => EncoderPreference::Auto,
             };
-            settings.studio.video_codec = st.profile.codec.clone();
+            if st.profile.codec_explicit {
+                settings.studio.video_codec = st.profile.codec.clone();
+                settings.studio.video_codec_explicit = true;
+            }
             crate::screen_capture::settings::apply_studio(&mut settings, &st.limits)?;
             crate::screen_capture::settings::apply_overrides(&mut settings);
             if let Some((configured, _)) = desktop {
@@ -4310,7 +4385,10 @@ impl Studio {
                 "hardware" => EncoderPreference::Hardware,
                 _ => EncoderPreference::Auto,
             };
-            settings.studio.video_codec = st.profile.codec.clone();
+            if st.profile.codec_explicit {
+                settings.studio.video_codec = st.profile.codec.clone();
+                settings.studio.video_codec_explicit = true;
+            }
             crate::screen_capture::settings::apply_studio(&mut settings, &st.limits)?;
             crate::screen_capture::settings::apply_overrides(&mut settings);
             if let Some(endpoint) = endpoint.filter(|e| !e.trim().is_empty()) {
@@ -5283,10 +5361,13 @@ impl Studio {
             };
             st.profile = EncodeProfile {
                 codec: codec.clone(),
+                codec_explicit: true,
                 preference: preference.clone(),
             };
             st.settings.studio.video_codec = codec.clone();
+            st.settings.studio.video_codec_explicit = true;
             st.settings.basic.video_codec = codec.clone();
+            st.settings.basic.video_codec_explicit = true;
             save_profile(&st.profile)?;
             let event = self.log(
                 &mut st,
@@ -6272,7 +6353,43 @@ impl Studio {
         let event = {
             let mut st = self.lock();
             if let Some(limits) = updated_limits {
-                st.limits = limits;
+                let container_changed =
+            limits.get_with_origin("output.container").ok()
+                != st.limits.get_with_origin("output.container").ok();
+        let encoder_changed =
+            limits.get_with_origin("output.video_encoder").ok()
+                != st.limits.get_with_origin("output.video_encoder").ok();
+        if container_changed || encoder_changed {
+            if encoder_changed {
+                if let Ok((crate::settings_registry::SettingValue::Text(v), origin)) =
+                    limits.get_with_origin("output.video_encoder")
+                {
+                    let explicit_origin = matches!(
+                        origin,
+                        crate::settings_registry::Origin::UserOverride
+                            | crate::settings_registry::Origin::Profile
+                            | crate::settings_registry::Origin::CliOrServeSession
+                    );
+                    let trimmed = v.trim();
+                    if !explicit_origin {
+                        st.settings.studio.video_codec_explicit = false;
+                        st.settings.basic.video_codec_explicit = false;
+                    } else if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("auto") {
+                        st.profile.codec_explicit = false;
+                        st.settings.studio.video_codec_explicit = false;
+                        st.settings.basic.video_codec_explicit = false;
+                    } else {
+                        st.profile.codec = trimmed.to_owned();
+                        st.profile.codec_explicit = true;
+                    }
+                }
+            }
+            crate::screen_capture::settings::apply_studio(&mut st.settings, &limits)?;
+            if !st.profile.codec_explicit {
+                st.profile.codec = st.settings.studio.video_codec.clone();
+            }
+        }
+        st.limits = limits;
             }
             let auto_rules = st.limits.get_bool("hotkeys.auto_scene_rules").unwrap_or(true);
             sync_auto_switcher(&st.control, Some(&engine), auto_rules);
