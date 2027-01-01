@@ -203,7 +203,31 @@ fn cli_operation(name: &str, args: &[String]) -> R<String> {
         let summary = crate::watch_folder_convert_live::watch_cli_stream(&resolved)?;
         return Ok(summary.to_string());
     }
-    if matches!(name, "tiff_sequence_export" | "tga_sequence_export" | "replay_gain_tagging" | "audio_declipping" | "media_version_grouping" | "generation_loss_detection" | "combing_detection" | "bloom_effect" | "audio_vibrato" | "audio_bitcrusher" | "iss_audio_import") {
+    if name == crate::actor_director_tag_search::NAME {
+        disc_os_ffi::fs::install_shutdown_handler();
+        let resolved = crate::engine_cli::operation_input(name, &input, false)?;
+        let want_stream = resolved
+            .get("stream")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        if want_stream {
+            use std::io::Write as _;
+            let mut stdout = std::io::stdout().lock();
+            let _ = crate::actor_director_tag_search::operation_streaming(
+                &resolved,
+                &crate::engine_cli::library_catalog_config(),
+                None,
+                &mut |event| {
+                    let line = serde_json::to_string(event).map_err(|e| e.to_string())?;
+                    writeln!(stdout, "{line}").map_err(|e| e.to_string())?;
+                    stdout.flush().map_err(|e| e.to_string())?;
+                    Ok(())
+                },
+            )?;
+            return Ok(String::new());
+        }
+    }
+    if matches!(name, "tiff_sequence_export" | "tga_sequence_export" | "teleprompter_overlay" | "keyframe_restoration" | "replay_gain_tagging" | "audio_declipping" | "media_version_grouping" | "portable_device_transfer" | "generation_loss_detection" | "combing_detection" | "bloom_effect" | "audio_vibrato" | "audio_bitcrusher" | "iss_audio_import") {
         disc_os_ffi::fs::install_shutdown_handler();
     }
     let run = || crate::engine_cli::operation(name, &input);
@@ -275,10 +299,10 @@ fn cli_studio(a: &[String]) -> R<String> {
         | "hotkey_profile_load" | "macro_run" | "scene_observe" | "organizer_scan" | "radio_catalog"
         | "organizer_organize" | "organizer_undo" | "organizer_ingest" | "render_queue" | "dvd_nav" | "dvd_remote" | "photo_slideshow"
         | "network_delivery" | "memory_budget" | "output_projector" | "library_catalog" | "layout_scaling"
-        | "preview_viewport" | "autopilot" | "watch_state" | "media_version_grouping"
-        | "vhs_calibration" | "vhs_restore" | "guided_start"
+        | "preview_viewport" | "autopilot" | "watch_state" | "subtitle_search" | "media_version_grouping" | "actor_director_tag_search"
+        | "vhs_calibration" | "vhs_restore" | "faded_color_restoration" | "guided_start"
         | "legacy_intake" | "restore_presets" | "color_scopes" | "radio_podcast" | "clip_color_match" | "timecode_slate"
-        | "streaming_outputs" | "disc_mastering" | "video_stabilizer" | "lip_sync_correction" | "broadcast_capture" | "library_export" | "conversion_profiles" | "sdi_input") {
+        | "streaming_outputs" | "disc_mastering" | "video_stabilizer" | "keyframe_restoration" | "lip_sync_correction" | "broadcast_capture" | "library_export" | "conversion_profiles" | "sdi_input") {
         return Err("Unknown studio action".into());
     }
     let arguments: serde_json::Value = serde_json::from_str(a.get(4).map_or("{}",String::as_str)).map_err(|e|e.to_string())?;
@@ -513,13 +537,14 @@ fn cli_convert(a: &[String]) -> R<String> {
     crate::engine_cli::sync_memory_budget_settings()?;
     let src=std::path::absolute(arg(2)?).msg()?;
     let dst=std::path::absolute(arg(3)?).msg()?;
-    const PROFILE_FLAGS: [&str; 27] = [
+    const PROFILE_FLAGS: [&str; 30] = [
         "--profile", "--overrides", "--markers", "--reference", "--start-frame", "--workers",
         "--codec", "--container", "--rate-control", "--target-kbps", "--max-kbps",
         "--buffer-size-kbps", "--multipass", "--quantizer", "--keyframe-interval",
         "--cfr", "--drop-frame", "--sidecars", "--detect-scenes", "--scene-threshold",
         "--audio-codec", "--audio-bit-depth", "--audio-bitrate-kbps", "--audio-sample-rate",
-        "--audio-offset-ms", "--drift-ppm", "--stems",
+        "--audio-offset-ms", "--drift-ppm", "--stems", "--export-format", "--csv-delimiter",
+        "--export-frame-rate",
     ];
     if a[4..].iter().any(|v| PROFILE_FLAGS.contains(&v.as_str())) {
         let mut request=serde_json::json!({"action":"apply","source":src,"output":dst});
@@ -529,7 +554,7 @@ fn cli_convert(a: &[String]) -> R<String> {
             let value=pair.get(1).ok_or_else(||format!("Missing value for --{key}"))?;
             let norm = key.replace('-', "_");
             match norm.as_str() {
-                "profile"|"reference"=>{
+                "profile"|"reference"|"export_format"|"csv_delimiter"=>{
                     if request.get(&norm).is_some() {return Err(format!("Duplicate --{key}"));}
                     request[norm]=serde_json::json!(value);
                 }
@@ -598,6 +623,13 @@ fn cli_convert(a: &[String]) -> R<String> {
                         serde_json::json!([num, den])
                     };
                     cli_overrides.insert("cfr".into(), v);
+                }
+                "export_frame_rate"=>{
+                    if request.get("export_frame_rate").is_some() {return Err("Duplicate --export-frame-rate".into());}
+                    let (n, d) = value.split_once('/').unwrap_or((value, "1"));
+                    let num = n.trim().parse::<u32>().map_err(|_|"--export-frame-rate: invalid numerator")?;
+                    let den = d.trim().parse::<u32>().map_err(|_|"--export-frame-rate: invalid denominator")?;
+                    request["export_frame_rate"]=serde_json::json!([num, den]);
                 }
                 "stems"=>{
                     if cli_overrides.contains_key("stems") {return Err("Duplicate --stems".into());}
@@ -676,6 +708,11 @@ fn cli_convert(a: &[String]) -> R<String> {
             "failed": report.failed,
             "outputs": report.outputs.iter().map(|p| p.display().to_string()).collect::<Vec<_>>(),
             "errors": report.errors,
+            "save_locations": {
+                "audio_directory": report.audio_directory,
+                "video_directory": report.video_directory,
+                "routes": report.routes,
+            },
         }).to_string())
     } else {
         let (summary, resources) = crate::file_convert::convert_measured(&req,|f|{
@@ -683,7 +720,20 @@ fn cli_convert(a: &[String]) -> R<String> {
             Ok(())
         })?;
         eprintln!("Conversion resources {resources}");
-        Ok(summary)
+        // Report where the completed output was saved. The single-file form
+        // names its output explicitly, so the per-job override is preserved;
+        // the line appears whenever a separate save location is configured.
+        let save_locations = crate::save_locations::SaveLocations::load()?;
+        if save_locations.configured() {
+            let plan = crate::save_locations::route(&req.output, true, &save_locations)?;
+            Ok(format!(
+                "{summary}\nSaved to {} ({})",
+                plan.destination.display(),
+                plan.rule.label()
+            ))
+        } else {
+            Ok(summary)
+        }
     }
 }
 

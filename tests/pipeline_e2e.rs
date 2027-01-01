@@ -90,6 +90,10 @@ mod media_pipeline {
     pub mod containers;
     #[path = "../../src/media_pipeline/deinterlace.rs"]
     pub mod deinterlace;
+    #[path = "../../src/media_pipeline/vc3_mezzanine.rs"]
+    pub mod vc3_mezzanine;
+    #[path = "../../src/media_pipeline/vc3_tables.rs"]
+    pub mod vc3_tables;
     #[path = "../../src/media_pipeline/ffv1.rs"]
     pub mod ffv1;
     #[path = "../../src/media_pipeline/h264.rs"]
@@ -3833,6 +3837,26 @@ mod stream;
 #[allow(dead_code)]
 #[path = "../src/audio_mastering.rs"]
 mod audio_mastering;
+// The path-loaded audio I/O names the loop exporter through the crate root,
+// the way src/main.rs does, so the library module is imported here instead of
+// being path-loaded a second time.
+#[cfg(windows)]
+use disc_library::playback_loops;
+// The capture studio sources are shared with the product, and on Windows
+// the shared studio module reaches the dereverberation operation and its
+// media writer. The test build carries the same modules the product
+// carries, so the shared sources resolve exactly as they do in the app.
+// The dereverberation operation is carried by the readers module below,
+// and the memory budget comes from the library so both sides share one
+// ResourceMode type instead of a second path-loaded copy.
+#[allow(dead_code)]
+#[cfg(windows)]
+#[path = "../src/audio_io.rs"]
+mod audio_io;
+#[allow(dead_code)]
+#[cfg(windows)]
+#[path = "../src/conversion_resources.rs"]
+mod conversion_resources;
 #[allow(dead_code)]
 #[path = "../src/speech_boost.rs"]
 mod speech_boost;
@@ -3869,15 +3893,22 @@ mod dvd_reader;
 #[path = "../src/css.rs"]
 mod css;
 // The legacy footage decoder uses explicit paths for its path-loaded children.
+// The dereverberation operation is carried here too: a module declared with a
+// file path resolves its children from that file's own directory, which would
+// send the media child to src/media.rs, while a directory-path module with
+// inline children keeps the product's stem-based child resolution, so the
+// media child lands in src/dereverberation exactly as it does in the app.
 #[path = "../src"]
 mod readers {
     #[cfg(windows)]
     pub mod ad_breaks;
+    #[cfg(windows)]
+    pub mod dereverberation;
     #[allow(dead_code)]
     pub mod legacy_footage;
 }
 #[cfg(windows)]
-use readers::ad_breaks;
+use readers::{ad_breaks, dereverberation};
 use readers::legacy_footage;
 #[allow(dead_code)]
 #[path = "../src/color_scopes.rs"]
@@ -4197,6 +4228,23 @@ mod engine_cli {
                 }
                 crate::ad_breaks::operation(&parsed)
             }
+            "audio_dereverberation" => {
+                sync_memory_budget_settings()?;
+                crate::dereverberation::validate_request(&parsed)?;
+                if let Some(fields) = parsed.as_object_mut() {
+                    let settings = runtime_settings()?;
+                    let raw = settings
+                        .get_text("audio_dereverberation")
+                        .map_err(|e| e.to_string())?;
+                    let defaults: serde_json::Map<String, serde_json::Value> =
+                        serde_json::from_str(&raw).map_err(|e| e.to_string())?;
+                    crate::dereverberation::validate_defaults(&defaults)?;
+                    for (k, v) in defaults {
+                        fields.entry(k).or_insert(v);
+                    }
+                }
+                crate::dereverberation::operation(&parsed, None)
+            }
             other => Err(format!("Unsupported standalone test operation: {other}")),
         }
     }
@@ -4287,6 +4335,34 @@ mod engine_cli {
         registry: &disc_library::settings_registry::SettingsRegistry,
     ) -> Result<(), String> {
         let path = crate::queue::home().join("studio.json");
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+        std::fs::write(&path, registry.to_json_string()).map_err(|e| e.to_string())
+    }
+
+    // The dereverberation studio action holds the shared settings lock and
+    // saves under it, mirroring the product's engine_cli contract.
+    #[cfg(windows)]
+    pub(crate) fn lock_studio_settings() -> Result<std::fs::File, String> {
+        let dir = crate::queue::home();
+        std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        let lock = std::fs::OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .open(dir.join("studio.lock"))
+            .map_err(|e| e.to_string())?;
+        lock.lock().map_err(|e| e.to_string())?;
+        Ok(lock)
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn save_studio_settings_unlocked(
+        registry: &disc_library::settings_registry::SettingsRegistry,
+        dir: &std::path::Path,
+    ) -> Result<(), String> {
+        let path = dir.join("studio.json");
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
         }

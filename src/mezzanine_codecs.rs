@@ -1460,6 +1460,92 @@ pub fn decode_prores_frame_within_budget(
 // SMPTE VC-3 (DNxHD / DNxHR, `AVdn`) Encoder & Decoder
 // ---------------------------------------------------------------------------
 
+/// The standard VC-3 streams keep their coded planes until the consumer
+/// selects an output format. RGB and independent alpha stay at full depth.
+pub enum Vc3Planes {
+    Yuv(crate::time_remap::YuvPicture),
+    Rgb(crate::time_remap::Picture),
+}
+
+impl Vc3Planes {
+    pub fn into_rgb(self) -> crate::time_remap::Picture {
+        match self {
+            Self::Yuv(planes) => planes.to_picture16(),
+            Self::Rgb(rgb) => rgb,
+        }
+    }
+
+    pub fn into_yuv(self) -> crate::time_remap::YuvPicture {
+        self.into_yuv_with_color(crate::time_remap::ColorMetadata::bt709())
+    }
+
+    pub fn into_yuv_with_color(
+        self,
+        color: crate::time_remap::ColorMetadata,
+    ) -> crate::time_remap::YuvPicture {
+        use crate::time_remap::{ChromaSubsampling, YuvPicture};
+        match self {
+            Self::Yuv(planes) => planes,
+            Self::Rgb(rgb) => YuvPicture::from_picture(&rgb, 16, ChromaSubsampling::Yuv444, color),
+        }
+    }
+}
+
+fn scale_samples_to_depth(samples: Vec<u16>, src_depth: u8, dst_depth: u8) -> Vec<u16> {
+    if src_depth == dst_depth {
+        return samples;
+    }
+    let src_max = (1u32 << src_depth) - 1;
+    let dst_max = (1u32 << dst_depth) - 1;
+    samples
+        .into_iter()
+        .map(|v| ((u32::from(v) * dst_max + src_max / 2) / src_max) as u16)
+        .collect()
+}
+
+pub fn decode_vc3_planes(
+    sample: &[u8], width: usize, height: usize, color: crate::time_remap::ColorMetadata,
+) -> Result<Vc3Planes, String> {
+    use crate::media_pipeline::vc3_mezzanine::{decode_vc3_frame, Vc3Chroma};
+    use crate::time_remap::{ChromaSubsampling, Colour, Picture, YuvPicture};
+    let f = decode_vc3_frame(sample)?;
+    if (f.width as usize, f.height as usize) != (width, height) {
+        return Err("VC-3 picture size differs from track".into());
+    }
+    let alpha_src_depth = f.alpha_bit_depth.unwrap_or(f.bit_depth);
+    let chroma = match f.chroma {
+        Vc3Chroma::Yuv420 => ChromaSubsampling::Yuv420,
+        Vc3Chroma::Yuv422 => ChromaSubsampling::Yuv422,
+        Vc3Chroma::Yuv444 => ChromaSubsampling::Yuv444,
+        Vc3Chroma::Rgb => {
+            let max = (1u32 << f.bit_depth) - 1;
+            let expand = |v: u16| ((u32::from(v) * 65535 + max / 2) / max) as u16;
+            let rgb = f.luma.into_iter().zip(f.cb).zip(f.cr)
+                .map(|((g, b), r)| Colour::new(expand(r), expand(g), expand(b))).collect();
+            let alpha = f
+                .alpha_plane
+                .map(|plane| scale_samples_to_depth(plane, alpha_src_depth, 16));
+            return Picture::with_alpha(f.width, f.height, rgb, alpha)
+                .map(Vc3Planes::Rgb).map_err(|e| e.to_string());
+        }
+    };
+    // YuvPicture natively holds 8, 10, 12, or 16 bits; expand intermediate
+    // 9/11/13/14/15-bit VC-3 I/O depths losslessly to 16-bit and align
+    // independent alpha bit depth to the picture's plane depth.
+    let out_depth = match f.bit_depth {
+        8 | 10 | 12 | 16 => f.bit_depth,
+        _ => 16,
+    };
+    let luma = scale_samples_to_depth(f.luma, f.bit_depth, out_depth);
+    let cb = scale_samples_to_depth(f.cb, f.bit_depth, out_depth);
+    let cr = scale_samples_to_depth(f.cr, f.bit_depth, out_depth);
+    let alpha = f
+        .alpha_plane
+        .map(|plane| scale_samples_to_depth(plane, alpha_src_depth, out_depth));
+    YuvPicture::new(f.width, f.height, out_depth, chroma, color, luma, cb, cr, alpha)
+        .map(Vc3Planes::Yuv).map_err(|e| e.to_string())
+}
+
 /// Standard VC-3 header prefix bytes (`00 00 02 80 01`).
 const VC3_HEADER_PREFIX: [u8; 5] = [0x00, 0x00, 0x02, 0x80, 0x01];
 
@@ -1650,6 +1736,59 @@ pub fn decode_dnx_frame_within_budget(
     bytes: &[u8],
     resident_bytes: usize,
 ) -> Result<DecodedMezzanineFrame, String> {
+    decode_dnx_frame_within_budget_with_color(bytes, resident_bytes, None)
+}
+
+/// Decode one SMPTE VC-3 (DNxHD / DNxHR, `AVdn`) frame into full 16-bit RGBA,
+/// preserving qualifying container or bitstream colourimetry metadata end-to-end
+/// instead of overwriting it with hardcoded BT.709 tags.
+pub fn decode_dnx_frame_within_budget_with_color(
+    bytes: &[u8],
+    resident_bytes: usize,
+    source_color: Option<crate::time_remap::ColorMetadata>,
+) -> Result<DecodedMezzanineFrame, String> {
+    use crate::media_pipeline::vc3_mezzanine::{has_vc3_prefix, probe_vc3_frame};
+    if has_vc3_prefix(bytes) {
+        let info = probe_vc3_frame(bytes)?;
+        let (w, h) = (info.width as usize, info.height as usize);
+        check_mezzanine_decode_budget(w, h, info.chroma.is_wire_444(), info.alpha, true, resident_bytes)?;
+        let _planes = crate::memory_budget::BudgetLease::reserve("VC-3 preview",
+            (w * h) as u64 * 24, false)?;
+        let container_tags = source_color.map(|c| {
+            (
+                c.primaries,
+                c.transfer_characteristics,
+                c.matrix_coefficients,
+                c.full_range,
+            )
+        });
+        let (p, t, m, fr) = info.resolved_color_tags(container_tags);
+        let color = crate::time_remap::ColorMetadata {
+            primaries: p,
+            transfer_characteristics: t,
+            matrix_coefficients: m,
+            full_range: fr,
+        };
+        let rgb = decode_vc3_planes(bytes, w, h, color)?.into_rgb();
+        let mut rgba16 = try_alloc_vec(w * h * 4, 0u16, "VC-3 preview")?;
+        for (i, pixel) in rgb.pixels().iter().enumerate() {
+            let a = rgb.alpha().map_or(u16::MAX, |plane| plane[i]);
+            rgba16[4*i..4*i+4].copy_from_slice(&[pixel.r, pixel.g, pixel.b, a]);
+        }
+        return Ok(DecodedMezzanineFrame {
+            width: info.width,
+            height: info.height,
+            rgba16,
+            bit_depth: info.bit_depth,
+            has_alpha: info.alpha,
+            codec: "vc3".into(),
+            primaries: color.primaries as u8,
+            transfer: color.transfer_characteristics as u8,
+            matrix: color.matrix_coefficients as u8,
+            full_range: color.full_range,
+            interlaced: info.interlaced,
+        });
+    }
     if bytes.len() < 644 || bytes[0..5] != VC3_HEADER_PREFIX {
         return Err("Invalid VC-3 / DNxHD / DNxHR frame header".into());
     }
@@ -1660,9 +1799,21 @@ pub fn decode_dnx_frame_within_budget(
     }
     let sbd = bytes[33];
     let bit_depth = if sbd == 0x58 || (sbd & 0x60) == 0x40 { 10u8 } else { 8u8 };
-    let primaries = bytes[34];
-    let transfer = bytes[35];
-    let matrix = bytes[36];
+    let primaries = if bytes[34] != 0 {
+        bytes[34]
+    } else {
+        source_color.map_or(1, |c| c.primaries as u8)
+    };
+    let transfer = if bytes[35] != 0 {
+        bytes[35]
+    } else {
+        source_color.map_or(1, |c| c.transfer_characteristics as u8)
+    };
+    let matrix = if bytes[36] != 0 {
+        bytes[36]
+    } else {
+        source_color.map_or(1, |c| c.matrix_coefficients as u8)
+    };
     let cid = u32::from_be_bytes([bytes[40], bytes[41], bytes[42], bytes[43]]);
     let profile = DnxProfile::from_cid(cid);
     let is_444 = bytes[5] == 0x03 || profile.is_444();
@@ -4661,6 +4812,90 @@ mod tests {
             bad_cfg[0] ^= 0x01;
             assert!(validate_ffv1_config_record(&bad_cfg).is_err());
         }
+    }
+
+    #[test]
+    fn vc3_preview_decode_preserves_bitstream_and_container_color_metadata() {
+        use super::super::{decode_dnx_frame, decode_dnx_frame_within_budget_with_color};
+        use crate::media_pipeline::vc3_mezzanine::{Vc3Chroma, Vc3Encoder, Vc3Family, Vc3Picture, Vc3Settings};
+        use crate::time_remap::ColorMetadata;
+
+        // 1. Bitstream with explicit user-selected BT.2020 + PQ + full range tags.
+        let settings = Vc3Settings {
+            family: Vc3Family::Hr,
+            width: 32,
+            height: 16,
+            bit_depth: 10,
+            chroma: Vc3Chroma::Yuv422,
+            bitrate_mbps: 220,
+            color_primaries: Some(9),
+            color_transfer: Some(16),
+            color_matrix: Some(9),
+            full_range: Some(true),
+            ..Vc3Settings::default()
+        };
+        let pic = Vc3Picture::uniform(32, 16, 10, Vc3Chroma::Yuv422, false);
+        let mut enc = Vc3Encoder::new(&settings).unwrap();
+        let frame = enc.encode_frame(&pic).unwrap();
+
+        let dec_bitstream = decode_dnx_frame(&frame.bytes).unwrap();
+        assert_eq!(dec_bitstream.primaries, 9);
+        assert_eq!(dec_bitstream.transfer, 16);
+        assert_eq!(dec_bitstream.matrix, 9);
+        assert!(dec_bitstream.full_range);
+
+        // 2. Untagged elementary VC-3 stream wrapped in a Display-P3 + HLG container.
+        let untagged = Vc3Settings {
+            family: Vc3Family::Hr,
+            width: 32,
+            height: 16,
+            bit_depth: 10,
+            chroma: Vc3Chroma::Yuv422,
+            bitrate_mbps: 220,
+            ..Vc3Settings::default()
+        };
+        let mut enc_plain = Vc3Encoder::new(&untagged).unwrap();
+        let plain_frame = enc_plain.encode_frame(&pic).unwrap();
+        let container_p3 = ColorMetadata {
+            primaries: 12,
+            transfer_characteristics: 18,
+            matrix_coefficients: 9,
+            full_range: true,
+        };
+        let dec_container = decode_dnx_frame_within_budget_with_color(
+            &plain_frame.bytes,
+            0,
+            Some(container_p3),
+        )
+        .unwrap();
+        assert_eq!(dec_container.primaries, 12);
+        assert_eq!(dec_container.transfer, 18);
+        assert_eq!(dec_container.matrix, 9);
+        assert!(dec_container.full_range);
+
+        // Verify BT.601 vs BT.2020 matrix actually drives YUV->RGB conversion (not hardcoded BT.709).
+        let mut colored_pic = Vc3Picture::uniform(32, 16, 10, Vc3Chroma::Yuv422, false);
+        colored_pic.luma.fill(512);
+        colored_pic.cb.fill(700);
+        colored_pic.cr.fill(300);
+        let coded_color = enc_plain.encode_frame(&colored_pic).unwrap();
+        let rgb_bt709 = decode_dnx_frame_within_budget_with_color(
+            &coded_color.bytes,
+            0,
+            Some(ColorMetadata::bt709()),
+        )
+        .unwrap();
+        let rgb_bt2020 = decode_dnx_frame_within_budget_with_color(
+            &coded_color.bytes,
+            0,
+            Some(ColorMetadata::bt2020_pq()),
+        )
+        .unwrap();
+        assert_ne!(
+            rgb_bt709.rgba16[0..3],
+            rgb_bt2020.rgba16[0..3],
+            "container color matrix must drive VC-3 preview YUV->RGB conversion"
+        );
     }
 
     #[test]
