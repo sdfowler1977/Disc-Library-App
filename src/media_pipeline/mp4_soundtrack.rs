@@ -73,6 +73,7 @@ fn changed_table(
         &audio.spec,
         &[],
         audio.bitrate_bps,
+        None,
     ))?;
     write_stts_into(&mut table, &durations, count, 1)?;
     table.extend_from_slice(&write_stsc_single_chunk(count))?;
@@ -180,7 +181,12 @@ pub fn write(
     }
     let mut input = File::open(source).map_err(|e| e.to_string())?;
     let mut output = BufWriter::new(File::create_new(path).map_err(|e| e.to_string())?);
-    let header = build_ftyp(brand);
+    let video_fourcc = tracks
+        .iter()
+        .find(|track| track.is_video())
+        .and_then(|track| <[u8; 4]>::try_from(track.codec.as_bytes()).ok())
+        .unwrap_or(*b"avc1");
+    let header = build_ftyp(brand, &video_fourcc);
     output.write_all(&header).map_err(|e| e.to_string())?;
     output
         .write_all(b"\0\0\0\x01mdat\0\0\0\0\0\0\0\0")

@@ -43,12 +43,18 @@ fn check(schema: &V, value: &V, path: &str, root: &V) -> Result<(), String> {
                 }
                 "recording_recovery_prompt.action"
                 | "radio_recorder.action"
+                | "radio_song_history.action"
                 | "podcast_manager.action" => {
                     let op = path.split_once('.').map_or(path, |(op, _)| op);
                     return Err(format!("{op}: unknown action {value}"));
                 }
                 "radio_recorder.output_format" | "podcast_manager.output_format" => {
                     return Err(format!("Unsupported audio output format {value} ({path})"));
+                }
+                "conversion_profiles.export_format" => {
+                    return Err(format!(
+                        "Unknown marker export format {value}; use xml, json, csv or edl ({path})"
+                    ));
                 }
                 "dvd_remote.keymap" | "dvd_remote.window" => {
                     return Err(format!("Unknown {field} mode {value}"));
@@ -187,6 +193,16 @@ fn check(schema: &V, value: &V, path: &str, root: &V) -> Result<(), String> {
                         );
                     }
                     return Err(format!("Missing {key} ({path}.{key})"));
+                }
+            }
+            if path.starts_with("live_private_data_redaction.regions[") {
+                if let Some(end_ms) = fields.get("end_ms").and_then(V::as_u64) {
+                    let start_ms = fields.get("start_ms").and_then(V::as_u64).unwrap_or(0);
+                    if end_ms <= start_ms {
+                        return Err(format!(
+                            "Invalid end_ms: end_ms ({end_ms}) must be greater than start_ms ({start_ms}) ({path}.end_ms)"
+                        ));
+                    }
                 }
             }
         }

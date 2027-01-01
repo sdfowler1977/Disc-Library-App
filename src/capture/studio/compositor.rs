@@ -50,6 +50,12 @@ pub fn render_scene(scene: &Scene, pts_ms: u64, resolve: Resolver) -> R<Frame> {
     if scene.width == 0 || scene.height == 0 {
         return Err("Invalid compositor surface extent".into());
     }
+    let policy = crate::private_data_redaction::live()?;
+    let visible_layers = scene
+        .layers
+        .iter()
+        .filter(|layer| layer.visible && layer.opacity != 0.0)
+        .count();
     let needs_surface = scene
         .layers
         .iter()
@@ -73,6 +79,24 @@ pub fn render_scene(scene: &Scene, pts_ms: u64, resolve: Resolver) -> R<Frame> {
             if let Some(color) = &layer.color {
                 apply_color_correction(&mut frame, color);
             }
+            policy.layer(&mut frame, &layer.source.id)?;
+            // Inspect original text before downsampling, clipping, or multi-layer
+            // overlap can shrink or split it; an unclipped single non-downsampled
+            // layer is still scanned at full resolution on the composed canvas.
+            let downsampled =
+                layer.transform.width < frame.width || layer.transform.height < frame.height;
+            let clipped = layer.transform.x < 0
+                || layer.transform.y < 0
+                || i64::from(layer.transform.x) + i64::from(layer.transform.width)
+                    > i64::from(canvas.width)
+                || i64::from(layer.transform.y) + i64::from(layer.transform.height)
+                    > i64::from(canvas.height)
+                || (layer.fit == FitMode::Fill
+                    && u64::from(frame.width) * u64::from(layer.transform.height)
+                        != u64::from(frame.height) * u64::from(layer.transform.width));
+            if downsampled || clipped || visible_layers > 1 {
+                policy.source_text(&mut frame)?;
+            }
             frame = fit_frame(
                 &frame,
                 (layer.transform.width, layer.transform.height),
@@ -80,17 +104,20 @@ pub fn render_scene(scene: &Scene, pts_ms: u64, resolve: Resolver) -> R<Frame> {
             )?;
             blend_over(&mut canvas, &frame, layer.transform.x, layer.transform.y);
         }
+        policy.frame(&mut canvas)?;
         return Ok(canvas);
     }
 
     let work = Render::new(None);
     let (canvas, _) = live_surface(&work, scene, false, |spec| {
-        let Some(frame) = resolve(spec)? else {
+        let Some(mut frame) = resolve(spec)? else {
             return Ok(None);
         };
         if frame.width == 0 || frame.height == 0 {
             return Ok(None);
         }
+        policy.layer(&mut frame, &spec.id)?;
+        policy.source_text(&mut frame)?;
         let mut image = Surface::new(&work, frame.width, frame.height, [0.; 4])?;
         if frame.bgra.len() != image.pixels.len() * 4 {
             return Err("Live source pixel count mismatch".into());
@@ -102,7 +129,9 @@ pub fn render_scene(scene: &Scene, pts_ms: u64, resolve: Resolver) -> R<Frame> {
         Ok(Some(image))
     })?;
     let bgra = canvas.bytes(&work, true)?;
-    Frame::from_bgra(scene.width, scene.height, pts_ms, bgra)
+    let mut output = Frame::from_bgra(scene.width, scene.height, pts_ms, bgra)?;
+    policy.frame(&mut output)?;
+    Ok(output)
 }
 
 fn live_surface(

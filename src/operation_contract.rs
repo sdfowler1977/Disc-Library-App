@@ -13,6 +13,16 @@ fn record(properties: Value) -> Value {
 }
 
 #[inline(never)]
+fn properties_subtitle_search(_name: &str, props: &mut Value) {
+    for key in ["source", "service", "title", "language", "match_id", "output"] {
+        props[key]["minLength"] = json!(1);
+    }
+    // Positive timeout (>= 1 ms) and u32 wire width for Request::year (0..=u32::MAX).
+    props["timeout_ms"]["minimum"] = json!(1);
+    props["year"]["maximum"] = json!(u32::MAX);
+}
+
+#[inline(never)]
 fn properties_library_playlists(_name: &str, props: &mut Value) {
     props["items"] = json!({"type":"array","items":{"oneOf":[
         {"type":"string","minLength":1},
@@ -31,24 +41,129 @@ fn properties_silence_splitting(_name: &str, props: &mut Value) {
 }
 
 #[inline(never)]
+fn properties_keyframe_restoration(_name: &str, props: &mut Value) {
+    let uint = json!({"type":"integer","minimum":0});
+    let fraction = json!({"type":"number","minimum":0,"maximum":1});
+    let offset = json!({"type":"number","minimum":-1,"maximum":1});
+    let gain = json!({"type":"number","minimum":0});
+    let positive = json!({"type":"integer","minimum":1});
+    for key in ["source", "output"] {
+        props[key]["minLength"] = json!(1);
+    }
+    for key in [
+        "denoise",
+        "correction_strength",
+        "decay",
+        "color_tolerance",
+        "scene_cut_threshold",
+    ] {
+        props[key] = fraction.clone();
+    }
+    for key in ["sharpen", "contrast", "consistency"] {
+        props[key] = gain.clone();
+    }
+    for key in ["search_radius", "window_radius"] {
+        props[key] = positive.clone();
+    }
+    props["read_cache_frames"] = json!({"type":"integer","minimum":2});
+    props["accelerator"] = json!({"type":"string","enum":["auto","gpu","npu","cpu"]});
+    props["brightness"] = offset.clone();
+    let mut keyframe = record(json!({
+        "frame":uint, "strength":fraction, "denoise":fraction,
+        "brightness":offset, "contrast":gain, "sharpen":gain,
+        "red":offset, "green":offset, "blue":offset,
+        "x":uint, "y":uint, "width":positive, "height":positive
+    }));
+    keyframe["required"] = json!(["frame"]);
+    props["keyframes"] = json!({"type":"array","items":{"anyOf":[uint,keyframe]}});
+    let mut cut = record(json!({"frame":positive}));
+    cut["required"] = json!(["frame"]);
+    props["cuts"] = json!({"type":"array","items":{"anyOf":[positive,cut]}});
+}
+
+#[inline(never)]
+fn properties_teleprompter_overlay(_name: &str, props: &mut Value) {
+    // 32-bit unsigned field representation (`0..=u32::MAX` = 4,294,967,295),
+    // matching Rust `u32` and ISO/IEC 14496-12 32-bit unsigned box fields.
+    for key in [
+        "margin_left",
+        "margin_right",
+        "margin_top",
+        "margin_bottom",
+        "fps",
+        "workers",
+    ] {
+        props[key] = json!({"type":"integer","minimum":0,"maximum":u32::MAX});
+    }
+    props["workers"]["description"] = json!("Worker count. Zero selects automatic scheduling.");
+    props["codec"]["description"] =
+        json!("Output video codec. Soundtracks keep their original encoding.");
+    props["container"]["description"] = json!("Output container, independent of the filename.");
+    // ITU-T H.264 §7.4.2.2 / ITU-T H.265 §7.4.3.3.1: 8-bit luma QP range `0..=51`.
+    props["quality"] = json!({"type":"integer","minimum":0,"maximum":51});
+    // Strictly positive millisecond duration (`>= 1`).
+    props["duration_ms"] = json!({"type":"integer","minimum":1});
+    // Positive 32-bit unsigned field representation (`1..=u32::MAX`).
+    for key in ["fps_den", "bitrate_kbps", "width", "height", "font_size"] {
+        props[key] = json!({"type":"integer","minimum":1,"maximum":u32::MAX});
+    }
+    props["fps"]["description"] =
+        json!("Rate numerator. Zero keeps source timing or uses 30 fps for live display.");
+    props["fps_den"]["description"] = json!("Rate denominator, for example 1001 with fps 30000.");
+    props["session"]["description"] = json!("Named live overlay. Start and status publish the current transparent frame. Render and preview can use the session script and clock.");
+}
+
+#[inline(never)]
 fn properties_combing_detection(_name: &str, props: &mut Value) {
-            for key in ["source", "report", "output"] {
-                props[key] = json!({"type":"string","minLength":1});
-            }
-            for key in ["sensitivity", "motion_threshold"] {
-                props[key] = json!({"type":"number","minimum":0,"maximum":1});
-            }
-            for key in ["min_pixels", "outline_width"] {
-                props[key] = json!({"type":"integer","minimum":1});
-            }
+    for key in ["source", "report", "output"] {
+        props[key] = json!({"type":"string","minLength":1});
+    }
+    for key in ["sensitivity", "motion_threshold"] {
+        props[key] = json!({"type":"number","minimum":0,"maximum":1});
+    }
+    for key in ["min_pixels", "outline_width"] {
+        props[key] = json!({"type":"integer","minimum":1});
+    }
+}
+
+#[inline(never)]
+fn properties_live_private_data_redaction(_name: &str, props: &mut Value) {
+    // Match docs/private-data-redaction.md: x/y >= 0, width/height >= 1,
+    // optional start_ms >= 0 and end_ms >= 1 with end_ms > start_ms,
+    // tolerance >= 0 with no maximum, contrast >= 1 with no maximum,
+    // strength >= 2, min_height >= 1, and bitrate_kbps <= u32::MAX.
+    let uint = json!({"type":"integer","minimum":0});
+    props["protected_windows"] = json!({"anyOf":[
+        {"type":"string","description":"Comma-separated window or studio source IDs"},
+        {"type":"array","items":{"anyOf":[{"type":"integer","minimum":1},{"type":"string","minLength":1}]}}
+    ]});
+    props["regions"] = json!({"type":"array","items":{
+        "type":"object",
+        "description":"Protected rectangle; when end_ms is supplied it must be greater than start_ms (default 0)",
+        "additionalProperties":false,
+        "required":["x","y","width","height"],
+        "properties":{
+            "x":uint,
+            "y":uint,
+            "width":{"type":"integer","minimum":1},
+            "height":{"type":"integer","minimum":1},
+            "start_ms":uint,
+            "end_ms":{"type":"integer","minimum":1,"description":"Exclusive end time in milliseconds; must be greater than start_ms (default 0)"}
+        }
+    }});
+    props["tolerance"] = json!({"type":"number","minimum":0});
+    props["contrast"] = json!({"type":"integer","minimum":1});
+    props["strength"]["minimum"] = json!(2);
+    props["min_height"]["minimum"] = json!(1);
+    // The codec input is u32; the documented maximum is exactly 4_294_967_295.
+    props["bitrate_kbps"]["maximum"] = json!(u32::MAX);
 }
 
 #[inline(never)]
 fn properties_watch_state(_name: &str, props: &mut Value) {
-
-            props["threshold_percent"] = json!({"type":"number","minimum":0,"maximum":100});
-            props["title"] = json!({"type":"integer","minimum":1,"maximum":u32::MAX});
-            props["source"]["minLength"] = json!(1);
+    props["threshold_percent"] = json!({"type":"number","minimum":0,"maximum":100});
+    props["title"] = json!({"type":"integer","minimum":1,"maximum":u32::MAX});
+    props["source"]["minLength"] = json!(1);
 }
 
 #[inline(never)]
@@ -103,169 +218,172 @@ fn properties_lip_sync_correction(_name: &str, props: &mut Value) {
 
 #[inline(never)]
 fn properties_target_quality_encoding(_name: &str, props: &mut Value) {
-            props["target_quality"] = json!({"type":"number","minimum":0,"maximum":100});
-            for (key, min, max) in [
-                ("min_qp", 0, 51), ("max_qp", 0, 51), ("qp_step", 1, 51),
-                ("keyframe_interval", 1, u32::MAX), ("audio_kbps", 1, u32::MAX),
-                ("histogram_bins", 4, 256), ("block_delta", 0, 255),
-                ("block_change_percent", 0, 100), ("hard_cut_percent", 0, 100),
-            ] {
-                props[key] = json!({"type":"integer", "minimum":min, "maximum":max});
-            }
-            props["block_size"]["minimum"] = json!(2);
-            props["adaptive_window"]["minimum"] = json!(4);
-
+    props["target_quality"] = json!({"type":"number","minimum":0,"maximum":100});
+    for (key, min, max) in [
+        ("min_qp", 0, 51),
+        ("max_qp", 0, 51),
+        ("qp_step", 1, 51),
+        ("keyframe_interval", 1, u32::MAX),
+        ("audio_kbps", 1, u32::MAX),
+        ("histogram_bins", 4, 256),
+        ("block_delta", 0, 255),
+        ("block_change_percent", 0, 100),
+        ("hard_cut_percent", 0, 100),
+    ] {
+        props[key] = json!({"type":"integer", "minimum":min, "maximum":max});
+    }
+    props["block_size"]["minimum"] = json!(2);
+    props["adaptive_window"]["minimum"] = json!(4);
 }
 
 #[inline(never)]
 fn properties_generation_loss_detection(_name: &str, props: &mut Value) {
-            for key in ["sensitivity", "cut_threshold"] {
-                props[key] = json!({"type":"number","minimum":0,"maximum":100});
-            }
-            props["source"]["minLength"] = json!(1);
-            props["output"]["minLength"] = json!(1);
-            props["output"]["description"] = json!("Optional JSON report path");
-            props["min_repetitions"]["minimum"] = json!(3);
+    for key in ["sensitivity", "cut_threshold"] {
+        props[key] = json!({"type":"number","minimum":0,"maximum":100});
+    }
+    props["source"]["minLength"] = json!(1);
+    props["output"]["minLength"] = json!(1);
+    props["output"]["description"] = json!("Optional JSON report path");
+    props["min_repetitions"]["minimum"] = json!(3);
+}
+
+#[inline(never)]
+fn properties_save_locations(_name: &str, props: &mut Value) {
+            props["action"] = json!({"type":"string","enum":["status","configure","preview"]});
+            props["action"]["description"] = json!("Report the configured locations, change them, or preview a destination");
+            // An empty location clears the setting and keeps the existing
+            // output location as the default, so empty text is valid here.
+            props["audio_dir"] = json!({"type":"string","minLength":0,"description":"Separate save location for audio-only conversion outputs (empty uses the existing output location)"});
+            props["video_dir"] = json!({"type":"string","minLength":0,"description":"Separate save location for video conversion outputs (empty uses the existing output location)"});
+            props["name"] = json!({"type":"string","minLength":1,"description":"Output file name to preview, with or without an extension"});
+            props["format"] = json!({"type":"string","minLength":1,"description":"Target format that fixes the output extension, for example flac or mp4"});
+            props["kind"] = json!({"type":"string","enum":["audio","video"],"description":"Declared output kind, checked against the classified kind"});
+            props["output"] = json!({"type":"string","minLength":1,"description":"Explicit per-job output override that wins over both locations"});
+            props["output_dir"] = json!({"type":"string","minLength":0,"description":"Existing output location the flow would use when no location is configured"});
 }
 
 #[inline(never)]
 fn properties_webp_sequence(_name: &str, props: &mut Value) {
-
-            props["prefix"]["description"] = json!("Filename prefix without a path, drive or stream");
-            props["quality"] = json!({"type":"integer","minimum":0,"maximum":100});
-            for key in ["frame_start", "frame_count", "start_number", "digits"] {
-                let min = u32::from(matches!(key, "start_number" | "digits"));
-                props[key] = json!({"type":"integer","minimum":min,"maximum":u32::MAX});
-            }
-
+    props["prefix"]["description"] = json!("Filename prefix without a path, drive or stream");
+    props["quality"] = json!({"type":"integer","minimum":0,"maximum":100});
+    for key in ["frame_start", "frame_count", "start_number", "digits"] {
+        let min = u32::from(matches!(key, "start_number" | "digits"));
+        props[key] = json!({"type":"integer","minimum":min,"maximum":u32::MAX});
+    }
 }
 
 #[inline(never)]
 fn properties_pcx_sequence(_name: &str, props: &mut Value) {
-
-            props["action"]["enum"] = json!(["export", "import"]);
-            props["pixel_format"]["enum"] = json!(["palette8", "rgb24", "rgba32"]);
-            props["compression"]["enum"] = json!(["rle", "none"]);
-            props["alpha"]["enum"] = json!(["keep", "discard"]);
-            props["prefix"]["description"] = json!("Filename prefix without a path, drive or stream");
-            for key in ["frame_start", "frame_count", "start_number", "digits"] {
-                let min = u32::from(matches!(key, "start_number" | "digits"));
-                let max = if key == "digits" { 250u32 } else { u32::MAX };
-                props[key] = json!({"type":"integer","minimum":min,"maximum":max});
-            }
-            props["overwrite"] = json!({"type":"boolean"});
-
+    props["action"]["enum"] = json!(["export", "import"]);
+    props["pixel_format"]["enum"] = json!(["palette8", "rgb24", "rgba32"]);
+    props["compression"]["enum"] = json!(["rle", "none"]);
+    props["alpha"]["enum"] = json!(["keep", "discard"]);
+    props["prefix"]["description"] = json!("Filename prefix without a path, drive or stream");
+    for key in ["frame_start", "frame_count", "start_number", "digits"] {
+        let min = u32::from(matches!(key, "start_number" | "digits"));
+        let max = if key == "digits" { 250u32 } else { u32::MAX };
+        props[key] = json!({"type":"integer","minimum":min,"maximum":max});
+    }
+    props["overwrite"] = json!({"type":"boolean"});
+    props["manifest_write_buffer_bytes"] = json!({"type":"integer","minimum":0});
 }
 
 #[inline(never)]
 fn properties_jpeg_sequence(_name: &str, props: &mut Value) {
-
-            props["prefix"]["description"] = json!("Filename prefix without a path, drive or stream");
-            props["quality"] = json!({"type":"integer","minimum":1,"maximum":100});
-            props["restart_interval"] = json!({"type":"integer","minimum":0,"maximum":u16::MAX});
-            for key in ["frame_start", "frame_count", "start_number", "digits"] {
-                let min = u32::from(matches!(key, "start_number" | "digits"));
-                props[key] = json!({"type":"integer","minimum":min,"maximum":u32::MAX});
-            }
-
+    props["prefix"]["description"] = json!("Filename prefix without a path, drive or stream");
+    props["quality"] = json!({"type":"integer","minimum":1,"maximum":100});
+    props["restart_interval"] = json!({"type":"integer","minimum":0,"maximum":u16::MAX});
+    for key in ["frame_start", "frame_count", "start_number", "digits"] {
+        let min = u32::from(matches!(key, "start_number" | "digits"));
+        props[key] = json!({"type":"integer","minimum":min,"maximum":u32::MAX});
+    }
 }
 
 #[inline(never)]
 fn properties_vhs_restore(_name: &str, props: &mut Value) {
-
-            props["field_order"]["enum"] = json!([
-                "auto",
-                "frames",
-                "top_field_first",
-                "bottom_field_first",
-                "unknown",
-                "progressive",
-                "psf",
-                "top",
-                "tff",
-                "top-first",
-                "top field first",
-                "bottom",
-                "bff",
-                "bottom-first",
-                "bottom field first"
-            ]);
-            props["deinterlace"]["enum"] = json!([
-                "none", "bob", "blend", "adaptive", "field", "weave", "merge", "auto", "off"
-            ]);
-
+    props["field_order"]["enum"] = json!([
+        "auto",
+        "frames",
+        "top_field_first",
+        "bottom_field_first",
+        "unknown",
+        "progressive",
+        "psf",
+        "top",
+        "tff",
+        "top-first",
+        "top field first",
+        "bottom",
+        "bff",
+        "bottom-first",
+        "bottom field first"
+    ]);
+    props["deinterlace"]["enum"] =
+        json!(["none", "bob", "blend", "adaptive", "field", "weave", "merge", "auto", "off"]);
 }
 
 #[inline(never)]
 fn properties_audio_track_splitter(_name: &str, props: &mut Value) {
-
-            props["input"] = json!({"type":"string","minLength":1});
-
+    props["input"] = json!({"type":"string","minLength":1});
 }
 
 #[inline(never)]
 fn properties_web_page(_name: &str, props: &mut Value) {
-
-            props["schema"] = json!({"type":"string","minLength":1});
-            props["accepted_schemas"] = json!({"type":"array","items":{"type":"string","minLength":1}});
-            props["required_capabilities"] = json!({"type":"array","items":{"type":"string","minLength":1}});
-            props["source_descriptor"] = json!({"anyOf":[{"type":"string","minLength":1},{"type":"object","additionalProperties":true}]});
-
+    props["schema"] = json!({"type":"string","minLength":1});
+    props["accepted_schemas"] = json!({"type":"array","items":{"type":"string","minLength":1}});
+    props["required_capabilities"] =
+        json!({"type":"array","items":{"type":"string","minLength":1}});
+    props["source_descriptor"] = json!({"anyOf":[{"type":"string","minLength":1},{"type":"object","additionalProperties":true}]});
 }
 
 #[inline(never)]
 fn properties_capture_studio_widgets(_name: &str, props: &mut Value) {
-capture::properties(props);
+    capture::properties(props);
 }
 
 #[inline(never)]
 fn properties_hotkey_macros(_name: &str, props: &mut Value) {
-shortcuts::properties(props);
+    shortcuts::properties(props);
 }
 
 #[inline(never)]
 fn properties_video_filters(name: &str, props: &mut Value) {
-
-            picture::properties(name, props);
-            if name == "interchange_atoms" {
-                for key in ["crop_x", "crop_y", "crop_width", "crop_height"] {
-                    props[key] = json!({"type":"integer"});
-                }
-            }
-
+    picture::properties(name, props);
+    if name == "interchange_atoms" {
+        for key in ["crop_x", "crop_y", "crop_width", "crop_height"] {
+            props[key] = json!({"type":"integer"});
+        }
+    }
 }
 
 #[inline(never)]
 fn properties_capture_playbooks(_name: &str, props: &mut Value) {
-
-            let mut limits = record(json!({}));
-            for key in [
-                "playbook_bytes",
-                "playbook_lines",
-                "line_len",
-                "variables",
-                "name_len",
-                "value_len",
-                "triggers",
-                "actions",
-                "expression_len",
-                "ast_depth",
-                "eval_steps",
-                "string_len",
-            ] {
-                limits["properties"][key] = json!({"type":["integer","null"],"minimum":0});
-            }
-            props["limits"] = limits;
-
+    let mut limits = record(json!({}));
+    for key in [
+        "playbook_bytes",
+        "playbook_lines",
+        "line_len",
+        "variables",
+        "name_len",
+        "value_len",
+        "triggers",
+        "actions",
+        "expression_len",
+        "ast_depth",
+        "eval_steps",
+        "string_len",
+    ] {
+        limits["properties"][key] = json!({"type":["integer","null"],"minimum":0});
+    }
+    props["limits"] = limits;
 }
 
 #[inline(never)]
 fn properties_timeline_edl(_name: &str, props: &mut Value) {
     let text = json!({"type":"string"});
 
-            props["sources"] = json!({"type":["object","array"],"additionalProperties":text,
+    props["sources"] = json!({"type":["object","array"],"additionalProperties":text,
                 "items":record(json!({"reel":text,"path":text}))});
-
 }
 
 #[inline(never)]
@@ -273,132 +391,126 @@ fn properties_nested_sequences(_name: &str, props: &mut Value) {
     let uint = json!({"type":"integer","minimum":0});
     let text = json!({"type":"string"});
 
-            let cut = json!({"type":"string","format":"multiline"});
-            props["sources"] = json!({"type":["object","array"],"additionalProperties":text.clone(),
+    let cut = json!({"type":"string","format":"multiline"});
+    props["sources"] = json!({"type":["object","array"],"additionalProperties":text.clone(),
                 "items":record(json!({"reel":text.clone(),"path":text.clone()}))});
-            props["sequences"] = json!({"type":"object","additionalProperties":cut.clone()});
-            props["changes"] = json!({"type":"object","additionalProperties":cut});
-            props["placements"]["items"] = record(json!({
+    props["sequences"] = json!({"type":"object","additionalProperties":cut.clone()});
+    props["changes"] = json!({"type":"object","additionalProperties":cut});
+    props["placements"]["items"] = record(json!({
                 "parent":text.clone(),"sequence":text.clone(),"track":uint,
                 "at":{"type":"number"},"source_in":{"type":"number"},"source_out":{"type":"number"},
                 "transition":{"type":"string","enum":["C","D"]}}));
-
 }
 
 #[inline(never)]
 fn properties_qoi_sequence(_name: &str, props: &mut Value) {
     let text = json!({"type":"string"});
 
-            props["sources"] = json!({"type":["object","array"],"additionalProperties":text,
+    props["sources"] = json!({"type":["object","array"],"additionalProperties":text,
                 "items":record(json!({"reel":text,"path":text}))});
-
 }
 
 #[inline(never)]
 fn properties_bmp_sequence(_name: &str, props: &mut Value) {
     let text = json!({"type":"string"});
 
-            props["bit_depth"] = json!({"type":"integer","enum":[24,32]});
-            props["sources"] = json!({"type":"object","additionalProperties":text});
-            props["timeline_text"] = json!({"type":"string","format":"multiline"});
-
+    props["bit_depth"] = json!({"type":"integer","enum":[24,32]});
+    props["sources"] = json!({"type":"object","additionalProperties":text});
+    props["timeline_text"] = json!({"type":"string","format":"multiline"});
 }
 
 #[inline(never)]
 fn properties_jpeg_xl_sequence_export(_name: &str, props: &mut Value) {
-
-            // A panel choice control answers with text and the command line
-            // and RPC answer with a number, so both spellings are accepted.
-            // Zero follows the source depth.
-            props["name"]["description"] =
-                json!("Filename pattern inside the output directory without path separators or traversal");
-            props["bit_depth"] = json!({
-                "type": ["integer", "string"],
-                "enum": [0, 8, 10, 12, 16, "0", "8", "10", "12", "16"]
-            });
-            props["color_profile"] = json!({
-                "type": "string",
-                "enum": [
-                    "auto",
-                    "srgb",
-                    "bt709",
-                    "display_p3",
-                    "p3_pq",
-                    "bt2020_sdr",
-                    "bt2020_pq",
-                    "bt2020_hlg",
-                    "linear_srgb",
-                    "linear_bt2020"
-                ]
-            });
-            props["icc_profile"] = json!({
-                "type": "string",
-                "description": "Optional path to an ICC profile file (.icc/.icm) to embed into each exported JPEG XL frame"
-            });
-            props["intensity_target"] = json!({
-                "type": "number",
-                "minimum": 0,
-                "maximum": 65504,
-                "description": "Target peak luminance in nits (0 = automatic for the active transfer function)"
-            });
-            props["encoding_mode"] = json!({
-                "type": "string",
-                "enum": ["auto", "modular", "vardct"],
-                "description": "JPEG XL coding mode (auto selects modular for lossless and vardct for lossy quality)"
-            });
-            props["progressive"] = json!({
-                "type": "boolean",
-                "description": "Enable progressive coding (multi-pass spectral in VarDCT, Haar Squeeze pyramid in Modular)"
-            });
-            props["passes"] = json!({
-                "type": "integer",
-                "minimum": 0,
-                "maximum": 11,
-                "description": "Progressive pass count (0 = automatic, 1..=11 per ISO/IEC 18181-1)"
-            });
-            props["max_icc_profile_bytes"] = json!({
-                "type": "integer",
-                "minimum": 0,
-                "description": "Maximum ICC profile size in bytes (default 67108864; 0 = uncapped; automatically uncapped in YOLO mode)"
-            });
-            props["memory_budget_bytes"] = json!({
-                "type": "integer",
-                "minimum": 0,
-                "description": "Optional resident memory budget override in bytes (0 = follow active Standard/Performance/YOLO budget policy)"
-            });
-            props["accelerator"] = json!({
-                "type": "string",
-                "enum": ["auto", "gpu", "simd", "cpu"],
-                "description": "Hardware acceleration policy (auto probes GPU -> CPU SIMD -> multicore scalar CPU fallback)"
-            });
-            props["workers"] = json!({"type":"integer","minimum":0});
-            props["read_cache_frames"] = json!({
-                "type": "integer",
-                "minimum": 0,
-                "description": "Decoded frame cache capacity per video reader (0 = automatic for active Standard/Performance/YOLO resource mode; positive values floor at 2 slots)"
-            });
-            props["overwrite"] = json!({
-                "type": "boolean",
-                "description": "Allow replacing existing output files (defaults to false; refuses collisions before writing)"
-            });
-            props["yolo"] = json!({"type":"boolean"});
-
+    // A panel choice control answers with text and the command line
+    // and RPC answer with a number, so both spellings are accepted.
+    // Zero follows the source depth.
+    props["name"]["description"] =
+        json!("Filename pattern inside the output directory without path separators or traversal");
+    props["bit_depth"] = json!({
+        "type": ["integer", "string"],
+        "enum": [0, 8, 10, 12, 16, "0", "8", "10", "12", "16"]
+    });
+    props["color_profile"] = json!({
+        "type": "string",
+        "enum": [
+            "auto",
+            "srgb",
+            "bt709",
+            "display_p3",
+            "p3_pq",
+            "bt2020_sdr",
+            "bt2020_pq",
+            "bt2020_hlg",
+            "linear_srgb",
+            "linear_bt2020"
+        ]
+    });
+    props["icc_profile"] = json!({
+        "type": "string",
+        "description": "Optional path to an ICC profile file (.icc/.icm) to embed into each exported JPEG XL frame"
+    });
+    props["intensity_target"] = json!({
+        "type": "number",
+        "minimum": 0,
+        "maximum": 65504,
+        "description": "Target peak luminance in nits (0 = automatic for the active transfer function)"
+    });
+    props["encoding_mode"] = json!({
+        "type": "string",
+        "enum": ["auto", "modular", "vardct"],
+        "description": "JPEG XL coding mode (auto selects modular for lossless and vardct for lossy quality)"
+    });
+    props["progressive"] = json!({
+        "type": "boolean",
+        "description": "Enable progressive coding (multi-pass spectral in VarDCT, Haar Squeeze pyramid in Modular)"
+    });
+    props["passes"] = json!({
+        "type": "integer",
+        "minimum": 0,
+        "maximum": 11,
+        "description": "Progressive pass count (0 = automatic, 1..=11 per ISO/IEC 18181-1)"
+    });
+    props["max_icc_profile_bytes"] = json!({
+        "type": "integer",
+        "minimum": 0,
+        "description": "Maximum ICC profile size in bytes (default 67108864; 0 = uncapped; automatically uncapped in YOLO mode)"
+    });
+    props["memory_budget_bytes"] = json!({
+        "type": "integer",
+        "minimum": 0,
+        "description": "Optional resident memory budget override in bytes (0 = follow active Standard/Performance/YOLO budget policy)"
+    });
+    props["accelerator"] = json!({
+        "type": "string",
+        "enum": ["auto", "gpu", "simd", "cpu"],
+        "description": "Hardware acceleration policy (auto probes GPU -> CPU SIMD -> multicore scalar CPU fallback)"
+    });
+    props["workers"] = json!({"type":"integer","minimum":0});
+    props["read_cache_frames"] = json!({
+        "type": "integer",
+        "minimum": 0,
+        "description": "Decoded frame cache capacity per video reader (0 = automatic for active Standard/Performance/YOLO resource mode; positive values floor at 2 slots)"
+    });
+    props["overwrite"] = json!({
+        "type": "boolean",
+        "description": "Allow replacing existing output files (defaults to false; refuses collisions before writing)"
+    });
+    props["yolo"] = json!({"type":"boolean"});
 }
 
 #[inline(never)]
 fn properties_halftone_print(_name: &str, props: &mut Value) {
-
-            props["cell_size"] = json!({"type":"integer","minimum":1});
-            props["angle"] = json!({"type":"number","minimum":0,"maximum":180});
-            props["angle_step"] = json!({"type":"number","minimum":-180,"maximum":180});
-            props["dither_strength"] = json!({"type":"number","minimum":0,"maximum":1});
-            props["intensity"] = json!({"type":"number","minimum":0,"maximum":4});
-            props["black_generation"] = json!({"type":"number","minimum":0,"maximum":1});
-            props["workers"] = json!({"type":"integer","minimum":0});
-            props["bitrate_kbps"] = json!({"type":"integer","minimum":0,"maximum":u32::MAX});
-            for key in ["ink", "paper"] {
-                props[key] = json!({"type":"string","minLength":0,"maxLength":7});
-            }
+    props["cell_size"] = json!({"type":"integer","minimum":1});
+    props["angle"] = json!({"type":"number","minimum":0,"maximum":180});
+    props["angle_step"] = json!({"type":"number","minimum":-180,"maximum":180});
+    props["dither_strength"] = json!({"type":"number","minimum":0,"maximum":1});
+    props["intensity"] = json!({"type":"number","minimum":0,"maximum":4});
+    props["black_generation"] = json!({"type":"number","minimum":0,"maximum":1});
+    props["workers"] = json!({"type":"integer","minimum":0});
+    props["bitrate_kbps"] = json!({"type":"integer","minimum":0,"maximum":u32::MAX});
+    for key in ["ink", "paper"] {
+        props[key] = json!({"type":"string","minLength":0,"maxLength":7});
+    }
 }
 
 #[inline(never)]
@@ -574,7 +686,8 @@ fn properties_kaleidoscope(_name: &str, props: &mut Value) {
     props["source_rotation"] = json!({"type":"number"});
     props["zoom"] = json!({"type":"number","exclusiveMinimum":0});
     props["blend"] = json!({"type":"number","minimum":0,"maximum":1});
-    props["edge_mode"] = json!({"type":"string","enum":["mirror","clamp","wrap","transparent","color"]});
+    props["edge_mode"] =
+        json!({"type":"string","enum":["mirror","clamp","wrap","transparent","color"]});
     props["edge_color"] = json!({"type":"string","minLength":0,"maxLength":7});
     props["sampling"] = json!({"type":"string","enum":["bicubic","bilinear","lanczos"]});
     props["keyframes"] = json!({
@@ -595,124 +708,127 @@ fn properties_kaleidoscope(_name: &str, props: &mut Value) {
 
 #[inline(never)]
 fn properties_tilt_shift(_name: &str, props: &mut Value) {
-            props["position"] = json!({"type":"number"});
-            props["angle"] = json!({"type":"number"});
-            props["focus_width"] = json!({"type":"number","minimum":0});
-            props["transition_width"] = json!({"type":"number","minimum":0});
-            props["max_blur"] = json!({"type":"number","minimum":0});
-            props["saturation"] = json!({"type":"number","minimum":0});
-            props["contrast"] = json!({"type":"number","minimum":0});
-            props["preview_focus"] = json!({"type":"boolean"});
-            props["preview_frame"] = json!({"type":"integer","minimum":0});
-            props["workers"] = json!({"type":"integer","minimum":0});
-            props["bitrate_kbps"] = json!({"type":"integer","minimum":0,"maximum":u32::MAX});
-            props["keyframes"] = json!({
-                "type": "array",
-                "items": record(json!({
-                    "time_seconds": {"type": "number", "minimum": 0},
-                    "frame": {"type": "integer", "minimum": 0},
-                    "position": {"type": "number"},
-                    "angle": {"type": "number"},
-                    "focus_width": {"type": "number", "minimum": 0},
-                    "transition_width": {"type": "number", "minimum": 0},
-                    "max_blur": {"type": "number", "minimum": 0},
-                    "saturation": {"type": "number", "minimum": 0},
-                    "contrast": {"type": "number", "minimum": 0},
-                    "easing": {"type": "string", "enum": ["linear", "hold", "ease_in", "ease_out", "ease_in_out"]}
-                }))
-            });
-
+    props["position"] = json!({"type":"number"});
+    props["angle"] = json!({"type":"number"});
+    props["focus_width"] = json!({"type":"number","minimum":0});
+    props["transition_width"] = json!({"type":"number","minimum":0});
+    props["max_blur"] = json!({"type":"number","minimum":0});
+    props["saturation"] = json!({"type":"number","minimum":0});
+    props["contrast"] = json!({"type":"number","minimum":0});
+    props["preview_focus"] = json!({"type":"boolean"});
+    props["preview_frame"] = json!({"type":"integer","minimum":0});
+    props["workers"] = json!({"type":"integer","minimum":0});
+    props["bitrate_kbps"] = json!({"type":"integer","minimum":0,"maximum":u32::MAX});
+    props["keyframes"] = json!({
+        "type": "array",
+        "items": record(json!({
+            "time_seconds": {"type": "number", "minimum": 0},
+            "frame": {"type": "integer", "minimum": 0},
+            "position": {"type": "number"},
+            "angle": {"type": "number"},
+            "focus_width": {"type": "number", "minimum": 0},
+            "transition_width": {"type": "number", "minimum": 0},
+            "max_blur": {"type": "number", "minimum": 0},
+            "saturation": {"type": "number", "minimum": 0},
+            "contrast": {"type": "number", "minimum": 0},
+            "easing": {"type": "string", "enum": ["linear", "hold", "ease_in", "ease_out", "ease_in_out"]}
+        }))
+    });
 }
 
 #[inline(never)]
 fn properties_motion_blur(_name: &str, props: &mut Value) {
-            props["strength"] = json!({"type":"number","minimum":0});
-            props["angle"] = json!({"type":"number"});
-            props["center_x"] = json!({"type":"number"});
-            props["center_y"] = json!({"type":"number"});
-            props["samples"] = json!({"type":"integer","minimum":0});
-            props["shutter_angle"] = json!({"type":"number","minimum":0});
-            props["blend"] = json!({"type":"number","minimum":0,"maximum":1});
-            props["temporal_frames"] = json!({"type":"integer","minimum":1});
-            props["temporal_decay"] = json!({"type":"number","minimum":0,"maximum":1});
-            props["workers"] = json!({"type":"integer","minimum":0});
-            props["max_cached_frames"] = json!({"type":"integer","minimum":0});
-            props["bitrate_kbps"] = json!({"type":"integer","minimum":1,"maximum":u32::MAX});
-            props["keyframes"]["items"] = json!({
-                "type": "object",
-                "required": ["frame"],
-                "additionalProperties": false,
-                "properties": {
-                    "frame": {"type": "integer", "minimum": 0},
-                    "strength": {"type": "number", "minimum": 0},
-                    "angle": {"type": "number"},
-                    "center_x": {"type": "number"},
-                    "center_y": {"type": "number"}
-                }
-            });
+    props["strength"] = json!({"type":"number","minimum":0});
+    props["angle"] = json!({"type":"number"});
+    props["center_x"] = json!({"type":"number"});
+    props["center_y"] = json!({"type":"number"});
+    props["samples"] = json!({"type":"integer","minimum":0});
+    props["shutter_angle"] = json!({"type":"number","minimum":0});
+    props["blend"] = json!({"type":"number","minimum":0,"maximum":1});
+    props["temporal_frames"] = json!({"type":"integer","minimum":1});
+    props["temporal_decay"] = json!({"type":"number","minimum":0,"maximum":1});
+    props["workers"] = json!({"type":"integer","minimum":0});
+    props["max_cached_frames"] = json!({"type":"integer","minimum":0});
+    props["bitrate_kbps"] = json!({"type":"integer","minimum":1,"maximum":u32::MAX});
+    props["keyframes"]["items"] = json!({
+        "type": "object",
+        "required": ["frame"],
+        "additionalProperties": false,
+        "properties": {
+            "frame": {"type": "integer", "minimum": 0},
+            "strength": {"type": "number", "minimum": 0},
+            "angle": {"type": "number"},
+            "center_x": {"type": "number"},
+            "center_y": {"type": "number"}
+        }
+    });
 }
 
 #[inline(never)]
 fn properties_bloom_effect(_name: &str, props: &mut Value) {
-            for key in ["source", "output"] {
-                props[key] = json!({"type":"string","minLength":1});
-            }
-            for (key, description) in [
-                ("threshold", "Linear highlight level relative to diffuse white"),
-                ("softness", "Half-width of the threshold knee in linear light"),
-                ("radius", "Width of the broadest halo in pixels"),
-                ("intensity", "Gain applied to the scattered light"),
-            ] {
-                props[key] = json!({"type":"number","minimum":0,"description":description});
-            }
-            props["tint"] = json!({"type":"string","description":"RGB multipliers in #RRGGBB notation"});
-            props["blend"] = json!({"type":"number","minimum":0,"maximum":1});
-            props["workers"] = json!({"type":"integer","minimum":0,"description":"Zero uses all available CPUs"});
+    for key in ["source", "output"] {
+        props[key] = json!({"type":"string","minLength":1});
+    }
+    for (key, description) in [
+        (
+            "threshold",
+            "Linear highlight level relative to diffuse white",
+        ),
+        (
+            "softness",
+            "Half-width of the threshold knee in linear light",
+        ),
+        ("radius", "Width of the broadest halo in pixels"),
+        ("intensity", "Gain applied to the scattered light"),
+    ] {
+        props[key] = json!({"type":"number","minimum":0,"description":description});
+    }
+    props["tint"] = json!({"type":"string","description":"RGB multipliers in #RRGGBB notation"});
+    props["blend"] = json!({"type":"number","minimum":0,"maximum":1});
+    props["workers"] =
+        json!({"type":"integer","minimum":0,"description":"Zero uses all available CPUs"});
 }
 
 fn properties_watercolor_effect(_name: &str, props: &mut Value) {
-
-            props["wash_strength"] = json!({"type":"number","minimum":0,"maximum":1});
-            props["edge_intensity"] = json!({"type":"number","minimum":0,"maximum":2});
-            props["palette_detail"] = json!({
-                "type":"integer",
-                "minimum":crate::watercolor_effect::MIN_PALETTE_DETAIL,
-                "maximum":crate::watercolor_effect::MAX_PALETTE_DETAIL
-            });
-            props["paper_texture"] = json!({"type":"number","minimum":0,"maximum":1});
-            props["blend"] = json!({"type":"number","minimum":0,"maximum":1});
-            props["temporal_smooth"] = json!({"type":"number","minimum":0,"maximum":1});
-            props["paper_color"] = json!({"type":"string","minLength":0,"maxLength":7});
-            props["workers"] = json!({"type":"integer","minimum":0});
-            props["bitrate_kbps"] = json!({"type":"integer","minimum":0,"maximum":u32::MAX});
-
+    props["wash_strength"] = json!({"type":"number","minimum":0,"maximum":1});
+    props["edge_intensity"] = json!({"type":"number","minimum":0,"maximum":2});
+    props["palette_detail"] = json!({
+        "type":"integer",
+        "minimum":crate::watercolor_effect::MIN_PALETTE_DETAIL,
+        "maximum":crate::watercolor_effect::MAX_PALETTE_DETAIL
+    });
+    props["paper_texture"] = json!({"type":"number","minimum":0,"maximum":1});
+    props["blend"] = json!({"type":"number","minimum":0,"maximum":1});
+    props["temporal_smooth"] = json!({"type":"number","minimum":0,"maximum":1});
+    props["paper_color"] = json!({"type":"string","minLength":0,"maxLength":7});
+    props["workers"] = json!({"type":"integer","minimum":0});
+    props["bitrate_kbps"] = json!({"type":"integer","minimum":0,"maximum":u32::MAX});
 }
 
 #[inline(never)]
 fn properties_psd_sequence(_name: &str, props: &mut Value) {
     let text = json!({"type":"string"});
 
-            props["bit_depth"] = json!({"type":"integer","enum":[1,8,16,32]});
-            props["color_mode"] = json!({
-                "type": "string",
-                "enum": [
-                    "bitmap",
-                    "grayscale",
-                    "indexed",
-                    "rgb",
-                    "cmyk",
-                    "multichannel",
-                    "duotone",
-                    "lab"
-                ]
-            });
-            props["sources"] = json!({"type":"object","additionalProperties":text});
-            props["timeline_text"] = json!({"type":"string","format":"multiline"});
-            props["codec"] = json!({"type":"string","enum":["lossless","h264"]});
-            props["bitrate_kbps"] = json!({"type":"integer","minimum":1});
-            props["read_cache_frames"] = json!({"type":"integer","minimum":0});
-            props["queue_depth"] = json!({"type":"integer","minimum":0});
-
+    props["bit_depth"] = json!({"type":"integer","enum":[1,8,16,32]});
+    props["color_mode"] = json!({
+        "type": "string",
+        "enum": [
+            "bitmap",
+            "grayscale",
+            "indexed",
+            "rgb",
+            "cmyk",
+            "multichannel",
+            "duotone",
+            "lab"
+        ]
+    });
+    props["sources"] = json!({"type":"object","additionalProperties":text});
+    props["timeline_text"] = json!({"type":"string","format":"multiline"});
+    props["codec"] = json!({"type":"string","enum":["lossless","h264"]});
+    props["bitrate_kbps"] = json!({"type":"integer","minimum":1});
+    props["read_cache_frames"] = json!({"type":"integer","minimum":0});
+    props["queue_depth"] = json!({"type":"integer","minimum":0});
 }
 
 #[inline(never)]
@@ -720,69 +836,65 @@ fn properties_dds_sequence(_name: &str, props: &mut Value) {
     let uint = json!({"type":"integer","minimum":0});
     let text = json!({"type":"string"});
 
-            props["compression"] = json!({
-                "type":"string",
-                "enum":[
-                    "uncompressed_rgba",
-                    "uncompressed_rgba16",
-                    "uncompressed_rgba16f",
-                    "bc1",
-                    "bc2",
-                    "bc3",
-                    "bc4",
-                    "bc5",
-                    "bc6",
-                    "bc7"
-                ]
-            });
-            props["header"] = json!({"type":"string","enum":["classic","dx10"]});
-            props["alpha"] = json!({"type":"string","enum":["source","opaque","premultiplied"]});
-            props["import_codec"] = json!({
-                "type":"string",
-                "enum":["auto","uncompressed_rgba","prores_4444","prores_4444_xq","h264"]
-            });
-            props["bitrate_kbps"] = uint.clone();
-            props["read_cache_frames"] = uint.clone();
-            props["memory_budget_mb"] = uint.clone();
-            props["folder"] = text.clone();
-
+    props["compression"] = json!({
+        "type":"string",
+        "enum":[
+            "uncompressed_rgba",
+            "uncompressed_rgba16",
+            "uncompressed_rgba16f",
+            "bc1",
+            "bc2",
+            "bc3",
+            "bc4",
+            "bc5",
+            "bc6",
+            "bc7"
+        ]
+    });
+    props["header"] = json!({"type":"string","enum":["classic","dx10"]});
+    props["alpha"] = json!({"type":"string","enum":["source","opaque","premultiplied"]});
+    props["import_codec"] = json!({
+        "type":"string",
+        "enum":["auto","uncompressed_rgba","prores_4444","prores_4444_xq","h264"]
+    });
+    props["bitrate_kbps"] = uint.clone();
+    props["read_cache_frames"] = uint.clone();
+    props["memory_budget_mb"] = uint.clone();
+    props["folder"] = text.clone();
 }
 
 #[inline(never)]
 fn properties_sgi_rgb_sequence(_name: &str, props: &mut Value) {
     let text = json!({"type":"string"});
 
-            props["bit_depth"] = json!({"type":"string","enum":["8","16"]});
-            props["channels"] = json!({"type":"string","enum":["1","2","3","4"]});
-            props["compression"] = json!({"type":"string","enum":["verbatim","rle"]});
-            props["resource_mode"] =
-                json!({"type":"string","enum":["auto","standard","performance","yolo"]});
-            props["memory_budget_bytes"] = json!({"type":"integer","minimum":0});
-            props["frame_digits"] = json!({"type":"integer","minimum":1,"maximum":u32::MAX});
-            props["fps"] = json!({"type":"integer","minimum":0,"maximum":u32::MAX});
-            props["denominator"] = json!({"type":"integer","minimum":1,"maximum":u32::MAX});
-            props["frame_step"] = json!({"type":"integer","minimum":1});
-            props["sources"] = json!({"type":"object","additionalProperties":text});
-            props["timeline_text"] = json!({"type":"string","format":"multiline"});
-
+    props["bit_depth"] = json!({"type":"string","enum":["8","16"]});
+    props["channels"] = json!({"type":"string","enum":["1","2","3","4"]});
+    props["compression"] = json!({"type":"string","enum":["verbatim","rle"]});
+    props["resource_mode"] =
+        json!({"type":"string","enum":["auto","standard","performance","yolo"]});
+    props["memory_budget_bytes"] = json!({"type":"integer","minimum":0});
+    props["frame_digits"] = json!({"type":"integer","minimum":1,"maximum":u32::MAX});
+    props["fps"] = json!({"type":"integer","minimum":0,"maximum":u32::MAX});
+    props["denominator"] = json!({"type":"integer","minimum":1,"maximum":u32::MAX});
+    props["frame_step"] = json!({"type":"integer","minimum":1});
+    props["sources"] = json!({"type":"object","additionalProperties":text});
+    props["timeline_text"] = json!({"type":"string","format":"multiline"});
 }
 
 #[inline(never)]
 fn properties_proxy_smartrender(_name: &str, props: &mut Value) {
     let uint = json!({"type":"integer","minimum":0});
 
-            props["spans"]["items"] = record(json!({"start":uint,"end":uint}));
-            props["switches"]["items"] = record(json!({"frame":uint,"proxy":{"type":"boolean"}}));
-
+    props["spans"]["items"] = record(json!({"start":uint,"end":uint}));
+    props["switches"]["items"] = record(json!({"frame":uint,"proxy":{"type":"boolean"}}));
 }
 
 #[inline(never)]
 fn properties_media_organizer(_name: &str, props: &mut Value) {
     let text = json!({"type":"string"});
 
-            props["tag_source"] = text.clone();
-            props["extensions"]["items"] = text;
-
+    props["tag_source"] = text.clone();
+    props["extensions"]["items"] = text;
 }
 
 #[inline(never)]
@@ -790,68 +902,61 @@ fn properties_transport_srt(_name: &str, props: &mut Value) {
     let uint = json!({"type":"integer","minimum":0});
     let text = json!({"type":"string"});
 
-            props["packets"]["items"] =
-                record(json!({"kind":uint,"pts_ms":uint,"payload_base64":text}));
-
+    props["packets"]["items"] = record(json!({"kind":uint,"pts_ms":uint,"payload_base64":text}));
 }
 
 #[inline(never)]
 fn properties_codec_widgets(_name: &str, props: &mut Value) {
     let text = json!({"type":"string"});
 
-            props["commands"]["items"] = record(json!({"widget":text,"command":text}));
-
+    props["commands"]["items"] = record(json!({"widget":text,"command":text}));
 }
 
 #[inline(never)]
 fn properties_live_chapter_markers(_name: &str, props: &mut Value) {
     let uint = json!({"type":"integer","minimum":0});
 
-            let metadata = json!({"type":"object","additionalProperties":{"type":["string","boolean","number"],"minLength":0}});
-            props["metadata"] = metadata.clone();
-            props["markers"]["items"] = record(
-                json!({"id":uint,"at_ms":uint,"label":{"type":"string","minLength":0},
+    let metadata = json!({"type":"object","additionalProperties":{"type":["string","boolean","number"],"minLength":0}});
+    props["metadata"] = metadata.clone();
+    props["markers"]["items"] = record(
+        json!({"id":uint,"at_ms":uint,"label":{"type":"string","minLength":0},
                 "source":{"type":["string","null"]},"metadata":{"anyOf":[metadata,{"type":"null"}]}}),
-            );
-
+    );
 }
 
 #[inline(never)]
 fn properties_scene_collections(_name: &str, props: &mut Value) {
     let text = json!({"type":"string"});
-props["replacements"]["additionalProperties"] = text;
+    props["replacements"]["additionalProperties"] = text;
 }
 
 #[inline(never)]
 fn properties_subtitle_image_recognition(_name: &str, props: &mut Value) {
-
-            // The confidence of a reading is a fraction of one, and the time a
-            // cue moves by may be a negative number of milliseconds.
-            props["minimum_confidence"] = json!({"type":"number","minimum":0.0,"maximum":1.0});
-            props["review_threshold"] = json!({"type":"number","minimum":0.0,"maximum":1.0});
-            props["offset_ms"] = json!({"type":"integer"});
-            props["space_gap"] = json!({"type":"integer","minimum":0});
-            props["workers"] = json!({"type":"integer","minimum":0});
-            props["overwrite"] = json!({"type":"boolean"});
-
+    // The confidence of a reading is a fraction of one, and the time a
+    // cue moves by may be a negative number of milliseconds.
+    props["minimum_confidence"] = json!({"type":"number","minimum":0.0,"maximum":1.0});
+    props["review_threshold"] = json!({"type":"number","minimum":0.0,"maximum":1.0});
+    props["offset_ms"] = json!({"type":"integer"});
+    props["space_gap"] = json!({"type":"integer","minimum":0});
+    props["workers"] = json!({"type":"integer","minimum":0});
+    props["overwrite"] = json!({"type":"boolean"});
 }
 
 #[inline(never)]
 fn properties_watch_folder_auto_convert(_name: &str, props: &mut Value) {
     let text = json!({"type":"string"});
 
-            props["folders"] = json!({"type":["string","array"],"items":{"type":"string"}});
-            props["queue"] = text.clone();
-            props["stream"] = json!({"type":"boolean"});
-
+    props["folders"] = json!({"type":["string","array"],"items":{"type":"string"}});
+    props["queue"] = text.clone();
+    props["stream"] = json!({"type":"boolean"});
 }
 
 #[inline(never)]
 fn properties_midi_control(_name: &str, props: &mut Value) {
     let text = json!({"type":"string"});
 
-            let color = json!({"type":"array","items":{"type":"integer","minimum":0,"maximum":127},"minItems":3,"maxItems":3});
-            let action = json!({"type":"object","properties":{
+    let color = json!({"type":"array","items":{"type":"integer","minimum":0,"maximum":127},"minItems":3,"maxItems":3});
+    let action = json!({"type":"object","properties":{
                 "kind":{"type":"string","minLength":1},
                 "scene":text,
                 "label":{"type":"string","minLength":0},
@@ -860,158 +965,186 @@ fn properties_midi_control(_name: &str, props: &mut Value) {
                 "source":{"type":"string","minLength":0},
                 "destination":{"type":"string","minLength":0}
             },"required":["kind"],"additionalProperties":false});
-            let binding = record(json!({"trigger":text,"action":action}));
-            let profile_doc =
-                record(json!({"name":text,"bindings":{"type":"array","items":binding}}));
-            props["profile"] = json!({"anyOf":[text, profile_doc]});
-            props["bindings"] = json!({"type":"array","items":binding});
-            props["target"] = json!({"anyOf":[text, action]});
-            props["bytes"] = json!({"anyOf":[text, {"type":"array","items":{"type":"integer","minimum":0,"maximum":255}}]});
-            props["colors"] = record(json!({"idle":color,"fired":color,"learning":color}));
-            props["learn_timeout_ms"] = json!({"type":"integer","minimum":1});
-            props["message"] = record(json!({
-                "kind":{"type":"string","enum":["note_on","note_off","control_change","program_change","channel_pressure","pitch_bend","system"]},
-                "channel":{"type":"integer","minimum":1,"maximum":16},
-                "note":{"type":"integer","minimum":0,"maximum":127},
-                "velocity":{"type":"integer","minimum":0,"maximum":127},
-                "controller":{"type":"integer","minimum":0,"maximum":127},
-                "program":{"type":"integer","minimum":0,"maximum":127},
-                "value":{"type":"integer","minimum":0,"maximum":16383},
-                "event":text
-            }));
-
+    let binding = record(json!({"trigger":text,"action":action}));
+    let profile_doc = record(json!({"name":text,"bindings":{"type":"array","items":binding}}));
+    props["profile"] = json!({"anyOf":[text, profile_doc]});
+    props["bindings"] = json!({"type":"array","items":binding});
+    props["target"] = json!({"anyOf":[text, action]});
+    props["bytes"] = json!({"anyOf":[text, {"type":"array","items":{"type":"integer","minimum":0,"maximum":255}}]});
+    props["colors"] = record(json!({"idle":color,"fired":color,"learning":color}));
+    props["learn_timeout_ms"] = json!({"type":"integer","minimum":1});
+    props["message"] = record(json!({
+        "kind":{"type":"string","enum":["note_on","note_off","control_change","program_change","channel_pressure","pitch_bend","system"]},
+        "channel":{"type":"integer","minimum":1,"maximum":16},
+        "note":{"type":"integer","minimum":0,"maximum":127},
+        "velocity":{"type":"integer","minimum":0,"maximum":127},
+        "controller":{"type":"integer","minimum":0,"maximum":127},
+        "program":{"type":"integer","minimum":0,"maximum":127},
+        "value":{"type":"integer","minimum":0,"maximum":16383},
+        "event":text
+    }));
 }
 
 #[inline(never)]
 fn properties_render_queue(_name: &str, props: &mut Value) {
     let text = json!({"type":"string"});
 
-            // The queue supplies the paths, action and worker count itself.
-            let mut grade = direct("color_scopes", "", "")["inputSchema"].take();
-            let allowed = crate::color_scopes::allowed_fields_for_action("grade")
-                .expect("grade is a colour scopes action");
-            grade["properties"]
-                .as_object_mut()
-                .unwrap()
-                .retain(|key, _| {
-                    allowed.contains(&key.as_str())
-                        && !matches!(key.as_str(), "action" | "source" | "output" | "workers")
-                });
-            props["color_scopes"] = grade;
-            props["action"]["enum"]
-                .as_array_mut()
-                .unwrap()
-                .push(json!("watch"));
-            props["steps"]["items"] = json!({"$ref":"#/$defs/media_step"});
-            let settings = record(json!({"bitrate_kbps":text, "height":text}));
-            props["settings"] = settings.clone();
-            props["ignore_suffixes"]["items"] = text.clone();
-            let profile = record(
-                json!({"name":text,"output_suffix":text,"settings":settings,"steps":props["steps"]}),
-            );
-            props["presets"]["items"] = profile.clone();
-            props["preset"] = json!({"anyOf":[text,profile]});
-
+    // The queue supplies the paths, action and worker count itself.
+    let mut grade = direct("color_scopes", "", "")["inputSchema"].take();
+    let allowed = crate::color_scopes::allowed_fields_for_action("grade")
+        .expect("grade is a colour scopes action");
+    grade["properties"]
+        .as_object_mut()
+        .unwrap()
+        .retain(|key, _| {
+            allowed.contains(&key.as_str())
+                && !matches!(key.as_str(), "action" | "source" | "output" | "workers")
+        });
+    props["color_scopes"] = grade;
+    props["action"]["enum"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!("watch"));
+    props["steps"]["items"] = json!({"$ref":"#/$defs/media_step"});
+    let settings = record(json!({"bitrate_kbps":text, "height":text}));
+    props["settings"] = settings.clone();
+    props["ignore_suffixes"]["items"] = text.clone();
+    let profile = record(
+        json!({"name":text,"output_suffix":text,"settings":settings,"steps":props["steps"]}),
+    );
+    props["presets"]["items"] = profile.clone();
+    props["preset"] = json!({"anyOf":[text,profile]});
 }
 
 #[inline(never)]
 fn properties_teletext_subtitles(_name: &str, props: &mut Value) {
     props["page"] = json!({"type":"integer","anyOf":[{"const":0},{"type":"integer","minimum":100,"maximum":899}]});
-    for key in ["pid","output_pid"] {
+    for key in ["pid", "output_pid"] {
         props[key] = json!({"type":"integer","anyOf":[{"const":0},{"type":"integer","minimum":32,"maximum":8190}]});
     }
     props["final_hold_ms"] = json!({"type":"integer","minimum":1});
 }
 
 #[inline(never)]
+fn properties_faded_color_restoration(_name: &str, props: &mut Value) {
+    // Settings::validate defines unit fractions 0..1, percentiles 0..100,
+    // and nonnegative seconds. Zero selects automatic workers/cache or
+    // lossless coding. Encoder bitrate uses u32. A path needs one character.
+    // Positive chroma dimensions follow YuvPicture (u32). The previous minimum
+    // was 16 samples per axis at 486cf20d, src/faded_color_restoration.rs:827.
+    props["min_chroma_tile"] = json!({"type":"integer","minimum":1,"maximum":u32::MAX,
+        "default":disc_library::faded_color_restoration::DEFAULT_MIN_CHROMA_TILE,
+        "description":"Minimum width and height in chroma samples for GPU/NPU color balancing"});
+    for key in [
+        "strength",
+        "balance_strength",
+        "contrast_strength",
+        "color_strength",
+        "target_black",
+        "target_white",
+        "target_chroma",
+        "neutral_radius",
+        "lighting_protection",
+        "cut_threshold",
+        "drift_tracking",
+    ] {
+        props[key] = json!({"type":"number","minimum":0,"maximum":1});
+    }
+    for key in ["black_percentile", "white_percentile"] {
+        props[key] = json!({"type":"number","minimum":0,"maximum":100});
+    }
+    props["temporal_smoothing"] = json!({"type":"number","minimum":0,"description":"Time constant in seconds, zero disables smoothing"});
+    props["workers"] = json!({"type":"integer","minimum":0,"description":"Zero selects automatic CPU scheduling; positive values request that many workers"});
+    props["read_cache_frames"] = json!({"type":"integer","minimum":0,"description":"Decoded frame cache capacity per video reader (0 = automatic for active Standard/Performance/YOLO resource mode; positive values floor at 2 slots)"});
+    props["accelerator"] = json!({"type":"string","enum":["auto","gpu","npu","simd","cpu"],"description":"Compute accelerator policy (auto schedules compatible GPU/NPU/media/SIMD accelerators by default with deterministic CPU fallback)"});
+    props["bitrate_kbps"] = json!({"type":"integer","minimum":0,"maximum":u32::MAX,"description":"Zero selects lossless video"});
+    props["source"]["minLength"] = json!(1);
+    props["output"]["minLength"] = json!(1);
+}
+
+#[inline(never)]
 fn properties_rolling_shutter(_name: &str, props: &mut Value) {
-
-            props["audio_bitrate_kbps"] = json!({"type":"integer","minimum":1,"maximum":u32::MAX});
-            props["shear_sample_rows"] = json!({"type":"integer","minimum":2,"maximum":u32::MAX});
-
+    props["audio_bitrate_kbps"] = json!({"type":"integer","minimum":1,"maximum":u32::MAX});
+    props["shear_sample_rows"] = json!({"type":"integer","minimum":2,"maximum":u32::MAX});
 }
 
 #[inline(never)]
 fn properties_tiff_sequence_export(_name: &str, props: &mut Value) {
-
-            // A panel choice control answers with text and the command line
-            // and RPC answer with a number, so both spellings are accepted.
-            props["bits_per_sample"] = json!({
-                "type": ["integer", "string"],
-                "enum": [1, 8, 16, 32, 64, "1", "8", "16", "32", "64"]
-            });
-            props["resolution_unit"] = json!({
-                "type": ["integer", "string"],
-                "enum": [1, 2, 3, "1", "2", "3"]
-            });
-            props["step"] = json!({
-                "type": ["integer", "string"],
-                "minimum": 1
-            });
-            props["channel_bits"] = json!({
-                "type": ["string", "array"],
-                "items": {"type": "integer", "minimum": 1, "maximum": 64}
-            });
-            props["channel_sample_formats"] = json!({
-                "type": ["string", "array"],
-                "items": {"type": "string", "enum": ["unsigned", "signed", "float"]}
-            });
-
+    // A panel choice control answers with text and the command line
+    // and RPC answer with a number, so both spellings are accepted.
+    props["bits_per_sample"] = json!({
+        "type": ["integer", "string"],
+        "enum": [1, 8, 16, 32, 64, "1", "8", "16", "32", "64"]
+    });
+    props["resolution_unit"] = json!({
+        "type": ["integer", "string"],
+        "enum": [1, 2, 3, "1", "2", "3"]
+    });
+    props["step"] = json!({
+        "type": ["integer", "string"],
+        "minimum": 1
+    });
+    props["channel_bits"] = json!({
+        "type": ["string", "array"],
+        "items": {"type": "integer", "minimum": 1, "maximum": 64}
+    });
+    props["channel_sample_formats"] = json!({
+        "type": ["string", "array"],
+        "items": {"type": "string", "enum": ["unsigned", "signed", "float"]}
+    });
 }
 
 #[inline(never)]
 fn properties_adaptive_stream_export(_name: &str, props: &mut Value) {
-
-            props["formats"] = json!({
-                "anyOf": [
-                    {"type": "string"},
-                    {"type": "array", "items": {"type": "string"}}
-                ]
-            });
-            props["renditions"] = json!({
-                "anyOf": [
-                    {"type": "string"},
-                    {"type": "array", "items": {"anyOf": [
-                        {"type": "integer", "minimum": 16},
-                        {"type": "object"}
-                    ]}}
-                ]
-            });
-            props["audio_tracks"] = json!({
-                "anyOf": [
-                    {"type": "string"},
-                    {"type": "integer", "minimum": 0},
-                    {"type": "array", "items": {"anyOf": [
-                        {"type": "string"},
-                        {"type": "integer", "minimum": 0}
-                    ]}}
-                ]
-            });
-            props["subtitles"] = json!({
-                "anyOf": [
-                    {"type": "string"},
-                    {"type": "array", "items": {"type": "string"}}
-                ]
-            });
-            props["subtitle_languages"] = json!({
-                "anyOf": [
-                    {"type": "string"},
-                    {"type": "array", "items": {"type": "string"}}
-                ]
-            });
-            props["fps"] = json!({
-                "anyOf": [
-                    {"type": "string"},
-                    {"type": "integer", "minimum": 1}
-                ]
-            });
-            props["naming"] = json!({
-                "anyOf": [
-                    {"type": "string"},
-                    {"type": "object", "additionalProperties": {"type": "string"}}
-                ]
-            });
-
+    props["formats"] = json!({
+        "anyOf": [
+            {"type": "string"},
+            {"type": "array", "items": {"type": "string"}}
+        ]
+    });
+    props["renditions"] = json!({
+        "anyOf": [
+            {"type": "string"},
+            {"type": "array", "items": {"anyOf": [
+                {"type": "integer", "minimum": 16},
+                {"type": "object"}
+            ]}}
+        ]
+    });
+    props["audio_tracks"] = json!({
+        "anyOf": [
+            {"type": "string"},
+            {"type": "integer", "minimum": 0},
+            {"type": "array", "items": {"anyOf": [
+                {"type": "string"},
+                {"type": "integer", "minimum": 0}
+            ]}}
+        ]
+    });
+    props["subtitles"] = json!({
+        "anyOf": [
+            {"type": "string"},
+            {"type": "array", "items": {"type": "string"}}
+        ]
+    });
+    props["subtitle_languages"] = json!({
+        "anyOf": [
+            {"type": "string"},
+            {"type": "array", "items": {"type": "string"}}
+        ]
+    });
+    props["fps"] = json!({
+        "anyOf": [
+            {"type": "string"},
+            {"type": "integer", "minimum": 1}
+        ]
+    });
+    props["naming"] = json!({
+        "anyOf": [
+            {"type": "string"},
+            {"type": "object", "additionalProperties": {"type": "string"}}
+        ]
+    });
 }
 
 #[inline(never)]
@@ -1101,15 +1234,29 @@ fn properties_audio_bitcrusher(_name: &str, props: &mut Value) {
 }
 
 static OPERATION_PROPERTY_PATCHERS: &[(&str, fn(&str, &mut Value))] = &[
+    ("subtitle_search", properties_subtitle_search),
     ("audio_bitcrusher", properties_audio_bitcrusher),
     ("teletext_subtitles", properties_teletext_subtitles),
+    (
+        "live_private_data_redaction",
+        properties_live_private_data_redaction,
+    ),
     ("library_playlists", properties_library_playlists),
     ("silence_splitting", properties_silence_splitting),
-    ("generation_loss_detection", properties_generation_loss_detection),
+    (
+        "generation_loss_detection",
+        properties_generation_loss_detection,
+    ),
+    ("keyframe_restoration", properties_keyframe_restoration),
+    ("teleprompter_overlay", properties_teleprompter_overlay),
     ("combing_detection", properties_combing_detection),
+    ("save_locations", properties_save_locations),
     ("watch_state", properties_watch_state),
     ("lip_sync_correction", properties_lip_sync_correction),
-    ("target_quality_encoding", properties_target_quality_encoding),
+    (
+        "target_quality_encoding",
+        properties_target_quality_encoding,
+    ),
     ("webp_sequence", properties_webp_sequence),
     ("pcx_sequence", properties_pcx_sequence),
     ("jpeg_sequence", properties_jpeg_sequence),
@@ -1131,7 +1278,10 @@ static OPERATION_PROPERTY_PATCHERS: &[(&str, fn(&str, &mut Value))] = &[
     ("nested_sequences", properties_nested_sequences),
     ("qoi_sequence", properties_qoi_sequence),
     ("bmp_sequence", properties_bmp_sequence),
-    ("jpeg_xl_sequence_export", properties_jpeg_xl_sequence_export),
+    (
+        "jpeg_xl_sequence_export",
+        properties_jpeg_xl_sequence_export,
+    ),
     ("halftone_print", properties_halftone_print),
     ("privacy_pixelation", properties_privacy_pixelation),
     ("emboss_effect", properties_emboss_effect),
@@ -1151,10 +1301,17 @@ static OPERATION_PROPERTY_PATCHERS: &[(&str, fn(&str, &mut Value))] = &[
     ("codec_widgets", properties_codec_widgets),
     ("live_chapter_markers", properties_live_chapter_markers),
     ("scene_collections", properties_scene_collections),
-    ("subtitle_image_recognition", properties_subtitle_image_recognition),
-    ("watch_folder_auto_convert", properties_watch_folder_auto_convert),
+    (
+        "subtitle_image_recognition",
+        properties_subtitle_image_recognition,
+    ),
+    (
+        "watch_folder_auto_convert",
+        properties_watch_folder_auto_convert,
+    ),
     ("midi_control", properties_midi_control),
     ("render_queue", properties_render_queue),
+    ("faded_color_restoration", properties_faded_color_restoration),
     ("rolling_shutter", properties_rolling_shutter),
     ("tiff_sequence_export", properties_tiff_sequence_export),
     ("adaptive_stream_export", properties_adaptive_stream_export),
@@ -1162,7 +1319,10 @@ static OPERATION_PROPERTY_PATCHERS: &[(&str, fn(&str, &mut Value))] = &[
 ];
 
 fn properties(name: &str, props: &mut Value) {
-    if let Some(&(_, patch)) = OPERATION_PROPERTY_PATCHERS.iter().find(|&&(k, _)| k == name) {
+    if let Some(&(_, patch)) = OPERATION_PROPERTY_PATCHERS
+        .iter()
+        .find(|&&(k, _)| k == name)
+    {
         patch(name, props);
     } else {
         sound::properties(name, props);
@@ -1173,6 +1333,10 @@ fn direct(name: &str, description: &str, defaults: &str) -> Value {
     let mut entry = crate::bridge::operation_tool(name, description, defaults);
     crate::net::enrich_tool(&mut entry);
     let schema = &mut entry["inputSchema"];
+    if name == "faded_color_restoration" {
+        schema["required"] = json!(["source"]);
+        schema["additionalProperties"] = json!(false);
+    }
     if name == "audio_tremolo" {
         schema["required"] = json!(["source", "output"]);
         schema["additionalProperties"] = json!(false);
@@ -1188,8 +1352,12 @@ fn direct(name: &str, description: &str, defaults: &str) -> Value {
             "default":0.05,"description":"Duration of each smoothed edge as a fraction of the period"});
         props["bitrate_kbps"]["maximum"] = json!(u32::MAX);
     }
-    if matches!(name, "target_quality_encoding" | "bloom_effect") {
+    if matches!(
+        name,
+        "target_quality_encoding" | "keyframe_restoration" | "bloom_effect"
+    ) {
         schema["required"] = json!(["source", "output"]);
+        schema["additionalProperties"] = json!(false);
     } else if name == "lip_sync_correction" {
         schema["required"] = json!(["source"]);
     }
@@ -1207,7 +1375,10 @@ fn direct(name: &str, description: &str, defaults: &str) -> Value {
     let props = &mut schema["properties"];
     props.as_object_mut().unwrap().remove("input");
     properties(name, props);
-    if name == "watch_state" {
+    if name == "subtitle_search" {
+        schema["required"] = json!(["source"]);
+        schema["additionalProperties"] = json!(false);
+    } else if name == "watch_state" {
         schema["required"] = json!(["action"]);
         schema["additionalProperties"] = json!(false);
     } else if name == "motion_graphics" {
@@ -1256,7 +1427,10 @@ pub(crate) fn tool(name: &str, description: &str, defaults: &str) -> Value {
         "properties":{"input":{"anyOf":[schema,encoded]}}});
     schema["properties"]["input"] = if matches!(
         name,
-        "audio_track_splitter" | "audiobook_hub" | "beat_analysis" | "music_video_rip"
+        "audio_track_splitter"
+            | "audiobook_hub"
+            | "beat_analysis"
+            | "music_video_rip"
             | "premiere_ingest"
     ) {
         plain = json!({"properties":{"input":{"type":"string","minLength":1,"not":{"pattern":r"^\s*\{"}}}});
@@ -1322,15 +1496,25 @@ mod tests {
             Some("boolean") => json!(true),
             Some("number")
                 if schema["exclusiveMinimum"].is_number()
-                    && (schema["exclusiveMaximum"].is_number() || schema["maximum"].is_number()) =>
+                    && (schema["exclusiveMaximum"].is_number()
+                        || schema["maximum"].is_number()) =>
             {
                 let low = schema["exclusiveMinimum"].as_f64().unwrap();
-                let high = schema["exclusiveMaximum"].as_f64().or_else(|| schema["maximum"].as_f64()).unwrap();
+                let high = schema["exclusiveMaximum"]
+                    .as_f64()
+                    .or_else(|| schema["maximum"].as_f64())
+                    .unwrap();
                 json!((low + high) / 2.0)
             }
-            Some("integer") | Some("number") => schema.get("minimum")
-                .or_else(|| schema.get("maximum").filter(|v| v.as_f64().is_some_and(|n| n < 1.0)))
-                .cloned().unwrap_or(json!(1)),
+            Some("integer") | Some("number") => schema
+                .get("minimum")
+                .or_else(|| {
+                    schema
+                        .get("maximum")
+                        .filter(|v| v.as_f64().is_some_and(|n| n < 1.0))
+                })
+                .cloned()
+                .unwrap_or(json!(1)),
             Some("string") => json!("test"),
             Some("null") => Value::Null,
             _ => panic!("Missing example for {schema}"),
@@ -1789,9 +1973,17 @@ mod tests {
     fn kaleidoscope_contract_has_no_artificial_caps_and_validates_keyframes() {
         let entry = direct("kaleidoscope", "", "{}");
         let props = &entry["inputSchema"]["properties"];
-        assert!(props["segments"].get("maximum").is_none(), "{}", props["segments"]);
+        assert!(
+            props["segments"].get("maximum").is_none(),
+            "{}",
+            props["segments"]
+        );
         assert!(props["zoom"].get("maximum").is_none(), "{}", props["zoom"]);
-        assert!(props["workers"].get("maximum").is_none(), "{}", props["workers"]);
+        assert!(
+            props["workers"].get("maximum").is_none(),
+            "{}",
+            props["workers"]
+        );
         check(
             "kaleidoscope",
             &json!({
@@ -1863,7 +2055,14 @@ mod tests {
     fn tilt_shift_contract_has_no_artificial_caps_and_validates_keyframes() {
         let entry = direct("tilt_shift", "", "{}");
         let props = &entry["inputSchema"]["properties"];
-        for key in ["workers", "max_blur", "saturation", "contrast", "focus_width", "transition_width"] {
+        for key in [
+            "workers",
+            "max_blur",
+            "saturation",
+            "contrast",
+            "focus_width",
+            "transition_width",
+        ] {
             assert!(
                 props[key].get("maximum").is_none(),
                 "tilt_shift.{key} must not carry an artificial maximum: {}",
@@ -1911,6 +2110,65 @@ mod tests {
             .is_err(),
             "contract must refuse unknown fields"
         );
+    }
+
+    #[test]
+    fn live_redaction_recognition_parameters_have_no_artificial_upper_limits() {
+        let name = crate::private_data_redaction::NAME;
+        let (_, _, raw_defaults) = crate::settings_registry::OPERATIONS
+            .iter()
+            .find(|operation| operation.0 == name)
+            .unwrap();
+        let entry = direct(name, "", raw_defaults);
+        let properties = &entry["inputSchema"]["properties"];
+        for key in ["tolerance", "contrast"] {
+            assert!(
+                properties[key].get("maximum").is_none(),
+                "{name}.{key} must not carry an artificial maximum: {}",
+                properties[key]
+            );
+        }
+
+        let mut request: Value = serde_json::from_str(raw_defaults).unwrap();
+        request["action"] = json!("configure");
+        request["tolerance"] = json!(2.0);
+        request["contrast"] = json!(512);
+        check(name, &request, false)
+            .expect("the operation contract accepts recognition settings above the old ceilings");
+
+        request["tolerance"] = json!(-0.1);
+        assert!(check(name, &request, false).is_err());
+        request["tolerance"] = json!(2.0);
+        request["contrast"] = json!(0);
+        assert!(check(name, &request, false).is_err());
+        request["contrast"] = json!(36);
+
+        // Region time ordering is enforced by the published contract and matches the parser.
+        assert_eq!(
+            properties["regions"]["items"]["properties"]["end_ms"]["minimum"],
+            json!(1)
+        );
+        for bad_region in [
+            json!({"x": 0, "y": 0, "width": 10, "height": 10, "end_ms": 0}),
+            json!({"x": 0, "y": 0, "width": 10, "height": 10, "start_ms": 50, "end_ms": 50}),
+            json!({"x": 0, "y": 0, "width": 10, "height": 10, "start_ms": 100, "end_ms": 40}),
+        ] {
+            let mut timed = request.clone();
+            timed["regions"] = json!([bad_region]);
+            let err = check(name, &timed, false).unwrap_err();
+            assert!(err.contains("end_ms"), "{bad_region}: {err}");
+            assert!(validate(&entry["inputSchema"], &timed, name).is_err());
+        }
+        for good_region in [
+            json!({"x": 0, "y": 0, "width": 10, "height": 10}),
+            json!({"x": 0, "y": 0, "width": 10, "height": 10, "start_ms": 50}),
+            json!({"x": 0, "y": 0, "width": 10, "height": 10, "end_ms": 1}),
+            json!({"x": 0, "y": 0, "width": 10, "height": 10, "start_ms": 50, "end_ms": 51}),
+        ] {
+            let mut timed = request.clone();
+            timed["regions"] = json!([good_region]);
+            check(name, &timed, false).unwrap_or_else(|e| panic!("{good_region}: {e}"));
+        }
     }
 
     #[test]
