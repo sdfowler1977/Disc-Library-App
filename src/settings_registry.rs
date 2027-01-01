@@ -566,6 +566,26 @@ pub fn is_valid_compute_device_id(value: &str) -> bool {
     }
 }
 
+#[cfg(not(test))]
+fn signal_probe() -> disc_os_ffi::signal::Report {
+    disc_os_ffi::signal::probe()
+}
+
+#[cfg(test)]
+fn signal_probe() -> disc_os_ffi::signal::Report {
+    dsp_probe_tests::test_signal_probe()
+}
+
+#[cfg(not(test))]
+fn cached_signal_probe() -> Option<disc_os_ffi::signal::Report> {
+    disc_os_ffi::signal::cached_probe()
+}
+
+#[cfg(test)]
+fn cached_signal_probe() -> Option<disc_os_ffi::signal::Report> {
+    dsp_probe_tests::test_cached_signal_probe()
+}
+
 /// Enumerates live compute devices from the operating-system discovery layer
 /// without any artificial device-count or backend cap.
 ///
@@ -579,7 +599,7 @@ pub fn discover_compute_devices() -> Vec<ComputeDevice> {
         backend: "cpu".to_owned(),
         available: true,
     }];
-    let signal = disc_os_ffi::signal::probe();
+    let signal = signal_probe();
     if signal.unsigned.is_ok() {
         devices.push(ComputeDevice {
             id: "dsp".to_owned(),
@@ -608,7 +628,7 @@ pub fn discover_compute_devices() -> Vec<ComputeDevice> {
 /// Returns the scoped unavailable reason from the isolated DSP probe when the
 /// DSP is unavailable, or `None` when the DSP is healthy and available.
 pub fn dsp_unavailable_reason() -> Option<String> {
-    disc_os_ffi::signal::probe().unsigned.err()
+    signal_probe().unsigned.err()
 }
 
 /// Enumerates live compute devices needed to validate `requested` without
@@ -632,7 +652,7 @@ pub fn discover_compute_devices_for(requested: &str) -> Vec<ComputeDevice> {
         return devices;
     }
     if requested == "dsp" {
-        if disc_os_ffi::signal::probe().unsigned.is_ok() {
+        if signal_probe().unsigned.is_ok() {
             devices.push(ComputeDevice {
                 id: "dsp".to_owned(),
                 name: "Signal processor".to_owned(),
@@ -5895,7 +5915,7 @@ impl SettingsRegistry {
                         }
                     };
                     let result = if requested == "dsp" && result.is_err() {
-                        match disc_os_ffi::signal::cached_probe().and_then(|r| r.unsigned.err()) {
+                        match cached_signal_probe().and_then(|r| r.unsigned.err()) {
                             Some(scoped) => Err(format!(
                                 "compute device \"dsp\" is unavailable: {scoped}"
                             )),
@@ -16520,5 +16540,194 @@ pub fn normalize_recording_container(raw: &str) -> Option<&'static str> {
         "ts" | "mpegts" | "mpeg-ts" | "m2ts" => Some("ts"),
         "flv" => Some("flv"),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod dsp_probe_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+    use std::time::{Duration, Instant};
+
+    const MODE_ENV: &str = "DISC_TEST_SETTINGS_DSP_MODE";
+    const OUT_ENV: &str = "DISC_TEST_SETTINGS_DSP_OUT";
+
+    struct SettingsSignalHarness {
+        coord: disc_os_ffi::signal::ProbeCoordinator,
+        config: disc_os_ffi::signal::ProbeConfig,
+        healthy: Arc<AtomicBool>,
+        spawns: Arc<AtomicUsize>,
+    }
+
+    impl SettingsSignalHarness {
+        fn probe(&self) -> disc_os_ffi::signal::Report {
+            let is_healthy = self.healthy.load(Ordering::SeqCst);
+            let fp = u64::from(is_healthy);
+            self.coord.probe_with(self.config, fp, false, |timeout| {
+                let id = self.spawns.fetch_add(1, Ordering::SeqCst);
+                let out_path = std::env::temp_dir().join(format!(
+                    "disc-settings-dsp-test-{}-{id}.txt",
+                    std::process::id()
+                ));
+                let exe = std::env::current_exe().expect("test binary");
+                let mut cmd = std::process::Command::new(exe);
+                cmd.arg("--exact")
+                    .arg("settings_registry::dsp_probe_tests::settings_dsp_sim_child_worker")
+                    .arg("--nocapture")
+                    .env(MODE_ENV, if is_healthy { "healthy" } else { "hang" })
+                    .env(OUT_ENV, &out_path);
+                let res =
+                    disc_os_ffi::signal::run_isolated_child_probe(&mut cmd, &out_path, timeout);
+                let _ = std::fs::remove_file(&out_path);
+                match res {
+                    Ok(report) => report,
+                    Err(err) => disc_os_ffi::signal::Report::unavailable(err),
+                }
+            })
+        }
+    }
+
+    static HARNESS_LOCK: Mutex<()> = Mutex::new(());
+    static TEST_HARNESS: Mutex<Option<Arc<SettingsSignalHarness>>> = Mutex::new(None);
+
+    pub(super) fn test_signal_probe() -> disc_os_ffi::signal::Report {
+        let harness = TEST_HARNESS
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        match harness {
+            Some(h) => h.probe(),
+            None => disc_os_ffi::signal::probe(),
+        }
+    }
+
+    pub(super) fn test_cached_signal_probe() -> Option<disc_os_ffi::signal::Report> {
+        let harness = TEST_HARNESS
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        match harness {
+            Some(h) => h.coord.cached_report(),
+            None => disc_os_ffi::signal::cached_probe(),
+        }
+    }
+
+    struct HarnessGuard {
+        _serial: std::sync::MutexGuard<'static, ()>,
+    }
+
+    impl Drop for HarnessGuard {
+        fn drop(&mut self) {
+            *TEST_HARNESS.lock().unwrap_or_else(|p| p.into_inner()) = None;
+        }
+    }
+
+    #[test]
+    fn settings_dsp_sim_child_worker() {
+        let Ok(mode) = std::env::var(MODE_ENV) else {
+            return;
+        };
+        let out_path = std::env::var(OUT_ENV).expect("worker output path");
+        match mode.as_str() {
+            "hang" => loop {
+                std::thread::park();
+            },
+            "healthy" => {
+                let report = disc_os_ffi::signal::Report {
+                    request: disc_os_ffi::signal::CDSP_UNSIGNED_MODULE_REQUEST,
+                    file: Ok("simulated/libcdsprpc.dll".to_string()),
+                    library: Ok("simulated/libcdsprpc.dll".to_string()),
+                    shell: Ok("installed CDSP unsigned shell present".to_string()),
+                    session: Ok("OEM unsigned CDSP request accepted".to_string()),
+                    queue: Ok("DSP queue request and completion verified".to_string()),
+                    transport: Ok("queue".to_string()),
+                    unsigned: Ok("OEM CDSP skeleton returned verified probe output".to_string()),
+                };
+                std::fs::write(out_path, disc_os_ffi::signal::encode_report(&report))
+                    .expect("write report");
+            }
+            other => panic!("unexpected mode: {other}"),
+        }
+    }
+
+    #[test]
+    fn settings_dsp_probe_hang_is_bounded_and_recovers_when_healthy() {
+        let serial = HARNESS_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let healthy = Arc::new(AtomicBool::new(false));
+        let spawns = Arc::new(AtomicUsize::new(0));
+        *TEST_HARNESS.lock().unwrap_or_else(|p| p.into_inner()) = Some(Arc::new(
+            SettingsSignalHarness {
+                coord: disc_os_ffi::signal::ProbeCoordinator::new(),
+                config: disc_os_ffi::signal::ProbeConfig {
+                    timeout: Duration::from_millis(200),
+                    failure_cooldown: Duration::from_secs(10),
+                },
+                healthy: Arc::clone(&healthy),
+                spawns: Arc::clone(&spawns),
+            },
+        ));
+        let _guard = HarnessGuard { _serial: serial };
+
+        // 1. Hanging DSP returns in bounded time, preserves CPU baseline, refuses dsp with scoped timeout.
+        let started = Instant::now();
+        let discovered = discover_compute_devices();
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "discover_compute_devices() hung on wedged DSP loader"
+        );
+        assert!(discovered.iter().any(|d| d.id == "cpu" && d.available));
+        assert!(!discovered.iter().any(|d| d.id == "dsp" && d.available));
+        assert_eq!(spawns.load(Ordering::SeqCst), 1);
+
+        let scoped = dsp_unavailable_reason().expect("scoped DSP unavailable reason");
+        assert!(
+            scoped.contains("timed out") && scoped.contains("DSP unavailable"),
+            "{scoped}"
+        );
+
+        let mut registry = SettingsRegistry::new();
+        let err = registry
+            .set_user("enc.device", SettingValue::Text("dsp".to_owned()))
+            .expect_err("wedged DSP must be refused");
+        match err {
+            RegistryError::Refused { key, reason } => {
+                assert_eq!(key, "enc.device");
+                assert!(
+                    reason.contains("unavailable") && reason.contains("timed out"),
+                    "{reason}"
+                );
+            }
+            other => panic!("expected RegistryError::Refused, got {other:?}"),
+        }
+
+        // CPU and auto remain usable.
+        registry
+            .set_user("enc.device", SettingValue::Text("cpu".to_owned()))
+            .expect("cpu remains usable");
+        registry
+            .set_user("enc.device", SettingValue::Text("auto".to_owned()))
+            .expect("auto remains usable");
+
+        // Repeated probes within cooldown do not accumulate workers.
+        for _ in 0..8 {
+            let _ = discover_compute_devices();
+            let _ = discover_compute_devices_for("dsp");
+        }
+        assert_eq!(spawns.load(Ordering::SeqCst), 1);
+
+        // 2. Driver recovers -> discovery and settings accept dsp.
+        healthy.store(true, Ordering::SeqCst);
+        let recovered = discover_compute_devices();
+        assert!(
+            recovered.iter().any(|d| d.id == "dsp" && d.available),
+            "recovered DSP must appear in discovery: {recovered:?}"
+        );
+        assert!(dsp_unavailable_reason().is_none());
+        registry
+            .set_user("enc.device", SettingValue::Text("dsp".to_owned()))
+            .expect("recovered DSP must be accepted by settings");
+        assert_eq!(registry.get_text("enc.device").unwrap(), "dsp");
+        assert_eq!(spawns.load(Ordering::SeqCst), 2);
     }
 }

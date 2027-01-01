@@ -1483,11 +1483,21 @@ fn preference_label(pref: disc_os_ffi::accel::ComputePreference) -> &'static str
 /// `disc_os_ffi::signal::probe`, `disc_os_ffi::fs::host_compute_topology`).
 /// Never loads external vendor SDK packages. Re-evaluates automatically if the
 /// isolated DSP probe transitions between unavailable and healthy.
+#[cfg(not(test))]
+fn remap_signal_probe() -> disc_os_ffi::signal::Report {
+    disc_os_ffi::signal::probe()
+}
+
+#[cfg(test)]
+fn remap_signal_probe() -> disc_os_ffi::signal::Report {
+    tests::test_signal_probe()
+}
+
 fn discover_accelerators_cached() -> std::sync::Arc<CachedAccelProbe> {
     static PROBE: OnceLock<
         Mutex<Option<(Result<String, String>, std::sync::Arc<CachedAccelProbe>)>>,
     > = OnceLock::new();
-    let signal_report = disc_os_ffi::signal::probe();
+    let signal_report = remap_signal_probe();
     let signal_key = signal_report.unsigned.clone();
     let cache = PROBE.get_or_init(|| Mutex::new(None));
     {
@@ -6923,44 +6933,73 @@ mod tests {
         }
     }
 
+    type TestSignalProbeFn = dyn Fn() -> disc_os_ffi::signal::Report + Send + Sync;
+    static TEST_SIGNAL_PROBE: Mutex<Option<std::sync::Arc<TestSignalProbeFn>>> = Mutex::new(None);
+
+    pub(super) fn test_signal_probe() -> disc_os_ffi::signal::Report {
+        let hook = TEST_SIGNAL_PROBE
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        match hook {
+            Some(f) => f(),
+            None => disc_os_ffi::signal::probe(),
+        }
+    }
+
+    struct TestSignalProbeGuard;
+    impl Drop for TestSignalProbeGuard {
+        fn drop(&mut self) {
+            *TEST_SIGNAL_PROBE.lock().unwrap_or_else(|p| p.into_inner()) = None;
+        }
+    }
+
     #[test]
     fn dsp_probe_hang_preserves_cpu_fallback_and_recovers_when_healthy() {
-        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
         use std::sync::Arc;
         use std::time::{Duration, Instant};
 
         let healthy = Arc::new(AtomicBool::new(false));
-        let healthy_fp = Arc::clone(&healthy);
-        let healthy_cmd = Arc::clone(&healthy);
+        let healthy_hook = Arc::clone(&healthy);
+        let coord = Arc::new(disc_os_ffi::signal::ProbeCoordinator::new());
+        let coord_hook = Arc::clone(&coord);
+        let seq = Arc::new(AtomicUsize::new(0));
+        let seq_hook = Arc::clone(&seq);
 
-        let _sim = disc_os_ffi::signal::install_probe_simulation(
-            disc_os_ffi::signal::ProbeSimulation {
-                config: disc_os_ffi::signal::ProbeConfig {
-                    timeout: Duration::from_millis(200),
-                    failure_cooldown: Duration::from_secs(10),
-                },
-                fingerprint: Arc::new(move || u64::from(healthy_fp.load(Ordering::SeqCst))),
-                build_command: Arc::new(move |out_path| {
-                    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-                    let mut cmd = std::process::Command::new(exe);
-                    cmd.arg("--exact")
-                        .arg("sound::remap::tests::remap_dsp_sim_child_worker")
-                        .arg("--nocapture")
-                        .env(
-                            "DISC_TEST_REMAP_DSP_MODE",
-                            if healthy_cmd.load(Ordering::SeqCst) {
-                                "healthy"
-                            } else {
-                                "hang"
-                            },
-                        )
-                        .env("DISC_TEST_REMAP_DSP_OUT", out_path);
-                    Ok(cmd)
-                }),
-                dispatch: None,
-                convolve: None,
-            },
-        );
+        *TEST_SIGNAL_PROBE.lock().unwrap_or_else(|p| p.into_inner()) = Some(Arc::new(move || {
+            let is_healthy = healthy_hook.load(Ordering::SeqCst);
+            let fp = u64::from(is_healthy);
+            let cfg = disc_os_ffi::signal::ProbeConfig {
+                timeout: Duration::from_millis(200),
+                failure_cooldown: Duration::from_secs(10),
+            };
+            coord_hook.probe_with(cfg, fp, false, |timeout| {
+                let id = seq_hook.fetch_add(1, Ordering::SeqCst);
+                let out_path = std::env::temp_dir().join(format!(
+                    "disc-remap-dsp-test-{}-{id}.txt",
+                    std::process::id()
+                ));
+                let exe = std::env::current_exe().expect("test binary");
+                let mut cmd = std::process::Command::new(exe);
+                cmd.arg("--exact")
+                    .arg("sound::remap::tests::remap_dsp_sim_child_worker")
+                    .arg("--nocapture")
+                    .env(
+                        "DISC_TEST_REMAP_DSP_MODE",
+                        if is_healthy { "healthy" } else { "hang" },
+                    )
+                    .env("DISC_TEST_REMAP_DSP_OUT", &out_path);
+                let res =
+                    disc_os_ffi::signal::run_isolated_child_probe(&mut cmd, &out_path, timeout);
+                let _ = std::fs::remove_file(&out_path);
+                match res {
+                    Ok(report) => report,
+                    Err(err) => disc_os_ffi::signal::Report::unavailable(err),
+                }
+            })
+        }));
+        let _guard = TestSignalProbeGuard;
 
         let started = Instant::now();
         let plan_wedged = resolve_hw_compute(AcceleratorChoice::Npu);

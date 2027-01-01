@@ -140,22 +140,46 @@ fn frame_candidates(
 fn cached_compute_report() -> Option<disc_os_ffi::compute::Report> {
     disc_os_ffi::compute::cached_probe()
 }
+#[cfg(not(test))]
 fn cached_signal_report() -> Option<disc_os_ffi::signal::Report> {
     disc_os_ffi::signal::cached_probe()
+}
+#[cfg(test)]
+fn cached_signal_report() -> Option<disc_os_ffi::signal::Report> {
+    tests::test_cached_signal_report()
 }
 /// Runs or reuses the isolated, time-bounded DSP probe. May wait up to
 /// `disc_os_ffi::signal::PROBE_TIMEOUT` on a cold or wedged driver before
 /// returning a scoped unavailable report; never loads the DSP driver in-process
 /// during discovery.
+#[cfg(not(test))]
 fn signal_report() -> disc_os_ffi::signal::Report {
     disc_os_ffi::signal::probe()
+}
+#[cfg(test)]
+fn signal_report() -> disc_os_ffi::signal::Report {
+    tests::test_signal_report(false)
 }
 /// Runs a single-flight, time-bounded, process-isolated DSP probe refresh so
 /// passive snapshot readers (`cached_devices`, `status`) observe recovery once
 /// a previously wedged DSP driver becomes healthy.
 #[allow(dead_code)]
+#[cfg(not(test))]
 pub fn refresh_signal() {
     let _ = disc_os_ffi::signal::refresh_probe();
+}
+#[allow(dead_code)]
+#[cfg(test)]
+pub fn refresh_signal() {
+    let _ = tests::test_signal_report(true);
+}
+#[cfg(not(test))]
+fn signal_snapshot() -> disc_os_ffi::signal::ProbeSnapshot {
+    disc_os_ffi::signal::probe_snapshot()
+}
+#[cfg(test)]
+fn signal_snapshot() -> disc_os_ffi::signal::ProbeSnapshot {
+    tests::test_signal_snapshot()
 }
 /// Schedules at most one bounded background thread to refresh the isolated DSP
 /// probe snapshot for UI Settings paths.
@@ -584,7 +608,7 @@ fn inventory(
 /// snapshots without initiating a live hardware or DSP driver probe.
 pub fn status() -> Value {
     let compute = disc_os_ffi::compute::probe_snapshot();
-    let signal = disc_os_ffi::signal::probe_snapshot();
+    let signal = signal_snapshot();
     let memory = disc_os_ffi::accel::accelerator_snapshot();
     let mut result = report(compute.report.as_ref(), signal.report.as_ref());
     result["discovery"] = json!({
@@ -2147,62 +2171,122 @@ mod tests {
         }
     }
 
-    #[test]
-    fn dsp_probe_hang_is_bounded_scoped_and_recovers_to_simulated_dsp() {
-        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-        use std::sync::Arc;
-        use std::time::Duration;
+    struct TestSignalHarness {
+        coord: disc_os_ffi::signal::ProbeCoordinator,
+        config: disc_os_ffi::signal::ProbeConfig,
+        healthy: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        spawns: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    }
 
-        let healthy = Arc::new(AtomicBool::new(false));
-        let spawns = Arc::new(AtomicUsize::new(0));
-        let dsp_dispatches = Arc::new(AtomicUsize::new(0));
-
-        let healthy_fp = Arc::clone(&healthy);
-        let healthy_cmd = Arc::clone(&healthy);
-        let spawns_cmd = Arc::clone(&spawns);
-        let dsp_dispatches_cb = Arc::clone(&dsp_dispatches);
-
-        let _sim = disc_os_ffi::signal::install_probe_simulation(
-            disc_os_ffi::signal::ProbeSimulation {
-                config: disc_os_ffi::signal::ProbeConfig {
-                    timeout: Duration::from_millis(200),
-                    failure_cooldown: Duration::from_secs(10),
-                },
-                fingerprint: Arc::new(move || u64::from(healthy_fp.load(Ordering::SeqCst))),
-                build_command: Arc::new(move |out_path| {
-                    spawns_cmd.fetch_add(1, Ordering::SeqCst);
-                    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    impl TestSignalHarness {
+        fn probe(&self, force_refresh: bool) -> disc_os_ffi::signal::Report {
+            let is_healthy = self.healthy.load(std::sync::atomic::Ordering::SeqCst);
+            let fp = u64::from(is_healthy);
+            self.coord
+                .probe_with(self.config, fp, force_refresh, |timeout| {
+                    let id = self.spawns.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    let out_path = std::env::temp_dir().join(format!(
+                        "disc-accel-dsp-test-{}-{id}.txt",
+                        std::process::id()
+                    ));
+                    let exe = std::env::current_exe().expect("test binary");
                     let mut cmd = std::process::Command::new(exe);
                     cmd.arg("--exact")
                         .arg("accelerator::tests::accelerator_dsp_sim_child_worker")
                         .arg("--nocapture")
                         .env(
                             "DISC_TEST_ACCEL_DSP_MODE",
-                            if healthy_cmd.load(Ordering::SeqCst) {
-                                "healthy"
-                            } else {
-                                "hang"
-                            },
+                            if is_healthy { "healthy" } else { "hang" },
                         )
-                        .env("DISC_TEST_ACCEL_DSP_OUT", out_path);
-                    Ok(cmd)
-                }),
-                dispatch: Some(Arc::new(move |pixels, width, height, scale| {
-                    dsp_dispatches_cb.fetch_add(1, Ordering::SeqCst);
-                    cpu_tiled(pixels, width, height, scale, width, false)
-                })),
-                convolve: None,
+                        .env("DISC_TEST_ACCEL_DSP_OUT", &out_path);
+                    let res =
+                        disc_os_ffi::signal::run_isolated_child_probe(&mut cmd, &out_path, timeout);
+                    let _ = std::fs::remove_file(&out_path);
+                    match res {
+                        Ok(report) => report,
+                        Err(err) => disc_os_ffi::signal::Report::unavailable(err),
+                    }
+                })
+        }
+    }
+
+    static TEST_SIGNAL_HARNESS: Mutex<Option<std::sync::Arc<TestSignalHarness>>> = Mutex::new(None);
+
+    pub(super) fn test_signal_report(force_refresh: bool) -> disc_os_ffi::signal::Report {
+        let harness = TEST_SIGNAL_HARNESS
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        match harness {
+            Some(h) => h.probe(force_refresh),
+            None if force_refresh => disc_os_ffi::signal::refresh_probe(),
+            None => disc_os_ffi::signal::probe(),
+        }
+    }
+
+    pub(super) fn test_cached_signal_report() -> Option<disc_os_ffi::signal::Report> {
+        let harness = TEST_SIGNAL_HARNESS
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        match harness {
+            Some(h) => h.coord.cached_report(),
+            None => disc_os_ffi::signal::cached_probe(),
+        }
+    }
+
+    pub(super) fn test_signal_snapshot() -> disc_os_ffi::signal::ProbeSnapshot {
+        let harness = TEST_SIGNAL_HARNESS
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        match harness {
+            Some(h) => h.coord.snapshot(),
+            None => disc_os_ffi::signal::probe_snapshot(),
+        }
+    }
+
+    struct TestSignalHarnessGuard;
+    impl Drop for TestSignalHarnessGuard {
+        fn drop(&mut self) {
+            *TEST_SIGNAL_HARNESS
+                .lock()
+                .unwrap_or_else(|p| p.into_inner()) = None;
+        }
+    }
+
+    #[test]
+    fn dsp_probe_hang_is_bounded_scoped_and_recovers_when_healthy() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::sync::Arc;
+        use std::time::Duration;
+
+        let healthy = Arc::new(AtomicBool::new(false));
+        let spawns = Arc::new(AtomicUsize::new(0));
+        let harness = Arc::new(TestSignalHarness {
+            coord: disc_os_ffi::signal::ProbeCoordinator::new(),
+            config: disc_os_ffi::signal::ProbeConfig {
+                timeout: Duration::from_millis(200),
+                failure_cooldown: Duration::from_secs(10),
             },
-        );
+            healthy: Arc::clone(&healthy),
+            spawns: Arc::clone(&spawns),
+        });
+        *TEST_SIGNAL_HARNESS
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = Some(harness);
+        let _guard = TestSignalHarnessGuard;
 
         // 1. Passive cached_devices() does not spawn a probe worker before probing.
         let initial_cached = cached_devices();
-        assert!(initial_cached.iter().any(|d| d["id"] == "cpu" && d["available"] == true));
+        assert!(initial_cached
+            .iter()
+            .any(|d| d["id"] == "cpu" && d["available"] == true));
         assert!(!initial_cached.iter().any(|d| d["id"] == "dsp"));
         assert_eq!(spawns.load(Ordering::SeqCst), 0);
 
         // 2. Live signal_report() and DSP selection return in bounded time with scoped
-        //    unavailable reason when the simulated loader hangs, preserving CPU fallback.
+        //    unavailable reason when the isolated child hangs, preserving CPU fallback.
         let started = Instant::now();
         let wedged_signal = signal_report();
         let listed = inventory(None, Some(&wedged_signal));
@@ -2210,7 +2294,9 @@ mod tests {
             started.elapsed() < Duration::from_secs(5),
             "signal_report() hung on wedged DSP loader"
         );
-        assert!(listed.iter().any(|d| d["id"] == "cpu" && d["available"] == true));
+        assert!(listed
+            .iter()
+            .any(|d| d["id"] == "cpu" && d["available"] == true));
         assert!(!listed.iter().any(|d| d["id"] == "dsp"));
         assert_eq!(spawns.load(Ordering::SeqCst), 1);
 
@@ -2236,7 +2322,10 @@ mod tests {
         };
         let (sel, reason) = selection(&dsp_opts, None, cached_signal_report().as_ref(), None);
         assert_eq!(sel, "cpu");
-        assert!(reason.contains("DSP:") && reason.contains("timed out"), "{reason}");
+        assert!(
+            reason.contains("DSP:") && reason.contains("timed out"),
+            "{reason}"
+        );
 
         // Executing a frame with accelerator="dsp" while wedged falls back cleanly to CPU.
         let pixels = vec![0.5f32; 8 * 8 * 3];
@@ -2244,12 +2333,12 @@ mod tests {
         assert_eq!(wedged_receipt["backend"], "cpu");
         assert_eq!(wedged_receipt["dsp_tiles"], 0);
         assert!(wedged_receipt["cpu_tiles"].as_u64().unwrap() > 0);
-        assert_eq!(dsp_dispatches.load(Ordering::SeqCst), 0);
         // Repeated probe within cooldown did not spawn another worker.
         assert_eq!(spawns.load(Ordering::SeqCst), 1);
 
-        // 3. Simulated driver recovers -> refresh_signal() observes healthy DSP and
-        //    execution runs on the simulated DSP backend!
+        // 3. Driver recovers -> refresh_signal() observes healthy DSP in cached
+        //    inventory, passive status, and backend selection without any fake
+        //    production dispatch override.
         healthy.store(true, Ordering::SeqCst);
         refresh_signal();
         assert_eq!(spawns.load(Ordering::SeqCst), 2);
@@ -2267,11 +2356,5 @@ mod tests {
             selection(&dsp_opts, None, cached_signal_report().as_ref(), None);
         assert_eq!(sel_ok, "dsp");
         assert_eq!(reason_ok, "DSP available");
-
-        let (_, healthy_receipt) = benchmark(&pixels, 8, 8, 1, Some(&dsp_opts)).unwrap();
-        assert_eq!(healthy_receipt["backend"], "dsp", "{healthy_receipt}");
-        assert_eq!(healthy_receipt["cpu_tiles"], 0, "{healthy_receipt}");
-        assert!(healthy_receipt["dsp_tiles"].as_u64().unwrap() > 0, "{healthy_receipt}");
-        assert!(dsp_dispatches.load(Ordering::SeqCst) > 0);
     }
 }
