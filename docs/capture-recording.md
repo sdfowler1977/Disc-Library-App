@@ -105,3 +105,11 @@ journal, at least three video samples and a nonempty audio fragment.
 The non-default encoder case leaves capture and recovery budgets unchanged.
 Its subsequent single-track WAV export uses the MP4 reader fixture reserve
 of zero bytes with the Standard ceiling and allocation checks intact.
+
+## Concurrent studio checks
+
+The shared scheduler fixture submits eight sources with max_workers set to
+two. Its spawn count belongs to one process. Tests that change the settings
+directory or audio selection also use private processes. Each child runs
+the named check and must report exactly one pass with a successful exit.
+The parent suite and the pages within each refresh round remain concurrent.

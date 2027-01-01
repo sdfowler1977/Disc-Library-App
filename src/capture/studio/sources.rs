@@ -5306,6 +5306,13 @@ fn poll_refresh_round(sources: &mut [WebPageFrameSource]) -> bool {
 
 #[test]
 fn multiple_web_page_sources_share_scheduler_instead_of_spawning_per_source() {
+    // The spawn counter covers every page in the process. Keep all eight
+    // sources concurrent on one scheduler without counting unrelated pages.
+    super::with_private_process(check_shared_page_scheduler);
+}
+
+#[cfg(test)]
+fn check_shared_page_scheduler() {
     let _budget = page_fixture_budget();
     use std::time::SystemTime;
     let suffix = SystemTime::now()

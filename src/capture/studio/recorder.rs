@@ -13975,24 +13975,7 @@ mod tests {
 
     #[test]
     fn selected_desktop_and_app_audio_sources_wire_into_live_studio_mixer_and_tracks() {
-        // The device selection is process-wide. Exercise the real setter and
-        // readers without changing the format of concurrent mixer sessions.
-        let thread = std::thread::current();
-        let name = thread.name().expect("recorder test name");
-        if !std::env::args_os().skip(1).eq(["--exact", name]) {
-            let result = std::process::Command::new(std::env::current_exe().unwrap())
-                .args(["--exact", name])
-                .output()
-                .expect("run with a private desktop audio selection");
-            let stdout = String::from_utf8_lossy(&result.stdout);
-            assert!(
-                result.status.success() && stdout.contains("1 passed"),
-                "{name}: {stdout}\n{}",
-                String::from_utf8_lossy(&result.stderr)
-            );
-            return;
-        }
-        check_desktop_and_app_audio_selection();
+        super::super::with_private_process(check_desktop_and_app_audio_selection);
     }
 
     fn check_desktop_and_app_audio_selection() {

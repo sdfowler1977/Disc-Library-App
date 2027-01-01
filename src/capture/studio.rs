@@ -1372,6 +1372,28 @@ pub fn resize_bgra_frame(src: &Frame, dst_w: u32, dst_h: u32, filter: &str) -> R
     Frame::from_bgra(dst_w, dst_h, src.pts_ms, out)
 }
 
+// Device selection, the data directory and scheduler counters are
+// process-wide. Run only their owners in a fresh process so the suite
+// remains parallel and each owner still drives the real shared state.
+#[cfg(test)]
+fn with_private_process(check: fn()) {
+    let thread = std::thread::current();
+    let name = thread.name().expect("studio test name");
+    if std::env::args_os().skip(1).eq(["--exact", name]) {
+        return check();
+    }
+    let result = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", name])
+        .output()
+        .expect("run with private studio state");
+    let stdout = String::from_utf8_lossy(&result.stdout);
+    assert!(
+        result.status.success() && stdout.contains("1 passed"),
+        "{name}: {stdout}\n{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1440,7 +1462,10 @@ mod tests {
 
     #[test]
     fn private_data_redaction_precedes_preview_record_and_stream() {
-        let _guard = crate::overrides::test_env_lock();
+        super::with_private_process(check_redaction_order);
+    }
+
+    fn check_redaction_order() {
         let dir = crate::overrides::TestDataDir::new("redaction-studio");
         let mut session = StudioSession::new(&EngineSettings::default(), studio_scene()).unwrap();
         let original = [17, 88, 205, 255];
