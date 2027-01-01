@@ -1753,8 +1753,11 @@ impl App {
             self.edit.eject,
         );
         let half1 = (iw1 - 6) / 2;
-        self.btn(c, x1 + 12, b1 + 90, half1, 24, "cap_src_mgr_open", "Sources & Overlays", 0);
-        self.btn(c, x1 + 12 + half1 + 6, b1 + 90, iw1 - half1 - 6, 24, "cap_radio_open", "Radio & Podcasts", 0);
+        // Match the adjacent assistance segment height of 26 logical pixels.
+        // Three App::toggle rows of 30 put this row at 90. The pane uses
+        // 12-pixel insets and a 6-pixel gutter between the two buttons.
+        self.btn(c, x1 + 12, b1 + 90, half1, 26, "cap_src_mgr_open", "Sources & Overlays", 0);
+        self.btn(c, x1 + 12 + half1 + 6, b1 + 90, iw1 - half1 - 6, 26, "cap_radio_open", "Radio & Podcasts", 0);
 
         let pb_label = self
             .pb_list

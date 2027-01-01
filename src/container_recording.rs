@@ -10177,6 +10177,7 @@ struct QtSample {
 
 struct QtAudioTrack {
     name: String,
+    language: [u8; 3],
     fourcc: [u8; 4],
     entry: Vec<u8>,
     timescale: u32,
@@ -10205,6 +10206,7 @@ struct QuickTimeWriter {
     v_config_range: Option<(usize, usize)>,
     v_samples: Vec<QtSample>,
     a_name: String,
+    a_language: [u8; 3],
     a_fourcc: Option<[u8; 4]>,
     a_entry: Vec<u8>,
     a_timescale: u32,
@@ -10437,6 +10439,7 @@ impl QuickTimeWriter {
             ) {
                 extra_audio.push(QtAudioTrack {
                     name: ex.name.clone(),
+                    language: ex.language,
                     fourcc,
                     entry,
                     timescale: ex.output_rate.max(1),
@@ -10540,6 +10543,7 @@ impl QuickTimeWriter {
             v_config_range,
             v_samples: Vec::new(),
             a_name: options.primary_audio_name.clone(),
+            a_language: options.primary_audio_language,
             a_fourcc,
             a_entry,
             a_timescale: audio_rate.max(1),
@@ -10684,6 +10688,7 @@ impl QuickTimeWriter {
                 self.height,
                 self.video_timescale,
                 v_ms,
+                *b"eng",
                 self.v_fourcc,
                 &self.v_entry,
                 &self.v_samples,
@@ -10703,6 +10708,7 @@ impl QuickTimeWriter {
                     0,
                     self.a_timescale,
                     a_ms,
+                    self.a_language,
                     afourcc,
                     &self.a_entry,
                     &self.a_samples,
@@ -10726,6 +10732,7 @@ impl QuickTimeWriter {
                 0,
                 ex.timescale,
                 ex_ms,
+                ex.language,
                 ex.fourcc,
                 &ex.entry,
                 &ex.samples,
@@ -10751,6 +10758,7 @@ impl QuickTimeWriter {
                 self.height,
                 1000,
                 sub_ms.max(1),
+                *b"eng",
                 sub.fourcc,
                 &sub.entry,
                 &sub.samples,
@@ -10805,6 +10813,7 @@ fn build_qt_trak(
     height: u32,
     timescale: u32,
     duration_ms: u32,
+    language: [u8; 3],
     sample_fourcc: [u8; 4],
     sample_entry: &[u8],
     samples: &[QtSample],
@@ -10834,8 +10843,15 @@ fn build_qt_trak(
     mdhd.extend_from_slice(&0u32.to_be_bytes());
     mdhd.extend_from_slice(&timescale.to_be_bytes());
     mdhd.extend_from_slice(&(media_ticks.min(u64::from(u32::MAX)) as u32).to_be_bytes());
-    // ISO 639-2 "eng" packed: (('e'-0x60)<<10) | (('n'-0x60)<<5) | ('g'-0x60) = 0x15C7
-    mdhd.extend_from_slice(&if quicktime_brand { 0u16 } else { 0x15C7u16 }.to_be_bytes());
+    // The movie media header uses legacy language code 0 for English
+    // under the QuickTime brand. ISO BMFF mdhd uses three ISO 639-2
+    // letters packed into 15 bits (ISO/IEC 14496-12, section 8.4.2).
+    let packed_language = if quicktime_brand {
+        0
+    } else {
+        disc_library::media_pipeline::mp4::pack_iso639_2(&language)
+    };
+    mdhd.extend_from_slice(&packed_language.to_be_bytes());
     mdhd.extend_from_slice(&0u16.to_be_bytes());
     let mdhd_box = mp4_full_box(b"mdhd", 0, 0, &mdhd);
 
