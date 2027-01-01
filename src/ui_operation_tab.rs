@@ -30,6 +30,9 @@ fn widget_list(kind: &str, key: &str) -> Vec<&'static str> {
     }
     items
 }
+fn operation_field_description(kind: &str, key: &str) -> Option<&'static str> {
+    operation_widget()["controls"][kind]["field_descriptions"][key].as_str()
+}
 pub(crate) fn is_secret_operation_field(kind: &str, key: &str) -> bool {
     widget_list(kind, "fields")
         .iter()
@@ -14625,6 +14628,12 @@ fn operation_result_lines(
                 return Some((lines, "Details"));
             }
         }
+        if matches!(kind, "copy_repair" | "verified_copy_repair") {
+            let lines = format_copy_repair_lines(resp);
+            if !lines.is_empty() {
+                return Some((lines, "Regions"));
+            }
+        }
         if matches!(
             kind,
             "audio_loudness"
@@ -14959,6 +14968,8 @@ fn operation_result_lines(
                 | "motion_blur"
                 | "bloom_effect"
                 | "watercolor_effect"
+                | "copy_repair"
+                | "verified_copy_repair"
                 | "emboss_effect"
         ) {
             let mut lines = Vec::new();
@@ -15143,6 +15154,193 @@ fn format_portable_transfer_lines(resp: &OperationValue) -> Vec<String> {
     }
     for warning in resp["warnings"].as_array().into_iter().flatten() {
         push_wrapped(&mut lines, text(warning));
+    }
+    lines
+}
+
+fn format_copy_repair_media_line(label: &str, media: &OperationValue) -> Option<String> {
+    let kind = media["kind"].as_str()?;
+    let mut parts = vec![format!("{label}: {kind}")];
+    if let Some(file) = media["file"].as_str().filter(|s| !s.is_empty()) {
+        parts.push(file.to_owned());
+    }
+    if let Some(playable) = media["playable"].as_bool() {
+        parts.push(if playable {
+            "playable".to_owned()
+        } else {
+            "damaged".to_owned()
+        });
+    }
+    if let Some(frames) = media["frames"].as_u64() {
+        parts.push(format!("{frames} frames"));
+    }
+    if let Some(repaired_playable) = media["repaired_playable"].as_bool() {
+        let repaired_frames = media["repaired_frames"].as_u64().unwrap_or(0);
+        parts.push(format!(
+            "repaired: {} ({repaired_frames} frames)",
+            if repaired_playable {
+                "playable"
+            } else {
+                "damaged"
+            }
+        ));
+    }
+    let concealed = media["concealed_macroblocks"].as_u64().unwrap_or(0);
+    let damaged_pics = media["damaged_pictures"].as_u64().unwrap_or(0);
+    let skipped = media["skipped_packets"].as_u64().unwrap_or(0);
+    let resynced = media["resynced_packets"].as_u64().unwrap_or(0);
+    if concealed > 0 || damaged_pics > 0 || skipped > 0 || resynced > 0 {
+        parts.push(format!(
+            "damage: {damaged_pics} pics, {concealed} MBs, {skipped} skipped, {resynced} resynced"
+        ));
+    }
+    if let Some(err) = media["error"].as_str().filter(|s| !s.is_empty()) {
+        parts.push(format!("error: {err}"));
+    }
+    if let Some(note) = media["note"].as_str().filter(|s| !s.is_empty()) {
+        parts.push(note.to_owned());
+    }
+    Some(parts.join("  ·  "))
+}
+
+fn format_copy_repair_copies_and_regions(
+    lines: &mut Vec<String>,
+    container: &OperationValue,
+    indent: &str,
+) {
+    if let Some(copies) = container["copies"].as_array() {
+        for (idx, copy) in copies.iter().enumerate() {
+            let path = copy["path"].as_str().unwrap_or("(unnamed)");
+            let kind = copy["kind"].as_str().unwrap_or("file");
+            let status = if copy["sidecar_verified"].as_bool().unwrap_or(false) {
+                "source SHA-256 verified"
+            } else if copy["same_content"].as_bool().unwrap_or(false) {
+                "matched"
+            } else {
+                "different"
+            };
+            let agreement = copy["agreement_percent"].as_f64().unwrap_or(0.0);
+            let covered = copy["covered_blocks"].as_u64().unwrap_or(0);
+            let reason = copy["reason"].as_str().unwrap_or("");
+            let mut text = format!(
+                "{indent}Copy {} [{status}] ({kind})  ·  {agreement:.1}% ({covered} blocks)  ·  {path}",
+                idx + 1
+            );
+            if !reason.is_empty() {
+                text.push_str(&format!("  ·  {reason}"));
+            }
+            push_wrapped(lines, text);
+        }
+    }
+    if let Some(regions) = container["regions"].as_array() {
+        for (idx, region) in regions.iter().enumerate() {
+            let start = region["start"].as_u64().unwrap_or(0);
+            let end = region["end"].as_u64().unwrap_or(0);
+            let length = region["length"].as_u64().unwrap_or(end.saturating_sub(start));
+            let state = region["state"].as_str().unwrap_or("unknown");
+            let mut detail = format!(
+                "{indent}Region {} [{state}]  ·  {start}..{end} ({length} B)",
+                idx + 1
+            );
+            if let Some(proof) = region["proof"].as_str().filter(|s| !s.is_empty()) {
+                detail.push_str(&format!("  ·  proof: {proof}"));
+            }
+            if let Some(donor) = region["from"].as_str().filter(|s| !s.is_empty()) {
+                detail.push_str(&format!("  ·  from: {donor}"));
+            }
+            if let Some(reason) = region["reason"].as_str().filter(|s| !s.is_empty()) {
+                detail.push_str(&format!("  ·  {reason}"));
+            }
+            push_wrapped(lines, detail);
+        }
+    }
+}
+
+fn format_copy_repair_lines(resp: &OperationValue) -> Vec<String> {
+    let mut lines = Vec::new();
+    let action = resp["action"].as_str().unwrap_or("preview");
+    let kind = resp["kind"].as_str().unwrap_or("file");
+    let written = resp["written"].as_bool().unwrap_or(false);
+    let preserved = resp["preserved_original"].as_bool().unwrap_or(true);
+    let blocks = &resp["blocks"];
+    let total = blocks["total"].as_u64().unwrap_or(0);
+    let intact = blocks["intact"].as_u64().unwrap_or(0);
+    let repaired = blocks["repaired"].as_u64().unwrap_or(0);
+    let unrecoverable = blocks["unrecoverable"].as_u64().unwrap_or(0);
+    let recovered = resp["bytes_recovered"].as_u64().unwrap_or(0);
+    let action_label = if action == "repair" { "Repair" } else { "Preview" };
+    let write_label = if written {
+        if preserved {
+            "written (original preserved)"
+        } else {
+            "written (in place)"
+        }
+    } else {
+        "not written"
+    };
+    let mut headline = format!(
+        "{action_label} ({kind})  ·  {write_label}  ·  {repaired} repaired / {intact} intact / {unrecoverable} unrecoverable of {total} blocks  ·  {} recovered",
+        format_byte_count(recovered)
+    );
+    if let Some(files_repaired) = resp["files_repaired"].as_u64() {
+        headline.push_str(&format!("  ·  {files_repaired} file(s) repaired"));
+    }
+    push_wrapped(&mut lines, headline);
+
+    if let Some(source) = resp["source"].as_str().filter(|s| !s.is_empty()) {
+        push_wrapped(&mut lines, format!("Source: {source}"));
+    }
+    if let Some(output) = resp["output"].as_str().filter(|s| !s.is_empty()) {
+        push_wrapped(&mut lines, format!("Output: {output}"));
+    }
+    let block_size = resp["block_size"].as_u64().unwrap_or(0);
+    let min_match = resp["min_match_percent"].as_u64().unwrap_or(0);
+    let workers = resp["workers"].as_u64().unwrap_or(0);
+    let resource_mode = resp["resource_mode"].as_str().unwrap_or("standard");
+    push_wrapped(
+        &mut lines,
+        format!(
+            "Settings: sector {block_size} B  ·  min match {min_match}%  ·  {workers} worker(s)  ·  mode {resource_mode}"
+        ),
+    );
+    if let Some(note) = resp["note"].as_str().filter(|s| !s.is_empty()) {
+        push_wrapped(&mut lines, format!("Warning: {note}"));
+    }
+    if let Some(warnings) = resp["warnings"].as_array() {
+        for warning in warnings.iter().filter_map(OperationValue::as_str) {
+            if !warning.is_empty() {
+                push_wrapped(&mut lines, format!("Warning: {warning}"));
+            }
+        }
+    }
+    if let Some(line) = format_copy_repair_media_line("Source media", &resp["media_source"]) {
+        push_wrapped(&mut lines, line);
+    }
+    if let Some(line) = format_copy_repair_media_line("Media", &resp["media"]) {
+        push_wrapped(&mut lines, line);
+    }
+
+    if let Some(files) = resp["files"].as_array() {
+        for (idx, file) in files.iter().enumerate() {
+            let path = file["path"].as_str().unwrap_or("(unnamed)");
+            let size = file["size"].as_u64().unwrap_or(0);
+            let fb = &file["blocks"];
+            let f_intact = fb["intact"].as_u64().unwrap_or(0);
+            let f_repaired = fb["repaired"].as_u64().unwrap_or(0);
+            let f_unrec = fb["unrecoverable"].as_u64().unwrap_or(0);
+            let f_total = fb["total"].as_u64().unwrap_or(0);
+            let f_bytes = file["bytes_recovered"].as_u64().unwrap_or(0);
+            push_wrapped(
+                &mut lines,
+                format!(
+                    "File {}: {path} ({size} B)  ·  {f_repaired} repaired / {f_intact} intact / {f_unrec} unrecoverable of {f_total} blocks  ·  {f_bytes} B recovered",
+                    idx + 1
+                ),
+            );
+            format_copy_repair_copies_and_regions(&mut lines, file, "  ");
+        }
+    } else {
+        format_copy_repair_copies_and_regions(&mut lines, resp, "");
     }
     lines
 }
@@ -17785,6 +17983,8 @@ impl OperationPanel {
                 | "studio_compositor"
                 | "sgi_rgb_sequence"
                 | "contact_sheet"
+                | "verified_copy_repair"
+                | "copy_repair"
                 | "hdr_metadata"
                 | "generation_loss_detection"
                 | "job_notifications"
@@ -20692,7 +20892,9 @@ impl App {
                 "report"
             } else if value == "iso_archive" {
                 "dump"
-            } else if value == "spherical_video" {
+            } else if value == "spherical_video"
+                || matches!(value, "copy_repair" | "verified_copy_repair")
+            {
                 "preview"
             } else if value == "replay_gain_tagging" {
                 self.operation.output.clear();
@@ -24923,6 +25125,11 @@ impl App {
                             format_dlna_lines(&v).join("\n")
                         } else if self.operation.kind == "portable_device_transfer" {
                             format_portable_transfer_lines(&v).join("\n")
+                        } else if matches!(
+                            self.operation.kind,
+                            "copy_repair" | "verified_copy_repair"
+                        ) {
+                            format_copy_repair_lines(&v).join("\n")
                         } else {
                             serde_json::to_string_pretty(&v).unwrap_or_else(|_| v.to_string())
                         }
@@ -26108,6 +26315,20 @@ impl App {
             ("save_locations", "configure") => "Set a separate folder for audio-only or video outputs. An emptied field clears that location and restores the existing default.",
             ("save_locations", "preview") => "Preview the destination a conversion output would receive, including collision renaming and explicit per-job overrides.",
             ("save_locations", _) => "Choose Status to review the saved locations, Configure to change them, or Preview to test a destination.",
+            ("library_search", _) => {
+                let full = operation_field_description("library_search", "include_nfo");
+                let compact = operation_widget()["controls"]["library_search"]["description"]
+                    .as_str()
+                    .unwrap_or("Turning off NFO stops reading NFO files; applied credits stay.");
+                match full {
+                    Some(text)
+                        if disc_library::ui_font::measure_width(text, 14, false) <= width - 48 =>
+                    {
+                        text
+                    }
+                    _ => compact,
+                }
+            }
             _ => operation_widget()["controls"][self.operation.kind]["description"]
                 .as_str()
                 .unwrap_or("Choose an operation. Run it now or add a step for the next render or recording."),
@@ -26802,6 +27023,36 @@ impl App {
                     &format!("op:list:{key}"),
                     &summary,
                     0,
+                );
+            } else if self.operation.kind == "library_search" && key == "include_nfo" {
+                let enabled = self.operation.effective_bool(key);
+                let saved = if self.operation.configured_bools.contains(key) {
+                    " (saved)"
+                } else {
+                    ""
+                };
+                let full_caption = "Read NFO files (keeps applied)";
+                let caption = if disc_library::ui_font::measure_width(full_caption, 13, true) <= col
+                {
+                    full_caption
+                } else {
+                    "Read NFO files"
+                };
+                let state = if enabled {
+                    format!("On{saved}")
+                } else {
+                    format!("Off (keeps applied){saved}")
+                };
+                c.txt(fx, fy, col, caption, 13, true, SOFT);
+                self.btn(
+                    c,
+                    fx,
+                    fy + 22,
+                    col,
+                    35,
+                    "op:toggle:include_nfo",
+                    &state,
+                    if enabled { 2 } else { 0 },
                 );
             } else if self.operation.kind == "audio_declipping" && key == "overwrite" {
                 let enabled = self.operation.effective_bool(key);
@@ -29669,7 +29920,13 @@ impl App {
                         .min(lines.len().saturating_sub(1) / per_page);
                     if lines.len() > per_page {
                         let button_width = if self.operation.kind == "dpx_sequence_export" { 110 } else { 70 };
-                        let numbered = matches!(self.operation.kind, "audio_vibrato" | "library_tag_naming");
+                        let numbered = matches!(
+                            self.operation.kind,
+                            "audio_vibrato"
+                                | "library_tag_naming"
+                                | "copy_repair"
+                                | "verified_copy_repair"
+                        );
                         if numbered {
                             c.txt(x + width - 307, result_y + 9, 125,
                                 &format!("Page {} of {}", page + 1, lines.len().div_ceil(per_page)),
@@ -29796,6 +30053,8 @@ impl App {
                                     | "speech_boost"
                                     | "live_voice_chain"
                                     | "save_locations"
+                                    | "copy_repair"
+                                    | "verified_copy_repair"
                                     | "playback_loops"
                             )
                         {
@@ -57105,6 +57364,332 @@ mod operation_tests {
         app.action("lib:library-filters-apply").unwrap();
         assert_eq!(app.lib.search_json["matched"], 0);
         assert_eq!(app.lib.search_json["include_nfo"], false);
+
+        // 3. Credits already applied via apply_credits / edit_credits still match when NFO is skipped.
+        let applied_movie = lib_root.join("Applied Credits Film (2024).mkv");
+        std::fs::write(&applied_movie, b"untagged-applied-bytes").unwrap();
+        std::fs::write(
+            applied_movie.with_extension("nfo"),
+            "<movie><title>Applied Credits Film</title><director>Stale NFO Dir</director><actor><name>Stale NFO Actor</name></actor></movie>",
+        )
+        .unwrap();
+        crate::engine_cli::gui_operation(
+            "actor_director_tag_search",
+            &json!({
+                "action": "apply_credits",
+                "root": lib_root.display().to_string(),
+                "item": applied_movie.display().to_string(),
+                "actors": ["Applied Lead Actor"],
+                "directors": ["Applied Lead Director"]
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        // Operations UI with include_nfo=false still matches applied credits.
+        app.page = Page::Operations;
+        app.action("op:kind:library_search").unwrap();
+        app.action("op:toggle:include_nfo").unwrap();
+        assert!(!app.operation.effective_bool("include_nfo"));
+        *app.operation.field_mut("root").unwrap() = lib_root.display().to_string();
+        *app.operation.field_mut("actor").unwrap() = "Applied Lead Actor".into();
+        let applied_op_payload = app.operation.payload().unwrap();
+        let applied_op_resp =
+            crate::engine_cli::gui_operation("library_search", &applied_op_payload).unwrap();
+        assert_eq!(applied_op_resp["include_nfo"], false);
+        assert_eq!(applied_op_resp["matched"], 1);
+        assert_eq!(
+            applied_op_resp["results"][0]["path"],
+            applied_movie.display().to_string()
+        );
+        assert_eq!(applied_op_resp["nfo_errors"], json!([]));
+
+        // Operations field_descriptions wiring and readability at 640x480 and 1440x900.
+        let field_desc = operation_field_description("library_search", "include_nfo")
+            .expect("include_nfo field description wired from operations.dzv3");
+        assert!(
+            field_desc.contains("stops reading NFO files")
+                && field_desc.contains("apply_credits")
+                && field_desc.contains("edit_credits"),
+            "{field_desc}"
+        );
+        let compact_desc = operation_widget()["controls"]["library_search"]["description"]
+            .as_str()
+            .expect("library_search description");
+        assert!(
+            disc_library::ui_font::measure_width(compact_desc, 14, false) <= 604 - 48,
+            "Operations compact hint must fit at 640x480: {compact_desc}"
+        );
+        let mut small_canvas = Canvas::new(640, 480);
+        app.draw(&mut small_canvas);
+        let mut unscaled_small_canvas = Canvas::new_scaled(640, 480, 1.0);
+        app.draw(&mut unscaled_small_canvas);
+
+        // Library popup renders cleanly at 640x480 (both auto-scaled and 1:1 logical)
+        // with zero overlap, in-bounds hits, readable NFO wording, and applied credits
+        // still found when Skip NFO is active.
+        app.page = Page::Library;
+        app.lib.library_view = true;
+        app.lib.search_filters_open = true;
+        for (mode, c) in [
+            ("auto-scaled 640x480", &mut small_canvas),
+            ("unscaled 640x480", &mut unscaled_small_canvas),
+        ] {
+            app.draw(c);
+            for action in [
+                "lib:library-filter-nfo-default",
+                "lib:library-filter-nfo-on",
+                "lib:library-filter-nfo-off",
+                "lib:library-filters-apply",
+                "lib:library-filters-close",
+            ] {
+                let hit = app
+                    .hits
+                    .iter()
+                    .find(|h| h.action == action)
+                    .unwrap_or_else(|| panic!("{mode} Library filters popup missing {action}"));
+                assert!(
+                    hit.x >= 0
+                        && hit.y >= 0
+                        && c.px(hit.x + hit.w) <= 640
+                        && c.px(hit.y + hit.h) <= 480,
+                    "{mode} hit out of bounds for {action}: ({}, {}, {}, {})",
+                    hit.x,
+                    hit.y,
+                    hit.w,
+                    hit.h
+                );
+            }
+            for (i, a) in app.hits.iter().enumerate() {
+                assert!(
+                    a.x >= 0
+                        && a.y >= 0
+                        && c.px(a.x + a.w) <= 640
+                        && c.px(a.y + a.h) <= 480,
+                    "{mode} popup hit {} out of bounds: ({}, {}, {}, {})",
+                    a.action,
+                    a.x,
+                    a.y,
+                    a.w,
+                    a.h
+                );
+                for b in &app.hits[i + 1..] {
+                    assert!(
+                        a.x + a.w <= b.x
+                            || b.x + b.w <= a.x
+                            || a.y + a.h <= b.y
+                            || b.y + b.h <= a.y,
+                        "{mode} popup overlapping hits: {} vs {}",
+                        a.action,
+                        b.action
+                    );
+                }
+            }
+        }
+        assert!(
+            disc_library::ui_font::measure_width(
+                crate::library_search::INCLUDE_NFO_POPUP_NOTE_COMPACT,
+                13,
+                false
+            ) <= 544,
+            "compact NFO clarification must fit within 640x480 popup span (544px)"
+        );
+        assert!(
+            disc_library::ui_font::measure_width(
+                crate::library_search::INCLUDE_NFO_POPUP_NOTE_WIDE,
+                13,
+                false
+            ) <= 908,
+            "wide NFO clarification must fit within wide popup span (908px)"
+        );
+
+        app.lib.search_director.clear();
+        app.lib.search_actor = "Applied Lead Actor".into();
+        app.action("lib:library-filter-nfo-off").unwrap();
+        app.action("lib:library-filters-apply").unwrap();
+        assert_eq!(app.lib.search_json["include_nfo"], false);
+        assert_eq!(app.lib.search_json["matched"], 1);
+        assert_eq!(
+            app.lib.search_json["results"][0]["path"],
+            applied_movie.display().to_string()
+        );
+    }
+
+    #[test]
+    fn library_search_compact_popup_reaches_all_twenty_filter_fields_without_overlap() {
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("library-search-compact-twenty-fields");
+        let lib_root = data.path.join("library");
+        std::fs::create_dir_all(&lib_root).unwrap();
+
+        let movie = lib_root.join("Stalker (1979).mkv");
+        std::fs::write(&movie, b"untagged-compact-filter-bytes").unwrap();
+        std::fs::write(
+            movie.with_extension("nfo"),
+            "<movie><title>Stalker</title><year>1979</year><genre>Science Fiction</genre><director>Andrei Tarkovsky</director><actor><name>Alexander Kaidanovsky</name></actor></movie>",
+        )
+        .unwrap();
+
+        let all_twenty_fields = [
+            "lib:edit:library-search-actor",
+            "lib:edit:library-search-director",
+            "lib:edit:library-search-person",
+            "lib:edit:library-search-genre",
+            "lib:edit:library-search-collection",
+            "lib:edit:library-search-workers",
+            "lib:edit:library-search-audio-lang",
+            "lib:edit:library-search-sub-lang",
+            "lib:edit:library-search-codec",
+            "lib:edit:library-search-resolution",
+            "lib:edit:library-search-artist",
+            "lib:edit:library-search-album",
+            "lib:edit:library-search-year-min",
+            "lib:edit:library-search-year-max",
+            "lib:edit:library-search-min-dur",
+            "lib:edit:library-search-max-dur",
+            "lib:edit:library-search-min-bitrate",
+            "lib:edit:library-search-max-bitrate",
+            "lib:edit:library-search-limit",
+            "lib:edit:library-search-offset",
+        ];
+        assert_eq!(all_twenty_fields.len(), 20);
+
+        let assert_in_bounds_no_overlap = |app: &App, c: &Canvas, label: &str| {
+            for (i, a) in app.hits.iter().enumerate() {
+                assert!(
+                    a.x >= 0
+                        && a.y >= 0
+                        && c.px(a.x + a.w) <= c.w
+                        && c.px(a.y + a.h) <= c.h,
+                    "{label}: hit {} out of bounds: ({}, {}, {}, {}) in {}x{}",
+                    a.action,
+                    a.x,
+                    a.y,
+                    a.w,
+                    a.h,
+                    c.w,
+                    c.h
+                );
+                for b in &app.hits[i + 1..] {
+                    assert!(
+                        a.x + a.w <= b.x
+                            || b.x + b.w <= a.x
+                            || a.y + a.h <= b.y
+                            || b.y + b.h <= a.y,
+                        "{label}: overlapping hits {} vs {}",
+                        a.action,
+                        b.action
+                    );
+                }
+            }
+        };
+
+        let mut app = App::new(start(true));
+        app.cfg.dest = lib_root.display().to_string();
+        app.page = Page::Library;
+        app.lib.library_view = true;
+        app.lib.search_filters_open = true;
+
+        // Compact popup across 640x480 (1:1), 800x600 (1:1), and 1200x480 (1:1):
+        // every page is non-overlapping and in bounds, and the 3 pages together expose all 20 fields.
+        let page_actions = [
+            "lib:library-filters-page-credits",
+            "lib:library-filters-page-media",
+            "lib:library-filters-page-ranges",
+        ];
+        for (label, w, h) in [
+            ("compact 640x480", 640, 480),
+            ("compact 800x600", 800, 600),
+            ("compact 1200x480", 1200, 480),
+        ] {
+            let mut canvas = Canvas::new_scaled(w, h, 1.0);
+            let mut reached = std::collections::BTreeSet::new();
+            for page_action in page_actions {
+                app.action(page_action).unwrap();
+                app.draw(&mut canvas);
+                assert_in_bounds_no_overlap(&app, &canvas, &format!("{label} {page_action}"));
+                if label == "compact 640x480" {
+                    let png = crate::snapshot_png::encode(
+                        canvas.w as usize,
+                        canvas.h as usize,
+                        canvas.data(),
+                        &[],
+                    );
+                    assert!(
+                        png.starts_with(b"\x89PNG\r\n\x1a\n"),
+                        "compact popup headless render must produce a valid PNG"
+                    );
+                    if let Some(dir) = std::env::var_os("DISC_TEST_RENDER") {
+                        let dir = std::path::PathBuf::from(dir);
+                        std::fs::create_dir_all(&dir).unwrap();
+                        let suffix = page_action
+                            .strip_prefix("lib:library-filters-page-")
+                            .unwrap_or("page");
+                        std::fs::write(
+                            dir.join(format!("library-search-compact-popup-{suffix}.png")),
+                            &png,
+                        )
+                        .unwrap();
+                        if page_action == "lib:library-filters-page-credits" {
+                            std::fs::write(dir.join("library-search-compact-popup.png"), &png)
+                                .unwrap();
+                        }
+                    }
+                }
+                for tab in page_actions {
+                    assert!(
+                        app.hits.iter().any(|hit| hit.action == tab),
+                        "{label}: missing page tab {tab}"
+                    );
+                }
+                for hit in &app.hits {
+                    if hit.action.starts_with("lib:edit:library-search-") {
+                        reached.insert(hit.action.clone());
+                    }
+                }
+            }
+            for field in all_twenty_fields {
+                assert!(
+                    reached.contains(field),
+                    "{label}: filter field {field} not reachable in compact popup"
+                );
+            }
+            assert_eq!(reached.len(), 20, "{label}: expected 20 filter fields");
+        }
+
+        // Verify wide layout (1440x900 and 1200x750) still shows all 20 fields directly without overlap.
+        for (label, w, h) in [("wide 1440x900", 1440, 900), ("wide 1200x750", 1200, 750)] {
+            let mut canvas = Canvas::new(w, h);
+            app.draw(&mut canvas);
+            assert_in_bounds_no_overlap(&app, &canvas, label);
+            for field in all_twenty_fields {
+                assert!(
+                    app.hits.iter().any(|hit| hit.action == field),
+                    "{label}: wide popup missing {field}"
+                );
+            }
+        }
+
+        // Edit fields across multiple compact pages (Credits & Tags + Ranges & Limits) and apply.
+        let mut small = Canvas::new_scaled(640, 480, 1.0);
+        app.action("lib:library-filters-page-credits").unwrap();
+        app.draw(&mut small);
+        app.action("lib:edit:library-search-director").unwrap();
+        app.input("Andrei Tarkovsky");
+        app.action("lib:library-filters-page-ranges").unwrap();
+        app.draw(&mut small);
+        app.action("lib:edit:library-search-year-min").unwrap();
+        app.input("1975");
+        app.action("lib:edit:library-search-limit").unwrap();
+        app.input("5");
+        app.action("lib:library-filters-apply").unwrap();
+        assert_eq!(app.lib.search_json["matched"], 1);
+        assert_eq!(
+            app.lib.search_json["results"][0]["path"],
+            movie.display().to_string()
+        );
+        assert_eq!(app.lib.search_year_min, "1975");
+        assert_eq!(app.lib.search_limit, "5");
     }
 
     #[test]
@@ -57485,5 +58070,190 @@ mod operation_tests {
         );
         assert!(dest.join("Track").join("Renamed.wav").is_file());
         assert!(dest.join("Track").join("Renamed.srt").is_file());
+    }
+
+    #[test]
+    fn copy_repair_and_verified_copy_repair_panels_paginate_complete_reports() {
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("copy-repair-panel");
+
+        // Build a 24-sector source with alternating damaged runs so the report
+        // contains many distinct regions (intact, repaired, and unrecoverable)
+        // that span multiple result pages in the native Operations panel.
+        let mut intact = Vec::with_capacity(24 * 512);
+        for sector in 0..24u8 {
+            intact.extend(std::iter::repeat(sector.wrapping_mul(17).wrapping_add(3)).take(512));
+        }
+        let mut damaged = intact.clone();
+        for sector in [1usize, 3, 5, 7, 9, 11, 13, 15, 17, 19, 23] {
+            damaged[sector * 512..(sector + 1) * 512].fill(0);
+        }
+        let source = data.path.join("source.bin");
+        let copy_a = data.path.join("copy-a.bin");
+        let copy_b = data.path.join("copy-b.bin");
+        let output = data.path.join("repaired.bin");
+        fs::write(&source, &damaged).unwrap();
+        // Truncate donors after sector 22 so sector 23 is unrecoverable.
+        fs::write(&copy_a, &intact[..22 * 512]).unwrap();
+        fs::write(&copy_b, &intact[..22 * 512]).unwrap();
+
+        for kind in ["copy_repair", "verified_copy_repair"] {
+            let mut app = App::new(start(true));
+            let mut canvas = Canvas::new(1440, 900);
+            app.action("operations_page").unwrap();
+            app.action(&format!("op:kind:{kind}")).unwrap();
+            assert_eq!(app.operation.action, "preview");
+
+            let mut reached = BTreeSet::new();
+            for page in 0..3 {
+                app.action(&format!("op:fields:{page}")).unwrap();
+                app.draw(&mut canvas);
+                reached.extend(app.hits.iter().map(|h| h.action.clone()));
+            }
+            for expected_action in [
+                "op:field:source",
+                "op:list:copies",
+                "op:field:output",
+                "op:field:workers",
+                "op:field:block_size",
+                "op:field:min_match_percent",
+                "op:field:expected_sha256",
+                "op:toggle:overwrite",
+                "op:choice:resource_mode:standard",
+                "op:action:preview",
+                "op:action:repair",
+                "op:execute",
+            ] {
+                assert!(
+                    reached.contains(expected_action),
+                    "{kind} missing control {expected_action}"
+                );
+            }
+
+            app.action("op:fields:0").unwrap();
+            app.action("op:field:source").unwrap();
+            app.input(source.to_str().unwrap());
+            app.action("op:field:output").unwrap();
+            app.input(output.to_str().unwrap());
+            app.action("op:field:block_size").unwrap();
+            app.input("\u{8}\u{8}\u{8}\u{8}512");
+            app.action("op:list:copies").unwrap();
+            app.action("op:cell:copies").unwrap();
+            app.input(copy_a.to_str().unwrap());
+            app.action("op:row").unwrap();
+            app.action("op:cell:copies").unwrap();
+            app.input(copy_b.to_str().unwrap());
+            app.action("op:row").unwrap();
+            app.action("op:row-close").unwrap();
+
+            execute(&mut app, &mut canvas);
+            let response = app
+                .operation
+                .last_response
+                .as_ref()
+                .expect(&app.operation.result);
+            let regions = response["regions"].as_array().unwrap();
+            assert!(
+                regions.len() >= 20,
+                "fixture must produce many regions to exercise pagination: {}",
+                regions.len()
+            );
+
+            let (lines, label) = operation_result_lines(
+                kind,
+                Some(response),
+                &app.operation.result,
+            )
+            .expect("copy repair must use a structured paginated formatter");
+            assert_eq!(label, "Regions");
+            let joined = lines.join("\n");
+            assert!(joined.contains("Preview (file)"), "{joined}");
+            assert!(joined.contains("proof: consensus"), "{joined}");
+            assert!(
+                joined.contains(&format!("Region {} [unrecoverable]", regions.len())),
+                "final region must be present in formatted lines: {joined}"
+            );
+
+            // Page 0 shows Next (`op:jobs:1`) and disables Back on page 0.
+            app.draw(&mut canvas);
+            assert!(
+                app.hits.iter().any(|h| h.action == "op:jobs:1"),
+                "{kind} must expose Next pagination button when report exceeds one page"
+            );
+            assert!(
+                !app.hits.iter().any(|h| h.action == "op:jobs:0"),
+                "{kind} Back button must be disabled on page 0"
+            );
+            if let Ok(path) = std::env::var("DISC_LIBRARY_COPY_REPAIR_PANEL_PNG") {
+                if kind == "copy_repair" {
+                    fs::write(
+                        &path,
+                        crate::snapshot_png::encode(
+                            canvas.w as usize,
+                            canvas.h as usize,
+                            canvas.data(),
+                            &[],
+                        ),
+                    )
+                    .unwrap();
+                }
+            }
+
+            // Step forward through pages to verify pagination advances and Back activates.
+            app.action("op:jobs:1").unwrap();
+            app.draw(&mut canvas);
+            assert!(
+                app.hits.iter().any(|h| h.action == "op:jobs:0"),
+                "{kind} must expose Back pagination button on later pages"
+            );
+            if let Ok(path) = std::env::var("DISC_LIBRARY_COPY_REPAIR_PANEL_PNG") {
+                if kind == "copy_repair" {
+                    fs::write(
+                        std::path::Path::new(&path).with_extension("page2.png"),
+                        crate::snapshot_png::encode(
+                            canvas.w as usize,
+                            canvas.h as usize,
+                            canvas.data(),
+                            &[],
+                        ),
+                    )
+                    .unwrap();
+                }
+            }
+
+            // Scoped refusal error renders cleanly without breaking the panel.
+            let zero_src = data.path.join("zero.bin");
+            let bad_copy = data.path.join("bad.bin");
+            fs::write(&zero_src, vec![0u8; 4 * 2048]).unwrap();
+            let mut bad_bytes = vec![0u8; 4 * 2048];
+            bad_bytes[2048..4096].fill(0xff);
+            fs::write(&bad_copy, &bad_bytes).unwrap();
+            let mut refused_app = App::new(start(true));
+            refused_app.action("operations_page").unwrap();
+            refused_app.action(&format!("op:kind:{kind}")).unwrap();
+            refused_app.action("op:action:repair").unwrap();
+            refused_app.action("op:field:source").unwrap();
+            refused_app.input(zero_src.to_str().unwrap());
+            refused_app.action("op:list:copies").unwrap();
+            refused_app.action("op:cell:copies").unwrap();
+            refused_app.input(bad_copy.to_str().unwrap());
+            refused_app.action("op:row").unwrap();
+            refused_app.action("op:row-close").unwrap();
+            execute(&mut refused_app, &mut canvas);
+            assert!(refused_app.operation.last_response.is_none());
+            assert!(
+                refused_app.operation.result.starts_with("Error:"),
+                "{}",
+                refused_app.operation.result
+            );
+            let (err_lines, err_label) =
+                operation_result_lines(kind, None, &refused_app.operation.result)
+                    .expect("copy repair errors must format cleanly");
+            assert_eq!(err_label, "Details");
+            assert!(
+                err_lines.join(" ").contains("can be verified and repaired"),
+                "{err_lines:?}"
+            );
+        }
     }
 }

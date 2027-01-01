@@ -9178,7 +9178,13 @@ fn operation_tool_library_search(entry: &mut V) {
         ("min_duration_seconds", json!({"type": "integer", "minimum": 0})),
         ("max_duration_seconds", json!({"type": "integer", "minimum": 0})),
         ("has_duplicate", json!({"type": "boolean"})),
-        ("include_nfo", json!({"type": ["boolean", "null"]})),
+        (
+            "include_nfo",
+            json!({
+                "type": ["boolean", "null"],
+                "description": crate::library_search::INCLUDE_NFO_DESCRIPTION
+            }),
+        ),
         ("refresh", json!({"type": ["string", "boolean"]})),
         ("fields", json!({"type": "string"})),
         ("sort", json!({"type": ["string", "array", "object"]})),
@@ -9205,7 +9211,13 @@ fn operation_tool_actor_director_tag_search(entry: &mut V) {
         ("workers", json!({"type": "integer", "minimum": 0})),
         ("source_workers", json!({"type": "integer", "minimum": 0})),
         ("refresh", json!({"type": ["string", "boolean"]})),
-        ("include_nfo", json!({"type": "boolean"})),
+        (
+            "include_nfo",
+            json!({
+                "type": "boolean",
+                "description": crate::library_search::INCLUDE_NFO_DESCRIPTION
+            }),
+        ),
         ("write_nfo", json!({"type": "boolean"})),
         ("actor", json!({"type": "string"})),
         ("director", json!({"type": "string"})),
@@ -12858,6 +12870,31 @@ fn operation_tool_capture_performance(entry: &mut V) {
                 });
 }
 
+#[inline(never)]
+fn operation_tool_composition_outputs(entry: &mut V) {
+    let integer = json!({"type":"integer","minimum":0});
+    entry["inputSchema"]["additionalProperties"] = json!(false);
+    entry["inputSchema"]["properties"] = json!({
+        "input":{"type":["object","string"]},
+        "action":{"type":"string","enum":crate::composition_outputs::ACTIONS},
+        "id":{"type":"string","minLength":1},
+        "name":{"type":"string","minLength":1},
+        "scene":{"type":"string"},
+        "kind":{"type":"string","enum":["streaming","recording","preview"]},
+        "target":{"type":"string","minLength":1},
+        "workers":integer,
+        "width":integer,
+        "height":integer,
+        "frame_rate":integer,
+        "video_bitrate_kbps":integer,
+        "audio_bitrate_kbps":integer,
+        "sample_rate":integer,
+        "buffer_frames":integer,
+        "shared_preview":{"type":"string","enum":crate::composition_outputs::PREVIEW_SINKS},
+        "shared_program":{"type":"string","minLength":1},
+    });
+}
+
 static OPERATION_TOOL_SCHEMAS: &[(&str, fn(&mut V))] = &[
     ("capture_performance", operation_tool_capture_performance),
     ("audio_vibrato", operation_tool_audio_vibrato),
@@ -12923,6 +12960,7 @@ static OPERATION_TOOL_SCHEMAS: &[(&str, fn(&mut V))] = &[
     ("render_delay", operation_tool_render_delay),
     ("source_scroll", operation_tool_source_scroll),
     ("streaming_outputs", operation_tool_streaming_outputs),
+    (crate::composition_outputs::NAME, operation_tool_composition_outputs),
     ("transport_rist", operation_tool_transport_rist),
     ("disc_mastering", operation_tool_disc_mastering),
     ("ad_breaks", operation_tool_ad_breaks),
