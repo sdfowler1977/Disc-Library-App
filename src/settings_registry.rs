@@ -910,7 +910,9 @@ pub fn validate_source_filters_json(raw: &str) -> Result<(), String> {
                 | "expander_enabled"
                 | "eq_enabled"
                 | "compressor_enabled"
-                | "limiter_enabled" => check_bool(source_key, field, val)?,
+                | "limiter_enabled"
+                | "loudness_enabled"
+                | "loudness_bypass" => check_bool(source_key, field, val)?,
                 "noise_suppression_method" => {
                     let s = val.as_str().ok_or_else(|| {
                         format!("source filter {source_key:?} field {field:?} must be a string")
@@ -936,6 +938,49 @@ pub fn validate_source_filters_json(raw: &str) -> Result<(), String> {
                 | "expander_release_ms"
                 | "compressor_release_ms"
                 | "limiter_release_ms" => check_num(source_key, field, val, 0.0, 5000.0, true)?,
+                "loudness_target_lufs" => {
+                    // BS.1770-6 Annex 1 gates at -70 LUFS. With gain 10^(dB/20),
+                    // the target cannot exceed -70 + 20 log10(f64::MAX).
+                    // Other endpoints are finite binary64 extrema, digital
+                    // full scale (0 dBTP), and instantaneous response (0 ms).
+                    let max = 20.0 * f64::MAX.log10() - 70.0;
+                    check_num(source_key, field, val, f64::MIN, max, false)?;
+                },
+                "loudness_ceiling_dbtp" => check_num(source_key, field, val, f64::MIN, 0.0, false)?,
+                "loudness_response_ms" => check_num(source_key, field, val, 0.0, f64::MAX, false)?,
+                "loudness_channel_positions" => {
+                    if !val.is_null() {
+                        let positions: Vec<disc_library::audio_restoration::LoudnessChannelPosition> =
+                            serde_json::from_value(val.clone()).map_err(|e| {
+                                format!(
+                                    "source filter {source_key:?} field {field:?} must be an array of speaker positions: {e}"
+                                )
+                            })?;
+                        disc_library::audio_restoration::speaker_measurement_weights(&positions)
+                            .map_err(|e| {
+                                format!(
+                                    "source filter {source_key:?} field {field:?} is invalid: {e}"
+                                )
+                            })?;
+                    }
+                }
+                "loudness_render_context" => {
+                    if !val.is_null() {
+                        let context: disc_library::audio_restoration::LoudnessRenderContext =
+                            serde_json::from_value(val.clone()).map_err(|e| {
+                                format!(
+                                    "source filter {source_key:?} field {field:?} must name the rendered loudspeaker configuration and rendering algorithm: {e}"
+                                )
+                            })?;
+                        if context.loudspeaker_configuration.trim().is_empty()
+                            || context.rendering_algorithm.trim().is_empty()
+                        {
+                            return Err(format!(
+                                "source filter {source_key:?} field {field:?} needs a non-empty loudspeaker_configuration and rendering_algorithm"
+                            ));
+                        }
+                    }
+                }
                 "expander_preset" => {
                     let s = val.as_str().ok_or_else(|| {
                         format!("source filter {source_key:?} field {field:?} must be a string")
@@ -980,6 +1025,23 @@ pub fn validate_source_filters_json(raw: &str) -> Result<(), String> {
             }
         }
     }
+    Ok(())
+}
+
+/// Validate `audio.voice_loudness_channel_positions` (empty leaves the live
+/// voice loudness stage on the published weights of the channel count;
+/// otherwise a JSON array of rendered speaker positions).
+pub fn validate_voice_loudness_channel_positions(raw: &str) -> Result<(), String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(());
+    }
+    let positions: Vec<disc_library::audio_restoration::LoudnessChannelPosition> =
+        serde_json::from_str(trimmed).map_err(|e| {
+            format!("audio.voice_loudness_channel_positions must be a JSON array of speaker positions: {e}")
+        })?;
+    disc_library::audio_restoration::speaker_measurement_weights(&positions)
+        .map_err(|e| format!("audio.voice_loudness_channel_positions is invalid: {e}"))?;
     Ok(())
 }
 
@@ -1329,6 +1391,9 @@ pub enum Rule {
     EqBandsJson,
     /// Optional JSON object mapping source keys to per-source audio filter chains.
     SourceFiltersJson,
+    /// Optional JSON array of rendered speaker positions for the live voice
+    /// loudness stage, describing a layout no published channel order covers.
+    VoiceLoudnessChannelPositions,
     /// Optional JSON object mapping source keys to per-source balance, pan law,
     /// mono downmix, sync offset, and smoothing controls.
     SourceBalanceSyncJson,
@@ -1725,6 +1790,10 @@ impl Rule {
             Rule::SourceFiltersJson => match value.as_text() {
                 Some(text) => validate_source_filters_json(text),
                 None => Err("audio.source_filters_json must be JSON text".to_owned()),
+            },
+            Rule::VoiceLoudnessChannelPositions => match value.as_text() {
+                Some(text) => validate_voice_loudness_channel_positions(text),
+                None => Err("audio.voice_loudness_channel_positions must be JSON text".to_owned()),
             },
             Rule::SourceBalanceSyncJson => match value.as_text() {
                 Some(text) => validate_source_balance_sync_json(text),
@@ -3790,6 +3859,16 @@ static BUILT_IN_SPECS: &[DescriptorSpec] = &[
             Rule::Positive,
             BOTH_MODES,
             1,
+        ),
+        DescriptorSpec::new(
+            "audio.voice_loudness_channel_positions",
+            "Rendered speaker positions for the live voice loudness stage (optional JSON array; empty uses the published weights of the channel count)",
+            ValueType::Text,
+            Unit::None,
+            DefaultSpec::Text(""),
+            Rule::VoiceLoudnessChannelPositions,
+            BOTH_MODES,
+            2,
         ),
         // The extra speech-boost track: whether it is written, how far speech
         // is lifted, which band carries it, how far the rest is pulled down,
@@ -7683,7 +7762,7 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
     ),
     (
         "live_voice_chain",
-        "Live voice chain for podcasts, streaming and gaming: noise suppression, sibilance control, loudness ride and true-peak limiting across audio and media formats: WAV, FLAC, ALAC/M4A, MP3, MP2, AAC, AC-3, AIFF, OGG, Opus, MP4, MKV, MOV (voice_preset, voice_suppression_enabled, voice_suppression_strength, voice_suppression_adaptation, voice_suppression_quality, voice_de_esser_enabled, voice_de_esser_split_hz, voice_de_esser_amount_db, voice_loudness_enabled, voice_target_lufs, voice_ceiling_dbtp, voice_limiter_release_ms, voice_limiter_lookahead_ms, voice_suppression_speech_presence, voice_de_esser_threshold_db, voice_de_esser_max_reduction_db, voice_de_esser_quality, voice_de_esser_attack_ms, voice_de_esser_release_ms, voice_de_esser_mix, voice_ride_ms, voice_max_boost_db, voice_max_cut_db, voice_limiter_attack_ms, track, downmix, format, bitrate_kbps)",
+        "Live voice chain for podcasts, streaming and gaming: noise suppression, sibilance control, loudness ride and true-peak limiting across audio and media formats: WAV, FLAC, ALAC/M4A, MP3, MP2, AAC, AC-3, AIFF, OGG, Opus, MP4, MKV, MOV (voice_preset, voice_suppression_enabled, voice_suppression_strength, voice_suppression_adaptation, voice_suppression_quality, voice_de_esser_enabled, voice_de_esser_split_hz, voice_de_esser_amount_db, voice_loudness_enabled, voice_target_lufs, voice_ceiling_dbtp, voice_limiter_release_ms, voice_limiter_lookahead_ms, voice_suppression_speech_presence, voice_de_esser_threshold_db, voice_de_esser_max_reduction_db, voice_de_esser_quality, voice_de_esser_attack_ms, voice_de_esser_release_ms, voice_de_esser_mix, voice_ride_ms, voice_max_boost_db, voice_max_cut_db, voice_limiter_attack_ms, voice_loudness_channel_positions, track, downmix, format, bitrate_kbps)",
         r#"{"voice_preset":"podcast","format":"auto"}"#,
     ),
     (
@@ -7917,6 +7996,11 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         "{}",
     ),
     (
+        "composition_outputs",
+        "Name the Studio's compositions and give each one its own streaming destination, recording destination, preview sink and resource budget (status, list, add, remove, rename, enable, disable, bind, unbind, budget, start, stop, restart, check); starting, stopping or restarting one composition leaves the others and the shared preview and program output alone",
+        r#"{}"#,
+    ),
+    (
         "stream_health",
         "Live network stream health over SRT, RTMP, RTMPS and WHIP (status, sample, ladder, thresholds, evaluate, window, protocol, clear, reset); a telemetry ring of round-trip time, jitter, packet loss, delivered bitrate and dropped frames drives the adaptive bitrate ladder",
         "{}",
@@ -8045,7 +8129,7 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
     ),
     (
         "library_search",
-        "Search the local media library index (search, save, list_saved, delete_saved, index or reindex; root, directory, workers, digest, include_nfo, query, format, year_min, year_max, resolution, codec, audio_language, subtitle_language, genre, collection, person, actor, director, artist, album_artist, album, composer, track_number, disc_number, min_bitrate_bps, max_bitrate_bps, has_chapters, has_cover_art, min_duration_seconds, max_duration_seconds, has_duplicate, refresh, fields, sort, limit, offset, saved, name)",
+        "Search the local media library index (search, save, list_saved, delete_saved, index or reindex; root, directory, workers, digest, include_nfo, query, format, year_min, year_max, resolution, codec, audio_language, subtitle_language, genre, collection, person, actor, director, artist, album_artist, album, composer, track_number, disc_number, min_bitrate_bps, max_bitrate_bps, has_chapters, has_cover_art, min_duration_seconds, max_duration_seconds, has_duplicate, refresh, fields, sort, limit, offset, saved, name). Setting include_nfo=false stops reading NFO files but keeps credits already applied via apply_credits or edit_credits.",
         "{}",
     ),
     (
@@ -8092,6 +8176,16 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         "tga_sequence_export",
         "Targa image-sequence export from a media or still source, or from a timeline edit (source, timeline, reels, output path template or directory, frame range, frame rate, 24 or 32 bit truecolour with alpha, run-length compression, image origin and pixel order, numbering padding and start number, background colour, workers)",
         r#"{}"#,
+    ),
+    (
+        "copy_repair",
+        "Repair a damaged media file or disc folder from verified duplicate copies (source, copies, output, action, workers, block_size, min_match_percent, expected_sha256, overwrite, resource_mode)",
+        "{}",
+    ),
+    (
+        "verified_copy_repair",
+        "Verified copy repair compatibility operation (source, copies, output, action, workers, block_size, min_match_percent, expected_sha256, overwrite, resource_mode)",
+        "{}",
     ),
     (
         "playback_loops",
@@ -10105,6 +10199,26 @@ static STUDIO_SPECS_8: &[DescriptorSpec] = &[
     DescriptorSpec::new(
         "farbfeld_sequence.yolo", "Lift software thread, queue, and memory caps for farbfeld sequence runs", ValueType::Bool, Unit::None,
         DefaultSpec::Bool(false), Rule::Boolean, BOTH_MODES, 2,
+    ),
+    DescriptorSpec::new(
+        "copy_repair.block_size", "Comparison block size in bytes (minimum 1 byte, smallest positive partition size; default 2048 per ECMA-119 / ISO/IEC 9660:2023, ECMA-267 DVD-ROM, OSTA UDF 2.60; no upper cap)", ValueType::Int, Unit::Bytes,
+        DefaultSpec::Int(2048), Rule::MinInt { min: 1 }, BOTH_MODES, 2,
+    ),
+    DescriptorSpec::new(
+        "copy_repair.min_match_percent", "Minimum strict-majority aligned-block overlap percentage (51-100; smallest integer > 50% strict majority per von Neumann 1956 / Lyons & Vanderkulk 1962 / Boyer & Moore 1991, up to 100% unity per ISO 80000-1) required when no source SHA-256 digest matches", ValueType::Int, Unit::None,
+        DefaultSpec::Int(51), Rule::BoundedInt { min: 51, max: 100 }, BOTH_MODES, 2,
+    ),
+    DescriptorSpec::new(
+        "copy_repair.workers", "Threads that scan the candidate copies (zero follows the resource mode)", ValueType::Int, Unit::None,
+        DefaultSpec::Int(0), Rule::NonNegativeU32, BOTH_MODES, 2,
+    ),
+    DescriptorSpec::new(
+        "copy_repair.overwrite", "Whether an existing different output or the original source may be replaced during copy repair", ValueType::Bool, Unit::None,
+        DefaultSpec::Bool(false), Rule::Boolean, BOTH_MODES, 2,
+    ),
+    DescriptorSpec::new(
+        "copy_repair.resource_mode", "R16 resource mode used to scan candidate copies", ValueType::Text, Unit::Choice,
+        DefaultSpec::Text("standard"), Rule::Choice(&["standard", "performance", "yolo"]), BOTH_MODES, 2,
     ),
     DescriptorSpec::new(
         "dds_sequence.compression", "Compression every written texture carries", ValueType::Text, Unit::Choice,
@@ -15397,7 +15511,7 @@ static STUDIO_SPECS_19: &[DescriptorSpec] = &[
     ),
     DescriptorSpec::new(
         "audio.source_filters_json",
-        "Per-source audio filter chains JSON (keyed by desktop, mic, track:N, or source ID)",
+        "Per-source audio filter chains JSON (keyed by desktop, mic, track:N, or source ID); each chain may carry gain_db, invert_polarity, noise suppression, noise gate, expander, parametric EQ, compressor, brickwall limiter, and live loudness controls (loudness_enabled, loudness_target_lufs, loudness_ceiling_dbtp, loudness_response_ms, loudness_bypass, loudness_channel_positions for BS.1770-6 Annex 3, loudness_render_context for rendered object audio)",
         ValueType::Text,
         Unit::None,
         DefaultSpec::Text(""),
@@ -15636,7 +15750,7 @@ static STUDIO_SPECS_19: &[DescriptorSpec] = &[
     ),
     DescriptorSpec::new(
         "library.credits.include_nfo",
-        "Include sibling NFO actor and director credits when indexing local library items",
+        "Read sibling NFO actor and director credits when indexing local library items (false stops reading NFO files but keeps credits already applied)",
         ValueType::Bool,
         Unit::None,
         DefaultSpec::Bool(true),
@@ -16056,6 +16170,8 @@ pub fn setting_category(key: &str) -> &'static str {
         || key.starts_with("radio_song_history.")
         || key.starts_with("podcast.")
         || key.starts_with("dlna.")
+        || key == "composition_outputs"
+        || key.starts_with("composition_outputs.")
         || key == MODE_KEY
     {
         "broadcast_output"

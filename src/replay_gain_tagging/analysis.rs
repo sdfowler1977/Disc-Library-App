@@ -3,7 +3,9 @@
 use super::{check, AtomicBool, R};
 use crate::audio_mastering::Soundtrack;
 use crate::loudness_normalizer::{gate_integrated_powers, KWeighting, MeasureSettings};
-use disc_library::audio_restoration::{interpolation_phases, measurement_weights, OVERSAMPLE_HALF};
+use disc_library::audio_restoration::{
+    interpolation_phases, measurement_weights_for, OVERSAMPLE_HALF,
+};
 use std::thread;
 
 fn sample(track: &Soundtrack, index: usize) -> f64 {
@@ -13,26 +15,26 @@ fn sample(track: &Soundtrack, index: usize) -> f64 {
     }
 }
 
-fn weights(track: &Soundtrack, vorbis: bool) -> Vec<f64> {
+fn weights(track: &Soundtrack, vorbis: bool) -> R<Vec<f64>> {
     if let Some(mask) = track
         .channel_mask
         .filter(|v| v.count_ones() as usize == track.channels)
     {
-        return (0..32)
+        return Ok((0..32)
             .filter(|i| mask & (1 << i) != 0)
             .map(|i| match i {
                 3 => 0.0, // LFE
                 4 | 5 | 8 | 9 | 10 => 1.41,
                 _ => 1.0,
             })
-            .collect();
+            .collect());
     }
-    let mut weights = measurement_weights(track.channels);
+    let mut weights = measurement_weights_for(track.channels, None)?;
     if vorbis && matches!(track.channels, 6..=8) {
         // Vorbis puts LFE after the surrounds.
         weights[3..].rotate_left(1);
     }
-    weights
+    Ok(weights)
 }
 
 #[derive(Default)]
@@ -141,7 +143,7 @@ impl Program {
         workers: usize,
         cancel: &AtomicBool,
     ) -> R<Program> {
-        let weights = weights(track, vorbis);
+        let weights = weights(track, vorbis)?;
         let phases = true_peak.then(interpolation_phases);
         let frames = track.frames();
         let threads = workers;

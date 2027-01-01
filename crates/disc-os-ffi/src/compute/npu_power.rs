@@ -39,7 +39,11 @@ pub(super) struct Power {
 
 impl Drop for Power {
     fn drop(&mut self) {
-        let _stdout_silence = super::StdoutSilence::enter();
+        // Callers hold `NpuSessionLock` and `StdoutSilence` on the session
+        // owner thread for normal teardown; avoiding nested `StdoutSilence`
+        // acquisition here prevents a worker-thread deadlock against the
+        // owner's `StdoutLock` and prevents a detached shutdown worker from
+        // blocking on stdout restoration.
         // SAFETY: `id` was created by this infrastructure, which the caller
         // keeps alive until after this guard is dropped.
         unsafe { (self.destroy)(self.id) };
@@ -50,11 +54,12 @@ impl Drop for Power {
 ///
 /// # Safety
 /// `get` must be a live HTP QnnDevice_getInfrastructure function with the
-/// QNN C ABI. The device, backend, and loaded library must outlive `Power`.
+/// QNN C ABI. The device, backend, and loaded library must outlive `Power`,
+/// and the session owner must already hold `NpuSessionLock` and
+/// `StdoutSilence`.
 pub(super) unsafe fn burst(
     get: unsafe extern "C" fn(*mut *mut c_void) -> u64,
 ) -> Result<Power, String> {
-    let _stdout_silence = super::StdoutSilence::enter();
     let mut raw = ptr::null_mut();
     // SAFETY: `raw` is writable and `get` satisfies the caller contract.
     let status = unsafe { get(&mut raw) };

@@ -2772,6 +2772,73 @@ fn library_search_finds_nfo_only_actor_and_director_credits_via_cli_and_served_r
     );
     assert_eq!(container_off["matched"], 1);
 
+    // Credits already applied/edited still take precedence and remain searchable when include_nfo is disabled.
+    let edited_off = cli_shorthand_ok(
+        scratch.path(),
+        "search",
+        &json!({
+            "root": root,
+            "directory": directory,
+            "actor": "User Chosen Actor",
+            "director": "User Chosen Director"
+        }),
+    );
+    assert_eq!(edited_off["include_nfo"], false);
+    assert_eq!(edited_off["matched"], 1);
+    assert_eq!(
+        edited_off["results"][0]["path"],
+        edited_movie.display().to_string()
+    );
+    assert_eq!(edited_off["nfo_errors"], json!([]));
+
+    // CLI --library-search --help / -h, --help, and --settings-describe clarify include_nfo=false behavior.
+    for flag in ["--help", "-h"] {
+        let help_out = bin_cmd(scratch.path())
+            .args(["--library-search", flag])
+            .output()
+            .expect("run --library-search help");
+        assert!(
+            help_out.status.success(),
+            "--library-search {flag} failed: {}",
+            String::from_utf8_lossy(&help_out.stderr)
+        );
+        let text = String::from_utf8_lossy(&help_out.stdout);
+        assert!(text.contains("include_nfo"), "{text}");
+        assert!(text.contains("stops reading NFO files"), "{text}");
+        assert!(text.contains("apply_credits"), "{text}");
+        assert!(text.contains("edit_credits"), "{text}");
+        assert!(
+            text.contains("\n  search        ")
+                && text.contains("\n  include_nfo          ")
+                && text.contains("\n                       Read sibling")
+                && text.contains("\n  library.credits.include_nfo    ")
+                && text.contains("\n                                 reading NFO files")
+                && text.contains("\n  --library-search '"),
+            "--library-search {flag} must preserve section indentation:\n{text}"
+        );
+    }
+    let global_help = bin_cmd(scratch.path())
+        .arg("--help")
+        .output()
+        .expect("run --help");
+    assert!(global_help.status.success());
+    let global_help_text = String::from_utf8_lossy(&global_help.stdout);
+    assert!(
+        global_help_text.contains("include_nfo=false stops reading NFO files"),
+        "global --help must clarify include_nfo=false"
+    );
+    let settings_desc = bin_cmd(scratch.path())
+        .arg("--settings-describe")
+        .output()
+        .expect("run --settings-describe");
+    assert!(settings_desc.status.success());
+    let settings_desc_text = String::from_utf8_lossy(&settings_desc.stdout);
+    assert!(
+        settings_desc_text.contains("library.credits.include_nfo")
+            && settings_desc_text.contains("stops reading NFO files"),
+        "settings-describe must clarify library.credits.include_nfo"
+    );
+
     // Re-enable library.credits.include_nfo=true for served RPC checks.
     let set_on = bin_cmd(scratch.path())
         .args(["--settings-set", "library.credits.include_nfo=true"])
@@ -2791,6 +2858,15 @@ fn library_search_finds_nfo_only_actor_and_director_credits_via_cli_and_served_r
     assert_eq!(
         lib_tool["inputSchema"]["properties"]["include_nfo"]["type"],
         json!(["boolean", "null"])
+    );
+    let rpc_include_nfo_desc = lib_tool["inputSchema"]["properties"]["include_nfo"]["description"]
+        .as_str()
+        .expect("library_search include_nfo RPC schema description");
+    assert!(
+        rpc_include_nfo_desc.contains("stops reading NFO files")
+            && rpc_include_nfo_desc.contains("apply_credits")
+            && rpc_include_nfo_desc.contains("edit_credits"),
+        "served RPC include_nfo description must clarify applied credits precedence: {rpc_include_nfo_desc}"
     );
 
     let rpc_director = harness.call_tool(
@@ -2836,6 +2912,34 @@ fn library_search_finds_nfo_only_actor_and_director_credits_via_cli_and_served_r
     assert_eq!(rpc_override_off["structuredContent"]["include_nfo"], false);
     assert_eq!(rpc_override_off["structuredContent"]["matched"], 0);
     assert_eq!(rpc_override_off["structuredContent"]["nfo_errors"], json!([]));
+
+    // Over served RPC too, include_nfo: false keeps credits already applied/edited.
+    let rpc_edited_when_off = harness.call_tool(
+        "library_search",
+        json!({
+            "input": {
+                "action": "search",
+                "root": root,
+                "directory": directory,
+                "actor": "User Chosen Actor",
+                "director": "User Chosen Director",
+                "include_nfo": false
+            }
+        }),
+    );
+    assert_eq!(
+        rpc_edited_when_off["isError"],
+        false,
+        "{}",
+        rpc_error_text(&rpc_edited_when_off)
+    );
+    assert_eq!(rpc_edited_when_off["structuredContent"]["include_nfo"], false);
+    assert_eq!(rpc_edited_when_off["structuredContent"]["matched"], 1);
+    assert_eq!(
+        rpc_edited_when_off["structuredContent"]["results"][0]["path"],
+        edited_movie.display().to_string()
+    );
+    assert_eq!(rpc_edited_when_off["structuredContent"]["nfo_errors"], json!([]));
 
     // Scoped failure isolation: the malformed-NFO file stays findable by title, and
     // invalid include_nfo type is cleanly refused without breaking subsequent requests.

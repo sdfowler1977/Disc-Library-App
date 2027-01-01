@@ -3682,7 +3682,6 @@ mod comparison;
 #[allow(dead_code)]
 #[path = "../src/post_save_verification.rs"]
 mod post_save_verification;
-#[cfg(windows)]
 #[path = "../src/capture_select.rs"]
 mod capture_select;
 #[path = "../src/mp4_mux.rs"]
@@ -3724,6 +3723,8 @@ fn recorder_frames_reach_the_streaming_camera_ring() {
 mod planner {
     use crate::disc::R;
     use std::{fs, path::PathBuf};
+
+    include!("../src/audio_loudness.rs");
 
     #[cfg(windows)]
     pub fn classify(_prompt: &str) -> Result<serde_json::Value, String> {
@@ -3803,7 +3804,7 @@ mod capture_performance;
 
 pub use disc_library::{
     audio_track_splitter, interchange_atoms, layout_scaling, live_chapter_markers, media_organizer,
-    settings_registry, studio_compositor, tape_media, vhs_restore, web_page,
+    monitor_picker, settings_registry, studio_compositor, tape_media, vhs_restore, web_page,
 };
 // The browser source resolves a redirect with the product's own URL rules,
 // and a camera layer registers the capture device behind it. The capture
@@ -3815,7 +3816,7 @@ pub use disc_library::stream_ingest;
 mod video_capture_device;
 #[cfg(windows)]
 pub use disc_library::{
-    captions_engine, monitor_picker, motion_graphics, streaming_outputs, transport_rist,
+    captions_engine, motion_graphics, playback_loops, streaming_outputs, transport_rist,
     transport_srt,
 };
 
@@ -4328,7 +4329,6 @@ mod engine_cli {
         Ok(Some(text.trim_end_matches(['\r', '\n']).to_owned()))
     }
 
-    #[cfg(windows)]
     pub(crate) fn save_studio_settings(
         registry: &disc_library::settings_registry::SettingsRegistry,
     ) -> Result<(), String> {
@@ -5834,6 +5834,16 @@ fn capture_geometry_resolves_focus_region_and_physical_size() {
     let union = resolve_capture_region(&MonitorFocus::AutoDetect, &monitors).expect("region");
     assert_eq!(union, CaptureRect::new(-1280, 0, 5760, 1440));
 
+    // A saved display ID and the recorder's indexed focus must agree on physical pixels.
+    let displays: Vec<_> = monitors
+        .iter()
+        .map(|m| capture_select::DisplayRecord::from_monitor_with_logical(m, m.index, false))
+        .collect();
+    let source = capture_select::SourceSelection::DisplayId(monitors[1].id.clone());
+    let selected = capture_select::resolve_selection(&source, &displays, &[], None, true).unwrap();
+    assert_eq!(selected.grab, pinned);
+    assert_eq!(resolve_capture_region(&selected.focus, &monitors).unwrap(), pinned);
+
     // Capture dimensions follow the DPI awareness: a DPI-aware process
     // captures the logical size, and a non-aware one the scaled size. Odd
     // extents are rounded down to even, as every encoder plane requires.
@@ -6101,6 +6111,72 @@ fn pipeline_e2e_wires_real_ad_breaks_tracker_into_studio_recorder() {
     assert_eq!(gate, Some(true));
     assert!(tracker.in_ad_break());
     assert!(tracker.ads_skipped_frames() >= 1);
+}
+
+#[test]
+fn pipeline_e2e_planner_exposes_live_loudness_normalizer_and_readings() {
+    let settings = planner::LiveLoudnessSettings {
+        target_lufs: -23.0,
+        ceiling_dbtp: -1.0,
+        response_ms: 200.0,
+        bypass: false,
+        channel_positions: None,
+        render_context: None,
+    };
+    let rate = 48_000u32;
+    let channels = 2usize;
+    let mut normalizer = planner::LiveLoudnessNormalizer::new(settings.clone(), channels, rate).unwrap();
+
+    // Feed multiple 400 ms momentary blocks of a quiet 1 kHz stereo sine (~-36 LUFS)
+    // and confirm the normalizer lifts loudness toward -23 LUFS while staying under -1 dBTP.
+    let block_frames = (rate as usize * 400) / 1000;
+    let mut reading = planner::LiveLoudnessReading::default();
+    let mut phase = 0usize;
+    for _ in 0..8 {
+        let mut buf = Vec::with_capacity(block_frames * channels);
+        for _ in 0..block_frames {
+            let s = (2.0 * std::f64::consts::PI * 1000.0 * (phase as f64) / (rate as f64)).sin()
+                * (32768.0 * 0.02);
+            buf.push(s);
+            buf.push(s);
+            phase += 1;
+        }
+        reading = normalizer.process(&mut buf, channels, rate).unwrap();
+    }
+    let input_lufs = reading.input_lufs.expect("input LUFS reading populated");
+    let output_lufs = reading.output_lufs.expect("output LUFS reading populated");
+    let output_peak = reading
+        .output_peak_dbtp
+        .expect("output true-peak reading populated");
+    assert!(!reading.bypass);
+    assert!(
+        output_lufs > input_lufs + 5.0,
+        "quiet tone must be lifted toward target: in={input_lufs:.2} out={output_lufs:.2}"
+    );
+    assert!(
+        (output_lufs - (-23.0)).abs() <= 2.5,
+        "output LUFS must converge near target -23.0: got {output_lufs:.2}"
+    );
+    assert!(
+        output_peak <= -0.9,
+        "output true peak must respect -1.0 dBTP ceiling: got {output_peak:.2}"
+    );
+
+    // Bypass passes samples through unmodified while preserving live meter readings.
+    let mut bypass_settings = settings;
+    bypass_settings.bypass = true;
+    normalizer.set_settings(bypass_settings).unwrap();
+    let mut dry = Vec::with_capacity(block_frames * channels);
+    for i in 0..block_frames {
+        let s = (2.0 * std::f64::consts::PI * 1000.0 * (i as f64) / (rate as f64)).sin()
+            * (32768.0 * 0.02);
+        dry.push(s);
+        dry.push(s);
+    }
+    let original = dry.clone();
+    let bypass_reading = normalizer.process(&mut dry, channels, rate).unwrap();
+    assert!(bypass_reading.bypass);
+    assert_eq!(dry, original, "bypass must preserve samples verbatim");
 }
 
 #[test]

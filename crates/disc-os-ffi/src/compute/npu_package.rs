@@ -623,6 +623,7 @@ struct CachedWinner {
 }
 
 #[cfg(windows)]
+#[derive(Clone)]
 pub(super) enum PreparedProvider {
     Cached {
         qnn_dll: PathBuf,
@@ -846,6 +847,17 @@ fn prepare_uncached(
 #[cfg(windows)]
 pub(super) fn load_prepared(prepared: &PreparedProvider) -> Result<Library, String> {
     let _stdout_silence = super::StdoutSilence::enter();
+    load_prepared_in_silenced_session(prepared)
+}
+
+/// Load the prepared QNN execution provider DLL on a dedicated NPU worker
+/// thread while the session owner thread already holds `NpuSessionLock` and
+/// `StdoutSilence` (avoiding re-entering `StdoutSilence` from the worker
+/// thread, which would deadlock against the owner's `StdoutLock`).
+#[cfg(windows)]
+pub(super) fn load_prepared_in_silenced_session(
+    prepared: &PreparedProvider,
+) -> Result<Library, String> {
     match prepared {
         PreparedProvider::Cached { qnn_dll, cdsp_dll } => {
             if let Ok(library) = open_with_cdsp(qnn_dll, cdsp_dll) {

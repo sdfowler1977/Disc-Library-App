@@ -459,11 +459,23 @@ impl StudioState {
             return Ok(());
         }
         let mut control = self.control.lock().map_err(|_| "Capture control lock failed")?;
-        // Scene faders also move when the number of applications changes.
-        let old_first = if self.application_inputs.is_empty() { 2 } else { 3 + self.application_inputs.len() as u64 };
-        let new_first = if inputs.is_empty() { 2 } else { 3 + inputs.len() as u64 };
+        // Scene faders move when the number of applications changes: without
+        // application inputs, tracks 1..=3 are Program Mix, Microphone and
+        // Desktop and scene sources start at FIRST_SCENE_SOURCE_TRACK_ID (4);
+        // with N applications, tracks 3..3+N are the application feeds and
+        // scene sources start at 3 + N.
+        let old_first = if self.application_inputs.is_empty() {
+            crate::screen_capture::studio::recorder::FIRST_SCENE_SOURCE_TRACK_ID
+        } else {
+            3 + self.application_inputs.len() as u64
+        };
+        let new_first = if inputs.is_empty() {
+            crate::screen_capture::studio::recorder::FIRST_SCENE_SOURCE_TRACK_ID
+        } else {
+            3 + inputs.len() as u64
+        };
         let previous = self.audio.split_off(&old_first);
-        self.audio.retain(|&id, _| id < 3 && id < new_first);
+        self.audio.retain(|&id, _| id < 3);
         for (i, input) in inputs.iter().enumerate() {
             self.audio.insert(i as u64 + 3, AudioTrackState {
                 muted: input.mute,
@@ -495,10 +507,17 @@ impl StudioState {
         Ok(())
     }
 
+    /// Mixer input labels starting at track 2 (track 1 is always Program Mix).
+    /// Matches the recorder's mixer track ID space in every configuration:
+    /// - No application inputs: track 2 = Microphone, track 3 = Desktop,
+    ///   tracks 4+ = scene audio sources (`FIRST_SCENE_SOURCE_TRACK_ID = 4`).
+    /// - With N application inputs: track 2 = Microphone, tracks 3..3+N =
+    ///   application labels, tracks 3+N.. = scene audio sources.
     fn mixer_sources(&self) -> Vec<String> {
-        let mut names = Vec::new();
-        if !self.application_inputs.is_empty() {
-            names.push("Microphone".to_owned());
+        let mut names = vec!["Microphone".to_owned()];
+        if self.application_inputs.is_empty() {
+            names.push("Desktop".to_owned());
+        } else {
             names.extend(self.application_inputs.iter().map(|a| a.label.clone()));
         }
         if let Ok(scenes) = &self.scenes {
@@ -759,7 +778,10 @@ impl StudioState {
             next_capture_id: 0,
         };
         state.sync_application_inputs(&state.limits.clone())?;
-        if !state.application_inputs.is_empty() {
+        if state.track_count == 0
+            || !state.application_inputs.is_empty()
+            || state.source_count() > 0
+        {
             state.track_count = state.track_count.max(1 + state.mixer_sources().len() as u64);
         }
         Ok(state)
@@ -1580,10 +1602,8 @@ fn scenes_json(scenes: &SceneSet) -> Vec<V> {
 fn audio_json(st: &StudioState, offset: u64) -> Vec<V> {
     let page = st.limits.get_int("studio.track_page").unwrap() as u64;
     let end = st.track_count.min(offset.saturating_add(page));
-    let levels = st
-        .control
-        .lock()
-        .map(|c| c.track_levels.clone())
+    let (levels, loudness) = st.control.lock()
+        .map(|c| (c.track_levels.clone(), c.loudness_meters.clone()))
         .unwrap_or_default();
     let any_solo = st.audio.values().any(|s| s.solo);
     let sources = st.mixer_sources();
@@ -1606,6 +1626,7 @@ fn audio_json(st: &StudioState, offset: u64) -> Vec<V> {
             } else {
                 levels.get(&track).copied().unwrap_or((0.0, 0.0))
             };
+            let loudness_reading = loudness.get(&track).cloned();
             json!({
                 "track": track,
                 "label": if track == 1 { Some("Program Mix") } else {
@@ -1621,6 +1642,16 @@ fn audio_json(st: &StudioState, offset: u64) -> Vec<V> {
                 "smoothing_ms": smoothing_ms,
                 "level": lvl,
                 "peak": pk,
+                "loudness": loudness_reading.map(|reading| json!({
+                    "active": !reading.bypass,
+                    "bypass": reading.bypass,
+                    "target_lufs": reading.target_lufs,
+                    "input_lufs": reading.input_lufs,
+                    "output_lufs": reading.output_lufs,
+                    "input_peak_dbtp": reading.input_peak_dbtp,
+                    "output_peak_dbtp": reading.output_peak_dbtp,
+                    "render_context": reading.render_context,
+                })),
             })
         })
         .collect()
@@ -2803,7 +2834,7 @@ impl Studio {
         st.track_count = if tracks == 0 {
             let inputs = st.mixer_sources();
             st.audio.keys().next_back().copied().unwrap_or(0).max(1 + inputs.len() as u64)
-        } else if st.application_inputs.is_empty() {
+        } else if st.application_inputs.is_empty() && st.source_count() == 0 {
             tracks as u64
         } else {
             (tracks as u64).max(1 + st.mixer_sources().len() as u64)
@@ -2849,8 +2880,18 @@ impl Studio {
             .get_text("output.virtual_camera_scene")
             .unwrap_or_default();
         let feed_source = crate::program_camera::FeedSource::from_settings(&source, &scene);
+        let filter_key = "audio.source_filters_json";
+        let filters = if limits.get_with_origin(filter_key).ok() != st.limits.get_with_origin(filter_key).ok() {
+            let raw = limits.get_text(filter_key).map_err(|e| e.to_string())?;
+            Some(Arc::new(crate::screen_capture::studio::recorder::parse_source_filters(&raw)?))
+        } else {
+            None
+        };
         {
             let mut ctrl = st.control.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(filters) = filters {
+                ctrl.source_filters = Some(filters);
+            }
             if ["streaming_outputs", "stream.max_buffer_frames", "memory_budget.mode"].iter()
                 .any(|key| limits.get_with_origin(key).ok() != st.limits.get_with_origin(key).ok())
             {
@@ -3425,8 +3466,11 @@ impl Studio {
                 .unwrap_or_default();
         let (effective_window_method, window_method_fallback_reason) =
             cap_window_method.resolve_for_target(cap_source_is_window);
+        let loudness_meters = st.control.lock()
+            .map(|c| c.loudness_meters.clone()).unwrap_or_default();
         Ok(json!({
             "capture": capture,
+            "loudness_meters": loudness_meters,
             "stream": st.stream.as_ref().map(|running| {
                 let finished = running.handle.finished();
                 json!({
@@ -4731,6 +4775,10 @@ impl Studio {
             // Preview and pinned camera feeds can use a non-program scene.
             let published = st.scene_set()?.clone();
             st.control.lock().unwrap_or_else(|p| p.into_inner()).publish_scenes(&published, None);
+            let configured_tracks = st.limits.get_int("studio.audio_tracks").unwrap_or(0);
+            if configured_tracks == 0 || st.source_count() > 0 {
+                st.track_count = st.track_count.max(1 + st.mixer_sources().len() as u64);
+            }
             let event = self.log(
                 &mut st,
                 "source_switched",
@@ -7990,7 +8038,10 @@ impl State {
             return Default::default();
         }
         let st = self.shared.studio.lock();
-        let count = st.track_count.max(4);
+        // The Studio dock starts with four visible slots (Program Mix,
+        // Microphone, Desktop or first application, and first source / Aux).
+        // mixer_sources() lists every input track starting at track 2.
+        let count = st.track_count.max(4).max(1 + st.mixer_sources().len() as u64);
         let visible = count;
         let mut tracks = Vec::with_capacity(visible as usize);
         for t in 1..=visible {
@@ -8005,12 +8056,20 @@ impl State {
     }
     pub(crate) fn studio_audio_labels(&self) -> Vec<String> {
         let st = self.shared.studio.lock();
-        if st.application_inputs.is_empty() {
-            return Vec::new();
-        }
         let mut labels = vec!["Program Mix".to_owned()];
         labels.extend(st.mixer_sources());
         labels
+    }
+    pub(crate) fn studio_filter_key(&self, track: u64) -> String {
+        let st = self.shared.studio.lock();
+        match track {
+            2 => "mic".into(),
+            3 if st.application_inputs.is_empty() => "desktop".into(),
+            _ => track
+                .checked_sub(2)
+                .and_then(|index| st.mixer_sources().get(index as usize).cloned())
+                .unwrap_or_else(|| format!("track:{track}")),
+        }
     }
     pub(crate) fn studio_audio_solo(&self, track: u64, solo: Option<bool>) -> R<V> {
         self.shared.studio.refresh_settings()?;
@@ -8035,6 +8094,7 @@ impl State {
         Vec<f32>,
         Option<crate::screen_capture::frame::Frame>,
         String,
+        std::collections::BTreeMap<u64, crate::planner::LiveLoudnessReading>,
     ) {
         if self.shared.studio.refresh_settings().is_err() {
             return Default::default();
@@ -8053,6 +8113,7 @@ impl State {
             sa,
             ctrl.protected_program(),
             ctrl.camera.status().detail,
+            ctrl.loudness_meters.clone(),
         )
     }
     pub(crate) fn studio_audio_mute(&self, track: u64, mute: Option<bool>) -> R<V> {
@@ -9178,7 +9239,13 @@ fn operation_tool_library_search(entry: &mut V) {
         ("min_duration_seconds", json!({"type": "integer", "minimum": 0})),
         ("max_duration_seconds", json!({"type": "integer", "minimum": 0})),
         ("has_duplicate", json!({"type": "boolean"})),
-        ("include_nfo", json!({"type": ["boolean", "null"]})),
+        (
+            "include_nfo",
+            json!({
+                "type": ["boolean", "null"],
+                "description": crate::library_search::INCLUDE_NFO_DESCRIPTION
+            }),
+        ),
         ("refresh", json!({"type": ["string", "boolean"]})),
         ("fields", json!({"type": "string"})),
         ("sort", json!({"type": ["string", "array", "object"]})),
@@ -9204,7 +9271,13 @@ fn operation_tool_actor_director_tag_search(entry: &mut V) {
         ("digest", json!({"type": ["boolean", "null"]})),
         ("workers", json!({"type": "integer", "minimum": 0})),
         ("refresh", json!({"type": ["string", "boolean"]})),
-        ("include_nfo", json!({"type": "boolean"})),
+        (
+            "include_nfo",
+            json!({
+                "type": "boolean",
+                "description": crate::library_search::INCLUDE_NFO_DESCRIPTION
+            }),
+        ),
         ("write_nfo", json!({"type": "boolean"})),
         ("actor", json!({"type": "string"})),
         ("director", json!({"type": "string"})),
@@ -12105,6 +12178,20 @@ fn operation_tool_live_voice_chain(entry: &mut V) {
                     props[field] = match field {
                         "voice_preset" => json!({"type":"string","enum":disc_library::settings_registry::VOICE_PRESET_CHOICES}),
                         "voice_suppression_quality" => json!({"type":"string","enum":disc_library::settings_registry::VOICE_QUALITY_CHOICES}),
+                        // Match the engine's listener coordinates: a full turn
+                        // spans ±180° and elevation ends at the poles (±90°).
+                        "voice_loudness_channel_positions" => json!({
+                            "type": "array",
+                            "items": {
+                                "type": "object",
+                                "required": ["azimuth_degrees", "elevation_degrees"],
+                                "properties": {
+                                    "azimuth_degrees": {"type":"number","minimum":-180,"maximum":180},
+                                    "elevation_degrees": {"type":"number","minimum":-90,"maximum":90},
+                                    "low_frequency_effect": {"type":"boolean"}
+                                }
+                            }
+                        }),
                         "voice_suppression_enabled" | "voice_suppression_speech_presence"
                         | "voice_de_esser_enabled" | "voice_loudness_enabled" => json!({"type":"boolean"}),
                         "voice_suppression_strength" | "voice_suppression_adaptation" | "voice_de_esser_mix" =>
@@ -12856,6 +12943,31 @@ fn operation_tool_capture_performance(entry: &mut V) {
                 });
 }
 
+#[inline(never)]
+fn operation_tool_composition_outputs(entry: &mut V) {
+    let integer = json!({"type":"integer","minimum":0});
+    entry["inputSchema"]["additionalProperties"] = json!(false);
+    entry["inputSchema"]["properties"] = json!({
+        "input":{"type":["object","string"]},
+        "action":{"type":"string","enum":crate::composition_outputs::ACTIONS},
+        "id":{"type":"string","minLength":1},
+        "name":{"type":"string","minLength":1},
+        "scene":{"type":"string"},
+        "kind":{"type":"string","enum":["streaming","recording","preview"]},
+        "target":{"type":"string","minLength":1},
+        "workers":integer,
+        "width":integer,
+        "height":integer,
+        "frame_rate":integer,
+        "video_bitrate_kbps":integer,
+        "audio_bitrate_kbps":integer,
+        "sample_rate":integer,
+        "buffer_frames":integer,
+        "shared_preview":{"type":"string","enum":crate::composition_outputs::PREVIEW_SINKS},
+        "shared_program":{"type":"string","minLength":1},
+    });
+}
+
 static OPERATION_TOOL_SCHEMAS: &[(&str, fn(&mut V))] = &[
     ("capture_performance", operation_tool_capture_performance),
     ("audio_vibrato", operation_tool_audio_vibrato),
@@ -12921,6 +13033,7 @@ static OPERATION_TOOL_SCHEMAS: &[(&str, fn(&mut V))] = &[
     ("render_delay", operation_tool_render_delay),
     ("source_scroll", operation_tool_source_scroll),
     ("streaming_outputs", operation_tool_streaming_outputs),
+    (crate::composition_outputs::NAME, operation_tool_composition_outputs),
     ("transport_rist", operation_tool_transport_rist),
     ("disc_mastering", operation_tool_disc_mastering),
     ("ad_breaks", operation_tool_ad_breaks),
@@ -18827,5 +18940,184 @@ audio_mute track=1 mute=false
         );
         let port = state.bound_port().expect("listener reports bound port");
         assert_eq!(mcp, &format!("http://127.0.0.1:{port}/mcp"));
+    }
+
+    #[test]
+    fn mixer_track_ids_agree_across_status_labels_meters_gui_and_controls() {
+        let _env_lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("mixer-track-id-agreement");
+        let clip = data.path.join("scene_source.mp4");
+        fs::write(&clip, b"placeholder").unwrap();
+        let clip_id = clip.to_string_lossy().to_string();
+        let mut rows = vec!["127.0.0.1"; 11];
+        rows[9] = "true";
+        fs::write(data.path.join("settings"), rows.join("\n")).unwrap();
+
+        let (state, _rx) = State::start_headless(Some(0)).expect("headless state starts");
+        state.shared.studio.refresh_settings().unwrap();
+        state.shared.studio.scene_new("Main", Some(64), Some(64)).unwrap();
+        state
+            .shared
+            .studio
+            .source_switch("media", Some(&clip_id), Some("MediaLayer"), Some("Main"))
+            .unwrap();
+        state.shared.studio.refresh_settings().unwrap();
+
+        // 1. Without application inputs:
+        //    Track 1 = Program Mix, Track 2 = Microphone, Track 3 = Desktop,
+        //    Track 4 = scene source (FIRST_SCENE_SOURCE_TRACK_ID).
+        {
+            let st = state.shared.studio.lock();
+            let mut ctrl = st.control.lock().unwrap();
+            ctrl.loudness_meters.insert(
+                4,
+                crate::planner::LiveLoudnessReading {
+                    target_lufs: -23.0,
+                    input_lufs: Some(-30.0),
+                    output_lufs: Some(-23.0),
+                    input_peak_dbtp: Some(-24.0),
+                    output_peak_dbtp: Some(-17.0),
+                    bypass: false,
+                    render_context: None,
+                },
+            );
+            ctrl.track_levels.insert(4, (0.25, 0.5));
+        }
+        state.studio_audio_mute(2, Some(true)).unwrap();
+        state.studio_audio_gain(4, -3.5).unwrap();
+        state.studio_audio_solo(4, Some(true)).unwrap();
+
+        let status = state.shared.studio.status(0).unwrap();
+        let tracks = status["audio_tracks"].as_array().unwrap();
+        assert_eq!(tracks.len(), 4, "{status}");
+        assert_eq!(tracks[0]["track"], 1);
+        assert_eq!(tracks[0]["label"], "Program Mix");
+        assert_eq!(tracks[1]["track"], 2);
+        assert_eq!(tracks[1]["label"], "Microphone");
+        assert_eq!(tracks[1]["muted"], true);
+        assert!(tracks[1]["loudness"].is_null());
+        assert_eq!(tracks[2]["track"], 3);
+        assert_eq!(tracks[2]["label"], "Desktop");
+        assert!(tracks[2]["loudness"].is_null());
+        assert_eq!(tracks[3]["track"], 4);
+        assert_eq!(tracks[3]["label"], clip_id);
+        assert_eq!(tracks[3]["gain_db"], -3.5);
+        assert_eq!(tracks[3]["solo"], true);
+        assert_eq!(tracks[3]["loudness"]["output_lufs"], -23.0);
+        assert_eq!(status["loudness_meters"]["4"]["output_lufs"], -23.0);
+        assert_eq!(
+            status["source_tracks"],
+            json!([
+                {"track": 2, "source": "Microphone"},
+                {"track": 3, "source": "Desktop"},
+                {"track": 4, "source": clip_id},
+            ])
+        );
+
+        let labels = state.studio_audio_labels();
+        assert_eq!(
+            labels,
+            vec!["Program Mix", "Microphone", "Desktop", clip_id.as_str()]
+        );
+        let (snap_count, snap_tracks) = state.studio_audio_snapshot();
+        assert_eq!(snap_count, 4);
+        assert_eq!(snap_tracks[1], (2, true, 0.0));
+        assert_eq!(snap_tracks[3], (4, false, -3.5));
+        assert_eq!(state.studio_filter_key(2), "mic");
+        assert_eq!(state.studio_filter_key(3), "desktop");
+        assert_eq!(state.studio_filter_key(4), clip_id);
+
+        // 2. With 2 application inputs ("Game" = 3, "Music" = 4):
+        //    Scene source shifts to track 3 + 2 = 5 along with its fader state,
+        //    while track 2 (Microphone) stays muted.
+        let apps = json!([
+            {"label": "Game", "window": "Game:Audio:Player", "gain_db": -6.0},
+            {"label": "Music", "window": "Music:Audio:Player", "mute": true}
+        ])
+        .to_string();
+        crate::engine_cli::settings_command(&[
+            "--settings-set".to_owned(),
+            format!("capture.app_audio_inputs={apps}"),
+        ])
+        .unwrap();
+        state.shared.studio.refresh_settings().unwrap();
+        {
+            let st = state.shared.studio.lock();
+            let mut ctrl = st.control.lock().unwrap();
+            ctrl.loudness_meters.clear();
+            ctrl.loudness_meters.insert(
+                3,
+                crate::planner::LiveLoudnessReading {
+                    target_lufs: -18.0,
+                    input_lufs: Some(-25.0),
+                    output_lufs: Some(-18.0),
+                    ..Default::default()
+                },
+            );
+            ctrl.loudness_meters.insert(
+                5,
+                crate::planner::LiveLoudnessReading {
+                    target_lufs: -23.0,
+                    input_lufs: Some(-30.0),
+                    output_lufs: Some(-23.0),
+                    ..Default::default()
+                },
+            );
+        }
+        let status = state.shared.studio.status(0).unwrap();
+        let tracks = status["audio_tracks"].as_array().unwrap();
+        assert_eq!(tracks.len(), 5, "{status}");
+        assert_eq!(tracks[1]["track"], 2);
+        assert_eq!(tracks[1]["label"], "Microphone");
+        assert_eq!(tracks[1]["muted"], true);
+        assert_eq!(tracks[2]["track"], 3);
+        assert_eq!(tracks[2]["label"], "Game");
+        assert_eq!(tracks[2]["gain_db"], -6.0);
+        assert_eq!(tracks[2]["loudness"]["output_lufs"], -18.0);
+        assert_eq!(status["loudness_meters"]["3"]["output_lufs"], -18.0);
+        assert_eq!(tracks[3]["track"], 4);
+        assert_eq!(tracks[3]["label"], "Music");
+        assert_eq!(tracks[3]["muted"], true);
+        assert_eq!(tracks[4]["track"], 5);
+        assert_eq!(tracks[4]["label"], clip_id);
+        assert_eq!(tracks[4]["gain_db"], -3.5);
+        assert_eq!(tracks[4]["solo"], true);
+        assert_eq!(tracks[4]["loudness"]["output_lufs"], -23.0);
+        assert_eq!(status["loudness_meters"]["5"]["output_lufs"], -23.0);
+        assert_eq!(
+            status["source_tracks"],
+            json!([
+                {"track": 2, "source": "Microphone"},
+                {"track": 3, "source": "Game"},
+                {"track": 4, "source": "Music"},
+                {"track": 5, "source": clip_id},
+            ])
+        );
+        assert_eq!(
+            state.studio_audio_labels(),
+            vec!["Program Mix", "Microphone", "Game", "Music", clip_id.as_str()]
+        );
+        assert_eq!(state.studio_filter_key(2), "mic");
+        assert_eq!(state.studio_filter_key(3), "Game");
+        assert_eq!(state.studio_filter_key(4), "Music");
+        assert_eq!(state.studio_filter_key(5), clip_id);
+
+        // 3. Clearing application inputs shifts the scene source cleanly back to track 4.
+        crate::engine_cli::settings_command(&[
+            "--settings-set".to_owned(),
+            "capture.app_audio_inputs=[]".to_owned(),
+        ])
+        .unwrap();
+        state.shared.studio.refresh_settings().unwrap();
+        let status = state.shared.studio.status(0).unwrap();
+        let tracks = status["audio_tracks"].as_array().unwrap();
+        assert_eq!(tracks[1]["track"], 2);
+        assert_eq!(tracks[1]["muted"], true);
+        assert_eq!(tracks[2]["track"], 3);
+        assert_eq!(tracks[2]["label"], "Desktop");
+        assert_eq!(tracks[3]["track"], 4);
+        assert_eq!(tracks[3]["label"], clip_id);
+        assert_eq!(tracks[3]["gain_db"], -3.5);
+        assert_eq!(tracks[3]["solo"], true);
     }
 }

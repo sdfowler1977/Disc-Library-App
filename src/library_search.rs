@@ -851,6 +851,56 @@ pub fn field_selection_for(input: &Value) -> R<FieldSelection> {
     }
 }
 
+/// Concise description of `include_nfo` shared across CLI help, served RPC
+/// tool schemas, settings metadata, and Operations UI.
+pub const INCLUDE_NFO_DESCRIPTION: &str = "Read sibling and single-movie folder NFO sidecar credits. Setting false stops reading NFO files but keeps credits already applied via apply_credits or edit_credits.";
+
+/// Short clarification shown in the Library search filters popup (fits cleanly at 640x480).
+pub const INCLUDE_NFO_POPUP_NOTE_COMPACT: &str =
+    "Skip NFO stops reading NFO files; credits already applied stay.";
+
+/// Full clarification shown in the Library search filters popup on wide windows.
+pub const INCLUDE_NFO_POPUP_NOTE_WIDE: &str =
+    "Skip NFO stops reading NFO files; credits already applied via apply_credits or edit_credits stay.";
+
+/// Usage text printed by `--library-search --help` and `--library-search -h`.
+pub fn cli_help() -> String {
+    format!(
+        r#"usage: --library-search [search|save|list_saved|delete_saved|index|reindex] JSON
+
+Search or index the local media library.
+
+Actions:
+  search        Search the library index (default when action is omitted)
+  save          Save a named search
+  list_saved    List saved searches
+  delete_saved  Delete a saved search by name
+  index         Incrementally index the library root
+  reindex       Rebuild the library index from scratch
+
+Key fields:
+  root / directory     Library root folder (defaults to disc.movie_folder)
+  query / text / q     Free-text search across indexed metadata
+  actor / director     Role-specific credit filters (person matches any role)
+  include_nfo          bool (default from library.credits.include_nfo, built-in true):
+                       {INCLUDE_NFO_DESCRIPTION}
+  workers              Worker count (0 = automatic multicore CPU; positive = explicit)
+  digest               bool: compute content digests during catalog scan
+  refresh              "auto" | "force" | "never"
+  sort / limit / offset / fields / saved / name
+
+Settings:
+  library.credits.include_nfo    Default for include_nfo (true). Setting false stops
+                                 reading NFO files but keeps credits already applied.
+
+Examples:
+  --library-search '{{"root":"/media","actor":"Greta Lee"}}'
+  --library-search '{{"root":"/media","actor":"Greta Lee","include_nfo":false}}'
+  --library-search reindex '{{"root":"/media","workers":4}}'
+"#
+    )
+}
+
 /// Reads whether sibling NFO sidecar actor and director credits are included
 /// from the `library.credits.include_nfo` setting (defaulting to `true`).
 pub fn include_nfo_setting() -> bool {
@@ -3041,8 +3091,8 @@ mod tests {
 
     #[test]
     fn saved_searches_round_trip_through_the_file() {
-        let dir = temp_dir("saved");
-        std::env::set_var("DISC_LIBRARY_DATA", &dir);
+        let _lock = crate::overrides::test_env_lock();
+        let _data = crate::overrides::TestDataDir::new("library-search-saved");
         let query = SearchQuery {
             text: Some("dune".to_owned()),
             format: Some("movie".to_owned()),
@@ -3057,7 +3107,43 @@ mod tests {
         assert_eq!(loaded.len(), 1);
         assert_eq!(loaded[0].name, "Dune films");
         assert_eq!(loaded[0].query.text.as_deref(), Some("dune"));
-        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn saved_searches_env_lock_isolates_parallel_data_dirs() {
+        let handles: Vec<_> = (0..4)
+            .map(|idx| {
+                std::thread::spawn(move || {
+                    let _lock = crate::overrides::test_env_lock();
+                    let _data = crate::overrides::TestDataDir::new(&format!(
+                        "library-search-saved-parallel-{idx}"
+                    ));
+                    let name = format!("Parallel query {idx}");
+                    let term = format!("film-{idx}");
+                    let query = SearchQuery {
+                        text: Some(term.clone()),
+                        format: Some("movie".to_owned()),
+                        include_nfo: Some(idx % 2 == 0),
+                        ..SearchQuery::default()
+                    };
+                    save_saved_searches(&[SavedSearch {
+                        name: name.clone(),
+                        query,
+                    }])
+                    .unwrap();
+                    let loaded = load_saved_searches().unwrap();
+                    assert_eq!(loaded.len(), 1);
+                    assert_eq!(loaded[0].name, name);
+                    assert_eq!(loaded[0].query.text.as_deref(), Some(term.as_str()));
+                    assert_eq!(loaded[0].query.include_nfo, Some(idx % 2 == 0));
+                })
+            })
+            .collect();
+        for handle in handles {
+            handle
+                .join()
+                .expect("parallel saved-search worker panicked");
+        }
     }
 
     #[test]
@@ -3102,8 +3188,9 @@ mod tests {
 
     #[test]
     fn operation_reports_the_index_without_a_query() {
-        let root = temp_dir("operation");
-        std::env::set_var("DISC_LIBRARY_DATA", &root);
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("library-search-operation");
+        let root = &data.path;
         let catalog_dir = root.join("catalog");
         let config = Config {
             catalog_dir: catalog_dir.clone(),
@@ -3126,7 +3213,6 @@ mod tests {
         .unwrap();
         assert_eq!(empty["matched"], 0);
         assert_eq!(empty["total_indexed"], 0);
-        std::fs::remove_dir_all(&root).ok();
     }
 
     fn write_real_mp4(
@@ -3356,6 +3442,22 @@ mod tests {
         assert_eq!(declared, computed, "operations widget content_digest is stale");
 
         let control = &doc["controls"]["library_search"];
+        let op_desc = control["description"]
+            .as_str()
+            .expect("library_search description");
+        assert!(
+            op_desc.contains("NFO") && op_desc.contains("applied"),
+            "library_search description must clarify NFO vs applied credits: {op_desc}"
+        );
+        let include_nfo_desc = control["field_descriptions"]["include_nfo"]
+            .as_str()
+            .expect("library_search include_nfo field description");
+        assert!(
+            include_nfo_desc.contains("NFO")
+                && include_nfo_desc.contains("apply_credits")
+                && include_nfo_desc.contains("edit_credits"),
+            "include_nfo field description must clarify applied credits precedence: {include_nfo_desc}"
+        );
         let fields = control["fields"].as_array().expect("library_search fields");
         assert!(fields.iter().any(|f| f == "workers:uint"));
         assert!(fields.iter().any(|f| f == "genre:text"));
@@ -3629,6 +3731,49 @@ mod tests {
         )
         .unwrap();
         assert_eq!(container_when_disabled["matched"], 1);
+
+        // Credits already applied/edited still take precedence when include_nfo is false.
+        let edited_when_disabled = operation(
+            &json!({
+                "action": "search",
+                "root": root.display().to_string(),
+                "actor": "Preferred User Actor",
+                "director": "Preferred User Director",
+                "include_nfo": false
+            }),
+            &config,
+        )
+        .unwrap();
+        assert_eq!(edited_when_disabled["include_nfo"], false);
+        assert_eq!(edited_when_disabled["matched"], 1);
+        assert_eq!(
+            edited_when_disabled["results"][0]["path"],
+            edited_movie.display().to_string()
+        );
+        assert_eq!(edited_when_disabled["nfo_errors"], json!([]));
+
+        let stale_nfo_when_disabled = operation(
+            &json!({
+                "action": "search",
+                "root": root.display().to_string(),
+                "actor": "Stale NFO Actor",
+                "include_nfo": false
+            }),
+            &config,
+        )
+        .unwrap();
+        assert_eq!(stale_nfo_when_disabled["matched"], 0);
+    }
+
+    #[test]
+    fn library_search_cli_help_explains_include_nfo_keeps_applied_credits() {
+        let text = cli_help();
+        assert!(text.contains("--library-search"), "{text}");
+        assert!(text.contains("include_nfo"), "{text}");
+        assert!(text.contains("stops reading NFO files"), "{text}");
+        assert!(text.contains("apply_credits"), "{text}");
+        assert!(text.contains("edit_credits"), "{text}");
+        assert!(text.contains("library.credits.include_nfo"), "{text}");
     }
 
     #[test]
@@ -3898,5 +4043,31 @@ mod tests {
             legacy_when_on["results"][0]["path"],
             nfo_only.display().to_string()
         );
+    }
+
+    #[test]
+    fn cli_help_preserves_indentation_and_documents_include_nfo() {
+        let help = cli_help();
+        assert!(help.starts_with("usage: --library-search "), "{help}");
+        for expected in [
+            "\nActions:\n  search        ",
+            "\n  save          ",
+            "\n  list_saved    ",
+            "\n  delete_saved  ",
+            "\n  index         ",
+            "\n  reindex       ",
+            "\nKey fields:\n  root / directory     ",
+            "\n  include_nfo          bool (default from library.credits.include_nfo, built-in true):\n                       ",
+            INCLUDE_NFO_DESCRIPTION,
+            "\nSettings:\n  library.credits.include_nfo    Default for include_nfo (true). Setting false stops\n                                 reading NFO files but keeps credits already applied.",
+            "\nExamples:\n  --library-search '{\"root\":\"/media\",\"actor\":\"Greta Lee\"}'",
+            "\n  --library-search '{\"root\":\"/media\",\"actor\":\"Greta Lee\",\"include_nfo\":false}'",
+            "\n  --library-search reindex '{\"root\":\"/media\",\"workers\":4}'",
+        ] {
+            assert!(
+                help.contains(expected),
+                "cli_help missing expected indented section {expected:?}:\n{help}"
+            );
+        }
     }
 }
