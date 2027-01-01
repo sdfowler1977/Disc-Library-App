@@ -603,6 +603,8 @@ fn refusals_name_the_offending_field() {
         "soon",
     );
     scratch.operation_refused(json!({"action": "cancel", "id": "seven"}), "seven");
+    scratch.operation_refused(json!({"action": "status", "offset": -1}), "-1");
+    scratch.operation_refused(json!({"action": "status", "limit": "ten"}), "ten");
     scratch.operation_refused(json!({"action": "status", "queue": "/tmp/x"}), "'queue'");
 }
 
@@ -833,6 +835,8 @@ fn the_served_rpc_surface_answers_like_the_command_line() {
         schema["properties"]["countdown_seconds"]["type"],
         json!("integer")
     );
+    assert_eq!(schema["properties"]["offset"]["type"], json!("integer"));
+    assert_eq!(schema["properties"]["limit"]["type"], json!("integer"));
     assert_eq!(schema["oneOf"][1]["required"], json!(["input"]));
 
     let configured = server.call(
@@ -874,4 +878,219 @@ fn the_served_rpc_surface_answers_like_the_command_line() {
         message.contains("bogus_field"),
         "the served refusal must name the unknown field: {message}"
     );
+
+    let paged = server.call(
+        OPERATION,
+        json!({"action": "status", "offset": 0, "limit": 1}),
+    );
+    assert_eq!(paged["receipts"].as_array().unwrap().len(), 1);
+    assert_eq!(paged["offset"], 0);
+    assert_eq!(paged["limit"], 1);
+    assert_eq!(paged["has_more"], false);
+}
+
+/// F1 regression: when `receipts.jsonl` cannot be opened or appended (here
+/// blocked by a directory at the receipt path), real media conversion and the
+/// completion outcome are preserved and returned alongside a scoped
+/// `receipt_error` on both the `issued` and `skipped_failed_jobs` paths.
+#[test]
+fn receipt_write_failure_preserves_real_conversion_and_completion_results() {
+    let scratch = Scratch::new("receipt-write-failure");
+    write_tone_wav(&scratch.inbox.join("tone.wav"));
+    scratch.operation(json!({
+        "action": "configure",
+        "power": "sleep",
+        "countdown_seconds": 0,
+        "failed_jobs": "proceed",
+        "backend": "simulated",
+    }));
+
+    // Block `queue-completion/receipts.jsonl` by creating it as a directory.
+    fs::create_dir_all(scratch.store_dir().join("receipts.jsonl")).unwrap();
+
+    let response = scratch.watch_run(json!({}));
+    assert_eq!(response["counts"]["completed"], 1, "run: {response}");
+    assert_eq!(response["counts"]["failed"], 0, "run: {response}");
+    let delivered = scratch.out.join("tone.m4a");
+    assert!(
+        fs::metadata(&delivered)
+            .map(|m| m.len() > 1_000)
+            .unwrap_or(false),
+        "real audio conversion output must exist"
+    );
+    let (probed_ok, probed_out, probed_err) =
+        scratch.run_raw(&["--probe", &delivered.display().to_string()]);
+    assert!(
+        probed_ok,
+        "--probe must accept converted output: {probed_err} {probed_out}"
+    );
+
+    let completion = response
+        .get("completion")
+        .unwrap_or_else(|| panic!("completion result must be preserved: {response}"));
+    assert_eq!(completion["outcome"], "issued", "completion: {completion}");
+    assert_eq!(completion["power"], "sleep", "completion: {completion}");
+    assert_eq!(
+        completion["backend"], "simulated",
+        "completion: {completion}"
+    );
+    assert!(
+        completion["receipt_error"]
+            .as_str()
+            .is_some_and(|msg| msg.contains("receipts.jsonl")),
+        "scoped receipt_error must report the receipt open failure: {completion}"
+    );
+
+    // Terminal failure branch (`skipped_failed_jobs`) must also preserve both
+    // the queue counts and the skipped completion outcome with `receipt_error`.
+    garbage_video(&scratch.inbox.join("broken.mp4"));
+    scratch.operation(json!({"action": "configure", "failed_jobs": "skip"}));
+    let skipped = scratch.watch_run(json!({"max_attempts": 1}));
+    assert_eq!(skipped["counts"]["completed"], 1, "run: {skipped}");
+    assert_eq!(skipped["counts"]["failed"], 1, "run: {skipped}");
+    assert_eq!(
+        skipped["completion"]["outcome"], "skipped_failed_jobs",
+        "completion: {}",
+        skipped["completion"]
+    );
+    assert_eq!(skipped["completion"]["failed"], 1);
+    assert!(
+        skipped["completion"]["receipt_error"]
+            .as_str()
+            .is_some_and(|msg| msg.contains("receipts.jsonl")),
+        "scoped receipt_error must be present on skipped_failed_jobs: {}",
+        skipped["completion"]
+    );
+
+    // Status still reports the truthful saved policy and pending state with a
+    // scoped receipt error instead of hiding them.
+    let status = scratch.operation(json!({"action": "status"}));
+    assert_eq!(status["policy"]["power"], "sleep");
+    assert_eq!(status["policy"]["failed_jobs"], "skip");
+    assert!(status["pending"].is_null());
+    assert!(status["receipt_error"].as_str().is_some());
+}
+
+/// F2 regression: receipt history streams and paginates newest-first without
+/// deleting receipts, enforces the active Standard-mode R16 memory ceiling
+/// across CLI invocations, and lifts the software ceiling in YOLO mode.
+#[test]
+fn status_streams_paginates_and_enforces_standard_memory_ceiling() {
+    let scratch = Scratch::new("stream-paginate-r16");
+    scratch.operation(json!({
+        "action": "configure",
+        "power": "sleep",
+        "countdown_seconds": 0,
+        "failed_jobs": "proceed",
+        "backend": "simulated",
+    }));
+
+    // Seed 120 durable receipt records, then run a real `start` so `next_id`
+    // streams the log and issues id 121.
+    fs::create_dir_all(scratch.store_dir()).unwrap();
+    let receipts_path = scratch.store_dir().join("receipts.jsonl");
+    let mut seeded = String::new();
+    for id in 1..=120u64 {
+        let entry = json!({
+            "receipt": "issued",
+            "id": id,
+            "power": "sleep",
+            "backend": "simulated",
+            "by": "owner",
+            "at_ms": 1_700_000_000_000u64 + id,
+            "counts": {"completed": 1, "failed": 0, "queued": 0, "running": 0, "cancelled": 0},
+        });
+        seeded.push_str(&entry.to_string());
+        seeded.push('\n');
+    }
+    fs::write(&receipts_path, &seeded).unwrap();
+
+    let started = scratch.operation(json!({"action": "start"}));
+    assert_eq!(started["outcome"], "issued");
+    assert_eq!(started["id"], 121);
+
+    // Explicit offset/limit pagination retrieves all 121 receipts newest-first.
+    let mut explicit_ids = Vec::new();
+    let mut offset = 0u64;
+    loop {
+        let page = scratch.operation(json!({"action": "status", "offset": offset, "limit": 30}));
+        assert_eq!(page["offset"], offset);
+        assert_eq!(page["limit"], 30);
+        assert_eq!(page["memory_limited"], false);
+        let items = page["receipts"].as_array().unwrap();
+        assert_eq!(page["returned"], items.len());
+        for item in items {
+            explicit_ids.push(item["id"].as_u64().unwrap());
+        }
+        if page["has_more"] == json!(true) {
+            offset = page["next_offset"].as_u64().unwrap();
+        } else {
+            assert!(page["next_offset"].is_null());
+            break;
+        }
+    }
+    let expected: Vec<u64> = (1..=121).rev().collect();
+    assert_eq!(explicit_ids, expected);
+
+    // Enforce a tight Standard-mode R16 memory ceiling (8,192 bytes) through
+    // the product's settings registry and paginate with no `limit` field.
+    let (ok, _, err) = scratch.run_raw(&["--settings-set", "memory_budget.mode", "standard"]);
+    assert!(ok, "set standard mode: {err}");
+    let (ok, _, err) = scratch.run_raw(&["--settings-set", "memory_budget.ceiling_bytes", "8192"]);
+    assert!(ok, "set ceiling_bytes: {err}");
+
+    let mut budgeted_ids = Vec::new();
+    let mut offset = 0u64;
+    let mut pages = 0usize;
+    loop {
+        let page = scratch.operation(json!({"action": "status", "offset": offset}));
+        assert!(
+            page.get("receipt_error").is_none(),
+            "memory-bounded pagination must succeed cleanly: {page}"
+        );
+        let items = page["receipts"].as_array().unwrap();
+        assert!(
+            !items.is_empty(),
+            "every page must make forward progress: {page}"
+        );
+        if pages == 0 {
+            assert_eq!(
+                page["memory_limited"], true,
+                "first page must respect 8 KiB ceiling: {page}"
+            );
+            assert_eq!(page["has_more"], true);
+            assert!(
+                items.len() < 121,
+                "first page must be bounded under 8 KiB, got {}",
+                items.len()
+            );
+        }
+        pages += 1;
+        for item in items {
+            budgeted_ids.push(item["id"].as_u64().unwrap());
+        }
+        if page["has_more"] == json!(true) {
+            offset = page["next_offset"].as_u64().unwrap();
+        } else {
+            assert!(page["next_offset"].is_null());
+            break;
+        }
+    }
+    assert!(
+        pages > 1,
+        "expected multiple memory-bounded pages, got {pages}"
+    );
+    assert_eq!(budgeted_ids, expected);
+
+    // YOLO mode lifts software memory ceiling caps and returns all 121 in one page.
+    let (ok, _, err) = scratch.run_raw(&["--settings-set", "memory_budget.mode", "yolo"]);
+    assert!(ok, "set yolo mode: {err}");
+    let yolo = scratch.operation(json!({"action": "status"}));
+    assert_eq!(yolo["memory_limited"], false);
+    assert_eq!(yolo["has_more"], false);
+    assert_eq!(yolo["receipts"].as_array().unwrap().len(), 121);
+
+    // Every receipt remains intact on disk.
+    let on_disk = fs::read_to_string(&receipts_path).unwrap();
+    assert_eq!(on_disk.lines().count(), 121);
 }

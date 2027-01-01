@@ -737,9 +737,20 @@ fn run(input: &Value) -> R<Value> {
         })
     };
     // The completion actions are an explicit opt-in: with the default power
-    // action `none` this adds nothing to the response.
-    if let Some(completion) = crate::queue_completion_actions::after_queue(&counts, None)? {
-        response["completion"] = completion;
+    // action `none` this adds nothing to the response. Any completion-hook
+    // error stays scoped to `completion` so completed conversions are never
+    // hidden behind bookkeeping failures.
+    match crate::queue_completion_actions::after_queue(&counts, None) {
+        Ok(Some(completion)) => {
+            response["completion"] = completion;
+        }
+        Ok(None) => {}
+        Err(error) => {
+            response["completion"] = json!({
+                "outcome": "error",
+                "error": error,
+            });
+        }
     }
     Ok(response)
 }
@@ -997,13 +1008,20 @@ fn watch_with_options(
     // The completion actions are an explicit opt-in: with the default power
     // action `none` this adds nothing to the summaries. A stop that ended the
     // watch does not cancel the countdown; a stop requested while the
-    // countdown runs does.
+    // countdown runs does. Any completion-hook error stays scoped so finished
+    // watch conversions are never hidden behind bookkeeping failures.
     let countdown_stop = if cancelled_by_external {
         None
     } else {
         external_stop
     };
-    let completion = crate::queue_completion_actions::after_queue(&counts, countdown_stop)?;
+    let completion = match crate::queue_completion_actions::after_queue(&counts, countdown_stop) {
+        Ok(completion) => completion,
+        Err(error) => Some(json!({
+            "outcome": "error",
+            "error": error,
+        })),
+    };
 
     let stats = stats
         .into_inner()

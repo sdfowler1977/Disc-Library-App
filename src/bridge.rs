@@ -13178,6 +13178,7 @@ impl App for Desktop {
             return crate::watch_folder_convert_live::operation_with_stop(&merged, Some(cancel));
         }
         if k == crate::queue_completion_actions::OPERATION {
+            crate::engine_cli::sync_memory_budget_settings()?;
             let merged = crate::engine_cli::operation_fields(k, x, false)?;
             return crate::queue_completion_actions::operation(&merged, Some(cancel));
         }

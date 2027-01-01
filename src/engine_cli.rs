@@ -10307,6 +10307,7 @@ pub fn operation_cancellable(
             crate::watch_folder_convert_live::operation_with_stop(&x, Some(cancel))
         }
         "conversion_queue_completion_actions" => {
+            sync_memory_budget_settings()?;
             let x = operation_input(name, input, false)?;
             crate::queue_completion_actions::operation(&x, Some(cancel))
         }
@@ -13009,6 +13010,7 @@ fn run_operation_inner(
         }
         "watch_folder_auto_convert" => crate::watch_folder_convert_live::operation(&x),
         "conversion_queue_completion_actions" => {
+            sync_memory_budget_settings()?;
             crate::queue_completion_actions::operation(&x, None)
         }
         "midi_control" => midi_control_operation(&x),

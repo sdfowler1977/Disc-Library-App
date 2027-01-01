@@ -7948,7 +7948,7 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
     ),
     (
         "conversion_queue_completion_actions",
-        "Completion actions for the watch-folder conversion queue (status, configure, start, cancel; power none sleep shutdown, countdown_seconds, failed_jobs skip proceed, backend os simulated)",
+        "Completion actions for the watch-folder conversion queue (status, configure, start, cancel; power none sleep shutdown, countdown_seconds, failed_jobs skip proceed, backend os simulated, offset, limit)",
         r#"{"power":"none","countdown_seconds":60,"failed_jobs":"skip","backend":"os"}"#,
     ),
     (

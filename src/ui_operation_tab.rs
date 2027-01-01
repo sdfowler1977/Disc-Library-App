@@ -16152,6 +16152,7 @@ impl OperationPanel {
         if self.kind == "conversion_queue_completion_actions" {
             fields.retain(|spec| match spec.split(':').next().unwrap_or_default() {
                 "id" => self.action == "cancel",
+                "offset" | "limit" => self.action == "status",
                 key => {
                     self.action == "configure"
                         && matches!(key, "power" | "countdown_seconds" | "failed_jobs" | "backend")
@@ -20645,6 +20646,7 @@ impl App {
                 || value == "live_chapter_markers"
                 || value == "dlna"
                 || value == "watch_folder_auto_convert"
+                || value == "conversion_queue_completion_actions"
                 || value == "premiere_ingest"
                 || value == "radio_podcast"
                 || value == "stream_health"
@@ -57080,6 +57082,8 @@ mod operation_tests {
         app.draw(&mut canvas);
         let status_hits: BTreeSet<String> = app.hits.iter().map(|h| h.action.clone()).collect();
         assert!(status_hits.contains("op:execute"), "{status_hits:?}");
+        assert!(status_hits.contains("op:field:offset"), "{status_hits:?}");
+        assert!(status_hits.contains("op:field:limit"), "{status_hits:?}");
         assert!(!status_hits.contains("op:field:id"), "{status_hits:?}");
         assert!(
             !status_hits.contains("op:field:countdown_seconds"),
@@ -57107,6 +57111,14 @@ mod operation_tests {
         );
         assert!(
             !configure_hits.contains("op:field:id"),
+            "{configure_hits:?}"
+        );
+        assert!(
+            !configure_hits.contains("op:field:offset"),
+            "{configure_hits:?}"
+        );
+        assert!(
+            !configure_hits.contains("op:field:limit"),
             "{configure_hits:?}"
         );
 
@@ -57140,6 +57152,8 @@ mod operation_tests {
         );
 
         app.action("op:action:status").unwrap();
+        app.operation.fields.insert("offset".into(), "0".into());
+        app.operation.fields.insert("limit".into(), "10".into());
         execute(&mut app, &mut canvas);
         let status = app
             .operation
@@ -57150,5 +57164,8 @@ mod operation_tests {
         assert_eq!(status["policy"]["power"], "sleep", "{status}");
         assert_eq!(status["policy"]["countdown_seconds"], 100_000, "{status}");
         assert_eq!(status["policy"]["backend"], "simulated", "{status}");
+        assert_eq!(status["offset"], 0, "{status}");
+        assert_eq!(status["limit"], 10, "{status}");
+        assert_eq!(status["has_more"], false, "{status}");
     }
 }
