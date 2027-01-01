@@ -7884,6 +7884,11 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         r#"{"scopes":"all","vectorscope_cells":32,"histogram_bins":256,"lut_intensity":1,"workers":0}"#,
     ),
     (
+        "live_private_data_redaction",
+        "Private data redaction for studio preview, recording, streaming and recorded video. Configure live protection, inspect window IDs, preview a frame or export a redacted movie.",
+        r##"{"enabled":false,"emails":true,"phones":true,"cards":true,"protected_windows":[],"regions":[],"style":"solid","color":"#000000","strength":16,"padding":3,"contrast":36,"min_height":5,"tolerance":0.28,"workers":0,"bitrate_kbps":0}"##,
+    ),
+    (
         "motion_tracking_masks",
         "Motion tracking masks: track points and planar regions forward and backward, draw bezier and shape masks with rotation, feathering, expansion, inversion and keyframes, and apply the tracked masks to blur, colour correction, sharpening and compositing with precision preservation (status, track, save_masks, load_masks, apply; source, output, points, regions, masks, masks_file, track_file, path, frame, direction, step, pyramid_levels, window, search_radius, max_iterations, confidence_floor, feather, expansion, opacity, blur_radius, sharpen_amount, bitrate_kbps, output_depth, alpha, workers, report)",
         r#"{"step":1,"direction":"both","pyramid_levels":3,"window":7,"search_radius":48,"max_iterations":24,"confidence_floor":0.05,"feather":0.0,"expansion":0.0,"opacity":1.0,"blur_radius":8,"sharpen_amount":0.75,"workers":0,"bitrate_kbps":8000,"output_depth":"source","alpha":"preserve"}"#,

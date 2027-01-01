@@ -73,6 +73,7 @@ fn changed_table(
         &audio.spec,
         &[],
         audio.bitrate_bps,
+        None,
     ))?;
     write_stts_into(&mut table, &durations, count, 1)?;
     table.extend_from_slice(&write_stsc_single_chunk(count))?;

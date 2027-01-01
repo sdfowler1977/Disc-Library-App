@@ -4,7 +4,7 @@
   "id": "widget.disc-library.operations",
   "surface_identity": "page.disc-library.operations",
   "title": "Operations",
-  "content_digest": "sha256:b4de5353275fa61d2f1594eed065dccf2bd976f47db280d17d53eadae8ddef01",
+  "content_digest": "sha256:988c8b24ecd4cb2d154815cbc4c02e86cff5b7a8f7553836f0b514130b56c061",
   "controls": {
     "teletext_subtitles": {
       "label": "Teletext subtitles",
@@ -4526,6 +4526,37 @@
         "pixel_budget:uint",
         "workers:uint",
         "yolo:bool"
+      ]
+    },
+    "live_private_data_redaction": {
+      "label": "Private data redaction",
+      "actions": [
+        "status",
+        "windows",
+        "configure",
+        "preview",
+        "apply"
+      ],
+      "fields": [
+        "source:path",
+        "output:path",
+        "frame:uint",
+        "enabled:bool",
+        "emails:bool",
+        "phones:bool",
+        "cards:bool",
+        "protected_windows:text",
+        "regions:list:x.uint|y.uint|width.uint|height.uint|start_ms.uint|end_ms.uint",
+        "style:choice:solid|pixelate|blur",
+        "color:text",
+        "strength:uint",
+        "padding:uint",
+        "contrast:uint",
+        "min_height:uint",
+        "tolerance:float",
+        "workers:uint",
+        "bitrate_kbps:uint",
+        "overwrite:bool"
       ]
     },
     "motion_tracking_masks": {

@@ -7332,7 +7332,7 @@ impl crate::streaming_backend::LiveStudioBridge for Studio {
         let frame = ctrl
             .lock()
             .ok()
-            .and_then(|guard| guard.latest_program_frame.as_deref().cloned());
+            .and_then(|guard| guard.protected_program());
         frame
     }
 
@@ -8051,7 +8051,7 @@ impl State {
             sl,
             sc,
             sa,
-            ctrl.latest_program_frame.as_deref().cloned(),
+            ctrl.protected_program(),
             ctrl.camera.status().detail,
         )
     }
