@@ -58,6 +58,10 @@ pub mod media_pipeline {
     pub mod compute;
     #[path = "../../src/media_pipeline/containers.rs"]
     pub mod containers;
+    #[path = "../../src/media_pipeline/vc3_mezzanine.rs"]
+    pub mod vc3_mezzanine;
+    #[path = "../../src/media_pipeline/vc3_tables.rs"]
+    pub mod vc3_tables;
     #[path = "../../src/media_pipeline/ffv1.rs"]
     pub mod ffv1;
     #[path = "../../src/media_pipeline/h264.rs"]
@@ -401,6 +405,9 @@ fn assert_magic(path: &Path, container: RecordingContainer) {
             }
         }
         RecordingContainer::Flv => assert_eq!(&bytes[..3], b"FLV", "{} is FLV", path.display()),
+        RecordingContainer::Vc3 => {
+            assert_eq!(&bytes[..4], &[0x00, 0x00, 0x02, 0x80], "{} is SMPTE VC-3", path.display())
+        }
     }
 }
 

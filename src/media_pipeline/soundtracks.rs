@@ -170,7 +170,12 @@ pub fn write(
     }
     let mut reader = File::open(source).map_err(|e| e.to_string())?;
     let mut writer = BufWriter::new(output);
-    let mut ftyp = build_ftyp(brand);
+    let video_fourcc = tracks
+        .iter()
+        .find(|track| track.is_video())
+        .and_then(|track| <[u8; 4]>::try_from(track.codec.as_bytes()).ok())
+        .unwrap_or(*b"avc1");
+    let mut ftyp = build_ftyp(brand, &video_fourcc);
     if let Ok(original) = top_level_box(source, b"ftyp") {
         if original.get(..4) == ftyp.get(8..12) {
             ftyp = box_wrap(b"ftyp", &original);
@@ -230,7 +235,7 @@ pub fn write(
                 check()?;
                 read_sample_into(&mut reader, track, index, &mut sample)?;
                 if track.is_video() {
-                    sanitize_track_sample(track, &mut sample)?;
+                    sanitize_track_sample(track, &mut sample, track.sizes.len() == 1)?;
                 }
                 sizes.push(u32::try_from(sample.len()).map_err(|_| "Movie sample too large")?);
                 writer.write_all(&sample).map_err(|e| e.to_string())?;

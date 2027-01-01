@@ -32,6 +32,7 @@ mod audio_sub_widgets;
 #[allow(dead_code)] mod capture_widgets;
 mod capture_studio_widgets;
 mod caption_burn_in;
+mod teleprompter_overlay;
 // The capture engine tree is reached from the product, but several of its
 // parts still only run on the platforms that offer the hardware they drive.
 #[allow(dead_code)]
@@ -60,17 +61,20 @@ mod replay_gain_tagging;
 mod audio_phaser;
 mod audio_reverb;
 mod flanger_effect;
+mod dereverberation;
 mod stereo_media;
 mod tremolo_media;
 mod vibrato;
 mod surround_upmix;
 mod clip_color_match;
+mod faded_color_media;
 mod audio_fingerprint;
 mod command;
 mod conversion_resources;
 pub use disc_library::content_match;
 mod crash_safe_mp4;
 mod container_recording;
+mod vc3_codec;
 mod conversion_profiles;
 mod recording_recovery_prompt;
 mod queue_widgets;
@@ -96,6 +100,7 @@ mod library_tag_naming;
 mod media_metadata;
 mod media_version_grouping;
 mod save_locations;
+mod portable_device_transfer;
 pub use disc_library::library_export;
 pub use disc_library::library_playlists;
 pub use disc_library::intro_credits_markers;

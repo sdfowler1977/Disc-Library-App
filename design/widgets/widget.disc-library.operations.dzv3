@@ -4,7 +4,7 @@
   "id": "widget.disc-library.operations",
   "surface_identity": "page.disc-library.operations",
   "title": "Operations",
-  "content_digest": "sha256:21640dcbd237db1d45ba6f058527eee99541904c4b4bd0d070312a5144079b3d",
+  "content_digest": "sha256:78be088e916c3df1e9676a168ccc75320ad3c3b452e49fd835af7c1c73c0a82a",
   "controls": {
     "teletext_subtitles": {
       "label": "Teletext subtitles",
@@ -81,6 +81,27 @@
         "audio_bitrate_kbps:uint",
         "frame:uint",
         "timestamp_ms:float"
+      ]
+    },
+    "subtitle_search": {
+      "label": "Subtitle search",
+      "actions": ["search", "download"],
+      "fields": [
+        "source:path",
+        "service:text",
+        "online:bool",
+        "title:text",
+        "year:uint",
+        "language:text",
+        "identity:choice:prefer|require|off",
+        "workers:uint",
+        "resource_mode:choice:auto|standard|performance|yolo",
+        "timeout_ms:uint",
+        "max_bytes:uint",
+        "match_id:text",
+        "delivery:choice:sidecar|embed",
+        "output:path",
+        "overwrite:bool"
       ]
     },
     "watch_state": {
@@ -960,7 +981,8 @@
         "prefix:text",
         "start_number:uint",
         "digits:uint",
-        "overwrite:bool"
+        "overwrite:bool",
+        "manifest_write_buffer_bytes:uint"
       ]
     },
     "qoi_sequence": {
@@ -1534,6 +1556,48 @@
         "commands:list:widget.text|command.text"
       ]
     },
+    "vc3_codec": {
+      "label": "SMPTE VC-3",
+      "actions": [
+        "profiles",
+        "settings",
+        "encode",
+        "decode",
+        "probe"
+      ],
+      "fields": [
+        "source:path",
+        "alpha_source:path",
+        "output:path",
+        "container:choice:mov|mkv|mp4|vc3",
+        "frames:uint",
+        "reference:path",
+        "raw_layout:choice:auto|u8|u16le",
+        "family:choice:vc3_hd|vc3_hr",
+        "profile:text",
+        "width:uint",
+        "height:uint",
+        "bitrate_mbps:uint",
+        "bit_depth:uint",
+        "chroma:choice:420|422|444|rgb",
+        "alpha:bool",
+        "interlaced:bool",
+        "frame_rate:uint",
+        "frame_rate_denominator:uint",
+        "quantisation_scale:uint",
+        "intra_quantisation_bias:int",
+        "slice_count:uint",
+        "workers:uint",
+        "rate_control:bool",
+        "max_slice_bytes:uint",
+        "alpha_bit_depth:uint",
+        "lossless_alpha:bool",
+        "color_primaries:text",
+        "color_transfer:text",
+        "color_matrix:text",
+        "full_range:bool"
+      ]
+    },
     "layout_scaling": {
       "label": "Display scale",
       "fields": [
@@ -1992,6 +2056,34 @@
         "buffer_frames:uint",
         "resource_mode:choice:auto|standard|performance|yolo",
         "bitrate_kbps:uint"
+      ]
+    },
+    "audio_dereverberation": {
+      "label": "Audio dereverberation",
+      "actions": [
+        "render",
+        "live",
+        "disable",
+        "status"
+      ],
+      "fields": [
+        "source:path",
+        "output:path",
+        "source_id:text",
+        "track:uint",
+        "strength:float",
+        "mix:float",
+        "decay_mode:choice:auto|manual",
+        "decay_s:float",
+        "early_ms:float",
+        "analysis_ms:float",
+        "smoothing_ms:float",
+        "bands:uint",
+        "workers:uint",
+        "resource_mode:choice:auto|standard|performance|yolo",
+        "format:choice:auto|wav|wave|flac|alac|m4a|m4b|mp3|mp2|aac|ac3|aif|aiff|aifc|ogg|oga|opus|mp4|m4v|mkv|mka|mov",
+        "bitrate_kbps:uint",
+        "overwrite:bool"
       ]
     },
     "audio_stereo_widening": {
@@ -3517,6 +3609,87 @@
         "recurrence:choice:once|daily|weekly|weekdays|weekends"
       ]
     },
+    "faded_color_restoration": {
+      "label": "Faded color restoration",
+      "actions": [
+        "analyze",
+        "restore"
+      ],
+      "fields": [
+        "source:path",
+        "output:path",
+        "strength:float",
+        "black_percentile:float",
+        "white_percentile:float",
+        "temporal_smoothing:float",
+        "lighting_protection:float",
+        "workers:uint",
+        "balance_strength:float",
+        "contrast_strength:float",
+        "color_strength:float",
+        "neutral_radius:float",
+        "target_black:float",
+        "target_white:float",
+        "target_chroma:float",
+        "cut_threshold:float",
+        "drift_tracking:float",
+        "bitrate_kbps:uint",
+        "read_cache_frames:uint",
+        "min_chroma_tile:uint",
+        "accelerator:choice:auto|gpu|npu|simd|cpu",
+        "overwrite:bool"
+      ]
+    },
+    "teleprompter_overlay": {
+      "label": "Teleprompter overlay",
+      "description": "Scroll a script over a video, preview a frame or present a live session. Render keeps all soundtracks.",
+      "actions": [
+        "report",
+        "preview",
+        "render",
+        "start",
+        "pause",
+        "resume",
+        "restart",
+        "status",
+        "stop"
+      ],
+      "fields": [
+        "source:path",
+        "output:path",
+        "script:path",
+        "session:text",
+        "text:text",
+        "codec:choice:h264|hevc",
+        "container:choice:mp4|mov",
+        "font_size:uint",
+        "line_spacing:float",
+        "speed:float",
+        "text_color:text",
+        "background_color:text",
+        "text_opacity:float",
+        "background_opacity:float",
+        "margin_left:uint",
+        "margin_right:uint",
+        "margin_top:uint",
+        "margin_bottom:uint",
+        "alignment:choice:left|center|right",
+        "mirror:bool",
+        "start_delay_ms:uint",
+        "loop_script:bool",
+        "at_ms:uint",
+        "width:uint",
+        "height:uint",
+        "fps:uint",
+        "fps_den:uint",
+        "bitrate_kbps:uint",
+        "quality:uint",
+        "duration_ms:uint",
+        "workers:uint",
+        "overwrite:bool",
+        "yolo:bool"
+      ]
+    },
     "clip_color_match": {
       "label": "Clip colour match",
       "actions": [
@@ -3771,6 +3944,38 @@
         "preset:text"
       ]
     },
+    "portable_device_transfer": {
+      "label": "Portable device transfer",
+      "actions": [
+        "scan",
+        "plan",
+        "transfer",
+        "status",
+        "profile_save",
+        "profile_list",
+        "profile_delete"
+      ],
+      "fields": [
+        "root:path",
+        "items:array",
+        "playlist:text",
+        "collection:text",
+        "profile:text",
+        "name:text",
+        "destination:path",
+        "format:choice:source|mp4|mov|mkv|wav|flac|m4a|ac3",
+        "height:uint",
+        "folder_template:text",
+        "file_template:text",
+        "include_subtitles:bool",
+        "include_artwork:bool",
+        "collision:choice:rename|skip|overwrite|fail",
+        "verify:bool",
+        "restart:bool",
+        "workers:uint",
+        "reserve_bytes:uint"
+      ]
+    },
     "library_export": {
       "label": "Library export",
       "actions": [
@@ -3893,7 +4098,8 @@
         "source_url:text",
         "source_format:text",
         "source_auth_header:text",
-        "source_auth_token:text",
+        "source_auth_token:secret",
+        "clear_auth_token:bool",
         "timeout_ms:uint",
         "item:path",
         "actors:array",

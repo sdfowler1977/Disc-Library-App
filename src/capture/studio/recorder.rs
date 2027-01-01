@@ -1975,6 +1975,7 @@ fn run(
     }
     disc_library::source_scroll_filter::register_active(&scroll_control);
     let mut audio_dsp = AudioMixDspConfig::try_from_registry(runtime_reg.as_ref())?;
+    crate::dereverberation::register(&audio_dsp.dereverberation);
     if settings.guided.as_ref().is_some_and(GuidedInput::is_tape) {
         audio_dsp.mic_1_disabled = !embedded_sound;
         audio_dsp.restoration_preset = "vinyl_tape".into();
@@ -2031,6 +2032,9 @@ fn run(
             audio_dsp.vod_track_enabled.then_some(audio_dsp.vod_track_index),
         )?)
     };
+    if let Some(app) = &mut applications {
+        app.dereverberation = audio_dsp.dereverberation.clone();
+    }
     let labels = applications.as_ref().map(|app| app.desk.labels());
     if applications.is_some() {
         // The labelled application desk supplies stereo blocks at its own clock.
@@ -2764,12 +2768,8 @@ fn run(
             let control = control.lock().map_err(|_| "Capture control lock failed".to_string())?;
             if let Some(update) = &control.source_filters {
                 if !applied_filters.as_ref().is_some_and(|old| Arc::ptr_eq(old, update)) {
-                    audio_dsp.source_filters.clone_from(update);
+                    audio_dsp.apply_source_filters(update);
                     applied_filters = Some(Arc::clone(update));
-                    // An explicitly removed chain starts fresh if re-enabled.
-                    audio_dsp_state.source_states.retain(|key, _| {
-                        key.starts_with("application:") || update.contains_key(key)
-                    });
                 }
             }
             (
@@ -3673,6 +3673,7 @@ struct AudioMixDspConfig {
     eq_enabled: bool,
     eq_bands: Vec<ParametricEqBand>,
     source_filters: std::collections::BTreeMap<String, SourceFilterChainConfig>,
+    dereverberation: crate::dereverberation::Control,
     master_balance_sync: SourceBalanceSyncConfig,
     source_balance_sync: std::collections::BTreeMap<String, SourceBalanceSyncConfig>,
     monitoring_enabled: bool,
@@ -3930,14 +3931,20 @@ fn apply_parametric_eq(
     }
 }
 
-pub type SourceFilters = std::collections::BTreeMap<String, SourceFilterChainConfig>;
+#[derive(Clone, Debug)]
+pub struct SourceFilters {
+    chains: std::collections::BTreeMap<String, SourceFilterChainConfig>,
+    dereverberation: crate::dereverberation::Control,
+}
 
 pub fn parse_source_filters(raw: &str) -> R<SourceFilters> {
-    if raw.trim().is_empty() {
-        return Ok(SourceFilters::new());
-    }
-    disc_library::settings_registry::validate_source_filters_json(raw)?;
-    serde_json::from_str(raw).map_err(|e| format!("Invalid audio.source_filters_json: {e}"))
+    let (chains, dereverberation) = crate::dereverberation::split_filters(raw)?;
+    let chains = serde_json::from_value(chains)
+        .map_err(|e| format!("Invalid audio.source_filters_json: {e}"))?;
+    Ok(SourceFilters {
+        chains,
+        dereverberation,
+    })
 }
 
 /// Independent per-source filter chain (`audio.source_filters_json`),
@@ -4043,6 +4050,7 @@ impl Default for SourceFilterChainConfig {
 }
 
 struct SourceFilterChainState {
+    dereverberation: Option<disc_library::audio_dereverberation::Processor>,
     ns_band_floor: [f64; 4],
     ns_band_env: [f64; 4],
     ns_band_gain: [f64; 4],
@@ -4067,6 +4075,7 @@ struct SourceFilterChainState {
 impl Default for SourceFilterChainState {
     fn default() -> Self {
         Self {
+            dereverberation: None,
             ns_band_floor: [1e-4; 4],
             ns_band_env: [0.0; 4],
             ns_band_gain: [1.0; 4],
@@ -4114,7 +4123,10 @@ fn source_loudness(
             rate,
         )?);
     }
-    let filter = state.loudness.as_mut().ok_or("live loudness state is missing")?;
+    let filter = state
+        .loudness
+        .as_mut()
+        .ok_or("live loudness state is missing")?;
     filter.set_settings(settings)?;
     state.loudness_reading = filter.process(samples, channels, rate)?;
     Ok(state.loudness_reading.clone())
@@ -4131,14 +4143,21 @@ fn filter_application_loudness(
 ) -> R<Option<crate::planner::LiveLoudnessReading>> {
     let key = if id == 2 { "mic" } else { label };
     let state_key = format!("application:{id}");
-    let Some(cfg) = dsp.source_filters.get(key)
+    let Some(cfg) = dsp
+        .source_filters
+        .get(key)
         .or_else(|| dsp.source_filters.get(&format!("track:{id}")))
-        .filter(|c| c.loudness_enabled) else {
-            state.source_states.remove(&state_key);
-            return Ok(None);
-        };
+        .filter(|c| c.loudness_enabled)
+    else {
+        state.source_states.remove(&state_key);
+        return Ok(None);
+    };
     let filter = state.source_states.entry(state_key).or_default();
-    let mut pcm: Vec<_> = block.samples().iter().map(|&v| f64::from(v) * 32768.0).collect();
+    let mut pcm: Vec<_> = block
+        .samples()
+        .iter()
+        .map(|&v| f64::from(v) * 32768.0)
+        .collect();
     let reading = source_loudness(cfg, filter, &mut pcm, block.channels(), 48_000)?;
     if !cfg.loudness_bypass {
         let samples = pcm.into_iter().map(|v| (v / 32768.0) as f32).collect();
@@ -4152,12 +4171,19 @@ fn apply_source_filter_chain(
     chunk: AudioChunk,
     cfg: &SourceFilterChainConfig,
     state: &mut SourceFilterChainState,
+    room: Option<disc_library::audio_dereverberation::Settings>,
 ) -> R<AudioChunk> {
     let ch = usize::from(chunk.channels).max(1);
     if chunk.samples.len() < ch {
         return Ok(chunk);
     }
     let mut buf: Vec<f64> = chunk.samples.iter().map(|&s| f64::from(s)).collect();
+
+    // Estimate the room before applying any nonlinear dynamics. Preserve
+    // history across capture packets, never across sources or route changes.
+    crate::dereverberation::filter_source(
+        &mut state.dereverberation, room, chunk.sample_rate, ch, &mut buf,
+    )?;
 
     // 1. Gain + Polarity Invert
     let gain_lin = 10.0_f64.powf(cfg.gain_db.clamp(-60.0, 30.0) / 20.0)
@@ -4370,6 +4396,20 @@ fn parse_channel_layout_count(layout: &str) -> usize {
 }
 
 impl AudioMixDspConfig {
+    fn apply_source_filters(&mut self, filters: &SourceFilters) {
+        self.source_filters.clone_from(&filters.chains);
+        // Preserve the registered control shared by the application desk.
+        let rooms = filters
+            .dereverberation
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        *self
+            .dereverberation
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = rooms;
+    }
+
     fn effective_gate_attack_ms(&self) -> f64 {
         self.noise_gate_attack_ms.unwrap_or(self.attack_ms)
     }
@@ -4508,6 +4548,7 @@ impl AudioMixDspConfig {
                 eq_enabled: false,
                 eq_bands: default_parametric_eq_bands(),
                 source_filters: Default::default(),
+                dereverberation: Default::default(),
                 master_balance_sync: SourceBalanceSyncConfig::default(),
                 source_balance_sync: Default::default(),
                 monitoring_enabled: true,
@@ -4677,7 +4718,10 @@ impl AudioMixDspConfig {
                 .map_err(|e| format!("Invalid audio.eq_bands_json: {e}"))?
         };
         let source_filters_raw = r.get_text("audio.source_filters_json").unwrap_or_default();
-        let source_filters = parse_source_filters(&source_filters_raw)?;
+        let SourceFilters {
+            chains: source_filters,
+            dereverberation,
+        } = parse_source_filters(&source_filters_raw)?;
         let master_pan_law = r
             .get_text("audio.pan_law")
             .ok()
@@ -4768,6 +4812,7 @@ impl AudioMixDspConfig {
             eq_enabled: r.get_bool("audio.eq_enabled").unwrap_or(false),
             eq_bands,
             source_filters,
+            dereverberation,
             master_balance_sync,
             source_balance_sync,
             monitoring_enabled,
@@ -5999,17 +6044,20 @@ fn mix_scene_audio_with_balance(
                             dsp: &AudioMixDspConfig,
                             state: &mut AudioMixDspState|
      -> R<AudioChunk> {
-        for &k in keys {
-            if let Some(cfg) = dsp.source_filters.get(k) {
-                let st = state.source_states.entry(k.to_string()).or_default();
-                let filtered = apply_source_filter_chain(chunk, cfg, st)?;
-                if cfg.loudness_enabled {
-                    loudness.insert(track_id, st.loudness_reading.clone());
-                }
-                return Ok(filtered);
-            }
+        let room = crate::dereverberation::source_settings(&dsp.dereverberation, keys);
+        let chain = keys.iter().find_map(|&k| dsp.source_filters.get(k));
+        if chain.is_none() && room.is_none() {
+            state.source_states.remove(keys[0]);
+            return Ok(chunk);
         }
-        Ok(chunk)
+        let st = state.source_states.entry(keys[0].to_owned()).or_default();
+        let default_chain = SourceFilterChainConfig::default();
+        let config = chain.unwrap_or(&default_chain);
+        let filtered = apply_source_filter_chain(chunk, config, st, room)?;
+        if config.loudness_enabled {
+            loudness.insert(track_id, st.loudness_reading.clone());
+        }
+        Ok(filtered)
     };
     // Broadcast sidechain ducking: the microphone is the key and every
     // other source is ducked while the voice speaks. The detector runs once
@@ -12799,6 +12847,65 @@ mod tests {
     }
 
     #[test]
+    fn audio_dereverberation_follows_the_live_source_without_muting_the_desktop() {
+        use disc_library::settings_registry::{SettingValue, SettingsRegistry};
+        let _guard = crate::overrides::test_env_lock();
+        let _data = crate::overrides::TestDataDir::new("room-source");
+        let mut reg = SettingsRegistry::new();
+        reg.set_user("audio.limiter_enabled", SettingValue::Bool(false)).unwrap();
+        reg.set_user("output.record_audio_tracks", SettingValue::Text("1,2,3".into())).unwrap();
+        reg.set_user("audio.source_filters_json", SettingValue::Text(
+            r#"{"track:2":{"gain_db":-6},"desktop":{"invert_polarity":true}}"#.into(),
+        )).unwrap();
+        crate::engine_cli::save_studio_settings(&reg).unwrap();
+        let dsp = AudioMixDspConfig::try_from_registry(Some(&reg)).unwrap();
+        crate::dereverberation::register(&dsp.dereverberation);
+        let result = crate::engine_cli::operation("audio_dereverberation",
+            r#"{"action":"live","source_id":"mic","strength":1,"workers":2}"#).unwrap();
+        assert_eq!(result["active_sessions"], 1);
+        let saved = crate::engine_cli::runtime_settings().unwrap();
+        let reopened = AudioMixDspConfig::try_from_registry(Some(&saved)).unwrap();
+        assert_eq!(reopened.source_filters["track:2"].gain_db, -6.0);
+        assert_eq!(reopened.dereverberation.lock().unwrap()["mic"].strength, 1.0);
+        let mut session = session();
+        let mut state = AudioMixDspState::default();
+        let mut before = 0.0;
+        let mut after = 0.0;
+        for block in 0..22 {
+            let samples: Vec<_> = (0..960).flat_map(|i| {
+                let t = (block * 960 + i) as f64 / 48000.0;
+                let x = (18000.0 * (t * 500.0 * std::f64::consts::TAU).sin()
+                    * 10.0_f64.powf(-5.0 * (t - 0.08).max(0.0))).round() as i16;
+                [x,x]
+            }).collect();
+            let chunk = |samples| AudioChunk {sample_rate: 48000, channels: 2, samples};
+            let mixed = mix_scene_audio(&mut session, (block+1)*20,
+                Some(chunk(vec![1200;1920])), Some(chunk(samples.clone())),
+                &Default::default(), &Default::default(), &dsp, &mut state, None).unwrap();
+            assert_eq!(mixed.isolated_desktop.unwrap().samples, vec![-1200;1920]);
+            let mic = mixed.isolated_mic.unwrap();
+            assert_eq!(mic.samples.len(),samples.len());
+            if block == 0 {
+                // Every sample in the first packet falls within the early
+                // interval. Compare both interleaved channels at the track gain.
+                let gain = 10.0_f64.powf(-6.0 / 20.0);
+                for (&input, &actual) in samples.iter().zip(&mic.samples) {
+                    let expected = f64::from(input) * gain;
+                    assert!((f64::from(actual) - expected).abs() < 1.0, "{actual} vs {expected}");
+                }
+            }
+            if block >= 8 {
+                before += samples.iter().map(|&x| (0.501 * f64::from(x)).powi(2)).sum::<f64>();
+                after += mic.samples.iter().map(|&x| f64::from(x).powi(2)).sum::<f64>();
+            }
+        }
+        assert!(before > 0.0 && after < 0.35 * before, "{after} / {before}");
+        crate::engine_cli::operation("audio_dereverberation",
+            r#"{"action":"disable","source_id":"mic"}"#).unwrap();
+        assert!(dsp.dereverberation.lock().unwrap().is_empty());
+    }
+
+    #[test]
     fn per_source_filter_chains_apply_independently_to_desktop_and_mic_in_8ch_mix() {
         use disc_library::settings_registry::{SettingValue, SettingsRegistry};
         let mut reg = SettingsRegistry::new();
@@ -12955,18 +13062,68 @@ mod tests {
         let inputs = application_inputs(r#"[{"label":"Player","executable":"player"}]"#).unwrap();
         let mut desk = application_audio::ApplicationDesk::new(&inputs, false, 1, None).unwrap();
         let mut dsp = AudioMixDspConfig::from_registry(None);
-        dsp.source_filters.insert("track:3".into(), SourceFilterChainConfig {
-            loudness_enabled: true, loudness_response_ms: 0.0, ..Default::default()
-        });
+        dsp.source_filters.insert(
+            "track:3".into(),
+            SourceFilterChainConfig {
+                loudness_enabled: true,
+                loudness_response_ms: 0.0,
+                ..Default::default()
+            },
+        );
         let mut state = AudioMixDspState::default();
         let stereo = loudness_tone_chunk(0, 38400, 0.05);
-        let mut block = Block::new(2, stereo.samples.into_iter().map(|v| v as f32 / 32768.0).collect()).unwrap();
-        let reading = filter_application_loudness(3, "Player", &mut block, &dsp, &mut state).unwrap().unwrap();
+        let mut block = Block::new(
+            2,
+            stereo
+                .samples
+                .into_iter()
+                .map(|v| v as f32 / 32768.0)
+                .collect(),
+        )
+        .unwrap();
+        let reading = filter_application_loudness(3, "Player", &mut block, &dsp, &mut state)
+            .unwrap()
+            .unwrap();
         assert!((reading.output_lufs.unwrap() + 23.0).abs() < 0.2);
-        let frame = desk.mix(&[block], &Default::default(), &Default::default()).unwrap();
+        let frame = desk
+            .mix(&[block], &Default::default(), &Default::default())
+            .unwrap();
         assert_eq!(frame.program.samples(), frame.stream.samples());
         assert_eq!(frame.program.frames(), 38400);
         assert!(frame.program.peak() > 0.06);
+    }
+
+    #[test]
+    fn source_filter_chain_reloads_room_processing_and_loudness_together() {
+        let mut dsp = AudioMixDspConfig::try_from_registry(None).unwrap();
+        let desk = dsp.dereverberation.clone();
+        let update = parse_source_filters(
+            r#"{"mic":{"dereverberation":{"strength":1}},"track:2":{"loudness_enabled":true}}"#,
+        )
+        .unwrap();
+        dsp.apply_source_filters(&update);
+        assert!(crate::dereverberation::source_settings(&desk, &["mic"]).is_some());
+
+        let mut state = AudioMixDspState::default();
+        let mut session = session();
+        // One BS.1770 block at 48 kHz supplies 19,200 frames to the mic bus.
+        let mixed = mix_scene_audio(
+            &mut session,
+            400,
+            None,
+            Some(loudness_tone_chunk(0, 19_200, 0.05)),
+            &Default::default(),
+            &Default::default(),
+            &dsp,
+            &mut state,
+            None,
+        )
+        .unwrap();
+        assert!(mixed.loudness[&2].input_lufs.is_some());
+        assert!(state.source_states["mic"].dereverberation.is_some());
+        dsp.apply_source_filters(&parse_source_filters("{}").unwrap());
+        assert!(desk.lock().unwrap().is_empty());
+        assert!(dsp.source_filters.is_empty());
     }
 
     #[test]
@@ -12984,8 +13141,18 @@ mod tests {
         let mut first_peak = 0i16;
         let mut last_peak = 0i16;
         for i in 0..4 {
-            let out = apply_source_filter_chain(loudness_tone_chunk(i * frames, frames, 0.05), &cfg, &mut state).unwrap();
-            assert_eq!(out.samples.len(), frames * 2, "the sample count is preserved");
+            let out = apply_source_filter_chain(
+                loudness_tone_chunk(i * frames, frames, 0.05),
+                &cfg,
+                &mut state,
+                None,
+            )
+            .unwrap();
+            assert_eq!(
+                out.samples.len(),
+                frames * 2,
+                "the sample count is preserved"
+            );
             assert_eq!(out.channels, 2, "the channel layout is preserved");
             let peak = out.samples.iter().map(|&s| s.abs()).max().unwrap_or(0);
             if i == 0 {
@@ -13006,8 +13173,14 @@ mod tests {
             (output - (-23.0)).abs() < 1.0,
             "output {output} should hold the -23 LUFS target"
         );
-        assert!(reading.input_peak_dbtp.is_some(), "the input peak is reported");
-        assert!(reading.output_peak_dbtp.is_some(), "the output peak is reported");
+        assert!(
+            reading.input_peak_dbtp.is_some(),
+            "the input peak is reported"
+        );
+        assert!(
+            reading.output_peak_dbtp.is_some(),
+            "the output peak is reported"
+        );
 
         // The runtime settings reach the filter, and the state's reading is
         // the reading the filter last produced.
@@ -13027,7 +13200,7 @@ mod tests {
         let mut chunk = loudness_tone_chunk(0, 19200, 0.2);
         chunk.samples[..2].copy_from_slice(&[i16::MIN, i16::MAX]);
         let original = chunk.samples.clone();
-        let out = apply_source_filter_chain(chunk, &cfg, &mut state).unwrap();
+        let out = apply_source_filter_chain(chunk, &cfg, &mut state, None).unwrap();
         assert_eq!(out.samples, original);
         let reading = state.loudness_reading;
         assert!(
@@ -13047,15 +13220,51 @@ mod tests {
         cfg.loudness_enabled = true;
         cfg.loudness_bypass = true;
         cfg.loudness_channel_positions = Some(vec![
-            LoudnessChannelPosition { azimuth_degrees: -30.0, elevation_degrees: 0.0, low_frequency_effect: false },
-            LoudnessChannelPosition { azimuth_degrees: 30.0, elevation_degrees: 0.0, low_frequency_effect: false },
-            LoudnessChannelPosition { azimuth_degrees: 0.0, elevation_degrees: 0.0, low_frequency_effect: false },
-            LoudnessChannelPosition { azimuth_degrees: 0.0, elevation_degrees: 0.0, low_frequency_effect: true },
-            LoudnessChannelPosition { azimuth_degrees: -90.0, elevation_degrees: 0.0, low_frequency_effect: false },
-            LoudnessChannelPosition { azimuth_degrees: 90.0, elevation_degrees: 0.0, low_frequency_effect: false },
-            LoudnessChannelPosition { azimuth_degrees: -150.0, elevation_degrees: 0.0, low_frequency_effect: false },
-            LoudnessChannelPosition { azimuth_degrees: 150.0, elevation_degrees: 0.0, low_frequency_effect: false },
-            LoudnessChannelPosition { azimuth_degrees: -45.0, elevation_degrees: 45.0, low_frequency_effect: false },
+            LoudnessChannelPosition {
+                azimuth_degrees: -30.0,
+                elevation_degrees: 0.0,
+                low_frequency_effect: false,
+            },
+            LoudnessChannelPosition {
+                azimuth_degrees: 30.0,
+                elevation_degrees: 0.0,
+                low_frequency_effect: false,
+            },
+            LoudnessChannelPosition {
+                azimuth_degrees: 0.0,
+                elevation_degrees: 0.0,
+                low_frequency_effect: false,
+            },
+            LoudnessChannelPosition {
+                azimuth_degrees: 0.0,
+                elevation_degrees: 0.0,
+                low_frequency_effect: true,
+            },
+            LoudnessChannelPosition {
+                azimuth_degrees: -90.0,
+                elevation_degrees: 0.0,
+                low_frequency_effect: false,
+            },
+            LoudnessChannelPosition {
+                azimuth_degrees: 90.0,
+                elevation_degrees: 0.0,
+                low_frequency_effect: false,
+            },
+            LoudnessChannelPosition {
+                azimuth_degrees: -150.0,
+                elevation_degrees: 0.0,
+                low_frequency_effect: false,
+            },
+            LoudnessChannelPosition {
+                azimuth_degrees: 150.0,
+                elevation_degrees: 0.0,
+                low_frequency_effect: false,
+            },
+            LoudnessChannelPosition {
+                azimuth_degrees: -45.0,
+                elevation_degrees: 45.0,
+                low_frequency_effect: false,
+            },
         ]);
         cfg.loudness_render_context = Some(crate::planner::LiveLoudnessRenderContext {
             loudspeaker_configuration: "custom 9-channel layout".into(),
@@ -13071,14 +13280,17 @@ mod tests {
                 (0.05 * phase.sin() * 32768.0).round() as i16
             })
             .collect();
-        let input = AudioChunk { sample_rate: 48_000, channels: channels as u16, samples };
+        let input = AudioChunk {
+            sample_rate: 48_000,
+            channels: channels as u16,
+            samples,
+        };
         let before = input.samples.clone();
-        let output = apply_source_filter_chain(input, &cfg, &mut state).unwrap();
+        let output = apply_source_filter_chain(input, &cfg, &mut state, None).unwrap();
         assert_eq!(output.channels as usize, channels);
         assert_eq!(output.samples, before, "bypass preserves rendered PCM");
         assert_eq!(
-            state.loudness_reading.render_context,
-            cfg.loudness_render_context,
+            state.loudness_reading.render_context, cfg.loudness_render_context,
             "Annex 4 render metadata reaches the live meter"
         );
         assert!(state.loudness_reading.input_lufs.is_some());
@@ -13094,10 +13306,13 @@ mod tests {
             channels: 9,
             samples: vec![0; 19_200 * 9],
         };
-        let error = apply_source_filter_chain(chunk, &cfg, &mut state)
+        let error = apply_source_filter_chain(chunk, &cfg, &mut state, None)
             .expect_err("an advanced layout without positions is a current input error");
         assert!(error.contains("BS.1770-6 Annex 3"), "{error}");
-        assert!(state.loudness.is_none(), "the invalid source state is local");
+        assert!(
+            state.loudness.is_none(),
+            "the invalid source state is local"
+        );
     }
 
     #[test]
@@ -13110,8 +13325,16 @@ mod tests {
         let mut state = SourceFilterChainState::default();
         // The first block measures at unity gain; the second runs the boosted
         // gain, which the ceiling must hold under its limit.
-        let _ = apply_source_filter_chain(loudness_tone_chunk(0, 19200, 0.1), &cfg, &mut state).unwrap();
-        let out = apply_source_filter_chain(loudness_tone_chunk(19200, 19200, 0.1), &cfg, &mut state).unwrap();
+        let _ =
+            apply_source_filter_chain(loudness_tone_chunk(0, 19200, 0.1), &cfg, &mut state, None)
+                .unwrap();
+        let out = apply_source_filter_chain(
+            loudness_tone_chunk(19200, 19200, 0.1),
+            &cfg,
+            &mut state,
+            None,
+        )
+        .unwrap();
         let peak = out
             .samples
             .iter()
@@ -13135,13 +13358,13 @@ mod tests {
             channels: 1,
             samples: vec![1000i16; 19200],
         };
-        let _ = apply_source_filter_chain(chunk(), &cfg, &mut state).unwrap();
+        let _ = apply_source_filter_chain(chunk(), &cfg, &mut state, None).unwrap();
         assert!(
             state.loudness.is_some(),
             "the filter exists while the source runs it"
         );
         cfg.loudness_enabled = false;
-        let _ = apply_source_filter_chain(chunk(), &cfg, &mut state).unwrap();
+        let _ = apply_source_filter_chain(chunk(), &cfg, &mut state, None).unwrap();
         assert!(
             state.loudness.is_none(),
             "disabling the filter releases its state"

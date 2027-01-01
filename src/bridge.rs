@@ -9270,7 +9270,8 @@ fn operation_tool_actor_director_tag_search(entry: &mut V) {
         ("source_url", json!({"type": "string"})),
         ("source_format", json!({"type": "string", "enum": crate::actor_director_tag_search::SOURCE_FORMATS})),
         ("source_auth_header", json!({"type": "string"})),
-        ("source_auth_token", json!({"type": "string"})),
+        ("source_auth_token", json!({"type": "string", "writeOnly": true})),
+        ("clear_auth_token", json!({"type": "boolean"})),
         ("timeout_ms", json!({"type": "integer", "minimum": 1})),
         ("stream", json!({"type": "boolean"})),
         ("item", json!({"type": "string"})),
@@ -9286,7 +9287,7 @@ fn operation_tool_actor_director_tag_search(entry: &mut V) {
         ("url_template", json!({"type": "string"})),
         ("format", json!({"type": "string", "enum": crate::actor_director_tag_search::SOURCE_FORMATS})),
         ("auth_header", json!({"type": "string"})),
-        ("auth_token", json!({"type": "string"})),
+        ("auth_token", json!({"type": "string", "writeOnly": true})),
         ("enabled", json!({"type": "boolean"})),
     ] {
         props.insert(k.to_owned(), v);
@@ -10831,6 +10832,13 @@ fn operation_tool_audio_declipping(entry: &mut V) {
                 });
 }
 
+#[inline(never)]
+fn operation_tool_audio_dereverberation(entry: &mut V) {
+                entry["inputSchema"]["additionalProperties"] = json!(false);
+                entry["inputSchema"]["properties"] = crate::dereverberation::properties();
+}
+
+#[inline(never)]
 fn operation_tool_audio_vibrato(entry: &mut V) {
     entry["inputSchema"] = crate::vibrato::schema();
 }
@@ -10867,7 +10875,6 @@ fn operation_tool_audio_phaser(entry: &mut V) {
 
 #[inline(never)]
 fn operation_tool_audio_reverb(entry: &mut V) {
-
                 entry["inputSchema"]["additionalProperties"] = json!(false);
                 let mut props = serde_json::Map::new();
                 props.insert("input".into(), json!({"type": ["object", "string"]}));
@@ -12575,6 +12582,34 @@ fn operation_tool_library_tag_naming(entry: &mut V) {
 }
 
 #[inline(never)]
+fn operation_tool_portable_device_transfer(entry: &mut V) {
+    entry["inputSchema"]["additionalProperties"] = json!(false);
+    entry["inputSchema"]["properties"] = json!({
+        "input":{"type":["object","string"]},
+        "action":{"type":"string","enum":crate::portable_device_transfer::ACTIONS},
+        "root":{"type":"string","minLength":1},
+        "items":{"type":"array","items":{"type":"string","minLength":1},"minItems":1},
+        "playlist":{"type":"string"},
+        "collection":{"type":"string"},
+        "profile":{"type":"string"},
+        "name":{"type":"string"},
+        "destination":{"type":"string","minLength":1},
+        "format":{"type":"string","enum":crate::portable_device_transfer::FORMATS},
+        // `file_convert::ConvertRequest::height` is `u32` (ISO/IEC 14496-12 / Matroska 32-bit picture height).
+        "height":{"type":"integer","minimum":0,"maximum":u32::MAX},
+        "folder_template":{"type":"string"},
+        "file_template":{"type":"string"},
+        "include_subtitles":{"type":"boolean"},
+        "include_artwork":{"type":"boolean"},
+        "collision":{"type":"string","enum":crate::portable_device_transfer::COLLISIONS},
+        "verify":{"type":"boolean"},
+        "restart":{"type":"boolean"},
+        "workers":{"type":"integer","minimum":0},
+        "reserve_bytes":{"type":"integer","minimum":0}
+    });
+}
+
+#[inline(never)]
 fn operation_tool_library_export(entry: &mut V) {
                 entry["inputSchema"]["additionalProperties"] = json!(false);
                 entry["inputSchema"]["properties"] = json!({
@@ -12919,6 +12954,7 @@ static OPERATION_TOOL_SCHEMAS: &[(&str, fn(&mut V))] = &[
     ("audio_declipping", operation_tool_audio_declipping),
     ("audio_phaser", operation_tool_audio_phaser),
     ("audio_reverb", operation_tool_audio_reverb),
+    ("audio_dereverberation", operation_tool_audio_dereverberation),
     ("audio_stereo_widening", operation_tool_audio_stereo_widening),
     ("surround_upmix", operation_tool_surround_upmix),
     ("flanger_effect", operation_tool_flanger_effect),
@@ -12958,6 +12994,7 @@ static OPERATION_TOOL_SCHEMAS: &[(&str, fn(&mut V))] = &[
     (crate::chroma_key::OPERATION, operation_tool_crate_chroma_key_operation),
     (crate::media_version_grouping::NAME, operation_tool_media_version_grouping),
     (crate::library_tag_naming::NAME, operation_tool_library_tag_naming),
+    (crate::portable_device_transfer::NAME, operation_tool_portable_device_transfer),
     ("library_export", operation_tool_library_export),
     ("broadcast_capture", operation_tool_broadcast_capture),
     ("stream_health", operation_tool_stream_health),
@@ -13104,8 +13141,17 @@ impl App for Desktop {
         x: &V,
         cancel: &std::sync::atomic::AtomicBool,
     ) -> R<V> {
+        if k == "faded_color_restoration" {
+            crate::engine_cli::sync_memory_budget_settings()?;
+            let merged = crate::engine_cli::operation_fields(k, x, false)?;
+            return crate::faded_color_media::operation(&merged, Some(cancel));
+        }
         if k == "keyframe_restoration" {
             return crate::engine_cli::operation_cancellable(k, &x.to_string(), cancel);
+        }
+        if k == "teleprompter_overlay" {
+            let merged = crate::engine_cli::operation_fields(k, x, false)?;
+            return crate::engine_cli::teleprompter_operation(&merged, Some(cancel));
         }
         if k == "audio_bitcrusher" {
             let merged = crate::engine_cli::operation_fields(k, x, false)?;
@@ -13121,6 +13167,11 @@ impl App for Desktop {
             let merged = crate::engine_cli::operation_fields(k, x, false)?;
             return crate::audio_declipping_media::operation(&merged, Some(cancel));
         }
+        if k == "vc3_codec" {
+            crate::engine_cli::sync_memory_budget_settings()?;
+            let merged = crate::engine_cli::operation_fields(k, x, false)?;
+            return crate::vc3_codec::operation_with_cancel(&merged, Some(cancel));
+        }
         if k == crate::media_version_grouping::NAME {
             crate::engine_cli::sync_memory_budget_settings()?;
             let merged = crate::engine_cli::operation_fields(k, x, false)?;
@@ -13134,6 +13185,16 @@ impl App for Desktop {
                 &crate::engine_cli::library_catalog_config(),
                 cancel,
             );
+        }
+        if k == crate::portable_device_transfer::NAME {
+            crate::engine_cli::sync_memory_budget_settings()?;
+            let merged = crate::engine_cli::operation_fields(k, x, false)?;
+            let raw = crate::portable_device_transfer::operation_json(
+                &merged.to_string(),
+                Some(cancel),
+            )?;
+            return serde_json::from_str(&raw)
+                .map_err(|e| format!("portable_device_transfer response: {e}"));
         }
         if k == "teletext_subtitles" {
             let merged = crate::engine_cli::operation_fields(k, x, false)?;
@@ -13660,6 +13721,16 @@ impl App for Desktop {
                     val.as_text()
                         .map(|text| V::String(crate::streaming_outputs::sanitize_state_text(text)))
                         .unwrap_or_else(|| val.to_json())
+                } else if desc.key == "library.credits.sources_json" {
+                    val.as_text()
+                        .map(|text| {
+                            V::String(
+                                disc_library::actor_director_search_core::sanitize_sources_json(
+                                    text,
+                                ),
+                            )
+                        })
+                        .unwrap_or_else(|| val.to_json())
                 } else {
                     val.to_json()
                 };
@@ -13922,6 +13993,10 @@ impl App for Desktop {
                     if let Some(raw) = applied.as_text() {
                         crate::engine_cli::prune_streaming_outputs_secrets_for_text(raw)?;
                     }
+                } else if key == "library.credits.sources_json" {
+                    if let Some(raw) = applied.as_text() {
+                        let _ = crate::engine_cli::prune_metadata_credentials_for_sources_json(raw);
+                    }
                 }
                 if let Some(device) = encode_device {
                     let mut guard = self.cfg.lock().unwrap();
@@ -14032,6 +14107,17 @@ impl App for Desktop {
                     applied
                         .as_text()
                         .map(|text| V::String(crate::streaming_outputs::sanitize_state_text(text)))
+                        .unwrap_or_else(|| applied.to_json())
+                } else if key == "library.credits.sources_json" {
+                    applied
+                        .as_text()
+                        .map(|text| {
+                            V::String(
+                                disc_library::actor_director_search_core::sanitize_sources_json(
+                                    text,
+                                ),
+                            )
+                        })
                         .unwrap_or_else(|| applied.to_json())
                 } else {
                     applied.to_json()

@@ -578,7 +578,7 @@ pub fn replace_soundtrack_with_spec(
                     check()?;
                 }
                 read_sample_into(&mut input, t, i, &mut sample)?;
-                sanitize_track_sample(t, &mut sample)?;
+                sanitize_track_sample(t, &mut sample, t.sizes.len() == 1)?;
                 sizes.push(u32::try_from(sample.len()).map_err(|_| "Packet size overflow")?);
                 out.write_all(&sample).map_err(io)?;
             }

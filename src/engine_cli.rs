@@ -3253,6 +3253,10 @@ list, show, plan, apply, status, save, duplicate, delete, import, export and pre
         "library_tag_naming" => {
             crate::library_tag_naming::validate_request_fields(fields)?;
         }
+        "portable_device_transfer" => {
+            let text = Value::Object(fields.clone()).to_string();
+            crate::portable_device_transfer::validate_json(&text, false)?;
+        }
         "captions" => {
             let action = match fields.get("action") {
                 None | Some(Value::Null) => "report",
@@ -8069,6 +8073,7 @@ pub fn help() -> String {
          --studio CONNECTION_FILE studio_hotkey JSON    Dispatch a configured key stroke\n\
          --studio CONNECTION_FILE stream_start [JSON] | stream_stop    Control streaming independently\n\
          --studio CONNECTION_FILE render_queue JSON    Render queue operation\n\
+         --subtitle-search ACTION JSON                Search subtitles or download a chosen match\n\
          --library-playlists JSON                     Local playlists, playback order and M3U8 import/export\n\
          --watch-state ACTION JSON                    Local anonymous Continue Watching and resume state\n\
          --studio CONNECTION_FILE watch_state JSON     Continue Watching and playback resume\n\
@@ -8092,6 +8097,7 @@ pub fn help() -> String {
          --catalog-scan DIR [--extensions LIST] [--catalog FILE]    Scan directory into media-catalog\n\
          --vhs-calibrate INPUT OUTPUT [options]                     Calibrate tape levels, border, and chroma\n\
          --vhs-restore INPUT OUTPUT [options]                       Restore interlaced tape video and audio\n\
+         --faded-color-restoration [analyze|restore] JSON           Measure shot colors or restore a movie\n\
          --legacy-intake [--workers N] FILE [FILE ...]              Survey and demux legacy tape/disc files in parallel\n\
          --legacy-intake [probe|inspect|demux|convert|remux] JSON    Inspect packets, extract streams or write a container\n\
          --presets [PRESET_ID WIDTH HEIGHT [TARGET_HEIGHT]]         Catalog or plan restoration presets\n\
@@ -8178,6 +8184,9 @@ Song history settings: radio_song_history.retention_seconds, radio_song_history.
 --podcast-manager download_episode '{"subscription_id":"show","episode_index":0,"output_format":"source"}'
 --podcast-manager schedule_run_due '{"now_utc":"2026-12-27T09:00:00Z"}'
 --captions report       '{"source":"captions.srt"}'
+--subtitle-search search '{"source":"film.mp4","service":"subtitles.json","title":"Film","year":2024,"language":"en","identity":"prefer","online":false,"workers":0,"resource_mode":"auto","timeout_ms":15000,"max_bytes":0}'
+--subtitle-search download '{"source":"film.mp4","service":"subtitles.json","match_id":"english","delivery":"sidecar","output":"film.en.srt","overwrite":false}'
+Subtitle service accepts a local catalog or an HTTP(S) URL with online enabled. Use delivery embed for a separate MP4 or MOV with selectable subtitles.
 --captions convert      '{"source":"captions.srt","output":"captions.vtt","format":"vtt"}'
 --captions conform      '{"source":"captions.srt","output":"captions-25.srt","format":"srt","source_frame_rate":"29.97","target_frame_rate":"25"}'
 --captions decode_cea   '{"source":"movie.mp4","output":"captions.srt","format":"srt","cea_channel":"cc1"}'
@@ -8381,10 +8390,12 @@ pub fn operation_arguments(name: &str, args: &[String]) -> R<String> {
             | "job_notifications"
             | "save_locations"
             | "autopilot"
+            | "portable_device_transfer"
             | "transport_rist"
             | "render_queue"
             | "dvd_remote"
             | "watch_state"
+            | "subtitle_search"
             | "network_delivery"
             | "dlna"
             | "memory_budget"
@@ -8411,7 +8422,9 @@ pub fn operation_arguments(name: &str, args: &[String]) -> R<String> {
             | "color_scopes"
             | "teletext_subtitles"
             | "caption_burn_in"
+            | "teleprompter_overlay"
             | "spherical_video"
+            | "faded_color_restoration"
             | "clip_color_match"
             | "library_export"
             | "media_version_grouping"
@@ -8438,6 +8451,7 @@ pub fn operation_arguments(name: &str, args: &[String]) -> R<String> {
             | "beat_analysis"
             | "disc_mastering"
             | "whep_studio"
+            | "vc3_codec"
             | "sdi_input"
             | "web_page"
             | "iso_archive"
@@ -8932,6 +8946,7 @@ pub fn runtime_settings() -> R<crate::settings_registry::SettingsRegistry> {
             let mut document: Value =
                 serde_json::from_str(&text).map_err(|e| format!("{}: {e}", path.display()))?;
             remove_unified_overrides(&mut document);
+            migrate_metadata_credentials_in_studio_document(&crate::queue::home(), &path, &mut document);
             let persisted = persisted_encode_devices(&document);
             let mut registry = SettingsRegistry::from_json_value_with_devices(&document, persisted)
                 .or_else(|error| {
@@ -9032,6 +9047,73 @@ pub fn runtime_settings() -> R<crate::settings_registry::SettingsRegistry> {
         }
     }
     Ok(reg)
+}
+
+/// Migrate any legacy plaintext `auth_token` fields in `library.credits.sources_json`
+/// inside `studio.json` into the encrypted credential vault without losing any
+/// configured metadata sources.
+///
+/// If vault persistence fails, `studio.json` on disk is left untouched (so no
+/// credentials are lost) while the in-memory document is still sanitized so
+/// plaintext tokens are never echoed through settings UI, CLI, or RPC.
+fn migrate_metadata_credentials_in_studio_document(
+    data_dir: &Path,
+    studio_path: &Path,
+    document: &mut Value,
+) {
+    let mut migrated_any = false;
+    let mut migration_failed = false;
+    for layer in ["profile", "overrides"] {
+        let Some(raw) = document
+            .get(layer)
+            .and_then(|v| v.get("library.credits.sources_json"))
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+        else {
+            continue;
+        };
+        if !disc_library::actor_director_search_core::has_legacy_plaintext_tokens(&raw) {
+            continue;
+        }
+        match disc_library::actor_director_search_core::migrate_sources_json_to_vault(&raw, data_dir)
+        {
+            Ok(Some(migrated)) => {
+                if let Some(map) = document.get_mut(layer).and_then(Value::as_object_mut) {
+                    map.insert(
+                        "library.credits.sources_json".to_owned(),
+                        Value::String(migrated),
+                    );
+                    migrated_any = true;
+                }
+            }
+            Ok(None) => {}
+            Err(_) => {
+                migration_failed = true;
+                if let Some(map) = document.get_mut(layer).and_then(Value::as_object_mut) {
+                    map.insert(
+                        "library.credits.sources_json".to_owned(),
+                        Value::String(
+                            disc_library::actor_director_search_core::sanitize_sources_json(&raw),
+                        ),
+                    );
+                }
+            }
+        }
+    }
+    if migrated_any && !migration_failed {
+        let _ = crate::queue::save(studio_path, &document.to_string());
+    }
+}
+
+/// Prune orphaned metadata source credentials from the encrypted vault after a
+/// `library.credits.sources_json` write or reset.
+pub(crate) fn prune_metadata_credentials_for_sources_json(raw: &str) -> R<()> {
+    let sources = disc_library::actor_director_search_core::validate_sources_json(raw)?;
+    let _ = disc_library::actor_director_search_core::prune_metadata_credentials(
+        &crate::queue::home(),
+        &sources,
+    )?;
+    Ok(())
 }
 
 /// Persist the shared `studio.json` registry document under `studio.lock`,
@@ -9245,6 +9327,9 @@ fn operation_defaults_inner(
     if name == "audio_declipping" {
         crate::audio_declipping_media::validate_defaults(&values)?;
     }
+    if name == "audio_dereverberation" {
+        crate::dereverberation::validate_defaults(&values)?;
+    }
     if name == "audio_stereo_widening" {
         crate::stereo_media::validate_defaults(&values)?;
     }
@@ -9289,10 +9374,22 @@ fn operation_defaults_inner(
     if name == "actor_director_tag_search" {
         disc_library::actor_director_search_core::validate_defaults(&values)?;
     }
+    if name == "portable_device_transfer" {
+        let text = Value::Object(values.clone()).to_string();
+        crate::portable_device_transfer::validate_json(&text, true)?;
+    }
     if name == "watch_state" && values.keys().any(|k| k != "threshold_percent") {
         return Err(
             "Only threshold_percent can be saved as a watch state operation default".into(),
         );
+    }
+    if name == "subtitle_search" {
+        if values.keys().any(|key| matches!(key.as_str(), "match_id" | "title" | "year" | "overwrite")) {
+            return Err("Choose the movie, match and overwrite permission for each subtitle request".into());
+        }
+        if let Some(language) = values.get("language").and_then(Value::as_str) {
+            disc_library::subtitle_search::language_tag(language)?;
+        }
     }
     if name == "capture_playbooks" {
         if let Some(limits) = values.get("limits") {
@@ -9474,6 +9571,9 @@ fn operation_defaults_inner(
     if name == "color_scopes" {
         crate::color_scopes::validate_defaults(&Value::Object(values.clone()))?;
     }
+    if name == "faded_color_restoration" {
+        crate::faded_color_media::validate_defaults(&values)?;
+    }
     if name == "rolling_shutter" {
         crate::rolling_shutter::validate_defaults(&Value::Object(values.clone()))?;
     }
@@ -9482,6 +9582,11 @@ fn operation_defaults_inner(
     }
     if name == "caption_burn_in" {
         crate::caption_burn_in::validate_saved_defaults(&values)?;
+    }
+    if name == "teleprompter_overlay" && strict_write {
+        let mut defaults = values.clone();
+        defaults.remove("script");
+        crate::teleprompter_overlay::config_from_request(&Value::Object(defaults))?;
     }
     if name == "clip_color_match" {
         crate::clip_color_match::validate_defaults(&Value::Object(values.clone()))?;
@@ -9661,6 +9766,9 @@ pub(crate) fn validate_dotted_operation_setting(
     key: &str,
     value: &crate::settings_registry::SettingValue,
 ) -> R<()> {
+    if key == "subtitle_search.language" {
+        disc_library::subtitle_search::language_tag(value.as_text().ok_or("Expected a language code")?)?;
+    }
     if let Some(field) = key.strip_prefix("audio_track_splitter.") {
         crate::audio_track_splitter::validate_default_field(field, value.to_json())?;
     }
@@ -10020,12 +10128,73 @@ pub fn operation(name: &str, input: &str) -> R<Value> {
     execute_operation(name, input, false, None)
 }
 
+fn subtitle_operation(x: &Value, cancel: &std::sync::atomic::AtomicBool) -> R<Value> {
+    use disc_library::subtitle_search::{self, Download, Request};
+    let action = x["action"].as_str().unwrap_or("search");
+    let delivery = x["delivery"].as_str().unwrap_or("sidecar");
+    let download = match action {
+        "search" => {
+            if ["output", "match_id", "overwrite"].iter().any(|key| x.get(key).is_some()) {
+                return Err("Choose download to save a subtitle match".into());
+            }
+            None
+        }
+        "download" => Some(Download {
+            match_id: x["match_id"].as_str().ok_or("Choose a subtitle match_id before downloading")?,
+            embed: delivery == "embed",
+            output: x["output"].as_str().map(Path::new),
+            overwrite: x["overwrite"].as_bool().unwrap_or(false),
+        }),
+        _ => return Err("Choose search or download".into()),
+    };
+    let request = Request {
+        source: Path::new(x["source"].as_str().ok_or("Choose a media file")?),
+        service: x["service"].as_str().unwrap_or_default(),
+        online: x["online"].as_bool().unwrap_or(false),
+        title: x["title"].as_str(),
+        year: x["year"].as_u64().map(u32::try_from).transpose().map_err(|_| "Invalid year")?,
+        language: x["language"].as_str().unwrap_or(subtitle_search::DEFAULT_LANGUAGE),
+        identity: x["identity"].as_str().unwrap_or("prefer"),
+        workers: usize::try_from(x["workers"].as_u64().unwrap_or(0)).map_err(|_| "Invalid worker count")?,
+        resource_mode: x["resource_mode"].as_str().unwrap_or("auto"),
+        timeout_ms: x["timeout_ms"].as_u64().unwrap_or(subtitle_search::DEFAULT_TIMEOUT_MS),
+        max_bytes: usize::try_from(x["max_bytes"].as_u64().unwrap_or(0)).map_err(|_| "Invalid response limit")?,
+        download,
+    };
+    let report = subtitle_search::run(&request, cancel)?;
+    let matches = report.matches.iter().map(|m| json!({
+        "id": m.id, "title": m.title, "year": m.year, "language": m.language,
+        "release": m.release, "format": m.format, "exact_file": m.exact_file,
+    })).collect::<Vec<_>>();
+    let status = if report.saved.is_some() { "saved" } else if matches.is_empty() { "no_matches" } else { "matches" };
+    Ok(json!({
+        "action": action, "status": status, "message": report.message,
+        "source": request.source, "title": report.title, "year": report.year,
+        "language": report.language, "moviehash": report.moviehash, "moviebytesize": report.bytes,
+        "workers": report.workers, "resource_mode": report.resource_mode.key(),
+        "matches": matches, "match_id": x["match_id"], "delivery": delivery,
+        "output": report.saved, "cues": report.cues,
+    }))
+}
+
 pub fn operation_cancellable(
     name: &str,
     input: &str,
     cancel: &std::sync::atomic::AtomicBool,
 ) -> R<Value> {
     match name {
+        "faded_color_restoration" => {
+            sync_memory_budget_settings()?;
+            let x = operation_input(name, input, false)?;
+            crate::faded_color_media::operation(&x, Some(cancel))
+        }
+        "teleprompter_overlay" => {
+            teleprompter_operation(&operation_input(name, input, false)?, Some(cancel))
+        }
+        "subtitle_search" => {
+            sync_memory_budget_settings()?;
+            subtitle_operation(&operation_input(name, input, false)?, cancel)
+        }
         "audio_bitcrusher" => {
             let fields = operation_input(name, input, false)?;
             bitcrusher_operation(&fields, Some(cancel))
@@ -10035,6 +10204,11 @@ pub fn operation_cancellable(
             sync_memory_budget_settings()?;
             let x = operation_input(name, input, false)?;
             crate::audio_declipping_media::operation(&x, Some(cancel))
+        }
+        "audio_dereverberation" => {
+            sync_memory_budget_settings()?;
+            let x = operation_input(name, input, false)?;
+            crate::dereverberation::operation(&x, Some(cancel))
         }
         "lip_sync_correction" => {
             sync_memory_budget_settings()?;
@@ -10069,6 +10243,12 @@ pub fn operation_cancellable(
             sync_memory_budget_settings()?;
             let x = operation_input(name, input, false)?;
             crate::library_tag_naming::operation(&x, Some(cancel))
+        }
+        "portable_device_transfer" => {
+            sync_memory_budget_settings()?;
+            let x = operation_input(name, input, false)?;
+            let raw = crate::portable_device_transfer::operation_json(&x.to_string(), Some(cancel))?;
+            serde_json::from_str(&raw).map_err(|e| format!("portable_device_transfer response: {e}"))
         }
         "teletext_subtitles" => {
             let x = operation_input(name, input, false)?;
@@ -10135,6 +10315,14 @@ pub fn operation_cancellable(
 
 pub fn gui_operation(name: &str, input: &str) -> R<Value> {
     execute_operation(name, input, true, None)
+}
+
+pub(crate) fn teleprompter_operation(
+    fields: &Value,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
+) -> R<Value> {
+    sync_memory_budget_settings()?;
+    crate::teleprompter_overlay::operation_with_cancel(fields, cancel)
 }
 
 pub(crate) fn bitcrusher_operation(
@@ -10384,6 +10572,14 @@ pub(crate) fn quality_panel_defaults() -> R<Value> {
     merged_operation_fields("target_quality_encoding", &json!({}), true, true)
 }
 
+pub(crate) fn color_restoration_defaults() -> R<Value> {
+    merged_operation_fields("faded_color_restoration", &json!({}), true, true)
+}
+
+pub(crate) fn subtitle_panel_defaults() -> R<Value> {
+    merged_operation_fields("subtitle_search", &json!({}), true, true)
+}
+
 pub(crate) fn lip_sync_defaults() -> R<Value> {
     merged_operation_fields("lip_sync_correction", &json!({}), true, true)
 }
@@ -10589,6 +10785,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
             | "library_export"
             | "media_version_grouping"
             | "library_tag_naming"
+            | "portable_device_transfer"
             | "library_search"
             | "actor_director_tag_search"
             | "captions"
@@ -10612,6 +10809,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
             | "audio_loudness"
             | "audio_mastering"
             | "audio_route"
+            | "vc3_codec"
             | "universal_auto_capture"
             | "speech_boost"
             | "spoken_language"
@@ -10652,6 +10850,9 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
         .map_err(|error| operation_error(name, request, error))?;
     if name == crate::private_data_redaction::NAME && !defaults {
         crate::private_data_redaction::validate_fields(&explicit)?;
+    }
+    if name == "audio_dereverberation" && !defaults {
+        crate::dereverberation::validate_request(request)?;
     }
     if matches!(
         name,
@@ -10836,6 +11037,24 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
     } else {
         None
     };
+    // The portable transfer reads a different field set per action, so a
+    // saved default is dropped for the fields the action does not read. The
+    // action defaults to "scan", the same default the module itself applies
+    // to a request without an action.
+    let portable_device_transfer_allowed = if name == "portable_device_transfer" {
+        let action = explicit
+            .get("action")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|text| !text.is_empty())
+            .map(str::to_ascii_lowercase)
+            .unwrap_or_else(|| "scan".to_owned());
+        let allowed = crate::portable_device_transfer::allowed_fields_for_action(&action)?;
+        fields.retain(|key, _| allowed.contains(&key.as_str()));
+        Some(allowed)
+    } else {
+        None
+    };
     // The caption burn-in action is optional, so the request without one
     // takes the report action's field list; the request itself is validated
     // against the same list before it reaches the operation.
@@ -10996,23 +11215,28 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
                 | "actor_director_tag_search"
                 | "live_voice_chain"
                 | "audio_bitcrusher"
+                | "audio_dereverberation"
                 | "audio_vibrato"
                 | "audio_phaser"
                 | "audio_stereo_widening"
                 | "audio_tremolo"
                 | "media_version_grouping"
+                | "portable_device_transfer"
                 | "bloom_effect"
                 | "audio_declipping"
                 | "watch_state"
+                | "subtitle_search"
                 | "dvd_nav"
                 | "dvd_remote"
                 | "color_scopes"
                 | "rolling_shutter"
+                | "faded_color_restoration"
                 | "live_private_data_redaction"
                 | "teletext_subtitles"
                 | "combing_detection"
                 | "silence_splitting"
                 | "caption_burn_in"
+                | "teleprompter_overlay"
                 | "clip_color_match"
                 | "timecode_slate"
                 | "disc_mastering"
@@ -11233,6 +11457,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
             .or(library_export_allowed)
             .or(library_tag_naming_allowed)
             .or(library_search_allowed)
+            .or(portable_device_transfer_allowed)
         {
             saved_map.retain(|key, _| allowed.contains(&key.as_str()));
         }
@@ -11390,13 +11615,16 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
         "preview_viewport" => Some("preview_viewport."),
         "dvd_remote" => Some("dvd_remote."),
         "watch_state" => Some("watch_state."),
+        "subtitle_search" => Some("subtitle_search."),
         "output_projector" if output_projector_action != "configure" => Some("output_projector."),
         "captions" => Some("captions."),
         "caption_burn_in" => Some("caption_burn_in."),
+        "teleprompter_overlay" => Some("teleprompter_overlay."),
         "timecode_slate" => Some("timecode_slate."),
         "tga_sequence_export" => Some("tga_sequence_export."),
         "animated_gif" => Some("animated_gif."),
         "restore_presets" => Some("restore_presets."),
+        "vc3_codec" => Some("vc3."),
         "scene_collections" => Some("scene_collections."),
         "scene_cut" => Some("scene_cut."),
         "combing_detection" => Some("combing_detection."),
@@ -11629,6 +11857,11 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
                     validate_dotted_operation_setting(key, &value)
                         .map_err(|e| format!("{variable}: {e}"))?;
                     value.to_json()
+                }
+                None if name == "vc3_codec" && matches!(origin, Origin::BuiltInDefault | Origin::ModePreset) => {
+                    // The encoder supplies its own defaults. In particular, a raw
+                    // probe must be able to distinguish an unknown clock from 25 fps.
+                    continue
                 }
                 None if prefix == "audio."
                     && field == "bitrate_kbps"
@@ -12406,6 +12639,7 @@ fn run_operation_inner(
             )
         }
         "watch_state" => crate::watch_state::operation_in(&x, &queue::home()),
+        "subtitle_search" => subtitle_operation(&x, &Default::default()),
         "hdr_metadata" => crate::hdr_passthrough::operation(&x),
         "adaptive_stream_export" => crate::adaptive_stream_export::operation(&x),
         "webp_sequence" => crate::webp_sequence::operation(&x),
@@ -12417,7 +12651,7 @@ fn run_operation_inner(
         "farbfeld_sequence" => crate::farbfeld_sequence::operation(&x),
         "dds_sequence" => crate::dds_sequence::operation(&x),
         "sgi_rgb_sequence" => crate::sgi_rgb_sequence::operation(&x),
-        "pcx_sequence" => crate::pcx_sequence::operation(&x),
+        "pcx_sequence" => crate::pcx_sequence::operation(&x).map(|report| report.into_parts().0),
         "jpeg_xl_sequence_export" => crate::jpegxl::operation(&x),
         "capture_playbooks" => {
             let limits = playbook_limits(&x)?;
@@ -12429,6 +12663,10 @@ fn run_operation_inner(
         "library_catalog" => library_catalog::operation(&x, &library_catalog_config()),
         "media_version_grouping" => crate::media_version_grouping::operation(&x, None),
         "library_tag_naming" => crate::library_tag_naming::operation(&x, None),
+        "portable_device_transfer" => {
+            let raw = crate::portable_device_transfer::operation_json(&x.to_string(), None)?;
+            serde_json::from_str(&raw).map_err(|e| format!("portable_device_transfer response: {e}"))
+        }
         "library_search" => crate::library_search::operation(&x, &library_catalog_config()),
         "actor_director_tag_search" => {
             crate::actor_director_tag_search::operation(&x, &library_catalog_config())
@@ -12514,6 +12752,10 @@ fn run_operation_inner(
         "audio_declipping" => {
             sync_memory_budget_settings()?;
             crate::audio_declipping_media::operation(&x, crate::net::operation_token().as_deref())
+        }
+        "audio_dereverberation" => {
+            sync_memory_budget_settings()?;
+            crate::dereverberation::operation(&x, crate::net::operation_token().as_deref())
         }
         "audio_stereo_widening" => crate::stereo_media::operation(
             &x, &std::sync::atomic::AtomicBool::new(false),
@@ -12694,11 +12936,16 @@ fn run_operation_inner(
             sync_memory_budget_settings()?;
             crate::screen_capture::studio::compositor::operation(&x)
         }
+        "vc3_codec" => crate::vc3_codec::operation(&x),
         "video_capture_device" => crate::video_capture_device::operation(&x),
         "color_scopes" => {
             sync_memory_budget_settings()?;
             register_scope_codecs();
             color_scopes::operation(&x)
+        }
+        "faded_color_restoration" => {
+            sync_memory_budget_settings()?;
+            crate::faded_color_media::operation(&x, None)
         }
         "rolling_shutter" => {
             sync_memory_budget_settings()?;
@@ -12722,6 +12969,7 @@ fn run_operation_inner(
             register_scope_codecs();
             caption_burn_in_operation(&x, caption_runtime)
         }
+        "teleprompter_overlay" => teleprompter_operation(&x, crate::net::operation_token().as_deref()),
         "spherical_video" => {
             sync_memory_budget_settings()?;
             crate::spherical_video::operation(&x)
@@ -13120,7 +13368,7 @@ fn select_color_scopes_video_frame(
     Ok((selected, timestamp_ms))
 }
 
-fn scope_container(path: &std::path::Path) -> R<&'static str> {
+pub(crate) fn scope_container(path: &std::path::Path) -> R<&'static str> {
     use std::io::Read;
     let mut head = [0u8; 16];
     let head_len = std::fs::File::open(path)
@@ -15648,6 +15896,14 @@ pub fn settings_command(args: &[String]) -> R<String> {
                                     crate::streaming_outputs::sanitize_state_text(text),
                                 );
                             }
+                        } else if row.key == "library.credits.sources_json" {
+                            if let Some(text) = j.get("value").and_then(Value::as_str) {
+                                j["value"] = Value::String(
+                                    disc_library::actor_director_search_core::sanitize_sources_json(
+                                        text,
+                                    ),
+                                );
+                            }
                         }
                         j
                     })
@@ -15664,6 +15920,12 @@ pub fn settings_command(args: &[String]) -> R<String> {
             if row.key == "streaming_outputs" {
                 if let Some(text) = j.get("value").and_then(Value::as_str) {
                     j["value"] = Value::String(crate::streaming_outputs::sanitize_state_text(text));
+                }
+            } else if row.key == "library.credits.sources_json" {
+                if let Some(text) = j.get("value").and_then(Value::as_str) {
+                    j["value"] = Value::String(
+                        disc_library::actor_director_search_core::sanitize_sources_json(text),
+                    );
                 }
             }
             j
@@ -15793,6 +16055,10 @@ pub fn settings_command(args: &[String]) -> R<String> {
                         let _ = prune_streaming_outputs_secrets(&parsed);
                     }
                 }
+            } else if final_row.key == "library.credits.sources_json" {
+                if let Some(raw) = final_row.value.as_text() {
+                    let _ = prune_metadata_credentials_for_sources_json(raw);
+                }
             }
             if final_row.key == "enc.device" {
                 if let Some(device) = final_row.value.as_text() {
@@ -15813,7 +16079,15 @@ pub fn settings_command(args: &[String]) -> R<String> {
             if final_row.key.starts_with("hardware_decode.") {
                 sync_hardware_decode_settings()?;
             }
-            view_to_json(&final_row)
+            let mut out = view_to_json(&final_row);
+            if final_row.key == "library.credits.sources_json" {
+                if let Some(text) = out.get("value").and_then(Value::as_str) {
+                    out["value"] = Value::String(
+                        disc_library::actor_director_search_core::sanitize_sources_json(text),
+                    );
+                }
+            }
+            out
         }
     };
     Ok(value.to_string())

@@ -218,11 +218,13 @@ fn png_size(p: &[u8]) -> R<(u32, u32, u16)> {
     }
     Ok((w, h, depth * channels))
 }
-/// All samples delivered by this writer are independently decodable.
+/// Independently decodable samples in presentation order. The clock, track
+/// transform, display aperture and other tracks still belong to the source.
 pub(crate) struct IntraFormat {
     pub dimensions: (u32, u32, u16),
     pub codec: [u8; 4],
     pub config: Option<([u8; 4], Vec<u8>)>,
+    pub color: Option<crate::time_remap::ColorMetadata>,
     pub extensions: Vec<([u8; 4], Vec<u8>)>,
 }
 
@@ -235,8 +237,9 @@ fn video_stbl(
     format: &IntraFormat,
 ) -> R<Vec<u8>> {
     let (w, h, depth) = format.dimensions;
+    // VisualSampleEntry stores width and height as u16 (maximum 65535).
     if w > 65535 || h > 65535 {
-        return Err("Picture dimensions exceed movie sample entry".into());
+        return Err("Picture dimensions exceed the movie sample entry".into());
     }
     let mut entry = vec![0u8; 78];
     entry[6..8].copy_from_slice(&1u16.to_be_bytes());
@@ -247,8 +250,8 @@ fn video_stbl(
     entry[40..42].copy_from_slice(&1u16.to_be_bytes());
     entry[74..76].copy_from_slice(&depth.to_be_bytes());
     entry[76..78].copy_from_slice(&0xffffu16.to_be_bytes());
-    if let Some((tag, body)) = &format.config {
-        entry.extend(atom(tag, body)?);
+    if let Some((tag, data)) = &format.config {
+        entry.extend(atom(tag, data)?);
     }
     for (tag, bytes) in &format.extensions {
         entry.extend(atom(tag, bytes)?);
@@ -270,7 +273,8 @@ fn video_stbl(
     }
     // An ungraded review movie keeps the source display and colour
     // metadata. A grade supplies its own PNG colour information.
-    if format.extensions.is_empty() && format.codec != *b"png " {
+    let mut has_color = format.extensions.iter().any(|(tag, _)| tag == b"colr");
+    if format.extensions.is_empty() && (format.codec != *b"png " || format.color.is_some()) {
         let descriptions = find(old, b"stsd")?
             .get(8..)
             .ok_or("Truncated sample table")?;
@@ -285,9 +289,19 @@ fn video_stbl(
                 b"pasp" | b"clap" | b"fiel" | b"colr" | b"mdcv" | b"clli" | b"gama" | b"st3d" | b"sv3d"
             )
             {
+                has_color |= &tag == b"colr";
                 entry.extend(atom(&tag, &extra[s..e])?);
             }
         }
+    }
+    if let Some(color) = format.color.filter(|_| !has_color) {
+        let mut data = b"nclx".to_vec();
+        data.extend(color.primaries.to_be_bytes());
+        data.extend(color.transfer_characteristics.to_be_bytes());
+        data.extend(color.matrix_coefficients.to_be_bytes());
+        // nclx stores full_range_flag in bit 7 of its final byte.
+        data.push(u8::from(color.full_range) << 7);
+        entry.extend(atom(b"colr", &data)?);
     }
     let sample = atom(&format.codec, &entry)?;
     let mut sd = vec![0; 8];
@@ -523,28 +537,44 @@ pub(super) fn render(
     if !matches!(format, "mp4" | "mov") {
         return render_timeline(source, output, out, format, cancelled, grade);
     }
-    rewrite_iso(source, out, true, cancelled, |input, out, count| {
-        let mut sizes = Vec::with_capacity(count);
+    render_intra(source, out, true, cancelled, |input, count, write| {
         let mut dimensions = None;
         visit_iso(source, input, preserve, count, cancelled, &mut |picture| {
             let p = grade(picture)?;
             let dim = png_size(&p)?;
-            if dimensions.is_some_and(|old| old != dim) {
+            if dimensions.replace(dim).is_some_and(|old| old != dim) {
                 return Err("Movie frame dimensions changed".into());
             }
-            dimensions = Some(dim);
-            sizes.push(u32::try_from(p.len()).map_err(|_| "PNG sample exceeds 4 GiB")?);
-            out.write_all(&p).map_err(|e| e.to_string())
+            write(&p)
         })?;
-        Ok((
-            IntraFormat {
-                dimensions: dimensions.ok_or("Movie has no display pictures")?,
-                codec: *b"png ",
-                config: None,
-                extensions: Vec::new(),
-            },
-            sizes,
-        ))
+        Ok(IntraFormat {
+            dimensions: dimensions.ok_or("Movie has no display pictures")?,
+            codec: *b"png ",
+            config: None,
+            extensions: Vec::new(),
+            color: None,
+        })
+    })
+}
+
+pub(crate) fn render_intra(
+    source: &Path,
+    out: &mut File,
+    quicktime: bool,
+    cancelled: &dyn Fn() -> bool,
+    encode: impl FnOnce(&mut File, usize, &mut dyn FnMut(&[u8]) -> R<()>) -> R<IntraFormat>,
+) -> R<usize> {
+    rewrite_iso(source, out, quicktime, cancelled, |input, out, count| {
+        let mut sizes = Vec::with_capacity(count);
+        let format = encode(input, count, &mut |sample| {
+            if sample.is_empty() {
+                return Err("Empty movie picture".into());
+            }
+            // ISO stsz stores a nonempty sample length in 32 bits (1..=u32::MAX).
+            sizes.push(u32::try_from(sample.len()).map_err(|_| "Movie sample exceeds 4 GiB")?);
+            out.write_all(sample).map_err(|e| e.to_string())
+        })?;
+        Ok((format, sizes))
     })
 }
 
@@ -559,14 +589,7 @@ pub(super) fn render_iso(
     cancelled: &dyn Fn() -> bool,
     pictures: impl FnOnce(&mut File, usize, &mut dyn FnMut(&[u8]) -> R<()>) -> R<IntraFormat>,
 ) -> R<usize> {
-    rewrite_iso(source, out, !mp4, cancelled, |input, out, count| {
-        let mut sizes = Vec::with_capacity(count);
-        let format = pictures(input, count, &mut |sample| {
-            sizes.push(u32::try_from(sample.len()).map_err(|_| "Video sample exceeds 4 GiB")?);
-            out.write_all(sample).map_err(|e| e.to_string())
-        })?;
-        Ok((format, sizes))
-    })
+    render_intra(source, out, !mp4, cancelled, pictures)
 }
 
 pub(crate) fn rewrite_iso(
@@ -643,7 +666,7 @@ pub(crate) fn rewrite_iso(
         if quicktime {
             b"qt  \0\0\0\0qt  "
         } else {
-            b"isom\0\0\x02\0isomiso2mp41"
+            b"isom\0\0\x02\0isomiso6mp41"
         },
     )?;
     out.seek(SeekFrom::Start(0)).map_err(|e| e.to_string())?;
@@ -1101,4 +1124,49 @@ pub(crate) fn samples(
         return Err("Clip length changed during analysis".into());
     }
     Ok(samples)
+}
+
+#[test]
+fn faded_color_restoration_preserves_movie_extensions_and_color_precedence() {
+    // VisualSampleEntry has a 78-byte fixed payload. The stsd full-box
+    // header and entry count consume another 8 bytes before that atom.
+    let mut format = IntraFormat {
+        dimensions: (96, 64, 24),
+        codec: *b"avc1",
+        config: Some((*b"avcC", vec![1])),
+        color: Some(crate::time_remap::ColorMetadata::bt709()),
+        extensions: Vec::new(),
+    };
+    let entry = |format: &IntraFormat, source_color: Option<&[u8]>| {
+        let mut original = vec![0; 78];
+        original.extend(atom(b"fiel", &[2, 9]).unwrap());
+        original.extend(atom(b"pasp", &[0, 0, 0, 1, 0, 0, 0, 1]).unwrap());
+        if let Some(color) = source_color {
+            original.extend(atom(b"colr", color).unwrap());
+        }
+        let mut sd = vec![0; 4];
+        sd.extend(1u32.to_be_bytes());
+        sd.extend(atom(b"avc1", &original).unwrap());
+        let old = atom(b"stsd", &sd).unwrap();
+        let table = video_stbl(&old, &[1], &[1], 0, 0, format).unwrap();
+        let descriptions = &find(&table, b"stsd").unwrap()[8..];
+        let extra = &find(descriptions, b"avc1").unwrap()[78..];
+        assert_eq!(find(extra, b"fiel").unwrap(), &[2, 9]);
+        assert_eq!(find(extra, b"pasp").unwrap(), &[0, 0, 0, 1, 0, 0, 0, 1]);
+        assert_eq!(find(extra, b"avcC").unwrap(), &[1]);
+        let colors: Vec<_> = children(extra)
+            .unwrap()
+            .into_iter()
+            .filter(|(tag, _, _)| tag == b"colr")
+            .map(|(_, start, end)| extra[start..end].to_vec())
+            .collect();
+        assert_eq!(colors.len(), 1);
+        colors.into_iter().next().unwrap()
+    };
+    let source = b"nclx\0\x06\0\x06\0\x06\0";
+    let supplied = b"nclx\0\x01\0\x01\0\x01\x80";
+    assert_eq!(entry(&format, None), b"nclx\0\x01\0\x01\0\x01\0");
+    assert_eq!(entry(&format, Some(source)), source);
+    format.extensions.push((*b"colr", supplied.to_vec()));
+    assert_eq!(entry(&format, Some(source)), supplied);
 }

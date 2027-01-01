@@ -351,6 +351,7 @@ pub fn is_convertible_input(path: &Path) -> bool {
             | "flac"
             | "m4a"
             | "ac3"
+            | "pvf"
     )
 }
 
@@ -1716,6 +1717,37 @@ fn extract_audio_track(
             samples,
         });
     }
+    if disc_library::audio_codecs::pvf::looks_like_pvf(&head) {
+        let bytes = conversion_resources::read(path)?;
+        let pcm = disc_library::audio_codecs::pvf::decode_pvf_pcm(&bytes)?;
+        if let Some(job) = job {
+            job.ensure(pcm.samples.len() as u64 * 4)?;
+        }
+        // 8-bit samples expand to left-aligned 16-bit integers, 16-bit
+        // samples pass through at their native width, and 32-bit samples
+        // fold into the pipeline's 24-bit ceiling by rounding — the same
+        // treatment the WAV reader gives 32-bit float sources.
+        let channels = u16::try_from(pcm.channels).unwrap_or(1);
+        let samples = match pcm.bits {
+            8 => pcm.samples.iter().map(|&v| v << 8).collect(),
+            16 => pcm.samples,
+            _ => pcm
+                .samples
+                .iter()
+                .map(|&v| {
+                    (f64::from(v) / 256.0)
+                        .round()
+                        .clamp(-8_388_608.0, 8_388_607.0) as i32
+                })
+                .collect(),
+        };
+        return Ok(ExtractedAudio::Pcm {
+            sample_rate: pcm.sample_rate,
+            channels,
+            bit_depth: if pcm.bits == 32 { 24 } else { 16 },
+            samples,
+        });
+    }
 
     let wanted = track_index.unwrap_or(0);
     match source::detect(path)? {
@@ -2274,14 +2306,55 @@ fn write_wav_input(
     Ok(())
 }
 
-/// Pure-Rust RIFF WAVE reader supporting 16-bit PCM, 24-bit Hi-Res PCM, and 32-bit IEEE float.
+/// Header metadata read from a RIFF WAVE file, including full
+/// `WAVEFORMATEXTENSIBLE` fields (`wValidBitsPerSample`, `dwChannelMask`,
+/// and validated `SubFormat` GUID).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WavProbeInfo {
+    pub sample_rate: u32,
+    pub channels: u16,
+    pub container_bits: u16,
+    pub valid_bits: u16,
+    pub channel_mask: u32,
+    pub is_float: bool,
+    pub frames: u64,
+}
+
+/// Inspects a RIFF WAVE header (`WAVEFORMATEX` and full `WAVEFORMATEXTENSIBLE`)
+/// without decoding sample frames.
+pub fn probe_wav_info(path: &Path) -> R<WavProbeInfo> {
+    let wave = pcm::Wave::open(path)?;
+    Ok(WavProbeInfo {
+        sample_rate: wave.rate,
+        channels: wave.channels,
+        container_bits: wave.container_bits,
+        valid_bits: wave.valid_bits,
+        channel_mask: wave.channel_mask,
+        is_float: wave.is_float,
+        frames: (wave.samples / usize::from(wave.channels)) as u64,
+    })
+}
+
+/// Pure-Rust RIFF WAVE reader supporting 8-bit unsigned PCM (`WAVEFORMATEX`),
+/// 16-bit PCM, 24-bit and 32-bit integer PCM, and 32-bit IEEE 754 float across
+/// both `WAVEFORMATEX` and full `WAVEFORMATEXTENSIBLE` headers.
 pub fn read_wav(path: &Path) -> R<(u32, u16, u16, Vec<i32>)> {
     let mut wave = pcm::Wave::open(path)?;
+    // Widen 8-bit unsigned PCM losslessly to signed 16-bit PCM (v << 8),
+    // matching the 16/24-bit signed PCM internal pipeline (RFC 9639 frame
+    // header sample-size codes 0x04 and 0x06).
+    let out_bits = if wave.bits < 16 {
+        16
+    } else if wave.valid_bits <= 16 && wave.bits == 24 {
+        16
+    } else {
+        wave.bits
+    };
     Ok((
         wave.rate,
         wave.channels,
-        wave.bits,
-        wave.read(wave.samples, wave.bits)?,
+        out_bits,
+        wave.read(wave.samples, out_bits)?,
     ))
 }
 
