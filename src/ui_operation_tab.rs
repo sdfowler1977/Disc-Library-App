@@ -42896,6 +42896,17 @@ mod operation_tests {
     fn live_voice_chain_panel_renders_and_processes_real_flac() {
         let _lock = crate::overrides::test_env_lock();
         let data = crate::overrides::TestDataDir::new("voice-panel");
+        let field = "voice_loudness_channel_positions";
+        let front = serde_json::json!([{"azimuth_degrees":0,"elevation_degrees":0}]);
+        crate::engine_cli::settings_command(&[
+            "--settings-set".to_owned(),
+            format!("audio.{field}={front}"),
+        ])
+        .unwrap();
+        assert_eq!(
+            crate::engine_cli::voice_panel_defaults().unwrap()[field],
+            front
+        );
         let path = data.path.join("input.flac");
         let output = data.path.join("result.wav");
         let track = disc_library::audio_codecs::PcmTrack {
@@ -42928,7 +42939,6 @@ mod operation_tests {
         app.input(output.to_str().unwrap());
         app.draw(&mut canvas);
         audio_panel_snapshot(&mut canvas, "voice-controls");
-        let field = "voice_loudness_channel_positions";
         let action = format!("op:field:{field}");
         // The Operations field grid displays nine controls per page.
         let page = app

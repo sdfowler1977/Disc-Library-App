@@ -12073,6 +12073,20 @@ fn operation_tool_live_voice_chain(entry: &mut V) {
                     props[field] = match field {
                         "voice_preset" => json!({"type":"string","enum":disc_library::settings_registry::VOICE_PRESET_CHOICES}),
                         "voice_suppression_quality" => json!({"type":"string","enum":disc_library::settings_registry::VOICE_QUALITY_CHOICES}),
+                        // Match the engine's listener coordinates: a full turn
+                        // spans ±180° and elevation ends at the poles (±90°).
+                        "voice_loudness_channel_positions" => json!({
+                            "type": "array",
+                            "items": {
+                                "type": "object",
+                                "required": ["azimuth_degrees", "elevation_degrees"],
+                                "properties": {
+                                    "azimuth_degrees": {"type":"number","minimum":-180,"maximum":180},
+                                    "elevation_degrees": {"type":"number","minimum":-90,"maximum":90},
+                                    "low_frequency_effect": {"type":"boolean"}
+                                }
+                            }
+                        }),
                         "voice_suppression_enabled" | "voice_suppression_speech_presence"
                         | "voice_de_esser_enabled" | "voice_loudness_enabled" => json!({"type":"boolean"}),
                         "voice_suppression_strength" | "voice_suppression_adaptation" | "voice_de_esser_mix" =>

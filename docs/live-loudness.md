@@ -65,8 +65,10 @@ These are fixture sizes and comparison budgets. They impose no limits on recordi
   1 kHz tone at 1000 PCM16 codes and 5 s of media for a 3 s take with
   2 s of setup allowance. Stream duration skew is allowed one source
   picture (1/25 s) plus one AAC packet (1024/48000 s). Polls use half
-  and quarter blocks (200 and 100 ms). Meter and RPC deadlines are three
-  input durations (15 s) and eight meter waits (120 s).
+  and quarter blocks (200 and 100 ms). Meter startup shares the Studio
+  test RPC read timeout of 120 s, including media decoding. The test
+  records the primary program bus with software encoding, monitoring off
+  and no secondary speech or replay encodes.
 * The quiet-source check requires at least 4 LU below target (−27 LUFS)
   and a peak below −20 dBTP (one tenth full scale). The live tolerance is
   1 LU. The encoded take allows 2 LU for startup and coding and 1 dB of

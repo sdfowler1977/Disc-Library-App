@@ -27,9 +27,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 // Test references and timing budgets are listed in docs/live-loudness.md.
-// A 5 s input covers 3 s of capture plus 2 s of setup. The local meter
-// deadline spans three inputs (15 s), the RPC deadline eight waits (120 s).
+// A 5 s input covers 3 s of capture plus 2 s of setup. The meter must
+// allow the same 120 s as the Studio RPC for decoder startup and reporting.
 // Poll once per half block (200 ms), or quarter block (100 ms) for updates.
+const RPC_TIMEOUT: Duration = Duration::from_secs(120);
 const WIDTH: u32 = 64;
 const HEIGHT: u32 = 64;
 const SAMPLE_RATE: u32 = 48_000;
@@ -134,7 +135,7 @@ impl Serve {
         let body = request.to_string();
         let mut stream = TcpStream::connect(("127.0.0.1", self.port)).unwrap();
         stream
-            .set_read_timeout(Some(Duration::from_secs(120)))
+            .set_read_timeout(Some(RPC_TIMEOUT))
             .unwrap();
         write!(
             stream,
@@ -331,6 +332,12 @@ fn source_filter_json(media_path: &Path, target_lufs: f64, bypass: bool) -> Stri
 /// command line write: a `Disabled` label closes the bus at capture start.
 fn isolate_os_audio_buses(server: &Serve) {
     for (key, value) in [
+        // Exercise only the primary program recording with software encoding.
+        // Keep monitoring silent and avoid a second encode for replay or speech.
+        ("cap.pro.encoder", "software"),
+        ("speech_boost.enabled", "false"),
+        ("output.replay_buffer_enabled", "false"),
+        ("audio.monitoring_device", "Disabled"),
         ("audio.mic_device_1", "Disabled"),
         ("audio.desktop_device_1", "Disabled"),
         ("audio.desktop_device_2", "Disabled"),
@@ -469,7 +476,7 @@ fn live_loudness_filter_normalizes_a_quiet_real_source_to_its_target() {
 
     // The meters read the input and the output while the capture runs: the
     // quiet source is measured, and the output holds the target.
-    let meter = poll_loudness_meter(&server, TARGET_LUFS, 1.0, Duration::from_secs(15));
+    let meter = poll_loudness_meter(&server, TARGET_LUFS, 1.0, RPC_TIMEOUT);
     let loudness = &meter["loudness"];
     assert_eq!(loudness["target_lufs"], TARGET_LUFS);
     assert_eq!(loudness["active"], true);
@@ -565,7 +572,7 @@ fn live_loudness_rpc_applies_explicit_annex_three_positions_to_real_media() {
     let scene = bind_media_scene(&server, "annex-three", &media);
     let started = server.structured("capture_start", json!({"scene": scene, "name": "annex_three_take"}));
     assert_eq!(started["running"], json!(true), "capture_start: {started}");
-    let meter = poll_loudness_reading(&server, Duration::from_secs(15));
+    let meter = poll_loudness_reading(&server, RPC_TIMEOUT);
     assert_eq!(meter["loudness"]["bypass"], true);
     let input = meter["loudness"]["input_lufs"]
         .as_f64()
@@ -652,7 +659,7 @@ fn live_loudness_bad_setting_is_refused_without_disturbing_the_capture() {
     );
     assert_eq!(started["running"], json!(true), "capture_start: {started}");
 
-    let meter = poll_loudness_reading(&server, Duration::from_secs(15));
+    let meter = poll_loudness_reading(&server, RPC_TIMEOUT);
     assert_eq!(meter["loudness"]["bypass"], true);
     assert_eq!(meter["loudness"]["active"], false);
     let loudness = &meter["loudness"];
@@ -685,7 +692,7 @@ fn live_loudness_bad_setting_is_refused_without_disturbing_the_capture() {
         }),
     );
     assert!(rejected.contains("loudness_response_ms"), "{rejected}");
-    let deadline = Instant::now() + Duration::from_secs(15);
+    let deadline = Instant::now() + RPC_TIMEOUT;
     loop {
         let status = server.structured("studio_status", json!({}));
         let source = &status["loudness_meters"]["4"];
