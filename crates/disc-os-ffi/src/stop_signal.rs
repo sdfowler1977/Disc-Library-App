@@ -14,18 +14,21 @@
 //!
 //! | Width | Value | Reference |
 //! |---|---|---|
-//! | Kernel signal set | 1 word = 8 bytes = 64 signals | `_NSIG` = 64 and `_NSIG_WORDS` = `_NSIG / _NSIG_BPW` = 1 in `include/uapi/asm-generic/signal.h`; glibc passes `_NSIG / 8` = 8 bytes to `rt_sigaction` |
+//! | Kernel signal set | 1 word = 8 bytes = 64 signals | `_NSIG` = 64 and `_NSIG_WORDS` = `_NSIG / _NSIG_BPW` = 1 in `include/uapi/asm-generic/signal.h`; glibc passes `_NSIG / 8` = 8 bytes to `rt_sigaction`. MIPS: `_NSIG` = 128 and `_NSIG_WORDS` = 2 in `arch/mips/include/uapi/asm/signal.h`, so 2 words = 16 bytes |
 //! | C library signal set | 16 words = 128 bytes | `_SIGSET_NWORDS` = 1024 / (8 * `sizeof(unsigned long int)`) = 16 in `bits/types/__sigset_t.h` |
-//! | `struct sigaction` | 152 bytes: handler at 0, mask at 8, flags at 136, restorer at 144 | glibc x86-64 `bits/sigaction.h` |
+//! | `struct sigaction` | 152 bytes: handler at 0, mask at 8, flags at 136, restorer at 144 | field order from glibc `bits/sigaction.h`, LP64 x86-64 offsets |
 //! | `SA_SIGINFO` | `0x00000004` | `include/uapi/asm-generic/signal-defs.h` |
 //! | `SA_RESETHAND` | `0x80000000` | `include/uapi/asm-generic/signal-defs.h` |
 //! | `SA_RESTORER` | `0x04000000` | `arch/x86/include/uapi/asm/signal.h` |
-//! | `SIG_UNBLOCK` | 1 | glibc `bits/sigaction.h` |
+//! | `SIG_UNBLOCK` | 1 | glibc `bits/sigaction.h`, where `SIG_BLOCK` = 0 and `SIG_SETMASK` = 2 |
+//! | `SIG_DFL` / `SIG_IGN` | 0 / 1 | glibc `bits/signum-generic.h` |
+//! | `SIGINT` / `SIGTERM` | 2 / 15 | `include/uapi/asm-generic/signal.h` |
 //! | Signal numbers | one-based, so signal `n` is bit `n - 1` | glibc `bits/sigset.h` |
 //!
-//! The kernel fills in one word of the mask and leaves the other 15 words of
-//! the C library's signal set untouched, so the guard clears them before it
-//! compares a disposition or installs one.
+//! The kernel fills in one word of the mask on x86-64 and AArch64 (two on
+//! MIPS) and leaves the rest of the C library's 16-word signal set
+//! untouched, so the guard clears them before it compares a disposition or
+//! installs one.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -76,9 +79,13 @@ struct SavedAction {
 
 /// The glibc `struct sigaction` on x86_64: the handler at offset 0, a
 /// 128-byte signal mask at offset 8, the flags at offset 136 and the
-/// restorer pointer at offset 144. The kernel's own layout (flags at offset
-/// 8) is not what the libc call expects, so the fields are spelled out here
-/// instead of guessed from the syscall struct.
+/// restorer pointer at offset 144, 152 bytes in all. The field order comes
+/// from glibc `bits/sigaction.h` (handler, `__sigset_t` mask, flags,
+/// restorer) and the offsets follow from that order under the LP64 x86-64
+/// layout, with the 128-byte `__sigset_t` of `bits/types/__sigset_t.h` at
+/// offset 8. The kernel's own layout (flags at offset 8) is not what the
+/// libc call expects, so the fields are spelled out here instead of guessed
+/// from the syscall struct.
 #[cfg(unix)]
 #[repr(C)]
 struct SigAction {
@@ -90,10 +97,16 @@ struct SigAction {
 }
 
 /// The number of signal-mask words the Linux kernel transfers in a
-/// `sigaction` call. `rt_sigaction` moves `sigsetsize` bytes, and
-/// `sigsetsize` is `__NSIG / 8` = 8 bytes = 64 signals on x86-64 and
-/// AArch64, so only the first of glibc's 16 `sigset_t` words holds kernel
-/// state. The MIPS family uses a 128-bit signal set and moves 16 bytes.
+/// `sigaction` call.
+///
+/// `rt_sigaction` moves `sigsetsize` bytes of the mask and glibc passes
+/// `__NSIG / 8` bytes. The kernel's own `_NSIG_WORDS` says how many words
+/// that is: `include/uapi/asm-generic/signal.h` defines `_NSIG` as 64 and
+/// `_NSIG_WORDS` as `_NSIG / _NSIG_BPW` = 64 / 64 = 1 word, which covers
+/// x86-64 and AArch64 and moves 8 bytes. `arch/mips/include/uapi/asm/signal.h`
+/// defines `_NSIG` as 128 and `_NSIG_WORDS` as `_NSIG / _NSIG_BPW` = 128 / 64
+/// = 2 words, which moves 16 bytes. Only that many words of the C library's
+/// 16-word `sigset_t` hold kernel state.
 #[cfg(unix)]
 const KERNEL_MASK_WORDS: usize = if cfg!(any(target_arch = "mips", target_arch = "mips64")) {
     2
@@ -107,9 +120,11 @@ impl SigAction {
     ///
     /// `rt_sigaction` moves `sigsetsize` bytes of the mask, which is 8 bytes
     /// (one word, 64 signals) on x86-64 and AArch64 Linux. glibc copies its
-    /// whole 128-byte `sigset_t` into the caller's structure and leaves the
-    /// words it did not receive from the kernel as they were on its stack.
-    /// Keeping those bytes would carry uninitialised memory into the next
+    /// whole `sigset_t` into the caller's structure; that type is
+    /// `_SIGSET_NWORDS` = 1024 / (8 * `sizeof(unsigned long int)`) = 16
+    /// words = 128 bytes, in `bits/types/__sigset_t.h`. The words glibc did
+    /// not receive from the kernel stay as they were on its stack. Keeping
+    /// those bytes would carry uninitialised memory into the next
     /// `sigaction` call and would make two queries of one disposition
     /// compare unequal.
     fn clear_kernel_undefined_mask(&mut self) {
@@ -185,12 +200,18 @@ impl StopSignalGuard {
             let action = SigAction {
                 handler: handler_address(),
                 mask: prior.mask,
-                // Keep the prior flags (such as SA_RESTART) while clearing
-                // SA_RESETHAND (which would reset to SIG_DFL on first delivery)
-                // and SA_SIGINFO (record_stop uses the single-argument handler
-                // signature).
+                // Keep the prior flags (such as SA_RESTART = 0x10000000 in
+                // `include/uapi/asm-generic/signal-defs.h`) while clearing
+                // SA_RESETHAND = 0x80000000 (which would reset to SIG_DFL on
+                // first delivery) and SA_SIGINFO = 0x00000004 (record_stop uses
+                // the single-argument handler signature). Both values are in
+                // the same header.
                 flags: prior.flags & !((0x8000_0000u32 | 0x0000_0004u32) as i32),
                 _pad: 0,
+                // glibc always sets SA_RESTORER = 0x04000000 (in
+                // `arch/x86/include/uapi/asm/signal.h`) and its own
+                // `__restore_rt`, so the restorer that belongs with the
+                // disposition is the one the query returned.
                 restorer: prior.restorer,
             };
             let mut replaced = SigAction {
@@ -321,12 +342,18 @@ mod tests {
     use std::os::unix::process::{CommandExt, ExitStatusExt};
     use std::process::Command;
 
+    /// The default disposition, `SIG_DFL` = 0 in glibc
+    /// `bits/signum-generic.h`.
     const SIG_DFL: usize = 0;
+    /// `SIG_UNBLOCK` = 1 in glibc `bits/sigaction.h`, where `SIG_BLOCK` = 0
+    /// and `SIG_SETMASK` = 2.
     const SIG_UNBLOCK: i32 = 1;
 
     extern "C" {
         fn pthread_self() -> usize;
         fn pthread_kill(thread: usize, sig: i32) -> i32;
+        // The C library signal set is `_SIGSET_NWORDS` = 1024 / (8 *
+        // `sizeof(unsigned long int)`) = 16 words in `bits/types/__sigset_t.h`.
         fn sigprocmask(how: i32, set: *const [u64; 16], old: *mut [u64; 16]) -> i32;
     }
 
@@ -344,11 +371,15 @@ mod tests {
     static DISPOSITIONS: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     fn dispositions() -> std::sync::MutexGuard<'static, ()> {
-        DISPOSITIONS.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+        DISPOSITIONS
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
     /// The bit of a `sigset_t` word that stands for a signal. Signal
-    /// numbers are one-based, so signal `n` is bit `n - 1`.
+    /// numbers are one-based, so signal `n` is bit `n - 1`, which is how
+    /// glibc `bits/sigset.h` tests a member of the set. A word holds 64
+    /// signals on x86-64 and AArch64.
     fn signal_bit(signo: i32) -> u64 {
         1u64 << (signo - 1)
     }
@@ -488,6 +519,8 @@ mod tests {
                     signal(SIGINT, SIG_DFL);
                     signal(SIGTERM, SIG_DFL);
                     let mut set = [0u64; 16];
+                    // Word 0 of the C library signal set holds signals 1 to
+                    // 64, so SIGINT = 2 and SIGTERM = 15 both belong to it.
                     set[0] = signal_bit(SIGINT) | signal_bit(SIGTERM);
                     sigprocmask(SIG_UNBLOCK, &set, std::ptr::null_mut());
                     Ok(())
@@ -522,7 +555,9 @@ mod tests {
         assert_eq!(first.flags, second.flags);
         assert_eq!(first.handler, second.handler);
         assert!(
-            first.mask[KERNEL_MASK_WORDS..].iter().all(|word| *word == 0),
+            first.mask[KERNEL_MASK_WORDS..]
+                .iter()
+                .all(|word| *word == 0),
             "mask words the kernel never wrote must read back as zero"
         );
     }
@@ -537,7 +572,9 @@ mod tests {
             let active = current_action(signo);
             assert_eq!(active.handler, handler_address());
             assert!(
-                active.mask[KERNEL_MASK_WORDS..].iter().all(|word| *word == 0),
+                active.mask[KERNEL_MASK_WORDS..]
+                    .iter()
+                    .all(|word| *word == 0),
                 "guard must not install undefined mask words for signal {signo}"
             );
         }
