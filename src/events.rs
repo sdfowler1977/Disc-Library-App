@@ -598,7 +598,9 @@ pub fn run(mut skip_disc: Option<&str>, snapshot: Option<&str>, screen: &str) ->
     crate::dvd_remote_window::close_active_window();
     crate::desktop_audio_loopback::shutdown();
     let audio_result = crate::per_app_audio::shutdown();
-    studio_result.and(audio_result)
+    let exit_result = studio_result.and(audio_result);
+    disc_os_ffi::compute::finish_process_exit_if_npu_detached(if exit_result.is_ok() { 0 } else { 1 });
+    exit_result
 }
 #[cfg(target_os = "linux")]
 fn sync_wayland_text_input(win: H, app: &App) -> bool {

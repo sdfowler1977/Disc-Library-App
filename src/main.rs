@@ -276,9 +276,15 @@ fn main() {
         Err(error) => { eprintln!("{error}"); std::process::exit(1); }
     };
     if a.get(1).is_some_and(|s| s == "--studio-remote") {
-        if let Err(error) = bridge::studio_remote(&a[2..]) {
+        let code = if let Err(error) = bridge::studio_remote(&a[2..]) {
             eprintln!("{error}");
-            std::process::exit(1);
+            1
+        } else {
+            0
+        };
+        disc_os_ffi::compute::finish_process_exit_if_npu_detached(code);
+        if code != 0 {
+            std::process::exit(code);
         }
         return;
     }
@@ -291,10 +297,6 @@ fn main() {
         let served = bridge::headless(port.map(u64::from));
         desktop_audio_loopback::shutdown();
         let recordings = per_app_audio::shutdown();
-        if let Err(e) = served.and(recordings) {
-            eprintln!("{e}");
-            std::process::exit(1)
-        }
         // The projectors that asked for their layout to be saved keep it
         // when the server stops.
         if output_projector::has_session_activity() {
@@ -302,6 +304,16 @@ fn main() {
             output_projector::close_all_native_windows_on_exit();
         }
         dvd_remote_window::close_active_window();
+        let code = if let Err(e) = served.and(recordings) {
+            eprintln!("{e}");
+            1
+        } else {
+            0
+        };
+        disc_os_ffi::compute::finish_process_exit_if_npu_detached(code);
+        if code != 0 {
+            std::process::exit(code);
+        }
         return;
     }
     if a.get(1).is_some_and(|s| s == "--providers") {
