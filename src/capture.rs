@@ -1253,7 +1253,10 @@ pub fn start_capture_with_container(
     }
     opts.container = container;
     opts.cfr = cfr;
-    opts.video_codec = crate::container_recording::RecordingVideoCodec::parse(video.codec.as_str())?;
+    opts.video_codec = crate::container_recording::RecordingVideoCodec::parse_for_container(
+        video.codec.as_str(),
+        container,
+    )?;
     opts.rate_control = video.rate_control.as_str().to_owned();
     if video.keyframe_interval_frames > 0 {
         opts.keyframe_interval_frames = video.keyframe_interval_frames;
@@ -1612,7 +1615,10 @@ pub fn start_capture_with_framing_and_container(
         }
         opts.container = container;
         opts.cfr = cfr;
-        opts.video_codec = crate::container_recording::RecordingVideoCodec::parse(video.codec.as_str())?;
+        opts.video_codec = crate::container_recording::RecordingVideoCodec::parse_for_container(
+            video.codec.as_str(),
+            container,
+        )?;
         opts.rate_control = video.rate_control.as_str().to_owned();
         if video.keyframe_interval_frames > 0 {
             opts.keyframe_interval_frames = video.keyframe_interval_frames;
