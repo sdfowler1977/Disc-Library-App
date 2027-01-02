@@ -119,7 +119,7 @@ an exact published specification or storage-field requirement:
 | `quality` (`av1`) | `0..=255` | AV1 Bitstream Specification `base_q_idx` (8-bit unsigned quantization index `0..=255`). |
 | `quality` (`vp8`) | `0..=51` | Mapped onto the 7-bit VP8 `q_index` (`0..=127`) from H.264-style QP `0..=51`. |
 | `quality` (`mjpeg`) | `0..=51` | ITU-T T.81 quantization tables scaled from QP `0..=51`. |
-| `quality` (`prores_*`, `dnxhr_*`, `dnxhd`, `ffv1`) | `0..=255` (`u8`) | Variant-based mezzanine / lossless codecs (SMPTE RDD 36, SMPTE ST 2019 VC-3, RFC 9043) define no QP quantizer; bounded only by the `u8` field. |
+| `quality` (`prores_*`, `dnxhr_*`, `dnxhd`, `vc3_hd`, `vc3_hr`, `ffv1`) | `0..=255` (`u8`) | Variant-based mezzanine / lossless codecs (SMPTE RDD 36, SMPTE ST 2019 VC-3, RFC 9043) define no QP quantizer; bounded only by the `u8` field. |
 | `bframes`, `output.bframes` | `0..=255` (`u8`) | No video codec standard in this set defines a separate B-frame count ceiling; bounded only by the unsigned 8-bit encoder field (`u8::MIN..=u8::MAX`). Validated at save time in settings and profile definitions. |
 | `audio_sample_rate_hz` (`aac`) | `>= 8000` Hz | ISO/IEC 14496-3 Table 1.18 (MPEG-4 AAC-LC Sampling Frequency Index `0x0..=0xB`, spanning 96000 Hz down to 8000 Hz). |
 | `audio_sample_rate_hz` (`ac3`) | `32000`, `44100`, or `48000` Hz | ATSC A/52 (ETSI TS 102 366) Table 4.1 (`fscod`). |

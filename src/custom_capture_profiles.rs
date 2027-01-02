@@ -1663,6 +1663,8 @@ fn video_quality_limits(codec: RecordingVideoCodec) -> (u8, u8, &'static str) {
         | RecordingVideoCodec::ProRes4444Xq
         | RecordingVideoCodec::DnxHrHq
         | RecordingVideoCodec::Dnx(_)
+        | RecordingVideoCodec::Vc3Hd
+        | RecordingVideoCodec::Vc3Hr
         | RecordingVideoCodec::Ffv1 => (
             0,
             255,
@@ -1777,6 +1779,9 @@ fn validate_audio_codec_container(audio: &ProfileAudio, container: RecordingCont
         }
         RecordingContainer::Matroska => {
             // MKV supports aac, pcm, flac, ac3, and vorbis.
+        }
+        RecordingContainer::Vc3 => {
+            // SMPTE ST 2019-1 VC-3 elementary stream carries video only without a muxed audio track.
         }
     }
     if audio.codec == "ac3" {
@@ -8067,6 +8072,8 @@ mod tests {
             RecordingVideoCodec::ProRes4444,
             RecordingVideoCodec::ProRes4444Xq,
             RecordingVideoCodec::DnxHrHq,
+            RecordingVideoCodec::Vc3Hd,
+            RecordingVideoCodec::Vc3Hr,
             RecordingVideoCodec::Ffv1,
         ] {
             let (min, max, citation) = video_quality_limits(codec);
