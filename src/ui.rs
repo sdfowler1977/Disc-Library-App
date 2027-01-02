@@ -442,7 +442,8 @@ impl App {
         let mut cfg = Config::load();
         let (tx, rx) = mpsc::channel();
         let (notice_tx, notice_rx) = mpsc::channel();
-        let studio_settings = crate::engine_cli::runtime_settings()?;
+        let mut studio_settings = crate::engine_cli::runtime_settings()?;
+        crate::engine_cli::sync_target_height_from_settings(&mut studio_settings);
         if cfg.dest.trim().is_empty() {
             if let Ok(folder) = studio_settings.get_text("disc.movie_folder") {
                 let trimmed = folder.trim();
@@ -792,6 +793,7 @@ impl App {
                 std::path::Path::new(&a.cfg.dest),
             );
         }
+        a.lib.convert_height = a.cfg.height;
         a.sync_unified_picture_settings();
         a.refresh_settings_validation();
         a.load_cap_selection();
@@ -1241,7 +1243,20 @@ impl App {
         let devices = self.studio_settings.published_compute_devices().map(<[_]>::to_vec);
         let workspace_changed = ["scene_collections.active_collection", "scene_collections.active_profile"]
             .iter().any(|key| self.studio_settings.get_text(key).ok() != refreshed.get_text(key).ok());
+        let previous_height = self.studio_settings.get_int("enc.target_height").ok();
+        let next_height = refreshed.get_int("enc.target_height").ok();
         self.studio_settings = refreshed;
+        if previous_height != next_height {
+            if let Some(height) = next_height.and_then(|v| u32::try_from(v).ok()) {
+                if self.edit.height == self.cfg.height {
+                    self.edit.height = height;
+                }
+                self.cfg.height = height;
+                if !self.lib.convert_lossless {
+                    self.lib.convert_height = height;
+                }
+            }
+        }
         self.sync_unified_picture_settings();
         self.sync_transition_selection();
         if let Some(devices) = devices {

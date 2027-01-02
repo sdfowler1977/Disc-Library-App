@@ -104,6 +104,9 @@ disc-library --delivery-presets '{"action":"export","output":"presets.json"}'
 # Query multiple metadata sources concurrently for actor/director credits
 disc-library --actor-director-tag-search '{"action":"online_search","director":"Denis Villeneuve","metadata_sources":["catalog_a","catalog_b"],"source_workers":4}'
 
+# Preview or run verified copy repair on damaged files or disc folders
+disc-library --verified-copy-repair '{"source":"damaged.m2v","copies":["copy-a.m2v","copy-b.m2v"],"output":"repaired.m2v","action":"repair"}'
+
 # Capture live HLS, DASH, RTSP, or MPEG-TS streams
 disc-library --stream-ingest https://example.invalid/live.m3u8 --out ./captures --title "Live Event"
 
@@ -147,7 +150,7 @@ Supported encodings:
 
 The ADPCM family (codes 23–26 and `0x37323632`) is mono and expands in pure Rust to 16-bit linear PCM (G.726 2/3/4/5-bit LSB-first codewords and G.722 64 kbit/s dual-band adaptive predictor with 12-tap QMF synthesis). Float64 sources retain exact 64-bit samples through writers that support them.
 
-Request fields: `source` (required), `output` (required), `track` (default `0`; single-track only), `format` (default `auto`), `bitrate_kbps` (default `0`), `workers` (default `0` for automatic multicore chunked decoding; ADPCM decodes sequentially on one core), `resource_mode` (`auto`, `standard`, `performance`, or `yolo`), and `overwrite` (default `false`). Standing preferences can be set via `au_import.*` settings (e.g., `--settings-set au_import.workers=4`); explicit request fields override saved defaults. Malformed, truncated, misaligned, or unsupported inputs return scoped errors, self-replacement (`output` equal to `source`) is refused, and symlinked output ancestors are rejected before decoding starts.
+Request fields: `source` (required), `output` (required), `track` (default `0`; single-track only), `format` (default `auto`), `bitrate_kbps` (default `0`), `workers` (default `0` for automatic multicore chunked decoding; ADPCM decodes sequentially on one core), `resource_mode` (`auto`, `standard`, `performance`, or `yolo`), and `overwrite` (default `false`). The import report records `decode_workers_used` for the measured AU decode stage (`1` for sequential ADPCM regardless of payload size) and `workers_used` for peak worker participation across the full import job (decode plus output encoding). Standing preferences can be set via `au_import.*` settings (e.g., `--settings-set au_import.workers=4`); explicit request fields override saved defaults. Malformed, truncated, misaligned, or unsupported inputs return scoped errors, self-replacement (`output` equal to `source`) is refused, and symlinked output ancestors are rejected before decoding starts.
 
 ### Delivery Presets
 
@@ -161,7 +164,45 @@ Supported actions are `list`, `catalog`, `plan`, `add`, `replace`, `remove`, `im
 
 In **Operations → Actor & director tag search**, choose **Online search** or enable `online` on **Search** to query multiple configured metadata sources in parallel. Pass `metadata_sources` as a JSON array or a comma-, semicolon-, pipe-, or newline-separated list of source names or explicit URLs. Set `source_workers` to `0` for automatic multicore worker selection, or pass any positive count to run that many worker threads across the requested sources (`--settings-set library.credits.source_workers=4`).
 
-The served `actor_director_tag_search` RPC/MCP operation accepts the same `metadata_sources` and `source_workers` fields and supports cancellation while streaming responses. Worker count resolution follows explicit `source_workers`, then explicit `workers`, then `library.credits.source_workers`, then automatic multicore sizing. Results are assembled in deterministic source and record order, per-source failures are isolated in `source_errors` with `online_status` set to `"partial"` when any source succeeds, and in-flight metadata memory is accounted against the shared resident memory budget. Local library files remain untouched unless credits are explicitly applied.
+The served `actor_director_tag_search` RPC/MCP operation accepts the same `metadata_sources` and `source_workers` fields and supports cancellation while streaming responses. Worker count resolution follows explicit `source_workers`, then explicit `workers`, then `library.credits.source_workers`, then automatic multicore sizing. Results are assembled in deterministic source and record order, per-source failures (including worker-thread panics) are isolated in `source_errors` with `online_status` set to `"partial"` when any source succeeds, `online_search` reports that all metadata sources failed together with each source's error when every targeted source fails, and in-flight metadata memory is accounted against the shared resident memory budget. Local library files remain untouched unless credits are explicitly applied.
+
+### NFO Sidecar XML Validation
+
+When `include_nfo` is enabled in `library_search` or `actor_director_tag_search` (across the desktop UI, CLI, and JSON-RPC/MCP), sibling `<stem>.nfo` and single-movie folder `movie.nfo` credit sidecars are streamed and strictly validated against W3C XML 1.0 (Fifth Edition). In accordance with XML 1.0 Section 4.1 (`[66] CharRef`), hexadecimal numeric character references require a lowercase `x` prefix, so uppercase `&#X...;` references are rejected (for example, `&#x41;` is valid and `&#X41;` is invalid; hexadecimal digits `0-9`, `a-f`, and `A-F` after `&#x` remain accepted). Any malformed NFO sidecar is reported as a scoped entry in `nfo_errors`—including the complete offending character reference and reason—without blocking valid sibling NFO files or other library results.
+
+### Audio Stem Separation and Voice Isolation
+
+In **Operations → Audio Stem Separation**, split mixed audio into complementary stems or run the streaming live voice-isolate filter (`--audio-stem-separation` on CLI, `audio_stem_separation` over JSON-RPC/MCP) without external models or third-party runtime tools.
+
+- **Four-stem mode (`stem_mode: "four_stem"`, default)**: separates `vocals`, `music`, `drums`, and `residual` with complementary masks summing to one at every time-frequency bin.
+- **Five-stem mode (`stem_mode: "five_stem"`)**: separates `vocals`, `instrumental` (exact vocal complement), `drums`, `bass` (configurable `bass_band_low_hz` / `bass_band_high_hz`), and `other`.
+- **Repetition-based background separation (`repetition_separation: true`)**: autocorrelation of the spectrogram magnitude envelope (`repetition_max_lag`, `repetition_weight`) identifies periodic background beds and drum loops and reports the detected period and mean similarity.
+- **Live voice isolation (`action: "voice_isolate"`)**: block-streaming STFT filter with padded overlap-add synthesis and bounded memory leases.
+- **Truthful receipts and informational reconstruction**: `analyze`, `separate`, and `voice_isolate` report written-file `peak`, `rms`, `unclipped_peak`, `clipped`, and `clipped_samples`. `analyze` and `separate` also report whole-signal informational `reconstruction` cover metrics (`max_abs_error`, `relative_rms_error`, `within_tolerance`) without blocking output.
+
+```sh
+disc-library --audio-stem-separation '{"action":"analyze","input":"mix.wav","stem_mode":"five_stem","repetition_separation":true}'
+disc-library --audio-stem-separation '{"action":"separate","input":"mix.wav","output_dir":"stems","stem_mode":"five_stem","repetition_separation":true}'
+disc-library --audio-stem-separation '{"action":"voice_isolate","input":"mix.wav","output_dir":"vocals"}'
+disc-library --settings-set audio_stem_separation.stem_mode=five_stem
+```
+
+### Copy Repair
+
+Open **Operations → Copy repair** (or **Verified copy repair**), or run `--copy-repair` / `--verified-copy-repair` on the command line (and `copy_repair` / `verified_copy_repair` over JSON-RPC/MCP) to recover damaged media files or disc folders from user-selected candidate copies. Both routes share the same verification engine (`src/copy_repair.rs`) and never overwrite a differing region without explicit proof:
+
+- **`source_digest`**: Whole-file SHA-256 verification against `expected_sha256` or `<source>.sha256` (**NIST FIPS 180-4** §1, §6.2). If the source already matches its expected digest, every comparison block is reported `intact` and no candidate may overwrite it; a candidate's own `.sha256` sidecar is never trusted.
+- **`consensus`**: Strict multi-copy majority voting requiring at least two distinct physical candidate files (deduplicated by OS file identity so hard links, symlinks, and path aliases cannot double-vote) that agree on a replacement block digest and strictly outvote both the source and every competing value with no ties.
+- **`media_decode`**: For MPEG-2 streams (`.mpg`, `.mpeg`, `.m2v`, `.m2p`, `.mpv`, `.vob`, `.evo`), per-region verification through the built-in **ISO/IEC 13818-2** resilient decoder; an already cleanly playable source is left untouched, and single-copy replacements are accepted only when they strictly improve measured decode integrity with zero regressions.
+
+Block-size and execution parameters (`copy_repair.*` settings or request fields):
+
+- **`block_size`**: Comparison block size in bytes — defaults to `2048` bytes (the optical disc logical sector size defined by **ECMA-119 (5th ed.) / ISO/IEC 9660:2023 §7.1.2**), minimum `1` byte (smallest positive integer partition size), with no upper cap.
+- **`min_match_percent`**: `51`–`100`% (default `51`%, smallest whole percentage strictly greater than `50%`).
+- **`workers`**: `0` for automatic multicore sizing by `resource_mode` (`standard`: `(cores / 2).max(2).min(cores)`, `performance`: `cores.saturating_sub(1).max(1)`, `yolo`: `cores`), or any explicit count `>= 1` honoured verbatim without an upper cap.
+- Streaming I/O follows the active `resource_mode` budget (`auto`, `standard`, `performance`, or `yolo`), and `.sha256` sidecar files stream through Rust's standard `std::io::BufReader` with UTF-8 validation through EOF. When `action` is `repair` and zero repairable regions can be verified, the operation fails truthfully without creating or modifying the output.
+
+In the Operations panel, both `copy_repair` and `verified_copy_repair` render paginated reports showing the headline summary (`repaired`, `intact`, `unrecoverable` of `total`, bytes recovered, and repaired file count for folders), source and output paths, a `Settings:` line reporting `comparison block <N> B`, minimum match percentage, worker count, and resource mode, warnings/notes and media verification metrics, candidate copy stats, and per-region proof details.
 
 ### Headless Server & Automation (MCP / ACP / A2A)
 

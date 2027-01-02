@@ -9,7 +9,11 @@
 //! writes the result to any existing output format. Per-sample decoding is
 //! spread across the host CPU cores by default (`workers: 0` uses every core);
 //! an ADPCM payload is the one exception, decoding as a single sequential
-//! range because its predictor state carries across every codeword. The
+//! range because its predictor state carries across every codeword. The report
+//! records both `decode_workers_used` (the measured thread count of the AU
+//! decode stage: `1` for ADPCM regardless of payload size) and `workers_used`
+//! (peak thread participation across the full import job, including both decode
+//! and output encoding/writing). The
 //! conversion schedule bounds concurrency and I/O. Malformed, truncated or
 //! non-AU input is reported as a scoped error rather than guessed at. The
 //! source and an existing output are never overwritten unless `overwrite` is
@@ -187,27 +191,29 @@ fn validate_destination(source: &Path, output: &Path, replace: bool) -> R<()> {
     Ok(())
 }
 
-/// Decode the AU payload across the schedule's worker pool. Each worker
-/// decodes one frame-aligned byte range; concatenating the ranges in order
-/// reproduces a whole-file decode bit-for-bit. An ADPCM payload is decoded as
-/// one sequential range: its predictor state carries across every codeword, so
-/// splitting the payload across workers would change the result.
+/// Decode the AU payload across the schedule's worker pool, returning both
+/// the normalized samples and the measured number of OS threads that executed
+/// the decode stage. Each worker decodes one frame-aligned byte range;
+/// concatenating the ranges in order reproduces a whole-file decode
+/// bit-for-bit. An ADPCM payload is decoded as one sequential range (always
+/// reporting 1 decode worker): its predictor state carries across every
+/// codeword, so splitting the payload across workers would change the result.
 fn decode_parallel(
     bytes: &[u8],
     header: &au::AuHeader,
     workers: usize,
     schedule: &ConversionSchedule,
-) -> R<Vec<f32>> {
+) -> R<(Vec<f32>, usize)> {
     let total = header.data_size as usize;
     if total == 0 {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), 0));
     }
     let ranges: Vec<(usize, usize)> = if header.adpcm.is_some() {
         vec![(0, total)]
     } else {
         let frame_bytes = header.bytes_per_sample.saturating_mul(header.channels);
         if frame_bytes == 0 {
-            return Ok(Vec::new());
+            return Ok((Vec::new(), 0));
         }
         let total_frames = total / frame_bytes;
         let chunks = workers.max(1).min(total_frames);
@@ -222,12 +228,13 @@ fn decode_parallel(
         ranges
     };
     let mut samples = Vec::with_capacity(header.frames().saturating_mul(header.channels));
-    for part in schedule.ordered(ranges.len(), |index| {
+    let (parts, decode_workers_used) = schedule.ordered_measured(ranges.len(), |index| {
         au::decode_range(bytes, header, ranges[index].0, ranges[index].1)
-    }) {
+    });
+    for part in parts {
         samples.extend(part?);
     }
-    Ok(samples)
+    Ok((samples, decode_workers_used))
 }
 
 /// Import one Sun/NeXT AU file into an existing output format.
@@ -293,8 +300,8 @@ pub fn operation(x: &Value) -> R<Value> {
     let frames = header.frames();
     let duration_seconds = frames as f64 / f64::from(header.sample_rate.max(1));
 
-    let (receipt, out_bytes) = schedule.run(|| {
-        let samples = decode_parallel(&bytes, &header, workers, &schedule)?;
+    let (receipt, out_bytes, decode_workers_used) = schedule.run(|| {
+        let (samples, decode_workers_used) = decode_parallel(&bytes, &header, workers, &schedule)?;
         if samples.iter().any(|sample| !sample.is_finite()) {
             return Err("AU contains a nonfinite audio sample".to_owned());
         }
@@ -322,7 +329,7 @@ pub fn operation(x: &Value) -> R<Value> {
             request.controls.bitrate_kbps,
         )?;
         let out_bytes = fs::metadata(&request.output).map_err(|e| e.to_string())?.len();
-        Ok((receipt, out_bytes))
+        Ok((receipt, out_bytes, decode_workers_used))
     })?;
 
     Ok(json!({
@@ -341,7 +348,10 @@ pub fn operation(x: &Value) -> R<Value> {
         "float": float,
         "annotation": header.annotation,
         "workers": workers,
+        // Peak workers observed across the full job (decode + output write/encode).
         "workers_used": schedule.observed_workers(),
+        // Measured workers used specifically by the AU decode stage (1 for ADPCM).
+        "decode_workers_used": decode_workers_used,
         "resource_mode": config.mode.key(),
     }))
 }
