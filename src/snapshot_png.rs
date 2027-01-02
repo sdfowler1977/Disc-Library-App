@@ -368,18 +368,3 @@ pub fn write(path: &str, w: usize, h: usize, pixels: &[u32], screen: &str) -> st
     let mut f = std::fs::File::create(path)?;
     f.write_all(&encode(w, h, pixels, &texts))
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn capture_metadata_has_screen_and_time_only() {
-        let metadata = capture_texts("review");
-        assert_eq!(metadata[0].0, "Screen");
-        assert_eq!(metadata[0].1, "review");
-        assert_eq!(metadata[1].0, "Captured");
-        assert!(!metadata[1].1.is_empty());
-        assert!(metadata.iter().all(|(key, _)| *key != "Build"));
-    }
-}

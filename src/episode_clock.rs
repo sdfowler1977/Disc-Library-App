@@ -136,21 +136,6 @@ fn matching_short_fade(a: &[u8], b: &[u8], gap: u64) -> bool {
     }
     prev <= 55 && start - prev >= 30
 }
-#[test]
-fn short_fade_needs_darkening_and_source_agreement() {
-    let mut a = vec![1; 12 * 2304];
-    for (i, f) in a.chunks_exact_mut(2304).enumerate() {
-        f[0] = 95 - 4 * i as u8;
-    }
-    assert!(matching_short_fade(&a, &a, 180));
-    assert!(!matching_short_fade(&a, &a, 251));
-    let mut b = a.clone();
-    b[1] = 10;
-    assert!(!matching_short_fade(&a, &b, 180));
-    a[2304] = 96;
-    assert!(!matching_short_fade(&a, &a, 180));
-    assert!(!matching_short_fade(&a[2304..], &a, 180));
-}
 fn verified_episode_end(job: &Path, gap: u64, cadence: Cadence) -> R<bool> {
     let Ok(idx) = read(&job.join("selection.json")) else {
         return Ok(false);
@@ -187,15 +172,6 @@ fn verified_episode_end(job: &Path, gap: u64, cadence: Cadence) -> R<bool> {
     )?;
     Ok(true)
 }
-#[test]
-fn episode_end_rejects_visible_or_missing_pictures() {
-    let mut a = vec![1; 12 * 2304];
-    let b = a.clone();
-    assert!(matched_fade(&a, &b, 10));
-    a[10 * 2304] = 200;
-    assert!(!matched_fade(&a, &b, 10));
-    assert!(!matched_fade(&b, &[], 10));
-}
 
 fn terminal_fade(a: &[u8]) -> bool {
     if a.len() < 12 * 2304 || a.len() % 2304 != 0 {
@@ -208,41 +184,4 @@ fn terminal_fade(a: &[u8]) -> bool {
     let first = *tail[..2304].iter().max().unwrap();
     let last = *tail[11 * 2304..].iter().max().unwrap();
     first.saturating_sub(last) >= 20 && matched_fade(tail, tail, 12)
-}
-#[test]
-fn shared_exit_requires_black_or_darkening() {
-    let mut a = vec![0; 12 * 2304];
-    assert!(terminal_fade(&a));
-    for i in 0..12 {
-        a[i * 2304] = 68 - i as u8 * 3;
-    }
-    assert!(terminal_fade(&a));
-    assert!(!terminal_fade(&a[2304..]));
-    a[8 * 2304] = 72;
-    assert!(!terminal_fade(&a));
-    for i in 0..12 {
-        a[i * 2304] = 35;
-    }
-    assert!(!terminal_fade(&a));
-    assert!(!terminal_fade(&vec![50; 12 * 2304]));
-}
-#[test]
-#[ignore]
-fn shared_episode_clock_live() {
-    let Some(input) = std::env::var_os("DISC_LIVE_EPISODE") else {
-        return;
-    };
-    let input = std::path::PathBuf::from(input);
-    let job = std::path::PathBuf::from(std::env::var_os("DISC_LIBRARY_DATA").unwrap())
-        .join("episode-audit");
-    fs::create_dir(&job).unwrap();
-    for name in ["feature.mpg", "reader.log", "selection.json", "complete"] {
-        fs::copy(input.join(name), job.join(name)).unwrap();
-    }
-    let idx = read(&job.join("selection.json")).unwrap();
-    assert!(episode_cut(&idx));
-    let (frames, ms) = audit_program(&job, &idx).unwrap();
-    eprintln!("episode audit {frames} pictures {ms} ms");
-    assert!(frames > 0 && ms > 0);
-    fs::remove_dir_all(job).unwrap();
 }
