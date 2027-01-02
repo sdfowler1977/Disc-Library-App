@@ -13905,7 +13905,10 @@ impl App for Desktop {
             "settings.set" => {
                 let key = x.get("key").and_then(V::as_str);
                 let changing_encode_device = key == Some("enc.device");
-                if changing_encode_device && self.jobs.lock().unwrap().iter().any(Job::active) {
+                let changing_target_height = key == Some("enc.target_height");
+                if (changing_encode_device || changing_target_height)
+                    && self.jobs.lock().unwrap().iter().any(Job::active)
+                {
                     return Err("Settings unlock when all jobs finish or stop.".into());
                 }
                 let changing_camera = key.is_some_and(|k| k.starts_with("output.virtual_camera_"));
@@ -13951,6 +13954,19 @@ impl App for Desktop {
                         let mut guard = self.cfg.lock().unwrap();
                         if let Some(cfg) = guard.as_mut() {
                             cfg.device = device.to_owned();
+                            *self.changed.lock().unwrap() = Some(cfg.clone());
+                        }
+                    }
+                }
+                if changing_target_height {
+                    if let Some(height) = result
+                        .get("value")
+                        .and_then(V::as_u64)
+                        .and_then(|v| u32::try_from(v).ok())
+                    {
+                        let mut guard = self.cfg.lock().unwrap();
+                        if let Some(cfg) = guard.as_mut() {
+                            cfg.height = height;
                             *self.changed.lock().unwrap() = Some(cfg.clone());
                         }
                     }
@@ -14073,9 +14089,11 @@ impl App for Desktop {
                 )
             }
             "get_configuration" => {
+                let disk = Config::load();
                 if home().join("settings").is_file() {
-                    c.device = Config::load().device;
+                    c.device = disk.device;
                 }
+                c.height = disk.height;
                 let mut v = settings(&c);
                 v["devices"] = V::Array(crate::accelerator::devices());
                 v["settings_locked"] = json!(self.jobs.lock().unwrap().iter().any(Job::active));
@@ -14097,8 +14115,22 @@ impl App for Desktop {
                 let mut guard = self.cfg.lock().unwrap();
                 let mut c = guard.clone().ok_or("No settings")?;
                 c.extra = Config::load().extra;
+                let previous_height = c.height;
                 change(&mut c, x)?;
                 crate::queue::save(&home().join("settings"), &c.data())?;
+                if !x["height"].is_null() || c.height != previous_height {
+                    if let Ok(mut reg) = crate::engine_cli::runtime_settings() {
+                        if reg
+                            .set_user(
+                                "enc.target_height",
+                                crate::settings_registry::SettingValue::Int(i128::from(c.height)),
+                            )
+                            .is_ok()
+                        {
+                            let _ = crate::engine_cli::save_runtime_settings(&reg);
+                        }
+                    }
+                }
                 *guard = Some(c.clone());
                 *self.changed.lock().unwrap() = Some(c.clone());
                 let mut v = settings(&c);
@@ -14122,6 +14154,8 @@ impl App for Desktop {
                 let mut reg = crate::engine_cli::runtime_settings()?;
                 if key == "enc.device" {
                     crate::engine_cli::sync_encode_device_from_settings(&mut reg);
+                } else if key == "enc.target_height" {
+                    crate::engine_cli::sync_target_height_from_settings(&mut reg);
                 } else if crate::engine_cli::is_daemon_endpoint_setting(key) {
                     crate::engine_cli::sync_daemon_endpoints_from_settings(&mut reg);
                 } else if matches!(
@@ -14208,7 +14242,10 @@ impl App for Desktop {
                     }));
                 }
                 let changing_encode_device = key == "enc.device";
-                if changing_encode_device && self.jobs.lock().unwrap().iter().any(Job::active) {
+                let changing_target_height = key == "enc.target_height";
+                if (changing_encode_device || changing_target_height)
+                    && self.jobs.lock().unwrap().iter().any(Job::active)
+                {
                     return Err("Settings unlock when all jobs finish or stop.".into());
                 }
                 let changing_camera = key.starts_with("output.virtual_camera_");
@@ -14422,7 +14459,14 @@ impl App for Desktop {
                 let encode_device = changing_encode_device
                     .then(|| applied.as_text())
                     .flatten();
-                crate::engine_cli::save_runtime_settings_and_encode_device(&reg, encode_device)?;
+                let target_height = changing_target_height
+                    .then(|| applied.as_int().and_then(|v| u32::try_from(v).ok()))
+                    .flatten();
+                crate::engine_cli::save_runtime_settings_with_sync(
+                    &reg,
+                    encode_device,
+                    target_height,
+                )?;
                 if key == "streaming_outputs" {
                     if let Some(raw) = applied.as_text() {
                         crate::engine_cli::prune_streaming_outputs_secrets_for_text(raw)?;
@@ -14436,6 +14480,13 @@ impl App for Desktop {
                     let mut guard = self.cfg.lock().unwrap();
                     if let Some(cfg) = guard.as_mut() {
                         cfg.device = device.to_owned();
+                        *self.changed.lock().unwrap() = Some(cfg.clone());
+                    }
+                }
+                if let Some(height) = target_height {
+                    let mut guard = self.cfg.lock().unwrap();
+                    if let Some(cfg) = guard.as_mut() {
+                        cfg.height = height;
                         *self.changed.lock().unwrap() = Some(cfg.clone());
                     }
                 }
