@@ -267,10 +267,6 @@ impl App {
             .capture_snapshot()
             .filter(|cap| cap.is_engine && cap.finished)
         {
-            #[cfg(test)]
-            if let Some(hook) = self.test_before_guided_reconcile_stop.take() {
-                hook();
-            }
             if self.reconcile_finished_capture(cap.id, true) {
                 return true;
             }

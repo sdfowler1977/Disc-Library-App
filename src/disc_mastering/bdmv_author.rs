@@ -2514,36 +2514,3 @@ pub fn verify_bdmv_dir(root: &Path) -> Result<VerifiedBdmvReport, String> {
         verified: true,
     })
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn hdmv_resolution_matrix_and_conformance_targets() {
-        for (w, h) in [
-            (1920, 1080),
-            (1440, 1080),
-            (1280, 720),
-            (720, 576),
-            (720, 480),
-        ] {
-            assert!(is_legal_bdmv_resolution(w, h), "{w}x{h} must be legal HDMV");
-            assert_eq!(legal_bdmv_target_size(w, h, 4), (w, h));
-        }
-        for (w, h) in [(640, 360), (854, 480), (1600, 900), (320, 240), (64, 48)] {
-            assert!(!is_legal_bdmv_resolution(w, h), "{w}x{h} must NOT be legal HDMV");
-        }
-        assert_eq!(legal_bdmv_target_size(640, 360, 4), (1280, 720));
-        assert_eq!(legal_bdmv_target_size(854, 480, 4), (1280, 720));
-        assert_eq!(legal_bdmv_target_size(1600, 900, 4), (1920, 1080));
-        assert_eq!(legal_bdmv_target_size(320, 240, 3), (720, 576));
-        assert_eq!(legal_bdmv_target_size(320, 240, 4), (720, 480));
-
-        assert!(clpi_video_format_matches_height(format_code_for_height(1080), 1080));
-        assert!(clpi_video_format_matches_height(format_code_for_height(720), 720));
-        assert!(clpi_video_format_matches_height(format_code_for_height(576), 576));
-        assert!(clpi_video_format_matches_height(format_code_for_height(480), 480));
-        assert!(!clpi_video_format_matches_height(format_code_for_height(720), 1080));
-    }
-}

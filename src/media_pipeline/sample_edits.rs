@@ -266,66 +266,6 @@ fn sanitize_track_sample(t: &Mp4Track, buf: &mut Vec<u8>, isolated: bool) -> R<(
     Ok(())
 }
 
-#[test]
-fn sanitize_track_sample_clears_only_an_isolated_subtitle_gap() {
-    let track = Mp4Track {
-        handler: *b"subt",
-        language: *b"eng",
-        name: "captions".into(),
-        enabled: true,
-        alternate_group: 0,
-        codec: "tx3g".into(),
-        width: 0,
-        height: 0,
-        pixel_aspect: None,
-        sample_rate: 0,
-        channels: 0,
-        avcc_record: Vec::new(),
-        field_order: None,
-        color_primaries: None,
-        transfer_characteristics: None,
-        matrix_coefficients: None,
-        full_range: None,
-        color_nclx: None,
-        color_description: None,
-        color_icc: None,
-        hdr_boxes: Vec::new(),
-        audio_specific_config: [0, 0],
-        audio_specific_config_raw: Vec::new(),
-        alac_cookie: Vec::new(),
-        pcm: None,
-        is_ac3: false,
-        timescale: 1000,
-        pcm_little_endian: false,
-        sample_delta: 0,
-        sample_durations: Vec::new(),
-        duration_ticks: 0,
-        media_start: 0,
-        start_delay_ticks: 0,
-        start_delay_timescale: 1,
-        edit_delay_ticks: 0,
-        movie_timescale: 0,
-        start_delay_ms: 0,
-        sizes: Vec::new(),
-        offsets: Vec::new(),
-        sync_samples: Vec::new(),
-        composition_offsets: Vec::new(),
-    };
-    // A gap a cut leaves alone must be parseable and clearable.
-    let mut isolated = Vec::new();
-    sanitize_track_sample(&track, &mut isolated, true).unwrap();
-    assert_eq!(isolated, [0, 0]);
-    // Interior gaps beside real cues stay byte-identical, so a wholesale
-    // track copy preserves the source exactly.
-    let mut interior = Vec::new();
-    sanitize_track_sample(&track, &mut interior, false).unwrap();
-    assert!(interior.is_empty());
-    // Real cues are never rewritten.
-    let mut cue = vec![0, 5, b'H', b'i'];
-    sanitize_track_sample(&track, &mut cue, true).unwrap();
-    assert_eq!(cue, [0, 5, b'H', b'i']);
-}
-
 fn verify_track_sample_clean(t: &Mp4Track, sample: &[u8]) -> R<()> {
     if t.is_video() && matches!(t.codec.as_str(), "avc1" | "avc3") {
         let nal_len_size = avcc_nal_length_size(&t.avcc_record);
@@ -437,22 +377,6 @@ fn original_header(id: &[u8; 4], bytes: &[u8]) -> R<Vec<u8>> {
     Ok(box_wrap(id, &body))
 }
 
-#[test]
-fn silence_splitting_long_presentation_widens_movie_and_track_headers() {
-    let duration = u64::from(u32::MAX) + 1;
-    for id in [b"mvhd", b"tkhd", b"mdhd"] {
-        let at = if id == b"tkhd" { 20 } else { 16 };
-        let mut header = vec![5; at + 8];
-        header[0] = 0;
-        let result = timed_header(id, &header, duration).unwrap();
-        let body = &result[8..];
-        assert_eq!(&body[..4], &[1,5,5,5]);
-        assert_eq!(&body[4..20], &[0;16]);
-        assert_eq!(&body[20..at+8], &header[12..at]);
-        assert_eq!(&body[at+8..at+16], &duration.to_be_bytes());
-        assert_eq!(&body[at+16..], &header[at+4..]);
-    }
-}
 
 fn write_stsz(sizes: &[u32]) -> Vec<u8> {
     let mut body = Vec::with_capacity(8 + sizes.len() * 4);

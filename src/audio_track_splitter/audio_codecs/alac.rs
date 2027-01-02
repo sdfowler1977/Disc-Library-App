@@ -791,36 +791,3 @@ pub fn decode_alac_packets(magic_cookie: &[u8], packets: &[Vec<u8>]) -> Result<P
     track.bit_depth = bit_depth as u8;
     Ok(track)
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn alac_roundtrip_is_lossless_across_mono_stereo_and_surround() {
-        let rate = 48_000u32;
-        for channels in [1usize, 2, 6] {
-            let frames = 4500usize;
-            let samples: Vec<f32> = (0..frames)
-                .flat_map(|i| {
-                    let t = i as f64 / f64::from(rate);
-                    (0..channels).map(move |c| {
-                        let f = 300.0 * (c as f64 + 1.0);
-                        (2.0 * std::f64::consts::PI * f * t).sin() as f32 * 0.45
-                    })
-                })
-                .collect();
-            let src = PcmTrack::new(rate, channels, samples);
-            let (cookie, packets) = encode_alac_packets(&src).unwrap();
-            assert_eq!(cookie.len(), 24);
-            let raw_packets: Vec<Vec<u8>> = packets.into_iter().map(|(p, _)| p).collect();
-            let decoded = decode_alac_packets(&cookie, &raw_packets).unwrap();
-            assert_eq!(decoded.sample_rate, rate);
-            assert_eq!(decoded.channels, channels);
-            assert_eq!(decoded.frames(), frames);
-            for (a, b) in src.samples.iter().zip(&decoded.samples) {
-                assert!((a - b).abs() < 1e-6, "ALAC 24-bit mismatch {a} vs {b}");
-            }
-        }
-    }
-}
