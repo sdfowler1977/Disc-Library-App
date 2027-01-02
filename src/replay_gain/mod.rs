@@ -14,6 +14,45 @@ const KEYS: [&str; 4] = [
     "REPLAYGAIN_ALBUM_PEAK",
 ];
 
+/// The album identity a tagging pass carries beside the gain tags.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Album {
+    pub title: Option<String>,
+    pub artist: Option<String>,
+}
+
+impl Album {
+    /// The value of one slot, when the request names it.
+    pub fn slot(&self, slot: Slot) -> Option<&str> {
+        match slot {
+            Slot::Title => self.title.as_deref(),
+            Slot::Artist => self.artist.as_deref(),
+        }
+    }
+}
+
+/// The two album slots a container can carry.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Slot {
+    Title,
+    Artist,
+}
+
+impl Slot {
+    /// The container-native names each slot answers to. Vorbis comments and
+    /// APEv2 items, ID3 text frames and MP4 items all spell them differently.
+    fn matches(self, name: &str) -> bool {
+        let name = name.trim().to_ascii_lowercase();
+        match self {
+            Self::Title => matches!(name.as_str(), "album" | "talb" | "\u{a9}alb"),
+            Self::Artist => matches!(
+                name.as_str(),
+                "albumartist" | "album artist" | "album_artist" | "tpe2" | "aart"
+            ),
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Tags {
     pub track_gain_db: Option<f64>,
@@ -81,6 +120,7 @@ impl Format {
 pub struct Edit {
     pub format: Format,
     pub saved: Tags,
+    pub saved_album: Album,
     pub bytes: Vec<u8>,
 }
 
@@ -88,13 +128,17 @@ struct Fields {
     saved: Tags,
     // None only inspects. Some(empty) strips the four fields.
     replacement: Option<Tags>,
+    // The album identity to write. A slot the request leaves unset keeps the
+    // tag the file already carries.
+    album: Option<Album>,
+    saved_album: Album,
 }
 
 impl Fields {
     /// Identify by exact field name, never by searching an opaque payload.
     fn consume(&mut self, name: &str, value: &str) -> R<bool> {
         let Some(index) = KEYS.iter().position(|key| key.eq_ignore_ascii_case(name)) else {
-            return Ok(false);
+            return self.consume_album(name, value);
         };
         if self.replacement.is_some() {
             // Retagging and removal also repair malformed or duplicate values.
@@ -124,6 +168,49 @@ impl Fields {
         Ok(true)
     }
 
+    /// The album identity travels under the name each container gives it.
+    fn consume_album(&mut self, name: &str, value: &str) -> R<bool> {
+        let Some(slot) = [Slot::Title, Slot::Artist]
+            .into_iter()
+            .find(|slot| slot.matches(name))
+        else {
+            return Ok(false);
+        };
+        if self.replaces(slot) {
+            // A write replaces the identity the request names.
+            return Ok(true);
+        }
+        let value = value.trim_matches('\0').trim();
+        if value.is_empty() {
+            return Ok(false);
+        }
+        let saved = match slot {
+            Slot::Title => &mut self.saved_album.title,
+            Slot::Artist => &mut self.saved_album.artist,
+        };
+        if saved.is_none() {
+            *saved = Some(value.to_owned());
+        }
+        Ok(false)
+    }
+
+    /// True when the pass writes the named album slot.
+    fn replaces(&self, slot: Slot) -> bool {
+        self.replacement.is_some() && self.album_value(slot).is_some()
+    }
+
+    /// The album identity the request names, slot by slot.
+    fn album_value(&self, slot: Slot) -> Option<&str> {
+        self.album.as_ref().and_then(|album| album.slot(slot))
+    }
+
+    /// True when the pass writes an album field the file may not carry yet.
+    fn writes_album(&self) -> bool {
+        [Slot::Title, Slot::Artist]
+            .into_iter()
+            .any(|slot| self.album_value(slot).is_some())
+    }
+
     fn additions(&self) -> impl Iterator<Item = (&'static str, String)> {
         self.replacement.unwrap_or_default().entries()
     }
@@ -131,7 +218,9 @@ impl Fields {
 
 /// Inspect with `None`, replace the four standard fields with `Some(tags)`,
 /// or remove them with `Some(Tags::default())`. Unrelated fields are opaque.
-pub fn edit(data: &[u8], replacement: Option<Tags>) -> R<Edit> {
+/// An album identity is written beside the gain tags when the pass names one;
+/// a slot it leaves unset keeps the tag the file already carries.
+pub fn edit(data: &[u8], replacement: Option<Tags>, album: Option<&Album>) -> R<Edit> {
     if let Some(t) = replacement {
         if [t.track_gain_db, t.album_gain_db]
             .into_iter()
@@ -145,9 +234,25 @@ pub fn edit(data: &[u8], replacement: Option<Tags>) -> R<Edit> {
             return Err("Invalid ReplayGain fields".into());
         }
     }
+    if let Some(album) = album {
+        for (field, value) in [
+            ("album title", album.title.as_deref()),
+            ("album artist", album.artist.as_deref()),
+        ] {
+            let Some(value) = value else { continue };
+            if value.trim().is_empty() {
+                return Err(format!("Empty {field}"));
+            }
+            if value.chars().any(|c| c.is_control()) {
+                return Err(format!("Invalid {field}"));
+            }
+        }
+    }
     let mut fields = Fields {
         saved: Tags::default(),
         replacement,
+        album: album.cloned(),
+        saved_album: Album::default(),
     };
     let (format, bytes) = if data.starts_with(b"fLaC") {
         (Format::Flac, flac(data, &mut fields)?)
@@ -166,6 +271,7 @@ pub fn edit(data: &[u8], replacement: Option<Tags>) -> R<Edit> {
         format,
         bytes,
         saved: fields.saved,
+        saved_album: fields.saved_album,
     })
 }
 
@@ -316,6 +422,15 @@ fn comments(mut input: &[u8], fields: &mut Fields) -> R<Vec<u8>> {
         out.extend_from_slice(field.as_bytes());
         count += 1;
     }
+    for (slot, key) in [(Slot::Title, "ALBUM"), (Slot::Artist, "ALBUMARTIST")] {
+        let Some(value) = fields.album_value(slot) else {
+            continue;
+        };
+        let field = format!("{key}={value}");
+        out.extend_from_slice(&length(field.len())?.to_le_bytes());
+        out.extend_from_slice(field.as_bytes());
+        count += 1;
+    }
     out[pos..pos + 4].copy_from_slice(&length(count)?.to_le_bytes());
     out.extend_from_slice(input);
     Ok(out)
@@ -359,7 +474,7 @@ fn flac(data: &[u8], fields: &mut Fields) -> R<Vec<u8>> {
             out.extend_from_slice(body);
         }
         if last {
-            if !found && fields.additions().next().is_some() {
+            if !found && (fields.additions().next().is_some() || fields.writes_album()) {
                 out[offset] &= 0x7f;
                 comment_block(&mut out, true, &comments(&[0; 8], fields)?)?;
             }

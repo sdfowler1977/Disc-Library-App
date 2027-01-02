@@ -1,4 +1,4 @@
-use super::{length, take, Fields, Format, R};
+use super::{length, take, Fields, Format, R, Slot};
 
 fn sync_size(bytes: &[u8]) -> R<usize> {
     bytes.iter().try_fold(0, |n, &b| {
@@ -20,9 +20,11 @@ fn size(n: usize, sync: bool) -> R<[u8; 4]> {
     Ok([21, 14, 7, 0].map(|shift| ((n >> shift) & 127) as u8))
 }
 
-fn gain_frame(data: &[u8], fields: &mut Fields) -> R<bool> {
+/// Decode one ID3 text frame payload into its text. The encoding byte names
+/// the text encoding; `None` marks an encoding this reader refuses.
+fn decode_text(data: &[u8]) -> R<Option<String>> {
     let (&encoding, text) = data.split_first().ok_or("Empty ID3 text frame")?;
-    let decoded = match encoding {
+    Ok(Some(match encoding {
         0 | 3 => String::from_utf8_lossy(text).into_owned(),
         1 | 2 => {
             let little = text.starts_with(&[0xff, 0xfe]);
@@ -37,8 +39,29 @@ fn gain_frame(data: &[u8], fields: &mut Fields) -> R<bool> {
                 .map(|c| c.unwrap_or(char::REPLACEMENT_CHARACTER))
                 .collect()
         }
-        _ => return Err("Unsupported ID3 user text encoding".into()),
-    };
+        _ => return Ok(None),
+    }))
+}
+
+/// The payload of one ID3 text frame: the encoding byte and the text.
+/// ID3v2.4 carries UTF-8; ID3v2.3 carries UTF-16 with a byte order mark.
+fn text_payload(text: &str, v4: bool) -> Vec<u8> {
+    let mut payload = Vec::with_capacity(3 + text.len() * 2);
+    if v4 {
+        payload.push(0x03);
+        payload.extend_from_slice(text.as_bytes());
+    } else {
+        payload.push(0x01);
+        payload.extend_from_slice(&[0xff, 0xfe]);
+        for unit in text.encode_utf16() {
+            payload.extend_from_slice(&unit.to_le_bytes());
+        }
+    }
+    payload
+}
+
+fn gain_frame(data: &[u8], fields: &mut Fields) -> R<bool> {
+    let decoded = decode_text(data)?.ok_or("Unsupported ID3 user text encoding")?;
     if let Some((key, value)) = decoded.split_once('\0') {
         return fields.consume(
             key.trim_start_matches('\u{feff}'),
@@ -83,6 +106,13 @@ fn tag(data: &[u8], fields: &mut Fields) -> R<(usize, Vec<u8>)> {
             if gain_frame(text, fields)? {
                 continue;
             }
+        } else if matches!(&frame[..4], b"TALB" | b"TPE2") {
+            // The album identity arrives as a text frame of its own.
+            let name = if &frame[..4] == b"TALB" { "TALB" } else { "TPE2" };
+            let decoded = decode_text(text)?;
+            if fields.consume(name, decoded.as_deref().unwrap_or(""))? {
+                continue;
+            }
         }
         body.extend_from_slice(frame);
         body.extend_from_slice(text);
@@ -99,6 +129,16 @@ fn tag(data: &[u8], fields: &mut Fields) -> R<(usize, Vec<u8>)> {
         body.extend_from_slice(&size(payload.len(), v4)?);
         body.extend_from_slice(&[if v4 { 0x20 } else { 0x40 }, 0]);
         body.extend_from_slice(payload.as_bytes());
+    }
+    for (slot, id) in [(Slot::Title, *b"TALB"), (Slot::Artist, *b"TPE2")] {
+        let Some(value) = fields.album_value(slot) else {
+            continue;
+        };
+        let payload = text_payload(value, v4);
+        body.extend_from_slice(&id);
+        body.extend_from_slice(&size(payload.len(), v4)?);
+        body.extend_from_slice(&[if v4 { 0x20 } else { 0x40 }, 0]);
+        body.extend_from_slice(&payload);
     }
     if body.is_empty() {
         return Ok((used, Vec::new()));
