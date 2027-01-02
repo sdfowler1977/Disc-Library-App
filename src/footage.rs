@@ -580,7 +580,7 @@ fn read_mp4_inner(
     let (width, height, fps, frames, rgba_frames) = if let Some(video) = video {
         if !matches!(
             video.codec.as_str(),
-            "avc1" | "avc3" | "hvc1" | "hev1" | "png " | "v210" | "b64a" | "P016" | "Y216" | "Y416" | "AVdh" | "AVdn" | "apco" | "apcs" | "apcn" | "apch" | "FFV1"
+            "avc1" | "avc3" | "hvc1" | "hev1" | "vp08" | "png " | "v210" | "b64a" | "P016" | "Y216" | "Y416" | "AVdh" | "AVdn" | "apco" | "apcs" | "apcn" | "apch" | "FFV1"
         ) {
             return Err(format!("Video codec {} is not decodable", video.codec));
         }
@@ -786,6 +786,18 @@ fn read_mp4_inner(
                         video.width as usize,
                         video.height as usize,
                     )?);
+                }
+                (pictures, None)
+            } else if video.codec == "vp08" {
+                let mut pictures = Vec::with_capacity(video.sizes.len());
+                for index in 0..video.sizes.len() {
+                    let sample = mp4::read_sample(&mut file, video, index)?;
+                    let (fw, fh, y, u, v) =
+                        crate::media_pipeline::vp8::decode_vp8_keyframe(&sample)?;
+                    if (fw, fh) != (video.width as usize, video.height as usize) {
+                        return Err("VP8 picture dimensions differ from the track".into());
+                    }
+                    pictures.push(color::yuv420p_to_rgb24(&y, &u, &v, fw, fh)?);
                 }
                 (pictures, None)
             } else {
@@ -1154,6 +1166,7 @@ fn read_mp4_precision(path: &Path) -> Result<PrecisionClip, String> {
                 | "avc3"
                 | "hvc1"
                 | "hev1"
+                | "vp08"
                 | "png "
                 | "AVdh" | "AVdn"
                 | "v210"
@@ -1335,6 +1348,33 @@ fn read_mp4_precision(path: &Path) -> Result<PrecisionClip, String> {
                 ));
             }
             (bd, ch, false, col, out)
+        } else if video.codec == "vp08" {
+            let mut out = Vec::with_capacity(video.sizes.len());
+            for index in 0..video.sizes.len() {
+                let sample = mp4::read_sample(&mut file, video, index)?;
+                let (fw, fh, y, u, v) = crate::media_pipeline::vp8::decode_vp8_keyframe(&sample)?;
+                if (fw, fh) != (video.width as usize, video.height as usize) {
+                    return Err("VP8 picture dimensions differ from the track".into());
+                }
+                out.push(PrecisionFrame::Yuv(
+                    disc_library::time_remap::YuvPicture::from_yuv420p8(
+                        fw,
+                        fh,
+                        fallback_color,
+                        &y,
+                        &u,
+                        &v,
+                    )
+                    .map_err(|e| e.to_string())?,
+                ));
+            }
+            (
+                8u8,
+                disc_library::time_remap::ChromaSubsampling::Yuv420,
+                false,
+                fallback_color,
+                out,
+            )
         } else {
             let mut decoder =
                 crate::media_pipeline::h264::BaselineH264Decoder::from_avcc(&video.avcc_record)?;
@@ -2504,6 +2544,7 @@ pub(crate) fn mp4_precision_header(
             | "av01"
             | "hvc1"
             | "hev1"
+            | "vp08"
             | "png "
             | "AVdh" | "AVdn"
             | "v210"
@@ -3340,6 +3381,20 @@ impl PrecisionVideoReader {
                     let sample = mp4::read_sample(file, video, dec_idx)?;
                     return vc3_precision(&sample, w, h, col);
                 }
+                if video.codec == "vp08" {
+                    let sample = mp4::read_sample(file, video, dec_idx)?;
+                    let (fw, fh, y, u, v) =
+                        crate::media_pipeline::vp8::decode_vp8_keyframe(&sample)?;
+                    if (fw, fh) != (w, h) {
+                        return Err("VP8 picture dimensions differ from the track".into());
+                    }
+                    return Ok(PrecisionFrame::Yuv(
+                        disc_library::time_remap::YuvPicture::from_yuv420p8(
+                            fw, fh, col, &y, &u, &v,
+                        )
+                        .map_err(|e| e.to_string())?,
+                    ));
+                }
                 if video.codec == "v210" {
                     let sample = mp4::read_sample(file, video, dec_idx)?;
                     return Ok(PrecisionFrame::Yuv(unpack_v210(&sample, w, h, col)?));
@@ -3603,6 +3658,20 @@ impl PrecisionVideoReader {
                             self.cache_put(idx_i, pf, self.header.color);
                         }
                         result.ok_or_else(|| "Matroska AVC returned no frame".into())
+                    }
+                    "V_VP8" => {
+                        let raw = read_raw(file, off, len)?;
+                        let (fw, fh, y, u, v) =
+                            crate::media_pipeline::vp8::decode_vp8_keyframe(&raw)?;
+                        if (fw, fh) != (w, h) {
+                            return Err("Matroska VP8 picture dimensions differ from track".into());
+                        }
+                        Ok(PrecisionFrame::Yuv(
+                            disc_library::time_remap::YuvPicture::from_yuv420p8(
+                                fw, fh, col, &y, &u, &v,
+                            )
+                            .map_err(|e| e.to_string())?,
+                        ))
                     }
                     "V_AV1" => {
                         let nearest_key = (0..=dec_idx)

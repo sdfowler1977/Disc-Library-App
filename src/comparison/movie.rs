@@ -431,6 +431,7 @@ fn load_movie(path: &Path, budget: &BudgetGuard) -> R<LoadedInput> {
             | "avc3"
             | "hvc1"
             | "hev1"
+            | "vp08"
             | "av01"
             | "apcn"
             | "apch"
@@ -537,6 +538,7 @@ fn load_movie(path: &Path, budget: &BudgetGuard) -> R<LoadedInput> {
         "apcn" | "apch" | "apcs" | "apco" | "ap4h" | "ap4x"
     );
     let is_av1 = track.codec == "av01";
+    let is_vp8 = track.codec == "vp08";
     let container_color = VideoColorSpec {
         primaries: track.color_primaries,
         transfer: track.transfer_characteristics,
@@ -554,6 +556,8 @@ fn load_movie(path: &Path, budget: &BudgetGuard) -> R<LoadedInput> {
     )?;
     let mut decoder = if is_prores {
         VideoDecoder::prores(container_color)
+    } else if is_vp8 {
+        VideoDecoder::vp8(container_color)
     } else if is_av1 {
         VideoDecoder::av1(&track.avcc_record, container_color, &base)?
     } else {
