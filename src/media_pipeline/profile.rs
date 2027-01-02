@@ -125,6 +125,7 @@ pub fn profile(path: &Path) -> R<Profile> {
             pixel_aspect: None,
             interlaced: false,
         }),
+        SourceKind::Wav => profile_wav(path),
         SourceKind::Legacy(kind) => {
             let info = match kind {
                 super::legacy::Legacy::Bink1 | super::legacy::Legacy::Bink2 => {
@@ -150,6 +151,35 @@ pub fn profile(path: &Path) -> R<Profile> {
             })
         }
     }
+}
+
+/// Read what a RIFF WAVE or RF64 WAVE audio file holds.
+fn profile_wav(path: &Path) -> R<Profile> {
+    let file = File::open(path).map_err(|e| format!("Cannot open the source: {e}"))?;
+    let layout = super::containers::read_wav_layout(file)?;
+    let (audio, format) = match (layout.code, layout.bits) {
+        (1, 8) => ("pcm_u8", "u8"),
+        (1, 16) => ("pcm_s16le", "s16"),
+        (1, 24) => ("pcm_s24le", "s24"),
+        (1, 32) => ("pcm_s32le", "s32"),
+        (3, 32) => ("pcm_f32le", "flt"),
+        (3, 64) => ("pcm_f64le", "dbl"),
+        _ => ("pcm", "s16"),
+    };
+    Ok(Profile {
+        width: 0,
+        height: 0,
+        video: String::new(),
+        audio: audio.into(),
+        audio_tracks: 1,
+        subtitles: 0,
+        duration: Some(layout.total_frames as f64 / f64::from(layout.rate)),
+        colour: Colour::default(),
+        format: format.into(),
+        frame_rate: None,
+        pixel_aspect: None,
+        interlaced: false,
+    })
 }
 
 /// Read what a container holds, using the probe for the parts it already knows.
