@@ -13455,6 +13455,23 @@ fn operation_result_lines(
                             "Scope: {scope}   ·   Local matches: {matched}   ·   Online matches: {online_matched}   ·   Streamed: {streamed}   ·   Workers: {workers}"
                         ),
                     );
+                    let active_source_workers = resp["active_source_workers"].as_u64().unwrap_or(0);
+                    if active_source_workers > 0 {
+                        let source_workers = resp["source_workers"].as_u64().unwrap_or(workers);
+                        let peak_concurrent =
+                            resp["peak_concurrent_sources"].as_u64().unwrap_or(0);
+                        let queried_count = resp["queried_sources"]
+                            .as_array()
+                            .map(|a| a.len())
+                            .unwrap_or(0);
+                        let status = resp["online_status"].as_str().unwrap_or("queried");
+                        push_wrapped(
+                            &mut lines,
+                            format!(
+                                "Sources: {queried_count} ({status})   ·   Source workers: {source_workers} ({active_source_workers} active, peak {peak_concurrent} concurrent)"
+                            ),
+                        );
+                    }
                     for err in resp["source_errors"].as_array().into_iter().flatten() {
                         let src = err["source"].as_str().unwrap_or("source");
                         let msg = err["error"].as_str().unwrap_or("error");
@@ -18581,7 +18598,7 @@ impl OperationPanel {
                 "choice" if self.kind == "library_export" && key == "kinds" => {
                     OperationValue::String(raw.to_owned())
                 }
-                "array" if self.kind == "actor_director_tag_search" && matches!(key, "actors" | "directors") => {
+                "array" if self.kind == "actor_director_tag_search" && matches!(key, "actors" | "directors" | "metadata_sources") => {
                     if raw.trim_start().starts_with('[') {
                         serde_json::from_str::<OperationValue>(raw)
                             .map_err(|e| format!("{key} must be valid JSON array or comma-separated names: {e}"))?
@@ -26809,7 +26826,7 @@ impl App {
         // says it rather than repeating the chooser's own instruction.
         let hint = match (self.operation.kind, self.operation.action) {
             ("keyframe_restoration", _) => "Choose keyframes or start at each shot. Corrections follow motion until the next scene cut.",
-            ("actor_director_tag_search", "online_search") => "Query a configured metadata source explicitly by actor, director or title. Local library files remain untouched.",
+            ("actor_director_tag_search", "online_search") => "Query configured metadata sources concurrently by actor, director or title. Local library files remain untouched.",
             ("actor_director_tag_search", "apply_credits") => "Apply selected online credits to a library item. Existing user edits are preserved unless overwrite is explicitly confirmed.",
             ("actor_director_tag_search", "edit_credits") => "Save manual actor and director credits on a library item and mark them as protected user edits.",
             ("actor_director_tag_search", "sources") => "List, add or remove configured online metadata sources for optional credit lookup.",
