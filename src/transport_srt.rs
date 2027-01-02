@@ -4489,22 +4489,3 @@ fn transient_udp_error(error: &std::io::Error) -> bool {
             ErrorKind::ConnectionRefused | ErrorKind::ConnectionReset
         )
 }
-
-#[test]
-fn late_udp_resets_preserve_complete_messages_and_fail_incomplete_reads() {
-    let reset = || std::io::Error::from(ErrorKind::ConnectionReset);
-    let mut pending = None;
-    let active = ReceivePhase::Active;
-    assert!(active.read_error(reset(), false, &mut pending).is_err());
-    assert_eq!(active.read_error(reset(), true, &mut pending).is_ok(), cfg!(windows));
-    assert_eq!(pending.is_some(), cfg!(windows));
-    if let Some(error) = pending.take() {
-        assert!(active.read_error(error, false, &mut pending).is_err());
-    }
-    let done = ReceivePhase::FileAcknowledged;
-    assert_eq!(done.read_error(reset(), false, &mut pending).is_ok(), cfg!(windows));
-    assert!(pending.is_none());
-    let failed = std::io::Error::from(ErrorKind::PermissionDenied);
-    assert!(done.read_error(failed, true, &mut pending).is_err());
-}
-

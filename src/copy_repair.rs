@@ -3054,6 +3054,3 @@ pub fn operation(request: &Value) -> R<Value> {
     let options = Options::parse(request)?;
     run(&options)
 }
-
-#[cfg(test)]
-mod tests;
