@@ -18,6 +18,7 @@
 //! the input and a mask that passes one band returns that band at its own
 //! level.
 
+use std::collections::VecDeque;
 use std::f64::consts::PI;
 
 /// The error type every routine in this module returns.
@@ -370,6 +371,349 @@ pub fn repetition_analysis(
         sim.push(rows[b * stride + fundamental_lag].clamp(0.0, 1.0));
     }
     (fundamental_lag, sim)
+}
+
+/// Streaming, constant-memory repetition accumulator using Chan's parallel
+/// variance and covariance merge equations.
+///
+/// Computes the exact same per-bin normalised autocorrelation at lags in
+/// `min_lag..=max_lag` and selects the same fundamental repetition period as
+/// [`repetition_analysis`], while holding only the last `max_lag` magnitude
+/// frames and per-`(bin, lag)` running statistics regardless of total track
+/// duration.
+pub struct StreamingRepetitionAccumulator {
+    bins: usize,
+    min_lag: usize,
+    max_lag: usize,
+    num_lags: usize,
+    total_frames: u64,
+    /// Per-bin running mean of magnitude across all frames seen so far.
+    mean: Vec<f64>,
+    /// Per-bin running sum of squared deviations `sum (x - mean)^2`.
+    m2: Vec<f64>,
+    /// Per-lag pair count (shared across all bins).
+    lag_counts: Vec<u64>,
+    /// Per-`(bin, lag_idx)` running mean of `x[f]` for `f < F - lag`.
+    mean_a: Vec<f64>,
+    /// Per-`(bin, lag_idx)` running mean of `x[f + lag]` for `f < F - lag`.
+    mean_b: Vec<f64>,
+    /// Per-`(bin, lag_idx)` running centred cross-product
+    /// `sum (x[f] - mean_a) * (x[f + lag] - mean_b)`.
+    cov: Vec<f64>,
+    /// Ring buffer of the previous `max_lag` magnitude frames.
+    history: VecDeque<Vec<f64>>,
+}
+
+impl StreamingRepetitionAccumulator {
+    /// Peak resident bytes held by one [`StreamingRepetitionAccumulator`]
+    /// covering `total_frames` STFT frames, `bins` frequency bins, and lags
+    /// `min_lag..=max_lag`.
+    pub fn estimated_bytes(
+        total_frames: usize,
+        bins: usize,
+        min_lag: usize,
+        max_lag: usize,
+    ) -> u64 {
+        if total_frames < 8 || bins == 0 || max_lag == 0 {
+            return 0;
+        }
+        let min_l = min_lag.max(1);
+        let max_l = max_lag.min(total_frames / 2);
+        if min_l > max_l {
+            return 0;
+        }
+        let num_lags = (max_l - min_l + 1) as u64;
+        let bins_u64 = bins as u64;
+        let history = (max_l as u64).saturating_mul(bins_u64.saturating_mul(8).saturating_add(24));
+        let mean_m2 = bins_u64.saturating_mul(16);
+        let tables = bins_u64.saturating_mul(num_lags).saturating_mul(24);
+        let finish_rows = bins_u64.saturating_mul(num_lags).saturating_mul(4);
+        history
+            .saturating_add(mean_m2)
+            .saturating_add(tables)
+            .saturating_add(finish_rows)
+    }
+
+    /// Create an accumulator for a stream of `total_frames` STFT frames.
+    pub fn new(total_frames: usize, bins: usize, min_lag: usize, max_lag: usize) -> Self {
+        let min_l = min_lag.max(1);
+        let max_l = if total_frames < 8 || bins == 0 || max_lag == 0 {
+            0
+        } else {
+            max_lag.min(total_frames / 2)
+        };
+        if max_l == 0 || min_l > max_l {
+            return Self {
+                bins,
+                min_lag: min_l,
+                max_lag: 0,
+                num_lags: 0,
+                total_frames: 0,
+                mean: Vec::new(),
+                m2: Vec::new(),
+                lag_counts: Vec::new(),
+                mean_a: Vec::new(),
+                mean_b: Vec::new(),
+                cov: Vec::new(),
+                history: VecDeque::new(),
+            };
+        }
+        let num_lags = max_l - min_l + 1;
+        let table_len = bins.saturating_mul(num_lags);
+        Self {
+            bins,
+            min_lag: min_l,
+            max_lag: max_l,
+            num_lags,
+            total_frames: 0,
+            mean: vec![0.0f64; bins],
+            m2: vec![0.0f64; bins],
+            lag_counts: vec![0u64; num_lags],
+            mean_a: vec![0.0f64; table_len],
+            mean_b: vec![0.0f64; table_len],
+            cov: vec![0.0f64; table_len],
+            history: VecDeque::with_capacity(max_l),
+        }
+    }
+
+    /// True when the stream is long enough to evaluate at least one lag.
+    pub fn is_active(&self) -> bool {
+        self.num_lags > 0
+    }
+
+    /// Ingest one contiguous chunk of magnitude frames in ascending frame
+    /// order, updating all per-bin statistics in parallel across `workers`.
+    pub fn push_chunk(&mut self, chunk_mid: &[Vec<f64>], workers: usize) {
+        if !self.is_active() || chunk_mid.is_empty() {
+            return;
+        }
+        let chunk_len = chunk_mid.len();
+        let bins = self.bins;
+        let min_lag = self.min_lag;
+        let max_lag = self.max_lag;
+        let num_lags = self.num_lags;
+        let prev_total = self.total_frames;
+        let prev_total_usize = prev_total as usize;
+        let history_ref = &self.history;
+        let lag_counts_ref = &self.lag_counts;
+
+        let workers = workers.clamp(1, bins);
+        let block = ceil_div(bins, workers).max(1);
+
+        std::thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(workers);
+            let mut rest_mean = &mut self.mean[..];
+            let mut rest_m2 = &mut self.m2[..];
+            let mut rest_ma = &mut self.mean_a[..];
+            let mut rest_mb = &mut self.mean_b[..];
+            let mut rest_cov = &mut self.cov[..];
+            let mut start = 0usize;
+            while start < bins {
+                let end = (start + block).min(bins);
+                let b_len = end - start;
+                let t_len = b_len * num_lags;
+                let (h_mean, t_mean) = rest_mean.split_at_mut(b_len);
+                let (h_m2, t_m2) = rest_m2.split_at_mut(b_len);
+                let (h_ma, t_ma) = rest_ma.split_at_mut(t_len);
+                let (h_mb, t_mb) = rest_mb.split_at_mut(t_len);
+                let (h_cov, t_cov) = rest_cov.split_at_mut(t_len);
+                rest_mean = t_mean;
+                rest_m2 = t_m2;
+                rest_ma = t_ma;
+                rest_mb = t_mb;
+                rest_cov = t_cov;
+
+                handles.push(scope.spawn(move || {
+                    let hist_len = history_ref.len();
+                    let chunk_f = chunk_len as f64;
+                    let inv_chunk = 1.0 / chunk_f;
+                    for (offset, b) in (start..end).enumerate() {
+                        // 1. Update global (mean, m2) for bin `b`.
+                        let mut sum_x = 0.0f64;
+                        for row in chunk_mid {
+                            sum_x += row[b];
+                        }
+                        let mu_c = sum_x * inv_chunk;
+                        let mut m2_c = 0.0f64;
+                        for row in chunk_mid {
+                            let d = row[b] - mu_c;
+                            m2_c += d * d;
+                        }
+                        if prev_total == 0 {
+                            h_mean[offset] = mu_c;
+                            h_m2[offset] = m2_c;
+                        } else {
+                            let n1 = prev_total as f64;
+                            let n2 = chunk_f;
+                            let n = n1 + n2;
+                            let delta = mu_c - h_mean[offset];
+                            h_mean[offset] += delta * (n2 / n);
+                            h_m2[offset] += m2_c + delta * delta * (n1 * n2 / n);
+                        }
+
+                        // 2. Update per-lag (mean_a, mean_b, cov) for bin `b`.
+                        let row_base = offset * num_lags;
+                        for lag_idx in 0..num_lags {
+                            let lag = min_lag + lag_idx;
+                            let idx_start = lag.saturating_sub(prev_total_usize);
+                            if idx_start >= chunk_len {
+                                continue;
+                            }
+                            let pairs = chunk_len - idx_start;
+                            let pairs_f = pairs as f64;
+                            let inv_pairs = 1.0 / pairs_f;
+
+                            let mut sum_a = 0.0f64;
+                            let mut sum_b = 0.0f64;
+                            for idx in idx_start..chunk_len {
+                                let a = if idx >= lag {
+                                    chunk_mid[idx - lag][b]
+                                } else {
+                                    history_ref[hist_len - (lag - idx)][b]
+                                };
+                                let c = chunk_mid[idx][b];
+                                sum_a += a;
+                                sum_b += c;
+                            }
+                            let ma_c = sum_a * inv_pairs;
+                            let mb_c = sum_b * inv_pairs;
+                            let mut cov_c = 0.0f64;
+                            for idx in idx_start..chunk_len {
+                                let a = if idx >= lag {
+                                    chunk_mid[idx - lag][b]
+                                } else {
+                                    history_ref[hist_len - (lag - idx)][b]
+                                };
+                                let c = chunk_mid[idx][b];
+                                cov_c += (a - ma_c) * (c - mb_c);
+                            }
+
+                            let slot = row_base + lag_idx;
+                            let prev_lag_n = lag_counts_ref[lag_idx];
+                            if prev_lag_n == 0 {
+                                h_ma[slot] = ma_c;
+                                h_mb[slot] = mb_c;
+                                h_cov[slot] = cov_c;
+                            } else {
+                                let n1 = prev_lag_n as f64;
+                                let n2 = pairs_f;
+                                let n = n1 + n2;
+                                let da = ma_c - h_ma[slot];
+                                let db = mb_c - h_mb[slot];
+                                h_ma[slot] += da * (n2 / n);
+                                h_mb[slot] += db * (n2 / n);
+                                h_cov[slot] += cov_c + da * db * (n1 * n2 / n);
+                            }
+                        }
+                    }
+                }));
+                start = end;
+            }
+            for handle in handles {
+                let _ = handle.join();
+            }
+        });
+
+        // Advance per-lag pair counts and total frame count.
+        for lag_idx in 0..num_lags {
+            let lag = min_lag + lag_idx;
+            let idx_start = lag.saturating_sub(prev_total_usize);
+            if idx_start < chunk_len {
+                self.lag_counts[lag_idx] += (chunk_len - idx_start) as u64;
+            }
+        }
+        self.total_frames += chunk_len as u64;
+
+        // Retain only the trailing `max_lag` magnitude frames in `history`.
+        if chunk_len >= max_lag {
+            self.history.clear();
+            for row in &chunk_mid[chunk_len - max_lag..] {
+                self.history.push_back(row.clone());
+            }
+        } else {
+            let overflow = (self.history.len() + chunk_len).saturating_sub(max_lag);
+            for _ in 0..overflow {
+                self.history.pop_front();
+            }
+            for row in chunk_mid {
+                self.history.push_back(row.clone());
+            }
+        }
+    }
+
+    /// Finalise all per-bin correlations and return `(fundamental_lag, sim)`,
+    /// matching [`repetition_analysis`].
+    pub fn finish(self) -> (usize, Vec<f32>) {
+        if !self.is_active() || self.total_frames < 8 || self.bins == 0 {
+            return (0, vec![0.0f32; self.bins]);
+        }
+        let bins = self.bins;
+        let min_lag = self.min_lag;
+        let num_lags = self.num_lags;
+        let inv_frames = 1.0 / (self.total_frames as f64);
+
+        let mut rows = vec![0.0f32; bins * num_lags];
+        let mut lag_totals = vec![0.0f64; num_lags];
+
+        for b in 0..bins {
+            let ss = self.m2[b];
+            if !(ss > 1.0e-12) {
+                continue;
+            }
+            let scale = 1.0 / (ss * inv_frames).sqrt();
+            let scale_sq = scale * scale;
+            let mu = self.mean[b];
+            let base = b * num_lags;
+            for lag_idx in 0..num_lags {
+                let span = self.lag_counts[lag_idx];
+                if span == 0 {
+                    continue;
+                }
+                let span_f = span as f64;
+                let slot = base + lag_idx;
+                let centered =
+                    self.cov[slot] + span_f * (self.mean_a[slot] - mu) * (self.mean_b[slot] - mu);
+                let corr = ((centered * scale_sq) / span_f).clamp(-1.0, 1.0) as f32;
+                rows[slot] = corr;
+                lag_totals[lag_idx] += f64::from(corr);
+            }
+        }
+
+        let mut best_lag_idx: Option<usize> = None;
+        let mut best_total = 0.0f64;
+        for lag_idx in 0..num_lags {
+            if lag_totals[lag_idx] > best_total {
+                best_total = lag_totals[lag_idx];
+                best_lag_idx = Some(lag_idx);
+            }
+        }
+        let Some(best_idx) = best_lag_idx else {
+            return (0, vec![0.0f32; bins]);
+        };
+        if best_total < 0.08 * (bins as f64) {
+            return (0, vec![0.0f32; bins]);
+        }
+        let threshold = 0.90 * best_total;
+        let mut fundamental_idx = best_idx;
+        for lag_idx in 0..num_lags {
+            let value = lag_totals[lag_idx];
+            if value < threshold {
+                continue;
+            }
+            let left_ok = lag_idx == 0 || value >= lag_totals[lag_idx - 1];
+            let right_ok = lag_idx + 1 == num_lags || value >= lag_totals[lag_idx + 1];
+            if left_ok && right_ok {
+                fundamental_idx = lag_idx;
+                break;
+            }
+        }
+        let fundamental_lag = min_lag + fundamental_idx;
+        let mut sim = Vec::with_capacity(bins);
+        for b in 0..bins {
+            sim.push(rows[b * num_lags + fundamental_idx].clamp(0.0, 1.0));
+        }
+        (fundamental_lag, sim)
+    }
 }
 
 /// In-place iterative radix-2 Cooley-Tukey transform.

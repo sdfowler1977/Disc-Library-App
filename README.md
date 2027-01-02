@@ -123,6 +123,10 @@ disc-library --actor-director-tag-search '{"action":"online_search","director":"
 # Preview or run verified copy repair on damaged files or disc folders
 disc-library --verified-copy-repair '{"source":"damaged.m2v","copies":["copy-a.m2v","copy-b.m2v"],"output":"repaired.m2v","action":"repair"}'
 
+# Master and verify ISO 9660 / UDF optical disc images
+disc-library --disc-mastering master_iso '{"sources":["movie.mp4"],"output":"archive.iso","volume_label":"ARCHIVE","filesystem":"iso9660_udf"}'
+disc-library --disc-mastering verify '{"path":"archive.iso"}'
+
 # Capture live HLS, DASH, RTSP, or MPEG-TS streams
 disc-library --stream-ingest https://example.invalid/live.m3u8 --out ./captures --title "Live Event"
 
@@ -235,6 +239,7 @@ In **Operations → Audio Stem Separation**, split mixed audio into complementar
 - **Four-stem mode (`stem_mode: "four_stem"`, default)**: separates `vocals`, `music`, `drums`, and `residual` with complementary masks summing to one at every time-frequency bin.
 - **Five-stem mode (`stem_mode: "five_stem"`)**: separates `vocals`, `instrumental` (exact vocal complement), `drums`, `bass` (configurable `bass_band_low_hz` / `bass_band_high_hz`), and `other`.
 - **Repetition-based background separation (`repetition_separation: true`)**: autocorrelation of the spectrogram magnitude envelope (`repetition_max_lag`, `repetition_weight`) identifies periodic background beds and drum loops and reports the detected period and mean similarity.
+- **Streaming windowed analysis and separation**: `analyze` and `separate` process audio in bounded STFT frame windows with sliding overlap-add carry, keeping the separator STFT working set (`estimated_working_bytes`) bounded regardless of track duration while preserving exact sample alignment and separation quality. RIFF WAVE inputs stream directly from disk without allocating a full-file PCM buffer, keeping total resident memory constant with respect to duration for WAVE analysis and WAVE-to-WAVE separation. Compressed and other non-WAVE inputs (such as FLAC, MP3, Ogg, and MP4) are currently fully decoded into a budgeted in-memory PCM buffer before windowed processing, so total process memory still grows with decoded track duration (and non-WAVE output encoding materializes one stem at a time after windowed separation). Set `stream_block_samples` (default `0`, automatic bounded window) to override the streaming block size across `analyze`, `separate`, and `voice_isolate`.
 - **Live voice isolation (`action: "voice_isolate"`)**: block-streaming STFT filter with padded overlap-add synthesis and bounded memory leases.
 - **Truthful receipts and informational reconstruction**: `analyze`, `separate`, and `voice_isolate` report written-file `peak`, `rms`, `unclipped_peak`, `clipped`, and `clipped_samples`. `analyze` and `separate` also report whole-signal informational `reconstruction` cover metrics (`max_abs_error`, `relative_rms_error`, `within_tolerance`) without blocking output.
 
@@ -244,6 +249,12 @@ disc-library --audio-stem-separation '{"action":"separate","input":"mix.wav","ou
 disc-library --audio-stem-separation '{"action":"voice_isolate","input":"mix.wav","output_dir":"vocals"}'
 disc-library --settings-set audio_stem_separation.stem_mode=five_stem
 ```
+
+### Optical Disc Mastering
+
+Open **Operations → Disc mastering** or run `--disc-mastering` on the command line (and `disc_mastering` over JSON-RPC/MCP) to author ISO 9660 / UDF bridge images (`master_iso`), append sessions (`append_session`), author DVD-Video (`author_dvd`), Blu-ray (`author_bdmv`), Audio CD-DA (`author_cdda`), or MP3 CD (`author_mp3_cd`), verify authored optical outputs (`verify`), list burners (`list_burners`), or burn images (`burn_disc`, `burn_audio_cd`).
+
+On-disc path components validated during image mastering and ISO staging enforce cross-platform safety rules on every host: traversal segments (`..`), control characters, trailing spaces or periods, illegal path characters, and reserved device names (`CON`, `PRN`, `AUX`, `NUL`, `CONIN$`, `CONOUT$`, `COM1`–`COM9`, `LPT1`–`LPT9`, and `COM`/`LPT` followed by superscript `¹`, `²`, or `³`, matched case-insensitively with or without extensions) are rejected with a scoped error without creating or modifying output images, while legitimate disc paths and images build normally.
 
 ### Copy Repair
 
