@@ -500,12 +500,14 @@ pub fn operation(x: &V, cancel: &AtomicBool) -> R<V> {
         .glossary_path
         .map(Path::to_owned)
         .unwrap_or_else(|| crate::queue::home().join(NAME).join("glossary.json"));
-    // Only the default locations are seeded with the built-in vocabulary; a
-    // user-specified dictionary or glossary file must already exist.
+    // Only the default locations are seeded (dictionary with built-ins,
+    // glossary as an empty document); a user-specified dictionary or glossary
+    // path must already exist.
     let dictionaries = dictionary::load_all(
         &dictionary_path,
         &glossary_path,
         request.dictionary_path.is_none(),
+        request.glossary_path.is_none(),
     )?;
     check(cancel)?;
 
@@ -534,6 +536,8 @@ pub fn operation(x: &V, cancel: &AtomicBool) -> R<V> {
             "The source and target languages are the same. Choose another target.".into(),
         );
     }
+
+    let output = destination(&request, &target)?;
 
     let (translated, pair_entries) = if request.method == "ai" {
         let mut results = ai::translate_cues(
@@ -585,7 +589,6 @@ pub fn operation(x: &V, cancel: &AtomicBool) -> R<V> {
     };
 
     check(cancel)?;
-    let output = destination(&request, &target)?;
     let flags = translated
         .iter()
         .enumerate()
@@ -828,36 +831,86 @@ fn inspect(
 // Output destinations and publication
 // ---------------------------------------------------------------------------
 
-fn destination(request: &Request<'_>, target: &str) -> R<PathBuf> {
-    if let Some(output) = request.output {
-        if output == request.source {
-            return Err(
-                "The output would overwrite the source. Choose a different output path.".into(),
-            );
-        }
-        return Ok(output.to_owned());
+/// Resolve a path to a canonical form for alias detection. When the leaf does
+/// not exist yet, canonicalize its existing parent directory and reattach the
+/// file name so symlinked ancestors and relative segments still resolve.
+fn canonical_path_for_alias(path: &Path) -> Option<PathBuf> {
+    if let Ok(canonical) = fs::canonicalize(path) {
+        return Some(canonical);
     }
-    let stem = request
-        .source
-        .file_stem()
-        .and_then(|stem| stem.to_str())
-        .ok_or("The source path has no usable file name")?;
-    let parent = request
-        .source
+    let name = path.file_name()?;
+    let parent = path
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
-        .map_or_else(|| PathBuf::from("."), Path::to_owned);
-    let extension = if request.embed {
-        request
-            .source
-            .extension()
-            .and_then(|extension| extension.to_str())
-            .unwrap_or("mp4")
-            .to_ascii_lowercase()
+        .unwrap_or_else(|| Path::new("."));
+    fs::canonicalize(parent).ok().map(|dir| dir.join(name))
+}
+
+/// True when `output` points to the same underlying file as `source` via a
+/// lexical match, relative path, symbolic link, symlinked ancestor, or hard
+/// link.
+fn paths_alias_same_file(source: &Path, output: &Path) -> bool {
+    if source == output {
+        return true;
+    }
+    if disc_os_ffi::fs::same_file_identity(source, output) {
+        return true;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if let (Ok(a), Ok(b)) = (fs::symlink_metadata(source), fs::symlink_metadata(output)) {
+            if a.dev() == b.dev() && a.ino() == b.ino() {
+                return true;
+            }
+        }
+    }
+    matches!(
+        (
+            canonical_path_for_alias(source),
+            canonical_path_for_alias(output),
+        ),
+        (Some(a), Some(b)) if a == b
+    )
+}
+
+fn ensure_distinct_output(source: &Path, output: &Path) -> R<()> {
+    if paths_alias_same_file(source, output) {
+        return Err(
+            "The output would overwrite the source. Choose a different output path.".into(),
+        );
+    }
+    Ok(())
+}
+
+fn destination(request: &Request<'_>, target: &str) -> R<PathBuf> {
+    let output = if let Some(output) = request.output {
+        output.to_owned()
     } else {
-        request.format.to_string()
+        let stem = request
+            .source
+            .file_stem()
+            .and_then(|stem| stem.to_str())
+            .ok_or("The source path has no usable file name")?;
+        let parent = request
+            .source
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .map_or_else(|| PathBuf::from("."), Path::to_owned);
+        let extension = if request.embed {
+            request
+                .source
+                .extension()
+                .and_then(|extension| extension.to_str())
+                .unwrap_or("mp4")
+                .to_ascii_lowercase()
+        } else {
+            request.format.to_string()
+        };
+        parent.join(format!("{stem}.{target}.{extension}"))
     };
-    Ok(parent.join(format!("{stem}.{target}.{extension}")))
+    ensure_distinct_output(request.source, &output)?;
+    Ok(output)
 }
 
 /// The destination is touched only by a single publish operation. hard_link
@@ -871,6 +924,7 @@ fn publish(
     yolo: bool,
     cancel: &AtomicBool,
 ) -> R<()> {
+    ensure_distinct_output(request.source, output)?;
     struct Stage(PathBuf);
     impl Drop for Stage {
         fn drop(&mut self) {
@@ -910,6 +964,7 @@ fn publish(
         Ok(())
     };
     unchanged()?;
+    ensure_distinct_output(request.source, output)?;
     if request.overwrite {
         fs::rename(&stage.0, output)
     } else {

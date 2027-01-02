@@ -48,25 +48,27 @@ pub struct Dictionaries {
     pub glossary: Vec<Entry>,
     pub dictionary_path: PathBuf,
     pub glossary_path: PathBuf,
-    /// True when a missing default file was created from the built-ins.
-    pub seeded: bool,
+    /// True when a missing default dictionary file was created from the built-ins.
+    pub dictionary_seeded: bool,
+    /// True when a missing default glossary file was created as an empty document.
+    pub glossary_seeded: bool,
 }
 
 impl Dictionaries {
-    fn summary(&self, path: &Path, entries: &[Entry]) -> V {
+    fn summary(&self, path: &Path, entries: &[Entry], seeded: bool) -> V {
         json!({
             "path": path.display().to_string(),
             "entries": entries.len(),
-            "seeded": self.seeded,
+            "seeded": seeded,
         })
     }
 
     pub fn dictionary_summary(&self) -> V {
-        self.summary(&self.dictionary_path, &self.entries)
+        self.summary(&self.dictionary_path, &self.entries, self.dictionary_seeded)
     }
 
     pub fn glossary_summary(&self) -> V {
-        self.summary(&self.glossary_path, &self.glossary)
+        self.summary(&self.glossary_path, &self.glossary, self.glossary_seeded)
     }
 
     /// Distinct languages covered by the loaded dictionary and glossary.
@@ -99,17 +101,26 @@ impl Dictionaries {
     }
 }
 
-/// Load both documents. `seed` allows the built-in vocabulary to be written
-/// to a missing default file; the glossary seeds as an empty document.
-pub fn load_all(dictionary_path: &Path, glossary_path: &Path, seed: bool) -> R<Dictionaries> {
-    let entries = load_file(dictionary_path, seed, seed_document())?;
-    let glossary = load_file(glossary_path, seed, empty_document())?;
+/// Load both documents. `seed_dictionary` and `seed_glossary` independently
+/// allow missing default files to be seeded; the default dictionary seeds with
+/// the built-in vocabulary and the default glossary seeds as an empty document.
+/// User-specified paths pass `false` so missing custom files report an error.
+pub fn load_all(
+    dictionary_path: &Path,
+    glossary_path: &Path,
+    seed_dictionary: bool,
+    seed_glossary: bool,
+) -> R<Dictionaries> {
+    let (entries, dictionary_seeded) = load_file(dictionary_path, seed_dictionary, seed_document())?;
+    let (glossary, glossary_seeded) =
+        load_glossary(glossary_path, seed_glossary)?;
     Ok(Dictionaries {
         entries,
         glossary,
         dictionary_path: dictionary_path.to_path_buf(),
         glossary_path: glossary_path.to_path_buf(),
-        seeded: seed,
+        dictionary_seeded,
+        glossary_seeded,
     })
 }
 
@@ -117,9 +128,17 @@ fn empty_document() -> V {
     json!({"version": 1, "entries": []})
 }
 
-fn load_file(path: &Path, seed: bool, fallback: V) -> R<Vec<Entry>> {
+fn load_glossary(path: &Path, seed: bool) -> R<(Vec<Entry>, bool)> {
+    match load_file(path, seed, empty_document()) {
+        Ok(loaded) => Ok(loaded),
+        Err(_) if seed && fs::symlink_metadata(path).is_err() => Ok((Vec::new(), false)),
+        Err(error) => Err(error),
+    }
+}
+
+fn load_file(path: &Path, seed: bool, fallback: V) -> R<(Vec<Entry>, bool)> {
     match fs::read_to_string(path) {
-        Ok(text) => parse_document(&text, path),
+        Ok(text) => Ok((parse_document(&text, path)?, false)),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound && seed => {
             if let Some(parent) = path.parent() {
                 fs::create_dir_all(parent)
@@ -128,7 +147,7 @@ fn load_file(path: &Path, seed: bool, fallback: V) -> R<Vec<Entry>> {
             let text = fallback.to_string();
             fs::write(path, &text)
                 .map_err(|e| format!("Cannot seed {}: {e}", path.display()))?;
-            parse_document(&text, path)
+            Ok((parse_document(&text, path)?, true))
         }
         Err(error) => Err(format!(
             "Cannot open the subtitle_translation file {}: {error}",
