@@ -170,6 +170,8 @@ pub mod media_pipeline {
     pub mod ffv1;
     #[path = "flv1.rs"]
     pub mod flv1;
+    #[path = "flv_audio.rs"]
+    pub mod flv_audio;
     #[path = "h264.rs"]
     pub mod h264;
     #[path = "h264_cabac.rs"]

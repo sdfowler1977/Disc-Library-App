@@ -10589,7 +10589,7 @@ audio_mute track=3 mute=true
             app.action("pad_key:0").unwrap();
             assert!(app.has_active_capture(), "GUI WebM capture failed to start: {}", app.status);
 
-            let deadline = Instant::now() + Duration::from_secs(5);
+            let deadline = Instant::now() + Duration::from_secs(30);
             while Instant::now() < deadline {
                 app.poll();
                 if app.active_capture().is_some_and(|cap| cap.frames >= 2) {

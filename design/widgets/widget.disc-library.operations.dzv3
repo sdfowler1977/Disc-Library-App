@@ -4,7 +4,7 @@
   "id": "widget.disc-library.operations",
   "surface_identity": "page.disc-library.operations",
   "title": "Operations",
-  "content_digest": "sha256:4ff0a9772da25bb82478e91d4f2beebb6c912a69dfce3e9e36f6f64897f4b18e",
+  "content_digest": "sha256:7d2acc5622d82d7b32f75386f5171d7d49cb6de204df23a07ee401b42b97f95d",
   "controls": {
     "teletext_subtitles": {
       "label": "Teletext subtitles",
@@ -5108,6 +5108,19 @@
         "workers:uint",
         "overwrite:bool",
         "report:path"
+      ]
+    },
+    "ircam_audio_import": {
+      "label": "IRCAM audio import",
+      "fields": [
+        "source:path",
+        "output:path",
+        "format:choice:auto|wav|flac|aiff|aifc|m4a|alac|mp3|mp2|aac|ac3|ogg|opus",
+        "bitrate_kbps:uint",
+        "gain_db:float",
+        "workers:uint",
+        "resource_mode:choice:auto|standard|performance|yolo",
+        "overwrite:bool"
       ]
     },
     "save_locations": {

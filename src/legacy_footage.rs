@@ -630,6 +630,20 @@ fn read_avi_budgeted(
 }
 
 fn read_flv(path: &Path) -> Result<Clip, String> {
+    use disc_library::media_pipeline::flv_audio::{
+        format_fourcc, parse_enhanced_audio_tag, parse_on_metadata_audio_track_map,
+        FlvAudioTrackMeta, AUDIO_PACKET_CODED_FRAMES, AUDIO_PACKET_MULTICHANNEL_CONFIG,
+        AUDIO_PACKET_SEQUENCE_END, AUDIO_PACKET_SEQUENCE_START, LEGACY_SOUND_RATES_HZ,
+        SOUND_FORMAT_AAC, SOUND_FORMAT_EX_HEADER, SOUND_FORMAT_MP3, SOUND_FORMAT_PCM_BE,
+        SOUND_FORMAT_PCM_LE,
+    };
+
+    struct EnhancedFlvAudioTrack {
+        fourcc: [u8; 4],
+        config: Option<Vec<u8>>,
+        packets: Vec<Vec<u8>>,
+    }
+
     let data = std::fs::read(path).map_err(|e| e.to_string())?;
     if data.get(..3) != Some(b"FLV") || data.len() < 13 {
         return Err("Not a complete FLV file".into());
@@ -645,8 +659,13 @@ fn read_flv(path: &Path) -> Result<Clip, String> {
     let mut timestamps = Vec::new();
     let mut audio = Vec::new();
     let mut sound_format = None;
+    let mut mp3_bytes = Vec::new();
     let mut aac_packets = Vec::new();
     let mut aac_config = None;
+    let mut enhanced_tracks: std::collections::BTreeMap<u8, EnhancedFlvAudioTrack> =
+        std::collections::BTreeMap::new();
+    let mut track_meta: std::collections::BTreeMap<u8, FlvAudioTrackMeta> =
+        std::collections::BTreeMap::new();
     let mut dimensions = None;
     while at < data.len() {
         let tag = data.get(at..at + 11).ok_or("Truncated FLV tag")?;
@@ -694,31 +713,76 @@ fn read_flv(path: &Path) -> Result<Clip, String> {
         } else if kind == 8 {
             let flags = *payload.first().ok_or("Empty FLV audio tag")?;
             let format = flags >> 4;
-            if !matches!(format, 0 | 3 | 10) {
-                return Err(format!("Unsupported FLV audio codec {format}"));
-            }
-            let bits = if flags & 2 != 0 { 16 } else { 8 };
-            let channels = if flags & 1 != 0 { 2 } else { 1 };
-            let rate = [5512, 11025, 22050, 44100][usize::from((flags >> 2) & 3)];
-            if format == 10 {
-                let payload = payload.get(1..).ok_or("Truncated FLV AAC packet")?;
-                match payload.first().copied() {
-                    Some(0) => aac_config = Some(payload[1..].to_vec()),
-                    Some(1) => aac_packets.push(payload[1..].to_vec()),
-                    _ => return Err("Invalid FLV AAC packet type".into()),
+            match format {
+                SOUND_FORMAT_EX_HEADER => {
+                    let segments = parse_enhanced_audio_tag(payload)?;
+                    for seg in segments {
+                        if !matches!(
+                            &seg.fourcc,
+                            b"mp4a" | b"Opus" | b"fLaC" | b".mp3" | b"ac-3"
+                        ) {
+                            return Err(format!(
+                                "Unsupported Enhanced FLV audio codec {}",
+                                format_fourcc(seg.fourcc)
+                            ));
+                        }
+                        let body = &payload[seg.body_offset..seg.body_offset + seg.body_len];
+                        let entry = enhanced_tracks.entry(seg.track_id).or_insert_with(|| {
+                            EnhancedFlvAudioTrack {
+                                fourcc: seg.fourcc,
+                                config: None,
+                                packets: Vec::new(),
+                            }
+                        });
+                        if entry.fourcc != seg.fourcc {
+                            return Err(
+                                "Enhanced FLV audio track codec changes within source".into()
+                            );
+                        }
+                        match seg.packet_type {
+                            AUDIO_PACKET_SEQUENCE_START => {
+                                entry.config = Some(body.to_vec());
+                            }
+                            AUDIO_PACKET_CODED_FRAMES => {
+                                entry.packets.push(body.to_vec());
+                            }
+                            AUDIO_PACKET_SEQUENCE_END | AUDIO_PACKET_MULTICHANNEL_CONFIG => {}
+                            other => {
+                                return Err(format!(
+                                    "Unsupported Enhanced FLV audio packet type {other}"
+                                ));
+                            }
+                        }
+                    }
                 }
-                at = end.checked_add(4).ok_or("FLV tag alignment overflow")?;
-                if at > data.len() {
-                    return Err("Truncated FLV previous-tag size".into());
+                SOUND_FORMAT_AAC => {
+                    let aac_payload = payload.get(1..).ok_or("Truncated FLV AAC packet")?;
+                    match aac_payload.first().copied() {
+                        Some(0) => aac_config = Some(aac_payload[1..].to_vec()),
+                        Some(1) => aac_packets.push(aac_payload[1..].to_vec()),
+                        _ => return Err("Invalid FLV AAC packet type".into()),
+                    }
                 }
-                continue;
+                SOUND_FORMAT_MP3 => {
+                    mp3_bytes.extend_from_slice(&payload[1..]);
+                }
+                SOUND_FORMAT_PCM_BE | SOUND_FORMAT_PCM_LE => {
+                    let bits = if flags & 2 != 0 { 16 } else { 8 };
+                    let channels = if flags & 1 != 0 { 2 } else { 1 };
+                    let rate = LEGACY_SOUND_RATES_HZ[usize::from((flags >> 2) & 3)];
+                    let descriptor = (format, bits, channels, rate);
+                    if sound_format.is_some_and(|prior| prior != descriptor) {
+                        return Err("FLV audio format changes within source".into());
+                    }
+                    sound_format = Some(descriptor);
+                    audio.extend_from_slice(&payload[1..]);
+                }
+                _ => return Err(format!("Unsupported FLV audio codec {format}")),
             }
-            let descriptor = (format, bits, channels, rate);
-            if sound_format.is_some_and(|prior| prior != descriptor) {
-                return Err("FLV audio format changes within source".into());
+        } else if kind == 18 {
+            for (track_id, meta) in parse_on_metadata_audio_track_map(payload) {
+                track_meta.insert(track_id, meta);
             }
-            sound_format = Some(descriptor);
-            audio.extend_from_slice(&payload[1..]);
         }
         at = end.checked_add(4).ok_or("FLV tag alignment overflow")?;
         if at > data.len() {
@@ -750,19 +814,37 @@ fn read_flv(path: &Path) -> Result<Clip, String> {
     } else {
         (25, 1)
     };
-    let audio = if !aac_packets.is_empty() {
-        if sound_format.is_some() {
-            return Err("FLV mixes incompatible audio tracks".into());
-        }
+    let legacy_track_kinds = usize::from(!aac_packets.is_empty())
+        + usize::from(sound_format.is_some())
+        + usize::from(!mp3_bytes.is_empty());
+    if legacy_track_kinds > 1 {
+        return Err("FLV mixes incompatible audio tracks".into());
+    }
+    if legacy_track_kinds > 0
+        && enhanced_tracks
+            .get(&0)
+            .is_some_and(|track| !track.packets.is_empty())
+    {
+        return Err("FLV mixes incompatible audio tracks".into());
+    }
+    let mut soundtracks = Vec::new();
+    if !aac_packets.is_empty() {
         let config = aac_config.ok_or("FLV AAC samples lack decoder configuration")?;
         let (rate, channels) = crate::media_pipeline::aac_lc::validate_aac_lc_config(&config)?;
         let channels = usize::from(channels);
         let samples =
             crate::media_pipeline::aac_lc::decode_audio_with_rate(&aac_packets, channels, rate)?;
-        Some(Soundtrack::new(rate, channels, samples))
+        soundtracks.push(Soundtrack::new(rate, channels, samples));
+    } else if !mp3_bytes.is_empty() {
+        let decoded = disc_library::audio_codecs::mpeg_audio::decode_mpeg_audio(&mp3_bytes)?;
+        soundtracks.push(Soundtrack::new(
+            decoded.sample_rate,
+            decoded.channels,
+            decoded.samples,
+        ));
     } else if let Some((format, bits, channels, rate)) = sound_format {
         let mut samples = pcm_samples(&audio, 1, bits)?;
-        if format == 0 && bits == 16 {
+        if format == SOUND_FORMAT_PCM_BE && bits == 16 {
             samples = audio
                 .chunks_exact(2)
                 .map(|chunk| f32::from(i16::from_be_bytes([chunk[0], chunk[1]])) / 32768.0)
@@ -771,16 +853,85 @@ fn read_flv(path: &Path) -> Result<Clip, String> {
         if samples.len() % channels != 0 {
             return Err("FLV sound channel alignment mismatch".into());
         }
-        Some(Soundtrack::new(rate, channels, samples))
-    } else {
-        None
-    };
+        soundtracks.push(Soundtrack::new(rate, channels, samples));
+    }
+    for (track_id, track) in enhanced_tracks {
+        if track.packets.is_empty() {
+            continue;
+        }
+        let mut sound = match &track.fourcc {
+            b"mp4a" => {
+                let config = track
+                    .config
+                    .ok_or("Enhanced FLV AAC samples lack decoder configuration")?;
+                let (rate, channels) =
+                    crate::media_pipeline::aac_lc::validate_aac_lc_config(&config)?;
+                let channels = usize::from(channels);
+                let samples = crate::media_pipeline::aac_lc::decode_audio_with_rate(
+                    &track.packets,
+                    channels,
+                    rate,
+                )?;
+                Soundtrack::new(rate, channels, samples)
+            }
+            b"Opus" => {
+                let config = track.config.as_deref().unwrap_or(&[]);
+                let decoded = disc_library::audio_codecs::opus::decode_opus_packets(
+                    config,
+                    &track.packets,
+                    None,
+                )?;
+                Soundtrack::new(decoded.sample_rate, decoded.channels, decoded.samples)
+            }
+            b"fLaC" => {
+                let config = track.config.as_deref().unwrap_or(&[]);
+                let decoded = disc_library::audio_codecs::flac::decode_flac_packets(
+                    config,
+                    &track.packets,
+                )?;
+                Soundtrack::new(decoded.sample_rate, decoded.channels, decoded.samples)
+            }
+            b".mp3" => {
+                let bytes = track.packets.concat();
+                let decoded = disc_library::audio_codecs::mpeg_audio::decode_mpeg_audio(&bytes)?;
+                Soundtrack::new(decoded.sample_rate, decoded.channels, decoded.samples)
+            }
+            b"ac-3" => {
+                let bytes = track.packets.concat();
+                let decoded = crate::media_pipeline::ac3::decode_pcm(&bytes)?;
+                let count = decoded.planes.first().map_or(0, Vec::len);
+                let mut pcm = Vec::with_capacity(count * decoded.channels);
+                for index in 0..count {
+                    for channel in &decoded.planes {
+                        // Signed 16-bit PCM full-scale denominator (2^15 = 32768).
+                        pcm.push(f32::from(channel[index]) / 32768.0);
+                    }
+                }
+                Soundtrack::new(decoded.sample_rate, decoded.channels, pcm)
+            }
+            other => {
+                return Err(format!(
+                    "Unsupported Enhanced FLV audio codec {}",
+                    format_fourcc(*other)
+                ));
+            }
+        };
+        if let Some(meta) = track_meta.get(&track_id) {
+            if let Some(name) = &meta.name {
+                sound.name = name.clone();
+            }
+            if let Some(lang) = meta.language {
+                sound.language = lang;
+            }
+        }
+        soundtracks.push(sound);
+    }
     Ok(Clip {
         width,
         height,
         fps,
         frames,
-        audio: audio.into_iter().collect(),
+        audio: soundtracks,
     })
 }
 
