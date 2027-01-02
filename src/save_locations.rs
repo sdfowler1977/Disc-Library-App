@@ -124,7 +124,35 @@ impl SaveLocations {
 
     /// Load the saved locations from the live settings document.
     pub fn load() -> R<Self> {
-        Self::from_settings(&crate::engine_cli::runtime_settings()?)
+        Self::from_settings(&crate::engine_cli::runtime_settings_for_keys(
+            &[AUDIO_DIR_KEY, VIDEO_DIR_KEY],
+            false,
+        )?)
+    }
+
+    /// Load the saved locations for a batch conversion targeting `kind`.
+    /// Validates the active kind's setting strictly while reading the other
+    /// kind's setting best-effort for reporting so a corrupt unused setting
+    /// does not block the batch.
+    pub fn load_for_kind(kind: OutputKind) -> R<Self> {
+        let (required_key, optional_key) = match kind {
+            OutputKind::Audio => (AUDIO_DIR_KEY, VIDEO_DIR_KEY),
+            OutputKind::Video => (VIDEO_DIR_KEY, AUDIO_DIR_KEY),
+        };
+        let required_reg =
+            crate::engine_cli::runtime_settings_for_keys(&[required_key], false)?;
+        let mut locations = Self::from_settings(&required_reg)?;
+        if let Ok(optional_reg) =
+            crate::engine_cli::runtime_settings_for_keys(&[optional_key], false)
+        {
+            if let Ok(optional) = Self::from_settings(&optional_reg) {
+                match kind {
+                    OutputKind::Audio => locations.video_dir = optional.video_dir,
+                    OutputKind::Video => locations.audio_dir = optional.audio_dir,
+                }
+            }
+        }
+        Ok(locations)
     }
 
     /// Whether either location is configured.

@@ -1126,7 +1126,7 @@ impl App {
                         .lib
                         .convert_format
                         .min(crate::file_convert::TargetFormat::ALL.len() - 1)];
-                    crate::engine_cli::sync_memory_budget_settings()?;
+                    crate::engine_cli::sync_memory_budget_settings_for_conversion()?;
                     let mut req = crate::file_convert::ConvertRequest::new(src.clone(), out.clone());
                     req.lossless = self.lib.convert_lossless && !fmt.is_audio_only();
                     req.height = if req.lossless { 0 } else { self.lib.convert_height };

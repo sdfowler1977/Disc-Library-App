@@ -78,7 +78,7 @@ fn configured_studio_target_height() -> Option<u32> {
     if !home().join("studio.json").is_file() {
         return None;
     }
-    let reg = crate::engine_cli::runtime_settings().ok()?;
+    let reg = crate::engine_cli::runtime_settings_for_keys(&["enc.target_height"], false).ok()?;
     let value = reg.get_int("enc.target_height").ok()?;
     let height = u32::try_from(value).ok()?;
     (height == 0 || ((16..=4320).contains(&height) && height % 2 == 0)).then_some(height)

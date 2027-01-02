@@ -1572,7 +1572,8 @@ pub(crate) fn pipeline_steps(explicit: Option<&str>) -> R<V> {
         Some(text) => text.to_owned(),
         None => match crate::overrides::studio_environment("pipeline.steps")? {
             Some((_, raw)) => raw,
-            None => crate::engine_cli::runtime_settings()?.get_text("pipeline.steps")
+            None => crate::engine_cli::runtime_settings_for_keys(&["pipeline.steps"], false)?
+                .get_text("pipeline.steps")
                 .map_err(|e| e.to_string())?,
         },
     };

@@ -1065,7 +1065,7 @@ pub fn configure_and_strip_memory_budget_cli(args: &[String]) -> R<Vec<String>> 
         );
     }
     if chosen.is_some() || chosen_parallel.is_some() || chosen_io_chunk.is_some() {
-        let _ = sync_memory_budget_settings();
+        let _ = sync_memory_budget_settings_for_conversion();
     }
     Ok(clean)
 }
@@ -4661,21 +4661,31 @@ impl ParsedMemoryBudgetSettings {
 }
 
 fn read_memory_budget_settings() -> R<ParsedMemoryBudgetSettings> {
-    use crate::settings_registry::{parse_text_value, Origin};
-    let settings = runtime_settings()?;
+    read_memory_budget_settings_inner(false)
+}
+
+fn read_memory_budget_settings_inner(
+    allow_corrupt_studio_file: bool,
+) -> R<ParsedMemoryBudgetSettings> {
+    use crate::settings_registry::{parse_text_value, Origin, RegistryError, SettingsRegistry};
+    let schema = SettingsRegistry::new();
     let mut entries_sig = String::new();
     let mut mode = None;
     let mut ceiling = None;
     let mut reserve = None;
-    for key in [
+    let mut overrides_values: [Option<crate::settings_registry::SettingValue>; 3] =
+        [None, None, None];
+    let mut needed_keys: Vec<&'static str> = Vec::new();
+    let keys = [
         "memory_budget.mode",
         "memory_budget.ceiling_bytes",
         "memory_budget.reserve_bytes",
-    ] {
-        let descriptor = settings
+    ];
+    for (idx, key) in keys.iter().enumerate() {
+        let descriptor = schema
             .descriptor(key)
             .ok_or_else(|| format!("Unknown setting {key}"))?;
-        let value = if key == "memory_budget.mode" {
+        let override_val = if *key == "memory_budget.mode" {
             if let Some((flag, raw)) = crate::overrides::get_cli_override("memory_budget_mode") {
                 let value =
                     parse_text_value(descriptor.kind, &raw).map_err(|e| format!("{flag}: {e}"))?;
@@ -4695,42 +4705,67 @@ fn read_memory_budget_settings() -> R<ParsedMemoryBudgetSettings> {
                 entries_sig.push_str(&format!("{key}={variable}={raw};"));
                 Some(value)
             } else {
-                let (saved, origin) = settings.get_with_origin(key).map_err(|e| e.to_string())?;
-                if origin == Origin::BuiltInDefault {
-                    None
+                None
+            }
+        } else if let Some((variable, raw)) = crate::overrides::studio_environment(key)? {
+            let value =
+                parse_text_value(descriptor.kind, &raw).map_err(|e| format!("{variable}: {e}"))?;
+            descriptor
+                .rule
+                .check(descriptor.kind, &value)
+                .map_err(|e| format!("{variable}: {e}"))?;
+            entries_sig.push_str(&format!("{key}={variable}={raw};"));
+            Some(value)
+        } else {
+            None
+        };
+        if override_val.is_some() {
+            overrides_values[idx] = override_val;
+        } else {
+            needed_keys.push(*key);
+        }
+    }
+    let settings = if needed_keys.is_empty() {
+        SettingsRegistry::new()
+    } else {
+        match read_studio_document() {
+            StudioDocumentLoad::Missing => SettingsRegistry::new(),
+            StudioDocumentLoad::Corrupt(err) => {
+                if allow_corrupt_studio_file {
+                    SettingsRegistry::new()
                 } else {
-                    entries_sig.push_str(&format!("{key}={};", saved.to_json()));
-                    Some(saved)
+                    return Err(err);
                 }
             }
-        } else {
-            match crate::overrides::studio_environment(key)? {
-                Some((variable, raw)) => {
-                    let value = parse_text_value(descriptor.kind, &raw)
-                        .map_err(|e| format!("{variable}: {e}"))?;
-                    descriptor
-                        .rule
-                        .check(descriptor.kind, &value)
-                        .map_err(|e| format!("{variable}: {e}"))?;
-                    entries_sig.push_str(&format!("{key}={variable}={raw};"));
-                    Some(value)
-                }
-                None => {
-                    let (saved, origin) =
-                        settings.get_with_origin(key).map_err(|e| e.to_string())?;
-                    if origin == Origin::BuiltInDefault {
-                        None
-                    } else {
-                        entries_sig.push_str(&format!("{key}={};", saved.to_json()));
-                        Some(saved)
+            StudioDocumentLoad::Present { path, document } => {
+                match SettingsRegistry::from_json_value_scoped(&document, None, false, |k| {
+                    needed_keys.contains(&k)
+                }) {
+                    Ok(reg) => reg,
+                    Err(RegistryError::Malformed { .. }) if allow_corrupt_studio_file => {
+                        SettingsRegistry::new()
                     }
+                    Err(e) => return Err(format!("{}: {e}", path.display())),
                 }
+            }
+        }
+    };
+    for (idx, key) in keys.iter().enumerate() {
+        let value = if let Some(v) = overrides_values[idx].take() {
+            Some(v)
+        } else {
+            let (saved, origin) = settings.get_with_origin(key).map_err(|e| e.to_string())?;
+            if origin == Origin::BuiltInDefault {
+                None
+            } else {
+                entries_sig.push_str(&format!("{key}={};", saved.to_json()));
+                Some(saved)
             }
         };
         let Some(value) = value else {
             continue;
         };
-        match key {
+        match *key {
             "memory_budget.mode" => {
                 let name = value
                     .as_text()
@@ -4785,7 +4820,9 @@ fn sync_preview_decode_chunk_setting() {
             }
         }
     }
-    if let Ok(settings) = runtime_settings() {
+    if let Ok(settings) =
+        runtime_settings_for_keys(&["preview_viewport.decode_chunk_bytes"], false)
+    {
         if let Ok(v) = settings.get_int("preview_viewport.decode_chunk_bytes") {
             if let Ok(valid) = disc_library::preview_media_io::validate_decode_chunk_bytes(v) {
                 disc_library::preview_media_io::set_preview_decode_chunk_bytes(valid);
@@ -4827,7 +4864,7 @@ fn sync_parallel_encodes_setting() {
             return;
         }
     }
-    if let Ok(settings) = runtime_settings() {
+    if let Ok(settings) = runtime_settings_for_keys(&["compute.parallel_encodes"], false) {
         if let Ok((val, origin)) = settings.get_with_origin("compute.parallel_encodes") {
             if origin != crate::settings_registry::Origin::BuiltInDefault {
                 if let Some(n) = val.as_int() {
@@ -4874,7 +4911,7 @@ fn sync_io_chunk_bytes_setting() {
             return;
         }
     }
-    if let Ok(settings) = runtime_settings() {
+    if let Ok(settings) = runtime_settings_for_keys(&["compute.io_chunk_bytes"], false) {
         if let Ok((val, origin)) = settings.get_with_origin("compute.io_chunk_bytes") {
             if origin != crate::settings_registry::Origin::BuiltInDefault {
                 if let Some(n) = val.as_int() {
@@ -4893,10 +4930,24 @@ fn sync_io_chunk_bytes_setting() {
 /// preferences are not re-applied, so a mode configured through the served
 /// operation stays in force until the saved settings themselves change.
 pub(crate) fn sync_memory_budget_settings() -> R<()> {
+    sync_memory_budget_settings_inner(false)
+}
+
+/// Sync memory budget preferences for file conversions: honors explicit CLI
+/// and environment overrides and valid `memory_budget.*` settings while
+/// allowing conversions that do not depend on `studio.json` to keep the safe
+/// Standard baseline if the `studio.json` document itself is unreadable or
+/// structurally malformed. Explicit wrong-type `memory_budget.*` entries still
+/// return a clear error unless overridden by CLI or environment.
+pub(crate) fn sync_memory_budget_settings_for_conversion() -> R<()> {
+    sync_memory_budget_settings_inner(true)
+}
+
+fn sync_memory_budget_settings_inner(allow_corrupt_studio_file: bool) -> R<()> {
     sync_preview_decode_chunk_setting();
     sync_parallel_encodes_setting();
     sync_io_chunk_bytes_setting();
-    let parsed = read_memory_budget_settings()?;
+    let parsed = read_memory_budget_settings_inner(allow_corrupt_studio_file)?;
     let mut last = LAST_MEMORY_BUDGET_SYNC
         .lock()
         .map_err(|_| "The memory budget settings lock is poisoned".to_owned())?;
@@ -4918,8 +4969,8 @@ pub(crate) fn sync_hardware_decode_settings() -> R<()> {
     use crate::media_pipeline::hardware_decode::{
         set_hardware_decode_config, HardwareDecodeConfig,
     };
-    use crate::settings_registry::parse_text_value;
-    let settings = runtime_settings()?;
+    use crate::settings_registry::{parse_text_value, SettingsRegistry};
+    let schema = SettingsRegistry::new();
     let mut cfg = HardwareDecodeConfig::default();
     let specs: [(&str, &str); 4] = [
         ("hardware_decode.enabled", "hardware_decode_enabled"),
@@ -4933,26 +4984,45 @@ pub(crate) fn sync_hardware_decode_settings() -> R<()> {
             "hardware_decode_av1_verify_max_plane_mae",
         ),
     ];
-    for (key, cli_key) in specs {
-        let descriptor = settings
+    let mut resolved: [Option<crate::settings_registry::SettingValue>; 4] =
+        [None, None, None, None];
+    let mut needed_keys: Vec<&'static str> = Vec::new();
+    for (idx, &(key, cli_key)) in specs.iter().enumerate() {
+        let descriptor = schema
             .descriptor(key)
             .ok_or_else(|| format!("Unknown setting {key}"))?;
-        let value = if let Some((flag, raw)) = crate::overrides::get_cli_override(cli_key) {
+        let override_val = if let Some((flag, raw)) = crate::overrides::get_cli_override(cli_key) {
             let v = parse_text_value(descriptor.kind, &raw).map_err(|e| format!("{flag}: {e}"))?;
             descriptor
                 .rule
                 .check(descriptor.kind, &v)
                 .map_err(|e| format!("{flag}: {e}"))?;
-            v
+            Some(v)
         } else if let Some((var, raw)) = crate::overrides::studio_environment(key)? {
             let v = parse_text_value(descriptor.kind, &raw).map_err(|e| format!("{var}: {e}"))?;
             descriptor
                 .rule
                 .check(descriptor.kind, &v)
                 .map_err(|e| format!("{var}: {e}"))?;
-            v
+            Some(v)
         } else {
-            settings.get_with_origin(key).map_err(|e| e.to_string())?.0
+            None
+        };
+        if override_val.is_some() {
+            resolved[idx] = override_val;
+        } else {
+            needed_keys.push(key);
+        }
+    }
+    let settings = if needed_keys.is_empty() {
+        SettingsRegistry::new()
+    } else {
+        runtime_settings_for_keys(&needed_keys, false)?
+    };
+    for (idx, &(key, _)) in specs.iter().enumerate() {
+        let value = match resolved[idx].take() {
+            Some(v) => v,
+            None => settings.get_with_origin(key).map_err(|e| e.to_string())?.0,
         };
         match key {
             "hardware_decode.enabled" => {
@@ -7564,7 +7634,6 @@ pub(crate) fn sync_target_height_from_settings(
 /// `settings`, falling back to `enc.target_height` from `studio.json` (default
 /// 1080, 0 = keep original resolution).
 pub(crate) fn resolve_live_target_height() -> R<u32> {
-    let reg = runtime_settings()?;
     let settings_path = crate::queue::home().join("settings");
     if settings_path.is_file() {
         let text = std::fs::read_to_string(&settings_path)
@@ -7575,6 +7644,7 @@ pub(crate) fn resolve_live_target_height() -> R<u32> {
             }
         }
     }
+    let reg = runtime_settings_for_keys(&["enc.target_height"], false)?;
     let value = reg.get_int("enc.target_height").map_err(|e| e.to_string())?;
     u32::try_from(value)
         .map_err(|_| "enc.target_height must be a non-negative picture height".into())
@@ -7702,63 +7772,56 @@ impl StudioSettingsStamp {
     }
 }
 
-pub fn runtime_settings() -> R<crate::settings_registry::SettingsRegistry> {
-    use crate::settings_registry::{SettingValue, SettingsRegistry};
+enum StudioDocumentLoad {
+    Missing,
+    Present { path: PathBuf, document: Value },
+    Corrupt(String),
+}
+
+fn read_studio_document() -> StudioDocumentLoad {
     let path = crate::queue::home().join("studio.json");
     if std::fs::symlink_metadata(&path).is_ok_and(|meta| meta.file_type().is_symlink()) {
-        return Err("studio.json must not be a symbolic link".into());
+        return StudioDocumentLoad::Corrupt("studio.json must not be a symbolic link".into());
     }
-    let mut reg = match std::fs::read_to_string(&path) {
-        Ok(text) => {
-            let mut document: Value =
-                serde_json::from_str(&text).map_err(|e| format!("{}: {e}", path.display()))?;
-            remove_unified_overrides(&mut document);
-            migrate_metadata_credentials_in_studio_document(&crate::queue::home(), &path, &mut document);
-            let persisted = persisted_encode_devices(&document);
-            let mut registry = SettingsRegistry::from_json_value_with_devices(&document, persisted)
-                .or_else(|error| {
-                    // A hand-edited notification preference must not prevent
-                    // the engine from loading its compute and media settings.
-                    // Retry only after isolating a damaged notification field.
-                    let known = SettingsRegistry::new();
-                    let mut damaged = false;
-                    for layer in ["profile", "overrides"] {
-                        if let Some(fields) = document.get_mut(layer).and_then(Value::as_object_mut)
-                        {
-                            fields.retain(|key, value| {
-                                if key != "job_notifications"
-                                    && !key.starts_with("job_notifications.")
-                                {
-                                    return true;
-                                }
-                                let valid = known.descriptor(key).is_some_and(|d| {
-                                    SettingValue::from_json(value, d.kind).is_ok_and(|v| {
-                                        crate::settings_registry::validate_descriptor_value(d, &v)
-                                            .is_ok()
-                                    })
-                                });
-                                damaged |= !valid;
-                                valid
-                            });
-                        }
-                    }
-                    if !damaged {
-                        return Err(error);
-                    }
-                    let devices = persisted_encode_devices(&document);
-                    let mut recovered =
-                        SettingsRegistry::from_json_value_with_devices(&document, devices)?;
-                    // Never expose an alert if a quiet period could not be read.
-                    recovered.set_user("job_notifications.desktop", SettingValue::Bool(false))?;
-                    Ok(recovered)
-                })
-                .map_err(|e| format!("{}: {e}", path.display()))?;
-            registry.clear_compute_devices();
-            registry
+    match std::fs::read_to_string(&path) {
+        Ok(text) => match serde_json::from_str::<Value>(&text) {
+            Ok(mut document) => {
+                remove_unified_overrides(&mut document);
+                StudioDocumentLoad::Present { path, document }
+            }
+            Err(e) => StudioDocumentLoad::Corrupt(format!("{}: {e}", path.display())),
+        },
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => StudioDocumentLoad::Missing,
+        Err(e) => StudioDocumentLoad::Corrupt(format!("{}: {e}", path.display())),
+    }
+}
+
+fn sanitize_metadata_credentials_in_memory(document: &mut Value) {
+    for layer in ["profile", "overrides"] {
+        let Some(raw) = document
+            .get(layer)
+            .and_then(|v| v.get("library.credits.sources_json"))
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+        else {
+            continue;
+        };
+        if !disc_library::actor_director_search_core::has_legacy_plaintext_tokens(&raw) {
+            continue;
         }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => SettingsRegistry::new(),
-        Err(e) => return Err(format!("{}: {e}", path.display())),
-    };
+        if let Some(map) = document.get_mut(layer).and_then(Value::as_object_mut) {
+            map.insert(
+                "library.credits.sources_json".to_owned(),
+                Value::String(
+                    disc_library::actor_director_search_core::sanitize_sources_json(&raw),
+                ),
+            );
+        }
+    }
+}
+
+fn apply_cli_session_overrides(reg: &mut crate::settings_registry::SettingsRegistry) -> R<()> {
+    use crate::settings_registry::SettingValue;
     if let Some((_, raw)) = crate::overrides::get_cli_override("capture_container") {
         let normalized = raw.trim().to_ascii_lowercase();
         if let Some(container) = crate::container_recording::RecordingContainer::parse(&normalized)
@@ -7813,6 +7876,126 @@ pub fn runtime_settings() -> R<crate::settings_registry::SettingsRegistry> {
             }
         }
     }
+    Ok(())
+}
+
+/// Load only the subset of `studio.json` keys accepted by `include_key`,
+/// preserving clear errors for structural corruption or damaged requested keys
+/// without failing on unrelated keys or modifying `studio.json` on disk.
+pub(crate) fn runtime_settings_scoped<F>(
+    include_mode: bool,
+    mut include_key: F,
+) -> R<crate::settings_registry::SettingsRegistry>
+where
+    F: FnMut(&str) -> bool,
+{
+    use crate::settings_registry::SettingsRegistry;
+    let mut reg = match read_studio_document() {
+        StudioDocumentLoad::Missing => SettingsRegistry::new(),
+        StudioDocumentLoad::Corrupt(err) => return Err(err),
+        StudioDocumentLoad::Present { path, mut document } => {
+            if include_key("library.credits.sources_json") {
+                sanitize_metadata_credentials_in_memory(&mut document);
+            }
+            let persisted = if include_key("enc.device") {
+                persisted_encode_devices(&document)
+            } else {
+                None
+            };
+            let mut registry = SettingsRegistry::from_json_value_scoped(
+                &document,
+                persisted,
+                include_mode,
+                &mut include_key,
+            )
+            .map_err(|e| format!("{}: {e}", path.display()))?;
+            registry.clear_compute_devices();
+            registry
+        }
+    };
+    apply_cli_session_overrides(&mut reg)?;
+    Ok(reg)
+}
+
+/// Load only the named `studio.json` keys (and optionally top-level `mode`).
+pub(crate) fn runtime_settings_for_keys(
+    keys: &[&str],
+    include_mode: bool,
+) -> R<crate::settings_registry::SettingsRegistry> {
+    runtime_settings_scoped(include_mode, |k| keys.contains(&k))
+}
+
+/// Load `studio.json` scoped to one `settings_get` / `--settings-get` lookup.
+pub(crate) fn runtime_settings_for_setting_get(
+    raw_key: &str,
+) -> R<crate::settings_registry::SettingsRegistry> {
+    let key = crate::settings_registry::canonical_key(raw_key);
+    runtime_settings_scoped(true, |candidate| {
+        candidate == key
+            || (key == "speech_boost.enabled" && candidate == "output.container")
+            || (matches!(key, "replay.retention_seconds" | "replay.retention_ms")
+                && matches!(
+                    candidate,
+                    "replay.retention_seconds" | "replay.retention_ms"
+                ))
+    })
+}
+
+pub fn runtime_settings() -> R<crate::settings_registry::SettingsRegistry> {
+    use crate::settings_registry::{SettingValue, SettingsRegistry};
+    let mut reg = match read_studio_document() {
+        StudioDocumentLoad::Missing => SettingsRegistry::new(),
+        StudioDocumentLoad::Corrupt(err) => return Err(err),
+        StudioDocumentLoad::Present { path, mut document } => {
+            migrate_metadata_credentials_in_studio_document(
+                &crate::queue::home(),
+                &path,
+                &mut document,
+            );
+            let persisted = persisted_encode_devices(&document);
+            let mut registry = SettingsRegistry::from_json_value_with_devices(&document, persisted)
+                .or_else(|error| {
+                    // A hand-edited notification preference must not prevent
+                    // the engine from loading its compute and media settings.
+                    // Retry only after isolating a damaged notification field.
+                    let known = SettingsRegistry::new();
+                    let mut damaged = false;
+                    for layer in ["profile", "overrides"] {
+                        if let Some(fields) = document.get_mut(layer).and_then(Value::as_object_mut)
+                        {
+                            fields.retain(|key, value| {
+                                if key != "job_notifications"
+                                    && !key.starts_with("job_notifications.")
+                                {
+                                    return true;
+                                }
+                                let valid = known.descriptor(key).is_some_and(|d| {
+                                    SettingValue::from_json(value, d.kind).is_ok_and(|v| {
+                                        crate::settings_registry::validate_descriptor_value(d, &v)
+                                            .is_ok()
+                                    })
+                                });
+                                damaged |= !valid;
+                                valid
+                            });
+                        }
+                    }
+                    if !damaged {
+                        return Err(error);
+                    }
+                    let devices = persisted_encode_devices(&document);
+                    let mut recovered =
+                        SettingsRegistry::from_json_value_with_devices(&document, devices)?;
+                    // Never expose an alert if a quiet period could not be read.
+                    recovered.set_user("job_notifications.desktop", SettingValue::Bool(false))?;
+                    Ok(recovered)
+                })
+                .map_err(|e| format!("{}: {e}", path.display()))?;
+            registry.clear_compute_devices();
+            registry
+        }
+    };
+    apply_cli_session_overrides(&mut reg)?;
     Ok(reg)
 }
 
@@ -9486,10 +9669,117 @@ pub(crate) fn gui_target_quality(
     crate::scene_cut::target_quality::encode(&fields, Some(&progress.cancel), Some(progress))
 }
 
+fn operation_settings_prefix(
+    name: &str,
+    delivery_action: &str,
+    output_projector_action: &str,
+    explicit: &serde_json::Map<String, Value>,
+) -> Option<&'static str> {
+    match name {
+        "ad_breaks" => Some("ad_breaks."),
+        crate::post_save_verification::OPERATION => {
+            Some(crate::post_save_verification::SETTINGS_PREFIX)
+        }
+        "silence_splitting" => Some("silence_splitting."),
+        "render_queue" => Some("render."),
+        "photo_slideshow" => Some("slideshow."),
+        "audio_visualization" => Some("audio_visualization."),
+        "transport_srt" => Some("srt."),
+        "transport_rist" => Some("rist."),
+        "time_remap" => Some("time_remap."),
+        "frame_interpolation" => Some("frame_interpolation."),
+        "keyframe_restoration" => Some("keyframe_restoration."),
+        "motion_blur" => Some("motion_blur."),
+        "alpha_channel_export" => Some("alpha_channel_export."),
+        "subtitle_image_recognition" => Some("subtitle_image_recognition."),
+        "dpx_sequence_export" => Some("dpx_sequence_export."),
+        "radiance_hdr_export" => Some("radiance_hdr_export."),
+        "png_sequence" => Some("png_sequence."),
+        "tiff_sequence_export" => Some("tiff_sequence."),
+        "cineon_sequence_export" => Some("cineon_sequence_export."),
+        "contact_sheet" => Some("contact_sheet."),
+        "hdr_metadata" => Some("hdr_metadata."),
+        "webp_sequence" => Some("webp_sequence."),
+        "jpeg_sequence" => Some("jpeg_sequence."),
+        "qoi_sequence" => Some("qoi_sequence."),
+        "bmp_sequence" => Some("bmp_sequence."),
+        "psd_sequence" => Some("psd_sequence."),
+        "library_playlists" => Some("library_playlists."),
+        "farbfeld_sequence" => Some("farbfeld_sequence."),
+        "copy_repair" => Some("copy_repair."),
+        "verified_copy_repair" => Some("copy_repair."),
+        "dds_sequence" => Some("dds_sequence."),
+        "sgi_rgb_sequence" => Some("sgi_rgb_sequence."),
+        "pcx_sequence" => Some("pcx_sequence."),
+        "jpeg_xl_sequence_export" => Some("jpeg_xl_sequence_export."),
+        "audio_track_splitter" => Some("audio_track_splitter."),
+        "audio_stem_separation" => Some("audio_stem_separation."),
+        "music_video_rip" => Some("music_video_rip."),
+        "audio_ducking" => Some("audio_ducking."),
+        "intro_credits_markers" => Some("intro_credits_markers."),
+        "spherical_video" => Some("spherical_video."),
+        "spectral_audio_editor" => Some("spectral_audio_editor."),
+        "audio_fingerprint" => Some("audio_fingerprint."),
+        "cd_rip" => Some("cd_rip."),
+        "audials_autotag" => Some("audials_autotag."),
+        "layout_scaling" => Some("layout."),
+        "ab_compare" => Some("ab_compare."),
+        "network_delivery" if delivery_action != "verify" => Some("network_delivery."),
+        "legacy_intake" => Some("legacy_intake."),
+        "preview_viewport" => Some("preview_viewport."),
+        "dvd_remote" => Some("dvd_remote."),
+        "watch_state" => Some("watch_state."),
+        "subtitle_search" => Some("subtitle_search."),
+        "delivery_presets" => Some("delivery_presets."),
+        "output_projector" if output_projector_action != "configure" => Some("output_projector."),
+        "captions" => Some("captions."),
+        "caption_burn_in" => Some("caption_burn_in."),
+        "teleprompter_overlay" => Some("teleprompter_overlay."),
+        "timecode_slate" => Some("timecode_slate."),
+        "tga_sequence_export" => Some("tga_sequence_export."),
+        "animated_gif" => Some("animated_gif."),
+        "restore_presets" => Some("restore_presets."),
+        "vc3_codec" => Some("vc3."),
+        "scene_collections" => Some("scene_collections."),
+        "scene_cut" => Some("scene_cut."),
+        "combing_detection" => Some("combing_detection."),
+        "target_quality_encoding" => Some("target_quality_encoding."),
+        "generation_loss_detection" => Some("generation_loss_detection."),
+        "beat_analysis" => Some("beat_analysis."),
+        // The control-surface settings carry the ports the surface sends
+        // from and receives on, the feedback switch and the profile the
+        // surface starts on.
+        "midi_control" => Some("midi."),
+        "broadcast_capture" => Some("broadcast_capture."),
+        "video_capture_device" => Some("video_capture_device."),
+        // The sound settings carry the output format, bitrate, delivery
+        // loudness, peak ceiling and limiter timing; they drive loudness,
+        // mastering and routing once the user has configured them.
+        "audio_loudness" | "audio_mastering" | "audio_route" | "live_voice_chain" => Some("audio."),
+        // The extra speech-boost track carries its own band, gate and front-end
+        // settings, so its saved settings sit under the operation's own name.
+        "speech_boost" => Some("speech_boost."),
+        // The spoken-language reading keeps its own confidence floor, read
+        // length and disagreement policy beside the operation that asks for it.
+        "spoken_language" => Some("disc.spoken_language_"),
+        "disc_mastering" => Some("burn."),
+        "web_page" => Some("web_page."),
+        "watch_folder_auto_convert" => Some("watch_folder_auto_convert."),
+        "iso_archive" => Some("iso_archive."),
+        "radio_recorder" if !targets_radio_recorder_store(explicit) => Some("radio."),
+        // The song history keeps its retention window and its audio-retention
+        // switch beside the operation that writes the history.
+        "radio_song_history" => Some("radio_song_history."),
+        "podcast_manager" => Some("podcast."),
+        "premiere_ingest" => Some("premiere_ingest."),
+        "nested_sequences" => Some("nested_sequences."),
+        _ => None,
+    }
+}
+
 fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: bool) -> R<Value> {
     use crate::*;
     use settings_registry::{Origin, OPERATIONS};
-    let settings = runtime_settings()?;
     let built_in = OPERATIONS
         .iter()
         .find(|op| op.0 == name)
@@ -9500,6 +9790,60 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
         .as_object()
         .ok_or("Expected an argument object")?
         .clone();
+    let scoped_delivery_action = if name == "network_delivery" {
+        explicit
+            .get("action")
+            .and_then(Value::as_str)
+            .unwrap_or("deliver")
+    } else {
+        ""
+    };
+    let scoped_projector_action = if name == "output_projector" {
+        explicit
+            .get("action")
+            .and_then(Value::as_str)
+            .unwrap_or("status")
+    } else {
+        ""
+    };
+    let scoped_prefix = operation_settings_prefix(
+        name,
+        scoped_delivery_action,
+        scoped_projector_action,
+        &explicit,
+    );
+    let include_mode = matches!(scoped_prefix, Some("audio.")) || name == "speech_boost";
+    let settings = runtime_settings_scoped(include_mode, |k| {
+        k == name
+            || scoped_prefix.is_some_and(|prefix| k.starts_with(prefix))
+            || (name == "speech_boost" && k == "output.container")
+            || (name == "library_search" && k == "library.credits.include_nfo")
+            || (name == "actor_director_tag_search"
+                && matches!(
+                    k,
+                    "library.credits.online_enabled"
+                        | "library.credits.metadata_source"
+                        | "library.credits.timeout_ms"
+                        | "library.credits.conflict_policy"
+                        | "library.credits.workers"
+                        | "library.credits.source_workers"
+                        | "library.credits.include_nfo"
+                        | "library.credits.write_nfo"
+                ))
+            || (name == "per_app_audio"
+                && matches!(
+                    k,
+                    "capture.per_app_audio_mode"
+                        | "capture.per_app_audio_bit_depth"
+                        | "capture.per_app_audio_bitrate_kbps"
+                        | "capture.per_app_audio_format"
+                        | "capture.mute_speakers_while_recording"
+                        | "capture.audio_source"
+                        | "capture.per_app_audio_sample_rate_hz"
+                        | "capture.per_app_audio_channel_layout"
+                        | "capture.per_app_audio_channels"
+                ))
+    })?;
     if name == "autopilot" {
         autopilot::validate_fields(&explicit, false)?;
     }
@@ -10483,104 +10827,12 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
             }
         }
     }
-    if let Some(prefix) = match name {
-        "ad_breaks" => Some("ad_breaks."),
-        crate::post_save_verification::OPERATION => Some(crate::post_save_verification::SETTINGS_PREFIX),
-        "silence_splitting" => Some("silence_splitting."),
-        "render_queue" => Some("render."),
-        "photo_slideshow" => Some("slideshow."),
-        "audio_visualization" => Some("audio_visualization."),
-        "transport_srt" => Some("srt."),
-        "transport_rist" => Some("rist."),
-        "time_remap" => Some("time_remap."),
-        "frame_interpolation" => Some("frame_interpolation."),
-        "keyframe_restoration" => Some("keyframe_restoration."),
-        "motion_blur" => Some("motion_blur."),
-        "alpha_channel_export" => Some("alpha_channel_export."),
-        "subtitle_image_recognition" => Some("subtitle_image_recognition."),
-        "dpx_sequence_export" => Some("dpx_sequence_export."),
-        "radiance_hdr_export" => Some("radiance_hdr_export."),
-        "png_sequence" => Some("png_sequence."),
-        "tiff_sequence_export" => Some("tiff_sequence."),
-        "cineon_sequence_export" => Some("cineon_sequence_export."),
-        "contact_sheet" => Some("contact_sheet."),
-        "hdr_metadata" => Some("hdr_metadata."),
-        "webp_sequence" => Some("webp_sequence."),
-        "jpeg_sequence" => Some("jpeg_sequence."),
-        "qoi_sequence" => Some("qoi_sequence."),
-        "bmp_sequence" => Some("bmp_sequence."),
-        "psd_sequence" => Some("psd_sequence."),
-        "library_playlists" => Some("library_playlists."),
-        "farbfeld_sequence" => Some("farbfeld_sequence."),
-        "copy_repair" => Some("copy_repair."),
-        "verified_copy_repair" => Some("copy_repair."),
-        "dds_sequence" => Some("dds_sequence."),
-        "sgi_rgb_sequence" => Some("sgi_rgb_sequence."),
-        "pcx_sequence" => Some("pcx_sequence."),
-        "jpeg_xl_sequence_export" => Some("jpeg_xl_sequence_export."),
-        "audio_track_splitter" => Some("audio_track_splitter."),
-        "audio_stem_separation" => Some("audio_stem_separation."),
-        "music_video_rip" => Some("music_video_rip."),
-        "audio_ducking" => Some("audio_ducking."),
-        "intro_credits_markers" => Some("intro_credits_markers."),
-        "spherical_video" => Some("spherical_video."),
-        "spectral_audio_editor" => Some("spectral_audio_editor."),
-        "audio_fingerprint" => Some("audio_fingerprint."),
-        "cd_rip" => Some("cd_rip."),
-        "audials_autotag" => Some("audials_autotag."),
-        "layout_scaling" => Some("layout."),
-        "ab_compare" => Some("ab_compare."),
-        "network_delivery" if delivery_action != "verify" => Some("network_delivery."),
-        "legacy_intake" => Some("legacy_intake."),
-        "preview_viewport" => Some("preview_viewport."),
-        "dvd_remote" => Some("dvd_remote."),
-        "watch_state" => Some("watch_state."),
-        "subtitle_search" => Some("subtitle_search."),
-        "delivery_presets" => Some("delivery_presets."),
-        "output_projector" if output_projector_action != "configure" => Some("output_projector."),
-        "captions" => Some("captions."),
-        "caption_burn_in" => Some("caption_burn_in."),
-        "teleprompter_overlay" => Some("teleprompter_overlay."),
-        "timecode_slate" => Some("timecode_slate."),
-        "tga_sequence_export" => Some("tga_sequence_export."),
-        "animated_gif" => Some("animated_gif."),
-        "restore_presets" => Some("restore_presets."),
-        "vc3_codec" => Some("vc3."),
-        "scene_collections" => Some("scene_collections."),
-        "scene_cut" => Some("scene_cut."),
-        "combing_detection" => Some("combing_detection."),
-        "target_quality_encoding" => Some("target_quality_encoding."),
-        "generation_loss_detection" => Some("generation_loss_detection."),
-        "beat_analysis" => Some("beat_analysis."),
-        // The control-surface settings carry the ports the surface sends
-        // from and receives on, the feedback switch and the profile the
-        // surface starts on.
-        "midi_control" => Some("midi."),
-        "broadcast_capture" => Some("broadcast_capture."),
-        "video_capture_device" => Some("video_capture_device."),
-        // The sound settings carry the output format, bitrate, delivery
-        // loudness, peak ceiling and limiter timing; they drive loudness,
-        // mastering and routing once the user has configured them.
-        "audio_loudness" | "audio_mastering" | "audio_route" | "live_voice_chain" => Some("audio."),
-        // The extra speech-boost track carries its own band, gate and front-end
-        // settings, so its saved settings sit under the operation's own name.
-        "speech_boost" => Some("speech_boost."),
-        // The spoken-language reading keeps its own confidence floor, read
-        // length and disagreement policy beside the operation that asks for it.
-        "spoken_language" => Some("disc.spoken_language_"),
-        "disc_mastering" => Some("burn."),
-        "web_page" => Some("web_page."),
-        "watch_folder_auto_convert" => Some("watch_folder_auto_convert."),
-        "iso_archive" => Some("iso_archive."),
-        "radio_recorder" if !targets_radio_recorder_store(&explicit) => Some("radio."),
-        // The song history keeps its retention window and its audio-retention
-        // switch beside the operation that writes the history.
-        "radio_song_history" => Some("radio_song_history."),
-        "podcast_manager" => Some("podcast."),
-        "premiere_ingest" => Some("premiere_ingest."),
-        "nested_sequences" => Some("nested_sequences."),
-        _ => None,
-    } {
+    if let Some(prefix) = operation_settings_prefix(
+        name,
+        &delivery_action,
+        &output_projector_action,
+        &explicit,
+    ) {
         for descriptor in settings.descriptors() {
             let key = descriptor.key;
             let Some(field) = key.strip_prefix(prefix) else {
@@ -14830,6 +15082,12 @@ pub fn settings_command(args: &[String]) -> R<String> {
         .filter(|(key, _)| _writer.is_some() && UNIFIED_KEYS.contains(key));
     let mut settings = if replacement.is_some() {
         crate::settings_registry::SettingsRegistry::new()
+    } else if args.first().map(String::as_str) == Some("--settings-get") {
+        if let Some(raw_key) = args.get(1) {
+            runtime_settings_for_setting_get(raw_key)?
+        } else {
+            runtime_settings()?
+        }
     } else {
         runtime_settings()?
     };

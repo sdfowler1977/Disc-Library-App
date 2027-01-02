@@ -23832,11 +23832,13 @@ impl App {
                 "apply_sdi_settings" => {
                     self.operation.action = "configure";
                     self.operation.action_explicit = true;
-                    let _ = surface.dispatch("apply_sdi_settings", None, Some(&mut reg))?;
-                    reg.save_file(&crate::queue::home().join("studio.json"))
+                    let mut live_reg = crate::engine_cli::runtime_settings()?;
+                    let _ = surface.dispatch("apply_sdi_settings", None, Some(&mut live_reg))?;
+                    live_reg
+                        .save_file(&crate::queue::home().join("studio.json"))
                         .map_err(|e| e.to_string())?;
                     let mut engine_settings = crate::screen_capture::config::EngineSettings::load();
-                    crate::screen_capture::settings::apply_studio(&mut engine_settings, &reg)?;
+                    crate::screen_capture::settings::apply_studio(&mut engine_settings, &live_reg)?;
                     engine_settings.save()?;
                     self.operation.last_response = None;
                     self.operation.result = surface.render_lines().join("\n");

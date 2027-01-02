@@ -14059,7 +14059,7 @@ impl App for Desktop {
             }
             "settings_get" => {
                 let key = field(x, "key")?;
-                let mut reg = crate::engine_cli::runtime_settings()?;
+                let mut reg = crate::engine_cli::runtime_settings_for_setting_get(key)?;
                 if key == "enc.device" {
                     crate::engine_cli::sync_encode_device_from_settings(&mut reg);
                 } else if key == "enc.target_height" {

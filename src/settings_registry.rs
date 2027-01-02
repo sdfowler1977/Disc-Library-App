@@ -391,7 +391,13 @@ fn setting_value_from_json(
             return Ok(SettingValue::Text(v.to_string()));
         }
     }
-    SettingValue::from_json(value, kind)
+    SettingValue::from_json(value, kind).map_err(|err| match err {
+        RegistryError::Malformed { reason } => RegistryError::Refused {
+            key: key.to_owned(),
+            reason,
+        },
+        other => other,
+    })
 }
 
 /// The JSON a whole number is written as. A count that runs past the signed
@@ -2254,7 +2260,7 @@ const LEGACY_KEY_ALIASES: &[(&str, &str)] = &[
 ];
 
 /// The name a saved key reads as now.
-fn canonical_key(key: &str) -> &str {
+pub fn canonical_key(key: &str) -> &str {
     LEGACY_KEY_ALIASES
         .iter()
         .find(|(old, _)| *old == key)
@@ -6619,12 +6625,33 @@ impl SettingsRegistry {
         Self::from_json_value_with_devices(document, None)
     }
 
+    /// Whether `key`'s effective value depends on the active product mode.
+    pub fn key_depends_on_mode(&self, key: &str) -> bool {
+        let key = canonical_key(key);
+        key == MODE_KEY || self.presets.values().any(|preset| preset.contains_key(key))
+    }
+
     /// Read a registry from a document using an already-discovered compute
     /// device inventory for `enc.device` validation.
     pub fn from_json_value_with_devices(
         document: &Value,
         compute_devices: Option<Vec<ComputeDevice>>,
     ) -> Result<Self, RegistryError> {
+        Self::from_json_value_scoped(document, compute_devices, true, |_| true)
+    }
+
+    /// Read a registry from a document, validating top-level structure and
+    /// only the keys accepted by `include_key` (ignoring unrelated keys in
+    /// `profile`, `overrides`, and `proposals`).
+    pub fn from_json_value_scoped<F>(
+        document: &Value,
+        compute_devices: Option<Vec<ComputeDevice>>,
+        include_mode: bool,
+        mut include_key: F,
+    ) -> Result<Self, RegistryError>
+    where
+        F: FnMut(&str) -> bool,
+    {
         const ALLOWED_TOP_LEVEL: &[&str] = &[
             "mode",
             "capture_mode",
@@ -6658,14 +6685,23 @@ impl SettingsRegistry {
             .or_else(|| object.get("capture_mode"))
             .or_else(|| object.get("adv.capture_mode"));
         if let Some(value) = mode_text {
-            let text = value.as_str().ok_or_else(|| RegistryError::Malformed {
-                reason: "the capture mode must be a name".to_owned(),
-            })?;
-            let mode = Mode::parse(text).ok_or_else(|| RegistryError::Malformed {
-                reason: format!("the saved capture mode {text:?} is not a mode this program knows"),
-            })?;
-            registry.set_mode(mode);
+            if include_mode {
+                let text = value.as_str().ok_or_else(|| RegistryError::Malformed {
+                    reason: "the capture mode must be a name".to_owned(),
+                })?;
+                let mode = Mode::parse(text).ok_or_else(|| RegistryError::Malformed {
+                    reason: format!(
+                        "the saved capture mode {text:?} is not a mode this program knows"
+                    ),
+                })?;
+                registry.set_mode(mode);
+            } else if let Some(mode) = value.as_str().and_then(Mode::parse) {
+                registry.set_mode(mode);
+            }
         }
+
+        let mirror_replay =
+            include_key("replay.retention_seconds") || include_key("replay.retention_ms");
 
         for (section, origin) in [
             ("profile", Origin::Profile),
@@ -6677,8 +6713,11 @@ impl SettingsRegistry {
             let values = values.as_object().ok_or_else(|| RegistryError::Malformed {
                 reason: format!("the {section} section must be an object"),
             })?;
-            for (key, value) in values {
-                let key = canonical_key(key);
+            for (raw_key, value) in values {
+                let key = canonical_key(raw_key);
+                if !include_key(key) {
+                    continue;
+                }
                 let descriptor = registry
                     .descriptor(key)
                     .ok_or_else(|| RegistryError::UnknownKey {
@@ -6700,33 +6739,35 @@ impl SettingsRegistry {
                 registry.check_persisted_value(descriptor, &parsed)?;
                 registry.write_layer(key, parsed, origin);
             }
-            if values.contains_key("replay.retention_seconds")
-                && !values.contains_key("replay.retention_ms")
-            {
-                if let Some(secs) = values
-                    .get("replay.retention_seconds")
-                    .and_then(Value::as_i64)
+            if mirror_replay {
+                if values.contains_key("replay.retention_seconds")
+                    && !values.contains_key("replay.retention_ms")
                 {
-                    let ms = secs.checked_mul(1000).ok_or_else(|| RegistryError::Refused {
-                        key: "replay.retention_seconds".to_owned(),
-                        reason: "replay retention overflows milliseconds".into(),
-                    })?;
-                    registry.write_layer(
-                        "replay.retention_ms",
-                        SettingValue::Int(i128::from(ms)),
-                        origin,
-                    );
-                }
-            } else if values.contains_key("replay.retention_ms")
-                && !values.contains_key("replay.retention_seconds")
-            {
-                if let Some(ms) = values.get("replay.retention_ms").and_then(Value::as_i64) {
-                    let secs = ((ms - 1) / 1000) + 1;
-                    registry.write_layer(
-                        "replay.retention_seconds",
-                        SettingValue::Int(i128::from(secs)),
-                        origin,
-                    );
+                    if let Some(secs) = values
+                        .get("replay.retention_seconds")
+                        .and_then(Value::as_i64)
+                    {
+                        let ms = secs.checked_mul(1000).ok_or_else(|| RegistryError::Refused {
+                            key: "replay.retention_seconds".to_owned(),
+                            reason: "replay retention overflows milliseconds".into(),
+                        })?;
+                        registry.write_layer(
+                            "replay.retention_ms",
+                            SettingValue::Int(i128::from(ms)),
+                            origin,
+                        );
+                    }
+                } else if values.contains_key("replay.retention_ms")
+                    && !values.contains_key("replay.retention_seconds")
+                {
+                    if let Some(ms) = values.get("replay.retention_ms").and_then(Value::as_i64) {
+                        let secs = ((ms - 1) / 1000) + 1;
+                        registry.write_layer(
+                            "replay.retention_seconds",
+                            SettingValue::Int(i128::from(secs)),
+                            origin,
+                        );
+                    }
                 }
             }
         }
@@ -6735,8 +6776,11 @@ impl SettingsRegistry {
             let values = values.as_object().ok_or_else(|| RegistryError::Malformed {
                 reason: "the proposals section must be an object".to_owned(),
             })?;
-            for (key, value) in values {
-                let key = canonical_key(key);
+            for (raw_key, value) in values {
+                let key = canonical_key(raw_key);
+                if !include_key(key) {
+                    continue;
+                }
                 let descriptor = registry
                     .descriptor(key)
                     .ok_or_else(|| RegistryError::UnknownKey {

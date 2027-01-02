@@ -435,7 +435,9 @@ pub fn convert_batch(
     // to the video save location. When neither location is configured the
     // destination folder stays the default, and a routed destination that
     // already exists is never silently replaced.
-    let save_locations = crate::save_locations::SaveLocations::load()?;
+    let save_locations = crate::save_locations::SaveLocations::load_for_kind(
+        crate::save_locations::OutputKind::of_target_format(format),
+    )?;
     report.audio_directory = save_locations
         .audio_dir
         .as_ref()

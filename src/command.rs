@@ -538,7 +538,7 @@ fn cli_queen_dvd(a: &[String], guided_dvd: bool) -> R<String> {
 #[inline(never)]
 fn cli_convert(a: &[String]) -> R<String> {
     let arg = |n: usize| a.get(n).map(String::as_str).ok_or("Missing argument".to_string());
-    crate::engine_cli::sync_memory_budget_settings()?;
+    crate::engine_cli::sync_memory_budget_settings_for_conversion()?;
     let src=std::path::absolute(arg(2)?).msg()?;
     let dst=std::path::absolute(arg(3)?).msg()?;
     const PROFILE_FLAGS: [&str; 30] = [
@@ -739,17 +739,17 @@ fn cli_convert(a: &[String]) -> R<String> {
         // Report where the completed output was saved. The single-file form
         // names its output explicitly, so the per-job override is preserved;
         // the line appears whenever a separate save location is configured.
-        let save_locations = crate::save_locations::SaveLocations::load()?;
-        if save_locations.configured() {
-            let plan = crate::save_locations::route(&req.output, true, &save_locations)?;
-            Ok(format!(
-                "{summary}\nSaved to {} ({})",
-                plan.destination.display(),
-                plan.rule.label()
-            ))
-        } else {
-            Ok(summary)
+        if let Ok(save_locations) = crate::save_locations::SaveLocations::load() {
+            if save_locations.configured() {
+                let plan = crate::save_locations::route(&req.output, true, &save_locations)?;
+                return Ok(format!(
+                    "{summary}\nSaved to {} ({})",
+                    plan.destination.display(),
+                    plan.rule.label()
+                ));
+            }
         }
+        Ok(summary)
     }
 }
 
@@ -984,7 +984,22 @@ fn cli_pipeline(a: &[String]) -> R<String> {
         Some(intermediate)
     } else { None };
     request.hardware=!a.iter().any(|s|s=="--cpu");
-    let studio = crate::engine_cli::runtime_settings()?;
+    let mut needed_picture_keys: Vec<&'static str> = Vec::new();
+    if !a.iter().any(|s| s == "--denoise" || s == "--no-denoise")
+        && crate::overrides::studio_environment("upscale.denoise")?.is_none()
+    {
+        needed_picture_keys.push("upscale.denoise");
+    }
+    if !a.iter().any(|s| s == "--sharpen" || s == "--no-sharpen")
+        && crate::overrides::studio_environment("upscale.sharpen")?.is_none()
+    {
+        needed_picture_keys.push("upscale.sharpen");
+    }
+    let studio = if needed_picture_keys.is_empty() {
+        crate::settings_registry::SettingsRegistry::new()
+    } else {
+        crate::engine_cli::runtime_settings_for_keys(&needed_picture_keys, false)?
+    };
     crate::engine_cli::sync_memory_budget_settings()?;
     crate::engine_cli::sync_hardware_decode_settings()?;
     request.denoise = crate::engine_cli::picture_option(&studio, a, "denoise")?;
