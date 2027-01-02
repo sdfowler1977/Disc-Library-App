@@ -185,6 +185,7 @@ mod dpx_sequence;
 mod tiff_sequence;
 mod film_log_sequence;
 mod contact_sheet;
+mod playback_preview_thumbnails;
 mod webp;
 mod webp_sequence;
 mod jpeg_sequence;

@@ -9116,12 +9116,76 @@ pub fn operation_cancellable(
             let x = operation_input(name, input, false)?;
             crate::tga_sequence::operation_with_cancel(&x, Some(cancel))
         }
+        "playback_preview_thumbnails" => {
+            sync_memory_budget_settings()?;
+            let x = operation_input(name, input, false)?;
+            playback_preview_thumbnails_operation(&x, Some(cancel))
+        }
         _ => execute_operation(name, input, false, None),
     }
 }
 
 pub fn gui_operation(name: &str, input: &str) -> R<Value> {
     execute_operation(name, input, true, None)
+}
+
+fn host_value_to_preview_json(value: &Value) -> crate::playback_preview_thumbnails::JsonValue {
+    use crate::playback_preview_thumbnails::JsonValue;
+    match value {
+        Value::Null => JsonValue::Null,
+        Value::Bool(flag) => JsonValue::Bool(*flag),
+        Value::Number(number) => {
+            if let Some(u) = number.as_u64() {
+                JsonValue::UInt(u)
+            } else if let Some(i) = number.as_i64() {
+                JsonValue::Int(i)
+            } else if let Some(f) = number.as_f64().filter(|n| n.is_finite()) {
+                JsonValue::Float(f)
+            } else {
+                JsonValue::Null
+            }
+        }
+        Value::String(text) => JsonValue::String(text.clone()),
+        Value::Array(items) => {
+            JsonValue::Array(items.iter().map(host_value_to_preview_json).collect())
+        }
+        Value::Object(entries) => JsonValue::Object(
+            entries
+                .iter()
+                .map(|(k, v)| (k.clone(), host_value_to_preview_json(v)))
+                .collect(),
+        ),
+    }
+}
+
+fn preview_json_to_host_value(value: crate::playback_preview_thumbnails::JsonValue) -> Value {
+    use crate::playback_preview_thumbnails::JsonValue;
+    match value {
+        JsonValue::Null => Value::Null,
+        JsonValue::Bool(flag) => Value::Bool(flag),
+        JsonValue::UInt(u) => Value::from(u),
+        JsonValue::Int(i) => Value::from(i),
+        JsonValue::Float(f) => Value::from(f),
+        JsonValue::String(text) => Value::String(text),
+        JsonValue::Array(items) => {
+            Value::Array(items.into_iter().map(preview_json_to_host_value).collect())
+        }
+        JsonValue::Object(entries) => Value::Object(
+            entries
+                .into_iter()
+                .map(|(k, v)| (k, preview_json_to_host_value(v)))
+                .collect(),
+        ),
+    }
+}
+
+pub(crate) fn playback_preview_thumbnails_operation(
+    fields: &Value,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
+) -> R<Value> {
+    let request = host_value_to_preview_json(fields);
+    let response = crate::playback_preview_thumbnails::operation_value(&request, cancel)?;
+    Ok(preview_json_to_host_value(response))
 }
 
 pub(crate) fn teleprompter_operation(
@@ -10526,6 +10590,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
         "tiff_sequence_export" => Some("tiff_sequence."),
         "cineon_sequence_export" => Some("cineon_sequence_export."),
         "contact_sheet" => Some("contact_sheet."),
+        "playback_preview_thumbnails" => Some("playback_preview_thumbnails."),
         "hdr_metadata" => Some("hdr_metadata."),
         "webp_sequence" => Some("webp_sequence."),
         "jpeg_sequence" => Some("jpeg_sequence."),
@@ -11582,6 +11647,7 @@ fn run_operation_inner(
         "tiff_sequence_export" => crate::tiff_sequence::operation(&x),
         "cineon_sequence_export" => crate::film_log_sequence::operation(&x),
         "contact_sheet" => crate::contact_sheet::operation(&x),
+        "playback_preview_thumbnails" => playback_preview_thumbnails_operation(&x, None),
         "watch_state" if x["action"] == "library" => {
             let catalog = library_catalog::Catalog::open(&library_catalog_config().catalog_dir)?;
             crate::watch_state::operation_with_catalog(
