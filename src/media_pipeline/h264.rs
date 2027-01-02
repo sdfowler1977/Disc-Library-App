@@ -19935,17 +19935,28 @@ impl BaselineH264Decoder {
     }
 
     pub fn resident_bytes(&self) -> u64 {
-        let mut bytes = Self::parameter_bytes()
-            + (self.dpb.capacity() * std::mem::size_of::<RefPic>()) as u64;
+        let mut bytes = Self::parameter_bytes().saturating_add(
+            u64::try_from(self.dpb.capacity())
+                .unwrap_or(u64::MAX)
+                .saturating_mul(std::mem::size_of::<RefPic>() as u64),
+        );
         for pic in &self.dpb {
-            bytes += (pic.y.capacity()
-                + pic.u.capacity()
-                + pic.v.capacity()
-                + pic.col_grid.capacity() * std::mem::size_of::<ColSubBlock>())
-                as u64;
+            let pic_bytes = u64::try_from(pic.y.capacity())
+                .unwrap_or(u64::MAX)
+                .saturating_add(u64::try_from(pic.u.capacity()).unwrap_or(u64::MAX))
+                .saturating_add(u64::try_from(pic.v.capacity()).unwrap_or(u64::MAX))
+                .saturating_add(
+                    u64::try_from(pic.col_grid.capacity())
+                        .unwrap_or(u64::MAX)
+                        .saturating_mul(std::mem::size_of::<ColSubBlock>() as u64),
+                );
+            bytes = bytes.saturating_add(pic_bytes);
         }
         if let Some((_, _, y, u, v, _)) = &self.pending_field_frame {
-            bytes += (y.capacity() + u.capacity() + v.capacity()) as u64;
+            bytes = bytes
+                .saturating_add(u64::try_from(y.capacity()).unwrap_or(u64::MAX))
+                .saturating_add(u64::try_from(u.capacity()).unwrap_or(u64::MAX))
+                .saturating_add(u64::try_from(v.capacity()).unwrap_or(u64::MAX));
         }
         bytes
     }

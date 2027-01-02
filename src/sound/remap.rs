@@ -4065,13 +4065,11 @@ enum RenderedChunk {
 }
 
 fn yuv_picture_bytes(p: &YuvPicture) -> u64 {
-    let n = p.y().len() + p.cb().len() + p.cr().len() + p.alpha().map_or(0, <[u16]>::len);
-    (n * size_of::<u16>()) as u64
+    p.plane_capacity_bytes()
 }
 
 fn rgb16_picture_bytes(p: &Picture) -> u64 {
-    let pixels = (p.width() as u64).saturating_mul(p.height() as u64);
-    pixels.saturating_mul(if p.has_alpha() { 8 } else { 6 })
+    p.plane_capacity_bytes()
 }
 
 fn luma_change_u16(left: &[u16], right: &[u16], max_sample: f64) -> f64 {

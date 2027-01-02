@@ -1443,6 +1443,7 @@ pub fn memory_budget_json(status: &crate::memory_budget::BudgetStatus) -> Value 
         "resident_system": status.resident_system,
         "resident_accelerator": status.resident_accelerator,
         "resident_total": status.resident_total,
+        "reserved_host_bytes": crate::memory_budget::shared_reserved_host_bytes(),
         "headroom_system": status.headroom_system,
         "headroom_accelerator": status.headroom_accelerator,
         "over_budget": status.over_budget,

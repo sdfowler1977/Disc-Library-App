@@ -781,6 +781,46 @@ impl Picture {
         self.alpha.as_deref()
     }
 
+    /// Allocated capacity of the colour pixel plane in elements.
+    pub fn pixels_capacity(&self) -> usize {
+        self.pixels.capacity()
+    }
+
+    /// Allocated capacity of the optional alpha plane in elements (`0` when absent).
+    pub fn alpha_capacity(&self) -> usize {
+        self.alpha.as_ref().map_or(0, Vec::capacity)
+    }
+
+    /// Actual allocated heap capacity of every picture plane in bytes,
+    /// including any padding or unused spare `Vec` capacity. Uses saturating
+    /// arithmetic so overflow can never undercount memory.
+    pub fn plane_capacity_bytes(&self) -> u64 {
+        let pixels = u64::try_from(self.pixels.capacity())
+            .unwrap_or(u64::MAX)
+            .saturating_mul(std::mem::size_of::<Colour>() as u64);
+        let alpha = self.alpha.as_ref().map_or(0u64, |plane| {
+            u64::try_from(plane.capacity())
+                .unwrap_or(u64::MAX)
+                .saturating_mul(std::mem::size_of::<u16>() as u64)
+        });
+        pixels.saturating_add(alpha)
+    }
+
+    /// Checked allocated heap capacity of every picture plane in bytes,
+    /// returning `None` on arithmetic overflow.
+    pub fn checked_plane_capacity_bytes(&self) -> Option<u64> {
+        let pixels = u64::try_from(self.pixels.capacity())
+            .ok()?
+            .checked_mul(std::mem::size_of::<Colour>() as u64)?;
+        let alpha = match self.alpha.as_ref() {
+            Some(plane) => u64::try_from(plane.capacity())
+                .ok()?
+                .checked_mul(std::mem::size_of::<u16>() as u64)?,
+            None => 0,
+        };
+        pixels.checked_add(alpha)
+    }
+
     /// Construct a 16-bit picture from packed 8-bit RGB24 bytes.
     pub fn from_rgb24(width: usize, height: usize, rgb: &[u8]) -> Result<Picture, TimeRemapError> {
         let w = u32::try_from(width).map_err(|_| invalid("picture width overflows u32"))?;
@@ -902,6 +942,38 @@ impl Picture {
             .map(|colour| Picture::luma(*colour))
             .collect()
     }
+}
+
+/// Sum the allocated picture-plane capacity bytes across shared `Arc<Picture>`
+/// references, deduplicating by allocation pointer so shared pictures are
+/// counted once without double counting.
+pub fn shared_pictures_plane_capacity_bytes<'a>(
+    pictures: impl IntoIterator<Item = &'a std::sync::Arc<Picture>>,
+) -> u64 {
+    let mut seen = std::collections::HashSet::new();
+    let mut total = 0u64;
+    for pic in pictures {
+        if seen.insert(std::sync::Arc::as_ptr(pic) as usize) {
+            total = total.saturating_add(pic.plane_capacity_bytes());
+        }
+    }
+    total
+}
+
+/// Sum the allocated picture-plane capacity bytes across shared `Arc<YuvPicture>`
+/// references, deduplicating by allocation pointer so shared pictures are
+/// counted once without double counting.
+pub fn shared_yuv_pictures_plane_capacity_bytes<'a>(
+    pictures: impl IntoIterator<Item = &'a std::sync::Arc<YuvPicture>>,
+) -> u64 {
+    let mut seen = std::collections::HashSet::new();
+    let mut total = 0u64;
+    for pic in pictures {
+        if seen.insert(std::sync::Arc::as_ptr(pic) as usize) {
+            total = total.saturating_add(pic.plane_capacity_bytes());
+        }
+    }
+    total
 }
 
 /// The picture that lies between two pictures.
@@ -2293,6 +2365,72 @@ impl YuvPicture {
     }
     pub fn alpha(&self) -> Option<&[u16]> {
         self.alpha.as_deref()
+    }
+
+    /// Allocated capacity of the luma plane in `u16` elements.
+    pub fn y_capacity(&self) -> usize {
+        self.y.capacity()
+    }
+
+    /// Allocated capacity of the Cb chroma plane in `u16` elements.
+    pub fn cb_capacity(&self) -> usize {
+        self.cb.capacity()
+    }
+
+    /// Allocated capacity of the Cr chroma plane in `u16` elements.
+    pub fn cr_capacity(&self) -> usize {
+        self.cr.capacity()
+    }
+
+    /// Allocated capacity of the optional alpha plane in `u16` elements (`0` when absent).
+    pub fn alpha_capacity(&self) -> usize {
+        self.alpha.as_ref().map_or(0, Vec::capacity)
+    }
+
+    /// Actual allocated heap capacity of every YCbCr (+ optional alpha) plane
+    /// in bytes, including any padding or unused spare `Vec` capacity. Uses
+    /// saturating arithmetic so overflow can never undercount memory.
+    pub fn plane_capacity_bytes(&self) -> u64 {
+        let sample_bytes = std::mem::size_of::<u16>() as u64;
+        let y = u64::try_from(self.y.capacity())
+            .unwrap_or(u64::MAX)
+            .saturating_mul(sample_bytes);
+        let cb = u64::try_from(self.cb.capacity())
+            .unwrap_or(u64::MAX)
+            .saturating_mul(sample_bytes);
+        let cr = u64::try_from(self.cr.capacity())
+            .unwrap_or(u64::MAX)
+            .saturating_mul(sample_bytes);
+        let alpha = self.alpha.as_ref().map_or(0u64, |plane| {
+            u64::try_from(plane.capacity())
+                .unwrap_or(u64::MAX)
+                .saturating_mul(sample_bytes)
+        });
+        y.saturating_add(cb)
+            .saturating_add(cr)
+            .saturating_add(alpha)
+    }
+
+    /// Checked allocated heap capacity of every YCbCr (+ optional alpha) plane
+    /// in bytes, returning `None` on arithmetic overflow.
+    pub fn checked_plane_capacity_bytes(&self) -> Option<u64> {
+        let sample_bytes = std::mem::size_of::<u16>() as u64;
+        let y = u64::try_from(self.y.capacity())
+            .ok()?
+            .checked_mul(sample_bytes)?;
+        let cb = u64::try_from(self.cb.capacity())
+            .ok()?
+            .checked_mul(sample_bytes)?;
+        let cr = u64::try_from(self.cr.capacity())
+            .ok()?
+            .checked_mul(sample_bytes)?;
+        let alpha = match self.alpha.as_ref() {
+            Some(plane) => u64::try_from(plane.capacity())
+                .ok()?
+                .checked_mul(sample_bytes)?,
+            None => 0,
+        };
+        y.checked_add(cb)?.checked_add(cr)?.checked_add(alpha)
     }
     pub fn chroma_dimensions(&self) -> (u32, u32) {
         self.chroma.chroma_dimensions(self.width, self.height)

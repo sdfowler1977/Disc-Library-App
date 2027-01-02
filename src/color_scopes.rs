@@ -153,9 +153,24 @@ fn frame_bytes_for(samples: usize) -> R<u64> {
 }
 
 pub(crate) fn frame_resident_bytes(frame: &Frame) -> u64 {
-    (frame.red.len() as u64)
-        .saturating_mul(std::mem::size_of::<u16>() as u64)
-        .saturating_mul(if frame.alpha.is_some() { 4 } else { 3 })
+    let sample_bytes = std::mem::size_of::<u16>() as u64;
+    let red = u64::try_from(frame.red.capacity())
+        .unwrap_or(u64::MAX)
+        .saturating_mul(sample_bytes);
+    let green = u64::try_from(frame.green.capacity())
+        .unwrap_or(u64::MAX)
+        .saturating_mul(sample_bytes);
+    let blue = u64::try_from(frame.blue.capacity())
+        .unwrap_or(u64::MAX)
+        .saturating_mul(sample_bytes);
+    let alpha = frame.alpha.as_ref().map_or(0u64, |plane| {
+        u64::try_from(plane.capacity())
+            .unwrap_or(u64::MAX)
+            .saturating_mul(sample_bytes)
+    });
+    red.saturating_add(green)
+        .saturating_add(blue)
+        .saturating_add(alpha)
 }
 
 /// The largest value a sample of the internal plane carries.

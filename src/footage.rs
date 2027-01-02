@@ -46,6 +46,25 @@ pub enum PrecisionFrame {
     Rgb16(disc_library::time_remap::Picture),
 }
 
+impl PrecisionFrame {
+    /// Actual allocated heap capacity of every picture plane in bytes,
+    /// including any padding or unused spare `Vec` capacity.
+    pub fn plane_capacity_bytes(&self) -> u64 {
+        match self {
+            PrecisionFrame::Yuv(yuv) => yuv.plane_capacity_bytes(),
+            PrecisionFrame::Rgb16(pic) => pic.plane_capacity_bytes(),
+        }
+    }
+
+    /// Checked allocated heap capacity of every picture plane in bytes.
+    pub fn checked_plane_capacity_bytes(&self) -> Option<u64> {
+        match self {
+            PrecisionFrame::Yuv(yuv) => yuv.checked_plane_capacity_bytes(),
+            PrecisionFrame::Rgb16(pic) => pic.checked_plane_capacity_bytes(),
+        }
+    }
+}
+
 /// Decoded studio clip preserving bit depth (8/10/12/16-bit), chroma subsampling
 /// (4:2:0 / 4:2:2 / 4:4:4), alpha, and colourimetry alongside all audio tracks.
 #[derive(Debug, Clone)]
@@ -3059,7 +3078,10 @@ impl PrecisionVideoReader {
             .map(|a| (a.samples.len() * std::mem::size_of::<f32>()) as u64)
             .collect();
         let est_audio: u64 = audio_track_estimated_bytes.iter().copied().sum();
-        let loaded_video_bytes: u64 = clip.frames.iter().map(precision_frame_bytes).sum();
+        let loaded_video_bytes: u64 = clip
+            .frames
+            .iter()
+            .fold(0u64, |acc, frame| acc.saturating_add(precision_frame_bytes(frame)));
         let header = PrecisionHeader {
             width: clip.width,
             height: clip.height,
@@ -3845,20 +3867,7 @@ impl PrecisionVideoReader {
 }
 
 pub(crate) fn precision_frame_bytes(frame: &PrecisionFrame) -> u64 {
-    match frame {
-        PrecisionFrame::Yuv(y) => {
-            let samples = y.y().len()
-                + y.cb().len()
-                + y.cr().len()
-                + y.alpha().map_or(0, <[u16]>::len);
-            (samples * std::mem::size_of::<u16>()) as u64
-        }
-        PrecisionFrame::Rgb16(p) => {
-            let pixels = (p.width() as usize).saturating_mul(p.height() as usize);
-            let per_px = if p.has_alpha() { 8usize } else { 6usize };
-            (pixels * per_px) as u64
-        }
-    }
+    frame.plane_capacity_bytes()
 }
 
 /// Progress snapshot reported to a caller-supplied budget guard BEFORE

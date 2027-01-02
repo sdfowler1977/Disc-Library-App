@@ -1388,27 +1388,26 @@ impl CachedPreviewFrame {
         }
     }
 
-    /// Total pixel buffer bytes retained by this cached entry.
+    /// Total allocated pixel buffer capacity bytes retained by this cached
+    /// entry, including spare capacity or padding.
     pub fn retained_bytes(&self) -> usize {
         self.before
-            .len()
+            .capacity()
             .saturating_mul(std::mem::size_of::<u32>())
-            .saturating_add(
-                self.after
-                    .as_ref()
-                    .map_or(0, |buf| buf.len().saturating_mul(std::mem::size_of::<u32>())),
-            )
+            .saturating_add(self.after.as_ref().map_or(0, |buf| {
+                buf.capacity().saturating_mul(std::mem::size_of::<u32>())
+            }))
     }
 
     /// Total bytes of this entry currently backed by live RAII R16 leases.
     pub fn leased_bytes(&self) -> usize {
         self.before_lease
             .as_ref()
-            .map_or(0, |l| l.bytes() as usize)
+            .map_or(0, |l| usize::try_from(l.bytes()).unwrap_or(usize::MAX))
             .saturating_add(
                 self.after_lease
                     .as_ref()
-                    .map_or(0, |l| l.bytes() as usize),
+                    .map_or(0, |l| usize::try_from(l.bytes()).unwrap_or(usize::MAX)),
             )
     }
 
@@ -1417,21 +1416,45 @@ impl CachedPreviewFrame {
         self.retained_bytes().saturating_sub(self.leased_bytes())
     }
 
-    /// Atomically acquire RAII R16 memory leases for any unleased pixel buffers
-    /// held by this entry (uncapped in YOLO mode).
+    /// Atomically acquire or expand RAII R16 memory leases for any unleased
+    /// allocated pixel buffer capacity held by this entry (uncapped in YOLO
+    /// mode).
     pub fn ensure_leased(&mut self, unreserved_resident: usize) -> Result<(), String> {
-        if self.before_lease.is_none() && !self.before.is_empty() {
-            let bytes = self
-                .before
-                .len()
-                .saturating_mul(std::mem::size_of::<u32>());
-            self.before_lease = Some(reserve_preview_memory(bytes, unreserved_resident)?);
+        let before_bytes = self
+            .before
+            .capacity()
+            .checked_mul(std::mem::size_of::<u32>())
+            .ok_or("Picture size overflow")?;
+        if before_bytes > 0 {
+            let before_u64 = u64::try_from(before_bytes).map_err(|_| "Picture size overflow")?;
+            match self.before_lease.as_mut() {
+                None => {
+                    self.before_lease =
+                        Some(reserve_preview_memory(before_bytes, unreserved_resident)?);
+                }
+                Some(lease) if before_u64 > lease.bytes() => {
+                    lease.expand(before_u64 - lease.bytes(), unreserved_resident as u64)?;
+                }
+                Some(_) => {}
+            }
         }
-        if self.after_lease.is_none() {
-            if let Some(ref after) = self.after {
-                if !after.is_empty() {
-                    let bytes = after.len().saturating_mul(std::mem::size_of::<u32>());
-                    self.after_lease = Some(reserve_preview_memory(bytes, unreserved_resident)?);
+        if let Some(ref after) = self.after {
+            let after_bytes = after
+                .capacity()
+                .checked_mul(std::mem::size_of::<u32>())
+                .ok_or("Picture size overflow")?;
+            if after_bytes > 0 {
+                let after_u64 =
+                    u64::try_from(after_bytes).map_err(|_| "Picture size overflow")?;
+                match self.after_lease.as_mut() {
+                    None => {
+                        self.after_lease =
+                            Some(reserve_preview_memory(after_bytes, unreserved_resident)?);
+                    }
+                    Some(lease) if after_u64 > lease.bytes() => {
+                        lease.expand(after_u64 - lease.bytes(), unreserved_resident as u64)?;
+                    }
+                    Some(_) => {}
                 }
             }
         }

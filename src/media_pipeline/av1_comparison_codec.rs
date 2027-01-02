@@ -3587,12 +3587,22 @@ struct PendingAv1Frame {
 
 impl PendingAv1Frame {
     fn resident_bytes(&self) -> u64 {
-        let planes = ((self.y_plane.capacity()
-            + self.u_plane.capacity()
-            + self.v_plane.capacity())
-            * 2) as u64;
-        let cdf_count = 1 + usize::from(self.saved_cdfs.is_some());
-        planes.saturating_add((cdf_count * std::mem::size_of::<TileCdfs>()) as u64)
+        let sample_bytes = std::mem::size_of::<u16>() as u64;
+        let planes = u64::try_from(self.y_plane.capacity())
+            .unwrap_or(u64::MAX)
+            .saturating_mul(sample_bytes)
+            .saturating_add(
+                u64::try_from(self.u_plane.capacity())
+                    .unwrap_or(u64::MAX)
+                    .saturating_mul(sample_bytes),
+            )
+            .saturating_add(
+                u64::try_from(self.v_plane.capacity())
+                    .unwrap_or(u64::MAX)
+                    .saturating_mul(sample_bytes),
+            );
+        let cdf_count = 1u64 + u64::from(self.saved_cdfs.is_some());
+        planes.saturating_add(cdf_count.saturating_mul(std::mem::size_of::<TileCdfs>() as u64))
     }
 }
 
@@ -3700,10 +3710,22 @@ impl Av1Decoder {
             if !seen_refs[..seen_ref_len].contains(&ptr) {
                 seen_refs[seen_ref_len] = ptr;
                 seen_ref_len += 1;
-                total = total.saturating_add(
-                    ((slot.y.capacity() + slot.u.capacity() + slot.v.capacity()) * 2
-                        + std::mem::size_of::<DecodedAv1Frame>()) as u64,
-                );
+                let sample_bytes = std::mem::size_of::<u16>() as u64;
+                let plane_bytes = u64::try_from(slot.y.capacity())
+                    .unwrap_or(u64::MAX)
+                    .saturating_mul(sample_bytes)
+                    .saturating_add(
+                        u64::try_from(slot.u.capacity())
+                            .unwrap_or(u64::MAX)
+                            .saturating_mul(sample_bytes),
+                    )
+                    .saturating_add(
+                        u64::try_from(slot.v.capacity())
+                            .unwrap_or(u64::MAX)
+                            .saturating_mul(sample_bytes),
+                    )
+                    .saturating_add(std::mem::size_of::<DecodedAv1Frame>() as u64);
+                total = total.saturating_add(plane_bytes);
             }
         }
         let mut seen_cdfs = [0usize; 8];

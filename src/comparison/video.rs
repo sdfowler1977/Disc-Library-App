@@ -1111,9 +1111,27 @@ fn avc_display(
     budget: &BudgetGuard,
     mut emit: impl FnMut(&DecodedPicture, &BudgetGuard) -> R<()>,
 ) -> R<()> {
-    let planes = frame.y.capacity() + frame.u.capacity() + frame.v.capacity();
+    let planes = u64::try_from(frame.y.capacity())
+        .unwrap_or(u64::MAX)
+        .saturating_add(u64::try_from(frame.u.capacity()).unwrap_or(u64::MAX))
+        .saturating_add(u64::try_from(frame.v.capacity()).unwrap_or(u64::MAX))
+        .saturating_add(
+            u64::try_from(frame.y16.capacity())
+                .unwrap_or(u64::MAX)
+                .saturating_mul(std::mem::size_of::<u16>() as u64),
+        )
+        .saturating_add(
+            u64::try_from(frame.u16_plane.capacity())
+                .unwrap_or(u64::MAX)
+                .saturating_mul(std::mem::size_of::<u16>() as u64),
+        )
+        .saturating_add(
+            u64::try_from(frame.v16_plane.capacity())
+                .unwrap_or(u64::MAX)
+                .saturating_mul(std::mem::size_of::<u16>() as u64),
+        );
     let live = budget.with_reserved(
-        dec.resident_bytes().saturating_add(planes as u64),
+        dec.resident_bytes().saturating_add(planes),
         "AVC reference pictures",
     )?;
     let (p, t, m, fr) = dec.active_color();
@@ -2087,11 +2105,30 @@ struct AvcAccess {
 
 impl AvcAccess {
     fn retained(&self) -> u64 {
-        self.clock.bytes()
-            + self.poc_order.bytes()
-            + self.held.as_ref().map_or(0, |(f, _, _, _)| {
-                (f.y.capacity() + f.u.capacity() + f.v.capacity()) as u64
-            })
+        self.clock
+            .bytes()
+            .saturating_add(self.poc_order.bytes())
+            .saturating_add(self.held.as_ref().map_or(0, |(f, _, _, _)| {
+                u64::try_from(f.y.capacity())
+                    .unwrap_or(u64::MAX)
+                    .saturating_add(u64::try_from(f.u.capacity()).unwrap_or(u64::MAX))
+                    .saturating_add(u64::try_from(f.v.capacity()).unwrap_or(u64::MAX))
+                    .saturating_add(
+                        u64::try_from(f.y16.capacity())
+                            .unwrap_or(u64::MAX)
+                            .saturating_mul(std::mem::size_of::<u16>() as u64),
+                    )
+                    .saturating_add(
+                        u64::try_from(f.u16_plane.capacity())
+                            .unwrap_or(u64::MAX)
+                            .saturating_mul(std::mem::size_of::<u16>() as u64),
+                    )
+                    .saturating_add(
+                        u64::try_from(f.v16_plane.capacity())
+                            .unwrap_or(u64::MAX)
+                            .saturating_mul(std::mem::size_of::<u16>() as u64),
+                    )
+            }))
     }
     fn resident_bytes(&self) -> u64 {
         self.retained()
@@ -2182,7 +2219,25 @@ impl AvcAccess {
                 .checked_add(1)
                 .ok_or("AVC group count overflow")?;
         }
-        let planes = (frame.y.capacity() + frame.u.capacity() + frame.v.capacity()) as u64;
+        let planes = u64::try_from(frame.y.capacity())
+            .unwrap_or(u64::MAX)
+            .saturating_add(u64::try_from(frame.u.capacity()).unwrap_or(u64::MAX))
+            .saturating_add(u64::try_from(frame.v.capacity()).unwrap_or(u64::MAX))
+            .saturating_add(
+                u64::try_from(frame.y16.capacity())
+                    .unwrap_or(u64::MAX)
+                    .saturating_mul(std::mem::size_of::<u16>() as u64),
+            )
+            .saturating_add(
+                u64::try_from(frame.u16_plane.capacity())
+                    .unwrap_or(u64::MAX)
+                    .saturating_mul(std::mem::size_of::<u16>() as u64),
+            )
+            .saturating_add(
+                u64::try_from(frame.v16_plane.capacity())
+                    .unwrap_or(u64::MAX)
+                    .saturating_mul(std::mem::size_of::<u16>() as u64),
+            );
         let held = self.retained() - self.clock.bytes() - self.poc_order.bytes();
         let dec = self.decoder.as_ref().ok_or("No AVC decoder")?;
         let base = budget.with_reserved(held + self.data.capacity() as u64, "AVC coded data")?;

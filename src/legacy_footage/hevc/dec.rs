@@ -654,12 +654,35 @@ impl HevcMainDecoder {
         // Full coded rectangles, including any conformance crop. Reference
         // pictures have their own u16 luma/chroma, motion and reorder storage.
         let mut bytes = 0u64;
+        let sample_bytes = std::mem::size_of::<u16>() as u64;
         for p in &self.dpb {
-            bytes += ((p.y.capacity() + p.u.capacity() + p.v.capacity()) * 2
-                + p.mv_16.capacity() * std::mem::size_of::<MvField>()) as u64;
+            let plane_bytes = u64::try_from(p.y.capacity())
+                .unwrap_or(u64::MAX)
+                .saturating_mul(sample_bytes)
+                .saturating_add(
+                    u64::try_from(p.u.capacity())
+                        .unwrap_or(u64::MAX)
+                        .saturating_mul(sample_bytes),
+                )
+                .saturating_add(
+                    u64::try_from(p.v.capacity())
+                        .unwrap_or(u64::MAX)
+                        .saturating_mul(sample_bytes),
+                )
+                .saturating_add(
+                    u64::try_from(p.mv_16.capacity())
+                        .unwrap_or(u64::MAX)
+                        .saturating_mul(std::mem::size_of::<MvField>() as u64),
+                );
+            bytes = bytes.saturating_add(plane_bytes);
             if p.output_needed {
                 let high = p.depth > 8;
-                bytes += (p.width * p.height * if high { 9 } else { 3 } / 2) as u64;
+                let out_bytes = u64::try_from(p.width)
+                    .unwrap_or(u64::MAX)
+                    .saturating_mul(u64::try_from(p.height).unwrap_or(u64::MAX))
+                    .saturating_mul(if high { 9 } else { 3 })
+                    / 2;
+                bytes = bytes.saturating_add(out_bytes);
             }
         }
         let pixels = self

@@ -385,8 +385,13 @@ impl FrameData {
     /// against the process-wide R16 memory ledger BEFORE allocating (uncapped
     /// in YOLO mode while still recording live bytes and recovering on OOM).
     pub fn try_clone(&self) -> Result<Self, String> {
-        let bytes = self.retained_bytes();
-        let lease = reserve_preview_memory(bytes, self.unreserved_resident_bytes())?;
+        let clone_bytes = self
+            .rgba16
+            .len()
+            .checked_mul(std::mem::size_of::<u16>())
+            .and_then(|v| v.checked_add(self.rgb.len()))
+            .ok_or("Picture buffer overflow")?;
+        let mut lease = reserve_preview_memory(clone_bytes, self.unreserved_resident_bytes())?;
         let mut rgb = Vec::new();
         rgb.try_reserve_exact(self.rgb.len())
             .map_err(|e| format!("Cannot allocate preview: {e}"))?;
@@ -396,6 +401,15 @@ impl FrameData {
             .try_reserve_exact(self.rgba16.len())
             .map_err(|e| format!("Cannot allocate preview: {e}"))?;
         rgba16.extend_from_slice(&self.rgba16);
+        let actual_bytes = rgba16
+            .capacity()
+            .checked_mul(std::mem::size_of::<u16>())
+            .and_then(|v| v.checked_add(rgb.capacity()))
+            .ok_or("Picture buffer overflow")?;
+        let actual_u64 = u64::try_from(actual_bytes).map_err(|_| "Picture buffer overflow")?;
+        if actual_u64 > lease.bytes() {
+            lease.expand(actual_u64 - lease.bytes(), self.unreserved_resident_bytes() as u64)?;
+        }
         Ok(Self {
             width: self.width,
             height: self.height,
@@ -405,26 +419,38 @@ impl FrameData {
             has_alpha: self.has_alpha,
             color: self.color.clone(),
             media: self.media.clone(),
-            decode: self.decode,
+            decode: DecodeTelemetry {
+                workers: self.decode.workers,
+                peak_bytes: self.decode.peak_bytes.max(actual_bytes),
+                chunk_bytes: self.decode.chunk_bytes,
+            },
             memory_lease: Some(lease),
         })
     }
-    /// Total pixel buffer bytes currently retained by this frame (`rgba16` + `rgb`).
+
+    /// Total allocated pixel buffer capacity bytes currently retained by this
+    /// frame (`rgba16.capacity() * 2 + rgb.capacity()`), including any spare
+    /// capacity or padding. Uses saturating arithmetic so overflow cannot
+    /// undercount memory.
     pub fn retained_bytes(&self) -> usize {
         self.rgba16
-            .len()
+            .capacity()
             .saturating_mul(std::mem::size_of::<u16>())
-            .saturating_add(self.rgb.len())
+            .saturating_add(self.rgb.capacity())
+    }
+
+    /// Host bytes currently reserved in the shared R16 ledger for this frame.
+    pub fn leased_bytes(&self) -> usize {
+        self.memory_lease
+            .as_ref()
+            .map_or(0, |lease| usize::try_from(lease.bytes()).unwrap_or(usize::MAX))
     }
 
     /// Bytes retained by this frame that are NOT already reserved in the shared
-    /// R16 ledger (`0` whenever this frame owns a live RAII memory lease).
+    /// R16 ledger (`0` whenever the live RAII lease covers full allocated plane
+    /// capacity).
     pub fn unreserved_resident_bytes(&self) -> usize {
-        if self.memory_lease.is_some() {
-            0
-        } else {
-            self.retained_bytes()
-        }
+        self.retained_bytes().saturating_sub(self.leased_bytes())
     }
 
     /// Peak simultaneously live bytes recorded while decoding or building this frame
@@ -488,18 +514,25 @@ impl FrameData {
             return Err("RGBA16 sample count does not match picture dimensions".into());
         }
         let rgba16_bytes = rgba16
-            .len()
+            .capacity()
             .checked_mul(std::mem::size_of::<u16>())
             .ok_or("Picture buffer overflow")?;
         let rgb_len = pixels.checked_mul(3).ok_or("Picture buffer overflow")?;
         let total_frame_bytes = rgba16_bytes
             .checked_add(rgb_len)
             .ok_or("Picture buffer overflow")?;
-        let lease = reserve_preview_memory(total_frame_bytes, resident_bytes)?;
+        let mut lease = reserve_preview_memory(total_frame_bytes, resident_bytes)?;
         let mut rgb = Vec::new();
         rgb.try_reserve_exact(rgb_len)
             .map_err(|e| format!("Cannot allocate preview: {e}"))?;
         rgb.resize(rgb_len, 0);
+        let actual_frame_bytes = rgba16_bytes
+            .checked_add(rgb.capacity())
+            .ok_or("Picture buffer overflow")?;
+        let actual_u64 = u64::try_from(actual_frame_bytes).map_err(|_| "Picture buffer overflow")?;
+        if actual_u64 > lease.bytes() {
+            lease.expand(actual_u64 - lease.bytes(), resident_bytes as u64)?;
+        }
         let workers = rgba16_to_rgb8_into(&rgba16, &mut rgb);
         Ok(Self {
             width,
@@ -512,7 +545,7 @@ impl FrameData {
             media,
             decode: DecodeTelemetry {
                 workers,
-                peak_bytes: total_frame_bytes,
+                peak_bytes: actual_frame_bytes,
                 chunk_bytes: None,
             },
             memory_lease: Some(lease),
@@ -540,16 +573,30 @@ impl FrameData {
         }
         let rgb_len = pixels.checked_mul(3).ok_or("Picture buffer overflow")?;
         let (rgba16_vec, mut lease) = rgba16.into_parts();
-        lease.expand(rgb_len as u64, unreserved_resident as u64)?;
+        let rgba16_cap_bytes = rgba16_vec
+            .capacity()
+            .checked_mul(std::mem::size_of::<u16>())
+            .ok_or("Picture buffer overflow")?;
+        let target_initial = rgba16_cap_bytes
+            .checked_add(rgb_len)
+            .ok_or("Picture buffer overflow")?;
+        let target_initial_u64 =
+            u64::try_from(target_initial).map_err(|_| "Picture buffer overflow")?;
+        if target_initial_u64 > lease.bytes() {
+            lease.expand(target_initial_u64 - lease.bytes(), unreserved_resident as u64)?;
+        }
         let mut rgb = Vec::new();
         rgb.try_reserve_exact(rgb_len)
             .map_err(|e| format!("Cannot allocate preview: {e}"))?;
         rgb.resize(rgb_len, 0);
+        let retained = rgba16_cap_bytes
+            .checked_add(rgb.capacity())
+            .ok_or("Picture buffer overflow")?;
+        let retained_u64 = u64::try_from(retained).map_err(|_| "Picture buffer overflow")?;
+        if retained_u64 > lease.bytes() {
+            lease.expand(retained_u64 - lease.bytes(), unreserved_resident as u64)?;
+        }
         let workers = rgba16_to_rgb8_into(&rgba16_vec, &mut rgb);
-        let retained = rgba16_vec
-            .len()
-            .saturating_mul(std::mem::size_of::<u16>())
-            .saturating_add(rgb.len());
         Ok(Self {
             width,
             height,
@@ -584,9 +631,10 @@ impl FrameData {
         decode: DecodeTelemetry,
     ) -> Result<Self, String> {
         let retained = rgba16
-            .len()
-            .saturating_mul(std::mem::size_of::<u16>())
-            .saturating_add(rgb.len());
+            .capacity()
+            .checked_mul(std::mem::size_of::<u16>())
+            .and_then(|v| v.checked_add(rgb.capacity()))
+            .ok_or("Picture buffer overflow")?;
         let lease = reserve_preview_memory(retained, 0)?;
         Self::from_rgba16_and_rgb_leased(
             width, height, rgba16, rgb, bit_depth, has_alpha, color, media, decode, lease,
@@ -606,7 +654,7 @@ impl FrameData {
         color: ColorMetadata,
         media: MediaMetadata,
         decode: DecodeTelemetry,
-        memory_lease: crate::memory_budget::HostMemoryLease,
+        mut memory_lease: crate::memory_budget::HostMemoryLease,
     ) -> Result<Self, String> {
         let pixels = (width as usize)
             .checked_mul(height as usize)
@@ -618,9 +666,14 @@ impl FrameData {
             return Err("RGB8 sample count does not match picture dimensions".into());
         }
         let retained = rgba16
-            .len()
-            .saturating_mul(std::mem::size_of::<u16>())
-            .saturating_add(rgb.len());
+            .capacity()
+            .checked_mul(std::mem::size_of::<u16>())
+            .and_then(|v| v.checked_add(rgb.capacity()))
+            .ok_or("Picture buffer overflow")?;
+        let retained_u64 = u64::try_from(retained).map_err(|_| "Picture buffer overflow")?;
+        if retained_u64 > memory_lease.bytes() {
+            memory_lease.expand(retained_u64 - memory_lease.bytes(), 0)?;
+        }
         Ok(Self {
             width,
             height,
@@ -702,6 +755,14 @@ impl FrameData {
                     (u32::from(px[0]) << 16) | (u32::from(px[1]) << 8) | u32::from(px[2]),
                 );
             }
+            let actual_bytes = out
+                .capacity()
+                .checked_mul(std::mem::size_of::<u32>())
+                .ok_or("Picture buffer overflow")?;
+            let actual_u64 = u64::try_from(actual_bytes).map_err(|_| "Picture buffer overflow")?;
+            if actual_u64 > xrgb_lease.bytes() {
+                xrgb_lease.expand(actual_u64 - xrgb_lease.bytes(), live as u64)?;
+            }
             return Ok(LeasedU32 {
                 data: out,
                 lease: xrgb_lease,
@@ -754,7 +815,16 @@ impl FrameData {
         }
         drop(bg_row);
         drop(dst_row);
-        xrgb_lease.shrink(out_bytes as u64);
+        let actual_bytes = out
+            .capacity()
+            .checked_mul(std::mem::size_of::<u32>())
+            .ok_or("Picture buffer overflow")?;
+        let actual_u64 = u64::try_from(actual_bytes).map_err(|_| "Picture buffer overflow")?;
+        if actual_u64 <= xrgb_lease.bytes() {
+            xrgb_lease.shrink(actual_u64);
+        } else {
+            xrgb_lease.expand(actual_u64 - xrgb_lease.bytes(), live as u64)?;
+        }
         Ok(LeasedU32 {
             data: out,
             lease: xrgb_lease,
@@ -1218,6 +1288,14 @@ impl LeasedBytes {
     pub fn into_parts(self) -> (Vec<u8>, crate::memory_budget::HostMemoryLease) {
         (self.data, self.lease)
     }
+
+    pub fn retained_bytes(&self) -> usize {
+        self.data.capacity()
+    }
+
+    pub fn leased_bytes(&self) -> usize {
+        usize::try_from(self.lease.bytes()).unwrap_or(usize::MAX)
+    }
 }
 
 impl Deref for LeasedBytes {
@@ -1243,6 +1321,16 @@ pub struct LeasedU16 {
 impl LeasedU16 {
     pub fn into_parts(self) -> (Vec<u16>, crate::memory_budget::HostMemoryLease) {
         (self.data, self.lease)
+    }
+
+    pub fn retained_bytes(&self) -> usize {
+        self.data
+            .capacity()
+            .saturating_mul(std::mem::size_of::<u16>())
+    }
+
+    pub fn leased_bytes(&self) -> usize {
+        usize::try_from(self.lease.bytes()).unwrap_or(usize::MAX)
     }
 }
 
@@ -1276,24 +1364,53 @@ impl LeasedU32 {
     }
 
     pub fn retained_bytes(&self) -> usize {
-        self.data.len().saturating_mul(std::mem::size_of::<u32>())
+        self.data
+            .capacity()
+            .saturating_mul(std::mem::size_of::<u32>())
     }
 
     pub fn leased_bytes(&self) -> usize {
-        self.lease.bytes() as usize
+        usize::try_from(self.lease.bytes()).unwrap_or(usize::MAX)
     }
 
     /// Clone this XRGB buffer while atomically reserving its bytes against the
     /// active R16 memory budget BEFORE allocating (uncapped in YOLO).
     pub fn try_clone(&self, unreserved_resident: usize) -> Result<Self, String> {
-        let bytes = self.retained_bytes();
-        let lease = reserve_preview_memory(bytes, unreserved_resident)?;
+        let clone_bytes = self
+            .data
+            .len()
+            .checked_mul(std::mem::size_of::<u32>())
+            .ok_or("Picture size overflow")?;
+        let mut lease = reserve_preview_memory(clone_bytes, unreserved_resident)?;
         let mut data = Vec::new();
         data.try_reserve_exact(self.data.len())
             .map_err(|e| format!("Cannot allocate preview: {e}"))?;
         data.extend_from_slice(&self.data);
+        let actual_bytes = data
+            .capacity()
+            .checked_mul(std::mem::size_of::<u32>())
+            .ok_or("Picture size overflow")?;
+        let actual_u64 = u64::try_from(actual_bytes).map_err(|_| "Picture size overflow")?;
+        if actual_u64 > lease.bytes() {
+            lease.expand(actual_u64 - lease.bytes(), unreserved_resident as u64)?;
+        }
         Ok(Self { data, lease })
     }
+}
+
+/// Sum allocated plane capacity bytes across shared `Arc<FrameData>`
+/// references without double-counting shared allocations.
+pub fn shared_frames_retained_bytes<'a>(
+    frames: impl IntoIterator<Item = &'a std::sync::Arc<FrameData>>,
+) -> usize {
+    let mut seen = std::collections::HashSet::new();
+    let mut total = 0usize;
+    for frame in frames {
+        if seen.insert(std::sync::Arc::as_ptr(frame) as usize) {
+            total = total.saturating_add(frame.retained_bytes());
+        }
+    }
+    total
 }
 
 impl Deref for LeasedU32 {
@@ -1318,10 +1435,18 @@ pub fn reserve_u32_capacity(
     let byte_len = len
         .checked_mul(std::mem::size_of::<u32>())
         .ok_or("Picture size overflow")?;
-    let lease = reserve_preview_memory(byte_len, unreserved_resident)?;
+    let mut lease = reserve_preview_memory(byte_len, unreserved_resident)?;
     let mut data = Vec::new();
     data.try_reserve_exact(len)
         .map_err(|e| format!("Cannot allocate preview: {e}"))?;
+    let actual_bytes = data
+        .capacity()
+        .checked_mul(std::mem::size_of::<u32>())
+        .ok_or("Picture size overflow")?;
+    let actual_u64 = u64::try_from(actual_bytes).map_err(|_| "Picture size overflow")?;
+    if actual_u64 > lease.bytes() {
+        lease.expand(actual_u64 - lease.bytes(), unreserved_resident as u64)?;
+    }
     Ok(LeasedU32 { data, lease })
 }
 
@@ -1342,11 +1467,15 @@ pub fn reserve_byte_buffer(
     len: usize,
     unreserved_resident: usize,
 ) -> Result<LeasedBytes, String> {
-    let lease = reserve_preview_memory(len, unreserved_resident)?;
+    let mut lease = reserve_preview_memory(len, unreserved_resident)?;
     let mut data = Vec::new();
     data.try_reserve_exact(len)
         .map_err(|e| format!("Cannot allocate preview: {e}"))?;
     data.resize(len, 0);
+    let actual_u64 = u64::try_from(data.capacity()).map_err(|_| "Picture size overflow")?;
+    if actual_u64 > lease.bytes() {
+        lease.expand(actual_u64 - lease.bytes(), unreserved_resident as u64)?;
+    }
     Ok(LeasedBytes { data, lease })
 }
 
@@ -1359,11 +1488,19 @@ pub fn reserve_u16_buffer(
     let byte_len = samples
         .checked_mul(std::mem::size_of::<u16>())
         .ok_or("Picture size overflow")?;
-    let lease = reserve_preview_memory(byte_len, unreserved_resident)?;
+    let mut lease = reserve_preview_memory(byte_len, unreserved_resident)?;
     let mut data = Vec::new();
     data.try_reserve_exact(samples)
         .map_err(|e| format!("Cannot allocate preview: {e}"))?;
     data.resize(samples, 0);
+    let actual_bytes = data
+        .capacity()
+        .checked_mul(std::mem::size_of::<u16>())
+        .ok_or("Picture size overflow")?;
+    let actual_u64 = u64::try_from(actual_bytes).map_err(|_| "Picture size overflow")?;
+    if actual_u64 > lease.bytes() {
+        lease.expand(actual_u64 - lease.bytes(), unreserved_resident as u64)?;
+    }
     Ok(LeasedU16 { data, lease })
 }
 

@@ -8409,6 +8409,11 @@ fn format_playback_preview_thumbnails_lines(response: &OperationValue) -> Vec<St
                 "{cells} cells on {sheets} {sheet_word} · {width} x {height} {format}"
             ));
             lines.push(format!("{rows} x {columns} grid"));
+            if let Some(plane_bytes) = response["peak_picture_plane_bytes"].as_u64() {
+                if plane_bytes > 0 {
+                    lines.push(format!("Peak picture-plane capacity: {plane_bytes} B"));
+                }
+            }
         }
         "lookup" => {
             let position = response["position_ms"].as_u64().unwrap_or(0);
@@ -8477,6 +8482,11 @@ fn format_playback_preview_thumbnails_lines(response: &OperationValue) -> Vec<St
             let mut details = format!("{width} x {height} {format}");
             if let Some(threads) = response["threads"].as_u64() {
                 details.push_str(&format!(" · workers {threads}"));
+            }
+            if let Some(plane_bytes) = response["peak_picture_plane_bytes"].as_u64() {
+                if plane_bytes > 0 {
+                    details.push_str(&format!(" · peak planes {plane_bytes} B"));
+                }
             }
             if response["cancelled"].as_bool().unwrap_or(false) {
                 details.push_str(" · cancelled");

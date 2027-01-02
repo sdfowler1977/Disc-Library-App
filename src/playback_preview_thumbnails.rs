@@ -11,11 +11,12 @@
 //! timestamped sheet with its own index, and looked up by time so a player
 //! shows the matching preview.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs;
 use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Arc;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use crate::contact_sheet::{
@@ -2014,14 +2015,334 @@ pub struct LeasedPreviewImage {
 }
 
 impl LeasedPreviewImage {
-    /// Exact retained packed pixel bytes held by this image.
+    /// Construct a leased preview image from an owned packed pixel buffer,
+    /// reserving its full allocated capacity (including any spare `Vec`
+    /// capacity or padding) in the shared R16 ledger.
+    #[allow(dead_code)]
+    pub fn from_pixels(width: u32, height: u32, pixels: Vec<u32>) -> R<Self> {
+        let expected = (width as usize)
+            .checked_mul(height as usize)
+            .ok_or_else(|| {
+                format!("{OPERATION}: preview image dimensions overflow pixel count")
+            })?;
+        if pixels.len() != expected {
+            return Err(format!(
+                "{OPERATION}: preview pixel buffer length ({}) does not match {width}x{height}",
+                pixels.len()
+            ));
+        }
+        let capacity_bytes = u64::try_from(pixels.capacity())
+            .ok()
+            .and_then(|c| c.checked_mul(std::mem::size_of::<u32>() as u64))
+            .ok_or_else(|| {
+                format!("{OPERATION}: preview image capacity overflows byte accounting")
+            })?;
+        let lease =
+            reserve_host_memory(capacity_bytes, 0).map_err(|e| format!("{OPERATION}: {e}"))?;
+        Ok(Self {
+            width,
+            height,
+            pixels,
+            lease,
+        })
+    }
+
+    /// Actual allocated packed pixel buffer capacity in bytes, including any
+    /// spare `Vec` capacity or padding. Uses saturating arithmetic so overflow
+    /// cannot undercount memory.
     pub fn retained_bytes(&self) -> usize {
-        self.pixels.len().saturating_mul(std::mem::size_of::<u32>())
+        self.pixels
+            .capacity()
+            .saturating_mul(std::mem::size_of::<u32>())
     }
 
     /// Host bytes currently reserved in the shared R16 ledger for this image.
     pub fn leased_bytes(&self) -> usize {
         usize::try_from(self.lease.bytes()).unwrap_or(usize::MAX)
+    }
+
+    /// Allocated capacity bytes not covered by the live R16 lease (`0` when
+    /// fully covered).
+    #[allow(dead_code)]
+    pub fn unreserved_bytes(&self) -> usize {
+        self.retained_bytes().saturating_sub(self.leased_bytes())
+    }
+}
+
+#[derive(Clone)]
+struct CachedThumbnailSlot {
+    image: Arc<LeasedPreviewImage>,
+    last_used: u64,
+}
+
+/// Budgeted LRU cache of shared, R16-leased preview thumbnails.
+///
+/// Multiple cache keys (for example, overlapping chapter and interval entries
+/// referencing the same thumbnail image or external renderers holding a shared
+/// handle) may share one `Arc<LeasedPreviewImage>`. Memory accounting counts
+/// actual allocated plane capacity with saturating arithmetic and deduplicates
+/// shared `Arc` allocations by pointer identity so shared pictures are never
+/// double-counted and leases release automatically when the last owner drops.
+#[derive(Default)]
+pub struct PreviewThumbnailCache {
+    entries: BTreeMap<usize, CachedThumbnailSlot>,
+    transient: Option<(usize, Arc<LeasedPreviewImage>)>,
+    access_tick: u64,
+}
+
+#[allow(dead_code)]
+impl PreviewThumbnailCache {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    fn next_tick(&mut self) -> u64 {
+        self.access_tick = self.access_tick.wrapping_add(1);
+        self.access_tick
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    pub fn contains_key(&self, index: usize) -> bool {
+        self.entries.contains_key(&index)
+    }
+
+    pub fn has_transient(&self, index: usize) -> bool {
+        self.transient
+            .as_ref()
+            .is_some_and(|(idx, _)| *idx == index)
+    }
+
+    pub fn get(&self, index: usize) -> Option<&LeasedPreviewImage> {
+        self.entries.get(&index).map(|slot| slot.image.as_ref())
+    }
+
+    pub fn get_transient(&self, index: usize) -> Option<&LeasedPreviewImage> {
+        self.transient
+            .as_ref()
+            .filter(|(idx, _)| *idx == index)
+            .map(|(_, image)| image.as_ref())
+    }
+
+    pub fn touch(&mut self, index: usize) -> bool {
+        if self.entries.contains_key(&index) {
+            let tick = self.next_tick();
+            if let Some(slot) = self.entries.get_mut(&index) {
+                slot.last_used = tick;
+            }
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn get_shared(&mut self, index: usize) -> Option<Arc<LeasedPreviewImage>> {
+        if self.entries.contains_key(&index) {
+            let tick = self.next_tick();
+            if let Some(slot) = self.entries.get_mut(&index) {
+                slot.last_used = tick;
+                return Some(Arc::clone(&slot.image));
+            }
+        }
+        self.transient
+            .as_ref()
+            .filter(|(idx, _)| *idx == index)
+            .map(|(_, image)| Arc::clone(image))
+    }
+
+    /// Deduplicated allocated capacity bytes across cached LRU entries only.
+    pub fn retained_bytes(&self) -> usize {
+        let mut seen = HashSet::new();
+        let mut total = 0usize;
+        for slot in self.entries.values() {
+            if seen.insert(Arc::as_ptr(&slot.image) as usize) {
+                total = total.saturating_add(slot.image.retained_bytes());
+            }
+        }
+        total
+    }
+
+    /// Deduplicated allocated capacity bytes across cached LRU entries excluding
+    /// `exclude_index` (used when replacing an existing key).
+    fn retained_bytes_excluding(&self, exclude_index: usize) -> usize {
+        let mut seen = HashSet::new();
+        let mut total = 0usize;
+        for (&idx, slot) in &self.entries {
+            if idx == exclude_index {
+                continue;
+            }
+            if seen.insert(Arc::as_ptr(&slot.image) as usize) {
+                total = total.saturating_add(slot.image.retained_bytes());
+            }
+        }
+        total
+    }
+
+    /// Deduplicated allocated capacity bytes across cached LRU entries plus
+    /// any transient image.
+    pub fn total_retained_bytes(&self) -> usize {
+        let mut seen = HashSet::new();
+        let mut total = 0usize;
+        for slot in self.entries.values() {
+            if seen.insert(Arc::as_ptr(&slot.image) as usize) {
+                total = total.saturating_add(slot.image.retained_bytes());
+            }
+        }
+        if let Some((_, ref image)) = self.transient {
+            if seen.insert(Arc::as_ptr(image) as usize) {
+                total = total.saturating_add(image.retained_bytes());
+            }
+        }
+        total
+    }
+
+    /// Deduplicated host bytes currently reserved in the shared R16 ledger
+    /// across cached LRU entries and any transient image.
+    pub fn leased_bytes(&self) -> usize {
+        let mut seen = HashSet::new();
+        let mut total = 0usize;
+        for slot in self.entries.values() {
+            if seen.insert(Arc::as_ptr(&slot.image) as usize) {
+                total = total.saturating_add(slot.image.leased_bytes());
+            }
+        }
+        if let Some((_, ref image)) = self.transient {
+            if seen.insert(Arc::as_ptr(image) as usize) {
+                total = total.saturating_add(image.leased_bytes());
+            }
+        }
+        total
+    }
+
+    /// Distinct underlying shared images currently retained by this cache.
+    pub fn unique_images(&self) -> usize {
+        let mut seen = HashSet::new();
+        for slot in self.entries.values() {
+            seen.insert(Arc::as_ptr(&slot.image) as usize);
+        }
+        if let Some((_, ref image)) = self.transient {
+            seen.insert(Arc::as_ptr(image) as usize);
+        }
+        seen.len()
+    }
+
+    /// Additional retained bytes inserting `image` at `index` would add to the
+    /// LRU cache (`0` if another cached key already holds the same `Arc`).
+    pub fn additional_bytes_for(&self, index: usize, image: &Arc<LeasedPreviewImage>) -> u64 {
+        let ptr = Arc::as_ptr(image) as usize;
+        if self
+            .entries
+            .iter()
+            .any(|(&k, slot)| k != index && Arc::as_ptr(&slot.image) as usize == ptr)
+        {
+            0
+        } else {
+            image.retained_bytes() as u64
+        }
+    }
+
+    /// Insert or replace a cached entry directly without budget eviction.
+    pub fn insert(&mut self, index: usize, image: Arc<LeasedPreviewImage>) -> Option<Arc<LeasedPreviewImage>> {
+        let tick = self.next_tick();
+        self.entries
+            .insert(index, CachedThumbnailSlot { image, last_used: tick })
+            .map(|old| old.image)
+    }
+
+    /// Remove a cached entry by index.
+    pub fn remove(&mut self, index: usize) -> Option<Arc<LeasedPreviewImage>> {
+        self.entries.remove(&index).map(|old| old.image)
+    }
+
+    /// Clear all cached and transient thumbnails, dropping their `Arc` handles.
+    pub fn clear(&mut self) {
+        self.entries.clear();
+        self.transient = None;
+    }
+
+    pub fn clear_transient(&mut self) {
+        self.transient = None;
+    }
+
+    /// Evicts the least-recently-used cached thumbnail slot. If another slot
+    /// still shares the same `Arc`, its lease remains alive until the final
+    /// owner drops.
+    pub fn pop_lru(&mut self) -> Option<(usize, Arc<LeasedPreviewImage>)> {
+        let victim = self
+            .entries
+            .iter()
+            .min_by_key(|(idx, slot)| (slot.last_used, **idx))
+            .map(|(idx, _)| *idx)?;
+        let removed = self.entries.remove(&victim)?;
+        Some((victim, removed.image))
+    }
+
+    /// Evicts least-recently-used cached thumbnails until `retained_bytes + incoming_bytes`
+    /// fits within `max_bytes`.
+    pub fn evict_to_fit(&mut self, max_bytes: Option<u64>, incoming_bytes: u64) {
+        let Some(limit) = max_bytes else {
+            return;
+        };
+        while !self.entries.is_empty()
+            && (self.retained_bytes() as u64).saturating_add(incoming_bytes) > limit
+        {
+            if self.pop_lru().is_none() {
+                break;
+            }
+        }
+    }
+
+    /// Trims cached and transient thumbnails to satisfy `limit` and `headroom`.
+    pub fn enforce_budget(&mut self, limit: Option<u64>, headroom: u64, unbounded_headroom: bool) {
+        self.evict_to_fit(limit, 0);
+        if !unbounded_headroom && (self.total_retained_bytes() as u64) > headroom {
+            self.transient = None;
+        }
+    }
+
+    /// Insert `image` at `index` under `(limit, headroom)`, falling back to the
+    /// single transient slot when `image` exceeds a small custom cache cap but
+    /// still fits R16 headroom.
+    pub fn insert_with_budget(
+        &mut self,
+        index: usize,
+        image: Arc<LeasedPreviewImage>,
+        limit: Option<u64>,
+        headroom: u64,
+        unbounded_headroom: bool,
+    ) -> Option<&LeasedPreviewImage> {
+        if let Some(cap) = limit {
+            while !self.entries.is_empty() {
+                let incoming = self.additional_bytes_for(index, &image);
+                let projected =
+                    (self.retained_bytes_excluding(index) as u64).saturating_add(incoming);
+                if projected <= cap {
+                    break;
+                }
+                if self.pop_lru().is_none() {
+                    break;
+                }
+            }
+        }
+        let incoming = self.additional_bytes_for(index, &image);
+        let projected = (self.retained_bytes_excluding(index) as u64).saturating_add(incoming);
+        if limit.is_none_or(|cap| projected <= cap) {
+            let tick = self.next_tick();
+            self.entries
+                .insert(index, CachedThumbnailSlot { image, last_used: tick });
+            self.entries.get(&index).map(|slot| slot.image.as_ref())
+        } else if unbounded_headroom || projected <= headroom {
+            self.transient = Some((index, image));
+            self.transient.as_ref().map(|(_, img)| img.as_ref())
+        } else {
+            None
+        }
     }
 }
 
@@ -2049,7 +2370,7 @@ pub fn read_preview_image_leased(
     let canvas_bytes = (pixel_count as u64)
         .checked_mul(std::mem::size_of::<u32>() as u64)
         .ok_or_else(|| format!("{OPERATION}: preview image size overflows byte accounting"))?;
-    let lease = reserve_host_memory(canvas_bytes, frame.unreserved_resident_bytes() as u64)
+    let mut lease = reserve_host_memory(canvas_bytes, frame.unreserved_resident_bytes() as u64)
         .map_err(|e| format!("{OPERATION}: {e}"))?;
     let mut canvas = Vec::new();
     canvas.try_reserve_exact(pixel_count).map_err(|e| {
@@ -2063,6 +2384,17 @@ pub fn read_preview_image_leased(
         ));
     }
     drop(frame);
+    let actual_bytes = u64::try_from(canvas.capacity())
+        .ok()
+        .and_then(|c| c.checked_mul(std::mem::size_of::<u32>() as u64))
+        .ok_or_else(|| {
+            format!("{OPERATION}: preview image capacity overflows byte accounting")
+        })?;
+    if actual_bytes > lease.bytes() {
+        lease
+            .expand(actual_bytes - lease.bytes(), 0)
+            .map_err(|e| format!("{OPERATION}: {e}"))?;
+    }
     Ok(LeasedPreviewImage {
         width,
         height,
@@ -2150,7 +2482,7 @@ fn picture_from_rgb24(
     let colour_bytes = (pixel_count as u64)
         .checked_mul(std::mem::size_of::<Colour>() as u64)
         .ok_or_else(|| format!("{OPERATION}: preview picture size overflows"))?;
-    let _lease = reserve_host_memory(colour_bytes, unreserved_resident)
+    let mut _lease = reserve_host_memory(colour_bytes, unreserved_resident)
         .map_err(|e| format!("{OPERATION}: {e}"))?;
     let mut pixels = Vec::new();
     pixels.try_reserve_exact(pixel_count).map_err(|e| {
@@ -2162,6 +2494,15 @@ fn picture_from_rgb24(
             widen(sample[1]),
             widen(sample[2]),
         ));
+    }
+    let actual_colour_bytes = u64::try_from(pixels.capacity())
+        .ok()
+        .and_then(|c| c.checked_mul(std::mem::size_of::<Colour>() as u64))
+        .ok_or_else(|| format!("{OPERATION}: preview picture capacity overflows"))?;
+    if actual_colour_bytes > _lease.bytes() {
+        _lease
+            .expand(actual_colour_bytes - _lease.bytes(), unreserved_resident)
+            .map_err(|e| format!("{OPERATION}: {e}"))?;
     }
     let width_u32 = u32::try_from(width)
         .map_err(|_| format!("{OPERATION}: preview image width exceeds u32::MAX"))?;
@@ -2487,6 +2828,7 @@ struct PreviewJob {
 struct ChunkOut {
     entries: Vec<PreviewEntry>,
     bytes: u64,
+    peak_picture_plane_bytes: u64,
     cancelled: bool,
     error: Option<String>,
 }
@@ -2552,36 +2894,28 @@ fn loaded_frames_upper_bound_bytes(header: &PrecisionHeader, count: usize) -> R<
         .ok_or_else(|| format!("{OPERATION}: retained decoded frame working set overflows"))
 }
 
-/// Exact heap bytes owned by one decoded `PrecisionFrame`.
-fn precision_frame_heap_bytes(frame: &PrecisionFrame) -> u64 {
-    match frame {
-        PrecisionFrame::Rgb16(pic) => {
-            let pixels = (pic.pixels().len() as u64)
-                .saturating_mul(std::mem::size_of::<Colour>() as u64);
-            let alpha = pic.alpha().map_or(0u64, |a| {
-                (a.len() as u64).saturating_mul(std::mem::size_of::<u16>() as u64)
-            });
-            pixels.saturating_add(alpha)
-        }
-        PrecisionFrame::Yuv(yuv) => {
-            let samples = (yuv.y().len() as u64)
-                .saturating_add(yuv.cb().len() as u64)
-                .saturating_add(yuv.cr().len() as u64)
-                .saturating_add(yuv.alpha().map_or(0u64, |a| a.len() as u64));
-            samples.saturating_mul(std::mem::size_of::<u16>() as u64)
-        }
-    }
+/// Exact allocated heap capacity bytes owned by one decoded `PrecisionFrame`,
+/// including every plane's padding and unused allocated capacity.
+pub(crate) fn precision_frame_heap_bytes(frame: &PrecisionFrame) -> R<u64> {
+    frame
+        .checked_plane_capacity_bytes()
+        .ok_or_else(|| format!("{OPERATION}: decoded frame plane capacity overflows"))
 }
 
-/// Exact retained host bytes held by the `loaded` decoded frame vector.
-fn loaded_frames_retained_bytes(loaded: &[(usize, PrecisionFrame)], capacity: usize) -> R<u64> {
-    let vec_bytes = (capacity as u64)
-        .checked_mul(std::mem::size_of::<(usize, PrecisionFrame)>() as u64)
+/// Exact retained host bytes held by the `loaded` decoded frame vector,
+/// counting the full allocated capacity of the vector and every picture plane.
+pub(crate) fn loaded_frames_retained_bytes(
+    loaded: &[(usize, PrecisionFrame)],
+    capacity: usize,
+) -> R<u64> {
+    let vec_bytes = u64::try_from(capacity)
+        .ok()
+        .and_then(|c| c.checked_mul(std::mem::size_of::<(usize, PrecisionFrame)>() as u64))
         .ok_or_else(|| format!("{OPERATION}: loaded frame vector size overflows"))?;
     let mut total = vec_bytes;
     for (_, frame) in loaded {
         total = total
-            .checked_add(precision_frame_heap_bytes(frame))
+            .checked_add(precision_frame_heap_bytes(frame)?)
             .ok_or_else(|| format!("{OPERATION}: loaded frame heap bytes overflow"))?;
     }
     Ok(total)
@@ -2794,7 +3128,7 @@ fn render_and_publish_job(
     write_dir: &Path,
     settings: RenderSettings,
     extension: &str,
-) -> R<(PreviewEntry, u64)> {
+) -> R<(PreviewEntry, u64, u64)> {
     let RenderSettings {
         format,
         cell_w,
@@ -2808,7 +3142,9 @@ fn render_and_publish_job(
         label_color,
         allow_simd,
     } = settings;
+    let frame_plane_bytes = precision_frame_heap_bytes(&frame)?;
     let picture = precision_picture(frame);
+    let picture_plane_bytes = picture.plane_capacity_bytes();
     let mut cell = fit_picture_accelerated(
         &picture,
         cell_w,
@@ -2819,6 +3155,12 @@ fn render_and_publish_job(
         allow_simd,
     )
     .map_err(|e| format!("{OPERATION}: frame {}: {e}", job.frame))?;
+    let cell_plane_bytes = u64::try_from(cell.capacity())
+        .unwrap_or(u64::MAX)
+        .saturating_mul(std::mem::size_of::<u32>() as u64);
+    let peak_plane_bytes = frame_plane_bytes
+        .max(picture_plane_bytes)
+        .max(cell_plane_bytes);
     let label_px_i32 = i32::try_from(label_px).unwrap_or(i32::MAX);
     let label_w = i32::try_from(cell_w.saturating_sub(8)).unwrap_or(i32::MAX);
     let label_h = label_px_i32.saturating_add(8);
@@ -2876,6 +3218,7 @@ fn render_and_publish_job(
             file,
         },
         written,
+        peak_plane_bytes,
     ))
 }
 
@@ -2897,6 +3240,7 @@ fn build_streaming_chunk(
         .try_reserve_exact(chunk.len())
         .map_err(|e| format!("{OPERATION}: cannot allocate worker entry list: {e}"))?;
     let mut bytes = 0u64;
+    let mut peak_picture_plane_bytes = 0u64;
     let mut cancelled = false;
     for job in chunk {
         if cancel_requested(cancel_dir, cancel) {
@@ -2906,14 +3250,19 @@ fn build_streaming_chunk(
         let frame = reader
             .load_frame(job.frame as usize)
             .map_err(|e| format!("{OPERATION}: frame {}: {e}", job.frame))?;
-        let (entry, written) =
+        let reader_cache_bytes = reader.cache_resident_bytes();
+        let (entry, written, job_peak_bytes) =
             render_and_publish_job(job, frame, write_dir, settings, extension)?;
-        bytes += written;
+        bytes = bytes.saturating_add(written);
+        peak_picture_plane_bytes = peak_picture_plane_bytes
+            .max(job_peak_bytes)
+            .max(reader_cache_bytes);
         entries.push(entry);
     }
     Ok(ChunkOut {
         entries,
         bytes,
+        peak_picture_plane_bytes,
         cancelled,
         error: None,
     })
@@ -2934,6 +3283,7 @@ fn build_preloaded_chunk(
         .try_reserve_exact(chunk.len())
         .map_err(|e| format!("{OPERATION}: cannot allocate worker entry list: {e}"))?;
     let mut bytes = 0u64;
+    let mut peak_picture_plane_bytes = 0u64;
     let mut cancelled = false;
     for (job_idx, frame) in chunk {
         if cancel_requested(cancel_dir, cancel) {
@@ -2941,14 +3291,16 @@ fn build_preloaded_chunk(
             break;
         }
         let job = &jobs[*job_idx];
-        let (entry, written) =
+        let (entry, written, job_peak_bytes) =
             render_and_publish_job(job, frame.clone(), write_dir, settings, extension)?;
-        bytes += written;
+        bytes = bytes.saturating_add(written);
+        peak_picture_plane_bytes = peak_picture_plane_bytes.max(job_peak_bytes);
         entries.push(entry);
     }
     Ok(ChunkOut {
         entries,
         bytes,
+        peak_picture_plane_bytes,
         cancelled,
         error: None,
     })
@@ -2977,6 +3329,7 @@ fn split_job_ranges(total: usize, workers: usize) -> Vec<(usize, usize)> {
 struct BuildOutput {
     entries: Vec<PreviewEntry>,
     bytes: u64,
+    peak_picture_plane_bytes: u64,
     cancelled: bool,
     threads: usize,
     accelerators_enabled: bool,
@@ -3090,7 +3443,7 @@ fn build_set(
     prepared: Option<PreparedBuild>,
 ) -> R<BuildOutput> {
     let extension = options.format.extension();
-    let (results, receipt, topology, vector_backend, allow_simd) = if header.supports_streaming {
+    let (results, receipt, topology, vector_backend, allow_simd, preloaded_peak_bytes) = if header.supports_streaming {
         let prepared = match prepared {
             Some(PreparedBuild::Streaming(p)) => p,
             _ => prepare_streaming_work(options, header, jobs.len(), cell_w, cell_h)?,
@@ -3128,6 +3481,7 @@ fn build_set(
                 Err(error) => ChunkOut {
                     entries: Vec::new(),
                     bytes: 0,
+                    peak_picture_plane_bytes: 0,
                     cancelled: false,
                     error: Some(error),
                 },
@@ -3139,6 +3493,7 @@ fn build_set(
             prepared.topology,
             prepared.vector_backend,
             prepared.allow_simd,
+            0u64,
         )
     } else {
         let PreparedLegacyWork {
@@ -3165,9 +3520,10 @@ fn build_set(
             allow_simd,
         };
         // Non-streaming legacy container: hold `legacy_lease` across preload,
-        // shrink it to the exact retained `loaded` vector bytes once `reader`
-        // drops, keep it alive through worker planning and parallel processing,
-        // and drop `legacy_lease` only after `loaded` is freed.
+        // reconcile it to the exact retained `loaded` vector + plane capacity
+        // bytes once `reader` drops (shrinking or expanding as needed), keep
+        // it alive through worker planning and parallel processing, and drop
+        // `legacy_lease` only after `loaded` is freed.
         let mut reader = PrecisionVideoReader::open(&options.source, 2)
             .map_err(|e| format!("{OPERATION}: reader: {e}"))?;
         let mut loaded = Vec::new();
@@ -3187,7 +3543,7 @@ fn build_set(
         }
         drop(reader);
 
-        let (mut results, receipt) = if loaded.is_empty() {
+        let (mut results, receipt, preloaded_peak_bytes) = if loaded.is_empty() {
             drop(loaded);
             drop(legacy_lease);
             let (empty, receipt) = compute::parallel_map_scheduled::<(usize, usize), ChunkOut, _>(
@@ -3197,10 +3553,18 @@ fn build_set(
                 &[],
                 |_| unreachable!(),
             );
-            (empty, receipt)
+            (empty, receipt, 0u64)
         } else {
             let retained_bytes = loaded_frames_retained_bytes(&loaded, loaded.capacity())?;
-            legacy_lease.shrink(retained_bytes);
+            if retained_bytes <= legacy_lease.bytes() {
+                legacy_lease.shrink(retained_bytes);
+            } else if let Err(error) =
+                legacy_lease.expand(retained_bytes - legacy_lease.bytes(), 0)
+            {
+                drop(loaded);
+                drop(legacy_lease);
+                return Err(format!("{OPERATION}: {error}"));
+            }
             let plan = plan_workers(&topology, options.workers, loaded.len(), slot)?;
             let ranges = split_job_ranges(loaded.len(), plan.workers);
             let (results, receipt) = compute::parallel_map_scheduled(
@@ -3221,6 +3585,7 @@ fn build_set(
                     Err(error) => ChunkOut {
                         entries: Vec::new(),
                         bytes: 0,
+                        peak_picture_plane_bytes: 0,
                         cancelled: false,
                         error: Some(error),
                     },
@@ -3229,17 +3594,25 @@ fn build_set(
             drop(plan);
             drop(loaded);
             drop(legacy_lease);
-            (results, receipt)
+            (results, receipt, retained_bytes)
         };
         if pre_cancelled {
             results.push(ChunkOut {
                 entries: Vec::new(),
                 bytes: 0,
+                peak_picture_plane_bytes: 0,
                 cancelled: true,
                 error: None,
             });
         }
-        (results, receipt, topology, vector_backend, allow_simd)
+        (
+            results,
+            receipt,
+            topology,
+            vector_backend,
+            allow_simd,
+            preloaded_peak_bytes,
+        )
     };
 
     let mut entries: Vec<PreviewEntry> = Vec::new();
@@ -3247,12 +3620,14 @@ fn build_set(
         .try_reserve_exact(jobs.len())
         .map_err(|e| format!("{OPERATION}: cannot allocate preview entry list: {e}"))?;
     let mut bytes = 0u64;
+    let mut peak_picture_plane_bytes = preloaded_peak_bytes;
     let mut cancelled = false;
     for result in results {
         if let Some(error) = result.error {
             return Err(error);
         }
-        bytes += result.bytes;
+        bytes = bytes.saturating_add(result.bytes);
+        peak_picture_plane_bytes = peak_picture_plane_bytes.max(result.peak_picture_plane_bytes);
         cancelled |= result.cancelled;
         entries.extend(result.entries);
     }
@@ -3272,6 +3647,7 @@ fn build_set(
     Ok(BuildOutput {
         entries,
         bytes,
+        peak_picture_plane_bytes,
         cancelled,
         threads: receipt.threads,
         accelerators_enabled: topology.accelerators_enabled,
@@ -3448,6 +3824,10 @@ fn generate(
             ("chapter_previews", JsonValue::UInt(0)),
             ("interval_previews", JsonValue::UInt(0)),
             ("bytes", JsonValue::UInt(0)),
+            (
+                "peak_picture_plane_bytes",
+                JsonValue::UInt(output.peak_picture_plane_bytes),
+            ),
             ("threads", JsonValue::UInt(output.threads as u64)),
             ("accelerators_enabled", JsonValue::Bool(output.accelerators_enabled)),
             ("compute_device", JsonValue::String(output.compute_device)),
@@ -3529,6 +3909,10 @@ fn generate(
         ("chapter_previews", JsonValue::UInt(chapter_previews as u64)),
         ("interval_previews", JsonValue::UInt(interval_previews as u64)),
         ("bytes", JsonValue::UInt(output.bytes)),
+        (
+            "peak_picture_plane_bytes",
+            JsonValue::UInt(output.peak_picture_plane_bytes),
+        ),
         ("threads", JsonValue::UInt(output.threads as u64)),
         ("accelerators_enabled", JsonValue::Bool(output.accelerators_enabled)),
         ("compute_device", JsonValue::String(output.compute_device)),
@@ -3835,6 +4219,9 @@ fn export(options: &Options, directory: &Path) -> R<JsonValue> {
     fs::create_dir_all(directory)
         .map_err(|e| format!("{OPERATION}: cannot create {}: {e}", directory.display()))?;
     let mut bytes = 0u64;
+    let mut peak_picture_plane_bytes = u64::try_from(canvas.capacity())
+        .unwrap_or(u64::MAX)
+        .saturating_mul(std::mem::size_of::<u32>() as u64);
     for (page, name) in page_names.into_iter().enumerate() {
         if page > 0 {
             canvas.fill(options.background);
@@ -3845,6 +4232,7 @@ fn export(options: &Options, directory: &Path) -> R<JsonValue> {
                 break;
             };
             let picture = read_preview_picture(directory, entry, format)?;
+            let picture_plane_bytes = picture.plane_capacity_bytes();
             let mut cell = fit_picture_accelerated(
                 &picture,
                 cell_w,
@@ -3854,6 +4242,12 @@ fn export(options: &Options, directory: &Path) -> R<JsonValue> {
                 options.background,
                 allow_simd,
             )?;
+            let cell_plane_bytes = u64::try_from(cell.capacity())
+                .unwrap_or(u64::MAX)
+                .saturating_mul(std::mem::size_of::<u32>() as u64);
+            peak_picture_plane_bytes = peak_picture_plane_bytes
+                .max(picture_plane_bytes)
+                .max(cell_plane_bytes);
             let text = format_timestamp(entry.timestamp_ms);
             let label_px_i32 = i32::try_from(options.label_px).unwrap_or(i32::MAX);
             let label_h = label_px_i32.saturating_add(8);
@@ -3941,6 +4335,10 @@ fn export(options: &Options, directory: &Path) -> R<JsonValue> {
         ("format", JsonValue::String(extension.to_owned())),
         ("cells", JsonValue::UInt(index.entries.len() as u64)),
         ("bytes", JsonValue::UInt(bytes)),
+        (
+            "peak_picture_plane_bytes",
+            JsonValue::UInt(peak_picture_plane_bytes),
+        ),
         (
             "files",
             JsonValue::Array(files.into_iter().map(JsonValue::String).collect()),
