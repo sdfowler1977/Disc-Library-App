@@ -356,7 +356,7 @@ To install a user-supplied shared library, place the library file beside its man
 }
 ```
 
-Use a platform library suffix: `.so` or `.dylib` on Linux, `.dylib` or `.so` on macOS, and `.dll` on Windows. `install` copies both the manifest and library into `<data>/processing_extensions/`, and the worker loads the installed copy directly from that store directory so the extension keeps working after the original build folder is moved or removed.
+Use a platform library suffix: `.so` or `.dylib` on Linux, `.dylib` or `.so` on macOS, and `.dll` on Windows. `install` copies both the manifest and an extension-specific copy of the library (`<id>.<library>`) into `<data>/processing_extensions/`, so extensions with the same source library basename stay isolated and removing one extension never deletes a library still referenced by another. The worker loads the installed copy directly from that store directory so the extension keeps working after the original build folder is moved or removed.
 
 A library exports the C entry-point function:
 

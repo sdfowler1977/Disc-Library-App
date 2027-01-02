@@ -657,6 +657,65 @@ fn merge_shipped_fields(document: &Value) -> R<Value> {
     Ok(merged)
 }
 
+/// Returns the store-local file name for an extension's installed library.
+///
+/// Because every valid extension id consists only of lower-case ASCII letters,
+/// digits, underscores and hyphens (never `.`), prefixing `{id}.` guarantees
+/// distinct extensions never share the same stored library file name.
+fn stored_library_name(id: &str, library: &str) -> String {
+    let prefix = format!("{id}.");
+    if library.starts_with(&prefix) {
+        library.to_string()
+    } else {
+        format!("{prefix}{library}")
+    }
+}
+
+/// Reports whether any installed library extension in `store` other than
+/// `exclude_id` references the same installed library path as `library`.
+fn library_referenced_by_other(
+    store: &Store,
+    exclude_id: Option<&str>,
+    library: &str,
+) -> bool {
+    let target = installed_library_path(library);
+    let target_canon = std::fs::canonicalize(&target).ok();
+    store.extensions.iter().any(|entry| {
+        if entry.manifest.payload != Payload::Library {
+            return false;
+        }
+        if exclude_id.is_some_and(|id| entry.manifest.id == id) {
+            return false;
+        }
+        let Some(other) = entry.manifest.library.as_deref() else {
+            return false;
+        };
+        if other == library {
+            return true;
+        }
+        let other_path = installed_library_path(other);
+        if other_path == target {
+            return true;
+        }
+        if let (Some(a), Ok(b)) = (&target_canon, std::fs::canonicalize(&other_path)) {
+            return a == &b;
+        }
+        false
+    })
+}
+
+/// Removes a store-local library file only when no remaining extension in
+/// `store` still references it.
+fn remove_unreferenced_library(store: &Store, directory: &Path, library: &str) {
+    if library_referenced_by_other(store, None, library) {
+        return;
+    }
+    let path = Path::new(library);
+    if !path.is_absolute() && path.components().count() == 1 {
+        let _ = std::fs::remove_file(directory.join(path));
+    }
+}
+
 /// Installs an extension from a manifest the user supplied.
 fn install(request: &Value) -> R<Value> {
     let manifest_path = PathBuf::from(text(request, "manifest")?);
@@ -666,6 +725,7 @@ fn install(request: &Value) -> R<Value> {
         .map_err(|error| format!("The manifest {} is malformed: {error}", manifest_path.display()))?;
     let document = merge_shipped_fields(&document)?;
     let mut manifest = read_manifest(&document)?;
+    let mut store = load_store()?;
     let directory = store_directory();
     std::fs::create_dir_all(&directory)
         .map_err(|error| format!("Create {}: {error}", directory.display()))?;
@@ -683,7 +743,14 @@ fn install(request: &Value) -> R<Value> {
                 source.display()
             ));
         }
-        let installed = directory.join(&library);
+        let stored_name = stored_library_name(&manifest.id, &library);
+        if library_referenced_by_other(&store, Some(&manifest.id), &stored_name) {
+            return Err(format!(
+                "{} cannot install {}: another installed extension already uses that library path",
+                manifest.id, stored_name
+            ));
+        }
+        let installed = directory.join(&stored_name);
         let same_file = match (std::fs::canonicalize(&source), std::fs::canonicalize(&installed)) {
             (Ok(src), Ok(dst)) => src == dst,
             _ => false,
@@ -693,12 +760,11 @@ fn install(request: &Value) -> R<Value> {
                 format!("Install {}: {error}", installed.display())
             })?;
         }
-        manifest.library = Some(library);
+        manifest.library = Some(stored_name);
     }
     std::fs::write(&target, serde_json::to_vec_pretty(&manifest).map_err(|error| error.to_string())?)
         .map_err(|error| format!("Install {}: {error}", target.display()))?;
 
-    let mut store = load_store()?;
     if let Some(position) = store
         .extensions
         .iter()
@@ -706,9 +772,24 @@ fn install(request: &Value) -> R<Value> {
     {
         // Replacing the manifest keeps the settings and the position the user
         // gave the extension, so a reinstall never resets a tuned chain.
+        let previous_library = if store.extensions[position].manifest.payload == Payload::Library {
+            store.extensions[position].manifest.library.clone()
+        } else {
+            None
+        };
+        let current_library = if manifest.payload == Payload::Library {
+            manifest.library.clone()
+        } else {
+            None
+        };
         let id = manifest.id.clone();
         store.extensions[position].manifest = manifest;
         save_store(&store)?;
+        if let Some(old_library) = previous_library {
+            if current_library.as_deref() != Some(old_library.as_str()) {
+                remove_unreferenced_library(&store, &directory, &old_library);
+            }
+        }
         return Ok(json!({
             "operation": NAME,
             "action": "install",
@@ -747,8 +828,7 @@ fn remove(request: &Value) -> R<Value> {
     let directory = store_directory();
     if let Payload::Library = removed.manifest.payload {
         if let Some(library) = &removed.manifest.library {
-            let installed = directory.join(library);
-            let _ = std::fs::remove_file(installed);
+            remove_unreferenced_library(&store, &directory, library);
         }
     }
     let _ = std::fs::remove_file(directory.join(format!("{}.json", removed.manifest.id)));

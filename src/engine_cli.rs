@@ -10751,10 +10751,11 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
         .ok_or("Unknown operation")?;
     let mut fields = serde_json::from_str::<serde_json::Map<String, Value>>(built_in.2)
         .map_err(|e| e.to_string())?;
-    if !gui && name == "processing_extensions" {
+    if name == "processing_extensions" {
         // Frame-source extensions carry their own saved runtime settings in
         // the extension store, so built-in defaults for `pattern` and
-        // `intensity` must not pre-populate `fields` and shadow saved values.
+        // `intensity` must not pre-populate `fields` and shadow saved values
+        // on either the CLI or the GUI path.
         fields.remove("pattern");
         fields.remove("intensity");
     }
@@ -12030,17 +12031,16 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
                     // imports preserve the lossless b64a path.
                     continue;
                 }
-                None if !gui
-                    && name == "processing_extensions"
+                None if name == "processing_extensions"
                     && matches!(field, "pattern" | "intensity")
                     && matches!(origin, Origin::BuiltInDefault | Origin::ModePreset) =>
                 {
                     // Frame-source extensions carry their own saved runtime
                     // settings in the extension store, so built-in defaults for
                     // `pattern` and `intensity` must not ride into a request
-                    // and overwrite saved values on the extension. Explicit
-                    // request fields or user-configured standing settings still
-                    // apply.
+                    // and overwrite saved values on the extension on either the
+                    // CLI or the GUI path. Explicit request fields or
+                    // user-configured standing settings still apply.
                     continue;
                 }
                 None if name == "library_playlists"
