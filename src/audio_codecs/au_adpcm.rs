@@ -9,15 +9,17 @@
 //!   the low bits of the first payload byte — and one codeword yields one
 //!   16-bit sample.
 //! * ITU-T G.722 64 kbit/s sub-band ADPCM: AU encoding 24. Each octet is
-//!   read most-significant-bit first: the top two bits code the high band,
-//!   the next six the low band, and the two lowest bits are ignored. QMF
-//!   synthesis expands every octet into two full-band 16-bit samples.
+//!   read most-significant-bit first and all eight bits are used: the top two
+//!   bits code the high band and the remaining six bits code the low band
+//!   (all six bits index the 64-level low-band inverse quantizer, while the
+//!   upper four of those six bits drive the embedded 4-bit low-band predictor
+//!   update per ITU-T G.722 section 4). QMF synthesis expands every octet into
+//!   two full-band 16-bit samples.
 //!
 //! Both decoders are direct integer renditions of the ITU-T G.726 section 4
-//! and ITU-T G.722 section 4 arithmetic, cross-checked against the FFmpeg
-//! and libsndfile reference implementations; the same payload decodes
-//! bit-for-bit identically to those decoders. Everything is integer-only:
-//! no floating point, no external tools, no dependencies.
+//! and ITU-T G.722 section 4 (including Table 11 QMF synthesis) arithmetic.
+//! Everything is integer-only: no floating point, no external tools, no
+//! dependencies.
 
 /// G.726 tables for one codeword width (ITU-T G.726 section 4, tables 2-4).
 struct G726Tables {
@@ -89,8 +91,9 @@ struct Float11 {
     mant: u8,
 }
 
-/// Position of the highest set bit of a 16-bit value; 0 for zero, matching
-/// the reference `av_log2_16bit` the decoder arithmetic relies on.
+/// Position of the highest set bit of a 16-bit value; 0 for zero, used to
+/// form the 4-bit exponent in ITU-T G.726 section 4.2.1 floating-point
+/// conversion.
 fn log2_16bit(value: i32) -> u8 {
     if value <= 0 {
         0
@@ -112,8 +115,8 @@ fn i2f(value: i32) -> Float11 {
     Float11 { sign, exp, mant }
 }
 
-/// Multiply two G.726 floats, truncating to 16 bits exactly as the reference
-/// `int16_t` return does.
+/// Multiply two G.726 11-bit floats in 16-bit signed integer arithmetic
+/// (ITU-T G.726 section 4.2.1).
 fn mult(f1: &Float11, f2: &Float11) -> i16 {
     let exp = i32::from(f1.exp) + i32::from(f2.exp);
     let mut res = (i32::from(f1.mant) * i32::from(f2.mant) + 0x30) >> 4;
@@ -126,7 +129,7 @@ fn mult(f1: &Float11, f2: &Float11) -> i16 {
     signed as i16
 }
 
-/// Reference `sgn`: -1 for negative values, +1 otherwise.
+/// Sign function per ITU-T G.726 section 4.2.6: -1 for negative values, +1 otherwise.
 fn sgn(value: i32) -> i32 {
     if value < 0 {
         -1
@@ -135,7 +138,7 @@ fn sgn(value: i32) -> i32 {
     }
 }
 
-/// Clip to `[-(1 << n), (1 << n) - 1]` (reference `av_clip_intp2`).
+/// Signed two's-complement saturation to `[-(1 << n), (1 << n) - 1]`.
 fn clip_intp2(value: i32, n: u32) -> i32 {
     value.clamp(-(1 << n), (1 << n) - 1)
 }
@@ -213,10 +216,9 @@ fn inverse_quant(state: &G726State, i: usize) -> i32 {
 }
 
 /// Decode one G.726 codeword to a 16-bit sample, updating the whole adaptive
-/// state (G.726 section 4 "Computational Details"). The final clip to
-/// `[-0xFFFF, 0xFFFF]` followed by the 16-bit store reproduces the reference
-/// decoder's `int16_t` output exactly, including its wrap of extreme
-/// overshoot.
+/// state (ITU-T G.726 section 4 "Computational Details"). The final clip to
+/// `[-0xFFFF, 0xFFFF]` followed by the 16-bit signed store preserves exact
+/// 16-bit integer output behavior on extreme overshoot.
 fn g726_decode_codeword(state: &mut G726State, i: usize) -> i16 {
     let i_sig = (i >> (state.code_size - 1)) as i32;
 
@@ -254,8 +256,8 @@ fn g726_decode_codeword(state: &mut G726State, i: usize) -> i16 {
         let a0_limit = 15360 - state.a[1];
         state.a[0] = state.a[0].clamp(-a0_limit, a0_limit);
         for (bi, dqi) in state.b.iter_mut().zip(state.dq.iter()) {
-            // The stored dq sign is 1 for negative; the reference multiplies
-            // by sgn(-sign), i.e. -1 for a negative history and +1 otherwise.
+            // The stored dq sign is 1 for negative: -1 for a negative history
+            // and +1 otherwise (ITU-T G.726 section 4.2.6).
             let history_sign = if dqi.sign != 0 { -1 } else { 1 };
             *bi += 128 * dq0 * history_sign - (*bi >> 8);
         }

@@ -4,7 +4,7 @@
   "id": "widget.disc-library.operations",
   "surface_identity": "page.disc-library.operations",
   "title": "Operations",
-  "content_digest": "sha256:8ed4aed201c920c79d4206783cedd0a1b325cc1543781d5fa16afea080178e46",
+  "content_digest": "sha256:2788337de097a918256b877be7fccb1512db9d0b135a4591459350250fd608df",
   "controls": {
     "teletext_subtitles": {
       "label": "Teletext subtitles",
@@ -2902,6 +2902,48 @@
         "padding_ms:uint",
         "manual_splits:list:seconds.float",
         "tags:object"
+      ]
+    },
+    "audio_stem_separation": {
+      "label": "Audio Stem Separation",
+      "actions": [
+        "analyze",
+        "separate",
+        "voice_isolate",
+        "status"
+      ],
+      "fields": [
+        "input:path",
+        "output_dir:path",
+        "stems:text",
+        "stem_mode:choice:four_stem|five_stem",
+        "output_format:choice:source|auto|wav|flac|mp3|mp2|ogg|oga|opus|m4a|mp4|aac|alac|aiff|aifc",
+        "output_bit_depth:uint",
+        "output_float:bool",
+        "bitrate_kbps:uint",
+        "fft_size:uint",
+        "hop_size:uint",
+        "window:choice:hann|hamming|blackman|blackman_harris|kaiser|rectangular",
+        "kaiser_beta:float",
+        "mask_strength:float",
+        "hpss_time_width:uint",
+        "hpss_freq_width:uint",
+        "voice_band_low_hz:float",
+        "voice_band_high_hz:float",
+        "voice_center_weight:float",
+        "voice_tonality_weight:float",
+        "residual_share:float",
+        "bass_band_low_hz:float",
+        "bass_band_high_hz:float",
+        "repetition_separation:bool",
+        "repetition_max_lag:uint",
+        "repetition_weight:float",
+        "stem_template:text",
+        "stem_peak_normalize:bool",
+        "stem_peak_target:float",
+        "write_tags:bool",
+        "stream_block_samples:uint",
+        "workers:uint"
       ]
     },
     "vhs_calibration": {
