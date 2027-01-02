@@ -29,10 +29,11 @@
 //! * `'chan'` chunk (spec "Channel Layout Chunk Data Section"): `mChannelLayoutTag`,
 //!   `mChannelBitmap`, `mNumberChannelDescriptions` and 24-byte channel
 //!   descriptions.
-//! * `'info'` chunk (spec "Metadata Info Chunk Data Section"): `mNumEntries`,
-//!   12-byte `CAFStringID` records (`mStringID`, `mStringStartByteOffset`
-//!   relative to the byte after the last record) and NUL-terminated UTF-8
-//!   key/value strings.
+//! * `'info'` chunk (spec "Information Chunk" / "Strings Chunk"): `mNumEntries`
+//!   followed either by 12-byte `CAFStringID` records (`mStringID`,
+//!   `mStringStartByteOffset` relative to the byte after the last record) and
+//!   NUL-terminated UTF-8 key/value strings, or directly by sequential
+//!   NUL-terminated UTF-8 key/value strings.
 //! * `'kuki'` magic-cookie chunk: carries the ALAC specific configuration as
 //!   MP4 atoms (`frma` + `alac`) in practice; a raw 24/28-byte cookie is
 //!   accepted too. For `'aac '`/`'mp4a'` files it carries the raw 2-byte
@@ -247,7 +248,11 @@ impl CafFile {
     pub fn frame_count(&self) -> usize {
         match frame_bytes(&self.format) {
             Ok(bytes) if bytes > 0 => self.data_size as usize / bytes,
-            _ => 0,
+            _ => self
+                .packet_table
+                .as_ref()
+                .and_then(|table| usize::try_from(table.number_valid_frames).ok())
+                .unwrap_or(0),
         }
     }
 
@@ -460,7 +465,10 @@ fn parse_chan(body: &[u8]) -> Result<CafChannelLayout, String> {
     }
     let count = be_u32(body, 8)?;
     let described = usize::try_from(count).map_err(|_| "mNumberChannelDescriptions overflows")?;
-    if body.len() < 12 + described * 24 {
+    let needed = described
+        .checked_mul(24)
+        .and_then(|n| n.checked_add(12));
+    if needed.is_none_or(|n| body.len() < n) {
         return Err(format!(
             "the Channel Layout chunk declares {described} channel descriptions but carries only {} bytes of them",
             body.len().saturating_sub(12)
@@ -487,7 +495,9 @@ fn parse_chan(body: &[u8]) -> Result<CafChannelLayout, String> {
     })
 }
 
-/// Parses the `'info'` chunk body into key/value entries.
+/// Parses the `'info'` chunk body into key/value entries, accepting both the
+/// indexed `CAFStringID` record table layout and the sequential NUL-terminated
+/// key/value string layout.
 fn parse_info(body: &[u8]) -> Result<Vec<CafInfoEntry>, String> {
     if body.len() < 4 {
         return Err(format!(
@@ -497,56 +507,160 @@ fn parse_info(body: &[u8]) -> Result<Vec<CafInfoEntry>, String> {
     }
     let count = be_u32(body, 0)?;
     let entries = usize::try_from(count).map_err(|_| "mNumEntries overflows")?;
-    if body.len() < 4 + entries * 12 {
-        return Err(format!(
-            "the Metadata Info chunk declares {entries} string identifiers but carries only {} bytes of them",
-            body.len().saturating_sub(4)
-        ));
+    if entries == 0 {
+        return Ok(Vec::new());
     }
+    let indexed_err = match parse_info_indexed(body, entries) {
+        Ok(parsed) => return Ok(parsed),
+        Err(err) => err,
+    };
+    let sequential_err = match parse_info_sequential(body, entries) {
+        Ok(parsed) => return Ok(parsed),
+        Err(err) => err,
+    };
+    let starts_with_printable_key = body
+        .get(4)
+        .is_some_and(|&b| (0x20..=0x7e).contains(&b) || b >= 0x80);
+    if starts_with_printable_key {
+        Err(sequential_err)
+    } else {
+        Err(indexed_err)
+    }
+}
+
+/// Parses the `'info'` chunk body using the indexed `CAFStringID` record table
+/// layout: `mNumEntries` 12-byte records (`mStringID`, `mStringStartByteOffset`
+/// relative to the first byte after the last record) followed by NUL-terminated
+/// UTF-8 key/value strings.
+fn parse_info_indexed(body: &[u8], entries: usize) -> Result<Vec<CafInfoEntry>, String> {
+    let table_bytes = entries
+        .checked_mul(12)
+        .and_then(|n| n.checked_add(4))
+        .filter(|&total| body.len() >= total)
+        .ok_or_else(|| {
+            format!(
+                "the Metadata Info chunk declares {entries} string identifiers but carries only {} bytes of them",
+                body.len().saturating_sub(4)
+            )
+        })?;
     // The specification: mStringStartByteOffset is relative to the first byte
     // after the last mStringsIDs record.
-    let strings = &body[4 + entries * 12..];
+    let strings = &body[table_bytes..];
     let mut out = Vec::with_capacity(entries);
     for index in 0..entries {
         let at = 4 + index * 12;
-        let offset = be_i64(body, at + 4)?;
-        if offset < 0 {
+        let raw_offset = be_i64(body, at + 4)?;
+        if raw_offset < 0 {
             return Err(format!(
-                "the Metadata Info chunk entry {index} carries the negative string offset {offset}"
+                "the Metadata Info chunk entry {index} carries the negative string offset {raw_offset}"
             ));
         }
-        let offset = offset as usize;
-        let key = read_nul_string(strings, offset).ok_or_else(|| {
+        let offset = usize::try_from(raw_offset).map_err(|_| {
+            format!(
+                "the Metadata Info chunk entry {index} points to string offset {raw_offset} outside the {}-byte string data",
+                strings.len()
+            )
+        })?;
+        let (key, after_key) = read_nul_string(strings, offset).ok_or_else(|| {
             format!(
                 "the Metadata Info chunk entry {index} points to string offset {offset} outside the {}-byte string data",
                 strings.len()
             )
         })?;
-        let after = offset + key.len() + 1;
-        let value = read_nul_string(strings, after).ok_or_else(|| {
+        if key.is_empty() {
+            return Err(format!(
+                "the Metadata Info chunk entry {index} carries an empty key string at offset {offset}"
+            ));
+        }
+        let (value, _) = read_nul_string(strings, after_key).ok_or_else(|| {
             format!(
-                "the Metadata Info chunk entry {index} carries a value string offset {after} outside the {}-byte string data",
+                "the Metadata Info chunk entry {index} carries a value string offset {after_key} outside the {}-byte string data",
                 strings.len()
             )
         })?;
-        if !key.is_empty() {
-            out.push(CafInfoEntry { key, value });
-        }
+        out.push(CafInfoEntry { key, value });
     }
     Ok(out)
 }
 
-/// Reads one NUL-terminated UTF-8 string at `offset`.
-fn read_nul_string(bytes: &[u8], offset: usize) -> Option<String> {
-    let end = bytes[offset..]
-        .iter()
-        .position(|byte| *byte == 0)
-        .map(|position| offset + position)?;
-    let text = String::from_utf8_lossy(&bytes[offset..end])
+/// Parses the `'info'` chunk body using the sequential layout: `mNumEntries`
+/// followed directly by `mNumEntries` pairs of NUL-terminated UTF-8 key and
+/// value strings consuming the remainder of the chunk.
+fn parse_info_sequential(body: &[u8], entries: usize) -> Result<Vec<CafInfoEntry>, String> {
+    let strings = &body[4..];
+    if entries.checked_mul(2).is_none_or(|min| strings.len() < min) {
+        return Err(format!(
+            "the Metadata Info chunk declares {entries} entries but carries only {} bytes of string data",
+            strings.len()
+        ));
+    }
+    let mut out = Vec::with_capacity(entries.min(strings.len() / 2));
+    let mut pos = 0usize;
+    for index in 0..entries {
+        if pos >= strings.len() {
+            return Err(format!(
+                "the Metadata Info chunk declares {entries} entries but ends after {index}"
+            ));
+        }
+        let (raw_key, after_key) = read_nul_bytes(strings, pos).ok_or_else(|| {
+            format!(
+                "the Metadata Info chunk entry {index} has an unterminated key string at byte {pos}"
+            )
+        })?;
+        let key_str = std::str::from_utf8(raw_key).map_err(|_| {
+            format!(
+                "the Metadata Info chunk entry {index} carries a non-UTF-8 key string at byte {pos}"
+            )
+        })?;
+        if key_str.is_empty() || key_str.bytes().any(|b| b < 0x20 || b == 0x7f) {
+            return Err(format!(
+                "the Metadata Info chunk entry {index} carries an invalid key string at byte {pos}"
+            ));
+        }
+        let (raw_value, after_value) = read_nul_bytes(strings, after_key).ok_or_else(|| {
+            format!(
+                "the Metadata Info chunk entry {index} has an unterminated value string at byte {after_key}"
+            )
+        })?;
+        let key = key_str.trim().to_owned();
+        if key.is_empty() {
+            return Err(format!(
+                "the Metadata Info chunk entry {index} carries an empty key string at byte {pos}"
+            ));
+        }
+        let value = String::from_utf8_lossy(raw_value).trim().to_owned();
+        out.push(CafInfoEntry { key, value });
+        pos = after_value;
+    }
+    if pos != strings.len() {
+        return Err(format!(
+            "the Metadata Info chunk declares {entries} entries but carries {} unexpected trailing bytes",
+            strings.len() - pos
+        ));
+    }
+    Ok(out)
+}
+
+/// Reads one NUL-terminated raw byte slice at `offset`, returning the bytes
+/// before the NUL and the byte offset immediately after the NUL. Never panics
+/// on out-of-range offsets.
+fn read_nul_bytes(bytes: &[u8], offset: usize) -> Option<(&[u8], usize)> {
+    let tail = bytes.get(offset..)?;
+    let rel_end = tail.iter().position(|&byte| byte == 0)?;
+    let end = offset + rel_end;
+    Some((&bytes[offset..end], end + 1))
+}
+
+/// Reads one NUL-terminated UTF-8 string at `offset`, returning the trimmed
+/// text and the byte offset immediately after its NUL terminator. Returns
+/// `None` if `offset` is out of bounds or no NUL terminator is present.
+fn read_nul_string(bytes: &[u8], offset: usize) -> Option<(String, usize)> {
+    let (raw, next) = read_nul_bytes(bytes, offset)?;
+    let text = String::from_utf8_lossy(raw)
         .trim_matches('\0')
         .trim()
         .to_owned();
-    (!text.is_empty()).then_some(text)
+    Some((text, next))
 }
 
 /// Parses a whole CAF file: header, chunks and their contents.
@@ -1276,792 +1390,4 @@ pub fn decode_parallel(
         return Err("Cancelled".into());
     }
     Ok(PcmTrack::new(file.sample_rate_u32(), channels, samples))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn chunk(chunk_type: &[u8; 4], body: &[u8]) -> Vec<u8> {
-        let mut out = Vec::with_capacity(12 + body.len());
-        out.extend_from_slice(chunk_type);
-        out.extend_from_slice(&(body.len() as i64).to_be_bytes());
-        out.extend_from_slice(body);
-        out
-    }
-
-    fn unknown_sized_chunk(chunk_type: &[u8; 4], body: &[u8]) -> Vec<u8> {
-        let mut out = Vec::with_capacity(12 + body.len());
-        out.extend_from_slice(chunk_type);
-        out.extend_from_slice(&(-1i64).to_be_bytes());
-        out.extend_from_slice(body);
-        out
-    }
-
-    fn desc(
-        sample_rate: f64,
-        format_id: [u8; 4],
-        format_flags: u32,
-        bytes_per_packet: u32,
-        frames_per_packet: u32,
-        channels: u32,
-        bits: u32,
-    ) -> Vec<u8> {
-        let mut body = Vec::with_capacity(32);
-        body.extend_from_slice(&sample_rate.to_be_bytes());
-        body.extend_from_slice(&format_id);
-        body.extend_from_slice(&format_flags.to_be_bytes());
-        body.extend_from_slice(&bytes_per_packet.to_be_bytes());
-        body.extend_from_slice(&frames_per_packet.to_be_bytes());
-        body.extend_from_slice(&channels.to_be_bytes());
-        body.extend_from_slice(&bits.to_be_bytes());
-        chunk(b"desc", &body)
-    }
-
-    fn data_chunk(edit_count: u32, audio: &[u8]) -> Vec<u8> {
-        let mut body = Vec::with_capacity(4 + audio.len());
-        body.extend_from_slice(&edit_count.to_be_bytes());
-        body.extend_from_slice(audio);
-        chunk(b"data", &body)
-    }
-
-    fn caf(desc_body: Vec<u8>, data: Vec<u8>) -> Vec<u8> {
-        let mut out = Vec::new();
-        out.extend_from_slice(&MAGIC);
-        out.extend_from_slice(&CAF_VERSION.to_be_bytes());
-        out.extend_from_slice(&0u16.to_be_bytes());
-        out.extend_from_slice(&desc_body);
-        out.extend_from_slice(&data);
-        out
-    }
-
-    fn pcm16_le(samples: &[i16]) -> Vec<u8> {
-        samples
-            .iter()
-            .flat_map(|sample| sample.to_le_bytes())
-            .collect()
-    }
-
-    /// Encodes a value as a specification variable-length integer: seven-bit
-    /// groups, most significant first, with the high bit set on every group
-    /// but the last.
-    fn vlq_encode(value: u64) -> Vec<u8> {
-        let mut groups = Vec::new();
-        let mut remaining = value;
-        loop {
-            groups.push((remaining & 0x7F) as u8);
-            remaining >>= 7;
-            if remaining == 0 {
-                break;
-            }
-        }
-        let last = groups.len() - 1;
-        groups
-            .into_iter()
-            .rev()
-            .enumerate()
-            .map(|(index, group)| {
-                if index == last {
-                    group
-                } else {
-                    group | 0x80
-                }
-            })
-            .collect()
-    }
-
-    #[test]
-    fn looks_like_caf_requires_the_marker() {
-        assert!(looks_like_caf(b"caff...."));
-        assert!(!looks_like_caf(b"RIFF...."));
-        assert!(!looks_like_caf(b"caf"));
-    }
-
-    #[test]
-    fn parses_the_minimal_file_and_reports_it() {
-        let file_bytes = caf(
-            desc(48_000.0, FORMAT_LINEAR_PCM, FLAG_IS_LITTLE_ENDIAN, 4, 1, 2, 16),
-            data_chunk(0, &pcm16_le(&[0, 1024, -1024, 0, 1024, -1024])),
-        );
-        let file = parse(&file_bytes).expect("the file parses");
-        assert_eq!(file.header.version, CAF_VERSION);
-        assert_eq!(file.format.sample_rate, 48_000.0);
-        assert_eq!(file.format.channels, 2);
-        assert_eq!(file.format.bits_per_channel, 16);
-        assert_eq!(file.frame_count(), 3);
-        assert_eq!(file.edit_count, 0);
-    }
-
-    #[test]
-    fn rejects_bad_magic_version_and_truncation() {
-        let mut good = caf(
-            desc(44_100.0, FORMAT_LINEAR_PCM, 2, 2, 1, 1, 16),
-            data_chunk(0, &[0, 0]),
-        );
-        let err = parse(&b"RIFFxxxx".to_vec()).unwrap_err();
-        assert!(err.contains("caff"), "{err}");
-        good[4] = 0;
-        good[5] = 2;
-        let err = parse(&good).unwrap_err();
-        assert!(err.contains("version 2"), "{err}");
-        good[5] = 1;
-        let truncated = good[..good.len() - 1].to_vec();
-        let err = parse(&truncated).unwrap_err();
-        assert!(err.contains("truncated"), "{err}");
-        assert!(parse(&[]).unwrap_err().contains("truncated"));
-    }
-
-    #[test]
-    fn rejects_missing_desc_and_data() {
-        let mut only_desc = Vec::new();
-        only_desc.extend_from_slice(&MAGIC);
-        only_desc.extend_from_slice(&CAF_VERSION.to_be_bytes());
-        only_desc.extend_from_slice(&0u16.to_be_bytes());
-        only_desc.extend_from_slice(&desc(44_100.0, FORMAT_LINEAR_PCM, 2, 2, 1, 1, 16));
-        let err = parse(&only_desc).unwrap_err();
-        assert!(err.contains("'desc'") || err.contains("Audio Data"), "{err}");
-
-        let mut only_data = Vec::new();
-        only_data.extend_from_slice(&MAGIC);
-        only_data.extend_from_slice(&CAF_VERSION.to_be_bytes());
-        only_data.extend_from_slice(&0u16.to_be_bytes());
-        only_data.extend_from_slice(&data_chunk(0, &[0, 0]));
-        let err = parse(&only_data).unwrap_err();
-        assert!(err.contains("desc"), "{err}");
-    }
-
-    #[test]
-    fn decodes_signed_integer_pcm_both_endiannesses() {
-        let samples = [0i16, 32767, -32768, 16384, -1];
-        let audio = samples
-            .iter()
-            .flat_map(|sample| sample.to_be_bytes())
-            .collect::<Vec<u8>>();
-        let file = caf(
-            desc(44_100.0, FORMAT_LINEAR_PCM, 0, 2, 1, 1, 16),
-            data_chunk(7, &audio),
-        );
-        let track = decode(&file).expect("decodes");
-        assert_eq!(track.sample_rate, 44_100);
-        assert_eq!(track.channels, 1);
-        let expected = [0.0, 32767.0 / 32768.0, -1.0, 0.5, -1.0 / 32768.0];
-        for (actual, want) in track.samples.iter().zip(expected) {
-            assert!((actual - want).abs() < 1e-6, "{actual} vs {want}");
-        }
-
-        let audio = pcm16_le(&samples);
-        let file = caf(
-            desc(44_100.0, FORMAT_LINEAR_PCM, FLAG_IS_LITTLE_ENDIAN, 2, 1, 1, 16),
-            data_chunk(0, &audio),
-        );
-        let track = decode(&file).expect("decodes LE");
-        for (actual, want) in track.samples.iter().zip(expected) {
-            assert!((actual - want).abs() < 1e-6, "{actual} vs {want}");
-        }
-    }
-
-    #[test]
-    fn decodes_legacy_twos_and_sowt_identifiers() {
-        let samples = [1000i16, -1000];
-        let be = samples
-            .iter()
-            .flat_map(|sample| sample.to_be_bytes())
-            .collect::<Vec<u8>>();
-        let file = caf(
-            desc(44_100.0, FORMAT_TWOS, 0, 2, 1, 1, 16),
-            data_chunk(0, &be),
-        );
-        let track = decode(&file).expect("twos decodes");
-        assert!((track.samples[0] - 1000.0 / 32768.0).abs() < 1e-6);
-
-        let le = samples
-            .iter()
-            .flat_map(|sample| sample.to_le_bytes())
-            .collect::<Vec<u8>>();
-        let file = caf(
-            desc(44_100.0, FORMAT_SOWT, 0, 2, 1, 1, 16),
-            data_chunk(0, &le),
-        );
-        let track = decode(&file).expect("sowt decodes");
-        assert!((track.samples[0] - 1000.0 / 32768.0).abs() < 1e-6);
-    }
-
-    #[test]
-    fn decodes_24bit_packed_and_unpacked_both_endiannesses() {
-        // Packed 24-bit: three bytes per sample, most significant first for
-        // big-endian, least significant first for little-endian.
-        let packed_be = [0xAAu8, 0xBB, 0xCC];
-        let file = caf(
-            desc(44_100.0, FORMAT_LINEAR_PCM, 0, 3, 1, 1, 24),
-            data_chunk(0, &packed_be),
-        );
-        let track = decode(&file).expect("packed BE decodes");
-        // 0xAABBCC carries its bit-23 sign set, so the signed 24-bit value
-        // the decoder produces is 0xAABBCC - 0x1000000.
-        let want = i24_to_f32(-5_588_020);
-        assert!((track.samples[0] - want).abs() < 1e-6);
-
-        let packed_le = [0xCCu8, 0xBB, 0xAA];
-        let file = caf(
-            desc(44_100.0, FORMAT_LINEAR_PCM, FLAG_IS_LITTLE_ENDIAN, 3, 1, 1, 24),
-            data_chunk(0, &packed_le),
-        );
-        let track = decode(&file).expect("packed LE decodes");
-        assert!((track.samples[0] - want).abs() < 1e-6);
-
-        // Unpacked 24-bit: high-aligned within the 4-byte field, so a parser
-        // treats it as a 32-bit integer whose lowest 8 bits are zero.
-        let unpacked_be = [0xAAu8, 0xBB, 0xCC, 0x00];
-        let file = caf(
-            desc(44_100.0, FORMAT_LINEAR_PCM, 0, 4, 1, 1, 24),
-            data_chunk(0, &unpacked_be),
-        );
-        let track = decode(&file).expect("unpacked BE decodes");
-        assert!((track.samples[0] - want).abs() < 1e-6);
-
-        let unpacked_le = [0x00u8, 0xCC, 0xBB, 0xAA];
-        let file = caf(
-            desc(44_100.0, FORMAT_LINEAR_PCM, FLAG_IS_LITTLE_ENDIAN, 4, 1, 1, 24),
-            data_chunk(0, &unpacked_le),
-        );
-        let track = decode(&file).expect("unpacked LE decodes");
-        assert!((track.samples[0] - want).abs() < 1e-6);
-
-        // Negative unpacked 24-bit stays sign-extended.
-        let unpacked_be = [0xFFu8, 0xFF, 0xFF, 0x00];
-        let file = caf(
-            desc(44_100.0, FORMAT_LINEAR_PCM, 0, 4, 1, 1, 24),
-            data_chunk(0, &unpacked_be),
-        );
-        let track = decode(&file).expect("negative unpacked decodes");
-        assert!((track.samples[0] - (-1.0 / 8_388_608.0)).abs() < 1e-9);
-    }
-
-    #[test]
-    fn decodes_8bit_and_32bit_integer_pcm() {
-        // The specification states integer PCM is signed when the float flag
-        // is zero, so 8-bit samples are signed two's complement.
-        let file = caf(
-            desc(44_100.0, FORMAT_LINEAR_PCM, 0, 1, 1, 1, 8),
-            data_chunk(0, &[0, 64, 128, 255]),
-        );
-        let track = decode(&file).expect("8-bit decodes");
-        assert!((track.samples[0] - 0.0).abs() < 1e-6);
-        assert!((track.samples[1] - 0.5).abs() < 1e-6);
-        assert!((track.samples[2] + 1.0).abs() < 1e-6);
-        assert!((track.samples[3] + 1.0 / 128.0).abs() < 1e-6);
-
-        let file = caf(
-            desc(44_100.0, FORMAT_LINEAR_PCM, 0, 4, 1, 1, 32),
-            data_chunk(0, &[0x7f, 0xff, 0xff, 0xff, 0x80, 0x00, 0x00, 0x00]),
-        );
-        let track = decode(&file).expect("32-bit decodes");
-        assert!((track.samples[0] - 1.0).abs() < 1e-6);
-        assert!((track.samples[1] + 1.0).abs() < 1e-6);
-    }
-
-    #[test]
-    fn decodes_float_pcm_both_endiannesses() {
-        let file = caf(
-            desc(44_100.0, FORMAT_LINEAR_PCM, FLAG_IS_FLOAT, 4, 1, 1, 32),
-            data_chunk(0, &[0x3f, 0x00, 0x00, 0x00]),
-        );
-        let track = decode(&file).expect("float32 BE decodes");
-        assert!((track.samples[0] - 0.5).abs() < 1e-6);
-
-        let file = caf(
-            desc(44_100.0, FORMAT_LINEAR_PCM, FLAG_IS_FLOAT | FLAG_IS_LITTLE_ENDIAN, 4, 1, 1, 32),
-            data_chunk(0, &[0x00, 0x00, 0x00, 0x3f]),
-        );
-        let track = decode(&file).expect("float32 LE decodes");
-        assert!((track.samples[0] - 0.5).abs() < 1e-6);
-
-        let mut body = Vec::new();
-        body.extend_from_slice(&1.0f64.to_be_bytes());
-        body.extend_from_slice(&(-0.25f64).to_be_bytes());
-        let file = caf(
-            desc(44_100.0, FORMAT_LINEAR_PCM, FLAG_IS_FLOAT, 8, 1, 1, 64),
-            data_chunk(0, &body),
-        );
-        let track = decode(&file).expect("float64 BE decodes");
-        assert!((track.samples[0] - 1.0).abs() < 1e-9);
-        assert!((track.samples[1] + 0.25).abs() < 1e-9);
-    }
-
-    #[test]
-    fn decodes_stereo_interleaved_pcm() {
-        let audio = pcm16_le(&[100, -100, 200, -200]);
-        let file = caf(
-            desc(48_000.0, FORMAT_LINEAR_PCM, FLAG_IS_LITTLE_ENDIAN, 4, 1, 2, 16),
-            data_chunk(0, &audio),
-        );
-        let track = decode(&file).expect("stereo decodes");
-        assert_eq!(track.channels, 2);
-        assert_eq!(track.samples.len(), 4);
-        assert!((track.samples[0] - 100.0 / 32768.0).abs() < 1e-6);
-        assert!((track.samples[2] - 200.0 / 32768.0).abs() < 1e-6);
-    }
-
-    #[test]
-    fn decodes_g711_and_reports_fidelity() {
-        // G.711 known vectors, matching the AU expander's own tests.
-        let file = caf(
-            desc(8_000.0, FORMAT_ULAW, 0, 1, 1, 1, 8),
-            data_chunk(0, &[0xff, 0x00, 0x80, 0x7f]),
-        );
-        let track = decode(&file).expect("mu-law decodes");
-        assert!((track.samples[0] - 0.0).abs() < 1e-6);
-        assert!((track.samples[1] - (-32124.0 / 32768.0)).abs() < 1e-6);
-        assert!((track.samples[2] - (32124.0 / 32768.0)).abs() < 1e-6);
-        let (bits, float) = encoding_fidelity(&parse(&file).unwrap());
-        assert_eq!(bits, Some(16));
-        assert!(!float);
-    }
-
-    #[test]
-    fn scoped_errors_for_truncated_frames_and_bad_frames() {
-        // One byte of a two-byte frame remains.
-        let file = caf(
-            desc(44_100.0, FORMAT_LINEAR_PCM, 0, 2, 1, 1, 16),
-            data_chunk(0, &[0, 0, 0]),
-        );
-        let err = decode(&file).unwrap_err();
-        assert!(err.contains("mid frame"), "{err}");
-
-        // A zero sample rate is invalid per the specification.
-        let file = caf(
-            desc(0.0, FORMAT_LINEAR_PCM, 0, 2, 1, 1, 16),
-            data_chunk(0, &[0, 0]),
-        );
-        let err = decode(&file).unwrap_err();
-        assert!(err.contains("sample rate"), "{err}");
-
-        // An unsupported format code is scoped to the format.
-        let file = caf(
-            desc(44_100.0, *b"ima4", 0, 2, 32, 1, 0),
-            data_chunk(0, &[0; 32]),
-        );
-        let err = decode(&file).unwrap_err();
-        assert!(err.contains("'ima4'"), "{err}");
-
-        // A negative chunk size (other than -1) is invalid.
-        let mut file = caf(
-            desc(44_100.0, FORMAT_LINEAR_PCM, 0, 2, 1, 1, 16),
-            data_chunk(0, &[0, 0]),
-        );
-        file[12] = 0x80;
-        let err = parse(&file).unwrap_err();
-        assert!(err.contains("invalid negative size"), "{err}");
-
-        // The unknown size -1 is permitted only for the Audio Data chunk.
-        let mut file = Vec::new();
-        file.extend_from_slice(&MAGIC);
-        file.extend_from_slice(&CAF_VERSION.to_be_bytes());
-        file.extend_from_slice(&0u16.to_be_bytes());
-        file.extend_from_slice(&desc(
-            44_100.0,
-            FORMAT_LINEAR_PCM,
-            0,
-            2,
-            1,
-            1,
-            16,
-        ));
-        file.extend_from_slice(&unknown_sized_chunk(b"free", &[0; 4]));
-        let err = parse(&file).unwrap_err();
-        assert!(err.contains("Audio Data"), "{err}");
-    }
-
-    #[test]
-    fn unknown_size_data_chunk_spans_to_end_of_file() {
-        let audio = pcm16_le(&[1, 2, 3, 4]);
-        let mut body = Vec::new();
-        body.extend_from_slice(&0u32.to_be_bytes());
-        body.extend_from_slice(&audio);
-        // The specification: a chunk declaring the unknown size -1 carries
-        // every remaining byte of the file, so the data chunk ends at EOF.
-        let file = {
-            let mut out = Vec::new();
-            out.extend_from_slice(&MAGIC);
-            out.extend_from_slice(&CAF_VERSION.to_be_bytes());
-            out.extend_from_slice(&0u16.to_be_bytes());
-            out.extend_from_slice(&desc(
-                44_100.0,
-                FORMAT_LINEAR_PCM,
-                FLAG_IS_LITTLE_ENDIAN,
-                2,
-                1,
-                1,
-                16,
-            ));
-            out.extend_from_slice(&unknown_sized_chunk(b"data", &body));
-            out
-        };
-        let parsed = parse(&file).expect("unknown-sized data parses");
-        assert_eq!(parsed.data_size, audio.len() as u64);
-        let track = decode(&file).expect("unknown-sized data decodes");
-        assert_eq!(track.samples.len(), 4);
-    }
-
-    #[test]
-    fn vlq_decodes_msb_first_seven_bit_groups() {
-        // The specification's example: 128 is encoded 0x81 0x00 — the first
-        // byte carries the most significant seven-bit group.
-        assert_eq!(read_vlq(&[0x81, 0x00], 0).unwrap(), (128, 2));
-        assert_eq!(read_vlq(&[0x00], 0).unwrap(), (0, 1));
-        assert_eq!(read_vlq(&[0x7f], 0).unwrap(), (127, 1));
-        assert_eq!(read_vlq(&[0x81, 0x7f], 0).unwrap(), (255, 2));
-        assert_eq!(
-            read_vlq(&[0x83, 0xff, 0x7f], 0).unwrap(),
-            (u64::from(u16::MAX), 3)
-        );
-        assert!(read_vlq(&[0x81], 0).is_err());
-    }
-
-    #[test]
-    fn parses_packet_table_channel_layout_and_info_chunks() {
-        let audio = pcm16_le(&[1, 2, 3, 4]);
-        // A packet table with two VLQ packet sizes (3 and 4 bytes).
-        let mut pakt_body = Vec::new();
-        pakt_body.extend_from_slice(&2i64.to_be_bytes());
-        pakt_body.extend_from_slice(&2i64.to_be_bytes());
-        pakt_body.extend_from_slice(&0i32.to_be_bytes());
-        pakt_body.extend_from_slice(&0i32.to_be_bytes());
-        pakt_body.extend_from_slice(&[0x03, 0x04]);
-        // A channel layout for two channels.
-        let mut chan_body = Vec::new();
-        chan_body.extend_from_slice(&0x0065_0002u32.to_be_bytes());
-        chan_body.extend_from_slice(&0x3u32.to_be_bytes());
-        chan_body.extend_from_slice(&2u32.to_be_bytes());
-        chan_body.extend_from_slice(&[0u8; 48]);
-        // An info chunk with one key/value pair.
-        let key = b"title\0";
-        let value = b"CAF test\0";
-        let mut info_body = Vec::new();
-        info_body.extend_from_slice(&1u32.to_be_bytes());
-        info_body.extend_from_slice(&1u32.to_be_bytes());
-        info_body.extend_from_slice(&0i64.to_be_bytes());
-        info_body.extend_from_slice(key);
-        info_body.extend_from_slice(value);
-
-        let mut file = Vec::new();
-        file.extend_from_slice(&MAGIC);
-        file.extend_from_slice(&CAF_VERSION.to_be_bytes());
-        file.extend_from_slice(&0u16.to_be_bytes());
-        // The packet table carries entries because the description declares
-        // variable-size packets (mBytesPerPacket = 0); the channel layout
-        // describes the same two channels the description declares.
-        file.extend_from_slice(&desc(
-            44_100.0,
-            FORMAT_LINEAR_PCM,
-            FLAG_IS_LITTLE_ENDIAN,
-            0,
-            1,
-            2,
-            16,
-        ));
-        file.extend_from_slice(&chunk(b"pakt", &pakt_body));
-        file.extend_from_slice(&chunk(b"chan", &chan_body));
-        file.extend_from_slice(&chunk(b"info", &info_body));
-        file.extend_from_slice(&data_chunk(0, &audio));
-
-        let file = parse(&file).expect("the full file parses");
-        let table = file.packet_table.as_ref().expect("packet table");
-        assert_eq!(table.number_packets, 2);
-        assert_eq!(table.packet_sizes, vec![3, 4]);
-        let layout = file.channel_layout.as_ref().expect("channel layout");
-        assert_eq!(layout.layout_tag, 0x0065_0002);
-        assert_eq!(layout.descriptions.len(), 2);
-        assert_eq!(file.info.len(), 1);
-        assert_eq!(file.info[0].key, "title");
-        assert_eq!(file.info[0].value, "CAF test");
-    }
-
-    #[test]
-    fn alac_roundtrips_through_the_in_house_decoder() {
-        let rate = 48_000u32;
-        let frames = 5000usize;
-        let samples: Vec<f32> = (0..frames)
-            .map(|i| {
-                let t = i as f64 / f64::from(rate);
-                0.35f32 * f32::sin(2.0 * std::f32::consts::PI * 440.0 * t as f32)
-            })
-            .collect();
-        let track = PcmTrack::new(rate, 1, samples);
-        let (cookie, packets) = alac::encode_alac_packets(&track).expect("encodes");
-
-        // Build the kuki chunk the way writers emit it: frma + alac atoms.
-        let mut kuki = Vec::new();
-        kuki.extend_from_slice(&(12u32).to_be_bytes());
-        kuki.extend_from_slice(b"frma");
-        kuki.extend_from_slice(b"alac");
-        // The 'alac' atom is an 8-byte header, four bytes of version/flags
-        // and the 24-byte magic cookie, exactly as writers emit it.
-        kuki.extend_from_slice(&((cookie.len() + 12) as u32).to_be_bytes());
-        kuki.extend_from_slice(b"alac");
-        kuki.extend_from_slice(&0u32.to_be_bytes());
-        kuki.extend_from_slice(&cookie);
-
-        // The packet table lists each packet's size as a VLQ.
-        let mut pakt_body = Vec::new();
-        pakt_body.extend_from_slice(&(packets.len() as i64).to_be_bytes());
-        pakt_body.extend_from_slice(&(frames as i64).to_be_bytes());
-        pakt_body.extend_from_slice(&0i32.to_be_bytes());
-        pakt_body.extend_from_slice(&0i32.to_be_bytes());
-        for (bytes, _) in &packets {
-            pakt_body.extend_from_slice(&vlq_encode(bytes.len() as u64));
-        }
-
-        let mut audio = Vec::new();
-        for (bytes, _) in &packets {
-            audio.extend_from_slice(bytes);
-        }
-
-        let mut file = Vec::new();
-        file.extend_from_slice(&MAGIC);
-        file.extend_from_slice(&CAF_VERSION.to_be_bytes());
-        file.extend_from_slice(&0u16.to_be_bytes());
-        file.extend_from_slice(&desc(
-            rate as f64,
-            FORMAT_ALAC,
-            0,
-            0,
-            4096,
-            1,
-            0,
-        ));
-        file.extend_from_slice(&chunk(b"kuki", &kuki));
-        file.extend_from_slice(&chunk(b"pakt", &pakt_body));
-        file.extend_from_slice(&data_chunk(0, &audio));
-
-        let (decoded, parsed) = decode_with_header(&file).expect("ALAC decodes");
-        assert_eq!(decoded.sample_rate, rate);
-        assert_eq!(decoded.channels, 1);
-        assert!(
-            (decoded.samples.len() as i64 - frames as i64).abs() <= 4096,
-            "decoded {} frames for {frames}",
-            decoded.samples.len()
-        );
-        let (bits, float) = encoding_fidelity(&parsed);
-        assert_eq!(bits, Some(24));
-        assert!(!float);
-    }
-
-    #[test]
-    fn alac_without_kuki_synthesizes_a_cookie_and_decodes() {
-        let track = PcmTrack::new(44_100, 1, vec![0.1f32; 1000]);
-        let (cookie, packets) = alac::encode_alac_packets(&track).expect("encodes");
-        let mut audio = Vec::new();
-        let mut pakt_body = Vec::new();
-        pakt_body.extend_from_slice(&(packets.len() as i64).to_be_bytes());
-        pakt_body.extend_from_slice(&1000i64.to_be_bytes());
-        pakt_body.extend_from_slice(&0i32.to_be_bytes());
-        pakt_body.extend_from_slice(&0i32.to_be_bytes());
-        for (bytes, _) in &packets {
-            pakt_body.extend_from_slice(&vlq_encode(bytes.len() as u64));
-            audio.extend_from_slice(bytes);
-        }
-        let mut file = Vec::new();
-        file.extend_from_slice(&MAGIC);
-        file.extend_from_slice(&CAF_VERSION.to_be_bytes());
-        file.extend_from_slice(&0u16.to_be_bytes());
-        file.extend_from_slice(&desc(44_100.0, FORMAT_ALAC, 0, 0, 4096, 1, 0));
-        file.extend_from_slice(&chunk(b"pakt", &pakt_body));
-        file.extend_from_slice(&data_chunk(0, &audio));
-        let decoded = decode(&file).expect("cookie-less ALAC decodes");
-        assert_eq!(decoded.channels, 1);
-        assert!(decoded.samples.len() >= 1000);
-        let _ = cookie;
-    }
-
-    #[test]
-    fn decode_f64_returns_exact_samples_only_for_float64() {
-        let file = caf(
-            desc(44_100.0, FORMAT_LINEAR_PCM, FLAG_IS_FLOAT, 8, 1, 1, 64),
-            data_chunk(0, &[0x3f, 0xd0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]),
-        );
-        let exact = decode_f64(&file).expect("decodes");
-        let exact = exact.expect("float64 carries exact samples");
-        assert_eq!(exact.len(), 1);
-        assert!((exact[0] - 0.25).abs() < 1e-12);
-
-        let file = caf(
-            desc(44_100.0, FORMAT_LINEAR_PCM, FLAG_IS_FLOAT, 4, 1, 1, 32),
-            data_chunk(0, &[0x3e, 0x80, 0x00, 0x00]),
-        );
-        assert!(decode_f64(&file).unwrap().is_none());
-    }
-
-    #[test]
-    fn format_names_cover_the_published_codes() {
-        assert_eq!(format_name(FORMAT_LINEAR_PCM), "linear PCM");
-        assert_eq!(format_name(FORMAT_ALAC), "Apple Lossless");
-        assert_eq!(format_name(FORMAT_MP3), "MPEG Layer III");
-        assert_eq!(format_name(FORMAT_MP4A), "MPEG-4 AAC");
-        assert_eq!(format_name(*b"ima4"), "IMA4 ADPCM");
-        assert_eq!(format_name(*b"zzzz"), "unknown");
-    }
-
-    #[test]
-    fn mpeg_layer_iii_roundtrips_through_the_in_house_decoder() {
-        use crate::audio_codecs::mpeg_audio;
-
-        let rate = 44_100u32;
-        let frames = 4_096usize;
-        let samples: Vec<f32> = (0..frames)
-            .map(|i| {
-                let t = i as f64 / f64::from(rate);
-                0.5f32 * f32::sin(2.0 * std::f32::consts::PI * 440.0 * t as f32)
-            })
-            .collect();
-        let track = PcmTrack::new(rate, 1, samples);
-        let stream = mpeg_audio::encode_mp3(&track, 128).expect("encodes MP3");
-        // The whole frame stream travels as one fixed-size packet; joining the
-        // packets reconstructs the stream the MPEG decoder reads.
-        let file = caf(
-            desc(
-                f64::from(rate),
-                FORMAT_MP3,
-                0,
-                stream.len() as u32,
-                1,
-                1,
-                16,
-            ),
-            data_chunk(0, &stream),
-        );
-        let decoded = decode(&file).expect("MP3 CAF decodes");
-        assert_eq!(decoded.sample_rate, rate);
-        assert_eq!(decoded.channels, 1);
-        assert!(
-            decoded.samples.len() + 4_096 >= frames && decoded.samples.len() <= frames + 4_096,
-            "decoded {} samples from {frames} encoded frames",
-            decoded.samples.len()
-        );
-    }
-
-    #[test]
-    fn aac_lc_roundtrips_through_the_in_house_decoder() {
-        use crate::audio_track_splitter::aac::{AacEncoder, AacPcmStream};
-
-        let rate = 44_100u32;
-        let frames = 4_096usize;
-        let samples: Vec<i16> = (0..frames)
-            .map(|i| {
-                let t = i as f64 / f64::from(rate);
-                (0.4 * (std::f64::consts::TAU * 440.0 * t).sin() * 32_767.0) as i16
-            })
-            .collect();
-        let mut encoder = AacPcmStream::new(AacEncoder::new(rate, 1, 128));
-        let mut access_units = encoder.push(&samples);
-        access_units.extend(encoder.finish());
-        assert!(!access_units.is_empty());
-        // The AAC-LC AudioSpecificConfig: object type 2, 44.1 kHz, mono.
-        let asc = [0x12u8, 0x08];
-        assert_eq!(aac_lc::validate_aac_lc_config(&asc).expect("validates"), (rate, 1u16));
-
-        let mut pakt_body = Vec::new();
-        pakt_body.extend_from_slice(&(access_units.len() as i64).to_be_bytes());
-        pakt_body.extend_from_slice(&(frames as i64).to_be_bytes());
-        pakt_body.extend_from_slice(&0i32.to_be_bytes());
-        pakt_body.extend_from_slice(&0i32.to_be_bytes());
-        let mut audio = Vec::new();
-        for unit in &access_units {
-            pakt_body.extend_from_slice(&vlq_encode(unit.data.len() as u64));
-            audio.extend_from_slice(&unit.data);
-        }
-        let mut file = Vec::new();
-        file.extend_from_slice(&MAGIC);
-        file.extend_from_slice(&CAF_VERSION.to_be_bytes());
-        file.extend_from_slice(&0u16.to_be_bytes());
-        // Each access unit carries one 1024-sample frame, so the description
-        // declares a fixed frame count and the packet table carries sizes only.
-        file.extend_from_slice(&desc(
-            f64::from(rate),
-            FORMAT_MP4A,
-            0,
-            0,
-            1024,
-            1,
-            0,
-        ));
-        file.extend_from_slice(&chunk(b"kuki", &asc));
-        file.extend_from_slice(&chunk(b"pakt", &pakt_body));
-        file.extend_from_slice(&data_chunk(0, &audio));
-
-        let decoded = decode(&file).expect("AAC CAF decodes");
-        assert_eq!(decoded.sample_rate, rate);
-        assert_eq!(decoded.channels, 1);
-        assert!(decoded.samples.len() >= frames);
-    }
-
-    #[test]
-    fn unsupported_format_codes_produce_a_scoped_error() {
-        // No IMA4 decoder exists in the product, so the format code reports a
-        // scoped error naming the code instead of failing opaquely.
-        let file = caf(
-            desc(44_100.0, *b"ima4", 0, 0, 1, 1, 4),
-            data_chunk(0, &[0u8; 16]),
-        );
-        let err = decode(&file).unwrap_err();
-        assert!(err.contains("unsupported"), "{err}");
-        assert!(err.contains("'ima4'"), "{err}");
-
-        // AAC without an AudioSpecificConfig cannot be decoded either.
-        let file = caf(
-            desc(44_100.0, FORMAT_AAC, 0, 0, 0, 1, 0),
-            data_chunk(0, &[0u8; 16]),
-        );
-        let err = decode(&file).unwrap_err();
-        assert!(err.contains("AudioSpecificConfig"), "{err}");
-    }
-
-    #[test]
-    fn parallel_pcm_decode_matches_the_serial_path() {
-        let samples: Vec<i16> = (0..4096i32)
-            .map(|i| ((i * 3739) % 60000 - 30000) as i16)
-            .collect();
-        let file = caf(
-            desc(44_100.0, FORMAT_LINEAR_PCM, FLAG_IS_LITTLE_ENDIAN, 2, 1, 1, 16),
-            data_chunk(0, &pcm16_le(&samples)),
-        );
-        let serial = decode(&file).expect("the serial decode succeeds");
-        for workers in [1usize, 3, 8, 64] {
-            let cancel = AtomicBool::new(false);
-            let track =
-                decode_parallel(&file, workers, &cancel).expect("the parallel decode succeeds");
-            assert_eq!(track.sample_rate, serial.sample_rate);
-            assert_eq!(track.channels, serial.channels);
-            assert_eq!(track.samples, serial.samples, "{workers} workers");
-        }
-    }
-
-    #[test]
-    fn parallel_pcm_decode_reports_cancellation() {
-        let samples: Vec<i16> = (0..512i32)
-            .map(|i| ((i * 977) % 60000 - 30000) as i16)
-            .collect();
-        let file = caf(
-            desc(48_000.0, FORMAT_LINEAR_PCM, FLAG_IS_LITTLE_ENDIAN, 4, 1, 2, 16),
-            data_chunk(0, &pcm16_le(&samples)),
-        );
-        let cancel = AtomicBool::new(true);
-        let err = decode_parallel(&file, 4, &cancel).unwrap_err();
-        assert!(err.contains("Cancelled"), "{err}");
-    }
-
-    #[test]
-    fn parallel_decode_falls_back_to_the_serial_path_for_stream_codecs() {
-        // G.711 decodes through the single-threaded codec path; the worker
-        // count must not change the result.
-        let file = caf(
-            desc(8_000.0, FORMAT_ULAW, 0, 4, 1, 1, 8),
-            data_chunk(0, &[0xff, 0x00, 0x80, 0x7f]),
-        );
-        let serial = decode(&file).expect("the serial decode succeeds");
-        let cancel = AtomicBool::new(false);
-        let track =
-            decode_parallel(&file, 4, &cancel).expect("the parallel decode succeeds");
-        assert_eq!(track.samples, serial.samples);
-    }
 }

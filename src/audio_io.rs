@@ -189,7 +189,7 @@ pub(crate) fn render_loop(
             video = Some(pictures);
             reader.read_audio_tracks()?
         }
-        Ok(kind) if kind != SourceKind::Ac3Elementary => {
+        Ok(kind) if !matches!(kind, SourceKind::Ac3Elementary | SourceKind::Wav) => {
             let mut clip = crate::footage::read(source)?;
             if movie && !clip.frames.is_empty() {
                 let range = picture_range(start, end, clip.fps, clip.frames.len())?;

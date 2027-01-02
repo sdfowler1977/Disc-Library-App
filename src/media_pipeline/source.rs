@@ -30,6 +30,8 @@ pub enum SourceKind {
     Mpeg2Elementary,
     /// A bare AC-3 audio elementary stream.
     Ac3Elementary,
+    /// A RIFF WAVE or RF64 WAVE audio file.
+    Wav,
     /// One of the older containers and codecs the library still holds.
     Legacy(super::legacy::Legacy),
 }
@@ -182,6 +184,12 @@ pub fn detect(path: &Path) -> R<SourceKind> {
     }
     if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"AVI " {
         return Ok(SourceKind::Avi);
+    }
+    if bytes.len() >= 12
+        && (&bytes[0..4] == b"RIFF" || &bytes[0..4] == b"RF64")
+        && &bytes[8..12] == b"WAVE"
+    {
+        return Ok(SourceKind::Wav);
     }
     if bytes.len() >= 16
         && bytes[..16]
@@ -455,6 +463,7 @@ pub fn probe(path: &Path) -> R<Info> {
         SourceKind::TransportStream => probe_transport(path).map(|(info, _)| info),
         SourceKind::Mpeg2Elementary => probe_mpeg2_elementary(path),
         SourceKind::Ac3Elementary => probe_ac3_elementary(path),
+        SourceKind::Wav => probe_wav(path),
         SourceKind::Legacy(kind) => match kind {
             super::legacy::Legacy::Bink1 | super::legacy::Legacy::Bink2 => {
                 super::legacy::probe_bink(path)
@@ -616,5 +625,24 @@ fn probe_ac3_elementary(path: &Path) -> R<Info> {
         ticks: 0,
         video: 0,
         audio: AUDIO_AC3,
+    })
+}
+/// Read the parameters of a RIFF WAVE or RF64 WAVE audio file.
+fn probe_wav(path: &Path) -> R<Info> {
+    let file = File::open(path).map_err(|e| format!("Cannot open the source: {e}"))?;
+    let layout = super::containers::read_wav_layout(file)?;
+    // 100-nanosecond ticks per second: 1 s / 100 ns = 10_000_000.
+    const TICKS_PER_SECOND: u128 = 10_000_000;
+    let ticks = u64::try_from(
+        u128::from(layout.total_frames as u64) * TICKS_PER_SECOND / u128::from(layout.rate),
+    )
+    .map_err(|_| "The WAV duration exceeds the 100-nanosecond tick range")?;
+    Ok(Info {
+        size: (0, 0),
+        par: (1, 1),
+        fps: (25, 1),
+        ticks,
+        video: 0,
+        audio: AUDIO_PCM,
     })
 }

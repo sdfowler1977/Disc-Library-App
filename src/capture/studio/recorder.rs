@@ -10209,6 +10209,54 @@ fn configure_studio_extra_tracks(
     Some(Arc::new(Mutex::new(std::collections::VecDeque::new())))
 }
 
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_studio_container_options(
+    parsed_container: crate::container_recording::RecordingContainer,
+    width: usize,
+    height: usize,
+    settings: &EngineSettings,
+    audio_sample_rate: u32,
+    effective_channels: usize,
+    registry: Option<&crate::settings_registry::SettingsRegistry>,
+) -> R<crate::container_recording::ContainerEncodeOptions> {
+    let mut opts = crate::container_recording::ContainerEncodeOptions::basic_default(
+        parsed_container,
+        width,
+        height,
+        (settings.studio.fps.max(1), 1),
+        settings.studio.video_bitrate_kbps,
+        Some((audio_sample_rate, effective_channels)),
+    );
+    if let Some(reg) = registry {
+        opts.apply_registry(reg)?;
+    }
+    opts.target_audio_channels = Some(effective_channels);
+    opts.target_sample_rate_hz = Some(audio_sample_rate);
+    opts.container = parsed_container;
+    opts.cfr = !settings.studio.timing.trim().eq_ignore_ascii_case("vfr");
+    opts.encoder_preference = match settings.studio.encoder {
+        super::super::config::EncoderPreference::Auto => {
+            crate::container_recording::ContainerEncoderPreference::Auto
+        }
+        super::super::config::EncoderPreference::Software => {
+            crate::container_recording::ContainerEncoderPreference::Software
+        }
+        super::super::config::EncoderPreference::Hardware => {
+            crate::container_recording::ContainerEncoderPreference::Hardware
+        }
+    };
+    opts.rate_control = settings.studio.rate_control.clone();
+    let effective_codec = settings.studio.effective_video_codec(opts.container);
+    opts.video_codec = crate::container_recording::RecordingVideoCodec::parse_for_container(
+        &effective_codec,
+        opts.container,
+    )?;
+    if settings.studio.keyframe_interval_frames > 0 {
+        opts.keyframe_interval_frames = settings.studio.keyframe_interval_frames;
+    }
+    Ok(opts)
+}
+
 #[cfg(windows)]
 fn open_recording(
     session: &mut StudioSession,
@@ -10238,41 +10286,15 @@ fn open_recording(
     let audio_channels = audio_dsp.channel_count;
     let extra_track_ids = studio_extra_audio_track_ids(registry.as_ref());
     let effective_channels = if labels.is_some() { 2 } else { audio_channels };
-    let mut opts = crate::container_recording::ContainerEncodeOptions::basic_default(
+    let mut opts = build_studio_container_options(
         parsed_container,
         config.width as usize,
         config.height as usize,
-        (settings.studio.fps.max(1), 1),
-        settings.studio.video_bitrate_kbps,
-        Some((audio_dsp.sample_rate, effective_channels)),
-    );
-    if let Some(reg) = registry.as_ref() {
-        opts.apply_registry(reg)?;
-    }
-    opts.target_audio_channels = Some(effective_channels);
-    opts.target_sample_rate_hz = Some(audio_dsp.sample_rate);
-    opts.container = parsed_container;
-    opts.cfr = !settings.studio.timing.trim().eq_ignore_ascii_case("vfr");
-    opts.encoder_preference = match settings.studio.encoder {
-        super::super::config::EncoderPreference::Auto => {
-            crate::container_recording::ContainerEncoderPreference::Auto
-        }
-        super::super::config::EncoderPreference::Software => {
-            crate::container_recording::ContainerEncoderPreference::Software
-        }
-        super::super::config::EncoderPreference::Hardware => {
-            crate::container_recording::ContainerEncoderPreference::Hardware
-        }
-    };
-    opts.rate_control = settings.studio.rate_control.clone();
-    let effective_codec = settings.studio.effective_video_codec(opts.container);
-    opts.video_codec = crate::container_recording::RecordingVideoCodec::parse_for_container(
-        &effective_codec,
-        opts.container,
+        settings,
+        audio_dsp.sample_rate,
+        effective_channels,
+        registry.as_ref(),
     )?;
-    if settings.studio.keyframe_interval_frames > 0 {
-        opts.keyframe_interval_frames = settings.studio.keyframe_interval_frames;
-    }
     let (extra_track_ids, extra_track_bus) = if let Some(labels) = labels {
         configure_application_recording(&mut opts, labels)?;
         (Vec::new(), None)

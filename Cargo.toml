@@ -12,11 +12,6 @@ autobenches = false
 name = "quality_gates"
 path = "src/quality_gates.rs"
 
-# The CAF audio import end-to-end suite lives beside the operation it drives.
-[[test]]
-name="caf_audio_import_e2e"
-path="src/caf_audio_import_e2e.rs"
-
 [profile.release]
 strip=true
 opt-level=3

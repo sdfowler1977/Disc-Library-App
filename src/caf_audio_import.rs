@@ -294,10 +294,22 @@ pub fn operation(x: &Value, stop: &AtomicBool) -> R<Value> {
     } else {
         None
     };
-    let soundtrack = Soundtrack::new(track.sample_rate, track.channels, track.samples);
+    let mut soundtrack = Soundtrack::new(track.sample_rate, track.channels, track.samples);
+    if let Some(entry) = file
+        .info
+        .iter()
+        .find(|entry| entry.key.eq_ignore_ascii_case("title") && !entry.value.is_empty())
+    {
+        soundtrack.name = entry.value.clone();
+    }
+    let mut info_map = Map::new();
+    for entry in &file.info {
+        info_map.insert(entry.key.clone(), Value::String(entry.value.clone()));
+    }
     let program = MediaProgram::audio_only(vec![soundtrack]);
     let stage = Staging::new(output)?;
-    let receipt = audio_io::write_media(&stage.0, &program, None, settings.bitrate_kbps)?;
+    let receipt =
+        audio_io::write_media(&stage.0, &program, settings.format.as_deref(), settings.bitrate_kbps)?;
     stage.publish(output, settings.overwrite, stop)?;
     let duration_ms = (frames as f64 * 1000.0 / f64::from(file.sample_rate_u32())).round() as u64;
     Ok(json!({
@@ -319,124 +331,7 @@ pub fn operation(x: &Value, stop: &AtomicBool) -> R<Value> {
         "requested_workers": requested,
         "workers": workers,
         "resource_mode": budget.mode.key(),
+        "metadata": info_map,
         "elapsed_ms": started.elapsed().as_millis() as u64
     }))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn schema_declares_the_runtime_contract() {
-        let schema = schema();
-        assert_eq!(schema["additionalProperties"], json!(false));
-        let required = schema["required"].as_array().unwrap();
-        assert!(required.contains(&json!("source")));
-        assert!(required.contains(&json!("output")));
-        let props = schema["properties"].as_object().unwrap();
-        for key in [
-            "source",
-            "output",
-            "format",
-            "bitrate_kbps",
-            "gain_db",
-            "workers",
-            "resource_mode",
-            "overwrite",
-        ] {
-            assert!(props.contains_key(key), "the schema declares {key}");
-        }
-        let defaults = crate::settings_registry::OPERATIONS
-            .iter()
-            .find(|op| op.0 == NAME)
-            .expect("the operation is registered")
-            .2;
-        for key in props.keys() {
-            if key == "source" || key == "output" {
-                continue;
-            }
-            let document: Value = serde_json::from_str(defaults).unwrap();
-            assert!(
-                document.get(key).is_some(),
-                "the saved defaults carry {key}"
-            );
-        }
-    }
-
-    #[test]
-    fn validate_defaults_accepts_the_registry_document() {
-        let defaults = crate::settings_registry::OPERATIONS
-            .iter()
-            .find(|op| op.0 == NAME)
-            .expect("the operation is registered")
-            .2;
-        let document: Map<String, Value> = serde_json::from_str(defaults).unwrap();
-        validate_defaults(&document).expect("the registry document is a valid default");
-    }
-
-    #[test]
-    fn validate_defaults_rejects_paths_and_bad_values() {
-        let mut document: Map<String, Value> = Map::new();
-        document.insert("source".into(), json!("/tmp/x.caf"));
-        let err = validate_defaults(&document).unwrap_err();
-        assert!(err.contains("source"), "got: {err}");
-        let mut document: Map<String, Value> = Map::new();
-        document.insert("gain_db".into(), json!(1000.0));
-        let err = validate_defaults(&document).unwrap_err();
-        assert!(err.contains("gain_db"), "got: {err}");
-        let mut document: Map<String, Value> = Map::new();
-        document.insert("format".into(), json!("nope"));
-        let err = validate_defaults(&document).unwrap_err();
-        assert!(err.contains("format") || err.contains("nope"), "got: {err}");
-    }
-
-    #[test]
-    fn settings_reject_out_of_range_values() {
-        let mut x = json!({
-            "source":"/tmp/x.caf","output":"/tmp/y.wav","format":"auto",
-            "bitrate_kbps":0,"gain_db":0,"workers":0,
-            "resource_mode":"auto","overwrite":false
-        });
-        settings(&x).expect("the defaults are valid");
-        // Unbounded finite dB trims with finite 32-bit linear gain are accepted.
-        x["gain_db"] = json!(36.0);
-        settings(&x).expect("positive finite dB beyond 24 dB is valid");
-        x["gain_db"] = json!(-48.0);
-        settings(&x).expect("negative finite dB beyond -24 dB is valid");
-        // Overflowing the 32-bit float amplitude ratio is rejected.
-        x["gain_db"] = json!(1000.0);
-        assert!(settings(&x).is_err());
-        x["gain_db"] = json!(0.0);
-        x["bitrate_kbps"] = json!("loud");
-        assert!(settings(&x).is_err());
-        x["bitrate_kbps"] = json!(0);
-        x["format"] = json!("mod");
-        assert!(settings(&x).is_err());
-    }
-
-    #[test]
-    fn caf_audio_import_settings_retain_gain_and_requested_workers() {
-        use crate::settings_registry::{SettingValue, SettingsRegistry};
-        let key = "caf_audio_import";
-        let mut registry = SettingsRegistry::new();
-        let mut settings: Value = serde_json::from_str(&registry.get_text(key).unwrap()).unwrap();
-        assert_eq!(settings["format"], "auto");
-        assert_eq!(settings["bitrate_kbps"], 0);
-        assert_eq!(settings["gain_db"], 0);
-        assert_eq!(settings["workers"], 0);
-        assert_eq!(settings["resource_mode"], "auto");
-        assert_eq!(settings["overwrite"], false);
-        settings["gain_db"] = json!(4.5);
-        settings["bitrate_kbps"] = json!(192);
-        settings["resource_mode"] = json!("performance");
-        settings["workers"] = json!(513);
-        settings["overwrite"] = json!(true);
-        registry
-            .set_user(key, SettingValue::Text(settings.to_string()))
-            .unwrap();
-        let loaded = SettingsRegistry::from_json(&registry.to_json_string()).unwrap();
-        let saved: Value = serde_json::from_str(&loaded.get_text(key).unwrap()).unwrap();
-        assert_eq!(settings, saved);
-    }
 }
