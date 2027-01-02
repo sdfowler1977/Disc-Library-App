@@ -426,6 +426,28 @@ fn apply_batch(
     let canonical_library = canonicalize_library_dir(library_dir)?;
     let policy = request.collision_policy.as_deref().unwrap_or("skip");
     let plan = build_plan(request, library_dir)?;
+    let invalid = plan.invalid();
+    if !invalid.is_empty() {
+        let first = invalid[0];
+        let reason = first
+            .reason
+            .as_deref()
+            .unwrap_or("invalid destination file name");
+        let detail = if invalid.len() == 1 {
+            format!(
+                "Cannot rename {} to {}: {reason}",
+                first.item.file_name, first.target_name
+            )
+        } else {
+            format!(
+                "{} items have invalid destination names (first: {} -> {}: {reason})",
+                invalid.len(),
+                first.item.file_name,
+                first.target_name
+            )
+        };
+        return Err(format!("{detail}. Nothing was renamed."));
+    }
     if policy == "abort" && !plan.collisions().is_empty() {
         let first = plan.collisions()[0];
         return Err(format!(
@@ -442,11 +464,17 @@ fn apply_batch(
     }
 
     // Re-verify every source and target stays inside the selected library
-    // before mutating disk.
+    // and carries a valid destination name before mutating disk.
     for entry in &ready {
+        validate_name(&entry.target_name)?;
         ensure_within_library(&entry.item.path, library_dir, &canonical_library)?;
         ensure_target_within_library(&entry.target_path, library_dir, &canonical_library)?;
         for (from, to) in &entry.companions {
+            let companion_name = to
+                .file_name()
+                .and_then(|name| name.to_str())
+                .unwrap_or("");
+            validate_name(companion_name)?;
             ensure_within_library(from, library_dir, &canonical_library)?;
             ensure_target_within_library(to, library_dir, &canonical_library)?;
         }
@@ -1613,9 +1641,9 @@ fn render_placeholder(spec: &str, values: &BTreeMap<String, String>) -> R<String
 
 /// Bring a rendered name into the shape a file name can carry.
 ///
-/// The characters a file name cannot hold become spaces and the runs of
-/// spaces are closed up, so a title that carries a slash still names a
-/// file.
+/// The characters a file name cannot hold become spaces, runs of spaces are
+/// closed up, and trailing dots and spaces are trimmed so a title that
+/// carries a slash or trailing punctuation still names a portable file.
 fn sanitize_name(text: &str) -> String {
     let mut replaced = String::with_capacity(text.len());
     for character in text.chars() {
@@ -1643,7 +1671,44 @@ fn sanitize_name(text: &str) -> String {
         space = false;
         out.push(character);
     }
+    while out.ends_with(['.', ' ']) {
+        out.pop();
+    }
     out
+}
+
+/// Whether `name` addresses a Windows reserved device name, matching case
+/// variations, trailing spaces before the extension separator, and any
+/// trailing extension (for example `con`, `CON.wav`, `Nul.tar.gz`, `PRN .mp3`,
+/// `com1`–`com9`, `COM0`, `COM¹`–`COM³`, `lpt0`–`lpt9`, `LPT¹`–`LPT³`,
+/// `CONIN$`, `CONOUT$`, and `CLOCK$`).
+fn is_reserved_windows_name(name: &str) -> bool {
+    let base = name
+        .split('.')
+        .next()
+        .unwrap_or(name)
+        .trim_end_matches(|character: char| character.is_whitespace());
+    if base.eq_ignore_ascii_case("CON")
+        || base.eq_ignore_ascii_case("PRN")
+        || base.eq_ignore_ascii_case("AUX")
+        || base.eq_ignore_ascii_case("NUL")
+        || base.eq_ignore_ascii_case("CONIN$")
+        || base.eq_ignore_ascii_case("CONOUT$")
+        || base.eq_ignore_ascii_case("CLOCK$")
+    {
+        return true;
+    }
+    let prefix_matches = base.get(..3).is_some_and(|prefix| {
+        prefix.eq_ignore_ascii_case("COM") || prefix.eq_ignore_ascii_case("LPT")
+    });
+    if !prefix_matches {
+        return false;
+    }
+    let mut suffix = base[3..].chars();
+    matches!(
+        (suffix.next(), suffix.next()),
+        (Some('0'..='9' | '\u{00B9}' | '\u{00B2}' | '\u{00B3}'), None)
+    )
 }
 
 /// Check that a name can be written as a file name.
@@ -1654,14 +1719,28 @@ fn validate_name(name: &str) -> Result<(), String> {
     if name == "." || name == ".." {
         return Err("the template gives the item a folder name".to_owned());
     }
+    if name.contains('/') || name.contains('\\') {
+        return Err("the name carries a path separator".to_owned());
+    }
+    if name.chars().any(|character| {
+        character.is_control()
+            || matches!(character, ':' | '*' | '?' | '"' | '<' | '>' | '|')
+    }) {
+        return Err("the file name carries a character that cannot be written".to_owned());
+    }
+    if name.ends_with('.') || name.ends_with(|character: char| character.is_whitespace()) {
+        return Err("the file name cannot end with a period or space".to_owned());
+    }
+    if is_reserved_windows_name(name) {
+        return Err(format!(
+            "the file name {name:?} uses a reserved operating-system device name"
+        ));
+    }
     let (units, unit_label) = name_units(name);
     if units > MAX_NAME_UNITS {
         return Err(format!(
             "the name is {units} {unit_label} long, and a file name cannot be longer than {MAX_NAME_UNITS} {unit_label} on this platform"
         ));
-    }
-    if name.contains('/') || name.contains('\\') {
-        return Err("the name carries a path separator".to_owned());
     }
     Ok(())
 }
