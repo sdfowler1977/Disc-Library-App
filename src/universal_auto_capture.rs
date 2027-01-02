@@ -2161,6 +2161,7 @@ fn format_label(kind: &SourceKind) -> &'static str {
         SourceKind::TransportStream => "mpeg2_ts",
         SourceKind::Mpeg2Elementary => "mpeg2_es",
         SourceKind::Ac3Elementary => "ac3",
+        SourceKind::Wav => "wav",
         SourceKind::Legacy(legacy) => match legacy {
             crate::media_pipeline::legacy::Legacy::Flv => "flv",
             crate::media_pipeline::legacy::Legacy::Dv => "dv",
@@ -2309,6 +2310,10 @@ impl SourceDecoder {
             }
             Ok(SourceKind::Ac3Elementary) => Err(format!(
                 "The source {} is an audio-only AC-3 stream with no video track",
+                path.display()
+            )),
+            Ok(SourceKind::Wav) => Err(format!(
+                "The source {} is an audio-only WAV file with no video track",
                 path.display()
             )),
             Ok(other) => open_clip_decoder(path, format_label(&other)),
