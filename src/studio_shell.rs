@@ -29,10 +29,10 @@ use crate::capture_studio_widgets::{
 pub const STUDIO_HEADER_CHROME_WIDGET: &str = "widget.disc-library.studio-header-chrome";
 /// Relative path to the unified top workstation header bar declaration.
 pub const STUDIO_HEADER_CHROME_PATH: &str =
-    "design/widgets/widget.disc-library.studio-header-chrome.dzv3";
+    "src/ui_assets/widgets/widget.disc-library.studio-header-chrome.dzv3";
 /// Embedded unified top workstation header bar declaration.
 pub const STUDIO_HEADER_CHROME_SOURCE: &str =
-    include_str!("../design/widgets/widget.disc-library.studio-header-chrome.dzv3");
+    include_str!("ui_assets/widgets/widget.disc-library.studio-header-chrome.dzv3");
 
 /// Live GUI action commands bound by the unified header chrome widget.
 pub const STUDIO_HEADER_CHROME_COMMANDS: [&str; 6] = [
@@ -48,10 +48,10 @@ pub const STUDIO_HEADER_CHROME_COMMANDS: [&str; 6] = [
 pub const PRO_STUDIO_WORKSPACE_WIDGET: &str = "widget.disc-library.pro-studio-workspace";
 /// Relative path to the Professional Mode studio workspace declaration.
 pub const PRO_STUDIO_WORKSPACE_PATH: &str =
-    "design/widgets/widget.disc-library.pro-studio-workspace.dzv3";
+    "src/ui_assets/widgets/widget.disc-library.pro-studio-workspace.dzv3";
 /// Embedded Professional Mode studio workspace declaration.
 pub const PRO_STUDIO_WORKSPACE_SOURCE: &str =
-    include_str!("../design/widgets/widget.disc-library.pro-studio-workspace.dzv3");
+    include_str!("ui_assets/widgets/widget.disc-library.pro-studio-workspace.dzv3");
 
 /// Live GUI action commands bound by the Professional Mode studio workspace widget.
 pub const PRO_STUDIO_WORKSPACE_COMMANDS: [&str; 12] = [
@@ -73,10 +73,10 @@ pub const PRO_STUDIO_WORKSPACE_COMMANDS: [&str; 12] = [
 pub const SETTINGS_STUDIO_JSON_WIDGET: &str = "widget.disc-library.settings-studio-json";
 /// Relative path to the Studio Settings declaration.
 pub const SETTINGS_STUDIO_JSON_PATH: &str =
-    "design/widgets/widget.disc-library.settings-studio-json.dzv3";
+    "src/ui_assets/widgets/widget.disc-library.settings-studio-json.dzv3";
 /// Embedded Studio Settings declaration.
 pub const SETTINGS_STUDIO_JSON_SOURCE: &str =
-    include_str!("../design/widgets/widget.disc-library.settings-studio-json.dzv3");
+    include_str!("ui_assets/widgets/widget.disc-library.settings-studio-json.dzv3");
 
 /// GUI action commands bound by the Studio Settings widget.
 pub const SETTINGS_STUDIO_JSON_COMMANDS: [&str; 9] = [
@@ -98,18 +98,18 @@ pub const SETTINGS_STUDIO_JSON_COMMANDS: [&str; 9] = [
 /// Multi-pane Professional Mode studio page surface identity.
 pub const STUDIO_PAGE_ID: &str = "page.disc-library.studio";
 /// Relative path to the studio page declaration.
-pub const STUDIO_PAGE_PATH: &str = "design/pages/page.disc-library.studio.dzv3";
+pub const STUDIO_PAGE_PATH: &str = "src/ui_assets/pages/page.disc-library.studio.dzv3";
 /// Embedded studio page declaration.
 pub const STUDIO_PAGE_SOURCE: &str =
-    include_str!("../design/pages/page.disc-library.studio.dzv3");
+    include_str!("ui_assets/pages/page.disc-library.studio.dzv3");
 
 /// Settings page surface identity hosting studio.json configuration.
 pub const SETTINGS_PAGE_ID: &str = "page.disc-library.settings";
 /// Relative path to the settings page declaration.
-pub const SETTINGS_PAGE_PATH: &str = "design/pages/page.disc-library.settings.dzv3";
+pub const SETTINGS_PAGE_PATH: &str = "src/ui_assets/pages/page.disc-library.settings.dzv3";
 /// Embedded settings page declaration.
 pub const SETTINGS_PAGE_SOURCE: &str =
-    include_str!("../design/pages/page.disc-library.settings.dzv3");
+    include_str!("ui_assets/pages/page.disc-library.settings.dzv3");
 
 /// Required workspace dock layouts in Professional Mode.
 pub const PRO_WORKSPACE_LAYOUTS: [&str; 4] = ["broadcast", "edit_color", "macros", "compact"];

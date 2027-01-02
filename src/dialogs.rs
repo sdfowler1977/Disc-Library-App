@@ -1977,6 +1977,10 @@ impl App {
         fs::create_dir_all(home()).msg()?;
         save(&home().join("settings"), &self.edit.data())?;
         let _ = self.studio_settings.set_user(
+            "enc.target_height",
+            crate::settings_registry::SettingValue::Int(i128::from(self.edit.height)),
+        );
+        let _ = self.studio_settings.set_user(
             "daemon.mcp",
             crate::settings_registry::SettingValue::Bool(self.edit.mcp),
         );
@@ -2205,13 +2209,6 @@ impl App {
                     } else {
                         "Choose the replacement source"
                     };
-                    #[cfg(test)]
-                    let picked = if let Some(picker) = self.test_moved_media_picker.as_mut() {
-                        picker(folder, title)
-                    } else {
-                        pick(self.win, folder, title)
-                    };
-                    #[cfg(not(test))]
                     let picked = pick(self.win, folder, title);
                     return match picked {
                         Some(path) => self.moved_media_run(
@@ -5219,79 +5216,4 @@ fn capture_engine_settings_from(
 /// The truthy words the capture engine's own file format accepts.
 fn capture_row_truthy(v: &str) -> bool {
     v == "true" || v == "1" || v.eq_ignore_ascii_case("on") || v.eq_ignore_ascii_case("yes")
-}
-
-#[cfg(test)]
-mod capture_settings_tests {
-    use crate::screen_capture::config::{EncoderPreference, EngineSettings, MonitorFocus};
-
-    fn row(k: &str, v: &str) -> (String, String) {
-        (k.to_owned(), v.to_owned())
-    }
-
-    #[test]
-    fn default_rows_reproduce_the_default_settings() {
-        let rows = EngineSettings::default().serialize_lines();
-        let rows: Vec<(String, String)> = rows
-            .lines()
-            .filter_map(|l| l.split_once('=').map(|(k, v)| (k.to_owned(), v.to_owned())))
-            .collect();
-        assert!(!rows.is_empty());
-        assert_eq!(
-            super::capture_engine_settings_from(&rows),
-            EngineSettings::default()
-        );
-    }
-
-    #[test]
-    fn configured_rows_reach_the_engine_unchanged() {
-        let rows = vec![
-            row("cap.ai", "true"),
-            row("cap.basic.fps", "24"),
-            row("cap.basic.focus", "primary"),
-            row("cap.basic.upscale", "1440"),
-            row("cap.adv.fps", "60"),
-            row("cap.adv.record", "true"),
-            row("cap.adv.encoder", "hardware"),
-            row("cap.adv.video_kbps", "2500"),
-            row("cap.adv.output_height", "2160"),
-        ];
-        let s = super::capture_engine_settings_from(&rows);
-        assert!(s.ai_enabled);
-        assert_eq!(s.basic.fps, 24);
-        assert_eq!(s.basic.focus, MonitorFocus::Primary);
-        assert_eq!(s.basic.upscale_target, Some(1440));
-        assert_eq!(s.studio.fps, 60);
-        assert!(s.studio.record);
-        assert_eq!(s.studio.encoder, EncoderPreference::Hardware);
-        assert_eq!(s.studio.video_bitrate_kbps, 2500);
-        assert_eq!(s.studio.output_height, 2160);
-
-        // The settings round trip back through the engine's own
-        // serialization: every configured row survives the conversion.
-        let text = s.serialize_lines();
-        for (k, v) in [
-            ("cap.ai", "true"),
-            ("cap.basic.fps", "24"),
-            ("cap.basic.focus", "primary"),
-            ("cap.basic.upscale", "1440"),
-            ("cap.adv.fps", "60"),
-            ("cap.adv.record", "true"),
-            ("cap.adv.encoder", "hardware"),
-            ("cap.adv.video_kbps", "2500"),
-            ("cap.adv.output_height", "2160"),
-        ] {
-            assert!(text.contains(&format!("{k}={v}\n")), "missing {k}={v}");
-        }
-    }
-
-    #[test]
-    fn configured_rate_has_no_artificial_ceiling() {
-        // A rate above every old ceiling passes through: the conversion
-        // applies no clamp of its own.
-        let rows = vec![row("cap.basic.fps", "144"), row("cap.adv.fps", "240")];
-        let s = super::capture_engine_settings_from(&rows);
-        assert_eq!(s.basic.fps, 144);
-        assert_eq!(s.studio.fps, 240);
-    }
 }

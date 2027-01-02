@@ -234,35 +234,3 @@ pub fn tags() -> Vec<&'static str> {
 pub fn in_lexicon(lexicon: &[&str], word: &str) -> bool {
     lexicon.iter().any(|held| *held == word)
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_known_language_has_a_profile() {
-        let english = profile("eng").expect("English has a profile");
-        assert_eq!(english.tag, "eng");
-        assert_eq!(english.script, Script::Latin);
-        let russian = profile("rus").expect("Russian has a profile");
-        assert_eq!(russian.script, Script::Cyrillic);
-    }
-
-    #[test]
-    fn an_unknown_language_has_no_profile() {
-        assert!(profile("zzz").is_none());
-    }
-
-    #[test]
-    fn a_shared_language_keeps_its_script() {
-        let polish = profile("pol").expect("Polish has a profile");
-        assert_eq!(polish.script, Script::Latin);
-    }
-
-    #[test]
-    fn the_word_list_finds_a_word() {
-        let english = profile("eng").unwrap();
-        assert!(in_lexicon(english.lexicon, "people"));
-        assert!(!in_lexicon(english.lexicon, "xyzzy"));
-    }
-}

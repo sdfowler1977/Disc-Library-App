@@ -1634,7 +1634,11 @@ fn audio_json(st: &StudioState, offset: u64) -> Vec<V> {
     let (levels, loudness) = st.control.lock()
         .map(|c| (c.track_levels.clone(), c.loudness_meters.clone()))
         .unwrap_or_default();
-    let any_solo = st.audio.values().any(|s| s.solo);
+    let solo_tracks: std::collections::BTreeSet<u64> = st
+        .audio
+        .iter()
+        .filter_map(|(&id, s)| s.solo.then_some(id))
+        .collect();
     let sources = st.mixer_sources();
     (offset..end)
         .map(|index| {
@@ -1650,7 +1654,9 @@ fn audio_json(st: &StudioState, offset: u64) -> Vec<V> {
             let mono_downmix = state.is_some_and(|s| s.mono_downmix);
             let sync_offset_ms = state.map_or(0.0, |s| s.sync_offset_ms);
             let smoothing_ms = state.map_or(10.0, |s| s.smoothing_ms);
-            let (lvl, pk) = if muted || (any_solo && !solo && track >= 2) {
+            let (lvl, pk) = if muted
+                || !crate::screen_capture::studio::recorder::solo_allows_track(track, &solo_tracks)
+            {
                 (0.0f32, 0.0f32)
             } else {
                 levels.get(&track).copied().unwrap_or((0.0, 0.0))
@@ -2633,40 +2639,6 @@ fn write_wave_movie_to_file(
     movie.finish()?;
     Ok((packets,encoded_bytes))
 }
-
-#[cfg(test)]
-fn write_wave_movie(
-    path: &Path,
-    track: &crate::audio_mastering::Soundtrack,
-    canvas: Option<(u64, u64)>,
-    bitrate: u32,
-    policy: &crate::memory_budget::BudgetPolicy,
-) -> R<(usize, usize)> {
-    refuse_existing_replay_target(path)?;
-    let parent = replay_parent_dir(path);
-    let label = path
-        .file_stem()
-        .map(|s| s.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "wave".to_owned());
-    let ext = if path
-        .extension()
-        .and_then(|e| e.to_str())
-        .is_some_and(|e| e.eq_ignore_ascii_case("mov"))
-    {
-        "mov"
-    } else {
-        "mp4"
-    };
-    let (file, mut staging) = create_replay_staging_file(parent, &label, ext)
-        .map_err(|e| format!("Cannot create wave movie staging file: {e}"))?;
-    let produced = write_wave_movie_to_file(staging.path(), file, track, canvas, bitrate, policy)?;
-    sync_staged_replay_file(staging.path())
-        .map_err(|e| format!("Cannot sync wave movie staging file: {e}"))?;
-    publish_replay_staged(&mut staging, path)
-        .map_err(|e| format!("Cannot publish wave movie to {}: {e}", path.display()))?;
-    Ok(produced)
-}
-
 
 struct StudioGuard<'a>(std::sync::MutexGuard<'a, Option<StudioState>>);
 
@@ -3918,6 +3890,12 @@ impl Studio {
                 scenes.active = index;
                 scenes.save()?;
             }
+            if scene.is_some() {
+                let configured_tracks = st.limits.get_int("studio.audio_tracks").unwrap_or(0);
+                if configured_tracks == 0 || st.source_count() > 0 {
+                    st.track_count = st.track_count.max(1 + st.mixer_sources().len() as u64);
+                }
+            }
             let name = match name {
                 Some(name) if desktop.is_some() => name.to_owned(),
                 Some(name) => sanitize_name(name)?,
@@ -4402,6 +4380,24 @@ impl Studio {
             let name = format!("stream-{}", now_ms());
             let cancel = Arc::new(AtomicBool::new(false));
             st.pending_stream = Some(cancel.clone());
+            {
+                let mut ctrl = st.control.lock().unwrap_or_else(|p| p.into_inner());
+                ctrl.tracks = st
+                    .audio
+                    .iter()
+                    .map(|(&tid, s)| (tid, (s.muted, s.gain_db)))
+                    .collect();
+                ctrl.solo_tracks = st
+                    .audio
+                    .iter()
+                    .filter_map(|(&tid, s)| s.solo.then_some(tid))
+                    .collect();
+                ctrl.track_balance = st
+                    .audio
+                    .iter()
+                    .map(|(&tid, s)| (tid, s.to_balance_sync()))
+                    .collect();
+            }
             let control = st.control.clone();
             // Network setup and a source waiting for its first picture must
             // leave the status, scene and recording controls responsive.
@@ -4528,6 +4524,10 @@ impl Studio {
             next.save()?;
             st.scenes = Ok(next);
             let switched_sources = st.source_count();
+            let configured_tracks = st.limits.get_int("studio.audio_tracks").unwrap_or(0);
+            if configured_tracks == 0 || switched_sources > 0 {
+                st.track_count = st.track_count.max(1 + st.mixer_sources().len() as u64);
+            }
             if let Some(cap) = st.capture.as_mut() {
                 cap.audio_source_count = switched_sources;
             }
@@ -5921,8 +5921,8 @@ impl Studio {
                 "scenes": scenes_json(st.scene_set()?),
                 "audio_tracks": audio_json(&st, 0),
                 "track_count": st.track_count,
-                "track_defaults": {"muted":false,"gain_db":0.0},
-                "track_overrides": st.audio.iter().map(|(track,s)|json!({"track":track,"muted":s.muted,"gain_db":s.gain_db})).collect::<Vec<_>>(),
+                "track_defaults": {"muted":false,"solo":false,"gain_db":0.0},
+                "track_overrides": st.audio.iter().map(|(track,s)|json!({"track":track,"muted":s.muted,"solo":s.solo,"gain_db":s.gain_db})).collect::<Vec<_>>(),
                 "encoder": {"codec": st.profile.codec, "preference": st.profile.preference},
                 "replay": replay_json(&st),
                 "playbooks": playbooks_json(&dir, st.limits.get_int("studio.playbook_listing").unwrap() as usize),
@@ -6087,6 +6087,7 @@ impl Studio {
             was_capturing: bool,
             was_streaming: bool,
             ctrl_tracks: std::collections::BTreeMap<u64, (bool, f64)>,
+            ctrl_solo_tracks: std::collections::BTreeSet<u64>,
             ctrl_track_balance: std::collections::BTreeMap<
                 u64,
                 disc_library::studio_audio_mixer::SourceBalanceSyncConfig,
@@ -6117,6 +6118,7 @@ impl Studio {
                 was_capturing: st.capture_running(),
                 was_streaming: st.stream_running(),
                 ctrl_tracks: ctrl.tracks.clone(),
+                ctrl_solo_tracks: ctrl.solo_tracks.clone(),
                 ctrl_track_balance: ctrl.track_balance.clone(),
             }
         };
@@ -6201,6 +6203,7 @@ impl Studio {
                     }
                     ctrl.selected_transition = st.transition.clone();
                     ctrl.tracks = snapshot.ctrl_tracks;
+                    ctrl.solo_tracks = snapshot.ctrl_solo_tracks;
                     ctrl.track_balance = snapshot.ctrl_track_balance;
                 }
                 Err(error)
@@ -8299,14 +8302,6 @@ impl State {
     pub(crate) fn studio_update_ad_skip_debounce(&self, reg: &crate::settings_registry::SettingsRegistry) {
         self.shared.studio.update_live_ad_skip_debounce(reg);
     }
-    #[cfg(test)]
-    pub(crate) fn studio_ad_skip_analysis_snapshot(
-        &self,
-    ) -> Option<crate::screen_capture::analysis::FrameAnalysisConfig> {
-        let st = self.shared.studio.lock();
-        let ctrl = st.control.lock().unwrap_or_else(|p| p.into_inner());
-        ctrl.ad_skip_analysis
-    }
     /// Drop a chapter marker on the recording running in this process.
     pub(crate) fn studio_add_chapter_marker(&self, label: Option<&str>) -> R<V> {
         self.shared.studio.refresh_settings()?;
@@ -8649,11 +8644,6 @@ impl State {
     pub fn changed(&self) -> Option<Config> {
         self.shared.changed.lock().unwrap().take()
     }
-    #[cfg(test)]
-    pub fn inject_remote_config_for_test(&self, cfg: Config) {
-        *self.shared.cfg.lock().unwrap() = Some(cfg.clone());
-        *self.shared.changed.lock().unwrap() = Some(cfg);
-    }
     /// Updates the shared configuration and job channel without stopping or
     /// restarting the live listener.
     pub fn set_config(&mut self, cfg: &Config, tx: mpsc::Sender<Job>) {
@@ -8823,19 +8813,20 @@ impl State {
             Err(e) => format!("Serve unavailable. {e}"),
         }
     }
-    #[cfg(test)]
-    pub(crate) fn bound_port(&self) -> Option<u16> {
-        self.server.as_ref().map(net::Server::port)
-    }
-    #[cfg(test)]
-    pub(crate) fn endpoint_mask(&self) -> u8 {
-        self.endpoints.load(Ordering::Relaxed)
-    }
 }
 fn inspect(p: &Path) -> R<V> {
     let i = match media::probe(p) {
         Ok(i)=>i,
-        Err(e)=>return crate::queue::source_metadata(p).map_err(|_|e),
+        Err(e)=>return crate::queue::source_metadata(p).map_err(|meta_err| {
+            if matches!(
+                crate::media_pipeline::source::detect(p),
+                Ok(crate::media_pipeline::source::SourceKind::Wav)
+            ) {
+                meta_err
+            } else {
+                e
+            }
+        }),
     };
     Ok(
         json!({"width":i.size.0,"height":i.size.1,"duration":i.ticks as f64/1e7,"frame_rate":[i.fps.0,i.fps.1],"pixel_aspect":[i.par.0,i.par.1],"video":if i.video==0x34363248{"h264".into()}else{format!("{:08x}",i.video)},"audio":if i.audio==0x1610{"aac".into()}else{format!("{:08x}",i.audio)}}),
@@ -11729,6 +11720,128 @@ fn operation_tool_audio_track_splitter(entry: &mut V) {
 }
 
 #[inline(never)]
+fn operation_tool_audio_stem_separation(entry: &mut V) {
+    entry["inputSchema"]["additionalProperties"] = json!(false);
+    entry["inputSchema"]["properties"] = json!({
+        "action": {
+            "type": "string",
+            "enum": ["analyze", "separate", "voice_isolate", "status"]
+        },
+        "input": {"type": ["string", "object"], "minLength": 1},
+        "output_dir": {"type": "string", "minLength": 1},
+        "stems": {
+            "type": "array",
+            "items": {
+                "type": "string",
+                "enum": crate::audio_stem_separation::STEM_CHOICES
+            }
+        },
+        "stem_mode": {
+            "type": "string",
+            "enum": crate::audio_stem_separation::STEM_MODE_CHOICES
+        },
+        "output_format": {
+            "type": "string",
+            "enum": crate::audio_stem_separation::OUTPUT_FORMAT_CHOICES
+        },
+        "output_bit_depth": {
+            "type": "integer",
+            "minimum": 8,
+            "maximum": 32
+        },
+        "output_float": {"type": "boolean"},
+        "bitrate_kbps": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 2304
+        },
+        "fft_size": {
+            "type": "integer",
+            "minimum": 2
+        },
+        "hop_size": {
+            "type": "integer",
+            "minimum": 1
+        },
+        "window": {
+            "type": "string",
+            "enum": crate::audio_stem_separation::WINDOW_CHOICES
+        },
+        "kaiser_beta": {
+            "type": "number",
+            "minimum": 0.0
+        },
+        "mask_strength": {
+            "type": "number",
+            "exclusiveMinimum": 0.0
+        },
+        "hpss_time_width": {
+            "type": "integer",
+            "minimum": 1
+        },
+        "hpss_freq_width": {
+            "type": "integer",
+            "minimum": 1
+        },
+        "voice_band_low_hz": {
+            "type": "number",
+            "minimum": 0.0
+        },
+        "voice_band_high_hz": {
+            "type": "number",
+            "exclusiveMinimum": 0.0
+        },
+        "voice_center_weight": {
+            "type": "number",
+            "minimum": 0.0
+        },
+        "voice_tonality_weight": {
+            "type": "number",
+            "minimum": 0.0
+        },
+        "residual_share": {
+            "type": "number",
+            "minimum": 0.0,
+            "maximum": 1.0
+        },
+        "bass_band_low_hz": {
+            "type": "number",
+            "minimum": 0.0
+        },
+        "bass_band_high_hz": {
+            "type": "number",
+            "exclusiveMinimum": 0.0
+        },
+        "repetition_separation": {"type": "boolean"},
+        "repetition_max_lag": {
+            "type": "integer",
+            "minimum": 1
+        },
+        "repetition_weight": {
+            "type": "number",
+            "minimum": 0.0,
+            "maximum": 1.0
+        },
+        "stem_template": {"type": "string", "minLength": 1},
+        "stem_peak_normalize": {"type": "boolean"},
+        "stem_peak_target": {
+            "type": "number",
+            "exclusiveMinimum": 0.0,
+            "maximum": 1.0
+        },
+        "write_tags": {"type": "boolean"},
+        "stream_block_samples": {
+            "type": "integer",
+            "minimum": 0
+        },
+        "workers": {
+            "type": "integer",
+            "minimum": 0
+        }
+    });
+}
+
+#[inline(never)]
 fn operation_tool_music_video_rip(entry: &mut V) {
 
                 entry["inputSchema"]["additionalProperties"] = json!(false);
@@ -13187,6 +13300,7 @@ static OPERATION_TOOL_SCHEMAS: &[(&str, fn(&mut V))] = &[
     ("dlna", operation_tool_dlna),
     ("delivery_presets", operation_tool_delivery_presets),
     ("audio_track_splitter", operation_tool_audio_track_splitter),
+    ("audio_stem_separation", operation_tool_audio_stem_separation),
     ("music_video_rip", operation_tool_music_video_rip),
     ("spectral_audio_editor", operation_tool_spectral_audio_editor),
     ("audio_fingerprint", operation_tool_audio_fingerprint),
@@ -13704,7 +13818,10 @@ impl App for Desktop {
             "settings.set" => {
                 let key = x.get("key").and_then(V::as_str);
                 let changing_encode_device = key == Some("enc.device");
-                if changing_encode_device && self.jobs.lock().unwrap().iter().any(Job::active) {
+                let changing_target_height = key == Some("enc.target_height");
+                if (changing_encode_device || changing_target_height)
+                    && self.jobs.lock().unwrap().iter().any(Job::active)
+                {
                     return Err("Settings unlock when all jobs finish or stop.".into());
                 }
                 let changing_camera = key.is_some_and(|k| k.starts_with("output.virtual_camera_"));
@@ -13750,6 +13867,19 @@ impl App for Desktop {
                         let mut guard = self.cfg.lock().unwrap();
                         if let Some(cfg) = guard.as_mut() {
                             cfg.device = device.to_owned();
+                            *self.changed.lock().unwrap() = Some(cfg.clone());
+                        }
+                    }
+                }
+                if changing_target_height {
+                    if let Some(height) = result
+                        .get("value")
+                        .and_then(V::as_u64)
+                        .and_then(|v| u32::try_from(v).ok())
+                    {
+                        let mut guard = self.cfg.lock().unwrap();
+                        if let Some(cfg) = guard.as_mut() {
+                            cfg.height = height;
                             *self.changed.lock().unwrap() = Some(cfg.clone());
                         }
                     }
@@ -13872,9 +14002,11 @@ impl App for Desktop {
                 )
             }
             "get_configuration" => {
+                let disk = Config::load();
                 if home().join("settings").is_file() {
-                    c.device = Config::load().device;
+                    c.device = disk.device;
                 }
+                c.height = disk.height;
                 let mut v = settings(&c);
                 v["devices"] = V::Array(crate::accelerator::devices());
                 v["settings_locked"] = json!(self.jobs.lock().unwrap().iter().any(Job::active));
@@ -13896,8 +14028,22 @@ impl App for Desktop {
                 let mut guard = self.cfg.lock().unwrap();
                 let mut c = guard.clone().ok_or("No settings")?;
                 c.extra = Config::load().extra;
+                let previous_height = c.height;
                 change(&mut c, x)?;
                 crate::queue::save(&home().join("settings"), &c.data())?;
+                if !x["height"].is_null() || c.height != previous_height {
+                    if let Ok(mut reg) = crate::engine_cli::runtime_settings() {
+                        if reg
+                            .set_user(
+                                "enc.target_height",
+                                crate::settings_registry::SettingValue::Int(i128::from(c.height)),
+                            )
+                            .is_ok()
+                        {
+                            let _ = crate::engine_cli::save_runtime_settings(&reg);
+                        }
+                    }
+                }
                 *guard = Some(c.clone());
                 *self.changed.lock().unwrap() = Some(c.clone());
                 let mut v = settings(&c);
@@ -13921,6 +14067,8 @@ impl App for Desktop {
                 let mut reg = crate::engine_cli::runtime_settings()?;
                 if key == "enc.device" {
                     crate::engine_cli::sync_encode_device_from_settings(&mut reg);
+                } else if key == "enc.target_height" {
+                    crate::engine_cli::sync_target_height_from_settings(&mut reg);
                 } else if crate::engine_cli::is_daemon_endpoint_setting(key) {
                     crate::engine_cli::sync_daemon_endpoints_from_settings(&mut reg);
                 } else if matches!(
@@ -14007,7 +14155,10 @@ impl App for Desktop {
                     }));
                 }
                 let changing_encode_device = key == "enc.device";
-                if changing_encode_device && self.jobs.lock().unwrap().iter().any(Job::active) {
+                let changing_target_height = key == "enc.target_height";
+                if (changing_encode_device || changing_target_height)
+                    && self.jobs.lock().unwrap().iter().any(Job::active)
+                {
                     return Err("Settings unlock when all jobs finish or stop.".into());
                 }
                 let changing_camera = key.starts_with("output.virtual_camera_");
@@ -14221,7 +14372,14 @@ impl App for Desktop {
                 let encode_device = changing_encode_device
                     .then(|| applied.as_text())
                     .flatten();
-                crate::engine_cli::save_runtime_settings_and_encode_device(&reg, encode_device)?;
+                let target_height = changing_target_height
+                    .then(|| applied.as_int().and_then(|v| u32::try_from(v).ok()))
+                    .flatten();
+                crate::engine_cli::save_runtime_settings_with_sync(
+                    &reg,
+                    encode_device,
+                    target_height,
+                )?;
                 if key == "streaming_outputs" {
                     if let Some(raw) = applied.as_text() {
                         crate::engine_cli::prune_streaming_outputs_secrets_for_text(raw)?;
@@ -14235,6 +14393,13 @@ impl App for Desktop {
                     let mut guard = self.cfg.lock().unwrap();
                     if let Some(cfg) = guard.as_mut() {
                         cfg.device = device.to_owned();
+                        *self.changed.lock().unwrap() = Some(cfg.clone());
+                    }
+                }
+                if let Some(height) = target_height {
+                    let mut guard = self.cfg.lock().unwrap();
+                    if let Some(cfg) = guard.as_mut() {
+                        cfg.height = height;
                         *self.changed.lock().unwrap() = Some(cfg.clone());
                     }
                 }
@@ -14719,8 +14884,26 @@ impl App for Desktop {
                 x["width"].as_u64().map(|n| n as u32),
                 x["height"].as_u64().map(|n| n as u32),
             ),
-            "audio_mute" => self.studio.audio_mute(number(x, "track")?, x["mute"].as_bool()),
-            "audio_solo" => self.studio.audio_solo(number(x, "track")?, x["solo"].as_bool()),
+            "audio_mute" => {
+                let mute = match x.get("mute") {
+                    None | Some(V::Null) => None,
+                    Some(v) => Some(
+                        v.as_bool()
+                            .ok_or("The mute flag must be true or false")?,
+                    ),
+                };
+                self.studio.audio_mute(number(x, "track")?, mute)
+            }
+            "audio_solo" => {
+                let solo = match x.get("solo") {
+                    None | Some(V::Null) => None,
+                    Some(v) => Some(
+                        v.as_bool()
+                            .ok_or("The solo flag must be true or false")?,
+                    ),
+                };
+                self.studio.audio_solo(number(x, "track")?, solo)
+            }
             "recover_recording" => {
                 let path = Path::new(field(x, "path")?);
                 let recover = x["recover"].as_bool().unwrap_or(true);
@@ -14817,14 +15000,23 @@ impl App for Desktop {
                             .ok_or_else(|| format!("Invalid {key}")),
                     }
                 };
+                let opt_bool = |key: &str| -> R<Option<bool>> {
+                    match x.get(key) {
+                        None | Some(V::Null) => Ok(None),
+                        Some(v) => v
+                            .as_bool()
+                            .map(Some)
+                            .ok_or_else(|| format!("The {key} flag must be true or false")),
+                    }
+                };
                 self.studio.audio_source_mix(
                     number(x, "track")?,
                     opt_f64("gain_db")?,
-                    x["mute"].as_bool(),
-                    x["solo"].as_bool(),
+                    opt_bool("mute")?,
+                    opt_bool("solo")?,
                     opt_f64("balance")?.or(opt_f64("pan")?),
                     x["pan_law"].as_str(),
-                    x["mono_downmix"].as_bool(),
+                    opt_bool("mono_downmix")?,
                     opt_f64("sync_offset_ms")?,
                     opt_f64("smoothing_ms")?,
                 )
@@ -15706,3587 +15898,4 @@ fn finalize_recording_deliverables(
     }
 
     out
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn ad_breaks_rpc_review_export_and_local_error_isolation() {
-        let _guard = crate::overrides::test_env_lock();
-        let data = crate::overrides::TestDataDir::new("break-rpc");
-        let source = data.path.join("program.wav");
-        crate::recorded_break::recording(&source, true);
-        let backend = Desktop::default();
-        let call = |method: &str, params: V| {
-            net::rpc(&backend, &json!({"jsonrpc":"2.0","id":17,"method":method,"params":params})).unwrap()
-        };
-        let schema = backend.tools_for_command("ad_breaks", &json!({})).into_iter()
-            .find(|v| v["name"] == "ad_breaks").unwrap();
-        assert_eq!(schema["inputSchema"]["properties"]["score"]["maximum"], 100);
-        for (field, default_val, min_val) in [
-            ("silence_ms", 600, 100),
-            ("black_ms", 300, 100),
-            ("repeat_ms", 2500, 500),
-            ("snap_ms", 2000, 0),
-            ("stream_chunk_bytes", 0, 0),
-            ("audio_working_bytes", 0, 0),
-        ] {
-            let prop = &schema["inputSchema"]["properties"][field];
-            assert_eq!(prop["default"], default_val, "{field} default in MCP schema");
-            assert_eq!(prop["minimum"], min_val, "{field} minimum in MCP schema");
-            assert!(
-                prop.get("maximum").is_none(),
-                "{field} MCP schema must not carry a fixed maximum: {prop}"
-            );
-        }
-        let uncapped = call(
-            "tools/call",
-            json!({
-                "name": "ad_breaks",
-                "arguments": {
-                    "action": "analyze",
-                    "source": source,
-                    "silence_ms": 75000,
-                    "black_ms": 75000,
-                    "repeat_ms": 45000,
-                    "snap_ms": 45000,
-                    "stream_chunk_bytes": 16777216,
-                    "audio_working_bytes": 4194304
-                }
-            }),
-        );
-        assert_eq!(uncapped["result"]["isError"], false, "{uncapped}");
-        assert_eq!(uncapped["result"]["structuredContent"]["thresholds"]["silence_ms"], 75000);
-        assert_eq!(uncapped["result"]["structuredContent"]["thresholds"]["black_ms"], 75000);
-        assert_eq!(uncapped["result"]["structuredContent"]["thresholds"]["repeat_ms"], 45000);
-        assert_eq!(uncapped["result"]["structuredContent"]["thresholds"]["snap_ms"], 45000);
-        assert_eq!(uncapped["result"]["structuredContent"]["thresholds"]["stream_chunk_bytes"], 16777216);
-        assert_eq!(uncapped["result"]["structuredContent"]["thresholds"]["audio_working_bytes"], 4194304);
-        assert_eq!(uncapped["result"]["structuredContent"]["effective_stream_chunk_bytes"], 16777216);
-        assert_eq!(uncapped["result"]["structuredContent"]["effective_audio_working_bytes"], 4194304);
-        let bad_chunk = call(
-            "tools/call",
-            json!({
-                "name": "ad_breaks",
-                "arguments": {
-                    "action": "analyze",
-                    "source": source,
-                    "stream_chunk_bytes": -1
-                }
-            }),
-        );
-        assert_eq!(bad_chunk["result"]["isError"], true, "negative stream_chunk_bytes must fail locally: {bad_chunk}");
-        assert_eq!(call("ping", json!({}))["result"], json!({}));
-        let first = call("ad_breaks", json!({"action":"analyze","source":source}));
-        assert_eq!(first["result"]["breaks"][0]["start_ms"], 5500, "{first}");
-        let output = data.path.join("rpc.wav");
-        let invalid = call("ad_breaks", json!({"action":"export","source":source,"output":output,
-            "cuts":[{"start_ms":80,"end_ms":20}]}));
-        assert_eq!(invalid["error"]["code"], -32602);
-        assert!(!output.exists());
-        assert_eq!(call("ping", json!({}))["result"], json!({}));
-        assert!(call("live_chapter_markers", json!({"action":"status"})).get("result").is_some());
-        let result = call("tools/call", json!({"name":"ad_breaks","arguments":{"input":{
-            "action":"export","source":source,"output":output,"cuts":[],
-            "markers":[{"at_ms":4200,"label":"Intro"}]}}}));
-        assert_eq!(result["result"]["isError"], false, "{result}");
-        assert_eq!(result["result"]["structuredContent"]["markers"][1]["label"], "Intro");
-        assert_eq!(fs::read(output).unwrap(),fs::read(source).unwrap());
-    }
-
-    #[test]
-    fn the_iso_archive_tool_carries_a_closed_schema() {
-        let desktop = Desktop::default();
-        let tools = desktop.build_tools(false, None);
-        let entry = tools
-            .iter()
-            .find(|entry| entry["name"] == crate::iso_archive::OPERATION)
-            .expect("the archive is offered as a tool");
-        assert_eq!(
-            entry["inputSchema"]["additionalProperties"],
-            json!(false),
-            "the archive schema admits no field it does not name"
-        );
-        let properties = entry["inputSchema"]["properties"]
-            .as_object()
-            .expect("the archive schema carries properties");
-        assert!(
-            properties.contains_key("input"),
-            "the wrapped operation contract exposes the input envelope"
-        );
-        assert_eq!(
-            properties.len(),
-            crate::iso_archive::REQUEST_FIELDS.len() + 1,
-            "the schema names every field the archive accepts plus the input envelope"
-        );
-        let direct = entry["inputSchema"]["oneOf"][1]["properties"]["input"]["anyOf"][0]
-            ["properties"]
-            .as_object()
-            .expect("the direct archive schema carries properties");
-        assert_eq!(
-            direct.len(),
-            crate::iso_archive::REQUEST_FIELDS.len(),
-            "the direct schema names every field the archive accepts and nothing else"
-        );
-        for field in crate::iso_archive::REQUEST_FIELDS {
-            assert!(
-                properties.contains_key(*field) && direct.contains_key(*field),
-                "the archive schema carries the field {field}"
-            );
-        }
-    }
-
-    #[test]
-    fn nle_all_discrete_audio_layout_is_uncapped_without_channel_collisions() {
-        use disc_library::timeline_edl::{AudioChannel, Rational, Timeline, TrackKind};
-        use std::collections::BTreeSet;
-
-        let dir = std::env::temp_dir().join(format!(
-            "dl-nle-all-discrete-{}-{}",
-            std::process::id(),
-            now_ms()
-        ));
-        fs::create_dir_all(&dir).unwrap();
-        let mut reg = crate::settings_registry::SettingsRegistry::new();
-        reg.set_mode(crate::settings_registry::Mode::Professional);
-        reg.set_user(
-            "nle.interchange_format",
-            crate::settings_registry::SettingValue::Text("all".into()),
-        )
-        .unwrap();
-        reg.set_user(
-            "nle.audio_track_layout",
-            crate::settings_registry::SettingValue::Text("all_discrete".into()),
-        )
-        .unwrap();
-        reg.set_user(
-            "nle.timecode_source",
-            crate::settings_registry::SettingValue::Text("zero_start".into()),
-        )
-        .unwrap();
-
-        for (sources, expected) in [(0usize, 1usize), (12, 12), (80, 80)] {
-            let media = dir.join(format!("discrete_{sources}.mp4"));
-            fs::write(&media, b"placeholder").unwrap();
-            let post = finalize_recording_deliverables(&media, 30, 30, &reg, &[], sources);
-            assert_eq!(post.interchange_files.len(), 3);
-
-            let xml_path = dir.join(format!("discrete_{sources}.fcpxml"));
-            let edl_path = dir.join(format!("discrete_{sources}.edl"));
-            let aaf_path = dir.join(format!("discrete_{sources}.aaf"));
-
-            let xml_text = fs::read_to_string(&xml_path).unwrap();
-            let parsed_xml = Timeline::from_xml(&xml_text).unwrap();
-            let xml_audio: Vec<AudioChannel> = parsed_xml
-                .tracks
-                .iter()
-                .filter_map(|t| match t.kind {
-                    TrackKind::Audio(ch) => Some(ch),
-                    _ => None,
-                })
-                .collect();
-            assert_eq!(xml_audio.len(), expected, "fcpxml audio count for {sources}");
-            let unique_channels: BTreeSet<AudioChannel> = xml_audio.iter().copied().collect();
-            assert_eq!(
-                unique_channels.len(),
-                expected,
-                "fcpxml must assign unique (group, index) per channel for {sources}"
-            );
-            let unique_desigs: BTreeSet<String> =
-                xml_audio.iter().map(|c| c.designation()).collect();
-            assert_eq!(
-                unique_desigs.len(),
-                expected,
-                "fcpxml must assign unique channel designations for {sources}"
-            );
-
-            let edl_text = fs::read_to_string(&edl_path).unwrap();
-            let parsed_edl = Timeline::from_edl_text(&edl_text, Rational::from_int(30)).unwrap();
-            let edl_audio: Vec<AudioChannel> = parsed_edl
-                .tracks
-                .iter()
-                .filter_map(|t| match t.kind {
-                    TrackKind::Audio(ch) => Some(ch),
-                    _ => None,
-                })
-                .collect();
-            assert_eq!(edl_audio.len(), expected, "edl audio count for {sources}");
-            assert_eq!(edl_audio, xml_audio, "edl and fcpxml channels must match");
-
-            let aaf_text = fs::read_to_string(&aaf_path).unwrap();
-            assert!(aaf_text.contains(&format!("name=\"A{expected}\"")));
-        }
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    #[ignore = "Needs dedicated DISC_LIBRARY_DATA for settings"]
-    fn settings_grid() {
-        assert!(std::env::var_os("DISC_LIBRARY_DATA").is_some());
-        fs::create_dir_all(home()).unwrap();
-        let mut base=Config::load();
-        base.dest=home().join("Movies").display().to_string();
-        base.ai=home().join("Exchange").display().to_string();
-        base.watch=home().join("Inbox").display().to_string();
-        let available = device_ids();
-        assert!(available.iter().any(|id| id == "cpu"));
-        let mut count=0;
-        for engine in ["standard","adaptive","queen","exchange"] {
-            for height in [0,1080,2160] {
-                for bitrate in crate::quality::RATES {
-                    for cleanup in crate::quality::TEXTURES {
-                        for hardware in [true,false] {
-                            // Each previously persisted device must be replaceable
-                            // by every currently advertised device.
-                            for previous in ["cpu","cuda:0","cuda:1"] {
-                              let mut original = base.clone();
-                              original.device = previous.into();
-                              if !available.iter().any(|id| id == previous) {
-                                  assert!(change(&mut original.clone(), &json!({"device":previous})).is_err());
-                              }
-                              for device in &available {
-                                let mut c=original.clone();
-                                let args=json!({ "engine":engine, "height":height, "bitrate":bitrate,
-                                    "cleanup":cleanup, "hardware":hardware, "device":device });
-                                let result=change(&mut c,&args);
-                                if height==0 && matches!(engine,"queen"|"exchange"){
-                                    assert!(result.is_err());
-                                    continue;
-                                }
-                                result.unwrap();
-                                for (key,value) in args.as_object().unwrap(){
-                                    assert_eq!(&settings(&c)[key], value);
-                                }
-                              }
-                              if height != 0 || !matches!(engine,"queen"|"exchange") {
-                                  count+=1;
-                              }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        assert_eq!(count,540);
-        for mask in 0..32 {
-            let mut c=base.clone();
-            c.auto=mask&1!=0;
-            c.eject=mask&2!=0;
-            c.mcp=mask&4!=0;
-            c.share=mask&8!=0;
-            c.advertise=mask&16!=0;
-            crate::queue::save(&home().join("settings"), &c.data()).unwrap();
-            assert_eq!(Config::load(),c);
-        }
-        crate::queue::save(&home().join("settings"),"").unwrap();
-        for x in [json!({"height":720}),json!({"device":"gpu"}),json!({"engine":"other"}),
-                  json!({"bitrate":"ultra"}),json!({"cleanup":"ultra"})] {
-            assert!(change(&mut base.clone(),&x).is_err());
-        }
-        let d=Desktop::default();
-        *d.cfg.lock().unwrap()=Some(base.clone());
-        for phase in ["Queued","Scanning","Selecting","DVD menu","Reading","Recovering","Converting","Verifying","Saving","Sending","Checking","Waiting"] {
-            *d.jobs.lock().unwrap()=vec![Job{phase:phase.into(),..Default::default()}];
-            assert!(d.dispatch("set_configuration",&json!({"height":2160})).is_err());
-            assert_eq!(d.cfg.lock().unwrap().as_ref(),Some(&base));
-        }
-    }
-
-    #[test]
-    fn trim_clip_to_window_cuts_single_long_gop_tightly_and_decodes_cleanly() {
-        use crate::media_pipeline::{
-            compute::ComputeTopology,
-            h264::{BaselineH264Decoder, RealH264Encoder},
-            types::MemoryPolicy,
-        };
-        let (w, h, fps, br) = (64usize, 64usize, 30u32, 500u32);
-        let mut enc = RealH264Encoder::new(w, h, fps, br);
-        let avcc = enc.avcc_record();
-        let topo = ComputeTopology::discover(MemoryPolicy::Standard, false);
-        let mut ring = ReplayBuffer::new(
-            ReplayConfig::new(CaptureMode::Standard, 20_000, 16 << 20).unwrap(),
-        );
-        ring.push(ReplayPacket {
-            kind: PacketKind::Config,
-            pts_ms: 0,
-            bytes: avcc,
-        })
-        .unwrap();
-        // Simulate a 9.5 s single-GOP stream (one keyframe at t=0, deltas every 200 ms).
-        let uv = vec![128u8; (w / 2) * (h / 2)];
-        for i in 0..=47u64 {
-            let pts_ms = i * 200;
-            let luma = (32 + (i * 4) % 180) as u8;
-            let y = vec![luma; w * h];
-            let (frame, _) = enc.encode_yuv420p(&topo, &y, &uv, &uv, pts_ms * 1000, i == 0);
-            ring.push(ReplayPacket {
-                kind: if frame.keyframe {
-                    PacketKind::KeyFrame
-                } else {
-                    PacketKind::DeltaFrame
-                },
-                pts_ms,
-                bytes: frame.avcc_sample,
-            })
-            .unwrap();
-        }
-        // Raw flush for 5 s covers the whole 9.4 s single GOP; trimming cuts it tightly to ~5 s.
-        let flushed = ring.flush(9_400, 5_000).unwrap();
-        assert_eq!(flushed.start_ms, 0);
-        assert_eq!(flushed.duration_ms, 9_400);
-
-        let trimmed = trim_clip_to_window(flushed, fps, br).unwrap();
-        assert!(trimmed.starts_at_keyframe);
-        assert!(
-            trimmed.duration_ms <= 5_000 && trimmed.duration_ms >= 4_800,
-            "expected ~5000 ms trimmed clip, got {} ms",
-            trimmed.duration_ms
-        );
-        assert_eq!(trimmed.extended_by_ms, 0);
-
-        // Every frame in the trimmed clip decodes cleanly from its fresh IDR keyframe.
-        let cfg = trimmed
-            .packets
-            .iter()
-            .find(|p| p.kind == PacketKind::Config)
-            .expect("config packet");
-        let mut dec = BaselineH264Decoder::from_avcc(&cfg.bytes).unwrap();
-        let mut decoded_count = 0u64;
-        for pkt in &trimmed.packets {
-            if matches!(pkt.kind, PacketKind::KeyFrame | PacketKind::DeltaFrame) {
-                let pic = dec.decode_avcc_sample(&pkt.bytes).unwrap();
-                assert_eq!((pic.width, pic.height), (w, h));
-                decoded_count += 1;
-            }
-        }
-        assert_eq!(decoded_count, trimmed.video_packet_count);
-        assert!(decoded_count >= 25);
-    }
-
-    #[test]
-    fn multitrack_replay_save_writes_three_isolated_aac_tracks_into_mp4() {
-        use crate::media_pipeline::{
-            compute::ComputeTopology,
-            h264::RealH264Encoder,
-            types::MemoryPolicy,
-        };
-        let _lock = crate::overrides::test_env_lock();
-        let _data = crate::overrides::TestDataDir::new("multitrack-replay-save");
-        let (w, h, fps, br) = (64usize, 64usize, 30u32, 500u32);
-        let mut enc = RealH264Encoder::new(w, h, fps, br);
-        let avcc = enc.avcc_record();
-        let topo = ComputeTopology::discover(MemoryPolicy::Standard, false);
-        let studio = Studio::default();
-        studio.refresh_settings().unwrap();
-        {
-            let st = studio.lock();
-            let mut ring = st.replay.lock().unwrap();
-            *ring = ReplayBuffer::new(
-                ReplayConfig::new(CaptureMode::Professional, 15_000, 16 << 20).unwrap(),
-            );
-            ring.push(ReplayPacket {
-                kind: PacketKind::Config,
-                pts_ms: 0,
-                bytes: avcc,
-            })
-            .unwrap();
-            let uv = vec![128u8; (w / 2) * (h / 2)];
-            // 1024 stereo i16 frames = 4096 bytes per AAC block (21.3 ms at 48 kHz)
-            let make_tone = |freq: f64| -> Vec<u8> {
-                let mut out = Vec::with_capacity(1024 * 4);
-                for s in 0..1024 {
-                    let v = ((2.0 * std::f64::consts::PI * freq * s as f64 / 48_000.0).sin()
-                        * 12_000.0) as i16;
-                    out.extend_from_slice(&v.to_le_bytes());
-                    out.extend_from_slice(&v.to_le_bytes());
-                }
-                out
-            };
-            let prog_pcm = make_tone(440.0);
-            let mic_pcm = make_tone(880.0);
-            let vod_pcm = make_tone(220.0);
-            for i in 0..6u64 {
-                let pts_ms = i * 33;
-                let y = vec![(40 + i * 20) as u8; w * h];
-                let (frame, _) = enc.encode_yuv420p(&topo, &y, &uv, &uv, pts_ms * 1000, i == 0);
-                ring.push(ReplayPacket {
-                    kind: if frame.keyframe {
-                        PacketKind::KeyFrame
-                    } else {
-                        PacketKind::DeltaFrame
-                    },
-                    pts_ms,
-                    bytes: frame.avcc_sample,
-                })
-                .unwrap();
-                ring.push(ReplayPacket {
-                    kind: PacketKind::Audio,
-                    pts_ms,
-                    bytes: prog_pcm.clone(),
-                })
-                .unwrap();
-                ring.push(ReplayPacket {
-                    kind: PacketKind::AudioAux(1),
-                    pts_ms,
-                    bytes: mic_pcm.clone(),
-                })
-                .unwrap();
-                ring.push(ReplayPacket {
-                    kind: PacketKind::AudioAux(2),
-                    pts_ms,
-                    bytes: vod_pcm.clone(),
-                })
-                .unwrap();
-            }
-        }
-        let clip_name = format!("multitrack-replay-{}", now_ms());
-        let receipt = studio
-            .replay_save(5, None, None, Some(&clip_name), None, None, None, None, None)
-            .expect("save multi-track replay MP4");
-        assert_eq!(receipt["audio_track_count"], json!(3));
-        assert_eq!(
-            receipt["audio_tracks"],
-            json!(["Program Mix", "Microphone", "VOD Clean"])
-        );
-        let saved_path = PathBuf::from(receipt["saved"].as_str().expect("saved path"));
-        assert!(saved_path.is_file());
-        let raw = fs::read(&saved_path).expect("read saved MP4");
-        let soun_count = raw.windows(4).filter(|w| *w == b"soun").count();
-        assert_eq!(soun_count, 3, "expected 3 distinct ISO BMFF soun tracks in replay MP4");
-        assert!(raw.windows(b"Program Mix".len()).any(|w| w == b"Program Mix"));
-        assert!(raw.windows(b"Microphone".len()).any(|w| w == b"Microphone"));
-        assert!(raw.windows(b"VOD Clean".len()).any(|w| w == b"VOD Clean"));
-        let _ = fs::remove_file(&saved_path);
-    }
-
-    /// A scratch folder inside the system temp directory, removed by the test.
-    fn replay_test_dir(tag: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!(
-            "disc-library-replay-{tag}-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        fs::create_dir_all(&dir).unwrap();
-        dir
-    }
-
-    /// Fill one studio replay ring with a real encoded program: a configuration
-    /// packet, six H.264 pictures on a 33 ms cadence and one stereo audio packet
-    /// per picture.
-    fn push_replay_program(studio: &Studio) {
-        use crate::media_pipeline::{
-            compute::ComputeTopology,
-            h264::RealH264Encoder,
-            types::MemoryPolicy,
-        };
-        let (w, h, fps, br) = (64usize, 64usize, 30u32, 500u32);
-        let mut enc = RealH264Encoder::new(w, h, fps, br);
-        let avcc = enc.avcc_record();
-        let topo = ComputeTopology::discover(MemoryPolicy::Standard, false);
-        let st = studio.lock();
-        let mut ring = st.replay.lock().unwrap();
-        *ring = ReplayBuffer::new(
-            ReplayConfig::new(CaptureMode::Professional, 15_000, 16 << 20).unwrap(),
-        );
-        ring.push(ReplayPacket {
-            kind: PacketKind::Config,
-            pts_ms: 0,
-            bytes: avcc,
-        })
-        .unwrap();
-        let uv = vec![128u8; (w / 2) * (h / 2)];
-        let pcm = {
-            let mut out = Vec::with_capacity(1024 * 4);
-            for s in 0..1024 {
-                let v = ((2.0 * std::f64::consts::PI * 440.0 * s as f64 / 48_000.0).sin()
-                    * 12_000.0) as i16;
-                out.extend_from_slice(&v.to_le_bytes());
-                out.extend_from_slice(&v.to_le_bytes());
-            }
-            out
-        };
-        for i in 0..6u64 {
-            let pts_ms = i * 33;
-            let y = vec![(40 + i * 20) as u8; w * h];
-            let (frame, _) = enc.encode_yuv420p(&topo, &y, &uv, &uv, pts_ms * 1000, i == 0);
-            ring.push(ReplayPacket {
-                kind: if frame.keyframe {
-                    PacketKind::KeyFrame
-                } else {
-                    PacketKind::DeltaFrame
-                },
-                pts_ms,
-                bytes: frame.avcc_sample,
-            })
-            .unwrap();
-            ring.push(ReplayPacket {
-                kind: PacketKind::Audio,
-                pts_ms,
-                bytes: pcm.clone(),
-            })
-            .unwrap();
-        }
-    }
-
-    fn filled_replay_studio() -> Studio {
-        let studio = Studio::default();
-        studio.refresh_settings().unwrap();
-        push_replay_program(&studio);
-        studio
-    }
-
-    #[test]
-    fn replay_save_writes_mkv_with_video_and_audio_tracks() {
-        let _lock = crate::overrides::test_env_lock();
-        let _data = crate::overrides::TestDataDir::new("replay-save-mkv");
-        let out = replay_test_dir("mkv");
-        let studio = filled_replay_studio();
-        let receipt = studio
-            .replay_save(
-                5,
-                None,
-                None,
-                None,
-                None,
-                None,
-                Some("mkv"),
-                Some(out.to_str().unwrap()),
-                None,
-            )
-            .expect("save MKV replay clip");
-        assert_eq!(receipt["format"], json!("mkv"));
-        assert_eq!(receipt["output_directory"], json!(out.display().to_string()));
-        let saved = PathBuf::from(receipt["saved"].as_str().expect("saved path"));
-        assert!(saved.is_file());
-        let raw = fs::read(&saved).expect("read MKV");
-        assert_eq!(&raw[..4], &[0x1A, 0x45, 0xDF, 0xA3], "EBML magic");
-        let demuxed =
-            crate::media_pipeline::mkv::read_mkv_media(&saved).expect("demux MKV");
-        let video = demuxed
-            .tracks
-            .iter()
-            .find(|t| t.track_type == 1)
-            .expect("video track");
-        assert_eq!(video.codec_id, "V_MPEG4/ISO/AVC");
-        assert!(!video.codec_private.is_empty(), "video track carries its avcC record");
-        let audio = demuxed
-            .tracks
-            .iter()
-            .find(|t| t.track_type == 2)
-            .expect("audio track");
-        assert_eq!(audio.codec_id, "A_AAC");
-        let video_blocks: Vec<_> = demuxed
-            .blocks
-            .iter()
-            .filter(|b| b.track_number == video.track_number)
-            .collect();
-        assert!(!video_blocks.is_empty());
-        assert!(video_blocks.windows(2).all(|pair| pair[1].pts_ms >= pair[0].pts_ms));
-        assert!(video_blocks.first().expect("first block").keyframe);
-        let audio_blocks = demuxed
-            .blocks
-            .iter()
-            .filter(|b| b.track_number == audio.track_number)
-            .count();
-        assert!(audio_blocks > 0, "the audio track carries encoded frames");
-        // The first video block decodes cleanly from the track's own configuration.
-        let mut dec =
-            crate::media_pipeline::h264::BaselineH264Decoder::from_avcc(&video.codec_private)
-                .unwrap();
-        let pic = dec
-            .decode_avcc_sample(&video_blocks.first().expect("first block").data)
-            .unwrap();
-        assert_eq!((pic.width, pic.height), (64, 64));
-        let _ = fs::remove_dir_all(&out);
-    }
-
-    #[test]
-    fn replay_save_writes_mov_with_quicktime_brand() {
-        let _lock = crate::overrides::test_env_lock();
-        let _data = crate::overrides::TestDataDir::new("replay-save-mov");
-        let out = replay_test_dir("mov");
-        let studio = filled_replay_studio();
-        let receipt = studio
-            .replay_save(
-                5,
-                None,
-                None,
-                None,
-                None,
-                None,
-                Some("MOV"),
-                Some(out.to_str().unwrap()),
-                None,
-            )
-            .expect("save MOV replay clip");
-        assert_eq!(receipt["format"], json!("mov"));
-        let saved = PathBuf::from(receipt["saved"].as_str().expect("saved path"));
-        let raw = fs::read(&saved).expect("read MOV");
-        assert!(raw.windows(4).any(|w| w == b"ftyp"));
-        assert!(raw.windows(4).any(|w| w == b"qt  "), "QuickTime major brand");
-        assert!(raw.windows(4).any(|w| w == b"moov"));
-        assert!(raw.windows(4).any(|w| w == b"mdat"));
-        let tracks = crate::media_pipeline::mp4::read_tracks(&saved).expect("read MOV tracks");
-        assert!(tracks.iter().any(|t| t.is_video()));
-        assert!(tracks.iter().any(|t| t.is_audio()));
-        let _ = fs::remove_dir_all(&out);
-    }
-
-    #[test]
-    fn replay_save_honors_output_dir_and_name_pattern() {
-        let _lock = crate::overrides::test_env_lock();
-        let _data = crate::overrides::TestDataDir::new("replay-save-naming");
-        let out = replay_test_dir("naming");
-        let studio = filled_replay_studio();
-        let receipt = studio
-            .replay_save(
-                5,
-                None,
-                None,
-                Some("Highlight"),
-                None,
-                None,
-                None,
-                Some(out.to_str().unwrap()),
-                Some("{name}-{date}"),
-            )
-            .expect("save named replay clip");
-        let saved = PathBuf::from(receipt["saved"].as_str().expect("saved path"));
-        assert_eq!(saved.parent(), Some(out.as_path()));
-        let stem = saved.file_stem().unwrap().to_str().unwrap().to_owned();
-        assert!(stem.starts_with("Highlight-"), "unexpected stem {stem}");
-        // A second save with the same name must not replace the first clip.
-        push_replay_program(&studio);
-        let second = studio
-            .replay_save(
-                5,
-                None,
-                None,
-                Some("Highlight"),
-                None,
-                None,
-                None,
-                Some(out.to_str().unwrap()),
-                Some("{name}-{date}"),
-            )
-            .expect("save second replay clip");
-        let second_path = PathBuf::from(second["saved"].as_str().expect("saved path"));
-        assert_ne!(second_path, saved);
-        assert!(saved.is_file(), "the first clip survives");
-        assert!(second_path.is_file());
-        let second_stem = second_path.file_stem().unwrap().to_str().unwrap();
-        assert!(second_stem.starts_with("Highlight-"), "unexpected stem {second_stem}");
-        let _ = fs::remove_dir_all(&out);
-    }
-
-    #[test]
-    fn replay_save_rejects_unknown_container() {
-        let _lock = crate::overrides::test_env_lock();
-        let _data = crate::overrides::TestDataDir::new("replay-save-bad-container");
-        let out = replay_test_dir("bad-container");
-        let studio = filled_replay_studio();
-        let error = studio
-            .replay_save(
-                5,
-                None,
-                None,
-                None,
-                None,
-                None,
-                Some("avi"),
-                Some(out.to_str().unwrap()),
-                None,
-            )
-            .expect_err("avi is not a replay container");
-        assert!(error.contains("mp4, mkv or mov"), "{error}");
-        let _ = fs::remove_dir_all(&out);
-    }
-
-    #[test]
-    fn replay_save_rejects_unknown_pattern_token() {
-        let _lock = crate::overrides::test_env_lock();
-        let _data = crate::overrides::TestDataDir::new("replay-save-bad-token");
-        let out = replay_test_dir("bad-token");
-        let studio = filled_replay_studio();
-        let error = studio
-            .replay_save(
-                5,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                Some(out.to_str().unwrap()),
-                Some("{timestmap}"),
-            )
-            .expect_err("a typo token is refused");
-        assert!(error.contains("unknown token"), "{error}");
-        let _ = fs::remove_dir_all(&out);
-    }
-
-    #[test]
-    fn replay_save_rebases_late_session_mkv_timestamps_and_preserves_av_offset() {
-        use crate::media_pipeline::{
-            compute::ComputeTopology,
-            h264::RealH264Encoder,
-            types::MemoryPolicy,
-        };
-        let _lock = crate::overrides::test_env_lock();
-        let _data = crate::overrides::TestDataDir::new("replay-save-late-session-mkv");
-        let out = replay_test_dir("late-session-mkv");
-        let studio = Studio::default();
-        studio.refresh_settings().unwrap();
-
-        let (w, h, fps, br) = (64usize, 64usize, 30u32, 500u32);
-        let mut enc = RealH264Encoder::new(w, h, fps, br);
-        let avcc = enc.avcc_record();
-        let topo = ComputeTopology::discover(MemoryPolicy::Standard, false);
-
-        // Simulate a clip flushed 1 hour (3,600,000 ms) into a rolling session,
-        // with irregular frame spacing (including a delayed 67 ms tick) and two
-        // audio tracks starting at distinct A/V offsets (+20 ms and +5 ms).
-        let base_pts: u64 = 3_600_000;
-        let video_offsets: [u64; 5] = [0, 33, 100, 133, 200];
-        let uv = vec![128u8; (w / 2) * (h / 2)];
-        let pcm_one_frame = {
-            let mut buf = Vec::with_capacity(1024 * 4);
-            for s in 0..1024 {
-                let v = ((2.0 * std::f64::consts::PI * 440.0 * s as f64 / 48_000.0).sin()
-                    * 12_000.0) as i16;
-                buf.extend_from_slice(&v.to_le_bytes());
-                buf.extend_from_slice(&v.to_le_bytes());
-            }
-            buf
-        };
-        {
-            let st = studio.lock();
-            let mut ring = st.replay.lock().unwrap();
-            *ring = ReplayBuffer::new(
-                ReplayConfig::new(CaptureMode::Professional, 15_000, 16 << 20).unwrap(),
-            );
-            ring.push(ReplayPacket {
-                kind: PacketKind::Config,
-                pts_ms: base_pts,
-                bytes: avcc,
-            })
-            .unwrap();
-            for (idx, &offset) in video_offsets.iter().enumerate() {
-                let pts_ms = base_pts + offset;
-                let y = vec![(40 + idx * 25) as u8; w * h];
-                let (frame, _) =
-                    enc.encode_yuv420p(&topo, &y, &uv, &uv, pts_ms * 1000, idx == 0);
-                ring.push(ReplayPacket {
-                    kind: if frame.keyframe {
-                        PacketKind::KeyFrame
-                    } else {
-                        PacketKind::DeltaFrame
-                    },
-                    pts_ms,
-                    bytes: frame.avcc_sample,
-                })
-                .unwrap();
-            }
-            // Track 0 starts +20 ms after first video frame.
-            ring.push(ReplayPacket {
-                kind: PacketKind::Audio,
-                pts_ms: base_pts + 20,
-                bytes: pcm_one_frame.clone(),
-            })
-            .unwrap();
-            ring.push(ReplayPacket {
-                kind: PacketKind::Audio,
-                pts_ms: base_pts + 41,
-                bytes: pcm_one_frame.clone(),
-            })
-            .unwrap();
-            // Track 1 (Microphone) starts +5 ms after first video frame.
-            ring.push(ReplayPacket {
-                kind: PacketKind::AudioAux(1),
-                pts_ms: base_pts + 5,
-                bytes: pcm_one_frame,
-            })
-            .unwrap();
-        }
-
-        let receipt = studio
-            .replay_save(
-                5,
-                None,
-                None,
-                Some("late-session"),
-                None,
-                None,
-                Some("mkv"),
-                Some(out.to_str().unwrap()),
-                None,
-            )
-            .expect("save late-session MKV replay clip");
-        let saved = PathBuf::from(receipt["saved"].as_str().expect("saved path"));
-        let demuxed = crate::media_pipeline::mkv::read_mkv_media(&saved).expect("demux MKV");
-
-        let min_pts = demuxed.blocks.iter().map(|b| b.pts_ms).min().expect("blocks");
-        assert_eq!(min_pts, 0, "rebased MKV must start at epoch origin 0, got {min_pts}");
-        assert_eq!(
-            demuxed.duration_ms, 233,
-            "MKV segment duration must reflect clip span (200 + 33 ms), not session clock"
-        );
-
-        let video_track = demuxed.tracks.iter().find(|t| t.track_type == 1).expect("video");
-        let video_pts: Vec<u64> = demuxed
-            .blocks
-            .iter()
-            .filter(|b| b.track_number == video_track.track_number)
-            .map(|b| b.pts_ms)
-            .collect();
-        assert_eq!(video_pts, vec![0, 33, 100, 133, 200]);
-
-        let audio_tracks: Vec<_> = demuxed.tracks.iter().filter(|t| t.track_type == 2).collect();
-        assert_eq!(audio_tracks.len(), 2, "both audio tracks preserved");
-        let track0_first = demuxed
-            .blocks
-            .iter()
-            .filter(|b| b.track_number == audio_tracks[0].track_number)
-            .map(|b| b.pts_ms)
-            .min()
-            .expect("track 0 blocks");
-        let track1_first = demuxed
-            .blocks
-            .iter()
-            .filter(|b| b.track_number == audio_tracks[1].track_number)
-            .map(|b| b.pts_ms)
-            .min()
-            .expect("track 1 blocks");
-        assert_eq!(track0_first, 20, "track 0 +20 ms A/V offset preserved");
-        assert_eq!(track1_first, 5, "track 1 +5 ms A/V offset preserved");
-
-        let _ = fs::remove_dir_all(&out);
-    }
-
-    #[test]
-    fn replay_save_rebases_mkv_when_audio_leads_video() {
-        use crate::media_pipeline::{
-            aac::{AacEncoder, AacPcmStream},
-            compute::ComputeTopology,
-            h264::RealH264Encoder,
-            types::MemoryPolicy,
-        };
-        let out = replay_test_dir("audio-leads-mkv");
-        let saved = out.join("audio-leads.mkv");
-
-        let (w, h, fps, br) = (64usize, 64usize, 30u32, 500u32);
-        let mut enc = RealH264Encoder::new(w, h, fps, br);
-        let avcc = enc.avcc_record();
-        let topo = ComputeTopology::discover(MemoryPolicy::Standard, false);
-        let uv = vec![128u8; (w / 2) * (h / 2)];
-
-        // Audio starts 15 ms earlier than video at 2 hours into session.
-        let video_base: u64 = 7_200_000;
-        let audio_base: u64 = 7_199_985;
-        let mut video_samples = Vec::new();
-        for i in 0..3u64 {
-            let pts_ms = video_base + i * 33;
-            let y = vec![(60 + i * 20) as u8; w * h];
-            let (frame, _) = enc.encode_yuv420p(&topo, &y, &uv, &uv, pts_ms * 1000, i == 0);
-            video_samples.push(ReplayVideoSample {
-                pts_ms,
-                keyframe: frame.keyframe,
-                bytes: frame.avcc_sample,
-            });
-        }
-        let aac = AacEncoder::new(48_000, 2, 128);
-        let asc = aac.audio_specific_config();
-        let mut aac_stream = AacPcmStream::new(aac);
-        let frames: Vec<(u64, Vec<u8>)> = aac_stream
-            .push(&vec![0i16; 1024 * 2])
-            .into_iter()
-            .map(|f| (f.pts_us, f.data))
-            .collect();
-        let mut audio_tracks = std::collections::BTreeMap::new();
-        audio_tracks.insert(
-            0u32,
-            ReplayAudioTrack {
-                label: "Sound".to_owned(),
-                language: *b"und",
-                sample_rate: 48_000,
-                channels: 2,
-                configuration: asc,
-                first_pts_ms: Some(audio_base),
-                frames,
-            },
-        );
-
-        write_replay_mkv(
-            &saved,
-            w as u32,
-            h as u32,
-            fps,
-            33,
-            &avcc,
-            video_samples,
-            audio_tracks,
-        )
-        .expect("write audio-leading MKV");
-        let demuxed = crate::media_pipeline::mkv::read_mkv_media(&saved).expect("demux MKV");
-
-        let video_track = demuxed.tracks.iter().find(|t| t.track_type == 1).expect("video");
-        let audio_track = demuxed.tracks.iter().find(|t| t.track_type == 2).expect("audio");
-        let first_video = demuxed
-            .blocks
-            .iter()
-            .filter(|b| b.track_number == video_track.track_number)
-            .map(|b| b.pts_ms)
-            .min()
-            .expect("video blocks");
-        let first_audio = demuxed
-            .blocks
-            .iter()
-            .filter(|b| b.track_number == audio_track.track_number)
-            .map(|b| b.pts_ms)
-            .min()
-            .expect("audio blocks");
-        assert_eq!(first_audio, 0, "earliest audio packet starts at 0");
-        assert_eq!(first_video, 15, "video starts at +15 ms preserving audio lead");
-        assert_eq!(
-            demuxed.duration_ms, 114,
-            "MKV duration must be rebased span (15 + 66 + 33 = 114 ms)"
-        );
-
-        let _ = fs::remove_dir_all(&out);
-    }
-
-    #[test]
-    fn write_replay_mkv_uses_sibling_staging_and_refuses_existing_destination() {
-        use crate::media_pipeline::{
-            aac::{AacEncoder, AacPcmStream},
-            compute::ComputeTopology,
-            h264::{BaselineH264Decoder, RealH264Encoder},
-            types::MemoryPolicy,
-        };
-        let out = replay_test_dir("mkv-no-replace-staging");
-        let existing = out.join("existing-clip.mkv");
-        let sentinel = b"EXISTING-MKV-CLIP-MUST-SURVIVE-UNMODIFIED";
-        fs::write(&existing, sentinel).unwrap();
-
-        let (w, h, fps, br) = (64usize, 64usize, 30u32, 500u32);
-        let mut enc = RealH264Encoder::new(w, h, fps, br);
-        let avcc = enc.avcc_record();
-        let topo = ComputeTopology::discover(MemoryPolicy::Standard, false);
-        let uv = vec![128u8; (w / 2) * (h / 2)];
-        let build_samples = |enc: &mut RealH264Encoder| -> (Vec<ReplayVideoSample>, std::collections::BTreeMap<u32, ReplayAudioTrack>) {
-            let mut video = Vec::new();
-            for i in 0..3u64 {
-                let pts_ms = i * 33;
-                let y = vec![(50 + i * 30) as u8; w * h];
-                let (frame, _) = enc.encode_yuv420p(&topo, &y, &uv, &uv, pts_ms * 1000, i == 0);
-                video.push(ReplayVideoSample {
-                    pts_ms,
-                    keyframe: frame.keyframe,
-                    bytes: frame.avcc_sample,
-                });
-            }
-            let aac = AacEncoder::new(48_000, 2, 128);
-            let asc = aac.audio_specific_config();
-            let mut stream = AacPcmStream::new(aac);
-            let mut frames: Vec<(u64, Vec<u8>)> = stream
-                .push(&vec![1000i16; 1024 * 2])
-                .into_iter()
-                .map(|f| (f.pts_us, f.data))
-                .collect();
-            for f in stream.finish() {
-                frames.push((f.pts_us, f.data));
-            }
-            let mut audio = std::collections::BTreeMap::new();
-            audio.insert(
-                0u32,
-                ReplayAudioTrack {
-                    label: "Sound".to_owned(),
-                    language: *b"und",
-                    sample_rate: 48_000,
-                    channels: 2,
-                    configuration: asc,
-                    first_pts_ms: Some(0),
-                    frames,
-                },
-            );
-            (video, audio)
-        };
-
-        let (v1, a1) = build_samples(&mut enc);
-        let err = write_replay_mkv(&existing, w as u32, h as u32, fps, 33, &avcc, v1, a1)
-            .expect_err("write_replay_mkv must refuse to overwrite an existing file");
-        assert!(err.contains("already exists"), "unexpected error: {err}");
-        assert_eq!(
-            fs::read(&existing).unwrap(),
-            sentinel,
-            "existing destination must remain byte-for-byte intact"
-        );
-        let staging_leftovers: Vec<_> = fs::read_dir(&out)
-            .unwrap()
-            .filter_map(|e| e.ok())
-            .filter(|e| e.file_name().to_string_lossy().contains(".staging."))
-            .collect();
-        assert!(staging_leftovers.is_empty(), "no staging files may remain");
-
-        let fresh = out.join("fresh-clip.mkv");
-        let (v2, a2) = build_samples(&mut enc);
-        write_replay_mkv(&fresh, w as u32, h as u32, fps, 33, &avcc, v2, a2)
-            .expect("write_replay_mkv publishes to free destination");
-        let demuxed = crate::media_pipeline::mkv::read_mkv_media(&fresh).expect("demux fresh MKV");
-        let vtrack = demuxed.tracks.iter().find(|t| t.track_type == 1).expect("video");
-        let vblock = demuxed
-            .blocks
-            .iter()
-            .find(|b| b.track_number == vtrack.track_number)
-            .expect("video block");
-        let mut dec = BaselineH264Decoder::from_avcc(&vtrack.codec_private).unwrap();
-        let pic = dec.decode_avcc_sample(&vblock.data).unwrap();
-        assert_eq!((pic.width, pic.height), (64, 64));
-        let staging_leftovers: Vec<_> = fs::read_dir(&out)
-            .unwrap()
-            .filter_map(|e| e.ok())
-            .filter(|e| e.file_name().to_string_lossy().contains(".staging."))
-            .collect();
-        assert!(staging_leftovers.is_empty(), "no staging files may remain after publish");
-        let _ = fs::remove_dir_all(&out);
-    }
-
-    #[test]
-    fn publish_unique_replay_retries_on_atomic_race_and_supports_hard_link_fallback() {
-        use std::io::Write;
-        let out = replay_test_dir("mkv-race-and-fallback");
-        let (mut file, mut staging) =
-            create_replay_staging_file(&out, "Highlight", "mkv").unwrap();
-        let payload = b"REAL-STAGED-MKV-PAYLOAD";
-        file.write_all(payload).unwrap();
-        file.flush().unwrap();
-        file.sync_data().unwrap();
-        drop(file);
-
-        // Simulate a TOCTOU race where another writer creates `Highlight.mkv`
-        // right before the atomic move executes on attempt 0.
-        let racing_sentinel = b"RACED-CLIP-MUST-NOT-BE-REPLACED";
-        let mut raced = false;
-        let published = publish_unique_replay_with(
-            &mut staging,
-            &out,
-            "Highlight",
-            "mkv",
-            |src, dst| {
-                if !raced {
-                    raced = true;
-                    fs::write(dst, racing_sentinel)?;
-                }
-                disc_os_ffi::fs::atomic_move_no_replace(src, dst)
-            },
-            |src, dst| fs::hard_link(src, dst),
-        )
-        .expect("race retries onto a unique non-colliding path");
-        let raced_path = out.join("Highlight.mkv");
-        assert_ne!(published, raced_path);
-        assert_eq!(fs::read(&raced_path).unwrap(), racing_sentinel);
-        assert_eq!(fs::read(&published).unwrap(), payload);
-
-        // Verify Unsupported -> hard_link fallback publishes cleanly and
-        // unlinks the sibling staging file without replacing existing files.
-        let (mut file2, mut staging2) =
-            create_replay_staging_file(&out, "Fallback", "mkv").unwrap();
-        let payload2 = b"HARD-LINK-FALLBACK-PAYLOAD";
-        file2.write_all(payload2).unwrap();
-        file2.flush().unwrap();
-        file2.sync_data().unwrap();
-        drop(file2);
-        let fallback_dst = out.join("Fallback.mkv");
-        publish_replay_staged_with(
-            &mut staging2,
-            &fallback_dst,
-            |_src, _dst| Err(std::io::Error::new(std::io::ErrorKind::Unsupported, "no renameat2")),
-            |src, dst| fs::hard_link(src, dst),
-        )
-        .expect("hard_link fallback publishes cleanly");
-        assert_eq!(fs::read(&fallback_dst).unwrap(), payload2);
-        let leftovers: Vec<_> = fs::read_dir(&out)
-            .unwrap()
-            .filter_map(|e| e.ok())
-            .filter(|e| e.file_name().to_string_lossy().contains(".staging."))
-            .collect();
-        assert!(leftovers.is_empty(), "all staging siblings cleaned up");
-        let _ = fs::remove_dir_all(&out);
-    }
-
-    #[test]
-    fn replay_save_mkv_stages_and_publishes_without_replacing_existing_clip() {
-        let _lock = crate::overrides::test_env_lock();
-        let _data = crate::overrides::TestDataDir::new("replay-save-mkv-no-replace");
-        let out = replay_test_dir("mkv-public-no-replace");
-        let studio = filled_replay_studio();
-
-        // 1. Live ring MKV replay save when `Protected.mkv` already exists.
-        let existing_ring = out.join("Protected.mkv");
-        let sentinel_ring = b"EXISTING-RING-MKV-SENTINEL";
-        fs::write(&existing_ring, sentinel_ring).unwrap();
-        let receipt = studio
-            .replay_save(
-                5,
-                None,
-                None,
-                Some("Protected"),
-                None,
-                None,
-                Some("mkv"),
-                Some(out.to_str().unwrap()),
-                None,
-            )
-            .expect("ring MKV replay save succeeds without replacing existing clip");
-        let saved_ring = PathBuf::from(receipt["saved"].as_str().expect("saved path"));
-        assert_ne!(saved_ring, existing_ring);
-        assert_eq!(fs::read(&existing_ring).unwrap(), sentinel_ring);
-        let demux_ring = crate::media_pipeline::mkv::read_mkv_media(&saved_ring)
-            .expect("demux newly published ring MKV");
-        assert!(demux_ring.tracks.iter().any(|t| t.track_type == 1));
-        assert!(demux_ring.tracks.iter().any(|t| t.track_type == 2));
-
-        // 2. source_wav MKV replay save when `ProtectedWav.mkv` already exists.
-        let wav_path = out.join("source-tone.wav");
-        let mut wav = Vec::new();
-        let sr: u32 = 48_000;
-        let frames: u32 = 4_800;
-        let data_bytes = frames * 4;
-        wav.extend_from_slice(b"RIFF");
-        wav.extend_from_slice(&(36 + data_bytes).to_le_bytes());
-        wav.extend_from_slice(b"WAVEfmt ");
-        wav.extend_from_slice(&16u32.to_le_bytes());
-        wav.extend_from_slice(&1u16.to_le_bytes());
-        wav.extend_from_slice(&2u16.to_le_bytes());
-        wav.extend_from_slice(&sr.to_le_bytes());
-        wav.extend_from_slice(&(sr * 4).to_le_bytes());
-        wav.extend_from_slice(&4u16.to_le_bytes());
-        wav.extend_from_slice(&16u16.to_le_bytes());
-        wav.extend_from_slice(b"data");
-        wav.extend_from_slice(&data_bytes.to_le_bytes());
-        for i in 0..frames {
-            let s = ((2.0 * std::f64::consts::PI * 440.0 * i as f64 / f64::from(sr)).sin()
-                * 10_000.0) as i16;
-            wav.extend_from_slice(&s.to_le_bytes());
-            wav.extend_from_slice(&s.to_le_bytes());
-        }
-        fs::write(&wav_path, wav).unwrap();
-        let existing_wav = out.join("ProtectedWav.mkv");
-        let sentinel_wav = b"EXISTING-WAV-MKV-SENTINEL";
-        fs::write(&existing_wav, sentinel_wav).unwrap();
-        let wav_receipt = studio
-            .replay_save(
-                1,
-                Some(64),
-                Some(64),
-                Some("ProtectedWav"),
-                Some(wav_path.to_str().unwrap()),
-                None,
-                Some("mkv"),
-                Some(out.to_str().unwrap()),
-                None,
-            )
-            .expect("source_wav MKV replay save succeeds without replacing existing clip");
-        let saved_wav = PathBuf::from(wav_receipt["saved"].as_str().expect("saved wav path"));
-        assert_ne!(saved_wav, existing_wav);
-        assert_eq!(fs::read(&existing_wav).unwrap(), sentinel_wav);
-        let demux_wav = crate::media_pipeline::mkv::read_mkv_media(&saved_wav)
-            .expect("demux newly published source_wav MKV");
-        assert!(demux_wav.tracks.iter().any(|t| t.track_type == 1));
-        assert!(demux_wav.tracks.iter().any(|t| t.track_type == 2));
-
-        let leftovers: Vec<_> = fs::read_dir(&out)
-            .unwrap()
-            .filter_map(|e| e.ok())
-            .filter(|e| e.file_name().to_string_lossy().contains(".staging."))
-            .collect();
-        assert!(leftovers.is_empty(), "no staging siblings left behind in {out:?}");
-        let _ = fs::remove_dir_all(&out);
-    }
-
-    #[test]
-    fn replay_save_preserves_av_offsets_in_mp4_and_mov_when_video_leads() {
-        use crate::media_pipeline::{
-            compute::ComputeTopology,
-            h264::RealH264Encoder,
-            mp4::read_tracks,
-            types::MemoryPolicy,
-        };
-        let _lock = crate::overrides::test_env_lock();
-        let _data = crate::overrides::TestDataDir::new("replay-save-av-offsets-mp4-mov");
-        let out = replay_test_dir("av-offsets-mp4-mov");
-        let studio = Studio::default();
-        studio.refresh_settings().unwrap();
-
-        let (w, h, fps, br) = (64usize, 64usize, 30u32, 500u32);
-        let mut enc = RealH264Encoder::new(w, h, fps, br);
-        let avcc = enc.avcc_record();
-        let topo = ComputeTopology::discover(MemoryPolicy::Standard, false);
-
-        let base_pts: u64 = 3_600_000;
-        let video_offsets: [u64; 5] = [0, 33, 100, 133, 200];
-        let uv = vec![128u8; (w / 2) * (h / 2)];
-        let pcm_one_frame = {
-            let mut buf = Vec::with_capacity(1024 * 4);
-            for s in 0..1024 {
-                let v = ((2.0 * std::f64::consts::PI * 440.0 * s as f64 / 48_000.0).sin()
-                    * 12_000.0) as i16;
-                buf.extend_from_slice(&v.to_le_bytes());
-                buf.extend_from_slice(&v.to_le_bytes());
-            }
-            buf
-        };
-        {
-            let st = studio.lock();
-            let mut ring = st.replay.lock().unwrap();
-            *ring = ReplayBuffer::new(
-                ReplayConfig::new(CaptureMode::Professional, 15_000, 16 << 20).unwrap(),
-            );
-            ring.push(ReplayPacket {
-                kind: PacketKind::Config,
-                pts_ms: base_pts,
-                bytes: avcc,
-            })
-            .unwrap();
-            for (idx, &offset) in video_offsets.iter().enumerate() {
-                let pts_ms = base_pts + offset;
-                let y = vec![(40 + idx * 25) as u8; w * h];
-                let (frame, _) =
-                    enc.encode_yuv420p(&topo, &y, &uv, &uv, pts_ms * 1000, idx == 0);
-                ring.push(ReplayPacket {
-                    kind: if frame.keyframe {
-                        PacketKind::KeyFrame
-                    } else {
-                        PacketKind::DeltaFrame
-                    },
-                    pts_ms,
-                    bytes: frame.avcc_sample,
-                })
-                .unwrap();
-            }
-            // Track 0 starts +20 ms after first video frame; Track 1 starts +5 ms after.
-            ring.push(ReplayPacket {
-                kind: PacketKind::Audio,
-                pts_ms: base_pts + 20,
-                bytes: pcm_one_frame.clone(),
-            })
-            .unwrap();
-            ring.push(ReplayPacket {
-                kind: PacketKind::Audio,
-                pts_ms: base_pts + 41,
-                bytes: pcm_one_frame.clone(),
-            })
-            .unwrap();
-            ring.push(ReplayPacket {
-                kind: PacketKind::AudioAux(1),
-                pts_ms: base_pts + 5,
-                bytes: pcm_one_frame,
-            })
-            .unwrap();
-        }
-
-        for container in ["mp4", "mov"] {
-            let receipt = studio
-                .replay_save(
-                    5,
-                    None,
-                    None,
-                    Some(&format!("video-leads-{container}")),
-                    None,
-                    None,
-                    Some(container),
-                    Some(out.to_str().unwrap()),
-                    None,
-                )
-                .unwrap_or_else(|e| panic!("save {container} replay clip: {e}"));
-            let saved = PathBuf::from(receipt["saved"].as_str().expect("saved path"));
-            assert_eq!(receipt["format"], json!(container));
-            if container == "mov" {
-                let raw = fs::read(&saved).expect("read mov");
-                assert!(raw.windows(4).any(|w| w == b"qt  "), "MOV carries qt brand");
-            }
-            let tracks = read_tracks(&saved).expect("read saved MP4/MOV tracks");
-            let video = tracks.iter().find(|t| t.is_video()).expect("video track");
-            let audios: Vec<_> = tracks.iter().filter(|t| t.is_audio()).collect();
-            assert_eq!(audios.len(), 2, "{container}: both audio tracks preserved");
-            assert_eq!(
-                video.start_delay_ms, 0,
-                "{container}: video starts at origin 0"
-            );
-            assert_eq!(
-                video.sample_durations,
-                vec![33, 67, 33, 67, 33],
-                "{container}: irregular capture video durations preserved"
-            );
-            assert_eq!(
-                audios[0].start_delay_ms, 20,
-                "{container}: track 0 +20 ms audio start offset must be preserved via elst"
-            );
-            assert_eq!(
-                audios[1].start_delay_ms, 5,
-                "{container}: track 1 +5 ms audio start offset must be preserved via elst"
-            );
-            for (idx, audio) in audios.iter().enumerate() {
-                assert!(
-                    audio.sample_durations.iter().all(|&d| d == 1024),
-                    "{container}: audio track {idx} stts durations must remain 1024 ticks"
-                );
-            }
-            let decoded = crate::footage::read(&saved)
-                .unwrap_or_else(|e| panic!("{container}: saved file must decode cleanly: {e}"));
-            assert_eq!(decoded.frames.len(), 5, "{container}: all 5 video frames decode");
-        }
-
-        let _ = fs::remove_dir_all(&out);
-    }
-
-    #[test]
-    fn replay_save_preserves_av_offsets_in_mp4_and_mov_when_audio_leads_video() {
-        use crate::media_pipeline::{
-            aac::{AacEncoder, AacPcmStream},
-            compute::ComputeTopology,
-            h264::RealH264Encoder,
-            mp4::read_tracks,
-            types::MemoryPolicy,
-        };
-        let _lock = crate::overrides::test_env_lock();
-        let _data = crate::overrides::TestDataDir::new("replay-save-audio-leads-mp4-mov");
-        let out = replay_test_dir("audio-leads-mp4-mov");
-
-        let (w, h, fps, br) = (64usize, 64usize, 30u32, 500u32);
-        let mut enc = RealH264Encoder::new(w, h, fps, br);
-        let avcc = enc.avcc_record();
-        let topo = ComputeTopology::discover(MemoryPolicy::Standard, false);
-        let uv = vec![128u8; (w / 2) * (h / 2)];
-
-        // 1) Direct write_replay_mp4 with two audio tracks starting BEFORE video:
-        //    Audio 0 at t - 15 ms, Audio 1 at t - 5 ms, Video at t.
-        let video_base: u64 = 7_200_000;
-        let mut video_samples = Vec::new();
-        for i in 0..3u64 {
-            let pts_ms = video_base + i * 33;
-            let y = vec![(60 + i * 20) as u8; w * h];
-            let (frame, _) = enc.encode_yuv420p(&topo, &y, &uv, &uv, pts_ms * 1000, i == 0);
-            video_samples.push(ReplayVideoSample {
-                pts_ms,
-                keyframe: frame.keyframe,
-                bytes: frame.avcc_sample,
-            });
-        }
-        let make_aac_track = |label: &str, first_pts_ms: u64| {
-            let aac = AacEncoder::new(48_000, 2, 128);
-            let asc = aac.audio_specific_config();
-            let mut aac_stream = AacPcmStream::new(aac);
-            let frames: Vec<(u64, Vec<u8>)> = aac_stream
-                .push(&vec![0i16; 1024 * 2])
-                .into_iter()
-                .map(|f| (f.pts_us, f.data))
-                .collect();
-            ReplayAudioTrack {
-                label: label.to_owned(),
-                language: *b"und",
-                sample_rate: 48_000,
-                channels: 2,
-                configuration: asc,
-                first_pts_ms: Some(first_pts_ms),
-                frames,
-            }
-        };
-        let mut audio_tracks = std::collections::BTreeMap::new();
-        audio_tracks.insert(0u32, make_aac_track("Program Mix", video_base - 15));
-        audio_tracks.insert(1u32, make_aac_track("Microphone", video_base - 5));
-
-        for ext in ["mp4", "mov"] {
-            let saved = out.join(format!("audio-leads.{ext}"));
-            write_replay_mp4(
-                &saved,
-                w as u32,
-                h as u32,
-                fps,
-                33,
-                &avcc,
-                &video_samples,
-                &audio_tracks,
-            )
-            .unwrap_or_else(|e| panic!("write audio-leading {ext}: {e}"));
-            if ext == "mov" {
-                let raw = fs::read(&saved).expect("read mov");
-                assert!(raw.windows(4).any(|w| w == b"qt  "), "MOV carries qt brand");
-            }
-            let tracks = read_tracks(&saved).expect("read audio-leading MP4/MOV");
-            let video = tracks.iter().find(|t| t.is_video()).expect("video track");
-            let audios: Vec<_> = tracks.iter().filter(|t| t.is_audio()).collect();
-            assert_eq!(audios.len(), 2, "{ext}: two audio tracks present");
-            assert_eq!(audios[0].start_delay_ms, 0, "{ext}: earliest audio starts at 0");
-            assert_eq!(
-                audios[1].start_delay_ms, 10,
-                "{ext}: second audio starts at +10 ms relative to earliest audio"
-            );
-            assert_eq!(
-                video.start_delay_ms, 15,
-                "{ext}: video delayed by +15 ms to preserve audio lead"
-            );
-            for (idx, audio) in audios.iter().enumerate() {
-                assert!(
-                    audio.sample_durations.iter().all(|&d| d == 1024),
-                    "{ext}: audio track {idx} stts durations must remain 1024 ticks"
-                );
-            }
-            let decoded = crate::footage::read(&saved)
-                .unwrap_or_else(|e| panic!("{ext}: audio-leading file must decode cleanly: {e}"));
-            assert_eq!(decoded.frames.len(), 3, "{ext}: all 3 video frames decode");
-        }
-
-        // 2) End-to-end Studio::replay_save with mixed zero and non-zero track
-        //    offsets (Track 0 aligned with video at 0 ms, Track 1 offset +35 ms).
-        let studio = Studio::default();
-        studio.refresh_settings().unwrap();
-        let pcm_one_frame = {
-            let mut buf = Vec::with_capacity(1024 * 4);
-            for s in 0..1024 {
-                let v = ((2.0 * std::f64::consts::PI * 330.0 * s as f64 / 48_000.0).sin()
-                    * 10_000.0) as i16;
-                buf.extend_from_slice(&v.to_le_bytes());
-                buf.extend_from_slice(&v.to_le_bytes());
-            }
-            buf
-        };
-        {
-            let st = studio.lock();
-            let mut ring = st.replay.lock().unwrap();
-            *ring = ReplayBuffer::new(
-                ReplayConfig::new(CaptureMode::Professional, 15_000, 16 << 20).unwrap(),
-            );
-            ring.push(ReplayPacket {
-                kind: PacketKind::Config,
-                pts_ms: video_base,
-                bytes: avcc,
-            })
-            .unwrap();
-            for sample in &video_samples {
-                ring.push(ReplayPacket {
-                    kind: if sample.keyframe {
-                        PacketKind::KeyFrame
-                    } else {
-                        PacketKind::DeltaFrame
-                    },
-                    pts_ms: sample.pts_ms,
-                    bytes: sample.bytes.clone(),
-                })
-                .unwrap();
-            }
-            ring.push(ReplayPacket {
-                kind: PacketKind::Audio,
-                pts_ms: video_base,
-                bytes: pcm_one_frame.clone(),
-            })
-            .unwrap();
-            ring.push(ReplayPacket {
-                kind: PacketKind::AudioAux(1),
-                pts_ms: video_base + 35,
-                bytes: pcm_one_frame,
-            })
-            .unwrap();
-        }
-        for container in ["mp4", "mov"] {
-            let receipt = studio
-                .replay_save(
-                    5,
-                    None,
-                    None,
-                    Some(&format!("studio-mixed-offsets-{container}")),
-                    None,
-                    None,
-                    Some(container),
-                    Some(out.to_str().unwrap()),
-                    None,
-                )
-                .unwrap_or_else(|e| panic!("studio mixed-offset {container} save: {e}"));
-            let saved = PathBuf::from(receipt["saved"].as_str().expect("saved path"));
-            let tracks = read_tracks(&saved).expect("read studio mixed-offset MP4/MOV");
-            let video = tracks.iter().find(|t| t.is_video()).expect("video");
-            let audios: Vec<_> = tracks.iter().filter(|t| t.is_audio()).collect();
-            assert_eq!(audios.len(), 2, "{container}: both audio tracks preserved");
-            assert_eq!(video.start_delay_ms, 0, "{container}: video at 0 ms");
-            assert_eq!(audios[0].start_delay_ms, 0, "{container}: aligned track 0 at 0 ms");
-            assert_eq!(
-                audios[1].start_delay_ms, 35,
-                "{container}: auxiliary track 1 offset +35 ms preserved"
-            );
-        }
-
-        let _ = fs::remove_dir_all(&out);
-    }
-
-    #[test]
-    fn replay_save_succeeds_with_short_audio_under_one_aac_frame() {
-        use crate::media_pipeline::{
-            compute::ComputeTopology,
-            h264::RealH264Encoder,
-            types::MemoryPolicy,
-        };
-        let _lock = crate::overrides::test_env_lock();
-        let _data = crate::overrides::TestDataDir::new("replay-save-short-audio");
-        let out = replay_test_dir("short-audio");
-        let studio = Studio::default();
-        studio.refresh_settings().unwrap();
-
-        let (w, h, fps, br) = (64usize, 64usize, 30u32, 500u32);
-        let mut enc = RealH264Encoder::new(w, h, fps, br);
-        let avcc = enc.avcc_record();
-        let topo = ComputeTopology::discover(MemoryPolicy::Standard, false);
-        let uv = vec![128u8; (w / 2) * (h / 2)];
-        let base_pts: u64 = 900_000;
-
-        // Track 0: 256 stereo samples (1024 bytes, strictly < 1024-sample AAC frame).
-        let mut short_track0 = Vec::with_capacity(256 * 4);
-        for s in 0..256 {
-            let v = ((2.0 * std::f64::consts::PI * 440.0 * s as f64 / 48_000.0).sin()
-                * 10_000.0) as i16;
-            short_track0.extend_from_slice(&v.to_le_bytes());
-            short_track0.extend_from_slice(&v.to_le_bytes());
-        }
-        // Track 1: 101 stereo samples + 2 trailing odd bytes (tests both <1 AAC frame and byte trim).
-        let mut short_odd_track1 = vec![0u8; 101 * 4 + 2];
-        short_odd_track1[0] = 0x34;
-        short_odd_track1[1] = 0x12;
-        // Track 2: empty audio packet (0 bytes, tests clean silence fallback).
-        let empty_track2: Vec<u8> = Vec::new();
-
-        {
-            let st = studio.lock();
-            let mut ring = st.replay.lock().unwrap();
-            *ring = ReplayBuffer::new(
-                ReplayConfig::new(CaptureMode::Professional, 15_000, 16 << 20).unwrap(),
-            );
-            ring.push(ReplayPacket {
-                kind: PacketKind::Config,
-                pts_ms: base_pts,
-                bytes: avcc,
-            })
-            .unwrap();
-            for i in 0..4u64 {
-                let pts_ms = base_pts + i * 33;
-                let y = vec![(50 + i * 30) as u8; w * h];
-                let (frame, _) = enc.encode_yuv420p(&topo, &y, &uv, &uv, pts_ms * 1000, i == 0);
-                ring.push(ReplayPacket {
-                    kind: if frame.keyframe {
-                        PacketKind::KeyFrame
-                    } else {
-                        PacketKind::DeltaFrame
-                    },
-                    pts_ms,
-                    bytes: frame.avcc_sample,
-                })
-                .unwrap();
-            }
-            ring.push(ReplayPacket {
-                kind: PacketKind::Audio,
-                pts_ms: base_pts + 10,
-                bytes: short_track0,
-            })
-            .unwrap();
-            ring.push(ReplayPacket {
-                kind: PacketKind::AudioAux(1),
-                pts_ms: base_pts + 15,
-                bytes: short_odd_track1,
-            })
-            .unwrap();
-            ring.push(ReplayPacket {
-                kind: PacketKind::AudioAux(2),
-                pts_ms: base_pts + 20,
-                bytes: empty_track2,
-            })
-            .unwrap();
-        }
-
-        for container in ["mkv", "mp4", "mov"] {
-            let receipt = studio
-                .replay_save(
-                    5,
-                    None,
-                    None,
-                    Some(&format!("short-{container}")),
-                    None,
-                    None,
-                    Some(container),
-                    Some(out.to_str().unwrap()),
-                    None,
-                )
-                .unwrap_or_else(|e| panic!("short-audio {container} save must succeed: {e}"));
-            assert_eq!(receipt["format"], json!(container));
-            let saved = PathBuf::from(receipt["saved"].as_str().expect("saved path"));
-            assert!(saved.is_file(), "{container} output exists");
-            if container == "mkv" {
-                let demuxed =
-                    crate::media_pipeline::mkv::read_mkv_media(&saved).expect("demux short MKV");
-                assert_eq!(
-                    demuxed.blocks.iter().map(|b| b.pts_ms).min(),
-                    Some(0),
-                    "short-audio MKV starts at 0"
-                );
-                let audio_tracks: Vec<_> =
-                    demuxed.tracks.iter().filter(|t| t.track_type == 2).collect();
-                assert_eq!(audio_tracks.len(), 3, "all 3 short/empty audio tracks emitted");
-                for at in &audio_tracks {
-                    let count = demuxed
-                        .blocks
-                        .iter()
-                        .filter(|b| b.track_number == at.track_number)
-                        .count();
-                    assert!(count >= 1, "audio track {} has at least one AAC frame", at.track_number);
-                }
-            } else {
-                let tracks =
-                    crate::media_pipeline::mp4::read_tracks(&saved).expect("demux short MP4/MOV");
-                assert_eq!(tracks.iter().filter(|t| t.is_video()).count(), 1);
-                assert_eq!(tracks.iter().filter(|t| t.is_audio()).count(), 3);
-            }
-        }
-
-        let _ = fs::remove_dir_all(&out);
-    }
-
-    #[test]
-    fn sync_replay_budget_preserves_pending_config_across_budget_changes() {
-        let _lock = crate::overrides::test_env_lock();
-        let _data = crate::overrides::TestDataDir::new("sync-replay-budget-pending-cfg");
-        let studio = Studio::default();
-        studio.refresh_settings().unwrap();
-        let avcc = vec![0x01, 0x42, 0x00, 0x1E, 0xFF, 0xE1, 0x00, 0x04, 0x67, 0x42, 0x00, 0x1E];
-        {
-            let mut st = studio.lock();
-            {
-                let mut ring = st.replay.lock().unwrap();
-                ring.push(ReplayPacket {
-                    kind: PacketKind::Config,
-                    pts_ms: 42,
-                    bytes: avcc.clone(),
-                })
-                .unwrap();
-                assert!(ring.inspect().pending_configuration);
-            }
-            // Trigger sync_replay_budget across resource mode transitions
-            // (Standard -> YOLO -> Standard).
-            st.replay_resource_mode = Some(crate::memory_budget::ResourceMode::Yolo);
-            st.sync_replay_budget();
-            {
-                let ring = st.replay.lock().unwrap();
-                assert_eq!(ring.config().budget_bytes(), crate::memory_budget::UNBOUNDED_CEILING);
-                assert!(
-                    ring.inspect().pending_configuration,
-                    "sync_replay_budget to YOLO must preserve pending_config"
-                );
-            }
-            st.replay_resource_mode = Some(crate::memory_budget::ResourceMode::Standard);
-            st.sync_replay_budget();
-            {
-                let mut ring = st.replay.lock().unwrap();
-                assert!(
-                    ring.inspect().pending_configuration,
-                    "sync_replay_budget back to Standard must preserve pending_config"
-                );
-                // The next KeyFrame pairs with the preserved pending Config.
-                ring.push(ReplayPacket {
-                    kind: PacketKind::KeyFrame,
-                    pts_ms: 100,
-                    bytes: vec![0, 0, 0, 2, 0x65, 0x88],
-                })
-                .unwrap();
-                let clip = ring.snapshot(100, 5_000).unwrap();
-                assert_eq!(clip.packets.len(), 2);
-                assert_eq!(clip.packets[0].kind, PacketKind::Config);
-                assert_eq!(clip.packets[0].bytes, avcc);
-                assert_eq!(clip.packets[1].kind, PacketKind::KeyFrame);
-            }
-        }
-    }
-
-    #[test]
-    fn replay_save_supports_more_than_six_audio_tracks_on_real_media() {
-        use crate::media_pipeline::{compute::ComputeTopology, h264::RealH264Encoder};
-
-        let _lock = crate::overrides::test_env_lock();
-        let _data = crate::overrides::TestDataDir::new("replay-save-multitrack-unbounded");
-        let out = replay_test_dir("multitrack-8");
-        let studio = Studio::default();
-        studio.refresh_settings().unwrap();
-
-        let (w, h) = (64usize, 64usize);
-        let mut enc = RealH264Encoder::new(w, h, 30, 800);
-        let avcc = enc.avcc_record();
-        let topo = ComputeTopology::discover(
-            crate::media_pipeline::types::MemoryPolicy::Standard,
-            false,
-        );
-        let uv = vec![128u8; (w / 2) * (h / 2)];
-        let tone_pcm = |hz: f64| -> Vec<u8> {
-            let mut out = Vec::with_capacity(2048 * 4);
-            for i in 0..2048usize {
-                let s = ((i as f64 / 48_000.0) * hz * std::f64::consts::TAU).sin();
-                let sample = (s * 12_000.0) as i16;
-                out.extend_from_slice(&sample.to_le_bytes());
-                out.extend_from_slice(&sample.to_le_bytes());
-            }
-            out
-        };
-
-        {
-            let st = studio.lock();
-            let mut ring = st.replay.lock().unwrap();
-            *ring = ReplayBuffer::new(
-                ReplayConfig::new(CaptureMode::Professional, 15_000, 16 << 20).unwrap(),
-            );
-            ring.push(ReplayPacket {
-                kind: PacketKind::Config,
-                pts_ms: 0,
-                bytes: avcc,
-            })
-            .unwrap();
-            for i in 0..4u64 {
-                let pts_ms = i * 33;
-                let y = vec![(60 + i * 35) as u8; w * h];
-                let (frame, _) = enc.encode_yuv420p(&topo, &y, &uv, &uv, pts_ms * 1000, i == 0);
-                ring.push(ReplayPacket {
-                    kind: if frame.keyframe {
-                        PacketKind::KeyFrame
-                    } else {
-                        PacketKind::DeltaFrame
-                    },
-                    pts_ms,
-                    bytes: frame.avcc_sample,
-                })
-                .unwrap();
-            }
-            // Push 8 distinct audio tracks (tracks 0..=7, exceeding the old cap of 6).
-            for track_idx in 0..8u32 {
-                let kind = PacketKind::audio_for_track(track_idx).unwrap();
-                ring.push(ReplayPacket {
-                    kind,
-                    pts_ms: 0,
-                    bytes: tone_pcm(220.0 + f64::from(track_idx) * 110.0),
-                })
-                .unwrap();
-            }
-        }
-
-        for container in ["mp4", "mov", "mkv"] {
-            let receipt = studio
-                .replay_save(
-                    5,
-                    None,
-                    None,
-                    Some(&format!("eight-tracks-{container}")),
-                    None,
-                    None,
-                    Some(container),
-                    Some(out.to_str().unwrap()),
-                    None,
-                )
-                .unwrap_or_else(|e| panic!("8-track {container} replay_save failed: {e}"));
-            assert_eq!(receipt["audio_track_count"], json!(8));
-            assert!(receipt["snapshot_copy_bytes"].as_u64().unwrap_or(0) > 0);
-            let saved = PathBuf::from(receipt["saved"].as_str().unwrap());
-            assert!(saved.is_file());
-            if container == "mkv" {
-                let demuxed = crate::media_pipeline::mkv::read_mkv_media(&saved).unwrap();
-                let audio_count = demuxed.tracks.iter().filter(|t| t.track_type == 2).count();
-                assert_eq!(audio_count, 8, "MKV carries all 8 audio tracks");
-            } else {
-                let tracks = crate::media_pipeline::mp4::read_tracks(&saved).unwrap();
-                let audio_count = tracks.iter().filter(|t| t.is_audio()).count();
-                assert_eq!(audio_count, 8, "{container} carries all 8 audio tracks");
-            }
-        }
-
-        let _ = fs::remove_dir_all(&out);
-    }
-
-    #[test]
-    fn replay_save_accounts_snapshot_copy_bytes_and_honors_yolo_uncapped() {
-        let _lock = crate::overrides::test_env_lock();
-        let _budget_guard = crate::memory_budget::SharedBudgetTestGuard::lock();
-        let _data = crate::overrides::TestDataDir::new("replay-save-copy-accounting");
-        let out = replay_test_dir("copy-accounting");
-        let studio = filled_replay_studio();
-
-        let (ring_resident, copy_bytes) = {
-            let st = studio.lock();
-            let ring = st.replay.lock().unwrap();
-            let end_ms = ring.newest_pts_ms();
-            (
-                ring.resident_bytes(),
-                ring.snapshot_copy_bytes(end_ms, 5_000).unwrap(),
-            )
-        };
-        assert!(ring_resident > 0 && copy_bytes > 0);
-
-        // Set a memory ceiling that holds the ring itself, but NOT ring + snapshot copy.
-        let tight_ceiling = ring_resident + (copy_bytes / 2).max(1);
-        crate::engine_cli::settings_command(&[
-            "--settings-set".to_owned(),
-            "memory_budget.mode=standard".to_owned(),
-        ])
-        .unwrap();
-        crate::engine_cli::settings_command(&[
-            "--settings-set".to_owned(),
-            format!("memory_budget.ceiling_bytes={tight_ceiling}"),
-        ])
-        .unwrap();
-        studio.refresh_settings().unwrap();
-
-        let blocked = studio
-            .replay_save(
-                5,
-                None,
-                None,
-                Some("blocked-copy"),
-                None,
-                Some("standard"),
-                Some("mp4"),
-                Some(out.to_str().unwrap()),
-                None,
-            )
-            .expect_err("snapshot copy exceeding bounded ceiling must be refused");
-        assert!(
-            blocked.contains("snapshot copy") && blocked.contains("allowed"),
-            "unexpected budget refusal: {blocked}"
-        );
-
-        // YOLO mode lifts the software ceiling and saves cleanly on real media.
-        let yolo = studio
-            .replay_save(
-                5,
-                None,
-                None,
-                Some("yolo-copy"),
-                None,
-                Some("yolo"),
-                Some("mp4"),
-                Some(out.to_str().unwrap()),
-                None,
-            )
-            .expect("YOLO mode lifts snapshot copy ceiling");
-        assert_eq!(yolo["snapshot_copy_bytes"], json!(copy_bytes));
-        assert!(PathBuf::from(yolo["saved"].as_str().unwrap()).is_file());
-
-        // Restore default automatic ceiling for subsequent in-process tests.
-        let _ = crate::engine_cli::settings_command(&[
-            "--settings-set".to_owned(),
-            "memory_budget.ceiling_bytes=0".to_owned(),
-        ]);
-        let _ = crate::engine_cli::sync_memory_budget_settings();
-        let _ = fs::remove_dir_all(&out);
-    }
-
-    #[test]
-    fn replay_save_honors_configured_output_container_setting() {
-        let _lock = crate::overrides::test_env_lock();
-        let _data = crate::overrides::TestDataDir::new("replay-save-configured-container");
-        let out = replay_test_dir("configured-container");
-        crate::engine_cli::settings_command(&[
-            "--settings-set".to_owned(),
-            "output.container=mkv".to_owned(),
-        ])
-        .expect("set output.container=mkv");
-        let studio = filled_replay_studio();
-        let receipt = studio
-            .replay_save(
-                5,
-                None,
-                None,
-                Some("configured-mkv"),
-                None,
-                None,
-                None,
-                Some(out.to_str().unwrap()),
-                None,
-            )
-            .expect("save replay using configured container");
-        assert_eq!(receipt["format"], json!("mkv"));
-        let saved = PathBuf::from(receipt["saved"].as_str().expect("saved path"));
-        assert_eq!(saved.extension().and_then(|s| s.to_str()), Some("mkv"));
-        let raw = fs::read(&saved).expect("read configured MKV");
-        assert_eq!(&raw[..4], &[0x1A, 0x45, 0xDF, 0xA3]);
-        let _ = fs::remove_dir_all(&out);
-    }
-
-    struct PairedPeerApp {
-        root: PathBuf,
-        devices: V,
-    }
-
-    impl net::App for PairedPeerApp {
-        fn name(&self) -> &str {
-            "paired-worker"
-        }
-        fn root(&self) -> PathBuf {
-            self.root.clone()
-        }
-        fn queue(&self) -> V {
-            json!([])
-        }
-        fn tools(&self) -> Vec<V> {
-            vec![net::tool(
-                "request_upscale",
-                "Process an upload on the paired worker.",
-                "upload_id height:n",
-            )]
-        }
-        fn dispatch(&self, method: &str, _args: &V) -> R<V> {
-            match method {
-                "list_upscalers" => Ok(json!({
-                    "devices": self.devices,
-                    "local": ["standard", "adaptive"],
-                })),
-                _ => Err("Unsupported test method".into()),
-            }
-        }
-        fn output(&self, id: &str) -> R<PathBuf> {
-            net::input(&self.root, id)
-        }
-    }
-
-    #[test]
-    fn radio_catalog_rpc_import_failure_isolation_and_recording() {
-        let _guard = crate::overrides::test_env_lock();
-        let data = crate::overrides::TestDataDir::new("radio-rpc");
-        let desktop = Arc::new(Desktop::default());
-        let mut config = Config::load();
-        config.mcp = true;
-        *desktop.cfg.lock().unwrap() = Some(config);
-        let key = net::random();
-        let server = net::listen(desktop, &key, 0, None, false).unwrap();
-        let peer = data.path.join("local.peer");
-        fs::write(&peer, format!("127.0.0.1:{}\n{key}", server.port())).unwrap();
-        let client = net::Client::load(&peer).unwrap();
-        let tools = client.rpc("tools/list", json!({})).unwrap();
-        assert!(tools["tools"].as_array().unwrap().iter().any(|t| t["name"] == "radio_catalog"));
-        let call = |input| client.call("radio_catalog", input);
-        let list = data.path.join("station.m3u");
-        fs::write(&list, "#EXTM3U\n#EXTINF:-1,Workshop\nclip.wav\n").unwrap();
-        let bytes = b"RIFF&\0\0\0WAVEfmt \x10\0\0\0\x01\0\x01\0\x40\x1f\0\0\x80\x3e\0\0\x02\0\x10\0data\x02\0\0\0\0\0";
-        fs::write(data.path.join("clip.wav"), bytes).unwrap();
-        let entries = call(json!({"action":"import","source":list})).unwrap();
-        let id = &entries["entries"][0]["id"];
-        assert!(call(json!({"action":"resolve","id":9999})).is_err());
-        assert_eq!(call(json!({"action":"search","query":"workshop"})).unwrap()["total"], 1);
-        let inline_rss = call(json!({
-            "action": "import",
-            "text": "<rss version=\"2.0\"><channel><title>RPC Cast</title><item><guid>rpc-ep-1</guid><title>Studio Dispatch</title><pubDate>2026-08-22</pubDate><enclosure url=\"http://127.0.0.1:18130/rpc-ep1.mp3\" type=\"audio/mpeg\"/></item></channel></rss>"
-        })).unwrap();
-        assert_eq!(inline_rss["format"], "rss");
-        let rpc_feed_id = inline_rss["entries"][0]["id"].as_u64().unwrap();
-        let scoped = call(json!({
-            "action": "search",
-            "kind": "episode",
-            "id": rpc_feed_id,
-            "query": "2026-08-22 rpc-ep1.mp3"
-        })).unwrap();
-        assert_eq!(scoped["total"], 1);
-        assert_eq!(scoped["total_matches"], 1);
-        assert_eq!(scoped["entries"].as_array().unwrap().len(), 1);
-        assert_eq!(scoped["results"].as_array().unwrap().len(), 1);
-        assert_eq!(scoped["results"][0]["url"], "http://127.0.0.1:18130/rpc-ep1.mp3");
-        let result = call(json!({"action":"record","id":id,"duration":30})).unwrap();
-        assert_eq!(result["job"]["state"], "completed");
-        let output_path = Path::new(result["job"]["output"]["path"].as_str().unwrap());
-        assert_eq!(fs::read(output_path).unwrap(), bytes);
-        assert!(client.rpc("tools/list", json!({})).is_ok());
-    }
-
-    #[test]
-    fn radio_catalog_rpc_honors_configured_timeout_and_parses_itunes_rss() {
-        use std::io::{Read, Write};
-        use std::net::TcpListener;
-        use std::time::{Duration, Instant};
-
-        let _guard = crate::overrides::test_env_lock();
-        let data = crate::overrides::TestDataDir::new("radio-rpc-timeout");
-        let desktop = Arc::new(Desktop::default());
-        let mut config = Config::load();
-        config.mcp = true;
-        *desktop.cfg.lock().unwrap() = Some(config);
-        let key = net::random();
-        let server = net::listen(desktop, &key, 0, None, false).unwrap();
-        let peer = data.path.join("local.peer");
-        fs::write(&peer, format!("127.0.0.1:{}\n{key}", server.port())).unwrap();
-        let client = net::Client::load(&peer).unwrap();
-
-        // Confirm tool metadata exposes timeout_ms and avoids third-party streaming brand labels.
-        let tools = client.rpc("tools/list", json!({})).unwrap();
-        let radio_tool = tools["tools"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|t| t["name"] == "radio_catalog")
-            .expect("radio_catalog tool registered");
-        let desc = radio_tool["description"].as_str().unwrap().to_ascii_lowercase();
-        assert!(!desc.contains("icecast"), "tool description must stay brand-neutral: {desc}");
-        assert!(!desc.contains("shoutcast"), "tool description must stay brand-neutral: {desc}");
-        assert!(
-            radio_tool["inputSchema"]["properties"].get("timeout_ms").is_some(),
-            "radio_catalog RPC schema must expose timeout_ms"
-        );
-
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let url = format!("http://{}/rpc-slow.rss", listener.local_addr().unwrap());
-        let feed_body = concat!(
-            r#"<rss version="2.0" xmlns:itunes="http://www.itunes.com/dtds/podcast-1.0.dtd">"#,
-            r#"<channel><title>RPC Podcast</title>"#,
-            r#"<item><guid>rpc-it-1</guid><title>Signal Lab</title>"#,
-            r#"<itunes:duration>12:34</itunes:duration>"#,
-            r#"<enclosure url="http://127.0.0.1:18141/signal-lab.mp3" type="audio/mpeg"/></item>"#,
-            r#"</channel></rss>"#
-        );
-        let http = std::thread::spawn(move || {
-            let mut workers = Vec::new();
-            for _ in 0..3 {
-                let Ok((mut socket, _)) = listener.accept() else {
-                    break;
-                };
-                workers.push(std::thread::spawn(move || {
-                    let _ = socket.set_read_timeout(Some(Duration::from_secs(2)));
-                    let mut req = [0u8; 1024];
-                    let _ = socket.read(&mut req);
-                    std::thread::sleep(Duration::from_millis(1500));
-                    let resp = format!(
-                        "HTTP/1.1 200 OK\r\nContent-Type: application/rss+xml\r\nContent-Length: {}\r\n\r\n{}",
-                        feed_body.len(),
-                        feed_body
-                    );
-                    let _ = socket.write_all(resp.as_bytes());
-                }));
-            }
-            for w in workers {
-                let _ = w.join();
-            }
-        });
-
-        // 1. Short RPC timeout_ms times out promptly instead of waiting 15 s.
-        let start = Instant::now();
-        let err = client.call(
-            "radio_catalog",
-            json!({"action": "import", "source": url, "timeout_ms": 200}),
-        );
-        assert!(err.is_err(), "expected 200 ms RPC request to time out");
-        assert!(
-            start.elapsed() < Duration::from_secs(5),
-            "expected RPC timeout_ms=200 to fail promptly, took {:?}",
-            start.elapsed()
-        );
-
-        // 2. Longer RPC timeout_ms succeeds and parses standard itunes:duration.
-        let ok = client
-            .call(
-                "radio_catalog",
-                json!({"action": "import", "source": url, "timeout_ms": 5000}),
-            )
-            .unwrap();
-        assert_eq!(ok["format"], "rss");
-        assert_eq!(ok["entries"][1]["title"], "Signal Lab");
-        assert_eq!(ok["entries"][1]["duration"], "12:34");
-
-        // 3. RPC respects radio.transport_timeout_ms from settings when timeout_ms is omitted.
-        client
-            .call(
-                "settings_set",
-                json!({"key": "radio.transport_timeout_ms", "value": 200}),
-            )
-            .unwrap();
-        let start = Instant::now();
-        let err_from_settings = client.call(
-            "radio_catalog",
-            json!({"action": "resolve", "source": url}),
-        );
-        assert!(err_from_settings.is_err(), "expected settings timeout to apply on RPC");
-        assert!(
-            start.elapsed() < Duration::from_secs(5),
-            "expected settings 200 ms timeout on RPC, took {:?}",
-            start.elapsed()
-        );
-
-        // Connection remains healthy after scoped failures.
-        assert!(client.rpc("tools/list", json!({})).is_ok());
-        http.join().unwrap();
-    }
-
-    #[test]
-    fn guided_rpc_failure_then_archive_on_the_same_connection() {
-        let _guard = crate::overrides::test_env_lock();
-        let data = crate::overrides::TestDataDir::new("guided-rpc");
-        let desktop = Arc::new(Desktop::default());
-        let cfg = Config { mcp: true, ..Config::load() };
-        fs::write(data.path.join("settings"), cfg.data()).unwrap();
-        *desktop.cfg.lock().unwrap() = Some(cfg);
-        let key = net::random();
-        let server = net::listen(desktop.clone(), &key, 0, None, false).unwrap();
-        let peer = data.path.join("local.peer");
-        fs::write(&peer, format!("127.0.0.1:{}\n{key}", server.port())).unwrap();
-        let client = net::Client::load(&peer).unwrap();
-        let call = |name: &str, arguments: V| client.rpc(
-            "tools/call", json!({"name":name,"arguments":arguments})).unwrap();
-        let missing = call("guided_start",json!({"workflow":"digitize","source":data.path.join("missing.dv")}));
-        assert_eq!(missing["isError"],true,"{missing}");
-        let state = call("studio_status",json!({}));
-        assert_eq!(state["structuredContent"]["capture"]["running"],false,"{state}");
-        let toggle = call("settings_set",json!({"key":"capture.auto_upscale","value":"false"}));
-        assert_eq!(toggle["isError"],false,"{toggle}");
-        let source = crate::guided::tests::tape(&data.path);
-        let result = call("guided_start",json!({"workflow":"digitize","source":source,"directory":data.path}));
-        assert_eq!(result["isError"],false,"{result}");
-        let saved = &result["structuredContent"];
-        assert_eq!(saved["frames"],3);
-        assert_eq!(saved["sound_cleaned"],true);
-        assert_eq!(saved["time_base_corrected"],true);
-        let movie = crate::footage::read(Path::new(saved["output"].as_str().unwrap())).unwrap();
-        assert_eq!(movie.frames.len(),3);
-        assert!(!movie.audio.is_empty());
-
-        // A file can disappear or fail to decode after asynchronous start.
-        // A subsequent start must release that worker without a server restart.
-        let bad = data.path.join("damaged.mp4");
-        fs::write(&bad, b"damaged movie").unwrap();
-        let launched = call("guided_start", json!({
-            "workflow":"record", "source":bad, "directory":data.path
-        }));
-        assert_eq!(launched["isError"], false, "{launched}");
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
-        loop {
-            let status = call("studio_status", json!({}));
-            let capture = &status["structuredContent"]["capture"];
-            if capture["state"] == "finished" {
-                assert_eq!(capture["running"], false);
-                break;
-            }
-            assert!(std::time::Instant::now() < deadline, "{capture}");
-            std::thread::sleep(std::time::Duration::from_millis(50));
-        }
-        let source = crate::guided::tests::playback(&data.path, true);
-        let live = call("guided_start", json!({
-            "workflow":"record", "source":source, "directory":data.path
-        }));
-        assert_eq!(live["structuredContent"]["state"], "starting", "{live}");
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
-        loop {
-            let status = call("studio_status", json!({}));
-            let capture = &status["structuredContent"]["capture"];
-            if capture["frames"].as_u64().unwrap_or(0) >= 3 {
-                break;
-            }
-            assert!(capture["running"] == true && std::time::Instant::now() < deadline, "{capture}");
-            std::thread::sleep(std::time::Duration::from_millis(50));
-        }
-        let stopped = call("capture_stop", json!({}));
-        assert_eq!(stopped["isError"],false,"{stopped}");
-        let output = Path::new(stopped["structuredContent"]["output"].as_str().unwrap());
-        let probe = crate::mp4_mux::probe_mp4(output).unwrap();
-        assert!(probe.tracks.iter().any(|t| t.handler == *b"vide" && (t.width,t.height)==(160,96)));
-        let status = call("studio_status", json!({}));
-        assert_eq!(status["structuredContent"]["capture"]["running"],false);
-    }
-
-    #[test]
-    fn mcp_settings_set_syncs_enc_device_cfg_job_lock_and_paired_peer() {
-        let _env_lock = crate::overrides::test_env_lock();
-        let data = crate::overrides::TestDataDir::new("mcp-enc-device");
-        let movies = data.path.join("movies");
-        fs::create_dir_all(&movies).unwrap();
-        let settings_path = data.path.join("settings");
-        fs::write(
-            &settings_path,
-            format!(
-                "{}\n1080\nfalse\nfalse\ntrue\nfalse\n\n\nfalse\ntrue\nfalse\nfalse\ncpu\nfalse\n\n",
-                movies.display()
-            ),
-        )
-        .unwrap();
-
-        let desktop = Arc::new(Desktop::default());
-        let initial_cfg = Config::load();
-        assert_eq!(initial_cfg.device, "cpu");
-        *desktop.cfg.lock().unwrap() = Some(initial_cfg);
-
-        let key = net::random();
-        let server = net::listen(desktop.clone(), &key, 0, None, false).unwrap();
-        let client_peer = data.path.join("self.peer");
-        fs::write(&client_peer, format!("127.0.0.1:{}\n{key}", server.port())).unwrap();
-        let client = net::Client::load(&client_peer).unwrap();
-
-        let read_line_13 = || -> String {
-            fs::read_to_string(&settings_path)
-                .unwrap()
-                .lines()
-                .nth(12)
-                .unwrap()
-                .trim()
-                .to_owned()
-        };
-        let read_studio_device = || -> Option<String> {
-            let text = fs::read_to_string(data.path.join("studio.json")).ok()?;
-            let doc: V = serde_json::from_str(&text).ok()?;
-            doc.pointer("/overrides/enc.device")
-                .and_then(V::as_str)
-                .map(str::to_owned)
-        };
-
-        // 1. tools/call settings_set updates studio.json, settings line 13, self.cfg, and self.changed.
-        let set_auto = client
-            .rpc(
-                "tools/call",
-                json!({"name": "settings_set", "arguments": {"key": "enc.device", "value": "auto"}}),
-            )
-            .unwrap();
-        assert_eq!(set_auto["isError"], false, "{set_auto}");
-        assert_eq!(set_auto["structuredContent"]["value"], "auto");
-        assert_eq!(read_studio_device().as_deref(), Some("auto"));
-        assert_eq!(read_line_13(), "auto");
-        assert_eq!(desktop.cfg.lock().unwrap().as_ref().unwrap().device, "auto");
-        assert_eq!(
-            desktop.changed.lock().unwrap().take().unwrap().device,
-            "auto"
-        );
-
-        let get_auto = client
-            .rpc(
-                "tools/call",
-                json!({"name": "settings_get", "arguments": {"key": "enc.device"}}),
-            )
-            .unwrap();
-        assert_eq!(get_auto["isError"], false, "{get_auto}");
-        assert_eq!(get_auto["structuredContent"]["value"], "auto");
-
-        // 2. Active jobs lock enc.device changes on tools/call settings_set.
-        *desktop.jobs.lock().unwrap() = vec![Job {
-            phase: "Converting".into(),
-            ..Default::default()
-        }];
-        let locked = client
-            .rpc(
-                "tools/call",
-                json!({"name": "settings_set", "arguments": {"key": "enc.device", "value": "cpu"}}),
-            )
-            .unwrap();
-        assert_eq!(locked["isError"], true, "{locked}");
-        assert!(
-            locked["content"][0]["text"]
-                .as_str()
-                .unwrap_or_default()
-                .contains("Settings unlock when all jobs finish or stop."),
-            "{locked}"
-        );
-        assert_eq!(read_studio_device().as_deref(), Some("auto"));
-        assert_eq!(read_line_13(), "auto");
-        assert_eq!(desktop.cfg.lock().unwrap().as_ref().unwrap().device, "auto");
-        assert!(desktop.changed.lock().unwrap().is_none());
-        desktop.jobs.lock().unwrap().clear();
-
-        // 3. Paired peer device discovery allows available peer devices and rejects offline/unknown ones.
-        let peer_root = data.path.join("peer");
-        fs::create_dir_all(&peer_root).unwrap();
-        let peer_key = net::random();
-        let peer_app = Arc::new(PairedPeerApp {
-            root: peer_root,
-            devices: json!([
-                {"id": "cpu", "name": "CPU", "backend": "cpu", "available": true},
-                {"id": "npu:peer-htp", "name": "Peer NPU", "backend": "npu", "available": true},
-                {"id": "npu:peer-offline", "name": "Offline Peer NPU", "backend": "npu", "available": false}
-            ]),
-        });
-        let peer_server = net::listen(peer_app, &peer_key, 0, None, false).unwrap();
-        fs::write(
-            data.path.join("worker.peer"),
-            format!("127.0.0.1:{}\n{peer_key}", peer_server.port()),
-        )
-        .unwrap();
-
-        let set_peer = client
-            .rpc(
-                "tools/call",
-                json!({"name": "settings_set", "arguments": {"key": "enc.device", "value": "npu:peer-htp"}}),
-            )
-            .unwrap();
-        assert_eq!(set_peer["isError"], false, "{set_peer}");
-        assert_eq!(set_peer["structuredContent"]["value"], "npu:peer-htp");
-        assert_eq!(read_studio_device().as_deref(), Some("npu:peer-htp"));
-        assert_eq!(read_line_13(), "npu:peer-htp");
-        assert_eq!(
-            desktop.cfg.lock().unwrap().as_ref().unwrap().device,
-            "npu:peer-htp"
-        );
-        assert_eq!(
-            desktop.changed.lock().unwrap().take().unwrap().device,
-            "npu:peer-htp"
-        );
-
-        let get_peer = client
-            .rpc(
-                "tools/call",
-                json!({"name": "settings_get", "arguments": {"key": "enc.device"}}),
-            )
-            .unwrap();
-        assert_eq!(get_peer["isError"], false, "{get_peer}");
-        assert_eq!(get_peer["structuredContent"]["value"], "npu:peer-htp");
-
-        for bad in ["npu:peer-offline", "npu:absent", "gpu", "npu", "bogus"] {
-            let rejected = client
-                .rpc(
-                    "tools/call",
-                    json!({"name": "settings_set", "arguments": {"key": "enc.device", "value": bad}}),
-                )
-                .unwrap();
-            assert_eq!(rejected["isError"], true, "bad={bad}: {rejected}");
-            assert_eq!(read_studio_device().as_deref(), Some("npu:peer-htp"));
-            assert_eq!(read_line_13(), "npu:peer-htp");
-            assert_eq!(
-                desktop.cfg.lock().unwrap().as_ref().unwrap().device,
-                "npu:peer-htp"
-            );
-            assert!(desktop.changed.lock().unwrap().is_none());
-        }
-
-        // 4. Reverse sync: set_configuration updates settings line 13 + self.cfg,
-        //    and tools/call settings_get immediately returns the updated device.
-        let cfg_cpu = client
-            .rpc(
-                "tools/call",
-                json!({"name": "set_configuration", "arguments": {"device": "cpu"}}),
-            )
-            .unwrap();
-        assert_eq!(cfg_cpu["isError"], false, "{cfg_cpu}");
-        assert_eq!(desktop.cfg.lock().unwrap().as_ref().unwrap().device, "cpu");
-        let get_cpu = client
-            .rpc(
-                "tools/call",
-                json!({"name": "settings_get", "arguments": {"key": "enc.device"}}),
-            )
-            .unwrap();
-        assert_eq!(get_cpu["isError"], false, "{get_cpu}");
-        assert_eq!(get_cpu["structuredContent"]["value"], "cpu");
-
-        drop(peer_server);
-        drop(server);
-    }
-
-    #[test]
-    fn chapter_sidecar_results_reach_recording_and_stream_stop_events() {
-        let _env_lock = crate::overrides::test_env_lock();
-        let _data = crate::overrides::TestDataDir::new("chapter-stop");
-        for (name, stream, obstruct) in [
-            ("recording", false, true),
-            ("stream", true, true),
-            ("published", true, false),
-        ] {
-            let studio = Studio::default();
-            studio.refresh_settings().unwrap();
-            studio.scene_new(name, Some(160), Some(90)).unwrap();
-            studio.capture_start(Some(name), Some(name)).unwrap();
-            let scenes = studio.lock().scene_set().unwrap().clone();
-            let control = studio.lock().control.clone();
-            // Cue the saved scene without rewriting it while the worker starts up.
-            control.lock().unwrap().publish_scenes(&scenes, None);
-            let start = std::time::Instant::now();
-            while control.lock().unwrap().chapter_markers.is_empty() {
-                if start.elapsed() > std::time::Duration::from_secs(30) {
-                    panic!("No scene marker was recorded: {:?}", studio.capture_stop());
-                }
-                std::thread::sleep(std::time::Duration::from_millis(10));
-            }
-            let output = crate::live_chapter_markers::current().unwrap()
-                .lock().unwrap().output().unwrap().to_owned();
-            let sidecar = output.with_extension("chapters.json");
-            if obstruct {
-                // A directory at the exact target fails writes even with elevated permissions.
-                fs::create_dir(&sidecar).unwrap();
-            }
-            let (receipt, kind) = if stream {
-                // Both slots hold a real Studio capture. Exercise the stream stop
-                // path without requiring a network destination.
-                {
-                    let mut st = studio.lock();
-                    st.stream = st.capture.take();
-                }
-                (studio.stream_stop().unwrap(), "stream_stopped")
-            } else {
-                (studio.capture_stop().unwrap(), "capture_stopped")
-            };
-            assert_eq!(receipt["stopped"], true);
-            assert_eq!(receipt["output"], output.display().to_string());
-            assert!(fs::metadata(&output).unwrap().len() > 0);
-            let events = studio.events();
-            let event = events["events"].as_array().unwrap().iter()
-                .find(|event| event["kind"] == kind).unwrap();
-            let detail = event["detail"].as_str().unwrap();
-            if obstruct {
-                let warning = receipt["warnings"][0].as_str().unwrap();
-                assert!(warning.contains("chapter sidecar") && warning.contains("was not written"));
-                assert!(detail.contains(warning));
-                assert!(receipt.get("chapters_sidecar").is_none());
-            } else {
-                assert!(sidecar.is_file());
-                assert_eq!(receipt["chapters_sidecar"], sidecar.display().to_string());
-                assert!(detail.contains(&format!("chapters={}", sidecar.display())));
-                assert!(receipt.get("warnings").is_none());
-            }
-        }
-    }
-
-    #[test]
-    fn capture_pause_toggle_logs_paused_and_resumed_event_kinds_and_fires_playbooks() {
-        let _env_lock = crate::overrides::test_env_lock();
-        let data = crate::overrides::TestDataDir::new("pause-toggle-events");
-        let pb_dir = data.path.join("capture-playbooks");
-        fs::create_dir_all(&pb_dir).unwrap();
-        let pause_playbook = "\
-# Pause Toggle Automation
-
-```trigger
-name: on-pause
-when: event.kind == \"capture_paused\"
-```
-
-```action
-audio_mute track=1 mute=true
-```
-";
-        let resume_playbook = "\
-# Resume Toggle Automation
-
-```trigger
-name: on-resume
-when: event.kind == \"capture_resumed\"
-```
-
-```action
-audio_mute track=1 mute=false
-```
-";
-        fs::write(pb_dir.join("on_pause.md"), pause_playbook).unwrap();
-        fs::write(pb_dir.join("on_resume.md"), resume_playbook).unwrap();
-
-        let studio = Studio::default();
-        studio.refresh_settings().unwrap();
-        studio.scene_new("toggle-scene", Some(160), Some(90)).unwrap();
-        studio.scene_switch("toggle-scene").unwrap();
-        studio
-            .source_switch("color", Some("c1"), Some("backdrop"), Some("toggle-scene"))
-            .unwrap();
-        studio.capture_start(Some("toggle-test"), Some("toggle-scene")).unwrap();
-
-        let stroke = crate::hotkey_macros::KeyStroke::parse("Ctrl+Alt+Shift+P").unwrap();
-        let key_event = crate::hotkey_macros::KeyEvent {
-            pressed: true,
-            stroke,
-        };
-
-        // First toggle pauses the recording and must emit `capture_paused`, firing on_pause playbook.
-        let before_pause_seq = studio.lock().events.back().map(|e| e.seq).unwrap_or(0);
-        let first = studio
-            .dispatch_key_event(&key_event, &json!({"focused": true}))
-            .unwrap();
-        assert_eq!(first["matched"], json!(true), "{first}");
-        assert_eq!(first["builtin_action"], json!("toggle_record_pause"), "{first}");
-        assert_eq!(first["results"][0]["state"], json!("paused"), "{first}");
-
-        let pause_events: Vec<(String, String)> = studio
-            .lock()
-            .events
-            .iter()
-            .filter(|e| e.seq > before_pause_seq)
-            .map(|e| (e.kind.clone(), e.detail.clone()))
-            .collect();
-        assert!(
-            pause_events
-                .iter()
-                .any(|(kind, detail)| kind == "capture_paused"
-                    && detail.contains("action=toggle")
-                    && detail.contains("state=paused")),
-            "expected capture_paused event on toggle-to-pause, got: {pause_events:?}"
-        );
-        assert!(
-            !pause_events
-                .iter()
-                .any(|(kind, _)| kind == "capture_pause_status"),
-            "toggle-to-pause must not log capture_pause_status: {pause_events:?}"
-        );
-        assert!(
-            pause_events
-                .iter()
-                .any(|(kind, detail)| kind == "playbook_auto_ran"
-                    && detail.contains("name=on_pause")
-                    && detail.contains("event=capture_paused")),
-            "expected on_pause playbook to fire on toggle-to-pause, got: {pause_events:?}"
-        );
-        assert!(
-            studio.lock().audio.get(&1).is_some_and(|t| t.muted),
-            "on_pause playbook should have muted track 1"
-        );
-
-        // Second toggle resumes the recording and must emit `capture_resumed`, firing on_resume playbook.
-        let before_resume_seq = studio.lock().events.back().map(|e| e.seq).unwrap_or(0);
-        let second = studio
-            .dispatch_key_event(&key_event, &json!({"focused": true}))
-            .unwrap();
-        assert_eq!(second["matched"], json!(true), "{second}");
-        assert_eq!(second["builtin_action"], json!("toggle_record_pause"), "{second}");
-        assert_eq!(second["results"][0]["state"], json!("recording"), "{second}");
-
-        let resume_events: Vec<(String, String)> = studio
-            .lock()
-            .events
-            .iter()
-            .filter(|e| e.seq > before_resume_seq)
-            .map(|e| (e.kind.clone(), e.detail.clone()))
-            .collect();
-        assert!(
-            resume_events
-                .iter()
-                .any(|(kind, detail)| kind == "capture_resumed"
-                    && detail.contains("action=toggle")
-                    && detail.contains("state=recording")),
-            "expected capture_resumed event on toggle-to-resume, got: {resume_events:?}"
-        );
-        assert!(
-            !resume_events
-                .iter()
-                .any(|(kind, _)| kind == "capture_pause_status"),
-            "toggle-to-resume must not log capture_pause_status: {resume_events:?}"
-        );
-        assert!(
-            resume_events
-                .iter()
-                .any(|(kind, detail)| kind == "playbook_auto_ran"
-                    && detail.contains("name=on_resume")
-                    && detail.contains("event=capture_resumed")),
-            "expected on_resume playbook to fire on toggle-to-resume, got: {resume_events:?}"
-        );
-        assert!(
-            studio.lock().audio.get(&1).is_some_and(|t| !t.muted),
-            "on_resume playbook should have unmuted track 1"
-        );
-
-        // Read-only Status still logs `capture_pause_status`.
-        let before_status_seq = studio.lock().events.back().map(|e| e.seq).unwrap_or(0);
-        let status_receipt = studio
-            .capture_pause_control(crate::recording_pause::PauseAction::Status)
-            .unwrap();
-        assert_eq!(status_receipt["state"], json!("recording"));
-        let status_events: Vec<String> = studio
-            .lock()
-            .events
-            .iter()
-            .filter(|e| e.seq > before_status_seq)
-            .map(|e| e.kind.clone())
-            .collect();
-        assert!(
-            status_events.iter().any(|k| k == "capture_pause_status"),
-            "status action should still log capture_pause_status: {status_events:?}"
-        );
-
-        let _ = studio.capture_stop();
-    }
-
-    #[test]
-    fn builtin_chapter_marker_hotkey_attributes_hotkey_source() {
-        let _lock = crate::overrides::test_env_lock();
-        let data = crate::overrides::TestDataDir::new("builtin-chapter-hotkey-source");
-        crate::engine_cli::settings_command(&[
-            "--settings-set".to_owned(),
-            "recording.chapter_marker_hotkey=Ctrl+Alt+M".to_owned(),
-        ])
-        .unwrap();
-        let studio = Studio::default();
-        studio.refresh_settings().unwrap();
-        let dummy_rec = data.path.join("builtin-hk.mp4");
-        let session = crate::live_chapter_markers::LiveMarkerSession::start(
-            dummy_rec,
-            crate::live_chapter_markers::LiveSettings::default(),
-        )
-        .unwrap();
-        let journal_path = session.lock().unwrap().journal().unwrap().path().to_path_buf();
-        crate::live_chapter_markers::register(session);
-
-        let stroke = crate::hotkey_macros::KeyStroke::parse("Ctrl+Alt+M").unwrap();
-        let key_event = crate::hotkey_macros::KeyEvent {
-            pressed: true,
-            stroke,
-        };
-        let res = studio
-            .dispatch_key_event(&key_event, &json!({"focused": true}))
-            .unwrap();
-        crate::live_chapter_markers::clear();
-
-        assert_eq!(res["matched"], json!(true), "{res}");
-        assert_eq!(res["builtin_action"], json!("add_chapter_marker"), "{res}");
-        assert_eq!(
-            res["results"][0]["marker"]["source"],
-            json!("hotkey"),
-            "builtin chapter marker hotkey must attribute source=hotkey: {res}"
-        );
-        let journal_text = fs::read_to_string(&journal_path).unwrap();
-        assert!(
-            journal_text.contains("\"source\":\"hotkey\""),
-            "journal must record source=hotkey: {journal_text}"
-        );
-    }
-
-    #[test]
-    fn unreadable_scene_file_mid_capture_preserves_all_discrete_audio_topology() {
-        let _env_lock = crate::overrides::test_env_lock();
-        let data = crate::overrides::TestDataDir::new("mid-capture-scene-corrupt");
-        for setting in [
-            "nle.interchange_format=fcpxml",
-            "nle.audio_track_layout=all_discrete",
-            "studio.audio_tracks=0",
-            "output.container=mkv",
-        ] {
-            crate::engine_cli::settings_command(&[
-                "--settings-set".to_owned(),
-                setting.to_owned(),
-            ])
-            .unwrap();
-        }
-        let studio = Studio::default();
-        studio.refresh_settings().unwrap();
-        studio.scene_new("Topology", Some(160), Some(90)).unwrap();
-        studio
-            .source_switch("color", Some("backdrop_color"), Some("Backdrop"), Some("Topology"))
-            .unwrap();
-        let base_mp4 = data.path.join("audio_feed_base.mp4");
-        let soundtrack = crate::audio_mastering::Soundtrack::new(
-            48_000,
-            2,
-            vec![0.125_f32; 4_800 * 2],
-        );
-        write_wave_movie(
-            &base_mp4,
-            &soundtrack,
-            Some((32, 32)),
-            128,
-            &crate::memory_budget::shared_policy(),
-        )
-        .unwrap();
-        let decoded_clip = crate::footage::read(&base_mp4).expect("base mp4 decodes");
-        assert!(!decoded_clip.frames.is_empty(), "base mp4 must have video frames");
-        for idx in 1..=4u32 {
-            let clip = data.path.join(format!("audio_feed_{idx}.mp4"));
-            fs::copy(&base_mp4, &clip).unwrap();
-            studio
-                .source_switch(
-                    "media",
-                    Some(&clip.to_string_lossy()),
-                    Some(&format!("AudioFeed{idx}")),
-                    Some("Topology"),
-                )
-                .unwrap();
-        }
-        assert_eq!(studio.lock().source_count(), 4);
-
-        studio
-            .capture_start(Some("mid-corrupt"), Some("Topology"))
-            .unwrap();
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
-        while studio
-            .lock()
-            .capture
-            .as_ref()
-            .is_some_and(|c| c.handle.frames() < 2)
-        {
-            if std::time::Instant::now() >= deadline {
-                panic!(
-                    "timed out waiting for active capture frames: {:?}",
-                    studio.capture_stop()
-                );
-            }
-            std::thread::sleep(std::time::Duration::from_millis(15));
-        }
-
-        // Corrupt `capture-scenes` while capture is active and force a reload.
-        fs::write(data.path.join("capture-scenes"), "{ unreadable scene json").unwrap();
-        studio.refresh_settings().unwrap();
-        assert!(
-            studio.lock().scenes.is_err(),
-            "corrupted scene file must surface as scoped scene error"
-        );
-        assert_eq!(
-            studio.lock().source_count(),
-            0,
-            "broken scene result itself reports zero sources"
-        );
-
-        let receipt = studio.capture_stop().unwrap();
-        let interchange = receipt["interchange_files"]
-            .as_array()
-            .expect("fcpxml deliverable must be generated on stop");
-        let fcpxml_path = interchange
-            .iter()
-            .filter_map(V::as_str)
-            .find(|p| p.ends_with(".fcpxml"))
-            .expect("fcpxml path in interchange_files");
-        let xml = fs::read_to_string(fcpxml_path).unwrap();
-        // 1 master + 4 active scene audio sources = 5 discrete tracks (A1..A5).
-        for track in ["A1", "A2", "A3", "A4", "A5"] {
-            assert!(
-                xml.contains(&format!("name=\"{track}\"")) || xml.contains(track),
-                "mid-capture corrupted scene must preserve {track} in all_discrete deliverable: {xml}"
-            );
-        }
-    }
-
-    #[test]
-    fn mcp_accelerator_decode_decodes_real_media_writes_clean_ppm_and_isolates_scoped_errors() {
-        use crate::media_pipeline::{
-            compute::ComputeTopology,
-            h264::{H264EncoderConfig, RealH264Encoder},
-            mp4::Mp4Writer,
-            types::{MediaTags, MemoryPolicy},
-        };
-
-        let _env_lock = crate::overrides::test_env_lock();
-        let data = crate::overrides::TestDataDir::new("mcp-accel-decode");
-
-        // Build a real 6-frame H.264 MP4 on disk.
-        let (w, h) = (64usize, 48usize);
-        let mp4_path = data.path.join("real_h264_sample.mp4");
-        let topo = ComputeTopology::discover(MemoryPolicy::Standard, false);
-        let mut cfg = H264EncoderConfig::new(w, h, 30, 600);
-        cfg.keyframe_interval = 3;
-        let mut enc = RealH264Encoder::with_config(cfg);
-        let mut writer =
-            Mp4Writer::create(&mp4_path, w as u32, h as u32, 30, &MediaTags::default(), &[])
-                .unwrap();
-        writer.set_video_config(enc.avcc_record());
-        for f in 0..6u64 {
-            let mut y = vec![0u8; w * h];
-            for r in 0..h {
-                for c in 0..w {
-                    y[r * w + c] = (((c * 3 + r * 5 + (f as usize) * 23) % 200) + 24) as u8;
-                }
-            }
-            let u = vec![((100 + f * 7) % 220) as u8; (w / 2) * (h / 2)];
-            let v = vec![((140 + f * 5) % 220) as u8; (w / 2) * (h / 2)];
-            let (sample, _) = enc.encode_yuv420p(&topo, &y, &u, &v, f * 33_333, f % 3 == 0);
-            writer
-                .write_video_sample(&sample.avcc_sample, sample.keyframe)
-                .unwrap();
-        }
-        writer.finish().unwrap();
-
-        let desktop = Arc::new(Desktop::default());
-        *desktop.cfg.lock().unwrap() = Some(Config {
-            mcp: true,
-            device: "auto".into(),
-            ..Config::load()
-        });
-        let key = net::random();
-        let server = net::listen(desktop.clone(), &key, 0, None, false).unwrap();
-        let peer_file = data.path.join("mcp-decode.peer");
-        fs::write(&peer_file, format!("127.0.0.1:{}\n{key}", server.port())).unwrap();
-        let client = net::Client::load(&peer_file).unwrap();
-
-        // 1. tools/list advertises accelerator.decode with strict schema.
-        let listed = client.rpc("tools/list", json!({})).unwrap();
-        let decode_tool = listed["tools"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|t| t["name"] == "accelerator.decode")
-            .expect("accelerator.decode must be advertised in MCP tools/list");
-        assert_eq!(decode_tool["inputSchema"]["additionalProperties"], false);
-        assert_eq!(decode_tool["inputSchema"]["properties"]["max_frames"]["minimum"], 1);
-
-        // 2. tools/call accelerator.decode decodes real H.264 MP4 under CPU and auto policies.
-        let out_dir = data.path.join("decoded_ppm");
-        let cpu_reply = client
-            .rpc(
-                "tools/call",
-                json!({
-                    "name": "accelerator.decode",
-                    "arguments": {
-                        "input": mp4_path.display().to_string(),
-                        "out": out_dir.display().to_string(),
-                        "accelerator": "cpu"
-                    }
-                }),
-            )
-            .unwrap();
-        assert_eq!(cpu_reply["isError"], false, "{cpu_reply}");
-        let cpu_res = &cpu_reply["structuredContent"];
-        assert_eq!(cpu_res["codec"], "h264");
-        assert_eq!(cpu_res["fourcc"], "avc1");
-        assert_eq!(cpu_res["width"], w as u64);
-        assert_eq!(cpu_res["height"], h as u64);
-        assert_eq!(cpu_res["bit_depth"], 8);
-        assert_eq!(cpu_res["frames_decoded"], 6);
-        assert_eq!(cpu_res["actual_decoder"], "software");
-        assert_eq!(cpu_res["frames"].as_array().unwrap().len(), 6);
-        assert_eq!(cpu_res["written_frames"].as_array().unwrap().len(), 6);
-        let first_ppm = fs::read(out_dir.join("frame_000000.ppm")).unwrap();
-        let expected_hdr = format!("P6\n{w} {h}\n255\n");
-        assert!(
-            first_ppm.starts_with(expected_hdr.as_bytes()),
-            "PPM output must start with clean P6 header with zero comments/watermarks"
-        );
-        assert_eq!(first_ppm.len(), expected_hdr.len() + w * h * 3);
-
-        // 3. Direct JSON-RPC accelerator.decode with auto policy + slicing (start_frame & max_frames).
-        let auto_res = client
-            .rpc(
-                "accelerator.decode",
-                json!({
-                    "input": mp4_path.display().to_string(),
-                    "accelerator": "auto",
-                    "start_frame": 3,
-                    "max_frames": 2
-                }),
-            )
-            .unwrap();
-        assert_eq!(auto_res["codec"], "h264");
-        assert_eq!(auto_res["width"], w as u64);
-        assert_eq!(auto_res["height"], h as u64);
-        assert_eq!(auto_res["frames_decoded"], 2);
-        assert_eq!(auto_res["start_frame"], 3);
-        assert!(
-            matches!(auto_res["actual_decoder"].as_str(), Some("hardware" | "software")),
-            "actual_decoder must truthfully report hardware or software: {auto_res}"
-        );
-
-        // 4. accelerator.probe reflects measured decode execution telemetry.
-        let probe = client.rpc("accelerator.probe", json!({})).unwrap();
-        let measured = &probe["video_decode"]["measured_execution"];
-        let total_sessions = measured["sessions_hardware"].as_u64().unwrap_or(0)
-            + measured["sessions_software"].as_u64().unwrap_or(0);
-        assert!(total_sessions >= 2, "probe must report measured decode sessions: {measured}");
-        assert_eq!(measured["last"]["codec"], "h264");
-
-        // 5. Scoped failures remain local and never break backend readiness or subsequent decodes.
-        let missing = client
-            .rpc(
-                "tools/call",
-                json!({
-                    "name": "accelerator.decode",
-                    "arguments": { "input": data.path.join("does_not_exist.mp4").display().to_string() }
-                }),
-            )
-            .unwrap();
-        assert_eq!(missing["isError"], true, "{missing}");
-
-        let bad_accel = client
-            .rpc(
-                "tools/call",
-                json!({
-                    "name": "accelerator.decode",
-                    "arguments": {
-                        "input": mp4_path.display().to_string(),
-                        "accelerator": "bogus_device"
-                    }
-                }),
-            )
-            .unwrap();
-        assert_eq!(bad_accel["isError"], true, "{bad_accel}");
-
-        let corrupt_path = data.path.join("corrupt.mp4");
-        fs::write(&corrupt_path, b"not a valid mp4 container").unwrap();
-        let corrupt = client
-            .rpc(
-                "tools/call",
-                json!({
-                    "name": "accelerator.decode",
-                    "arguments": { "input": corrupt_path.display().to_string() }
-                }),
-            )
-            .unwrap();
-        assert_eq!(corrupt["isError"], true, "{corrupt}");
-
-        // Follow-up probe and valid decode succeed cleanly after scoped failures.
-        let after_probe = client.rpc("accelerator.probe", json!({})).unwrap();
-        assert!(after_probe["requested"].is_string(), "{after_probe}");
-        let single_ppm = data.path.join("single.ppm");
-        let after_decode = client
-            .rpc(
-                "tools/call",
-                json!({
-                    "name": "accelerator.decode",
-                    "arguments": {
-                        "input": mp4_path.display().to_string(),
-                        "out": single_ppm.display().to_string(),
-                        "max_frames": 1,
-                        "accelerator": "cpu"
-                    }
-                }),
-            )
-            .unwrap();
-        assert_eq!(after_decode["isError"], false, "{after_decode}");
-        assert_eq!(after_decode["structuredContent"]["frames_decoded"], 1);
-        assert!(single_ppm.is_file());
-
-        drop(server);
-    }
-
-    #[test]
-    fn mcp_ad_skip_debounce_settings_status_and_capture_start_validation() {
-        let _guard = crate::overrides::test_env_lock();
-        crate::overrides::clear_cli_overrides();
-        let data = crate::overrides::TestDataDir::new("mcp-ad-skip-debounce");
-        let desktop = Arc::new(Desktop::default());
-        let cfg = Config { mcp: true, ..Config::load() };
-        fs::write(data.path.join("settings"), cfg.data()).unwrap();
-        *desktop.cfg.lock().unwrap() = Some(cfg);
-        let key = net::random();
-        let server = net::listen(desktop.clone(), &key, 0, None, false).unwrap();
-        let peer = data.path.join("local.peer");
-        fs::write(&peer, format!("127.0.0.1:{}\n{key}", server.port())).unwrap();
-        let client = net::Client::load(&peer).unwrap();
-
-        // 1. tools/list exposes ad_skip_enter_frames and ad_skip_resume_frames on capture_start.
-        let list = client.rpc("tools/list", json!({})).expect("tools/list");
-        let tools = list["tools"].as_array().expect("tools array");
-        let cap_start_tool = tools
-            .iter()
-            .find(|t| t["name"] == "capture_start")
-            .expect("capture_start tool");
-        let props = &cap_start_tool["inputSchema"]["properties"];
-        assert!(props.get("ad_skip_enter_frames").is_some());
-        assert!(props.get("ad_skip_resume_frames").is_some());
-
-        let call = |name: &str, args: V| -> V {
-            client
-                .rpc("tools/call", json!({"name": name, "arguments": args}))
-                .unwrap_or_else(|e| panic!("rpc {name} failed: {e}"))
-        };
-
-        // 2. Default settings_get and studio_status report 6 and 4.
-        let enter_def = call("settings_get", json!({"key": "capture.ad_skip_enter_frames"}));
-        let resume_def = call("settings_get", json!({"key": "capture.ad_skip_resume_frames"}));
-        assert_eq!(enter_def["structuredContent"]["value"], 6);
-        assert_eq!(resume_def["structuredContent"]["value"], 4);
-
-        let st0 = call("studio_status", json!({}));
-        assert_eq!(st0["structuredContent"]["capture_settings"]["ad_skip_enter_frames"], 6);
-        assert_eq!(st0["structuredContent"]["capture_settings"]["ad_skip_resume_frames"], 4);
-
-        // 3. settings_set accepts custom and uncapped counts and updates live control + studio_status.
-        let set_enter = call(
-            "settings_set",
-            json!({"key": "capture.ad_skip_enter_frames", "value": 25_000}),
-        );
-        assert_eq!(set_enter["isError"], false);
-        assert_eq!(set_enter["structuredContent"]["value"], 25_000);
-        let set_resume = call(
-            "settings_set",
-            json!({"key": "capture.ad_skip_resume_frames", "value": 12_000}),
-        );
-        assert_eq!(set_resume["isError"], false);
-        assert_eq!(set_resume["structuredContent"]["value"], 12_000);
-
-        let st1 = call("studio_status", json!({}));
-        assert_eq!(st1["structuredContent"]["capture_settings"]["ad_skip_enter_frames"], 25_000);
-        assert_eq!(st1["structuredContent"]["capture_settings"]["ad_skip_resume_frames"], 12_000);
-        {
-            let st_lock = desktop.studio.lock();
-            let ctrl = st_lock.control.lock().unwrap();
-            assert_eq!(
-                ctrl.ad_skip_debounce,
-                Some(crate::screen_capture::studio::recorder::AdSkipDebounceConfig::new(
-                    25_000, 12_000
-                ))
-            );
-        }
-
-        // 4. Scoped failure on invalid counts (0 or negative) does not break studio_status or prior values.
-        let bad_set = call(
-            "settings_set",
-            json!({"key": "capture.ad_skip_enter_frames", "value": 0}),
-        );
-        assert_eq!(bad_set["isError"], true);
-        let bad_cap = call(
-            "capture_start",
-            json!({"name": "bad-debounce", "ad_skip_enter_frames": 0}),
-        );
-        assert_eq!(bad_cap["isError"], true);
-        let st2 = call("studio_status", json!({}));
-        assert_eq!(st2["structuredContent"]["capture_settings"]["ad_skip_enter_frames"], 25_000);
-        assert_eq!(st2["structuredContent"]["capture_settings"]["ad_skip_resume_frames"], 12_000);
-    }
-
-    #[test]
-    fn mcp_ad_skip_live_settings_update_preserves_cli_override_precedence() {
-        let _guard = crate::overrides::test_env_lock();
-        crate::overrides::clear_cli_overrides();
-        std::env::remove_var("DISC_CAPTURE_AD_SKIP_ENTER_FRAMES");
-        std::env::remove_var("DISC_CAPTURE_AD_SKIP_RESUME_FRAMES");
-        let data = crate::overrides::TestDataDir::new("mcp-ad-skip-cli-precedence");
-        let desktop = Arc::new(Desktop::default());
-        let cfg = Config { mcp: true, ..Config::load() };
-        fs::write(data.path.join("settings"), cfg.data()).unwrap();
-        *desktop.cfg.lock().unwrap() = Some(cfg);
-        let key = net::random();
-        let server = net::listen(desktop.clone(), &key, 0, None, false).unwrap();
-        let peer = data.path.join("local.peer");
-        fs::write(&peer, format!("127.0.0.1:{}\n{key}", server.port())).unwrap();
-        let client = net::Client::load(&peer).unwrap();
-
-        let call = |name: &str, args: V| -> V {
-            client
-                .rpc("tools/call", json!({"name": name, "arguments": args}))
-                .unwrap_or_else(|e| panic!("rpc {name} failed: {e}"))
-        };
-
-        // Start with CLI override active for enter_frames (25,000) while resume_frames is unset on CLI.
-        crate::overrides::set_cli_override(
-            "capture_ad_skip_enter_frames",
-            "--capture-ad-skip-enter-frames",
-            "25000",
-        );
-
-        let st0 = call("studio_status", json!({}));
-        assert_eq!(st0["structuredContent"]["capture_settings"]["ad_skip_enter_frames"], 25_000);
-        assert_eq!(st0["structuredContent"]["capture_settings"]["ad_skip_resume_frames"], 4);
-
-        // Live RPC settings_set to non-default values (11 and 7) must NOT clobber the CLI enter override,
-        // while still applying the non-CLI-overridden resume setting (7).
-        let set_enter = call(
-            "settings_set",
-            json!({"key": "capture.ad_skip_enter_frames", "value": 11}),
-        );
-        assert_eq!(set_enter["isError"], false);
-        let set_resume = call(
-            "settings_set",
-            json!({"key": "capture.ad_skip_resume_frames", "value": 7}),
-        );
-        assert_eq!(set_resume["isError"], false);
-
-        let st1 = call("studio_status", json!({}));
-        assert_eq!(st1["structuredContent"]["capture_settings"]["ad_skip_enter_frames"], 25_000);
-        assert_eq!(st1["structuredContent"]["capture_settings"]["ad_skip_resume_frames"], 7);
-        {
-            let st_lock = desktop.studio.lock();
-            let ctrl = st_lock.control.lock().unwrap();
-            assert_eq!(
-                ctrl.ad_skip_debounce,
-                Some(crate::screen_capture::studio::recorder::AdSkipDebounceConfig::new(
-                    25_000, 7
-                ))
-            );
-        }
-
-        // Now add CLI override for resume_frames (15,000) and trigger a live GUI/registry update
-        // with non-default values (9 and 5); both CLI overrides must win.
-        crate::overrides::set_cli_override(
-            "capture_ad_skip_resume_frames",
-            "--capture-ad-skip-resume-frames",
-            "15000",
-        );
-        let mut reg = crate::engine_cli::runtime_settings().unwrap();
-        reg.set_user(
-            "capture.ad_skip_enter_frames",
-            crate::settings_registry::SettingValue::Int(9),
-        )
-        .unwrap();
-        reg.set_user(
-            "capture.ad_skip_resume_frames",
-            crate::settings_registry::SettingValue::Int(5),
-        )
-        .unwrap();
-        desktop.studio.update_live_ad_skip_debounce(&reg);
-
-        let st2 = call("studio_status", json!({}));
-        assert_eq!(st2["structuredContent"]["capture_settings"]["ad_skip_enter_frames"], 25_000);
-        assert_eq!(st2["structuredContent"]["capture_settings"]["ad_skip_resume_frames"], 15_000);
-        {
-            let st_lock = desktop.studio.lock();
-            let ctrl = st_lock.control.lock().unwrap();
-            assert_eq!(
-                ctrl.ad_skip_debounce,
-                Some(crate::screen_capture::studio::recorder::AdSkipDebounceConfig::new(
-                    25_000, 15_000
-                ))
-            );
-        }
-
-        crate::overrides::clear_cli_overrides();
-    }
-
-    #[test]
-    fn mcp_ad_skip_classifier_thresholds_propagate_to_live_control_and_capture_start() {
-        let _lock = crate::overrides::test_env_lock();
-        crate::overrides::clear_cli_overrides();
-        let data = crate::overrides::TestDataDir::new("mcp-ad-skip-thresholds");
-        let desktop = Arc::new(Desktop::default());
-        let cfg = Config { mcp: true, ..Config::load() };
-        fs::write(data.path.join("settings"), cfg.data()).unwrap();
-        *desktop.cfg.lock().unwrap() = Some(cfg);
-        let key = net::random();
-        let server = net::listen(desktop.clone(), &key, 0, None, false).unwrap();
-        let peer = data.path.join("local.peer");
-        fs::write(&peer, format!("127.0.0.1:{}\n{key}", server.port())).unwrap();
-        let client = net::Client::load(&peer).unwrap();
-        let call = |name: &str, args: V| -> V {
-            client
-                .rpc("tools/call", json!({"name": name, "arguments": args}))
-                .unwrap_or_else(|e| panic!("rpc {name} failed: {e}"))
-        };
-
-        // 1. studio_status exposes live classifier thresholds and offline cue thresholds.
-        let st0 = call("studio_status", json!({}));
-        let cs0 = &st0["structuredContent"]["capture_settings"];
-        assert_eq!(cs0["ad_skip_thresholds"]["ad_skip_chroma_min"], 125);
-        assert_eq!(cs0["ad_skip_thresholds"]["ad_skip_audio_loud_dbfs_tenths"], -100);
-        assert_eq!(cs0["ad_skip_thresholds"]["ad_skip_dark_scene_luma_max"], 72);
-        assert_eq!(cs0["ad_skip_offline_thresholds"]["score"], 65);
-
-        // 2. Updating capture.ad_skip_* and ad_breaks.* via settings_set immediately updates
-        //    studio_status and live capture control.
-        let r1 = call(
-            "settings_set",
-            json!({"key": "capture.ad_skip_chroma_min", "value": 95}),
-        );
-        assert_ne!(r1["isError"], json!(true), "{r1}");
-        let r2 = call(
-            "settings_set",
-            json!({"key": "capture.ad_skip_audio_loud_dbfs_tenths", "value": -140}),
-        );
-        assert_ne!(r2["isError"], json!(true), "{r2}");
-        let r3 = call(
-            "settings_set",
-            json!({"key": "ad_breaks.level_db", "value": 8}),
-        );
-        assert_ne!(r3["isError"], json!(true), "{r3}");
-
-        let st1 = call("studio_status", json!({}));
-        assert_eq!(st1["structuredContent"]["capture_settings"]["ad_skip_thresholds"]["ad_skip_chroma_min"], 95);
-        assert_eq!(st1["structuredContent"]["capture_settings"]["ad_skip_thresholds"]["ad_skip_audio_loud_dbfs_tenths"], -140);
-        assert_eq!(st1["structuredContent"]["capture_settings"]["ad_skip_offline_thresholds"]["level_db"], 8);
-        {
-            let st_lock = desktop.studio.lock();
-            let ctrl = st_lock.control.lock().unwrap();
-            let analysis = ctrl.ad_skip_analysis.expect("live control holds updated analysis config");
-            assert_eq!(analysis.ad_chroma_min, 95);
-            assert_eq!(analysis.audio_loud_dbfs_tenths, -140);
-            let offline = ctrl.ad_skip_offline_thresholds.as_ref().expect("live control holds offline thresholds");
-            assert_eq!(offline.level_db, 8);
-        }
-
-        // 3. Invalid ad_skip_thresholds on capture_start are rejected locally without disrupting status.
-        let bad = call(
-            "capture_start",
-            json!({"name": "bad-thresh", "ad_skip_thresholds": {"ad_skip_chroma_min": 999}}),
-        );
-        assert_eq!(bad["isError"], json!(true), "out-of-range capture_start threshold must fail locally: {bad}");
-        let st2 = call("studio_status", json!({}));
-        assert_eq!(st2["structuredContent"]["capture_settings"]["ad_skip_thresholds"]["ad_skip_chroma_min"], 95);
-
-        crate::overrides::clear_cli_overrides();
-    }
-
-    #[test]
-    fn capture_start_and_studio_status_stay_consistent_across_placeholder_real_and_failed_media() {
-        let _env_lock = crate::overrides::test_env_lock();
-        let data = crate::overrides::TestDataDir::new("capture-start-status-consistency");
-        let studio = Studio::default();
-        studio.refresh_settings().unwrap();
-        studio
-            .encode_profile_select("hevc", Some("software"))
-            .unwrap();
-
-        // 1. Unbound `source_switch("media", None, ...)` is refused cleanly,
-        // while a persisted unbound `"media"` slot alongside a live `"color"`
-        // layer on the active scene still starts cleanly, keeps
-        // `studio_status.capture.running == true`, blocks a second
-        // `capture_start`, and produces a real playable MP4 on stop.
-        assert!(
-            studio
-                .source_switch("media", None, None, Some("Untitled"))
-                .unwrap_err()
-                .contains("file path")
-        );
-        {
-            let mut st = studio.lock();
-            let scenes = st.scene_set_mut().unwrap();
-            let w = scenes.scenes[0].width;
-            let h = scenes.scenes[0].height;
-            scenes.scenes[0].layers.push(
-                crate::screen_capture::studio::scene::Layer::full_canvas(
-                    "media",
-                    crate::screen_capture::studio::scene::SourceSpec {
-                        kind: SourceKind::MediaFile,
-                        id: "media".into(),
-                    },
-                    w,
-                    h,
-                ),
-            );
-            scenes.save().unwrap();
-        }
-        studio
-            .source_switch("color", Some("c1"), Some("backdrop"), Some("Untitled"))
-            .unwrap();
-
-        let started = studio.capture_start(Some("placeholder-cap"), None).unwrap();
-        assert_eq!(started["running"], json!(true));
-        assert_eq!(started["name"], "placeholder-cap");
-        assert!(
-            studio
-                .capture_start(None, None)
-                .unwrap_err()
-                .contains("already")
-        );
-        let status = studio.status(0).unwrap();
-        assert_eq!(status["capture"]["running"], json!(true), "{status}");
-        assert_eq!(status["capture"]["name"], "placeholder-cap");
-        assert!(studio.live_runtime_state().recording);
-
-        let stopped = studio.capture_stop().unwrap();
-        assert_eq!(stopped["stopped"], json!(true), "{stopped}");
-        assert_eq!(stopped["name"], "placeholder-cap");
-        let output = PathBuf::from(stopped["output"].as_str().unwrap());
-        assert!(output.is_file(), "capture output must exist: {}", output.display());
-        let probed = crate::mp4_mux::probe_mp4(&output).unwrap();
-        assert!(probed.has_moov && probed.has_mdat);
-        assert!(
-            probed.tracks.iter().any(|t| t.handler == *b"vide"),
-            "capture output must carry a video track"
-        );
-        let status_after = studio.status(0).unwrap();
-        assert_eq!(status_after["capture"]["running"], json!(false));
-        assert!(!studio.live_runtime_state().recording);
-
-        // 2. Scoped failure on a corrupted bound media file: `capture_start`
-        // must fail honestly instead of reporting `running == true` with a dead
-        // worker, `studio_status` must stay `running == false`, no spurious
-        // `capture_started` event may be logged, and an inactive broken scene
-        // must not prevent capturing a valid active scene.
-        let corrupt_media = data.path.join("corrupt.mp4");
-        fs::write(&corrupt_media, b"not a valid mp4 container").unwrap();
-        studio.scene_new("BrokenMedia", Some(160), Some(90)).unwrap();
-        studio
-            .source_switch(
-                "media",
-                Some(&corrupt_media.to_string_lossy()),
-                Some("broken-clip"),
-                Some("BrokenMedia"),
-            )
-            .unwrap();
-
-        let before_events = studio.lock().events.len();
-        let failed = studio.capture_start(Some("broken-cap"), Some("BrokenMedia"));
-        assert!(
-            failed.is_err(),
-            "corrupted active media source must refuse capture_start honestly: {failed:?}"
-        );
-        let failed_status = studio.status(0).unwrap();
-        assert_eq!(
-            failed_status["capture"]["running"],
-            json!(false),
-            "studio_status must agree with failed capture_start: {failed_status}"
-        );
-        assert!(!studio.live_runtime_state().recording);
-        assert!(
-            studio
-                .capture_stop()
-                .unwrap_err()
-                .contains("No capture")
-        );
-        assert!(
-            !studio
-                .lock()
-                .events
-                .iter()
-                .skip(before_events)
-                .any(|e| e.kind == "capture_started"),
-            "a failed capture_start must not log capture_started"
-        );
-
-        // 3. Recovery & inactive-scene isolation: with `BrokenMedia` still
-        // present as an inactive scene, starting capture on a valid real-media
-        // scene succeeds immediately without needing a server reset.
-        let real_media = crate::guided::tests::playback(&data.path, true);
-        studio.scene_new("ValidMedia", Some(160), Some(96)).unwrap();
-        studio
-            .source_switch(
-                "media",
-                Some(&real_media.to_string_lossy()),
-                Some("recorded-clip"),
-                Some("ValidMedia"),
-            )
-            .unwrap();
-        let recovered = studio
-            .capture_start(Some("recovered-cap"), Some("ValidMedia"))
-            .unwrap();
-        assert_eq!(recovered["running"], json!(true));
-        let live_status = studio.status(0).unwrap();
-        assert_eq!(live_status["capture"]["running"], json!(true), "{live_status}");
-        assert_eq!(live_status["capture"]["name"], "recovered-cap");
-        let rec_stop = studio.capture_stop().unwrap();
-        assert_eq!(rec_stop["stopped"], json!(true), "{rec_stop}");
-        assert_eq!(studio.status(0).unwrap()["capture"]["running"], json!(false));
-    }
-
-    #[test]
-    fn stop_finished_capture_respects_capture_generation_and_engine_filter() {
-        let _env_lock = crate::overrides::test_env_lock();
-        let data = crate::overrides::TestDataDir::new("stop-finished-capture-generation");
-        let studio = Studio::default();
-        studio.refresh_settings().unwrap();
-        let corrupt = data.path.join("corrupt.mp4");
-        fs::write(&corrupt, b"invalid mp4").unwrap();
-        let reg = crate::engine_cli::runtime_settings().unwrap();
-        let guided_plan = crate::guided::Request {
-            workflow: crate::guided::Workflow::Record,
-            source: Some(corrupt),
-            directory: Some(data.path.join("captures")),
-        }
-        .resolve(reg)
-        .unwrap();
-
-        // Start a first guided capture and wait for its worker to finish.
-        studio.start_guided_plan(&guided_plan).unwrap();
-        let first_id = studio.lock().capture.as_ref().unwrap().id;
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-        while !studio
-            .lock()
-            .capture
-            .as_ref()
-            .is_some_and(|c| c.handle.finished())
-        {
-            assert!(std::time::Instant::now() < deadline);
-            std::thread::yield_now();
-        }
-
-        // Reap the first capture and start a second guided capture that also finishes.
-        studio.start_guided_plan(&guided_plan).unwrap();
-        let second_id = studio.lock().capture.as_ref().unwrap().id;
-        assert!(second_id > first_id, "capture ids must increase monotonically");
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-        while !studio
-            .lock()
-            .capture
-            .as_ref()
-            .is_some_and(|c| c.handle.finished())
-        {
-            assert!(std::time::Instant::now() < deadline);
-            std::thread::yield_now();
-        }
-
-        // Even when the newer capture is also finished, a stop targeting the stale
-        // first_id must leave the second capture untouched.
-        assert!(matches!(
-            studio.stop_finished_capture(Some(first_id), true).unwrap(),
-            CaptureStopOutcome::NoCapture
-        ));
-        assert_eq!(studio.lock().capture.as_ref().map(|c| c.id), Some(second_id));
-
-        // Targeting the matching second_id reaps it cleanly (returning the worker's error).
-        assert!(studio.stop_finished_capture(Some(second_id), true).is_err());
-        assert!(studio.lock().capture.is_none());
-    }
-
-    #[test]
-    fn start_headless_fills_served_banner_endpoint_address() {
-        let _env_lock = crate::overrides::test_env_lock();
-        let data = crate::overrides::TestDataDir::new("headless-served-banner");
-        let mut rows = vec!["127.0.0.1"; 11];
-        rows[9] = "true";
-        fs::write(data.path.join("settings"), rows.join("\n")).unwrap();
-        let (state, _rx) = State::start_headless(Some(0)).expect("headless MCP listener starts");
-        let addresses = state.addresses();
-        assert!(
-            !addresses.is_empty(),
-            "headless server must emit at least one served banner endpoint"
-        );
-        let mcp = addresses
-            .iter()
-            .find(|url| url.ends_with("/mcp"))
-            .expect("served banner includes the /mcp endpoint");
-        assert!(
-            mcp.starts_with("http://127.0.0.1:"),
-            "served banner endpoint must target loopback: {mcp}"
-        );
-        let port = state.bound_port().expect("listener reports bound port");
-        assert_eq!(mcp, &format!("http://127.0.0.1:{port}/mcp"));
-    }
-
-    #[test]
-    fn mixer_track_ids_agree_across_status_labels_meters_gui_and_controls() {
-        let _env_lock = crate::overrides::test_env_lock();
-        let data = crate::overrides::TestDataDir::new("mixer-track-id-agreement");
-        let clip = data.path.join("scene_source.mp4");
-        fs::write(&clip, b"placeholder").unwrap();
-        let clip_id = clip.to_string_lossy().to_string();
-        let mut rows = vec!["127.0.0.1"; 11];
-        rows[9] = "true";
-        fs::write(data.path.join("settings"), rows.join("\n")).unwrap();
-
-        let (state, _rx) = State::start_headless(Some(0)).expect("headless state starts");
-        state.shared.studio.refresh_settings().unwrap();
-        state.shared.studio.scene_new("Main", Some(64), Some(64)).unwrap();
-        state
-            .shared
-            .studio
-            .source_switch("media", Some(&clip_id), Some("MediaLayer"), Some("Main"))
-            .unwrap();
-        state.shared.studio.refresh_settings().unwrap();
-
-        // 1. Without application inputs:
-        //    Track 1 = Program Mix, Track 2 = Microphone, Track 3 = Desktop,
-        //    Track 4 = scene source (FIRST_SCENE_SOURCE_TRACK_ID).
-        {
-            let st = state.shared.studio.lock();
-            let mut ctrl = st.control.lock().unwrap();
-            ctrl.loudness_meters.insert(
-                4,
-                crate::planner::LiveLoudnessReading {
-                    target_lufs: -23.0,
-                    input_lufs: Some(-30.0),
-                    output_lufs: Some(-23.0),
-                    input_peak_dbtp: Some(-24.0),
-                    output_peak_dbtp: Some(-17.0),
-                    bypass: false,
-                    render_context: None,
-                },
-            );
-            ctrl.track_levels.insert(4, (0.25, 0.5));
-        }
-        state.studio_audio_mute(2, Some(true)).unwrap();
-        state.studio_audio_gain(4, -3.5).unwrap();
-        state.studio_audio_solo(4, Some(true)).unwrap();
-
-        let status = state.shared.studio.status(0).unwrap();
-        let tracks = status["audio_tracks"].as_array().unwrap();
-        assert_eq!(tracks.len(), 4, "{status}");
-        assert_eq!(tracks[0]["track"], 1);
-        assert_eq!(tracks[0]["label"], "Program Mix");
-        assert_eq!(tracks[1]["track"], 2);
-        assert_eq!(tracks[1]["label"], "Microphone");
-        assert_eq!(tracks[1]["muted"], true);
-        assert!(tracks[1]["loudness"].is_null());
-        assert_eq!(tracks[2]["track"], 3);
-        assert_eq!(tracks[2]["label"], "Desktop");
-        assert!(tracks[2]["loudness"].is_null());
-        assert_eq!(tracks[3]["track"], 4);
-        assert_eq!(tracks[3]["label"], clip_id);
-        assert_eq!(tracks[3]["gain_db"], -3.5);
-        assert_eq!(tracks[3]["solo"], true);
-        assert_eq!(tracks[3]["loudness"]["output_lufs"], -23.0);
-        assert_eq!(status["loudness_meters"]["4"]["output_lufs"], -23.0);
-        assert_eq!(
-            status["source_tracks"],
-            json!([
-                {"track": 2, "source": "Microphone"},
-                {"track": 3, "source": "Desktop"},
-                {"track": 4, "source": clip_id},
-            ])
-        );
-
-        let labels = state.studio_audio_labels();
-        assert_eq!(
-            labels,
-            vec!["Program Mix", "Microphone", "Desktop", clip_id.as_str()]
-        );
-        let (snap_count, snap_tracks) = state.studio_audio_snapshot();
-        assert_eq!(snap_count, 4);
-        assert_eq!(snap_tracks[1], (2, true, 0.0));
-        assert_eq!(snap_tracks[3], (4, false, -3.5));
-        assert_eq!(state.studio_filter_key(2), "mic");
-        assert_eq!(state.studio_filter_key(3), "desktop");
-        assert_eq!(state.studio_filter_key(4), clip_id);
-
-        // 2. With 2 application inputs ("Game" = 3, "Music" = 4):
-        //    Scene source shifts to track 3 + 2 = 5 along with its fader state,
-        //    while track 2 (Microphone) stays muted.
-        let apps = json!([
-            {"label": "Game", "window": "Game:Audio:Player", "gain_db": -6.0},
-            {"label": "Music", "window": "Music:Audio:Player", "mute": true}
-        ])
-        .to_string();
-        crate::engine_cli::settings_command(&[
-            "--settings-set".to_owned(),
-            format!("capture.app_audio_inputs={apps}"),
-        ])
-        .unwrap();
-        state.shared.studio.refresh_settings().unwrap();
-        {
-            let st = state.shared.studio.lock();
-            let mut ctrl = st.control.lock().unwrap();
-            ctrl.loudness_meters.clear();
-            ctrl.loudness_meters.insert(
-                3,
-                crate::planner::LiveLoudnessReading {
-                    target_lufs: -18.0,
-                    input_lufs: Some(-25.0),
-                    output_lufs: Some(-18.0),
-                    ..Default::default()
-                },
-            );
-            ctrl.loudness_meters.insert(
-                5,
-                crate::planner::LiveLoudnessReading {
-                    target_lufs: -23.0,
-                    input_lufs: Some(-30.0),
-                    output_lufs: Some(-23.0),
-                    ..Default::default()
-                },
-            );
-        }
-        let status = state.shared.studio.status(0).unwrap();
-        let tracks = status["audio_tracks"].as_array().unwrap();
-        assert_eq!(tracks.len(), 5, "{status}");
-        assert_eq!(tracks[1]["track"], 2);
-        assert_eq!(tracks[1]["label"], "Microphone");
-        assert_eq!(tracks[1]["muted"], true);
-        assert_eq!(tracks[2]["track"], 3);
-        assert_eq!(tracks[2]["label"], "Game");
-        assert_eq!(tracks[2]["gain_db"], -6.0);
-        assert_eq!(tracks[2]["loudness"]["output_lufs"], -18.0);
-        assert_eq!(status["loudness_meters"]["3"]["output_lufs"], -18.0);
-        assert_eq!(tracks[3]["track"], 4);
-        assert_eq!(tracks[3]["label"], "Music");
-        assert_eq!(tracks[3]["muted"], true);
-        assert_eq!(tracks[4]["track"], 5);
-        assert_eq!(tracks[4]["label"], clip_id);
-        assert_eq!(tracks[4]["gain_db"], -3.5);
-        assert_eq!(tracks[4]["solo"], true);
-        assert_eq!(tracks[4]["loudness"]["output_lufs"], -23.0);
-        assert_eq!(status["loudness_meters"]["5"]["output_lufs"], -23.0);
-        assert_eq!(
-            status["source_tracks"],
-            json!([
-                {"track": 2, "source": "Microphone"},
-                {"track": 3, "source": "Game"},
-                {"track": 4, "source": "Music"},
-                {"track": 5, "source": clip_id},
-            ])
-        );
-        assert_eq!(
-            state.studio_audio_labels(),
-            vec!["Program Mix", "Microphone", "Game", "Music", clip_id.as_str()]
-        );
-        assert_eq!(state.studio_filter_key(2), "mic");
-        assert_eq!(state.studio_filter_key(3), "Game");
-        assert_eq!(state.studio_filter_key(4), "Music");
-        assert_eq!(state.studio_filter_key(5), clip_id);
-
-        // 3. Clearing application inputs shifts the scene source cleanly back to track 4.
-        crate::engine_cli::settings_command(&[
-            "--settings-set".to_owned(),
-            "capture.app_audio_inputs=[]".to_owned(),
-        ])
-        .unwrap();
-        state.shared.studio.refresh_settings().unwrap();
-        let status = state.shared.studio.status(0).unwrap();
-        let tracks = status["audio_tracks"].as_array().unwrap();
-        assert_eq!(tracks[1]["track"], 2);
-        assert_eq!(tracks[1]["muted"], true);
-        assert_eq!(tracks[2]["track"], 3);
-        assert_eq!(tracks[2]["label"], "Desktop");
-        assert_eq!(tracks[3]["track"], 4);
-        assert_eq!(tracks[3]["label"], clip_id);
-        assert_eq!(tracks[3]["gain_db"], -3.5);
-        assert_eq!(tracks[3]["solo"], true);
-    }
 }

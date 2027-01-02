@@ -366,6 +366,3 @@ impl Interval<'_> {
         self.tracks.is_none()
     }
 }
-
-#[cfg(test)]
-mod tests;

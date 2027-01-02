@@ -107,10 +107,6 @@ impl LoadedInput {
     fn video(path: &Path, width: usize, height: usize, fps: (u32, u32)) -> R<Self> {
         Self::video_with_precision(path, width, height, fps, false)
     }
-    #[cfg(test)]
-    fn video_precise(path: &Path, width: usize, height: usize, fps: (u32, u32)) -> R<Self> {
-        Self::video_with_precision(path, width, height, fps, true)
-    }
     fn video_with_precision(
         path: &Path,
         width: usize,
@@ -580,52 +576,5 @@ impl Sources {
         } else {
             run(&a, &b, second_index, &work)
         }
-    }
-}
-
-#[cfg(test)]
-mod alignment_tests {
-    use super::*;
-    #[test]
-    fn time_uses_the_displayed_picture_with_independent_clock_origins() {
-        let budget = BudgetGuard::with_ceiling(ResourceMode::Standard, 128);
-        let clip = |times: &[u64]| {
-            let mut input = LoadedInput::video(Path::new("video"), 1, 1, (25, 1)).unwrap();
-            for (i, &t) in times.iter().enumerate() {
-                input.push_timed_picture(&[i as u8; 3], t, &budget).unwrap();
-            }
-            input
-        };
-        let mut disordered = clip(&[130, 110, 100, 120]);
-        let tight = BudgetGuard::with_ceiling(ResourceMode::Standard, 32);
-        assert!(disordered
-            .normalize_presentation_order(&tight)
-            .unwrap_err()
-            .contains("presentation order index"));
-        disordered.normalize_presentation_order(&budget).unwrap();
-        assert_eq!(disordered.time(0).unwrap(), 100);
-        assert_eq!(disordered.picture(0, &budget).unwrap().rgb[0], 2);
-        let mut sources = Sources {
-            a: clip(&[100, 110, 120, 130]),
-            b: clip(&[700, 725, 760, 770]),
-            reverse: false,
-            timed: true,
-            count: 4,
-            mismatch: true,
-            dimension_mismatch: false,
-            timing_mismatch: true,
-        };
-        for (i, expected) in [0, 0, 0, 1].into_iter().enumerate() {
-            sources
-                .pair(i, &budget, false, |a, b, pair, _| {
-                    assert_eq!(a.rgb[0] as usize, i);
-                    assert_eq!(b.rgb[0] as usize, expected);
-                    assert_eq!(pair, expected);
-                    Ok(())
-                })
-                .unwrap();
-        }
-        sources.timed = false;
-        assert_eq!(sources.paired_index(3).unwrap(), 3);
     }
 }

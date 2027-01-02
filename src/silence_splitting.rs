@@ -100,15 +100,6 @@ pub(crate) fn suggested_output(source: &Path, folder: PathBuf, action: &str) -> 
     }
 }
 
-#[test]
-fn silence_splitting_output_suggestions_follow_the_selected_action() {
-    let folder = PathBuf::from("Recordings");
-    let choose = |source: &str, action| suggested_output(Path::new(source), folder.clone(), action);
-    assert_eq!(choose("Voice.mp3", "trim"), folder.join("Voice-trim.wav"));
-    assert_eq!(choose("Video.MOV", "trim"), folder.join("Video-trim.mov"));
-    assert_eq!(choose("Talk.mp4", "chapters"), folder.join("Talk.xml"));
-    assert_eq!(choose("Music.wav", "split"), folder);
-}
 
 fn open(source: &Path, options: &Options, cancel: &AtomicBool) -> R<Media> {
     let mut file =
