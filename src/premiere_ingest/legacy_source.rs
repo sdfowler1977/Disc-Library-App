@@ -822,8 +822,16 @@ impl FlvIndex {
                     let tag_len = usize::try_from(data_size)
                         .map_err(|_| "premiere_ingest: FLV audio tag size overflow")?;
                     let body = read_exact_at(&mut file, body_start, tag_len)?;
-                    let segments =
-                        crate::media_pipeline::flv_audio::parse_enhanced_audio_tag(&body)?;
+                    let segments = match crate::media_pipeline::flv_audio::parse_enhanced_audio_tag_scoped(
+                        &body,
+                    )? {
+                        crate::media_pipeline::flv_audio::EnhancedAudioTagOutcome::Segments(
+                            segments,
+                        ) => segments,
+                        crate::media_pipeline::flv_audio::EnhancedAudioTagOutcome::MalformedSequenceEnd(
+                            _,
+                        ) => Vec::new(),
+                    };
                     for seg in segments {
                         let mapped_fmt = match &seg.fourcc {
                             b"mp4a" => crate::media_pipeline::flv_audio::SOUND_FORMAT_AAC,

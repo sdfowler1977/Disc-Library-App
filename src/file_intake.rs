@@ -1046,11 +1046,13 @@ fn probe_flv(head: &[u8]) -> MediaInfo {
                     let sound = head[body];
                     let fmt = sound >> 4;
                     if fmt == crate::media_pipeline::flv_audio::SOUND_FORMAT_EX_HEADER {
-                        if let Ok(segments) =
-                            crate::media_pipeline::flv_audio::parse_enhanced_audio_tag(
-                                &head[body..body + size],
-                            )
-                        {
+                        if let Ok(
+                            crate::media_pipeline::flv_audio::EnhancedAudioTagOutcome::Segments(
+                                segments,
+                            ),
+                        ) = crate::media_pipeline::flv_audio::parse_enhanced_audio_tag_scoped(
+                            &head[body..body + size],
+                        ) {
                             if let Some(seg) = segments.first() {
                                 audio.codec = match &seg.fourcc {
                                     b"mp4a" => AudioCodec::Aac,

@@ -988,38 +988,90 @@ fn flv_scan(path: &Path, full: bool) -> Result<(FileState, Option<u64>), String>
             let count = size.min(7) as usize;
             file.read_exact(&mut bytes[..count])
                 .map_err(|e| e.to_string())?;
+            if tag[0] == 8
+                && (bytes[0] >> 4) == disc_library::media_pipeline::flv_audio::SOUND_FORMAT_EX_HEADER
+            {
+                let size_usize = usize::try_from(size)
+                    .map_err(|_| "FLV audio tag exceeds addressable memory".to_owned())?;
+                let mut audio_lease = disc_library::memory_budget::BudgetLease::reserve(
+                    "flv-audio-tag",
+                    size,
+                    false,
+                )?;
+                let mut audio_buf = Vec::new();
+                audio_buf
+                    .try_reserve_exact(size_usize)
+                    .map_err(|e| format!("Could not allocate FLV audio tag ({size} bytes): {e}"))?;
+                audio_buf.resize(size_usize, 0);
+                let live_bytes = u64::try_from(audio_buf.capacity())
+                    .map_err(|_| "FLV audio tag capacity overflow".to_owned())?;
+                audio_lease.resize("flv-audio-tag", live_bytes, false)?;
+                audio_buf[..count].copy_from_slice(&bytes[..count]);
+                if size_usize > count {
+                    file.read_exact(&mut audio_buf[count..])
+                        .map_err(|e| e.to_string())?;
+                }
+                let parsed =
+                    disc_library::media_pipeline::flv_audio::parse_enhanced_audio_tag_scoped(
+                        &audio_buf,
+                    );
+                drop(audio_buf);
+                audio_lease.release();
+                match parsed? {
+                    disc_library::media_pipeline::flv_audio::EnhancedAudioTagOutcome::Segments(
+                        segments,
+                    ) => {
+                        for seg in segments {
+                            let fourcc_label = match &seg.fourcc {
+                                b"mp4a" => "mp4a",
+                                b"Opus" => "opus",
+                                b"fLaC" => "flac",
+                                b".mp3" => "mp3",
+                                b"ac-3" => "ac3",
+                                _ => "unknown",
+                            };
+                            let track_tag = if seg.track_id > 0 {
+                                format!("track-{}", seg.track_id)
+                            } else {
+                                String::new()
+                            };
+                            if !tracks.iter().any(|track| {
+                                track.kind == "audio"
+                                    && track.codec == fourcc_label
+                                    && track.language == track_tag
+                            }) {
+                                tracks.push(TrackListing {
+                                    kind: "audio".into(),
+                                    codec: fourcc_label.into(),
+                                    language: track_tag,
+                                    samples: 0,
+                                    duration_ms: 0,
+                                });
+                            }
+                        }
+                    }
+                    disc_library::media_pipeline::flv_audio::EnhancedAudioTagOutcome::MalformedSequenceEnd(
+                        _,
+                    ) => {}
+                }
+                continue;
+            }
             let (kind, codec, track_key) = if tag[0] == 8 {
                 let sound_format = bytes[0] >> 4;
-                if let Some((fourcc, track_id, _pkt_type)) =
-                    disc_library::media_pipeline::flv_audio::peek_enhanced_audio_header(
-                        &bytes[..count],
-                    )
-                {
-                    let fourcc_label = match &fourcc {
-                        b"mp4a" => "mp4a",
-                        b"Opus" => "opus",
-                        b"fLaC" => "flac",
-                        b".mp3" => "mp3",
-                        b"ac-3" => "ac3",
+                (
+                    "audio",
+                    match sound_format {
+                        0 => "pcm",
+                        1 => "adpcm",
+                        2 => "mp3",
+                        3 => "pcmle",
+                        4 => "ac3",
+                        10 => "mp4a",
+                        14 => "opus",
                         _ => "unknown",
-                    };
-                    ("audio", fourcc_label, Some(track_id))
-                } else {
-                    (
-                        "audio",
-                        match sound_format {
-                            0 => "pcm",
-                            1 => "adpcm",
-                            2 => "mp3",
-                            3 => "pcmle",
-                            4 => "ac3",
-                            10 => "mp4a",
-                            14 => "opus",
-                            _ => "unknown",
-                        },
-                        Some(0u8),
-                    )
-                }
+                    },
+                    Some(0u8),
+                )
             } else if bytes[0] & 0x80 != 0 && count >= 5 && &bytes[1..5] == b"hvc1" {
                 ("video", "hevc", None)
             } else if bytes[0] & 0x80 != 0 && count >= 5 && &bytes[1..5] == b"av01" {
@@ -1880,11 +1932,14 @@ fn verify_flv_playable_with_cancel(
                 }
                 9 => {
                     use disc_library::media_pipeline::flv_audio::{
-                        format_fourcc, parse_enhanced_audio_tag, AUDIO_PACKET_CODED_FRAMES,
-                        AUDIO_PACKET_MULTICHANNEL_CONFIG, AUDIO_PACKET_SEQUENCE_END,
-                        AUDIO_PACKET_SEQUENCE_START,
+                        format_fourcc, parse_enhanced_audio_tag_scoped, EnhancedAudioTagOutcome,
+                        AUDIO_PACKET_CODED_FRAMES, AUDIO_PACKET_MULTICHANNEL_CONFIG,
+                        AUDIO_PACKET_SEQUENCE_END, AUDIO_PACKET_SEQUENCE_START,
                     };
-                    let segments = parse_enhanced_audio_tag(&payload)?;
+                    let segments = match parse_enhanced_audio_tag_scoped(&payload)? {
+                        EnhancedAudioTagOutcome::Segments(segments) => segments,
+                        EnhancedAudioTagOutcome::MalformedSequenceEnd(_) => Vec::new(),
+                    };
                     for seg in segments {
                         let body = &payload[seg.body_offset..seg.body_offset + seg.body_len];
                         if &seg.fourcc != b"mp4a" {
