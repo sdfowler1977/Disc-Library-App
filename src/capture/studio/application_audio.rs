@@ -355,7 +355,8 @@ impl ApplicationDesk {
                 .track_settings(i)
                 .map_err(|e| e.to_string())?
                 .clone();
-            settings.mute = muted || (!solo.is_empty() && !solo.contains(&channel.id));
+            settings.mute = muted
+                || !crate::screen_capture::studio::recorder::solo_allows_track(channel.id, solo);
             settings.gain_db = gain_db;
             settings.pan = cfg.balance;
             settings.pan_law = cfg.pan_law;
