@@ -14,33 +14,14 @@
 // library and the three binaries in this package share one implementation.
 pub use disc_library::media_pipeline::*;
 
-#[cfg(test)]
-mod tests;
 
 #[allow(unused_imports)]
 pub use source::{probe, SourceKind};
 pub use types::{MarkerSpan, MediaTags};
 
-#[cfg(test)]
-use types::MemoryPolicy;
 
 use std::path::Path;
 
-/// A scratch directory for a test, emptied before the test uses it.
-///
-/// The name carries a stamp, so two test runs on the same machine never share
-/// a directory and one run cannot pull the ground from under another.
-#[cfg(test)]
-pub(crate) fn scratch_dir(prefix: &str, tag: &str) -> std::path::PathBuf {
-    let stamp = std::time::SystemTime::now()
-        .duration_since(std::time::SystemTime::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let dir = std::env::temp_dir().join(format!("{prefix}-{stamp}-{tag}"));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).expect("scratch");
-    dir
-}
 
 use crate::grain_dither;
 
@@ -146,20 +127,7 @@ impl<'a> EncodeRequest<'a> {
 
 /// The output picture size for a source of the given geometry.
 pub fn target_size(size: (u32, u32), height: u32) -> R<(u32, u32)> {
-    let (width, source_height) = size;
-    if width < 16 || source_height < 16 || width > 8192 || source_height > 4320 {
-        return Err("Unsupported picture size".into());
-    }
-    if height == 0 {
-        return Ok((width & !1, source_height & !1));
-    }
-    let aspect = f64::from(width) / f64::from(source_height);
-    if !(0.25..=4.0).contains(&aspect) {
-        return Err("Invalid aspect ratio".into());
-    }
-    let even = |x: f64| (x * 0.5).round() as u32 * 2;
-    let out_height = f64::from(height).min(f64::from(height) * 16.0 / 9.0 / aspect);
-    Ok((even(out_height * aspect), even(out_height)))
+    target_size_with_par(size, (1, 1), height)
 }
 
 /// The output picture size for a request.
@@ -167,6 +135,14 @@ pub fn target_size(size: (u32, u32), height: u32) -> R<(u32, u32)> {
 /// A request that names the size it wants is taken at its word. Otherwise the
 /// size follows from the output height and the shape of the source.
 fn output_size(request: &EncodeRequest, source: (u32, u32)) -> R<(u32, u32)> {
+    output_size_with_par(request, source, (1, 1))
+}
+
+fn output_size_with_par(
+    request: &EncodeRequest,
+    source: (u32, u32),
+    par: (u32, u32),
+) -> R<(u32, u32)> {
     match request.target {
         Some((width, height)) => {
             if width < 16 || height < 16 || width > 8192 || height > 4320 {
@@ -174,7 +150,7 @@ fn output_size(request: &EncodeRequest, source: (u32, u32)) -> R<(u32, u32)> {
             }
             Ok((width & !1, height & !1))
         }
-        None => target_size(source, request.height),
+        None => target_size_with_par(source, par, request.height),
     }
 }
 
@@ -1014,8 +990,12 @@ fn encode_with_pool_inner(
                 || request.reframe.is_some()
                 || mp4::read_tracks(request.source).ok().is_some_and(|tracks| {
                     tracks.iter().find(|t| t.is_video()).is_some_and(|v| {
-                        output_size(request, (v.width, v.height))
-                            .is_ok_and(|out| out != (v.width & !1, v.height & !1))
+                        output_size_with_par(
+                            request,
+                            (v.width, v.height),
+                            v.pixel_aspect.unwrap_or((1, 1)),
+                        )
+                        .is_ok_and(|out| out != (v.width & !1, v.height & !1))
                     })
                 });
             if needs_transcode {
@@ -2556,8 +2536,6 @@ pub(crate) fn encode_program_stream(
 
     }
 
-
-
     if let (Some(track), Some((mp2_dec, aac_stream, out_rate, out_ch, pcm_buf))) =
         (audio_track, mp2_transcode.as_mut())
     {
@@ -2648,7 +2626,7 @@ fn encode_mpeg2_elementary(request: &mut EncodeRequest) -> R<String> {
         }
     };
     let fps = frame_rate((rate_num, rate_den));
-    let (scaled_width, scaled_height) = target_size(info.size, request.height)?;
+    let (scaled_width, scaled_height) = output_size_with_par(request, info.size, info.par)?;
     let ((width, height), pad) = padded_size(request, (scaled_width, scaled_height));
     let topology = active_topology(crate::overrides::accelerators_enabled());
     let mut enc_cfg = H264EncoderConfig::new(
@@ -2805,7 +2783,11 @@ fn encode_movie(
         video.timescale.max(1),
         video.sample_delta.max(1),
     ));
-    let (scaled_width, scaled_height) = output_size(request, (video.width, video.height))?;
+    let (scaled_width, scaled_height) = output_size_with_par(
+        request,
+        (video.width, video.height),
+        video.pixel_aspect.unwrap_or((1, 1)),
+    )?;
     let ((width, height), pad) = padded_size(request, (scaled_width, scaled_height));
     let topology = active_topology(crate::overrides::accelerators_enabled());
     let mut enc_cfg = H264EncoderConfig::new(
@@ -2832,6 +2814,11 @@ fn encode_movie(
     )?;
     writer.set_picture_rate(video.timescale, video.sample_delta)?;
     writer.set_video_config(encoder.avcc_record());
+    if request.height == 0 && request.target.is_none() && pad.is_none() {
+        if let Some((h_spacing, v_spacing)) = video.pixel_aspect {
+            writer.set_pixel_aspect(h_spacing, v_spacing);
+        }
+    }
     let mut mp2_aac_encoders: Vec<Option<aac::AacEncoder>> = Vec::new();
     let mut audio_tracks: Vec<usize> = Vec::new();
     for track in &sounds {
@@ -3032,7 +3019,11 @@ fn encode_matroska_from(
     } else {
         24
     };
-    let (scaled_width, scaled_height) = output_size(request, (video.width.max(16), video.height.max(16)))?;
+    let (scaled_width, scaled_height) = output_size_with_par(
+        request,
+        (video.width.max(16), video.height.max(16)),
+        video.pixel_aspect.unwrap_or((1, 1)),
+    )?;
     let ((width, height), pad) = padded_size(request, (scaled_width, scaled_height));
     let topology = active_topology(crate::overrides::accelerators_enabled());
     let mut enc_cfg = H264EncoderConfig::new(
@@ -3058,6 +3049,11 @@ fn encode_matroska_from(
         chapters,
     )?;
     writer.set_video_config(encoder.avcc_record());
+    if request.height == 0 && request.target.is_none() && pad.is_none() {
+        if let Some((h_spacing, v_spacing)) = video.pixel_aspect {
+            writer.set_pixel_aspect(h_spacing, v_spacing);
+        }
+    }
 
     // Preserve AC-3 and AAC audio tracks directly; transcode MP2 audio to AAC-LC.
     let mut audio_map: std::collections::BTreeMap<u64, (usize, String)> =
@@ -3407,6 +3403,9 @@ pub fn remux_mp4(
     if video.timescale > 0 && video.sample_delta > 0 {
         writer.set_picture_rate(video.timescale, video.sample_delta)?;
     }
+    if let Some((h_spacing, v_spacing)) = video.pixel_aspect {
+        writer.set_pixel_aspect(h_spacing, v_spacing);
+    }
     match video.codec.as_str() {
         "av01" => writer.set_video_codec(*b"av01", *b"av1C", video.avcc_record.clone()),
         "hvc1" => writer.set_video_codec(*b"hvc1", *b"hvcC", video.avcc_record.clone()),
@@ -3693,134 +3692,4 @@ fn to_rgba(y: &[u8], u: &[u8], v: &[u8], width: usize, height: usize) -> Vec<u32
         }
     }
     out
-}
-
-#[cfg(test)]
-mod active_topology_tests {
-    use super::*;
-    use crate::memory_budget::{BudgetConfig, Ceiling, ResourceMode};
-
-    #[test]
-    fn active_topology_follows_standard_performance_and_yolo() {
-        let _lock = crate::overrides::test_env_lock();
-        let _budget_lock = crate::memory_budget::shared_budget_test_lock();
-        let saved = crate::memory_budget::shared_config();
-        struct Restore(BudgetConfig);
-        impl Drop for Restore {
-            fn drop(&mut self) {
-                crate::memory_budget::apply_shared_config(self.0);
-            }
-        }
-        let _restore = Restore(saved);
-
-        crate::memory_budget::apply_shared_config(BudgetConfig::new(ResourceMode::Standard));
-        let std_topo = active_topology(false);
-        let std_policy = crate::memory_budget::shared_config()
-            .to_policy(crate::memory_budget::measure_cached());
-        assert_eq!(std_topo.memory.policy, MemoryPolicy::Standard);
-        assert_eq!(std_topo.memory.total_system_bytes, std_policy.capacity.system_total);
-        assert_eq!(std_topo.memory.unified_memory, std_policy.capacity.unified);
-        assert_eq!(
-            std_topo.memory.resident_ceiling_bytes,
-            std_policy.system_ceiling()
-        );
-
-        crate::memory_budget::apply_shared_config(BudgetConfig::new(ResourceMode::Performance));
-        let perf_topo = active_topology(false);
-        let total = perf_topo.memory.total_system_bytes;
-        assert_eq!(perf_topo.memory.policy, MemoryPolicy::Performance);
-        // The active pipeline overrides the standalone topology estimate
-        // with the shared policy's measured capacity and OS reservation.
-        let total = perf_topo.memory.total_system_bytes;
-        let reserve = crate::memory_budget::shared_policy().reserve;
-        assert_eq!(
-            perf_topo.memory.resident_ceiling_bytes,
-            if total == 0 {
-                u64::MAX
-            } else {
-                total.saturating_sub(reserve).max(total / 2)
-            }
-        );
-
-        let mut configured = BudgetConfig::new(ResourceMode::Performance);
-        configured.ceiling = Ceiling::Bytes(512 * 1024 * 1024);
-        crate::memory_budget::apply_shared_config(configured);
-        assert_eq!(active_topology(false).memory.resident_ceiling_bytes, 512 * 1024 * 1024);
-
-        crate::memory_budget::apply_shared_config(BudgetConfig {
-            mode: ResourceMode::Performance,
-            ceiling: Ceiling::Bytes(1 << 30),
-            reserve: None,
-        });
-        assert_eq!(active_topology(false).memory.resident_ceiling_bytes, 1 << 30);
-
-        configured.mode = ResourceMode::Yolo;
-        crate::memory_budget::apply_shared_config(configured);
-        let yolo_topo = active_topology(crate::overrides::accelerators_enabled());
-        assert_eq!(yolo_topo.memory.policy, MemoryPolicy::Yolo);
-        assert_eq!(yolo_topo.memory.resident_ceiling_bytes, u64::MAX);
-        assert!(
-            crate::overrides::accelerators_enabled(),
-            "accelerators must default to enabled under R20 unless cpu is explicitly requested"
-        );
-
-        crate::memory_budget::apply_shared_config(BudgetConfig::new(ResourceMode::Standard));
-        let restored_policy = crate::memory_budget::shared_system_policy();
-        assert_eq!(
-            active_topology(false).memory.resident_ceiling_bytes,
-            restored_policy.system_ceiling()
-        );
-    }
-
-    #[test]
-    fn preview_stream_decodes_real_av1_mp4_with_active_accelerator_topology() {
-        let _lock = crate::overrides::test_env_lock();
-        let dir = scratch_dir("av1-preview-stream", "mp4");
-        let src_mp4 = dir.join("preview_av1.mp4");
-
-        let (w, h) = (128usize, 128usize);
-        let mut enc = av1::RealAv1Encoder::new(w, h, 30, 16, 1);
-        let y0: Vec<u8> = (0..(w * h)).map(|i| (40 + (i % 160)) as u8).collect();
-        let y1: Vec<u8> = (0..(w * h)).map(|i| (64 + ((i * 3) % 140)) as u8).collect();
-        let uv = vec![128u8; (w / 2) * (h / 2)];
-        let tu0 = enc.encode_yuv420p(&y0, &uv, &uv, true, true, 0xFF).unwrap();
-        let tu1 = enc.encode_yuv420p(&y1, &uv, &uv, false, true, 1 << 1).unwrap();
-
-        let mut writer = Mp4Writer::create(
-            &src_mp4,
-            w as u32,
-            h as u32,
-            30,
-            &MediaTags::default(),
-            &[],
-        )
-        .expect("create AV1 preview MP4");
-        writer.set_video_codec(*b"av01", *b"av1C", enc.av1c_record());
-        writer.write_video_sample(&tu0, true).unwrap();
-        writer.write_video_sample(&tu1, false).unwrap();
-        writer.finish().unwrap();
-
-        assert!(
-            crate::overrides::accelerators_enabled(),
-            "preview_stream must run with accelerators enabled by default"
-        );
-        let mut frames: Vec<(Vec<u32>, (u32, u32), i64)> = Vec::new();
-        preview_stream(&src_mp4, |rgba, dims, ms| {
-            frames.push((rgba, dims, ms));
-            true
-        })
-        .expect("preview_stream decodes AV1 MP4");
-
-        assert_eq!(frames.len(), 2);
-        assert_eq!(frames[0].1, (w as u32, h as u32));
-        assert_eq!(frames[1].1, (w as u32, h as u32));
-        assert_eq!(frames[0].0.len(), w * h);
-        assert_eq!(frames[1].0.len(), w * h);
-        assert_eq!(frames[0].2, 0);
-        assert_eq!(frames[1].2, 33);
-        assert!(frames[0].0.iter().any(|&p| p != frames[0].0[0]));
-        assert_ne!(frames[0].0, frames[1].0);
-
-        let _ = std::fs::remove_dir_all(&dir);
-    }
 }

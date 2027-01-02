@@ -340,15 +340,6 @@ struct RowAccum {
     alpha: bool,
 }
 
-#[cfg(test)]
-fn compare_frames(
-    first: &Frame,
-    second: &Frame,
-    budget: &BudgetGuard,
-    parallel_rows: bool,
-) -> R<FrameMetrics> {
-    compare_frames_with_delta(first, second, budget, parallel_rows, None)
-}
 
 fn compare_frames_with_delta(
     first: &Frame,

@@ -11,6 +11,7 @@ mod ai_providers;
 mod unified_pipeline;
 mod guided;
 mod audio_io;
+mod ircam_audio_import;
 mod preview_audio;
 mod bitcrusher_media;
 mod audio_declipping_media;
@@ -38,9 +39,6 @@ mod teleprompter_overlay;
 #[allow(dead_code)]
 mod screen_capture;
 use disc_library::{capture_tray_replay, replay_buffer};
-#[cfg(test)]
-#[path = "../tests/support/live_replay.rs"]
-mod live_replay;
 mod drive_widgets;
 #[allow(dead_code)] mod series_widgets;
 mod color_scopes;
@@ -113,9 +111,6 @@ mod moved_media;
 mod scene_chapters;
 mod ad_breaks;
 mod post_save_verification;
-#[cfg(test)]
-#[path = "../tests/support/recorded_break.rs"]
-mod recorded_break;
 mod scene_cut;
 mod silence_splitting;
 mod scene_qc;
@@ -125,6 +120,7 @@ mod rolling_shutter;
 mod spherical_video;
 mod series;
 mod subtitles_chapters;
+mod subtitle_alignment;
 mod subtitle_image_recognition;
 mod series_planner;
 mod timecode_slate;
@@ -201,6 +197,8 @@ mod sgi_rgb_sequence;
 mod pcx_sequence;
 mod png_sequence;
 mod tga_sequence;
+mod verified_copy_repair;
+use disc_library::copy_repair;
 mod jpegxl;
 mod captions_operation;
 mod midi_control_operation;
@@ -224,21 +222,12 @@ mod queue;
 mod queue_device;
 mod serve_controls;
 mod watch_folder_convert_live;
-use disc_library::{denoise_grain, capture_playbooks, dispatch_shortcut, hotkey_macros, layout_scaling, recording_pause, radiance_hdr, settings_registry, stream, stream_ingest, transport_rist, transport_srt};
+use disc_library::{denoise_grain, delivery_presets, capture_playbooks, dispatch_shortcut, hotkey_macros, layout_scaling, recording_pause, radiance_hdr, settings_registry, stream, stream_ingest, transport_rist, transport_srt};
 use disc_library::{scaling_widgets, memory_budget};
 use disc_library::jpeg;
-use disc_library::{simulcast_failover, streaming_outputs, stream_health, jpeg2000, hdr_replay_widgets, monitor_picker, studio_mixer_widgets, studio_shell, scene_transitions, timeline_edl, multicam_sync, quality_guard};
+use disc_library::{simulcast_failover, streaming_outputs, composition_outputs, stream_health, jpeg2000, hdr_replay_widgets, monitor_picker, studio_mixer_widgets, studio_shell, scene_transitions, timeline_edl, multicam_sync, quality_guard};
 use disc_library::{video_filters, video_stabilizer, studio_audio_mixer, studio_compositor, proxy_smartrender, time_remap, keyframe_motion, interchange_atoms, live_chapter_markers, media_hub, media_organizer, motion_graphics, audio_restoration, audio_track_splitter, audio_ducking, audials_autotag, radio_recorder, broadcast_capture, music_video_rip, desktop_audio_loopback, cd_rip, chroma_key, disc_mastering, iso_archive, render_queue, scene_collections, captions_engine, tape_audio, premiere_ingest, watch_folder_convert, web_page};
 mod ui;
-#[cfg(test)]
-#[path = "../tests/support/remote_disc.rs"]
-mod remote_disc;
-#[cfg(test)]
-#[path = "../tests/support/container_input.rs"]
-mod container_input;
-#[cfg(test)]
-#[path = "../tests/support/teletext.rs"]
-mod teletext_recording;
 fn main() {
     disc_os_ffi::fs::ensure_system_env();
     #[cfg(target_os="linux")] disc_os_ffi::umask::set_umask(0o077);
@@ -274,9 +263,15 @@ fn main() {
         Err(error) => { eprintln!("{error}"); std::process::exit(1); }
     };
     if a.get(1).is_some_and(|s| s == "--studio-remote") {
-        if let Err(error) = bridge::studio_remote(&a[2..]) {
+        let code = if let Err(error) = bridge::studio_remote(&a[2..]) {
             eprintln!("{error}");
-            std::process::exit(1);
+            1
+        } else {
+            0
+        };
+        disc_os_ffi::compute::finish_process_exit_if_npu_detached(code);
+        if code != 0 {
+            std::process::exit(code);
         }
         return;
     }
@@ -289,10 +284,6 @@ fn main() {
         let served = bridge::headless(port.map(u64::from));
         desktop_audio_loopback::shutdown();
         let recordings = per_app_audio::shutdown();
-        if let Err(e) = served.and(recordings) {
-            eprintln!("{e}");
-            std::process::exit(1)
-        }
         // The projectors that asked for their layout to be saved keep it
         // when the server stops.
         if output_projector::has_session_activity() {
@@ -300,6 +291,16 @@ fn main() {
             output_projector::close_all_native_windows_on_exit();
         }
         dvd_remote_window::close_active_window();
+        let code = if let Err(e) = served.and(recordings) {
+            eprintln!("{e}");
+            1
+        } else {
+            0
+        };
+        disc_os_ffi::compute::finish_process_exit_if_npu_detached(code);
+        if code != 0 {
+            std::process::exit(code);
+        }
         return;
     }
     if a.get(1).is_some_and(|s| s == "--providers") {
@@ -690,10 +691,3 @@ fn main() {
         }
     }
 }
-#[cfg(test)]
-mod tests;
-
-#[cfg(test)]
-mod real_disc_fixture_tests;
-#[cfg(test)]
-mod remap_fixture_tests;

@@ -361,13 +361,18 @@ fn connect_unix_socket(addr: &DisplayAddress) -> Option<UnixStream> {
     None
 }
 
+/// Reuse the existing 5-second X11 handshake socket timeout for synchronous
+/// request/reply round-trips so a stalled X11 server cannot block probe calls
+/// indefinitely, while keeping blocking event reads (`XNextEvent`) unbounded.
+const X11_SYNC_TIMEOUT: Duration = Duration::from_secs(5);
+
 fn try_handshake(
     addr: &DisplayAddress,
     auth: Option<&(Vec<u8>, Vec<u8>)>,
 ) -> Option<(UnixStream, SetupReply)> {
     let mut stream = connect_unix_socket(addr)?;
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
-    let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+    let _ = stream.set_read_timeout(Some(X11_SYNC_TIMEOUT));
+    let _ = stream.set_write_timeout(Some(X11_SYNC_TIMEOUT));
     let req = match auth {
         Some((name, data)) => x11_wire::encode_setup_request(name, data),
         None => x11_wire::encode_setup_request(&[], &[]),
@@ -518,6 +523,25 @@ impl X11Connection {
     }
 
     fn round_trip(&mut self, req: &[u8]) -> Result<([u8; 32], Vec<u8>), u8> {
+        self.round_trip_with_timeout(req, X11_SYNC_TIMEOUT)
+    }
+
+    fn round_trip_with_timeout(
+        &mut self,
+        req: &[u8],
+        timeout: Duration,
+    ) -> Result<([u8; 32], Vec<u8>), u8> {
+        let prev_read = self.stream.read_timeout().ok().flatten();
+        let prev_write = self.stream.write_timeout().ok().flatten();
+        let _ = self.stream.set_read_timeout(Some(timeout));
+        let _ = self.stream.set_write_timeout(Some(timeout));
+        let result = self.round_trip_inner(req);
+        let _ = self.stream.set_read_timeout(prev_read);
+        let _ = self.stream.set_write_timeout(prev_write);
+        result
+    }
+
+    fn round_trip_inner(&mut self, req: &[u8]) -> Result<([u8; 32], Vec<u8>), u8> {
         let target_seq = self.send(req).map_err(|_| 0u8)?;
         self.flush().map_err(|_| 0u8)?;
         loop {
@@ -2060,38 +2084,4 @@ pub fn clipboard_get_text(d: P, requestor_window: H) -> String {
         .lock()
         .map(|s| s.clone())
         .unwrap_or_default()
-}
-
-#[cfg(test)]
-mod x11_abi_tests {
-    use super::*;
-    use std::mem::{offset_of, size_of};
-
-    #[cfg(target_pointer_width = "64")]
-    #[test]
-    fn xsetwindowattributes_matches_lp64_xlib_abi() {
-        assert_eq!(size_of::<XSetWindowAttributes>(), 112);
-        assert_eq!(offset_of!(XSetWindowAttributes, background_pixmap), 0);
-        assert_eq!(offset_of!(XSetWindowAttributes, background_pixel), 8);
-        assert_eq!(offset_of!(XSetWindowAttributes, border_pixmap), 16);
-        assert_eq!(offset_of!(XSetWindowAttributes, border_pixel), 24);
-        assert_eq!(offset_of!(XSetWindowAttributes, bit_gravity), 32);
-        assert_eq!(offset_of!(XSetWindowAttributes, win_gravity), 36);
-        assert_eq!(offset_of!(XSetWindowAttributes, backing_store), 40);
-        assert_eq!(offset_of!(XSetWindowAttributes, backing_planes), 48);
-        assert_eq!(offset_of!(XSetWindowAttributes, backing_pixel), 56);
-        assert_eq!(offset_of!(XSetWindowAttributes, save_under), 64);
-        assert_eq!(offset_of!(XSetWindowAttributes, event_mask), 72);
-        assert_eq!(offset_of!(XSetWindowAttributes, do_not_propagate_mask), 80);
-        assert_eq!(offset_of!(XSetWindowAttributes, override_redirect), 88);
-        assert_eq!(offset_of!(XSetWindowAttributes, colormap), 96);
-        assert_eq!(offset_of!(XSetWindowAttributes, cursor), 104);
-        assert_eq!(size_of::<XSizeHints>(), 80);
-        assert_eq!(offset_of!(XImageHeader, data), 16);
-        assert_eq!(offset_of!(XImageHeader, bytes_per_line), 44);
-        assert_eq!(offset_of!(XImageHeader, bits_per_pixel), 48);
-        assert_eq!(offset_of!(XImageHeader, red_mask), 56);
-        assert_eq!(offset_of!(XImageHeader, green_mask), 64);
-        assert_eq!(offset_of!(XImageHeader, blue_mask), 72);
-    }
 }

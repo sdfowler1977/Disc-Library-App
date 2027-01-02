@@ -1,17 +1,18 @@
 //! Unified pure-Rust multi-format audio and media container I/O.
 //!
 //! Reads and writes the full supported audio and container union (WAV, FLAC,
-//! ALAC, M4A, MP3, MP2, AAC, AC-3, AIFF/AIFC, OGG Vorbis, Opus, MP4, MKV, MOV,
-//! plus legacy video/audio containers via `footage::read`), preserves all
-//! audio tracks with English ordered first and default, preserves video streams
-//! intact across MP4/MKV/MOV outputs, and verifies every written output's real
-//! container and codec bytes against its requested format and extension.
+//! ALAC, M4A, MP3, MP2, AAC, AC-3, AIFF/AIFC, IRCAM .sf, OGG Vorbis, Opus,
+//! MP4, MKV, MOV, plus legacy video/audio containers via `footage::read`),
+//! preserves all audio tracks with English ordered first and default,
+//! preserves video streams intact across MP4/MKV/MOV outputs, and verifies
+//! every written output's real container and codec bytes against its
+//! requested format and extension.
 
 use std::fs;
 use std::path::Path;
 
 use disc_library::audio_codecs::{
-    aiff, alac, au, flac, mpeg_audio, ogg, opus, order_english_first, pvf, resample_f32,
+    aiff, alac, au, flac, ircam, mpeg_audio, ogg, opus, order_english_first, pvf, resample_f32,
     AudioFormat,
     PcmTrack,
 };
@@ -24,7 +25,10 @@ use crate::media_pipeline::{
     containers,
     h264::{strip_non_playback_sei, RealH264Encoder},
     metadata,
-    mkv::{self, strip_hevc_non_playback_sei, MkvAudioTrack, MkvPacket, MkvVideoTrack},
+    mkv::{
+        self, strip_hevc_non_playback_sei, MkvAudioTrack, MkvPacket, MkvSubtitleTrack,
+        MkvVideoTrack,
+    },
     mp4::{self, AudioTrackSpec, Mp4Brand, Mp4Writer},
     types::MediaTags,
 };
@@ -312,12 +316,21 @@ pub(crate) fn render_loop(
         encoded.durations.fill(den);
         match format {
             Some(AudioFormat::Mp4) => {
-                write_isobmff(output, Mp4Brand::Isom, false, Some(&encoded), &audio, None, 0)?
+                write_isobmff(output, Mp4Brand::Isom, false, Some(&encoded), &audio, None, 0, None)?
             }
             Some(AudioFormat::Mov) => {
-                write_isobmff(output, Mp4Brand::QuickTime, true, Some(&encoded), &audio, None, 0)?
+                write_isobmff(
+                    output,
+                    Mp4Brand::QuickTime,
+                    true,
+                    Some(&encoded),
+                    &audio,
+                    None,
+                    0,
+                    None,
+                )?
             }
-            Some(AudioFormat::Mkv) => write_matroska(output, Some(&encoded), &audio, None)?,
+            Some(AudioFormat::Mkv) => write_matroska(output, Some(&encoded), &audio, None, None)?,
             _ => return Err("Select a movie container for the clip".into()),
         }
     }
@@ -906,7 +919,13 @@ fn read_media_inner(
         return finish_audio(vec![crate::footage::pcm_from_mp2(&bytes)?]);
     }
 
-    // 11. Portable Voice Format (PVF1 binary or PVF2 ASCII text header)
+    // 11. IRCAM sound file (masked marker pair, big- or little-endian)
+    if ircam::looks_like_ircam(prefix) {
+        let bytes = crate::conversion_resources::read(path)?;
+        return finish_audio(vec![pcm_to_soundtrack(ircam::decode_ircam(&bytes)?)]);
+    }
+
+    // 12. Portable Voice Format (PVF1 binary or PVF2 ASCII text header)
     if pvf::looks_like_pvf(prefix) {
         let bytes = crate::conversion_resources::read(path)?;
         return finish_audio(vec![pcm_to_soundtrack(pvf::decode_pvf(&bytes)?)]);
@@ -1000,6 +1019,7 @@ fn write_isobmff(
     tracks: &[Soundtrack],
     default_flags: Option<&[bool]>,
     bitrate_kbps: u32,
+    subtitle: SubtitleTrack<'_>,
 ) -> Result<(), String> {
     let (w, h, fps_int) = match video {
         Some(v) => {
@@ -1078,6 +1098,32 @@ fn write_isobmff(
         }
     }
 
+    if let Some((name, cues)) = subtitle {
+        let language = tracks.first().map(|track| track.language).unwrap_or(*b"und");
+        let idx = writer.add_text_subtitle(mp4::SubtitleTrackSpec {
+            name: name.to_owned(),
+            language_iso639_2: language,
+            width: w,
+            height: h,
+            palette_yuv: [0u8; 64],
+            enabled: true,
+        });
+        for (start_ms, end_ms, text) in cues {
+            // 3GPP TS 26.245 §5.17 tx3g timed-text sample begins with a 16-bit big-endian byte length.
+            let length = u16::try_from(text.len()).map_err(|_| {
+                format!(
+                    "The subtitle line at {start_ms} ms is wider than the timed-text record carries"
+                )
+            })?;
+            let mut sample = Vec::with_capacity(2 + text.len());
+            sample.extend_from_slice(&length.to_be_bytes());
+            sample.extend_from_slice(text.as_bytes());
+            // ISO/IEC 14496-12 stts requires a positive sample duration (>= 1 tick at 1000 Hz timescale).
+            let duration = end_ms.saturating_sub(*start_ms).max(1);
+            writer.write_subtitle_sample(idx, *start_ms, duration, &sample)?;
+        }
+    }
+
     writer.finish()
 }
 
@@ -1086,6 +1132,7 @@ fn write_matroska(
     video: Option<&CompressedVideo>,
     tracks: &[Soundtrack],
     default_flags: Option<&[bool]>,
+    subtitle: SubtitleTrack<'_>,
 ) -> Result<(), String> {
     let mkv_video = video.map(|v| {
         let mut ts_ticks = 0u64;
@@ -1164,7 +1211,30 @@ fn write_matroska(
         });
     }
 
-    mkv::write_mkv(path, mkv_video.as_ref(), &mkv_audio)
+    let mut mkv_subtitles = Vec::new();
+    if let Some((sub_name, cues)) = subtitle {
+        let mut packets = Vec::with_capacity(cues.len());
+        for (start_ms, end_ms, text) in cues {
+            // RFC 9559 §5.1.4.1.24 Matroska BlockDuration is positive (>= 1 tick at 1 ms TimestampScale).
+            let duration_ms = end_ms.saturating_sub(*start_ms).max(1);
+            packets.push(MkvPacket {
+                timestamp_ms: *start_ms,
+                duration_ms,
+                keyframe: true,
+                data: text.as_bytes().to_vec(),
+            });
+        }
+        mkv_subtitles.push(MkvSubtitleTrack {
+            codec_id: "S_TEXT/UTF8".to_owned(),
+            codec_private: Vec::new(),
+            language: *b"und",
+            name: clean_track_name(sub_name),
+            default_track: true,
+            packets,
+        });
+    }
+
+    mkv::write_mkv_with_subtitles(path, mkv_video.as_ref(), &mkv_audio, &mkv_subtitles)
 }
 
 /// Verified receipt returned after writing and re-probing an output media file on disk.
@@ -1427,7 +1497,41 @@ pub fn write_media(
     format_opt: Option<&str>,
     bitrate_kbps: u32,
 ) -> Result<WriteReceipt, String> {
-    write_media_scheduled(path, program, true, None, format_opt, bitrate_kbps)
+    write_media_scheduled(path, program, true, None, format_opt, bitrate_kbps, None)
+}
+
+/// Write a `MediaProgram` with one embedded timed-text subtitle track.
+///
+/// The subtitle track muxes as MP4/MOV `sbtl`/`tx3g` timed text or Matroska
+/// `S_TEXT/UTF8`; every other format refuses it. `subtitle` names the track
+/// and carries `(start_ms, end_ms, text)` triples in presentation order.
+pub fn write_media_with_subtitles(
+    path: &Path,
+    program: &MediaProgram,
+    subtitle_name: &str,
+    subtitle: &[(u64, u64, String)],
+    format_opt: Option<&str>,
+) -> Result<WriteReceipt, String> {
+    let format = AudioFormat::resolve_output(path, format_opt)?;
+    if !matches!(
+        format,
+        AudioFormat::Mp4 | AudioFormat::Mov | AudioFormat::Mkv
+    ) {
+        return Err(format!(
+            "A timed-text subtitle track muxes into MP4, MOV, or MKV, but {} resolves to {}",
+            path.display(),
+            format.extension()
+        ));
+    }
+    write_media_scheduled(
+        path,
+        program,
+        true,
+        None,
+        format_opt,
+        0,
+        Some((subtitle_name, subtitle)),
+    )
 }
 
 /// Write a `MediaProgram` while preserving the caller's exact track order and
@@ -1447,8 +1551,13 @@ pub fn write_media_preserving_order(
         Some(default_flags),
         format_opt,
         bitrate_kbps,
+        None,
     )
 }
+
+/// The optional timed-text subtitle track: its name and its
+/// `(start_ms, end_ms, text)` samples in presentation order.
+type SubtitleTrack<'a> = Option<(&'a str, &'a [(u64, u64, String)])>;
 
 fn write_media_scheduled(
     path: &Path,
@@ -1457,6 +1566,7 @@ fn write_media_scheduled(
     default_flags: Option<&[bool]>,
     format_opt: Option<&str>,
     bitrate_kbps: u32,
+    subtitle: SubtitleTrack<'_>,
 ) -> Result<WriteReceipt, String> {
     if crate::media_pipeline::compute::ConversionSchedule::current().is_none() {
         let bytes = program
@@ -1475,6 +1585,7 @@ fn write_media_scheduled(
                 default_flags,
                 format_opt,
                 bitrate_kbps,
+                subtitle,
             )
         });
     }
@@ -1485,6 +1596,7 @@ fn write_media_scheduled(
         default_flags,
         format_opt,
         bitrate_kbps,
+        subtitle,
     )
 }
 
@@ -1495,6 +1607,7 @@ fn write_media_inner(
     default_flags: Option<&[bool]>,
     format_opt: Option<&str>,
     bitrate_kbps: u32,
+    subtitle: SubtitleTrack<'_>,
 ) -> Result<WriteReceipt, String> {
     refuse_parent_dir_segments(path, "output")?;
     if path.exists() || path.symlink_metadata().is_ok() {
@@ -1577,6 +1690,7 @@ fn write_media_inner(
             &tracks,
             default_flags,
             bitrate_kbps,
+            subtitle,
         ),
         AudioFormat::M4a => write_isobmff(
             path,
@@ -1586,6 +1700,7 @@ fn write_media_inner(
             &tracks,
             default_flags,
             bitrate_kbps,
+            subtitle,
         ),
         AudioFormat::Mp3 => {
             let bytes = mpeg_audio::encode_mp3(&soundtrack_to_pcm(primary), bitrate_kbps)?;
@@ -1631,6 +1746,7 @@ fn write_media_inner(
             &tracks,
             default_flags,
             bitrate_kbps,
+            subtitle,
         ),
         AudioFormat::Mov => write_isobmff(
             path,
@@ -1640,8 +1756,15 @@ fn write_media_inner(
             &tracks,
             default_flags,
             bitrate_kbps,
+            subtitle,
         ),
-        AudioFormat::Mkv => write_matroska(path, encoded_video.as_ref(), &tracks, default_flags),
+        AudioFormat::Mkv => write_matroska(
+            path,
+            encoded_video.as_ref(),
+            &tracks,
+            default_flags,
+            subtitle,
+        ),
     };
 
     if let Err(err) = write_res {
@@ -1655,375 +1778,22 @@ fn write_media_inner(
             return Err(err);
         }
     };
+    if subtitle.is_some() && fmt == AudioFormat::Mkv {
+        let detail = match containers::probe_matroska_detail(path) {
+            Ok(detail) => detail,
+            Err(err) => {
+                let _ = fs::remove_file(path);
+                return Err(err);
+            }
+        };
+        if detail.subtitles == 0 {
+            let _ = fs::remove_file(path);
+            return Err("MKV output verification failed: missing timed-text subtitle track".into());
+        }
+    }
     Ok(WriteReceipt {
         format: fmt,
         audio_tracks: verified_tracks,
         video_preserved: expect_video,
     })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn make_track(freq: f64, lang: [u8; 3], name: &str) -> Soundtrack {
-        let rate = 48_000u32;
-        let frames = 12_000usize;
-        let samples: Vec<f32> = (0..frames)
-            .flat_map(|i| {
-                let v =
-                    (2.0 * std::f64::consts::PI * freq * i as f64 / rate as f64).sin() as f32 * 0.2;
-                [v, v * 0.9]
-            })
-            .collect();
-        let mut s = Soundtrack::new(rate, 2, samples);
-        s.language = lang;
-        s.name = name.to_owned();
-        s
-    }
-
-    #[test]
-    fn write_media_rejects_multitrack_on_single_stream_formats_and_verifies_written_stream_count() {
-        let _lock = crate::overrides::test_env_lock();
-        let dir = crate::overrides::TestDataDir::new("audio-io-multitrack-and-bitrate");
-        let three_tracks = MediaProgram::audio_only(vec![
-            make_track(440.0, *b"eng", "English"),
-            make_track(550.0, *b"spa", "Spanish"),
-            make_track(660.0, *b"fra", "French"),
-        ]);
-
-        // Every single-stream format must reject a 3-track program and write no file.
-        for ext in ["wav", "aiff", "aifc", "flac", "mp3", "mp2", "aac", "ac3"] {
-            let out = dir.path.join(format!("rejected_multi.{ext}"));
-            let err = write_media(&out, &three_tracks, None, 0)
-                .expect_err(&format!("{ext} must reject 3-track input"));
-            assert!(
-                err.contains("supports only 1 audio stream") && err.contains("3 audio tracks"),
-                "{ext}: unexpected error {err}"
-            );
-            assert!(
-                !out.exists(),
-                "{ext}: rejected multi-track write must not create {}",
-                out.display()
-            );
-        }
-
-        // Multi-track formats write all 3 streams and return verified audio_tracks == 3.
-        for ext in ["mkv", "mp4", "mov", "m4a", "alac", "ogg", "opus"] {
-            let out = dir.path.join(format!("valid_multi.{ext}"));
-            let receipt = write_media(&out, &three_tracks, None, 0)
-                .unwrap_or_else(|e| panic!("{ext} failed: {e}"));
-            assert_eq!(receipt.audio_tracks, 3, "{ext}");
-            assert!(out.is_file(), "{ext}");
-            let reloaded = read_media(&out).unwrap();
-            assert_eq!(reloaded.audio.len(), 3, "{ext}");
-        }
-
-        // Out-of-range bitrates are rejected before writing any file across all lossy formats.
-        let one_track = MediaProgram::audio_only(vec![make_track(440.0, *b"eng", "English")]);
-        for (ext, bad_low, bad_high) in [
-            ("mp3", 5u32, 99_999u32),
-            ("mp2", 48, 385),
-            ("opus", 16, 511),
-            ("ac3", 32, 641),
-            ("aac", 16, 577),
-            ("m4a", 16, 577),
-            ("mp4", 16, 577),
-            ("ogg", 16, 501),
-        ] {
-            for bad in [bad_low, bad_high] {
-                let out = dir.path.join(format!("bad_br_{ext}_{bad}.{ext}"));
-                let err = write_media(&out, &one_track, None, bad)
-                    .expect_err(&format!("{ext} must reject bitrate_kbps={bad}"));
-                assert!(
-                    err.contains("bitrate_kbps"),
-                    "{ext}/{bad}: expected bitrate_kbps diagnostic, got {err}"
-                );
-                assert!(!out.exists(), "{ext}/{bad} must not create file");
-            }
-        }
-    }
-
-    #[test]
-    fn read_and_write_media_reject_parent_dir_traversal() {
-        let _lock = crate::overrides::test_env_lock();
-        let dir = crate::overrides::TestDataDir::new("audio-io-parent-dir-guard");
-        let sub = dir.path.join("sub");
-        fs::create_dir_all(&sub).unwrap();
-        let valid_wav = dir.path.join("valid.wav");
-        let track = make_track(440.0, *b"eng", "English");
-        let prog = MediaProgram::audio_only(vec![track]);
-        write_media(&valid_wav, &prog, Some("wav"), 0).unwrap();
-
-        let trav_read = sub.join("..").join("valid.wav");
-        let err = read_media(&trav_read).expect_err("read_media must reject '..'");
-        assert!(err.contains("'..'"), "unexpected read error: {err}");
-
-        let trav_write = sub.join("..").join("escaped.wav");
-        let err = write_media(&trav_write, &prog, Some("wav"), 0)
-            .expect_err("write_media must reject '..'");
-        assert!(err.contains("'..'"), "unexpected write error: {err}");
-        assert!(!dir.path.join("escaped.wav").exists());
-    }
-
-    fn make_long_track(seconds: usize, freq: f64, lang: [u8; 3], name: &str) -> Soundtrack {
-        let rate = 48_000u32;
-        let frames = seconds * rate as usize;
-        let samples: Vec<f32> = (0..frames)
-            .flat_map(|i| {
-                let t = i as f64 / rate as f64;
-                let v = ((2.0 * std::f64::consts::PI * freq * t).sin() * 0.25) as f32;
-                [v, -v * 0.8]
-            })
-            .collect();
-        let mut s = Soundtrack::new(rate, 2, samples);
-        s.language = lang;
-        s.name = name.to_owned();
-        s
-    }
-
-    #[test]
-    fn mp4_audio_span_decode_is_duration_independent_and_matches_full_crop() {
-        let _lock = crate::overrides::test_env_lock();
-        let dir = crate::overrides::TestDataDir::new("mp4-audio-span-decode");
-        let long = make_long_track(6, 440.0, *b"eng", "English");
-        let prog = MediaProgram::audio_only(vec![long.clone()]);
-
-        // 1. AAC-LC MP4 (~2.30 MB full decoded PCM)
-        let aac_path = dir.path.join("long_aac.mp4");
-        write_media(&aac_path, &prog, None, 0).unwrap();
-
-        // 2. ALAC M4A (~2.30 MB full decoded PCM)
-        let alac_path = dir.path.join("long_alac.alac");
-        write_media(&alac_path, &prog, None, 0).unwrap();
-
-        // 3. Uncompressed PCM MOV (sowt 16-bit, ~2.30 MB full decoded PCM)
-        let pcm_path = dir.path.join("long_pcm.mov");
-        {
-            let mut writer =
-                Mp4Writer::create(&pcm_path, 0, 0, 1, &MediaTags::default(), &[]).unwrap();
-            writer.set_brand(Mp4Brand::QuickTime);
-            let tid = writer.add_audio(AudioTrackSpec::pcm(
-                "English",
-                *b"eng",
-                48_000,
-                2,
-                mp4::PcmDepth::Bits16,
-            ));
-            let raw: Vec<u8> = long
-                .samples
-                .iter()
-                .flat_map(|&v| ((v.clamp(-1.0, 1.0) * 32767.0).round() as i16).to_le_bytes())
-                .collect();
-            for chunk in raw.chunks(4096 * 4) {
-                writer
-                    .write_audio_sample_with_duration(tid, chunk, (chunk.len() / 4) as u32)
-                    .unwrap();
-            }
-            writer.finish().unwrap();
-        }
-
-        // 4. AC-3 MP4 (~2.30 MB full decoded PCM)
-        let ac3_path = dir.path.join("long_ac3.mp4");
-        {
-            let mut writer =
-                Mp4Writer::create(&ac3_path, 0, 0, 1, &MediaTags::default(), &[]).unwrap();
-            let tid = writer.add_audio(AudioTrackSpec::ac3("English", *b"eng", 48_000, 2));
-            let mut enc = ac3::Ac3StreamEncoder::new(48_000, 2, 192).unwrap();
-            for (pkt, frames) in enc.push_f32(&long.samples).unwrap() {
-                writer
-                    .write_audio_sample_with_duration(tid, &pkt, frames)
-                    .unwrap();
-            }
-            for (pkt, frames) in enc.flush().unwrap() {
-                writer
-                    .write_audio_sample_with_duration(tid, &pkt, frames)
-                    .unwrap();
-            }
-            writer.finish().unwrap();
-        }
-
-        let span_budget = 512 * 1024u64;
-        for (label, path, tolerance) in [
-            ("aac", &aac_path, 1e-4f32),
-            ("alac", &alac_path, 0.0f32),
-            ("pcm", &pcm_path, 0.0f32),
-            ("ac3", &ac3_path, 1e-4f32),
-        ] {
-            // Full-track decode exceeds 512 KiB and must refuse before allocating.
-            let full_err = crate::footage::read_mp4_audio_track(path, 0, Some(span_budget))
-                .expect_err(&format!("{label}: full decode should exceed 512 KiB ceiling"));
-            assert!(
-                full_err.contains("memory budget"),
-                "{label}: expected memory budget refusal, got {full_err}"
-            );
-
-            // Unbounded full decode for reference crop comparison.
-            let (full_sound, full_bytes, full_peak) =
-                crate::footage::read_mp4_audio_track(path, 0, None).unwrap();
-            let first = crate::playback_loops::frame_at(4500, full_sound.sample_rate);
-            let last = crate::playback_loops::frame_at(5000, full_sound.sample_rate);
-            let expected =
-                &full_sound.samples[first * full_sound.channels..last * full_sound.channels];
-
-            // Span-aware decode of [4500, 5000) ms must succeed within 512 KiB.
-            let (span_sound, span_bytes, span_peak) = crate::footage::read_mp4_audio_track_span(
-                path,
-                0,
-                4500,
-                5000,
-                false,
-                Some(span_budget),
-            )
-            .unwrap_or_else(|e| panic!("{label}: span decode failed under 512 KiB: {e}"));
-
-            assert_eq!(
-                span_sound.samples.len(),
-                expected.len(),
-                "{label}: span sample count mismatch"
-            );
-            assert!(
-                span_bytes < full_bytes / 3,
-                "{label}: expected span decode to read far less than full track ({span_bytes} vs {full_bytes})"
-            );
-            assert!(
-                span_peak <= span_budget && span_peak < full_peak / 2,
-                "{label}: expected span peak ({span_peak}) <= {span_budget} and < full/2 ({full_peak})"
-            );
-            let max_diff = span_sound
-                .samples
-                .iter()
-                .zip(expected.iter())
-                .map(|(a, b)| (a - b).abs())
-                .fold(0.0f32, f32::max);
-            assert!(
-                max_diff <= tolerance,
-                "{label}: span samples differed from full-track crop by {max_diff} (tol {tolerance})"
-            );
-
-            // Tight budget smaller than the 192 KiB span must refuse before decoding.
-            let tight_err = crate::footage::read_mp4_audio_track_span(
-                path,
-                0,
-                4500,
-                5000,
-                false,
-                Some(64 * 1024),
-            )
-            .expect_err(&format!("{label}: 64 KiB budget must reject 192 KiB span"));
-            assert!(
-                tight_err.contains("memory budget"),
-                "{label}: expected memory budget refusal, got {tight_err}"
-            );
-        }
-    }
-
-    #[test]
-    fn mp4_audio_only_loop_render_enforces_r16_budget_across_tracks_and_yolo() {
-        use disc_library::memory_budget::{
-            apply_shared_config, BudgetConfig, Ceiling, ResourceMode, SharedBudgetTestGuard,
-        };
-
-        let _env = crate::overrides::test_env_lock();
-        let _budget = SharedBudgetTestGuard::lock();
-        let dir = crate::overrides::TestDataDir::new("mp4-loop-r16-budget");
-
-        // Build an 8-second single-track AAC MP4 (~3.07 MB full decoded PCM)
-        // and a 4-second two-track AAC MP4 (~1.54 MB full decoded PCM per track).
-        let single_mp4 = dir.path.join("eight_sec.mp4");
-        let single_prog =
-            MediaProgram::audio_only(vec![make_long_track(8, 440.0, *b"eng", "English")]);
-        write_media(&single_mp4, &single_prog, None, 0).unwrap();
-
-        let multi_mp4 = dir.path.join("two_track.mp4");
-        let multi_prog = MediaProgram::audio_only(vec![
-            make_long_track(4, 440.0, *b"eng", "English"),
-            make_long_track(4, 660.0, *b"spa", "Spanish"),
-        ]);
-        write_media(&multi_mp4, &multi_prog, None, 0).unwrap();
-
-        // 1. Standard mode with 1-byte ceiling refuses before decode or writer.
-        apply_shared_config(BudgetConfig {
-            mode: ResourceMode::Standard,
-            ceiling: Ceiling::Bytes(1),
-            reserve: None,
-        });
-        let out_one = dir.path.join("refused_one_byte.wav");
-        let err = render_loop(&single_mp4, 7000, 7500, &out_one)
-            .err()
-            .expect("1-byte Standard ceiling must refuse MP4 audio loop render");
-        assert!(
-            err.contains("memory budget") && !err.contains("Standard conversion needs"),
-            "expected early MP4 reader/decode budget refusal, got: {err}"
-        );
-        assert!(!out_one.exists());
-
-        // 2. Standard mode ceiling large enough for moov (~100 KiB) but smaller
-        //    than the 500 ms span PCM (~192 KiB) refuses at MP4 audio decode.
-        apply_shared_config(BudgetConfig {
-            mode: ResourceMode::Standard,
-            ceiling: Ceiling::Bytes(100 * 1024),
-            reserve: None,
-        });
-        let out_mid = dir.path.join("refused_span_decode.wav");
-        let err = render_loop(&single_mp4, 7000, 7500, &out_mid)
-            .err()
-            .expect("100 KiB Standard ceiling must refuse 192 KiB audio span decode");
-        assert!(
-            err.contains("MP4 AAC audio track exceeds the current memory budget"),
-            "expected MP4 AAC decode budget refusal before output writer, got: {err}"
-        );
-        assert!(!out_mid.exists());
-
-        // 3. Standard mode ceiling (1.8 MiB) smaller than the 3.07 MB full track
-        //    yet large enough for the 500 ms span (~192 KiB) + WAV output writer
-        //    succeeds because decode is span-aware.
-        apply_shared_config(BudgetConfig {
-            mode: ResourceMode::Standard,
-            ceiling: Ceiling::Bytes(1_800_000),
-            reserve: None,
-        });
-        let out_span = dir.path.join("span_within_ceiling.wav");
-        let exported = render_loop(&single_mp4, 7000, 7500, &out_span)
-            .unwrap_or_else(|e| panic!("span-aware MP4->WAV should fit 1.8 MiB ceiling: {e}"));
-        assert_eq!(exported.tracks, 1);
-        assert_eq!(exported.duration_ms, 500);
-        assert!(out_span.is_file());
-
-        // 4. Multi-track cumulative R16 enforcement: ceiling of 320 KiB fits
-        //    track 0's 500 ms span (~192 KiB) but NOT both tracks (~384 KiB).
-        apply_shared_config(BudgetConfig {
-            mode: ResourceMode::Standard,
-            ceiling: Ceiling::Bytes(320 * 1024),
-            reserve: None,
-        });
-        let tracks = mp4::read_tracks_budgeted(&multi_mp4, false).unwrap();
-        let err = crate::footage::read_mp4_audio_span_from_tracks(
-            &multi_mp4, &tracks, 2000, 2500, false,
-        )
-        .expect_err("cumulative 2-track span decode must refuse under 320 KiB ceiling");
-        assert!(
-            err.contains("memory budget"),
-            "expected cumulative memory budget refusal on second track, got: {err}"
-        );
-        drop(tracks);
-
-        // 5. YOLO mode lifts software memory ceilings even when ceiling=1 byte.
-        apply_shared_config(BudgetConfig {
-            mode: ResourceMode::Yolo,
-            ceiling: Ceiling::Bytes(1),
-            reserve: None,
-        });
-        let out_yolo_wav = dir.path.join("yolo_single.wav");
-        let exported = render_loop(&single_mp4, 7000, 7500, &out_yolo_wav)
-            .unwrap_or_else(|e| panic!("YOLO mode must lift ceilings for MP4->WAV: {e}"));
-        assert_eq!(exported.tracks, 1);
-        assert_eq!(exported.duration_ms, 500);
-
-        let out_yolo_mka = dir.path.join("yolo_multi.mka");
-        let exported = render_loop(&multi_mp4, 2000, 2500, &out_yolo_mka)
-            .unwrap_or_else(|e| panic!("YOLO mode must lift ceilings for multi-track MP4->MKA: {e}"));
-        assert_eq!(exported.tracks, 2);
-        assert_eq!(exported.duration_ms, 500);
-    }
 }

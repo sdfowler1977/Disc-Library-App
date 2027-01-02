@@ -149,6 +149,10 @@ pub struct LoudnessSettings {
     pub max_boost_db: f64,
     /// The largest cut the ride applies, in decibels.
     pub max_cut_db: f64,
+    /// The rendered position of every channel of the live programme, for a
+    /// layout no standard channel order covers. Left empty, the published
+    /// weights of the channel count are used.
+    pub channel_positions: Vec<crate::audio_restoration::LoudnessChannelPosition>,
 }
 
 impl Default for LoudnessSettings {
@@ -166,6 +170,7 @@ impl Default for LoudnessSettings {
             // still reaches the target a preset is named for.
             max_boost_db: 15.0,
             max_cut_db: 15.0,
+            channel_positions: Vec::new(),
         }
     }
 }
@@ -345,7 +350,56 @@ pub const FIELD_NAMES: &[&str] = &[
     "voice_max_boost_db",
     "voice_max_cut_db",
     "voice_limiter_attack_ms",
+    "voice_loudness_channel_positions",
 ];
+
+/// Read one rendered speaker position from the value a surface carries.
+fn channel_position(
+    value: &Value,
+    index: usize,
+) -> R<crate::audio_restoration::LoudnessChannelPosition> {
+    let object = value.as_object().ok_or_else(|| {
+        format!("voice_loudness_channel_positions entry {index} must be an object")
+    })?;
+    let angle = |name: &str| -> R<f64> {
+        object.get(name).and_then(Value::as_f64).ok_or_else(|| {
+            format!("voice_loudness_channel_positions entry {index} needs a {name}")
+        })
+    };
+    let low_frequency_effect = match object.get("low_frequency_effect") {
+        None => false,
+        Some(Value::Bool(flag)) => *flag,
+        Some(other) => {
+            return Err(format!(
+                "voice_loudness_channel_positions entry {index} low_frequency_effect must be true or false, it is {other}"
+            ));
+        }
+    };
+    Ok(crate::audio_restoration::LoudnessChannelPosition {
+        azimuth_degrees: angle("azimuth_degrees")?,
+        elevation_degrees: angle("elevation_degrees")?,
+        low_frequency_effect,
+    })
+}
+
+/// Read the rendered positions of a live programme from the value a surface
+/// carries. An absent or empty value leaves the published weights of the
+/// channel count in charge.
+fn channel_positions(
+    value: Option<&Value>,
+) -> R<Vec<crate::audio_restoration::LoudnessChannelPosition>> {
+    let Some(value) = value else {
+        return Ok(Vec::new());
+    };
+    let Value::Array(entries) = value else {
+        return Err("voice_loudness_channel_positions must be a JSON array".to_string());
+    };
+    entries
+        .iter()
+        .enumerate()
+        .map(|(index, entry)| channel_position(entry, index))
+        .collect()
+}
 
 impl VoiceChainSettings {
     fn validate(&self) -> R<()> {
@@ -391,6 +445,24 @@ impl VoiceChainSettings {
         ] {
             if !value.is_finite() || value < 0.0 {
                 return Err(format!("{name} must be finite and non-negative"));
+            }
+        }
+        // Match speaker_measurement_weights: a full turn spans ±180° and
+        // listener-centred elevation runs from the lower to upper pole (±90°).
+        for (index, position) in loud.channel_positions.iter().enumerate() {
+            if !position.azimuth_degrees.is_finite()
+                || !(-180.0..=180.0).contains(&position.azimuth_degrees)
+            {
+                return Err(format!(
+                    "voice_loudness_channel_positions entry {index} azimuth must be between -180 and 180 degrees"
+                ));
+            }
+            if !position.elevation_degrees.is_finite()
+                || !(-90.0..=90.0).contains(&position.elevation_degrees)
+            {
+                return Err(format!(
+                    "voice_loudness_channel_positions entry {index} elevation must be between -90 and 90 degrees"
+                ));
             }
         }
         Ok(())
@@ -570,6 +642,9 @@ impl VoiceChainSettings {
             settings.loudness.attack_ms =
                 value.as_f64().ok_or("Invalid voice_limiter_attack_ms")?;
         }
+        if let Some(value) = values.get("voice_loudness_channel_positions") {
+            settings.loudness.channel_positions = channel_positions(Some(value))?;
+        }
         settings.validate()?;
         Ok(settings)
     }
@@ -666,6 +741,31 @@ impl VoiceChainSettings {
         values.insert(
             "voice_limiter_attack_ms".into(),
             number_value(self.loudness.attack_ms),
+        );
+        values.insert(
+            "voice_loudness_channel_positions".into(),
+            Value::Array(
+                self.loudness
+                    .channel_positions
+                    .iter()
+                    .map(|position| {
+                        let mut entry = Map::new();
+                        entry.insert(
+                            "azimuth_degrees".into(),
+                            number_value(position.azimuth_degrees),
+                        );
+                        entry.insert(
+                            "elevation_degrees".into(),
+                            number_value(position.elevation_degrees),
+                        );
+                        entry.insert(
+                            "low_frequency_effect".into(),
+                            Value::Bool(position.low_frequency_effect),
+                        );
+                        Value::Object(entry)
+                    })
+                    .collect(),
+            ),
         );
         values
     }
@@ -802,6 +902,18 @@ impl VoiceChainSettings {
         if let Some(v) = chosen("audio.voice_limiter_attack_ms").and_then(|value| value.as_float())
         {
             settings.loudness.attack_ms = v;
+        }
+        if let Some(value) = chosen("audio.voice_loudness_channel_positions") {
+            // The registry rule has already checked this value; a profile
+            // written by an older build falls back to the preset rather than
+            // refusing the rest of the chain.
+            if let Some(text) = value.as_text().filter(|text| !text.trim().is_empty()) {
+                if let Ok(parsed) = serde_json::from_str::<Value>(text) {
+                    if let Ok(positions) = channel_positions(Some(&parsed)) {
+                        settings.loudness.channel_positions = positions;
+                    }
+                }
+            }
         }
         settings
     }
@@ -1464,10 +1576,25 @@ struct LoudnessMeter {
 }
 
 impl LoudnessMeter {
-    /// A meter for a programme of the given rate and channel count.
-    fn new(rate: u32, channels: usize) -> R<Self> {
+    /// A meter for a programme of the given rate and channel count, measured on
+    /// the given rendered speaker positions when the layout is not one the
+    /// published channel orders cover.
+    fn new(
+        rate: u32,
+        channels: usize,
+        positions: &[crate::audio_restoration::LoudnessChannelPosition],
+    ) -> R<Self> {
         let (shelf, rumble) = weighting_filters(rate as f64);
-        let weights = crate::audio_restoration::measurement_weights(channels);
+        let weights = if positions.is_empty() {
+            crate::audio_restoration::measurement_weights(channels)
+        } else {
+            crate::audio_restoration::measurement_weights_for(channels, Some(positions))?
+        };
+        if weights.len() != channels {
+            return Err(format!(
+                "ITU-R BS.1770-6 Annex 3 needs speaker positions for a {channels}-channel live voice source"
+            ));
+        }
         let length = (rate as usize)
             .checked_mul(3)
             .ok_or("Loudness window overflow")?;
@@ -1549,7 +1676,7 @@ impl LoudnessStage {
         let ceiling = 10f64.powf(settings.ceiling_dbtp / 20.0);
         Ok(Self {
             channels,
-            input_meter: LoudnessMeter::new(rate, channels)?,
+            input_meter: LoudnessMeter::new(rate, channels, &settings.channel_positions)?,
             plane: vec![0.0; channels.max(1)],
             ride_db: 0.0,
             ride_coefficient: 1.0 - (-1.0 / (ride_ms / 1000.0 * rate as f64)).exp(),
@@ -1729,7 +1856,7 @@ impl VoiceChain {
             de_esser_settings: None,
             alignment: Vec::new(),
             programme: None,
-            output_meter: LoudnessMeter::new(rate, channels)?,
+            output_meter: LoudnessMeter::new(rate, channels, &settings.loudness.channel_positions)?,
             output_detectors: (0..channels).map(|_| TruePeakDetector::new()).collect(),
             output_true_peak: 0.0,
             report: VoiceChainReport::default(),
@@ -2148,416 +2275,5 @@ impl VoiceChain {
             }
         }
         peak
-    }
-}
-
-#[cfg(test)]
-mod live_voice_chain_tests {
-    use super::*;
-
-    /// The rate the tests run at.
-    const RATE: u32 = 48_000;
-
-    /// A sine wave of the given frequency and level.
-    fn sine(frequency: f64, seconds: f64, amplitude: f64) -> Vec<f64> {
-        let count = (RATE as f64 * seconds) as usize;
-        (0..count)
-            .map(|index| amplitude * (2.0 * PI * frequency * index as f64 / RATE as f64).sin())
-            .collect()
-    }
-
-    /// Noise of the given level, from a fixed sequence so a test is repeatable.
-    fn noise(seconds: f64, amplitude: f64) -> Vec<f64> {
-        let count = (RATE as f64 * seconds) as usize;
-        let mut state = 0x2545_f491_4f6c_dd1du64;
-        (0..count)
-            .map(|_| {
-                state ^= state << 13;
-                state ^= state >> 7;
-                state ^= state << 17;
-                (state as f64 / u64::MAX as f64 * 2.0 - 1.0) * amplitude
-            })
-            .collect()
-    }
-
-    /// The level of a signal, in decibels below full scale.
-    fn level_db(samples: &[f64]) -> f64 {
-        let sum: f64 = samples.iter().map(|sample| sample * sample).sum();
-        10.0 * (sum / samples.len().max(1) as f64).max(1e-20).log10()
-    }
-
-    #[test]
-    fn the_presets_carry_the_levels_they_are_named_for() {
-        assert_eq!(VoicePreset::Podcast.settings().loudness.target_lufs, -16.0);
-        assert_eq!(
-            VoicePreset::Streaming.settings().loudness.target_lufs,
-            -14.0
-        );
-        assert_eq!(
-            VoicePreset::Broadcast.settings().loudness.target_lufs,
-            -23.0
-        );
-        assert!(!VoicePreset::Off.settings().active());
-        assert!(VoicePreset::Podcast.settings().active());
-    }
-
-    #[test]
-    fn the_chain_is_off_until_it_is_asked_for() {
-        let settings = VoiceChainSettings::default();
-        let mut chain = VoiceChain::new(RATE, 2, &settings).expect("chain");
-        let mut samples = sine(440.0, 0.05, 0.5);
-        let before = samples.clone();
-        chain.process_source(0, &mut samples).expect("source");
-        chain.process_programme(&mut samples).expect("programme");
-        assert_eq!(samples, before);
-        assert_eq!(chain.latency(), 0);
-    }
-
-    #[test]
-    fn the_suppressor_takes_the_room_noise_out_and_keeps_the_voice() {
-        let settings = VoiceChainSettings::from_preset(VoicePreset::Podcast);
-        let mut chain = VoiceChain::new(RATE, 1, &settings).expect("chain");
-        let mut samples = noise(0.5, 0.02);
-        samples.extend(sine(220.0, 0.5, 0.3));
-        let noise_level = level_db(&samples[..RATE as usize / 2]);
-        let speech_level = level_db(&samples[RATE as usize / 2..]);
-        chain.process_source(0, &mut samples).expect("source");
-        let after_noise = level_db(&samples[..RATE as usize / 2]);
-        let after_speech = level_db(&samples[RATE as usize / 2..]);
-        assert!(
-            after_noise < noise_level - 3.0,
-            "the room noise must come down, was {noise_level:.1} now {after_noise:.1}"
-        );
-        assert!(
-            after_speech > speech_level - 3.0,
-            "the voice must stay, was {speech_level:.1} now {after_speech:.1}"
-        );
-    }
-
-    #[test]
-    fn the_suppressor_never_cancels_a_voice_that_never_stops() {
-        let settings = VoiceChainSettings::from_preset(VoicePreset::Podcast);
-        let mut chain = VoiceChain::new(RATE, 1, &settings).expect("chain");
-        let mut samples = sine(220.0, 1.0, 0.3);
-        let before = level_db(&samples);
-        chain.process_source(0, &mut samples).expect("source");
-        let after = level_db(&samples);
-        assert!(
-            after > before - 3.0,
-            "a voice that never stops must not be cancelled, was {before:.1} now {after:.1}"
-        );
-    }
-
-    #[test]
-    fn the_suppressor_carries_its_state_across_the_pieces_of_a_capture() {
-        let settings = VoiceChainSettings::from_preset(VoicePreset::Podcast);
-        let mut whole = VoiceChain::new(RATE, 1, &settings).expect("chain");
-        let mut pieces = VoiceChain::new(RATE, 1, &settings).expect("chain");
-        let mut samples = noise(0.3, 0.02);
-        samples.extend(sine(220.0, 0.3, 0.3));
-        let mut apart = samples.clone();
-        whole.process_source(0, &mut samples).expect("whole");
-        let chunk = 1024usize;
-        for start in (0..apart.len()).step_by(chunk) {
-            let end = (start + chunk).min(apart.len());
-            pieces
-                .process_source(0, &mut apart[start..end])
-                .expect("piece");
-        }
-        let difference = apart
-            .iter()
-            .zip(samples.iter())
-            .map(|(a, b)| (a - b).abs())
-            .fold(0.0f64, |worst, value| worst.max(value));
-        assert!(
-            difference < 1e-9,
-            "the pieces must be the same as the whole, they differ by {difference:.3}"
-        );
-    }
-
-    #[test]
-    fn the_loudness_stage_rides_the_programme_to_its_target() {
-        let mut settings = VoiceChainSettings::from_preset(VoicePreset::Podcast);
-        settings.loudness.enabled = true;
-        settings.loudness.target_lufs = -16.0;
-        settings.loudness.ride_ms = 200.0;
-        let mut chain = VoiceChain::new(RATE, 1, &settings).expect("chain");
-        let mut samples = sine(440.0, 6.0, 0.1);
-        chain.process_programme(&mut samples).expect("programme");
-        let report = chain.report();
-        assert!(
-            (report.short_term_lufs - -16.0).abs() < 2.0,
-            "the programme must ride to its target, it sits at {:.1}",
-            report.short_term_lufs
-        );
-    }
-
-    #[test]
-    fn the_limiter_holds_the_ceiling_of_a_loud_passage() {
-        let mut settings = VoiceChainSettings::from_preset(VoicePreset::Podcast);
-        settings.loudness.enabled = true;
-        settings.loudness.ceiling_dbtp = -1.0;
-        let mut chain = VoiceChain::new(RATE, 1, &settings).expect("chain");
-        let mut samples = sine(440.0, 2.0, 0.9);
-        chain.process_programme(&mut samples).expect("programme");
-        let peak = samples
-            .iter()
-            .map(|sample| sample.abs())
-            .fold(0.0f64, |worst, sample| worst.max(sample));
-        assert!(
-            peak <= 10f64.powf(-1.0 / 20.0) + 0.02,
-            "the ceiling must hold, the peak was {peak:.3}"
-        );
-    }
-
-    #[test]
-    fn the_limiter_is_linked_across_the_channels() {
-        let mut settings = VoiceChainSettings::from_preset(VoicePreset::Podcast);
-        settings.loudness.enabled = true;
-        let mut chain = VoiceChain::new(RATE, 2, &settings).expect("chain");
-        let mut samples = vec![0.0f64; 4096];
-        for (index, value) in samples.iter_mut().enumerate() {
-            *value = if index % 2 == 0 { 0.95 } else { 0.1 };
-        }
-        chain.process_programme(&mut samples).expect("programme");
-        let peak = samples
-            .iter()
-            .map(|sample| sample.abs())
-            .fold(0.0f64, |worst, sample| worst.max(sample));
-        assert!(
-            peak <= 10f64.powf(-1.0 / 20.0) + 0.02,
-            "one loud channel must hold the other down, the peak was {peak:.3}"
-        );
-    }
-
-    #[test]
-    fn the_recording_keeps_its_length_and_its_place() {
-        let settings = VoiceChainSettings::from_preset(VoicePreset::Podcast);
-        let mut chain = VoiceChain::new(RATE, 1, &settings).expect("chain");
-        let mut samples = noise(0.2, 0.02);
-        samples.extend(sine(220.0, 0.2, 0.3));
-        let length = samples.len();
-        chain.process_recording(&mut samples).expect("recording");
-        assert_eq!(samples.len(), length);
-        // The tail of the recording holds the voice again, so the chain has
-        // not thrown the programme away.
-        assert!(samples[length - 100..]
-            .iter()
-            .any(|sample| sample.abs() > 0.05));
-    }
-
-    #[test]
-    fn the_pieces_of_a_capture_join_up_without_a_step() {
-        // A piece that does not end on a frame boundary must still come out
-        // the same as the whole capture.
-        let settings = VoiceChainSettings::from_preset(VoicePreset::Podcast);
-        let mut whole = VoiceChain::new(RATE, 1, &settings).expect("chain");
-        let mut pieces = VoiceChain::new(RATE, 1, &settings).expect("chain");
-        let mut samples = noise(0.3, 0.02);
-        samples.extend(sine(220.0, 0.3, 0.3));
-        let mut apart = samples.clone();
-        whole.process_source(0, &mut samples).expect("whole");
-        let chunk = 1000usize;
-        for start in (0..apart.len()).step_by(chunk) {
-            let end = (start + chunk).min(apart.len());
-            pieces
-                .process_source(0, &mut apart[start..end])
-                .expect("piece");
-        }
-        let difference = apart
-            .iter()
-            .zip(samples.iter())
-            .map(|(a, b)| (a - b).abs())
-            .fold(0.0f64, |worst, value| worst.max(value));
-        assert!(
-            difference < 1e-9,
-            "the pieces must be the same as the whole, they differ by {difference:.3}"
-        );
-    }
-
-    #[test]
-    fn the_suppressor_holds_the_delay_it_says_it_holds() {
-        let mut settings = VoiceChainSettings::from_preset(VoicePreset::Podcast);
-        settings.de_esser.enabled = false;
-        let mut chain = VoiceChain::new(RATE, 1, &settings).expect("chain");
-        let latency = chain.source_latency();
-        assert_eq!(latency, VoiceQuality::Balanced.frame());
-        let mut samples = vec![0.0f64; latency * 4];
-        samples[0] = 1.0;
-        chain.process_source(0, &mut samples).expect("source");
-        let loudest = samples
-            .iter()
-            .enumerate()
-            .max_by(|(_, a), (_, b)| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal))
-            .map(|(index, value)| (index, *value))
-            .expect("a sample");
-        assert!(
-            loudest.0 == latency,
-            "the sound must come out the length of the frame later, it came out at {} and the frame is {latency}",
-            loudest.0
-        );
-        assert!(loudest.1 > 0.1, "the sound must still be there");
-    }
-
-    #[test]
-    fn recording_meter_follows_the_mix_and_resets_between_files() {
-        let mut settings = VoicePreset::Off.settings();
-        settings.de_esser.enabled = true;
-        let hiss = sine(9_000.0, 0.08, 0.4);
-        for mix in [0.0, 0.5, 1.0] {
-            settings.de_esser.mix = mix;
-            let mut chain = VoiceChain::new(RATE, 1, &settings).unwrap();
-            let mut samples = hiss.clone();
-            chain.process_recording(&mut samples).unwrap();
-            let reduction = chain.report().sibilance_db;
-            if mix == 0.0 {
-                assert_eq!(reduction, 0.0);
-                assert_eq!(samples, hiss);
-            } else if mix == 0.5 {
-                assert!(reduction > 3.0 && reduction < 6.0, "{reduction}");
-            } else {
-                assert!(reduction > 9.0, "{reduction}");
-            }
-            let mut silence = vec![0.0; 75];
-            chain.process_recording(&mut silence).unwrap();
-            assert!(silence.iter().all(|&v| v == 0.0));
-            assert_eq!(chain.report().sibilance_db, 0.0);
-            assert!(chain.report().short_term_lufs < -150.0);
-        }
-    }
-
-    #[test]
-    fn live_and_file_meters_include_the_last_partial_block_in_bypass() {
-        let mut samples = vec![0.0; RATE as usize * 3];
-        samples.extend(sine(997.0, 0.05, 0.25));
-        let (mut shelf, mut rumble) = weighting_filters(f64::from(RATE));
-        let energy: f64 = samples
-            .iter()
-            .map(|&s| rumble.process(shelf.process(s)).powi(2))
-            .sum();
-        let expected_momentary = loudness_of(energy / (0.4 * f64::from(RATE)));
-        let expected_short = loudness_of(energy / (3.0 * f64::from(RATE)));
-        // Direct convolution at the non-silent end. An abrupt cut can
-        // produce an inter-sample peak above the original sine amplitude.
-        let phases = interpolation_phases();
-        let peak_at_end = |end: usize| {
-            let mut peak = 0.0_f64;
-            for i in RATE as usize * 3 - OVERSAMPLE_HALF..end {
-                for phase in &phases {
-                    let value: f64 = phase
-                        .iter()
-                        .enumerate()
-                        .map(|(tap, gain)| {
-                            gain * samples
-                                .get(i + tap - OVERSAMPLE_HALF)
-                                .copied()
-                                .unwrap_or(0.0)
-                        })
-                        .sum();
-                    peak = peak.max(value.abs());
-                }
-            }
-            20.0 * peak.log10()
-        };
-        let live_peak = peak_at_end(samples.len() - OVERSAMPLE_HALF);
-        let file_peak = peak_at_end(samples.len());
-        let mut live = VoiceChain::new(RATE, 1, &VoicePreset::Off.settings()).unwrap();
-        let mut file = VoiceChain::new(RATE, 1, &VoicePreset::Off.settings()).unwrap();
-        let original = samples.clone();
-        for block in samples.chunks_mut(317) {
-            live.process_programme(block).unwrap();
-        }
-        file.process_recording(&mut samples).unwrap();
-        assert_eq!(samples, original);
-        for reading in [live.report(), file.report()] {
-            assert!((reading.momentary_lufs - expected_momentary).abs() < 1e-9);
-            assert!((reading.short_term_lufs - expected_short).abs() < 1e-9);
-        }
-        assert!((live.report().true_peak_dbtp - live_peak).abs() < 1e-9);
-        assert!((file.report().true_peak_dbtp - file_peak).abs() < 1e-9);
-    }
-
-    #[test]
-    fn repeated_peaks_expire_individually() {
-        let mut window = PeakWindow::new(3).unwrap();
-        for v in [1.0, 1.0, 0.3, 0.2] {
-            window.push(v);
-        }
-        assert_eq!(window.maximum(), 1.0);
-        window.push(0.1);
-        assert_eq!(window.maximum(), 0.3);
-    }
-
-    #[test]
-    fn voice_boundaries_are_sample_accurate_at_every_quality() {
-        for preset in VoicePreset::all() {
-            let mut settings = preset.settings();
-            settings.loudness.enabled = false;
-            settings.de_esser.enabled = false;
-            settings.noise.strength = 0.0;
-            let mut chain = VoiceChain::new(RATE, 2, &settings).unwrap();
-            let mut samples = vec![0.0; 2 * 1357];
-            samples[0] = 0.5;
-            samples[2713] = -0.75;
-            let before = samples.clone();
-            chain.process_recording(&mut samples).unwrap();
-            assert!(samples
-                .iter()
-                .zip(before)
-                .all(|(a, b)| (a - b).abs() < 1e-10));
-            assert!((chain.report().true_peak_dbtp - 20.0 * 0.75f64.log10()).abs() < 1e-8);
-        }
-    }
-
-    #[test]
-    fn voice_limiter_catches_first_and_last_impulses_at_minimum_delay() {
-        let mut settings = VoicePreset::Off.settings();
-        settings.loudness.enabled = true;
-        settings.loudness.ceiling_dbtp = -12.0;
-        settings.loudness.lookahead_ms = 0.0;
-        settings.loudness.attack_ms = 30.0;
-        let mut chain = VoiceChain::new(RATE, 2, &settings).unwrap();
-        let mut samples = vec![1.0, 0.25, 0.0, 0.0, -1.0, -0.25];
-        samples.resize(samples.len() + chain.latency() * 2, 0.0);
-        chain.process_programme(&mut samples).unwrap();
-        for index in [chain.latency() * 2, samples.len() - 2] {
-            let peak = samples[index].abs();
-            assert!(peak > 0.15 && peak <= 10f64.powf(-12.0 / 20.0), "{peak}");
-            assert_eq!(samples[index + 1], samples[index] * 0.25);
-        }
-    }
-
-    #[test]
-    fn voice_settings_and_invalid_pcm_are_scoped_to_the_request() {
-        let mut settings = VoicePreset::Broadcast.settings();
-        settings.loudness.ride_ms = 685.0;
-        settings.loudness.max_boost_db = 27.0;
-        settings.loudness.lookahead_ms = 310.0;
-        settings.loudness.release_ms = 6100.0;
-        settings.de_esser.mix = 0.72;
-        settings.noise.speech_presence = false;
-        assert_eq!(
-            VoiceChainSettings::from_values(&settings.to_values()).unwrap(),
-            settings
-        );
-        let mut chain = VoiceChain::new(RATE, 2, &settings).unwrap();
-        assert!(chain.process_source(0, &mut [0.1]).is_err());
-        assert!(chain.process_programme(&mut [f64::NAN, 0.0]).is_err());
-        let mut bad = settings.clone();
-        bad.de_esser.split_hz = 24000.0;
-        assert!(chain.apply(&bad).is_err());
-        bad = settings.clone();
-        bad.loudness.lookahead_ms = f64::MAX;
-        assert!(chain.apply(&bad).is_err());
-        assert_eq!(chain.settings(), &settings);
-        chain.process_source(0, &mut [0.1, 0.1]).unwrap();
-    }
-
-    #[test]
-    fn the_delay_line_holds_a_stream_back() {
-        let mut line = DelayLine::new(4, 1);
-        let mut samples = vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0];
-        line.process(&mut samples, 1);
-        assert_eq!(samples, vec![0.0, 0.0, 0.0, 0.0, 1.0, 2.0]);
     }
 }

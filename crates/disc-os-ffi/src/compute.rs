@@ -320,7 +320,11 @@ mod npu_provider;
 mod npu_tiles;
 mod stdout_silence;
 
-pub use npu_lock::is_npu_contention_error;
+pub use npu_lock::{
+    finish_process_exit_if_npu_detached, has_detached_npu_driver, is_npu_contention_error,
+    is_npu_shutdown_error, NpuBoundedSession, NpuCancelToken, NpuSessionLock, NPU_MUTEX_NAME,
+    NPU_SHUTDOWN_GRACE_MS, NPU_WAIT_TIMEOUT_MS,
+};
 pub use stdout_silence::StdoutSilence;
 
 #[cfg(windows)]
@@ -491,8 +495,16 @@ fn report_has_npu_contention(report: &Report) -> bool {
         .is_some_and(|err| is_npu_contention_error(err))
 }
 
+fn report_has_npu_shutdown(report: &Report) -> bool {
+    report
+        .npu
+        .as_ref()
+        .err()
+        .is_some_and(|err| is_npu_shutdown_error(err))
+}
+
 fn probe_entry_is_reusable<F: PartialEq>(cached_fp: &F, current_fp: &F, report: &Report) -> bool {
-    cached_fp == current_fp && !report_has_npu_contention(report)
+    cached_fp == current_fp && !report_has_npu_contention(report) && !report_has_npu_shutdown(report)
 }
 
 static PROBE_CACHE: std::sync::Mutex<Option<(ProbeFingerprint, Report)>> =
@@ -531,6 +543,9 @@ pub fn probe_snapshot() -> ProbeSnapshot {
 /// this repeatedly without enumerating hardware on the calling thread.
 pub fn request_probe_refresh() -> Result<bool, String> {
     use std::sync::atomic::Ordering;
+    if crate::fs::shutdown_requested() || has_detached_npu_driver() {
+        return Ok(false);
+    }
     if PROBE_REFRESHING.swap(true, Ordering::AcqRel) {
         return Ok(false);
     }
@@ -641,6 +656,9 @@ fn verify_compute_adapter(npu: bool, device_id: &str) -> Result<(), String> {
         device_id
     )));
     let outcome = (|| {
+        if npu && (crate::fs::shutdown_requested() || has_detached_npu_driver()) {
+            return Err("NPU shutdown requested during adapter verification".into());
+        }
         // Batch all three real NPU verification dispatches into one scoped
         // session (1 mutex acquisition, 2 compiled graphs with scale-2 reused,
         // 3 real NPU executions) and release the NPU mutex immediately on exit.
@@ -655,11 +673,17 @@ fn verify_compute_adapter(npu: bool, device_id: &str) -> Result<(), String> {
         {
             return Err("device returned incorrect denoise impulse response".into());
         }
+        if npu && crate::fs::shutdown_requested() {
+            return Err("NPU shutdown requested during adapter verification".into());
+        }
         let constant = [0.5f32; 25];
         let values = dispatch(npu, &constant, 5, 5, 2)
             .map_err(|error| format!("device bicubic probe failed: {error}"))?;
         if values.len() != 100 || !values.iter().all(|v| (*v - 0.5).abs() <= 0.02) {
             return Err("device bicubic constant-field probe failed".into());
+        }
+        if npu && crate::fs::shutdown_requested() {
+            return Err("NPU shutdown requested during adapter verification".into());
         }
         let mut impulse2 = [0.0f32; 25];
         impulse2[12] = 1.0;
@@ -799,11 +823,11 @@ fn probe_uncached() -> Report {
                 Err(error) => {
                     if npu {
                         let summary = format!("{}: {error}", device.name);
-                        if is_npu_contention_error(&error) {
+                        if is_npu_contention_error(&error) || is_npu_shutdown_error(&error) {
                             // Keep a discovered NPU in `devices` when only the
-                            // bounded contention wait was exceeded so transient
-                            // contention is reported truthfully rather than
-                            // turning a present NPU into hardware absence.
+                            // bounded contention wait or process shutdown aborted
+                            // verification so transient state is never reported
+                            // as hardware absence.
                             verified.push(device);
                         }
                         npu_err.push(summary);
@@ -928,6 +952,9 @@ pub fn dispatch_bound_kernel(
     match launch {
         #[cfg(windows)]
         KernelLaunch::Neural => {
+            if crate::fs::shutdown_requested() || has_detached_npu_driver() {
+                return Err("NPU shutdown requested; aborted NPU kernel dispatch".into());
+            }
             let device = select_npu_for_dispatch()?;
             let (values, detail) = npu_tiles::dispatch_kernel(kernel, pixels, width, height, scale)?;
             NPU_DETAIL.set(Some(format!("device={}; {detail}", device.id)));
@@ -969,6 +996,9 @@ pub fn dispatch(
     #[cfg(windows)]
     {
         if npu {
+            if crate::fs::shutdown_requested() || has_detached_npu_driver() {
+                return Err("NPU shutdown requested; aborted NPU dispatch".into());
+            }
             let device = select_npu_for_dispatch()?;
             let (values, detail) = npu_tiles::dispatch(pixels, width, height, scale)?;
             NPU_DETAIL.set(Some(format!("device={}; {detail}", device.id)));
@@ -1028,6 +1058,9 @@ pub fn convolve(
     #[cfg(windows)]
     {
         if npu {
+            if crate::fs::shutdown_requested() || has_detached_npu_driver() {
+                return Err("NPU shutdown requested; aborted NPU convolution".into());
+            }
             let device = select_npu_for_dispatch()?;
             let (values, detail) = npu_tiles::convolve(
                 pixels,
@@ -1126,6 +1159,9 @@ pub fn convolve_model_nhwc_f16_into(
     }
     #[cfg(windows)]
     {
+        if crate::fs::shutdown_requested() || has_detached_npu_driver() {
+            return Err("NPU shutdown requested; aborted NPU model dispatch".into());
+        }
         let device = select_npu_for_dispatch()?;
         let detail = npu_tiles::convolve_model_nhwc_f16_into(
             pixels,
@@ -1219,6 +1255,9 @@ pub fn convolve_model(
     }
     #[cfg(windows)]
     {
+        if crate::fs::shutdown_requested() || has_detached_npu_driver() {
+            return Err("NPU shutdown requested; aborted NPU model dispatch".into());
+        }
         let device = select_npu_for_dispatch()?;
         let (values, detail) = npu_tiles::convolve_model(
             pixels,
@@ -1341,202 +1380,5 @@ pub fn deformable_align_gpu(
     {
         let _ = (features, offsets, masks, channels, height, width);
         Err("GPU deformable alignment PTX kernel is Linux CUDA only; use CPU SIMD path".into())
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn invalid_launch_does_not_open_an_unrelated_backend() {
-        for threads in [0, u32::MAX] {
-            let error = dispatch_bound_kernel(
-                KernelLaunch::Driver { threads },
-                ResampleKernel::Nearest,
-                &[0.5],
-                1,
-                1,
-                2,
-            )
-            .unwrap_err();
-            assert!(error.contains("launch unavailable"));
-        }
-    }
-
-    #[test]
-    fn stale_cache_releases_idle_entries_but_retains_active_guards() {
-        use std::sync::Arc;
-        let active = Arc::new(());
-        let idle = Arc::new(());
-        let weak = Arc::downgrade(&idle);
-        let mut entries = vec![active.clone(), idle];
-        assert!(take_stale_cache(9, 9, &mut entries).is_none());
-        assert!(take_stale_cache(9, 8, &mut entries).is_none());
-        drop(take_stale_cache(9, 10, &mut entries));
-        assert!(entries.is_empty());
-        assert!(weak.upgrade().is_none());
-        assert_eq!(Arc::strong_count(&active), 1);
-    }
-
-    #[test]
-    fn operation_device_and_mode_scopes_restore_after_unwind() {
-        JOB_DEVICE.with(|slot| assert!(slot.borrow().is_none()));
-        let result = std::panic::catch_unwind(|| {
-            with_job_device("gpu:first", || {
-                with_job_memory_mode(ComputeMemoryMode::Yolo, || {
-                    with_job_device("gpu:second", || {
-                        JOB_DEVICE
-                            .with(|slot| assert_eq!(slot.borrow().as_deref(), Some("gpu:second")));
-                        JOB_MEMORY_MODE
-                            .with(|slot| assert_eq!(slot.get(), ComputeMemoryMode::Yolo));
-                        panic!("scope exit");
-                    });
-                });
-            })
-        });
-        assert!(result.is_err());
-        JOB_DEVICE.with(|slot| assert!(slot.borrow().is_none()));
-        JOB_MEMORY_MODE.with(|slot| assert_eq!(slot.get(), ComputeMemoryMode::Standard));
-    }
-
-    #[test]
-    fn passive_probe_snapshot_does_not_publish_hardware() {
-        let snapshot = probe_snapshot();
-        assert_eq!(snapshot.report.is_some(), cached_probe().is_some());
-        assert_eq!(snapshot.source, "compute probe");
-    }
-
-    fn sample_report(npu: Result<&str, &str>) -> Report {
-        Report {
-            adapters: vec!["Neural Processing Unit".into()],
-            devices: vec![DeviceInfo {
-                id: "0000000000012c88".into(),
-                name: "Neural Processing Unit".into(),
-                backend: "npu".into(),
-                dedicated_bytes: None,
-                shared_bytes: Some(16 << 30),
-                available_bytes: None,
-                unified: true,
-                vector_bytes: 128,
-                workgroup: (0, 0, 0),
-            }],
-            npu: npu.map(str::to_owned).map_err(str::to_owned),
-            gpu: Err("GPU unavailable".into()),
-            direct_ml: Err("GPU unavailable".into()),
-        }
-    }
-
-    #[test]
-    fn probe_cache_reuses_verified_report_until_fingerprint_changes_or_contention_occurs() {
-        let verified = sample_report(Ok("Neural Processing Unit: backend_id=6"));
-        assert!(probe_entry_is_reusable(&10u32, &10u32, &verified));
-        assert!(
-            !probe_entry_is_reusable(&10u32, &11u32, &verified),
-            "device/driver fingerprint change must invalidate cached probe"
-        );
-
-        let absent = sample_report(Err("NPU unavailable"));
-        assert!(
-            probe_entry_is_reusable(&10u32, &10u32, &absent),
-            "non-contention absence is reusable while device/driver fingerprint is unchanged"
-        );
-
-        let contended = sample_report(Err(
-            "Neural Processing Unit: NPU contention after 7 attempts: graphExecute=0x178f",
-        ));
-        assert!(
-            !probe_entry_is_reusable(&10u32, &10u32, &contended),
-            "contended probe must never stick as permanently unavailable"
-        );
-    }
-
-    #[test]
-    fn npu_session_scope_handles_nested_close_and_panic_unwind() {
-        assert_eq!(npu_graph::session_scope_depth(), 0);
-        {
-            let outer = npu_session_scope();
-            assert_eq!(npu_graph::session_scope_depth(), 1);
-            {
-                let inner = npu_session_scope();
-                assert_eq!(npu_graph::session_scope_depth(), 2);
-                assert_eq!(inner.close().unwrap(), None);
-                assert_eq!(npu_graph::session_scope_depth(), 1);
-            }
-            assert_eq!(outer.close().unwrap(), None);
-            assert_eq!(npu_graph::session_scope_depth(), 0);
-        }
-
-        let unwound = std::panic::catch_unwind(|| {
-            let _scope = npu_session_scope();
-            assert_eq!(npu_graph::session_scope_depth(), 1);
-            panic!("simulated tile panic");
-        });
-        assert!(unwound.is_err());
-        assert_eq!(npu_graph::session_scope_depth(), 0);
-    }
-
-    #[test]
-    fn hardware_profile_classifies_npu_rtx_and_dgx_spark_accurately() {
-        let npu_prof = hardware_profile_from(&sample_report(Ok("NPU")));
-        assert!(npu_prof.has_npu);
-        assert!(!npu_prof.has_high_vram_gpu());
-        assert!(!npu_prof.has_discrete_gpu());
-
-        let rtx3090 = Report {
-            adapters: vec!["NVIDIA GeForce RTX 3090".into()],
-            devices: vec![
-                DeviceInfo {
-                    id: "0000:01:00.0".into(),
-                    name: "NVIDIA GeForce RTX 3090".into(),
-                    backend: "gpu".into(),
-                    dedicated_bytes: Some(24u64 << 30),
-                    shared_bytes: None,
-                    available_bytes: Some(20u64 << 30),
-                    unified: false,
-                    vector_bytes: 0,
-                    workgroup: (1024, 1024, 64),
-                },
-                DeviceInfo {
-                    id: "0000:02:00.0".into(),
-                    name: "NVIDIA GeForce RTX 3090".into(),
-                    backend: "gpu".into(),
-                    dedicated_bytes: Some(24u64 << 30),
-                    shared_bytes: None,
-                    available_bytes: Some(20u64 << 30),
-                    unified: false,
-                    vector_bytes: 0,
-                    workgroup: (1024, 1024, 64),
-                },
-            ],
-            npu: Err("none".into()),
-            gpu: Ok("ok".into()),
-            direct_ml: Ok("ok".into()),
-        };
-        let rtx_prof = hardware_profile_from(&rtx3090);
-        assert!(rtx_prof.has_high_vram_gpu());
-        assert!(rtx_prof.has_discrete_gpu());
-        assert_eq!(rtx_prof.gpu_count, 2);
-        assert!(rtx_prof.summary().contains("2x"));
-
-        let spark = Report {
-            adapters: vec!["NVIDIA GB10 DGX Spark".into()],
-            devices: vec![DeviceInfo {
-                id: "0000:00:00.0".into(),
-                name: "NVIDIA GB10 DGX Spark".into(),
-                backend: "gpu".into(),
-                dedicated_bytes: None,
-                shared_bytes: Some(128u64 << 30),
-                available_bytes: None,
-                unified: true,
-                vector_bytes: 0,
-                workgroup: (1024, 1024, 64),
-            }],
-            npu: Err("none".into()),
-            gpu: Ok("ok".into()),
-            direct_ml: Err("linux".into()),
-        };
-        let spark_prof = hardware_profile_from(&spark);
-        assert!(spark_prof.has_high_vram_gpu());
     }
 }

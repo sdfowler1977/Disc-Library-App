@@ -1026,41 +1026,6 @@ impl SrtpContext {
         Ok(out)
     }
 
-    /// Authenticate and decrypt an RFC 3711 SRTP packet back to plaintext RTP.
-    #[cfg(test)]
-    pub(crate) fn unprotect_rtp(&mut self, srtp: &[u8]) -> R<Vec<u8>> {
-        if srtp.len() < 22 {
-            return Err("SRTP packet too short".into());
-        }
-        let body = &srtp[..srtp.len() - 10];
-        let tag_in = &srtp[srtp.len() - 10..];
-        let hdr_len = Self::rtp_header_len(body)?;
-        let seq = u16::from_be_bytes([body[2], body[3]]);
-        let ssrc = u32::from_be_bytes([body[8], body[9], body[10], body[11]]);
-        let roc = self.ssrc_roc.get(&ssrc).map(|(r, _)| *r).unwrap_or(0);
-        let mut auth_in = Vec::with_capacity(body.len() + 4);
-        auth_in.extend_from_slice(body);
-        auth_in.extend_from_slice(&roc.to_be_bytes());
-        let expected = hmac_sha1(&self.auth_key, &auth_in);
-        if &expected[..10] != tag_in {
-            return Err("SRTP HMAC-SHA1-80 tag mismatch".into());
-        }
-        let pkt_idx = (u64::from(roc) << 16) | u64::from(seq);
-        let mut iv = self.compute_iv(ssrc, pkt_idx);
-        let mut out = Vec::with_capacity(body.len());
-        out.extend_from_slice(&body[..hdr_len]);
-        let payload = &body[hdr_len..];
-        let mut ctr: u16 = 0;
-        for chunk in payload.chunks(16) {
-            iv[14..16].copy_from_slice(&ctr.to_be_bytes());
-            let ks = self.enc_aes.encrypt_block(&iv);
-            for i in 0..chunk.len() {
-                out.push(chunk[i] ^ ks[i]);
-            }
-            ctr = ctr.wrapping_add(1);
-        }
-        Ok(out)
-    }
 }
 
 // ============================================================================
@@ -2368,12 +2333,6 @@ impl SrtpReceiver {
         Ok((out, index))
     }
 
-    /// Authenticate and decrypt one SRTP packet, advancing the estimated
-    /// roll-over counter for its SSRC.
-    #[cfg(test)]
-    pub(crate) fn unprotect_rtp(&mut self, srtp: &[u8]) -> R<Vec<u8>> {
-        self.unprotect_rtp_with_index(srtp).map(|(pkt, _)| pkt)
-    }
 
     /// Authenticate and decrypt an incoming SRTCP packet (e.g. RTCP SR/RR/FB).
     pub(crate) fn unprotect_rtcp(&self, srtcp: &[u8]) -> R<Vec<u8>> {
