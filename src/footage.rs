@@ -2870,6 +2870,7 @@ enum PrecisionReaderBackend {
         index: crate::legacy_footage::MkvPrecisionIndex,
         decode_to_display: Vec<usize>,
         avc_state: Option<(usize, crate::media_pipeline::h264::BaselineH264Decoder)>,
+        av1_state: Option<(usize, Box<crate::media_pipeline::av1::SoftwareAv1Decoder>)>,
     },
     Avi {
         path: std::path::PathBuf,
@@ -2989,6 +2990,7 @@ impl PrecisionVideoReader {
                     index,
                     decode_to_display,
                     avc_state: None,
+                    av1_state: None,
                 },
                 cache: std::collections::HashMap::with_capacity(initial_cap),
                 lru: std::collections::VecDeque::with_capacity(initial_cap + 1),
@@ -3499,6 +3501,7 @@ impl PrecisionVideoReader {
                 index,
                 decode_to_display,
                 avc_state,
+                av1_state,
                 ..
             } => {
                 let dec_idx = index.video_display_to_decode[display_index];
@@ -3600,6 +3603,66 @@ impl PrecisionVideoReader {
                             self.cache_put(idx_i, pf, self.header.color);
                         }
                         result.ok_or_else(|| "Matroska AVC returned no frame".into())
+                    }
+                    "V_AV1" => {
+                        let nearest_key = (0..=dec_idx)
+                            .rev()
+                            .find(|&i| index.frames[i].2)
+                            .unwrap_or(0);
+                        let start_from = match av1_state.as_ref() {
+                            Some((last_dec, _))
+                                if *last_dec < dec_idx && nearest_key <= *last_dec + 1 =>
+                            {
+                                *last_dec + 1
+                            }
+                            _ => {
+                                let dec = crate::legacy_footage::open_matroska_av1_decoder(
+                                    file,
+                                    &index.private,
+                                    &index.frames,
+                                    nearest_key,
+                                )?;
+                                *av1_state = Some((usize::MAX, Box::new(dec)));
+                                nearest_key
+                            }
+                        };
+                        let mut result = None;
+                        let mut extra_cached = Vec::new();
+                        let mut decoded_here = 0usize;
+                        let decode_res: Result<(), String> = (|| {
+                            let (last_dec, dec) = av1_state.as_mut().unwrap();
+                            for i in start_from..=dec_idx {
+                                let (fo, fl, _) = index.frames[i];
+                                let raw = read_raw(file, fo, fl)?;
+                                let mut pics = dec.decode_temporal_unit(&raw)?;
+                                decoded_here += 1;
+                                *last_dec = i;
+                                if let Some(f) = pics.pop() {
+                                    let pf = PrecisionFrame::Yuv(
+                                        crate::legacy_footage::av1_decoded_to_yuv_picture(f, col)?,
+                                    );
+                                    if i == dec_idx {
+                                        result = Some(pf);
+                                    } else if dec_idx - i < self.max_cached_frames {
+                                        extra_cached.push((decode_to_display[i], pf));
+                                    }
+                                } else if i == dec_idx {
+                                    return Err(
+                                        "Matroska AV1 temporal unit returned no picture".into(),
+                                    );
+                                }
+                            }
+                            Ok(())
+                        })();
+                        if let Err(err) = decode_res {
+                            *av1_state = None;
+                            return Err(err);
+                        }
+                        self.frames_decoded = self.frames_decoded.saturating_add(decoded_here);
+                        for (idx_i, pf) in extra_cached {
+                            self.cache_put(idx_i, pf, self.header.color);
+                        }
+                        result.ok_or_else(|| "Matroska AV1 returned no frame".into())
                     }
                     other => Err(format!("Unsupported Matroska video codec {other}")),
                 }
