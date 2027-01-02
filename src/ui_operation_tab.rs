@@ -33190,12 +33190,25 @@ mod operation_tests {
         wait_for_operation(app, canvas);
     }
     fn wait_for_operation(app: &mut App, canvas: &mut Canvas) {
-        let deadline = Instant::now() + Duration::from_secs(20);
+        let deadline = Instant::now() + operation_budget(20);
         while app.operation.running {
             assert!(Instant::now() < deadline, "{}", app.operation.result);
             thread::sleep(Duration::from_millis(5));
             app.draw(canvas);
         }
+    }
+    /// Wall-clock budget for one UI operation wait. What an operation needs is
+    /// set by the media, the worker policy and how much of the host is already
+    /// busy, so a saturated machine only needs more of it: raise
+    /// `DISC_LIBRARY_TEST_TIMEOUT_SECS` rather than editing this suite.
+    fn operation_budget(default_seconds: u64) -> Duration {
+        Duration::from_secs(
+            std::env::var("DISC_LIBRARY_TEST_TIMEOUT_SECS")
+                .ok()
+                .and_then(|raw| raw.trim().parse::<u64>().ok())
+                .filter(|seconds| *seconds > 0)
+                .unwrap_or(default_seconds),
+        )
     }
 
     #[test]
@@ -49162,7 +49175,7 @@ mod operation_tests {
         // Source triggers live preview with detected face region.
         app.action("op:field:source").unwrap();
         app.input(source.to_str().unwrap());
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        let deadline = std::time::Instant::now() + operation_budget(30);
         while app.operation.face_recovery_frame.is_none() && std::time::Instant::now() < deadline {
             std::thread::sleep(std::time::Duration::from_millis(20));
             app.draw(&mut canvas);
@@ -49196,7 +49209,7 @@ mod operation_tests {
         app.action("op:field:output").unwrap();
         app.input(output.to_str().unwrap());
         execute(&mut app, &mut canvas);
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        let deadline = std::time::Instant::now() + operation_budget(30);
         while app.operation.running && std::time::Instant::now() < deadline {
             std::thread::sleep(std::time::Duration::from_millis(20));
             app.draw(&mut canvas);

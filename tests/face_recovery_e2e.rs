@@ -122,11 +122,25 @@ impl ServeHarness {
         Self { child, port, key }
     }
 
+    /// Wall-clock budget for one MCP RPC round trip. What the engine needs is
+    /// set by the picture, the worker policy and how much of the host is
+    /// already busy, so a saturated machine only needs more of it: raise
+    /// `DISC_LIBRARY_TEST_TIMEOUT_SECS` rather than editing this suite.
+    fn rpc_budget() -> Duration {
+        Duration::from_secs(
+            std::env::var("DISC_LIBRARY_TEST_TIMEOUT_SECS")
+                .ok()
+                .and_then(|raw| raw.trim().parse::<u64>().ok())
+                .filter(|seconds| *seconds > 0)
+                .unwrap_or(180),
+        )
+    }
+
     fn raw_rpc(&self, payload: Value) -> Value {
         let body = payload.to_string();
         let mut stream = TcpStream::connect(("127.0.0.1", self.port)).unwrap();
         stream
-            .set_read_timeout(Some(Duration::from_secs(180)))
+            .set_read_timeout(Some(Self::rpc_budget()))
             .unwrap();
         write!(
             stream,
