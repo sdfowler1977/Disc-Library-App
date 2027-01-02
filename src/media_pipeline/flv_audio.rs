@@ -87,6 +87,29 @@ pub struct FlvAudioTrackMeta {
     pub language: Option<[u8; 3]>,
 }
 
+/// Scalar and per-track metadata extracted from an FLV AMF0 `onMetaData` tag.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct FlvOnMetadata {
+    pub duration_seconds: Option<f64>,
+    pub width: Option<u32>,
+    pub height: Option<u32>,
+    pub audio_tracks: BTreeMap<u8, FlvAudioTrackMeta>,
+}
+
+/// Outcome of parsing an Enhanced FLV (`SoundFormat == 9`) audio tag when
+/// malformed `SequenceEnd` tags are scoped to the offending tag so they do
+/// not discard an otherwise valid file.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum EnhancedAudioTagOutcome {
+    /// One or more valid track segments (including valid `SequenceEnd`
+    /// packets with per-track entries).
+    Segments(Vec<EnhancedAudioSegment>),
+    /// A malformed `SequenceEnd` tag (such as a multitrack `SequenceEnd` with
+    /// no per-track entries) that was scoped to the tag instead of rejecting
+    /// the entire file.
+    MalformedSequenceEnd(String),
+}
+
 /// Parse an Enhanced FLV (`SoundFormat == 9`) audio tag payload into one or more
 /// [`EnhancedAudioSegment`] entries per the Enhanced RTMP v2 specification.
 pub fn parse_enhanced_audio_tag(payload: &[u8]) -> Result<Vec<EnhancedAudioSegment>, String> {
@@ -270,6 +293,77 @@ pub fn parse_enhanced_audio_tag(payload: &[u8]) -> Result<Vec<EnhancedAudioSegme
     }
 }
 
+/// Parse an Enhanced FLV (`SoundFormat == 9`) audio tag payload, scoping
+/// malformed `SequenceEnd` tags (such as a multitrack `SequenceEnd` carrying
+/// no per-track entries) to [`EnhancedAudioTagOutcome::MalformedSequenceEnd`]
+/// so container readers do not unnecessarily discard an otherwise valid file.
+///
+/// Valid `SequenceEnd` tags (single-track or multitrack with per-track entries)
+/// still return [`EnhancedAudioTagOutcome::Segments`]. Non-`SequenceEnd` errors
+/// (including empty `SequenceStart`/`CodedFrames` multitrack tags, unsupported
+/// packet or multitrack types, and truncated headers or bodies) remain `Err`.
+pub fn parse_enhanced_audio_tag_scoped(payload: &[u8]) -> Result<EnhancedAudioTagOutcome, String> {
+    match parse_enhanced_audio_tag(payload) {
+        Ok(segments) => Ok(EnhancedAudioTagOutcome::Segments(segments)),
+        Err(err) if is_enhanced_audio_sequence_end(payload) => {
+            Ok(EnhancedAudioTagOutcome::MalformedSequenceEnd(err))
+        }
+        Err(err) => Err(err),
+    }
+}
+
+/// Returns `true` when the tag's outer header (unwrapping valid leading `ModEx`
+/// headers) declares a valid `AudioPacketType::SequenceEnd` — either single-track
+/// or multitrack with a recognized `AvMultitrackType`.
+fn is_enhanced_audio_sequence_end(payload: &[u8]) -> bool {
+    let Some(&first) = payload.first() else {
+        return false;
+    };
+    if (first >> 4) != SOUND_FORMAT_EX_HEADER {
+        return false;
+    }
+    let mut pkt_type = first & 0x0F;
+    let mut pos = 1usize;
+    while pkt_type == AUDIO_PACKET_MOD_EX {
+        let Some(&size_byte) = payload.get(pos) else {
+            return false;
+        };
+        pos += 1;
+        let mod_ex_data_len = if size_byte == MOD_EX_EXTENDED_SIZE_SENTINEL {
+            let Some(ext) = payload.get(pos..pos + 2) else {
+                return false;
+            };
+            pos += 2;
+            usize::from(u16::from_be_bytes([ext[0], ext[1]])) + 1
+        } else {
+            usize::from(size_byte) + 1
+        };
+        let Some(next_pos) = pos.checked_add(mod_ex_data_len) else {
+            return false;
+        };
+        let Some(&mod_ex_next) = payload.get(next_pos) else {
+            return false;
+        };
+        pos = next_pos + 1;
+        pkt_type = mod_ex_next & 0x0F;
+    }
+    match pkt_type {
+        AUDIO_PACKET_SEQUENCE_END => true,
+        AUDIO_PACKET_MULTITRACK => {
+            let Some(&mt_header) = payload.get(pos) else {
+                return false;
+            };
+            let mt_type = mt_header >> 4;
+            let inner_pkt = mt_header & 0x0F;
+            matches!(
+                mt_type,
+                MULTITRACK_ONE_TRACK | MULTITRACK_MANY_TRACKS | MULTITRACK_MANY_TRACKS_MANY_CODECS
+            ) && inner_pkt == AUDIO_PACKET_SEQUENCE_END
+        }
+        _ => false,
+    }
+}
+
 /// Inspect the leading bytes of an Enhanced FLV (`SoundFormat == 9`) audio tag
 /// when only a short prefix was read from disk. Returns `(fourcc, track_id, packet_type)`
 /// for the first audio track described by the header, or `None` if the prefix is
@@ -342,10 +436,11 @@ pub fn format_fourcc(fourcc: [u8; 4]) -> String {
     out
 }
 
-/// Parse `audioTrackIdInfoMap` entries (`trackId -> { name, language }`) from an
+/// Parse scalar metadata (`duration`, `width`, `height`) and
+/// `audioTrackIdInfoMap` entries (`trackId -> { name, language }`) from an
 /// FLV AMF0 `onMetaData` script tag payload (Adobe AMF0 spec section 2.1).
-pub fn parse_on_metadata_audio_track_map(script_payload: &[u8]) -> BTreeMap<u8, FlvAudioTrackMeta> {
-    let mut result = BTreeMap::new();
+pub fn parse_on_metadata(script_payload: &[u8]) -> FlvOnMetadata {
+    let mut result = FlvOnMetadata::default();
     let mut pos = 0usize;
     // First AMF0 value must be String (0x02) `"onMetaData"`.
     if script_payload.first().copied() != Some(0x02) {
@@ -376,12 +471,48 @@ pub fn parse_on_metadata_audio_track_map(script_payload: &[u8]) -> BTreeMap<u8, 
 
     while let Some(key) = amf0_read_object_key(script_payload, &mut pos) {
         if key == "audioTrackIdInfoMap" {
-            parse_audio_track_id_info_map(script_payload, &mut pos, &mut result);
+            parse_audio_track_id_info_map(script_payload, &mut pos, &mut result.audio_tracks);
+        } else if matches!(key, "duration" | "width" | "height")
+            && script_payload.get(pos).copied() == Some(0x00)
+        {
+            pos += 1;
+            let Some(num_bytes) = script_payload.get(pos..pos + 8) else {
+                break;
+            };
+            pos += 8;
+            let value = f64::from_be_bytes([
+                num_bytes[0],
+                num_bytes[1],
+                num_bytes[2],
+                num_bytes[3],
+                num_bytes[4],
+                num_bytes[5],
+                num_bytes[6],
+                num_bytes[7],
+            ]);
+            if value.is_finite() && value > 0.0 {
+                match key {
+                    "duration" => result.duration_seconds = Some(value),
+                    "width" if value <= f64::from(u32::MAX) => {
+                        result.width = Some(value.round() as u32);
+                    }
+                    "height" if value <= f64::from(u32::MAX) => {
+                        result.height = Some(value.round() as u32);
+                    }
+                    _ => {}
+                }
+            }
         } else if !amf0_skip_value(script_payload, &mut pos) {
             break;
         }
     }
     result
+}
+
+/// Parse `audioTrackIdInfoMap` entries (`trackId -> { name, language }`) from an
+/// FLV AMF0 `onMetaData` script tag payload (Adobe AMF0 spec section 2.1).
+pub fn parse_on_metadata_audio_track_map(script_payload: &[u8]) -> BTreeMap<u8, FlvAudioTrackMeta> {
+    parse_on_metadata(script_payload).audio_tracks
 }
 
 fn parse_audio_track_id_info_map(
