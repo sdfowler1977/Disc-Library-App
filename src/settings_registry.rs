@@ -7672,7 +7672,7 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
     ),
     (
         "au_import",
-        "Import Sun/NeXT AU audio (.au / .snd) detected by content: G.711 mu-law, A-law, big-endian linear PCM (8/16/24/32-bit) and IEEE float (32/64-bit) samples, preserving sample rate, channel count and sample fidelity with annotation titles, decoded across all CPU cores by default and written to any existing output format (source, output, track, format, bitrate_kbps, overwrite, workers, resource_mode)",
+        "Import Sun/NeXT AU audio (.au / .snd) detected by content: G.711 mu-law, A-law, big-endian linear PCM (8/16/24/32-bit), IEEE float (32/64-bit) and the ADPCM family the NeXT table reserves (G.726 at 2/3/4/5 bits per sample, G.722 64 kbit/s sub-band ADPCM) samples, preserving sample rate, channel count and sample fidelity with annotation titles, decoded across all CPU cores by default — an ADPCM payload is the one exception, decoding as a single sequential range — and written to any existing output format (source, output, track, format, bitrate_kbps, overwrite, workers, resource_mode)",
         r#"{"track":0,"format":"auto","bitrate_kbps":0,"workers":0,"resource_mode":"auto","overwrite":false}"#,
     ),
     (
@@ -7709,6 +7709,11 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         "audio_stereo_widening",
         "Stereo widening of an audio file or video soundtrack. Render, preview in stereo or check in mono. Width and low/mid/high multipliers use 1 for unity and 0 for mono. Bass centering uses Hz (0 off), mix ranges from 0 dry to 1 wet. Track numbers start at 0 in file order. Output extension selects the format. Workers 0 uses all available cores.",
         r#"{"width":1.25,"low_width":1.0,"mid_width":1.0,"high_width":1.0,"low_crossover_hz":250,"high_crossover_hz":2500,"bass_mono_hz":0,"mix":1.0,"meter_window_ms":400,"workers":0,"resource_mode":"auto"}"#,
+    ),
+    (
+        "ircam_audio_import",
+        "Stream import of an IRCAM sound file (.sf) into the library audio pipeline: the in-house multicore decoder reads the masked-marker header (big- or little-endian, 16-bit PCM, 32-bit PCM, 32-bit float, mu-law or A-law) and publishes the audio through the verified library writer. Output extension selects the format unless format overrides it; bitrate_kbps 0 keeps the format default; gain_db trims the imported level; workers 0 uses the automatic budget-driven multicore count. (source, output, format, bitrate_kbps, gain_db, workers, resource_mode, overwrite)",
+        r#"{"format":"auto","bitrate_kbps":0,"gain_db":0,"workers":0,"resource_mode":"auto","overwrite":false}"#,
     ),
     (
         "audio_tremolo",
@@ -14488,7 +14493,7 @@ static STUDIO_SPECS_18: &[DescriptorSpec] = &[
         "Recognized media extensions (comma-separated)",
         ValueType::Text,
         Unit::None,
-        DefaultSpec::Text("mp4,m4v,mkv,mov,webm,ts,m2ts,mts,m2t,flv,f4v,mxf,ogv,3gp,3g2,ivf,y4m,avi,wmv,asf,dv,dif,vob,ifo,bup,bik,bk2,smk,mpg,mpeg,m2v,m1v,m2p,mpv,mod,tod,trp,tp,wtv,dvr-ms,rm,rmvb,divx,xvid,nut,r3d,braw,h264,264,h265,265,hevc,av1,flac,alac,mp3,mp2,aac,m4a,m4b,wav,wave,aif,aiff,aifc,ogg,oga,opus,wma,ac3,eac3,dts,mka,caf,wv,ape,mpc,amr,pcm,au,snd,pvf"),
+        DefaultSpec::Text("mp4,m4v,mkv,mov,webm,ts,m2ts,mts,m2t,flv,f4v,mxf,ogv,3gp,3g2,ivf,y4m,avi,wmv,asf,dv,dif,vob,ifo,bup,bik,bk2,smk,mpg,mpeg,m2v,m1v,m2p,mpv,mod,tod,trp,tp,wtv,dvr-ms,rm,rmvb,divx,xvid,nut,r3d,braw,h264,264,h265,265,hevc,av1,flac,alac,mp3,mp2,aac,m4a,m4b,wav,wave,aif,aiff,aifc,ogg,oga,opus,wma,ac3,eac3,dts,mka,caf,wv,ape,mpc,amr,pcm,sf,au,snd,pvf"),
         Rule::Text,
         BOTH_MODES,
         4,

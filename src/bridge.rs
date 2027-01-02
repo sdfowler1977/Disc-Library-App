@@ -10998,6 +10998,11 @@ fn operation_tool_wave64_import(entry: &mut V) {
 }
 
 #[inline(never)]
+fn operation_tool_ircam_audio_import(entry: &mut V) {
+    entry["inputSchema"] = crate::ircam_audio_import::schema();
+}
+
+#[inline(never)]
 fn operation_tool_au_import(entry: &mut V) {
     entry["inputSchema"] = crate::au_import::schema();
 }
@@ -13136,6 +13141,7 @@ static OPERATION_TOOL_SCHEMAS: &[(&str, fn(&mut V))] = &[
     ("audio_dereverberation", operation_tool_audio_dereverberation),
     ("audio_stereo_widening", operation_tool_audio_stereo_widening),
     ("wave64_import", operation_tool_wave64_import),
+    ("ircam_audio_import", operation_tool_ircam_audio_import),
     ("au_import", operation_tool_au_import),
     ("surround_upmix", operation_tool_surround_upmix),
     ("flanger_effect", operation_tool_flanger_effect),
@@ -13421,6 +13427,10 @@ impl App for Desktop {
         if k == "wave64_import" {
             let merged = crate::engine_cli::operation_fields(k, x, false)?;
             return crate::wave64::operation(&merged, cancel);
+        }
+        if k == "ircam_audio_import" {
+            let merged = crate::engine_cli::operation_fields(k, x, false)?;
+            return crate::ircam_audio_import::operation(&merged, cancel);
         }
         if k == "bloom_effect" {
             let merged = crate::engine_cli::operation_fields(k, x, false)?;

@@ -1049,22 +1049,55 @@ fn probe_flv(head: &[u8]) -> MediaInfo {
                 }
             }
             8 => {
-                if size >= 1 {
+                if size >= 1 && audio.codec == AudioCodec::Unknown {
                     let sound = head[body];
-                    audio.codec = match sound >> 4 {
-                        0 | 1 => AudioCodec::Pcm,
-                        2 => AudioCodec::Mp3,
-                        7 => AudioCodec::Pcm,
-                        10 => AudioCodec::Aac,
-                        _ => AudioCodec::Unknown,
-                    };
-                    audio.sample_rate = match (sound >> 2) & 0x03 {
-                        0 => Some(5500),
-                        1 => Some(11025),
-                        2 => Some(22050),
-                        _ => Some(44100),
-                    };
-                    audio.channels = Some(u32::from((sound & 0x01) + 1));
+                    let fmt = sound >> 4;
+                    if fmt == crate::media_pipeline::flv_audio::SOUND_FORMAT_EX_HEADER {
+                        if let Ok(segments) =
+                            crate::media_pipeline::flv_audio::parse_enhanced_audio_tag(
+                                &head[body..body + size],
+                            )
+                        {
+                            if let Some(seg) = segments.first() {
+                                audio.codec = match &seg.fourcc {
+                                    b"mp4a" => AudioCodec::Aac,
+                                    b"Opus" => AudioCodec::Opus,
+                                    b"fLaC" => AudioCodec::Flac,
+                                    b".mp3" => AudioCodec::Mp3,
+                                    b"ac-3" => AudioCodec::Ac3,
+                                    b"ec-3" => AudioCodec::Eac3,
+                                    _ => AudioCodec::Unknown,
+                                };
+                                if &seg.fourcc == b"mp4a"
+                                    && seg.packet_type
+                                        == crate::media_pipeline::flv_audio::AUDIO_PACKET_SEQUENCE_START
+                                {
+                                    let cfg =
+                                        &head[body + seg.body_offset..body + seg.body_offset + seg.body_len];
+                                    if let Ok((sr, ch)) =
+                                        crate::media_pipeline::aac_lc::validate_aac_lc_config(cfg)
+                                    {
+                                        audio.sample_rate = Some(sr);
+                                        audio.channels = Some(u32::from(ch));
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        audio.codec = match fmt {
+                            0 | 1 | 3 | 7 => AudioCodec::Pcm,
+                            2 => AudioCodec::Mp3,
+                            10 => AudioCodec::Aac,
+                            _ => AudioCodec::Unknown,
+                        };
+                        audio.sample_rate = match (sound >> 2) & 0x03 {
+                            0 => Some(5500),
+                            1 => Some(11025),
+                            2 => Some(22050),
+                            _ => Some(44100),
+                        };
+                        audio.channels = Some(u32::from((sound & 0x01) + 1));
+                    }
                 }
             }
             _ => {}

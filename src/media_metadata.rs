@@ -52,6 +52,8 @@ pub enum Container {
     Wave64,
     /// An AIFF, AIFC or AINC file.
     Aiff,
+    /// An IRCAM sound file (`.sf`).
+    Ircam,
     /// A RIFF AVI file.
     Avi,
     /// An Advanced Systems Format file: WMA, WMV, ASF.
@@ -93,6 +95,7 @@ impl Container {
             Self::Wav => "wav",
             Self::Wave64 => "wave64",
             Self::Aiff => "aiff",
+            Self::Ircam => "ircam",
             Self::Avi => "avi",
             Self::Asf => "asf",
             Self::MpegTs => "mpegts",
@@ -517,6 +520,9 @@ pub fn detect_container(path: &Path, head: &[u8]) -> Container {
             b"FLV\x01" => return Container::Flv,
             _ => {}
         }
+        if disc_library::audio_codecs::ircam::looks_like_ircam(head) {
+            return Container::Ircam;
+        }
         if head.len() >= 8 && &head[4..8] == b"ftyp" {
             return Container::Mp4;
         }
@@ -559,6 +565,7 @@ pub fn detect_container(path: &Path, head: &[u8]) -> Container {
         Some("wav" | "wave") => Container::Wav,
         Some("w64") => Container::Wave64,
         Some("aif" | "aiff" | "aifc" | "ainc") => Container::Aiff,
+        Some("sf") => Container::Ircam,
         Some("avi") => Container::Avi,
         Some("asf" | "wmv" | "wma") => Container::Asf,
         Some("ts" | "m2ts" | "mts" | "m2t" | "mod" | "tod" | "trp") => Container::MpegTs,
@@ -2146,6 +2153,54 @@ fn read_aiff(
     Ok(())
 }
 
+// ---------------------------------------------------------------------------
+// IRCAM (.sf)
+// ---------------------------------------------------------------------------
+
+/// The codec identifier and bit depth an IRCAM sample encoding carries,
+/// aligned with [`wav_codec`].
+fn ircam_codec(encoding: disc_library::audio_codecs::ircam::IrcamEncoding) -> (&'static str, u32) {
+    use disc_library::audio_codecs::ircam::IrcamEncoding;
+    match encoding {
+        IrcamEncoding::Pcm16 => ("pcm", 16),
+        IrcamEncoding::Pcm32 => ("pcm", 32),
+        IrcamEncoding::Float32 => ("pcm_float", 32),
+        IrcamEncoding::Alaw => ("aLaw", 8),
+        IrcamEncoding::MuLaw => ("uLaw", 8),
+    }
+}
+
+/// Reads an IRCAM `.sf` header from its leading bytes and file size.
+fn read_ircam(
+    head: &[u8],
+    file_len: u64,
+    technical: &mut Technical,
+    streams: &mut Vec<Stream>,
+) -> R<()> {
+    let header = disc_library::audio_codecs::ircam::parse_header(head, file_len)?;
+    let (codec, bit_depth) = ircam_codec(header.encoding);
+    let duration = (header.sample_rate > 0 && header.frames > 0).then(|| header.duration_seconds());
+    technical.sample_rate_hz = Some(header.sample_rate);
+    technical.channels = u32::try_from(header.channels).ok();
+    technical.bit_depth = Some(bit_depth);
+    technical.audio_codec = Some(codec.to_owned());
+    technical.duration_seconds = duration;
+    streams.push(Stream {
+        index: 0,
+        kind: "audio".to_owned(),
+        codec: codec.to_owned(),
+        language: None,
+        name: None,
+        width: None,
+        height: None,
+        sample_rate_hz: technical.sample_rate_hz,
+        channels: technical.channels,
+        bit_depth: technical.bit_depth,
+        duration_seconds: technical.duration_seconds,
+    });
+    Ok(())
+}
+
 /// Reads one AIFF pascal chunk into its key and value.
 fn aiff_pascal(id: &[u8; 4], body: &[u8]) -> Option<(&'static str, String)> {
     let key = match id {
@@ -3612,6 +3667,7 @@ pub fn extract_file(path: &Path, selection: &FieldSelection) -> R<ExtractedMetad
             &mut streams,
         ),
         Container::MpegTs => read_mpeg_ts(path, &mut technical, &mut streams),
+        Container::Ircam => read_ircam(&head, size_bytes, &mut technical, &mut streams),
         Container::Unknown => survey(path, &mut out.container, &mut technical, &mut streams),
         other => {
             let _lease = crate::memory_budget::reserve_host_memory(size_bytes, 0)?;
@@ -4102,6 +4158,7 @@ fn fill_bytes(
         Container::Wav => read_wav(bytes, descriptive, technical, streams, chapters, cover),
         Container::Wave64 => read_wave64(bytes, technical, streams),
         Container::Aiff => read_aiff(bytes, descriptive, technical, streams, chapters, cover),
+        Container::Ircam => read_ircam(bytes, bytes.len() as u64, technical, streams),
         Container::Avi => read_avi(bytes, descriptive, technical, streams),
         Container::Asf => read_asf(bytes, descriptive, technical, streams),
 
@@ -5127,6 +5184,67 @@ mod tests {
             detect_container(Path::new("x.flac"), b"fLaC\x00\x00\x00\""),
             Container::Flac
         );
+        assert_eq!(
+            detect_container(Path::new("x.bin"), &[0x64, 0xA3, 0x02, 0x00]),
+            Container::Ircam
+        );
+        assert_eq!(
+            detect_container(Path::new("x.bin"), &[0x00, 0x03, 0xA3, 0x64]),
+            Container::Ircam
+        );
+        assert_eq!(
+            detect_container(Path::new("x.sf"), b"nothing"),
+            Container::Ircam
+        );
+    }
+
+    #[test]
+    fn extract_file_reads_ircam_codec_and_technical_fields() {
+        let dir = scratch("ircam-meta");
+        for (name, big, code, expected_codec, expected_bits, payload_len) in [
+            ("be-pcm16.sf", true, 0x0000_0002u32, "pcm", 16u32, 48_000 * 2 * 2),
+            ("le-pcm32.sf", false, 0x0004_0004u32, "pcm", 32u32, 48_000 * 4),
+            ("le-float.sf", false, 0x0000_0004u32, "pcm_float", 32u32, 48_000 * 2 * 4),
+            ("be-alaw.sf", true, 0x0001_0001u32, "aLaw", 8u32, 8_000),
+            ("le-ulaw.sf", false, 0x0002_0001u32, "uLaw", 8u32, 8_000),
+        ] {
+            let channels = if name.contains("pcm16") || name.contains("float") {
+                2u32
+            } else {
+                1u32
+            };
+            let rate = if expected_bits == 8 { 8_000.0f32 } else { 48_000.0f32 };
+            let mut bytes = vec![0u8; disc_library::audio_codecs::ircam::HEADER_SIZE + payload_len];
+            if big {
+                bytes[0..4].copy_from_slice(&[0x64, 0xA3, 0x02, 0x00]);
+                bytes[4..8].copy_from_slice(&rate.to_be_bytes());
+                bytes[8..12].copy_from_slice(&channels.to_be_bytes());
+                bytes[12..16].copy_from_slice(&code.to_be_bytes());
+            } else {
+                bytes[0..4].copy_from_slice(&[0x00, 0x03, 0xA3, 0x64]);
+                bytes[4..8].copy_from_slice(&rate.to_le_bytes());
+                bytes[8..12].copy_from_slice(&channels.to_le_bytes());
+                bytes[12..16].copy_from_slice(&code.to_le_bytes());
+            }
+            let path = write(&dir, name, &bytes);
+            let found = extract_file(&path, &FieldSelection::all()).unwrap();
+            assert!(found.ok(), "{name}: {:?}", found.errors);
+            assert_eq!(found.container, "ircam", "{name}");
+            let technical = found.technical.as_ref().unwrap();
+            assert_eq!(technical.audio_codec.as_deref(), Some(expected_codec), "{name}");
+            assert_eq!(technical.video_codec, None, "{name}");
+            assert_eq!(technical.width, None, "{name}");
+            assert_eq!(technical.height, None, "{name}");
+            assert_eq!(technical.channels, Some(channels), "{name}");
+            assert_eq!(technical.sample_rate_hz, Some(rate as u32), "{name}");
+            assert_eq!(technical.bit_depth, Some(expected_bits), "{name}");
+            assert_eq!(technical.duration_seconds, Some(1.0), "{name}");
+            let streams = found.streams.as_ref().unwrap();
+            assert_eq!(streams.len(), 1, "{name}");
+            assert_eq!(streams[0].kind, "audio", "{name}");
+            assert_eq!(streams[0].codec, expected_codec, "{name}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

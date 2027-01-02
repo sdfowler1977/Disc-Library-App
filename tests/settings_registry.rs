@@ -4098,6 +4098,28 @@ fn composition_outputs_registers_one_operation_over_the_saved_show() {
 }
 
 #[test]
+fn ircam_audio_import_settings_retain_gain_and_requested_workers() {
+    let key = "ircam_audio_import";
+    let mut registry = SettingsRegistry::new();
+    let mut settings: Value = serde_json::from_str(&registry.get_text(key).unwrap()).unwrap();
+    assert_eq!(settings["format"], "auto");
+    assert_eq!(settings["bitrate_kbps"], 0);
+    assert_eq!(settings["gain_db"], 0);
+    assert_eq!(settings["workers"], 0);
+    assert_eq!(settings["resource_mode"], "auto");
+    assert_eq!(settings["overwrite"], false);
+    settings["gain_db"] = json!(4.5);
+    settings["bitrate_kbps"] = json!(192);
+    settings["resource_mode"] = json!("performance");
+    settings["workers"] = json!(513);
+    settings["overwrite"] = json!(true);
+    registry.set_user(key, SettingValue::Text(settings.to_string())).unwrap();
+    let loaded = SettingsRegistry::from_json(&registry.to_json_string()).unwrap();
+    let saved: Value = serde_json::from_str(&loaded.get_text(key).unwrap()).unwrap();
+    assert_eq!(settings, saved);
+}
+
+#[test]
 fn library_search_settings_validate_the_default_sort_and_saved_path() {
     let mut reg = SettingsRegistry::new();
 
