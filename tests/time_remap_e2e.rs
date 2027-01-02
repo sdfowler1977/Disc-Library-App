@@ -1803,10 +1803,24 @@ fn multi_container_and_multitrack_audio_export_round_trips() {
         json!({"source": source, "output": flv_out, "speed": 1.5}),
     );
     assert_eq!(r_flv["video_frames"], 12);
+    assert_eq!(r_flv["audio_tracks"], 6);
     let flv_bytes = fs::read(&flv_out).unwrap();
     assert_eq!(&flv_bytes[..4], b"FLV\x01");
     let flv_dec = footage::read(&flv_out).unwrap();
     assert_eq!(flv_dec.frames.len(), 12);
+    assert_eq!(flv_dec.audio.len(), 6);
+    for (idx, tr) in flv_dec.audio.iter().enumerate() {
+        assert_eq!(tr.sample_rate, 48_000, "FLV track {idx} sample rate");
+        assert_eq!(tr.channels, 2, "FLV track {idx} channels");
+        let rms = (tr.samples.iter().map(|&s| f64::from(s) * f64::from(s)).sum::<f64>()
+            / (tr.samples.len().max(1) as f64))
+            .sqrt();
+        assert!(rms > 0.01, "FLV track {idx} decoded audio must be non-silent, rms={rms}");
+    }
+    assert_eq!(flv_dec.audio[1].name, "Track 2");
+    assert_eq!(flv_dec.audio[1].language, *b"fra");
+    assert_eq!(flv_dec.audio[5].name, "Track 6");
+    assert_eq!(flv_dec.audio[5].language, *b"jpn");
 
     // 6. Hybrid MP4 and Fragmented MP4
     let fmp4_out = work.file("out-fmp4.mp4");
@@ -1817,6 +1831,295 @@ fn multi_container_and_multitrack_audio_export_round_trips() {
     assert_eq!(r_fmp4["video_frames"], 12);
     let fmp4_bytes = fs::read(&fmp4_out).unwrap();
     assert!(fmp4_bytes.windows(4).any(|w| w == b"moof"));
+}
+
+#[test]
+fn flv_sound_format_9_enhanced_audio_legacy_codecs_and_scoped_errors() {
+    let work = Work::new("flv-sound-format-9");
+
+    // 1. Build a real 3-track source where each track carries a distinct tone
+    //    (440 Hz, 880 Hz, 1320 Hz) and export to FLV via the product CLI.
+    let source = work.file("three-tone.mp4");
+    let mut clip = synth_clip(64, 32, 10, (25, 1), 48_000, 2, 19_200, 0);
+    let make_tone = |freq_hz: f64, frames: usize| -> Vec<f32> {
+        let mut out = Vec::with_capacity(frames * 2);
+        for i in 0..frames {
+            let v = (2.0 * std::f64::consts::PI * freq_hz * (i as f64) / 48_000.0).sin() as f32 * 0.4;
+            out.push(v);
+            out.push(v);
+        }
+        out
+    };
+    clip.audio[0].name = "Tone 440".into();
+    clip.audio[0].language = *b"eng";
+    clip.audio[0].samples = make_tone(440.0, 19_200);
+    for (idx, (freq, name, lang)) in [
+        (880.0, "Tone 880", *b"fra"),
+        (1320.0, "Tone 1320", *b"deu"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut tr = Soundtrack::new(48_000, 2, make_tone(freq, 19_200));
+        tr.name = name.into();
+        tr.language = lang;
+        clip.audio.push(tr);
+        let _ = idx;
+    }
+    footage::write(&source, &clip, 800).unwrap();
+
+    let flv_multi = work.file("three-tone.flv");
+    let receipt = work.cli(
+        "time_remap",
+        json!({"source": source, "output": flv_multi, "speed": 1.0}),
+    );
+    assert_eq!(receipt["video_frames"], 10);
+    assert_eq!(receipt["audio_tracks"], 3);
+
+    // Confirm the exported FLV actually carries Enhanced FLV SoundFormat=9 (0x95) tags
+    // alongside legacy primary AAC (0xAF), and decodes all 3 distinct tracks cleanly.
+    let multi_bytes = fs::read(&flv_multi).unwrap();
+    assert_eq!(&multi_bytes[..4], b"FLV\x01");
+    let mut saw_legacy_aac = false;
+    let mut saw_enhanced_multitrack = false;
+    let mut video_tags: Vec<(u32, Vec<u8>)> = Vec::new();
+    let mut aac_asc = Vec::new();
+    let mut aac_frames: Vec<(u32, Vec<u8>)> = Vec::new();
+    let mut pos = u32::from_be_bytes(multi_bytes[5..9].try_into().unwrap()) as usize + 4;
+    while pos + 11 <= multi_bytes.len() {
+        let kind = multi_bytes[pos];
+        let size = ((multi_bytes[pos + 1] as usize) << 16)
+            | ((multi_bytes[pos + 2] as usize) << 8)
+            | (multi_bytes[pos + 3] as usize);
+        let ts = (u32::from(multi_bytes[pos + 7]) << 24)
+            | (u32::from(multi_bytes[pos + 4]) << 16)
+            | (u32::from(multi_bytes[pos + 5]) << 8)
+            | u32::from(multi_bytes[pos + 6]);
+        let body = &multi_bytes[pos + 11..pos + 11 + size];
+        if kind == 9 {
+            video_tags.push((ts, body.to_vec()));
+        } else if kind == 8 && !body.is_empty() {
+            match body[0] >> 4 {
+                10 => {
+                    saw_legacy_aac = true;
+                    if body.get(1) == Some(&0) {
+                        aac_asc = body[2..].to_vec();
+                    } else if body.get(1) == Some(&1) {
+                        aac_frames.push((ts, body[2..].to_vec()));
+                    }
+                }
+                9 if body[0] == 0x95 => {
+                    saw_enhanced_multitrack = true;
+                }
+                _ => {}
+            }
+        }
+        pos += 11 + size + 4;
+    }
+    assert!(saw_legacy_aac, "multitrack FLV must carry primary legacy AAC (0xAF)");
+    assert!(
+        saw_enhanced_multitrack,
+        "multitrack FLV must carry Enhanced FLV SoundFormat=9 multitrack (0x95) tags"
+    );
+    assert!(!aac_asc.is_empty() && !aac_frames.is_empty());
+
+    let dec_multi = footage::read(&flv_multi).unwrap();
+    assert_eq!(dec_multi.frames.len(), 10);
+    assert_eq!(dec_multi.audio.len(), 3);
+    assert_eq!(dec_multi.audio[1].name, "Tone 880");
+    assert_eq!(dec_multi.audio[1].language, *b"fra");
+    assert_eq!(dec_multi.audio[2].name, "Tone 1320");
+    assert_eq!(dec_multi.audio[2].language, *b"deu");
+    for (track_idx, expected_hz) in [(0, 440.0), (1, 880.0), (2, 1320.0)] {
+        let target_mag =
+            spectral_strength(&dec_multi.audio[track_idx].samples, 2, expected_hz, 48_000.0);
+        let other_hz = if expected_hz == 440.0 { 1320.0 } else { 440.0 };
+        let other_mag =
+            spectral_strength(&dec_multi.audio[track_idx].samples, 2, other_hz, 48_000.0);
+        assert!(
+            target_mag > other_mag * 3.0 && target_mag > 0.05,
+            "FLV track {track_idx} expected {expected_hz} Hz tone (target={target_mag:.4}, other={other_mag:.4})"
+        );
+    }
+
+    // Helper to build a real FLV file from the real H.264 video tags + custom audio tags.
+    let write_flv_tags = |path: &Path, audio_tags: &[(u32, Vec<u8>)]| {
+        let mut out = vec![b'F', b'L', b'V', 0x01, 0x05, 0, 0, 0, 9, 0, 0, 0, 0];
+        let push_tag = |buf: &mut Vec<u8>, kind: u8, ts: u32, payload: &[u8]| {
+            let sz = payload.len() as u32;
+            buf.push(kind);
+            buf.push(((sz >> 16) & 0xFF) as u8);
+            buf.push(((sz >> 8) & 0xFF) as u8);
+            buf.push((sz & 0xFF) as u8);
+            buf.push(((ts >> 16) & 0xFF) as u8);
+            buf.push(((ts >> 8) & 0xFF) as u8);
+            buf.push((ts & 0xFF) as u8);
+            buf.push(((ts >> 24) & 0xFF) as u8);
+            buf.extend_from_slice(&[0, 0, 0]);
+            buf.extend_from_slice(payload);
+            buf.extend_from_slice(&(11 + sz).to_be_bytes());
+        };
+        for (ts, v) in &video_tags {
+            push_tag(&mut out, 9, *ts, v);
+        }
+        for (ts, a) in audio_tags {
+            push_tag(&mut out, 8, *ts, a);
+        }
+        fs::write(path, out).unwrap();
+    };
+
+    // 2. Real single-track Enhanced FLV SoundFormat=9 (0x90 SequenceStart / 0x91 CodedFrames / 0x92 SequenceEnd).
+    let flv_ex_single = work.file("enhanced-single.flv");
+    let mut single_tags = Vec::new();
+    let mut seq = vec![0x90];
+    seq.extend_from_slice(b"mp4a");
+    seq.extend_from_slice(&aac_asc);
+    single_tags.push((0, seq));
+    for (ts, frame) in &aac_frames {
+        let mut pkt = vec![0x91];
+        pkt.extend_from_slice(b"mp4a");
+        pkt.extend_from_slice(frame);
+        single_tags.push((*ts, pkt));
+    }
+    let mut eos = vec![0x92];
+    eos.extend_from_slice(b"mp4a");
+    single_tags.push((400, eos));
+    write_flv_tags(&flv_ex_single, &single_tags);
+    let dec_single = footage::read(&flv_ex_single).unwrap();
+    assert_eq!(dec_single.frames.len(), 10);
+    assert_eq!(dec_single.audio.len(), 1);
+    assert_eq!(dec_single.audio[0].sample_rate, 48_000);
+    assert!(!dec_single.audio[0].samples.is_empty());
+
+    // 3. Real Enhanced FLV ManyTracks (0x95 0x10 / 0x11) wrapped in ModEx (0x97).
+    let flv_many = work.file("enhanced-manytracks-modex.flv");
+    let mut many_tags = Vec::new();
+    let mut mt_seq = vec![
+        0x97, 2, 0x00, 0x00, 0x01, // ModEx: 3-byte nano timestamp offset
+        0x05, // ModExType=0 | next AudioPacketType=5 (Multitrack)
+        0x10, // AvMultitrackType::ManyTracks(1) | SequenceStart(0)
+        b'm', b'p', b'4', b'a',
+    ];
+    for tid in [1u8, 2u8] {
+        mt_seq.push(tid);
+        let len = aac_asc.len() as u32;
+        mt_seq.extend_from_slice(&[((len >> 16) & 0xFF) as u8, ((len >> 8) & 0xFF) as u8, (len & 0xFF) as u8]);
+        mt_seq.extend_from_slice(&aac_asc);
+    }
+    many_tags.push((0, mt_seq));
+    for (ts, frame) in &aac_frames {
+        let mut mt_pkt = vec![0x95, 0x11, b'm', b'p', b'4', b'a'];
+        for tid in [1u8, 2u8] {
+            mt_pkt.push(tid);
+            let len = frame.len() as u32;
+            mt_pkt.extend_from_slice(&[((len >> 16) & 0xFF) as u8, ((len >> 8) & 0xFF) as u8, (len & 0xFF) as u8]);
+            mt_pkt.extend_from_slice(frame);
+        }
+        many_tags.push((*ts, mt_pkt));
+    }
+    write_flv_tags(&flv_many, &many_tags);
+    let dec_many = footage::read(&flv_many).unwrap();
+    assert_eq!(dec_many.frames.len(), 10);
+    assert_eq!(dec_many.audio.len(), 2);
+    assert_eq!(dec_many.audio[0].sample_rate, 48_000);
+    assert_eq!(dec_many.audio[1].sample_rate, 48_000);
+
+    // 4. Preserve existing legacy FLV PCM codecs (SoundFormat=3 LE and SoundFormat=0 BE).
+    let pcm_samples_i16: Vec<i16> = (0..4410)
+        .flat_map(|i| {
+            let v = ((2.0 * std::f64::consts::PI * 440.0 * (i as f64) / 44_100.0).sin() * 12_000.0) as i16;
+            [v, v]
+        })
+        .collect();
+    let flv_pcm_le = work.file("legacy-pcm-le.flv");
+    let mut le_tag = vec![(3u8 << 4) | (3u8 << 2) | (1u8 << 1) | 1u8];
+    for s in &pcm_samples_i16 {
+        le_tag.extend_from_slice(&s.to_le_bytes());
+    }
+    write_flv_tags(&flv_pcm_le, &[(0, le_tag)]);
+    let dec_pcm_le = footage::read(&flv_pcm_le).unwrap();
+    assert_eq!(dec_pcm_le.audio.len(), 1);
+    assert_eq!(dec_pcm_le.audio[0].sample_rate, 44_100);
+    assert_eq!(dec_pcm_le.audio[0].channels, 2);
+
+    let flv_pcm_be = work.file("legacy-pcm-be.flv");
+    let mut be_tag = vec![(0u8 << 4) | (3u8 << 2) | (1u8 << 1) | 1u8];
+    for s in &pcm_samples_i16 {
+        be_tag.extend_from_slice(&s.to_be_bytes());
+    }
+    write_flv_tags(&flv_pcm_be, &[(0, be_tag)]);
+    let dec_pcm_be = footage::read(&flv_pcm_be).unwrap();
+    assert_eq!(dec_pcm_be.audio.len(), 1);
+    assert_eq!(dec_pcm_be.audio[0].sample_rate, 44_100);
+
+    // 5. Keep scoped errors for genuinely unsupported FLV codecs (legacy and Enhanced FLV).
+    let flv_nelly = work.file("unsupported-nellymoser.flv");
+    write_flv_tags(&flv_nelly, &[(0, vec![(4u8 << 4) | 0x0E, 0x01, 0x02])]);
+    let err_nelly = footage::read(&flv_nelly).unwrap_err();
+    assert!(
+        err_nelly.contains("Unsupported FLV audio codec 4"),
+        "expected scoped unsupported legacy codec error, got: {err_nelly}"
+    );
+
+    let flv_speex = work.file("unsupported-speex.flv");
+    write_flv_tags(&flv_speex, &[(0, vec![(11u8 << 4) | 0x06, 0x01, 0x02])]);
+    let err_speex = footage::read(&flv_speex).unwrap_err();
+    assert!(
+        err_speex.contains("Unsupported FLV audio codec 11"),
+        "expected scoped unsupported legacy codec error, got: {err_speex}"
+    );
+
+    let flv_bad_fourcc = work.file("unsupported-enhanced-fourcc.flv");
+    write_flv_tags(&flv_bad_fourcc, &[(0, vec![0x95, 0x01, b'e', b'c', b'-', b'3', 1, 0x01])]);
+    let err_fourcc = footage::read(&flv_bad_fourcc).unwrap_err();
+    assert!(
+        err_fourcc.contains("Unsupported Enhanced FLV audio codec ec-3"),
+        "expected scoped unsupported Enhanced FLV FourCC error, got: {err_fourcc}"
+    );
+
+    let flv_bad_pkt = work.file("unsupported-enhanced-pkt.flv");
+    write_flv_tags(&flv_bad_pkt, &[(0, vec![0x93, b'm', b'p', b'4', b'a'])]);
+    let err_pkt = footage::read(&flv_bad_pkt).unwrap_err();
+    assert!(
+        err_pkt.contains("Unsupported Enhanced FLV audio packet type 3"),
+        "expected scoped unsupported Enhanced FLV packet type error, got: {err_pkt}"
+    );
+
+    // Confirm scoped-failure isolation: reading valid FLV after failures succeeds.
+    let reread = footage::read(&flv_multi).unwrap();
+    assert_eq!(reread.frames.len(), 10);
+    assert_eq!(reread.audio.len(), 3);
+
+    // 6. Verify connected readers (`legacy_intake` and `premiere_ingest`) also
+    //    parse both multitrack (0x95) and single-track (0x90/0x91) Enhanced FLV audio.
+    let survey_multi = disc_library::legacy_intake::probe(&flv_multi).unwrap();
+    assert_eq!(survey_multi.audio.len(), 3);
+    assert!(survey_multi
+        .audio
+        .iter()
+        .all(|t| t.codec == disc_library::legacy_intake::LegacyCodec::Aac));
+
+    let survey_single = disc_library::legacy_intake::probe(&flv_ex_single).unwrap();
+    assert_eq!(survey_single.audio.len(), 1);
+    assert_eq!(
+        survey_single.audio[0].codec,
+        disc_library::legacy_intake::LegacyCodec::Aac
+    );
+    assert_eq!(survey_single.audio[0].sample_rate, Some(48_000));
+
+    let pi_multi = disc_library::premiere_ingest::operation(&json!({
+        "action": "analyze",
+        "input": flv_multi.to_string_lossy(),
+    }))
+    .unwrap();
+    assert_eq!(pi_multi["audio_tracks"].as_array().map(Vec::len), Some(3));
+
+    let pi_single = disc_library::premiere_ingest::operation(&json!({
+        "action": "analyze",
+        "input": flv_ex_single.to_string_lossy(),
+    }))
+    .unwrap();
+    assert_eq!(pi_single["audio_tracks"].as_array().map(Vec::len), Some(1));
 }
 
 #[test]

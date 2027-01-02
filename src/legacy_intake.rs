@@ -1737,6 +1737,8 @@ fn probe_flv(path: &Path, size: u64) -> R<LegacySurvey> {
     let mut budget = IntakeBudgetTracker::from_active_policy();
     let mut video: Option<LegacyVideo> = None;
     let mut audio: Option<LegacyAudio> = None;
+    let mut enhanced_audio: std::collections::BTreeMap<u8, LegacyAudio> =
+        std::collections::BTreeMap::new();
     let mut frames = 0u64;
     let mut last_timestamp = 0u64;
     let mut meta = FlvMetadata::default();
@@ -1806,6 +1808,46 @@ fn probe_flv(path: &Path, size: u64) -> R<LegacySurvey> {
                 }
                 let sound = prefix[0];
                 let sound_format = sound >> 4;
+                if sound_format == crate::media_pipeline::flv_audio::SOUND_FORMAT_EX_HEADER {
+                    budget.reserve(tag.size, "FLV enhanced audio tag")?;
+                    let r = walker.read_body(&tag, &mut body);
+                    budget.release(tag.size);
+                    r?;
+                    if let Ok(segments) =
+                        crate::media_pipeline::flv_audio::parse_enhanced_audio_tag(&body)
+                    {
+                        for seg in segments {
+                            let track =
+                                enhanced_audio.entry(seg.track_id).or_insert_with(|| LegacyAudio {
+                                    codec: match &seg.fourcc {
+                                        b"mp4a" => LegacyCodec::Aac,
+                                        b"Opus" => LegacyCodec::Opus,
+                                        b".mp3" => LegacyCodec::Mp3,
+                                        b"ac-3" => LegacyCodec::Ac3,
+                                        _ => LegacyCodec::Other,
+                                    },
+                                    label: crate::media_pipeline::flv_audio::format_fourcc(
+                                        seg.fourcc,
+                                    ),
+                                    sample_rate: None,
+                                    channels: None,
+                                    // Standard decoded PCM bit depth for compressed FLV audio tracks.
+                                    bits: Some(16),
+                                });
+                            if seg.packet_type
+                                == crate::media_pipeline::flv_audio::AUDIO_PACKET_SEQUENCE_START
+                                && &seg.fourcc == b"mp4a"
+                            {
+                                let cfg = &body[seg.body_offset..seg.body_offset + seg.body_len];
+                                if let Some((sr, ch)) = aac_specific_config_info(cfg) {
+                                    track.sample_rate = Some(sr);
+                                    track.channels = Some(ch);
+                                }
+                            }
+                        }
+                    }
+                    continue;
+                }
                 let is_aac_seq = sound_format == 10 && got >= 2 && prefix[1] == 0;
                 let track = audio.get_or_insert_with(|| LegacyAudio {
                     codec: match sound_format {
@@ -1869,7 +1911,7 @@ fn probe_flv(path: &Path, size: u64) -> R<LegacySurvey> {
         track.fps = meta.fps;
         survey.video = Some(track.clone());
     }
-    survey.audio = audio.into_iter().collect();
+    survey.audio = audio.into_iter().chain(enhanced_audio.into_values()).collect();
     survey.frames = Some(frames);
     survey.duration_ms = meta
         .duration_ms
@@ -1950,10 +1992,28 @@ fn demux_flv(path: &Path, size: u64) -> R<Vec<FramePacket>> {
                 video_frame += 1;
             }
             8 => {
+                // Read the 7-byte Enhanced RTMP v2 multitrack header prefix (`ENHANCED_MULTITRACK_HEADER_LEN`).
+                let mut prefix =
+                    [0u8; crate::media_pipeline::flv_audio::ENHANCED_MULTITRACK_HEADER_LEN];
+                let got = walker.read_prefix(&tag, &mut prefix)?;
+                let track_idx = if got > 0
+                    && (prefix[0] >> 4)
+                        == crate::media_pipeline::flv_audio::SOUND_FORMAT_EX_HEADER
+                {
+                    if let Some((_, tid, _)) =
+                        crate::media_pipeline::flv_audio::peek_enhanced_audio_header(&prefix[..got])
+                    {
+                        u32::from(tid)
+                    } else {
+                        0
+                    }
+                } else {
+                    0
+                };
                 packets.push(FramePacket::plain(
                     audio_frame,
                     PacketKind::Audio,
-                    Some(0),
+                    Some(track_idx),
                     tag.offset,
                     tag.size,
                     true,
@@ -7454,6 +7514,57 @@ fn build_streaming_plan(
                         }
                         strip_prefix = 2;
                         payload_len = packet.size.saturating_sub(2);
+                    } else if n >= 1
+                        && (prefix[0] >> 4)
+                            == crate::media_pipeline::flv_audio::SOUND_FORMAT_EX_HEADER
+                    {
+                        let tag_len = usize::try_from(packet.size)
+                            .map_err(|_| "FLV enhanced audio tag exceeds addressable memory")?;
+                        let mut tag_buf = budget.alloc_zeroed(tag_len, "FLV enhanced audio tag")?;
+                        let parse_result = (|| -> R<_> {
+                            file.seek(SeekFrom::Start(packet.offset))
+                                .map_err(|e| format!("Cannot read FLV audio tag: {e}"))?;
+                            let got = read_partial(file, &mut tag_buf)?;
+                            tag_buf.truncate(got);
+                            crate::media_pipeline::flv_audio::parse_enhanced_audio_tag(&tag_buf)
+                        })();
+                        let parsed = match parse_result {
+                            Ok(segs) => segs,
+                            Err(err) => {
+                                drop(tag_buf);
+                                budget.release(tag_len as u64);
+                                return Err(err);
+                            }
+                        };
+                        let chosen = parsed
+                            .iter()
+                            .find(|seg| u32::from(seg.track_id) == track)
+                            .or_else(|| parsed.first())
+                            .copied();
+                        let mut skip_packet = true;
+                        if let Some(seg) = chosen {
+                            match seg.packet_type {
+                                crate::media_pipeline::flv_audio::AUDIO_PACKET_SEQUENCE_START => {
+                                    if !audio_configs.contains_key(&track) && seg.body_len > 0 {
+                                        let cfg = tag_buf
+                                            [seg.body_offset..seg.body_offset + seg.body_len]
+                                            .to_vec();
+                                        audio_configs.insert(track, cfg);
+                                    }
+                                }
+                                crate::media_pipeline::flv_audio::AUDIO_PACKET_CODED_FRAMES => {
+                                    strip_prefix = seg.body_offset;
+                                    payload_len = seg.body_len as u64;
+                                    skip_packet = false;
+                                }
+                                _ => {}
+                            }
+                        }
+                        drop(tag_buf);
+                        budget.release(tag_len as u64);
+                        if skip_packet {
+                            continue;
+                        }
                     } else if n > 1 {
                         strip_prefix = 1;
                         payload_len = packet.size.saturating_sub(1);
