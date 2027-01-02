@@ -256,7 +256,7 @@ fn catalog_with(app_tools: Vec<V>) -> Vec<V> {
  tool("get_capabilities","Negotiate server roles, transfer limits, transports and supported media.",""),
  tool("begin_upload","Reserve an immutable video or audio source by byte length and SHA-256. Supply upload_id to resume. Extension excludes the dot.","size:n sha256 extension:mp4|mkv|vob|m2ts|mov|ts|avi|wmv|m4v|wav upload_id?"),
  tool("upload_video","Append a base64 chunk at the exact byte offset, up to 4 MiB decoded. Returns next offset.","upload_id offset:n data"),
- tool("finish_upload","Verify length and SHA-256 before making the video available for processing.","upload_id"),
+ tool("finish_upload","Verify length and SHA-256 before making the video or audio source available for processing.","upload_id"),
  tool("download_video","Read a verified job output in resumable base64 chunks. Offset and length are bytes.","job_id offset:n length:n"),
  tool("validate_output","Read the verified output metadata including complete SHA-256, media dimensions and duration.","job_id"),
  tool("list_jobs","List queue records, most recent first. Optional pagination, maximum 100 rows.","offset?:n limit?:n"),
@@ -265,7 +265,7 @@ fn catalog_with(app_tools: Vec<V>) -> Vec<V> {
  tool("resume_job","Resume a paused job.","job_id"),
  tool("cancel_job","Stop processing this job without removing the source.","job_id"),
  tool("list_upscalers","Enumerate supported and available processing engines.",""),
- tool("get_movie_info","Probe a finalized uploaded video for duration, codecs, size and geometry.","upload_id"),
+ tool("get_movie_info","Probe a finalized uploaded video or audio source for duration, codecs, size and geometry.","upload_id"),
  ];
     t.extend(app_tools);
     for entry in &mut t {
