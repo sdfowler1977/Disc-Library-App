@@ -81,9 +81,12 @@ pub(crate) fn render_loop(
     start: u64,
     end: u64,
     output: &Path,
-) -> Result<crate::playback_loops::Exported, String> {
+) -> Result<disc_library::playback_loops::Exported, String> {
     use crate::media_pipeline::source::{detect, SourceKind};
-    use crate::playback_loops::{frame_at, Exported};
+    // The loop exporter travels with the library rather than the crate root
+    // so a test build that path-loads this file resolves the same exporter
+    // the product does instead of needing a second copy of it.
+    use disc_library::playback_loops::{frame_at, Exported};
     let avi = output.extension().is_some_and(|e| e.eq_ignore_ascii_case("avi"));
     let format = if avi {
         None

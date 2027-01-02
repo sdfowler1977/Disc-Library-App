@@ -7183,6 +7183,7 @@ pub fn operation_arguments(name: &str, args: &[String]) -> R<String> {
             | "combing_detection"
             | "target_quality_encoding"
             | "generation_loss_detection"
+            | "processing_extensions"
             | "beat_analysis"
             | "disc_mastering"
             | "whep_studio"
@@ -9070,6 +9071,11 @@ pub fn operation_cancellable(
             let x = operation_input(name, input, false)?;
             crate::generation_loss_operation::operation(&x, cancel, &Default::default())
         }
+        "processing_extensions" => {
+            sync_memory_budget_settings()?;
+            let x = operation_input(name, input, false)?;
+            crate::processing_extensions::operation(&x, cancel)
+        }
         "audio_stereo_widening" => {
             let x = operation_input(name, input, false)?;
             crate::stereo_media::operation(&x, cancel)
@@ -9587,6 +9593,14 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
         .ok_or("Unknown operation")?;
     let mut fields = serde_json::from_str::<serde_json::Map<String, Value>>(built_in.2)
         .map_err(|e| e.to_string())?;
+    if name == "processing_extensions" {
+        // Frame-source extensions carry their own saved runtime settings in
+        // the extension store, so built-in defaults for `pattern` and
+        // `intensity` must not pre-populate `fields` and shadow saved values
+        // on either the CLI or the GUI path.
+        fields.remove("pattern");
+        fields.remove("intensity");
+    }
     let mut explicit = request
         .as_object()
         .ok_or("Expected an argument object")?
@@ -10273,6 +10287,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
                 | "scene_cut"
                 | "target_quality_encoding"
                 | "generation_loss_detection"
+                | "processing_extensions"
                 | "beat_analysis"
                 | "radio_recorder"
                 | "radio_song_history"
@@ -10660,6 +10675,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
         "combing_detection" => Some("combing_detection."),
         "target_quality_encoding" => Some("target_quality_encoding."),
         "generation_loss_detection" => Some("generation_loss_detection."),
+        "processing_extensions" => Some("processing_extensions."),
         "beat_analysis" => Some("beat_analysis."),
         // The control-surface settings carry the ports the surface sends
         // from and receives on, the feedback switch and the profile the
@@ -10949,6 +10965,17 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
                     // import let built-in codec/bitrate defaults stay implicit
                     // so explicit bitrate_kbps selects H.264 while default
                     // imports preserve the lossless b64a path.
+                    continue;
+                }
+                None if name == "processing_extensions"
+                    && matches!(field, "pattern" | "intensity" | "kind" | "payload")
+                    && matches!(origin, Origin::BuiltInDefault | Origin::ModePreset) =>
+                {
+                    // Frame-source extensions carry their own saved runtime
+                    // settings in the extension store, and list filters apply
+                    // only when explicitly requested or configured as standing
+                    // settings, so built-in defaults must not ride into
+                    // requests on either the CLI or the GUI path.
                     continue;
                 }
                 None if name == "library_playlists"
@@ -11738,6 +11765,11 @@ fn run_operation_inner(
             &Default::default(),
             &Default::default(),
         ),
+        "processing_extensions" => {
+            sync_memory_budget_settings()?;
+            let cancel = std::sync::atomic::AtomicBool::new(false);
+            crate::processing_extensions::operation(&x, &cancel)
+        }
         "beat_analysis" => crate::beat_analysis::operation(&x),
         // One-shot CLI runs operate on persisted widget configuration only;
         // live studio actions require `--serve` or the GUI and are refused inside

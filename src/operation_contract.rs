@@ -789,6 +789,39 @@ fn properties_bloom_effect(_name: &str, props: &mut Value) {
         json!({"type":"integer","minimum":0,"description":"Zero uses all available CPUs"});
 }
 
+#[inline(never)]
+fn properties_processing_extensions(_name: &str, props: &mut Value) {
+            // Every key the operation reads is declared here, so a misspelled
+            // control on the command line, in the served request and in the
+            // widget is refused instead of silently ignored.
+            props["action"] = json!({"type":"string","enum":crate::processing_extensions::ACTIONS});
+            props["manifest"] = json!({"type":"string","minLength":1});
+            props["id"] = json!({"type":"string","minLength":1});
+            props["kind"] = json!({"type":"string","enum":["all","frame_source","video_filter","audio_filter"]});
+            props["payload"] = json!({"type":"string","enum":["all","builtin","library"]});
+            props["ids"] = json!({"anyOf":[
+                {"type":"string"},
+                {"type":"array","items":{"type":"string","minLength":1}}
+            ]});
+            props["parameters"] = json!({"anyOf":[
+                {"type":"object","additionalProperties":{"type":"number"}},
+                {"type":"string","minLength":1}
+            ]});
+            for key in ["source", "output", "audio", "audio_output"] {
+                props[key] = json!({"type":"string","minLength":1});
+            }
+            props["workers"] = json!({"type":"integer","minimum":0});
+            props["timeout_ms"] = json!({"type":"integer","minimum":1});
+            props["frame_rate"] = json!({"type":"number","exclusiveMinimum":0});
+            for key in ["width", "height", "frames"] {
+                props[key] = json!({"type":"integer","minimum":0});
+            }
+            props["pattern"] = json!({"type":"string","enum":["bars","gradient","checker","ramp","solid"]});
+            props["intensity"] = json!({"type":"number","minimum":0,"maximum":1});
+            props["overwrite"] = json!({"type":"boolean"});
+}
+
+#[inline(never)]
 fn properties_watercolor_effect(_name: &str, props: &mut Value) {
     props["wash_strength"] = json!({"type":"number","minimum":0,"maximum":1});
     props["edge_intensity"] = json!({"type":"number","minimum":0,"maximum":2});
@@ -1310,6 +1343,7 @@ static OPERATION_PROPERTY_PATCHERS: &[(&str, fn(&str, &mut Value))] = &[
         "generation_loss_detection",
         properties_generation_loss_detection,
     ),
+    ("processing_extensions", properties_processing_extensions),
     ("keyframe_restoration", properties_keyframe_restoration),
     ("teleprompter_overlay", properties_teleprompter_overlay),
     ("combing_detection", properties_combing_detection),

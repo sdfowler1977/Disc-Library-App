@@ -15363,6 +15363,12 @@ fn operation_result_lines(
                 return Some((lines, "Results"));
             }
         }
+        if kind == "processing_extensions" {
+            let lines = crate::processing_extensions::format_result(resp);
+            if !lines.is_empty() {
+                return Some((lines, "Extensions"));
+            }
+        }
         if kind == "custom_capture_profiles" {
             let lines = format_custom_capture_profiles_lines(resp);
             if !lines.is_empty() {
@@ -17158,6 +17164,27 @@ impl OperationPanel {
                 "scan" => *spec != "members:array",
                 "list" => *spec == "root:path",
                 _ => matches!(*spec, "root:path" | "members:array"),
+            });
+            return fields;
+        }
+        if self.kind == "processing_extensions" {
+            // Only the fields the chosen action reads stay on the panel, so a
+            // stale path from an earlier action cannot reach the next request.
+            fields.retain(|spec| match spec.split(':').next().unwrap_or_default() {
+                "workers" | "timeout_ms" => true,
+                "kind" | "payload" => self.action == "list",
+                "manifest" => self.action == "install",
+                "id" => matches!(self.action, "install" | "remove" | "enable" | "disable" | "save"),
+                "ids" => matches!(self.action, "order" | "process"),
+                "parameters" => self.action == "save",
+                "pattern" | "intensity" | "width" | "height" | "frames" | "frame_rate" => {
+                    self.action == "process"
+                }
+                _ => matches!(self.action, "process")
+                    || matches!(
+                        spec.split(':').next().unwrap_or_default(),
+                        "source" | "output" | "audio" | "audio_output"
+                    ),
             });
             return fields;
         }
@@ -18989,6 +19016,7 @@ impl OperationPanel {
                 | "verified_copy_repair"
                 | "copy_repair"
                 | "hdr_metadata"
+                | "processing_extensions"
                 | "generation_loss_detection"
                 | "job_notifications"
                 | "save_locations"
@@ -22290,6 +22318,8 @@ impl App {
                     | "generation_loss_detection"
             ) {
                 "analyze"
+            } else if value == "processing_extensions" {
+                "list"
             } else if value == "job_notifications" {
                 "history"
             } else if value == "target_quality_encoding" {
@@ -22397,6 +22427,7 @@ impl App {
                     | "teleprompter_overlay"
                     | "replay_gain_tagging"
                     | "teletext_subtitles"
+                    | "processing_extensions"
             ) {
                 crate::engine_cli::operation_input(value, "{}", true)?
             } else {

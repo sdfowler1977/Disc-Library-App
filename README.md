@@ -128,6 +128,11 @@ disc-library --verified-copy-repair '{"source":"damaged.m2v","copies":["copy-a.m
 disc-library --disc-mastering master_iso '{"sources":["movie.mp4"],"output":"archive.iso","volume_label":"ARCHIVE","filesystem":"iso9660_udf"}'
 disc-library --disc-mastering verify '{"path":"archive.iso"}'
 
+# Install, configure, and run user-installed processing extensions
+disc-library --processing-extensions list
+disc-library --processing-extensions install '{"manifest":"my_filter.json"}'
+disc-library --processing-extensions process '{"ids":["pattern_source","my_filter"],"output":"filtered.discri","width":640,"height":360,"frames":16}'
+
 # Capture live HLS, DASH, RTSP, or MPEG-TS streams
 disc-library --stream-ingest https://example.invalid/live.m3u8 --out ./captures --title "Live Event"
 
@@ -286,6 +291,16 @@ In the Operations panel, both `copy_repair` and `verified_copy_repair` render pa
 In **Operations → Playback preview thumbnails**, choose a video source and run `generate`, `regenerate`, `cancel`, `export`, `lookup`, or `status`. The CLI flag `--playback-preview-thumbnails` and the served MCP tool `playback_preview_thumbnails` accept the same JSON fields and inherit saved defaults from the `playback_preview_thumbnails.*` settings namespace (`chapter_thumbnails` defaults to `true`).
 
 A preview set lives in `output_dir` (or `<stem>_previews` beside the source when empty) and stores chapter thumbnails (when `chapter_thumbnails` is enabled), interval thumbnails across `start_ms..end_ms`, and a local cache index (`preview_index.json` by default) that binds the cached images to a non-identifying SHA-256 hash of the source media bytes without persisting source paths, output paths, generation timestamps, or user/creator metadata. Images are rendered across the active multicore compute topology with hardware and CPU vector accelerators enabled by default (and deterministic scalar CPU fallback when accelerators are explicitly disabled), encoded through the built-in PNG, JPEG, or WebP encoders, and verified by full image decoding on `status`, `lookup`, `export`, `regenerate`, and player loading. Missing, truncated, or corrupt thumbnails mark the set incomplete and are replaced atomically on `regenerate`. Generation, sheet export, and player LRU caching reserve exact working-set host memory leases through the shared memory budget ledger (`Standard`, `Performance`, and `YOLO` modes; `playback_preview_thumbnails.cache_max_bytes` uses automatic headroom at `0`).
+
+### Processing Extensions
+
+Open **Operations → Processing extensions** (or use `--processing-extensions` on the CLI and `processing_extensions` over JSON-RPC/MCP) to `list`, `install`, `remove`, `enable`, `disable`, `order`, `save`, and `process` custom **frame sources**, **video filters**, and **audio filters**. Each extension runs in isolated worker processes over a length-prefixed pipe protocol so a crash, hang, or invalid return value bypasses only that extension and leaves the run intact.
+
+Three built-in examples (`pattern_source`, `scanline_filter`, `gain_filter`) compile against the same C ABI (`disc_extension_entry` returning a `struct DiscExtensionAbi` table with `abi_version = 1`, or a direct table symbol for compatibility) used by user-installed shared libraries (`.so`/`.dylib` on Linux/macOS, `.dll` on Windows). `list` reports both installed extensions and shipped built-ins and accepts optional `kind` (`frame_source`, `video_filter`, `audio_filter`) and `payload` (`builtin`, `library`) filters. `install` installs a shipped built-in directly by `id` or installs from a `manifest` file, copying both the manifest and an extension-specific library copy (`<id>.<library>`) into `<data>/processing_extensions/` so extensions remain isolated even after the original build folder is removed.
+
+- **Worker scheduling**: `workers` defaults to `0`, which sizes stateless worker pools dynamically from the host's usable CPU cores, active resource mode (`standard`, `performance`, or `yolo`), work volume, and live memory headroom. Explicit positive `workers` requests are bounded dynamically by measured host CPU cores, work volume, and available memory without arbitrary fixed product caps.
+- **Deterministic stateful & parallel execution**: Built-in extensions are stateless and stripe across scheduled workers with exact stream-wide frame coordinates (`start_frame`, `total_frames`, and rounded `pts_nanos`), so output (including fades in `gain_filter`) is identical regardless of worker count or chunk boundaries. User-installed libraries default to stateful (`stateless: false`) and run sequentially on a single persistent worker process across streaming chunks so recursive audio or temporal video filters produce identical output regardless of requested worker count; purely stateless user libraries may opt into parallel striping by setting `"stateless": true` in their manifest.
+- **Streaming & memory budgets**: Both picture sequences (`DISCRGBA` RGBA8) and RIFF/RF64 WAVE audio (written as 24-bit PCM WAVE) stream through fixed-window buffers backed by shared R16 `HostMemoryLease` reservations and atomic sibling staging files. All memory leases and staging files are released automatically on completion, cancellation, or error. Worker shutdown is bounded to `min(timeout_ms, 2000 ms)`.
 
 ### Headless Server & Automation (MCP / ACP / A2A)
 
