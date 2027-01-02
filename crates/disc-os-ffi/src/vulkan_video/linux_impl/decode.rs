@@ -289,7 +289,6 @@ struct Av1DecodeState {
 /// The handles the decoder owns.
 pub struct VulkanVideoDecoder {
     device: P,
-    instance: P,
     queue: P,
     transfer_queue: P,
     decode_q_family: u32,
@@ -367,7 +366,6 @@ struct DecodeFns {
 
 /// The entry points the decoder releases its handles with.
 struct DestroyFns {
-    destroy_instance: FnDestroyInstance,
     destroy_device: FnDestroyDevice,
     destroy_cmd_pool: FnDestroyCmdPool,
     destroy_fence: FnDestroyFence,
@@ -394,8 +392,6 @@ fn align_up_u32(value: u32, align: u32) -> u32 {
 
 /// Shared Vulkan instance/device/session bootstrap used by both H.264 and AV1 decode.
 struct SelectedDecodeDevice {
-    instance: P,
-    destroy_instance: FnDestroyInstance,
     get_mem_props: FnGetMemProps,
     create_device: FnCreateDevice,
     get_dev_proc: FnGetDevProc,
@@ -432,78 +428,19 @@ fn select_decode_device(
     let Some(&primary_spec) = candidates.first() else {
         return Err("No candidate Vulkan Video pixel formats for decode".into());
     };
-    for key in ["VK_ICD_FILENAMES", "VK_DRIVER_FILES"] {
-        if let Ok(raw) = std::env::var(key) {
-            let trimmed = raw.trim();
-            if trimmed.is_empty()
-                || !trimmed
-                    .split(':')
-                    .filter(|part| !part.is_empty())
-                    .any(|entry| std::path::Path::new(entry).exists())
-            {
-                return Err(format!("Vulkan Video decode disabled by {key}"));
-            }
-        }
+    if let Some(reason) = vulkan_disabled_by_env() {
+        return Err(reason);
     }
-    let cuda_disabled = std::env::var("CUDA_VISIBLE_DEVICES")
-        .is_ok_and(|v| v.trim().is_empty() || v.trim() == "-1");
-    let vaapi_disabled = std::env::var("LIBVA_DRIVERS_PATH").is_ok_and(|raw| {
-        let trimmed = raw.trim();
-        !trimmed.is_empty()
-            && !trimmed
-                .split(':')
-                .filter(|part| !part.is_empty())
-                .any(|dir| std::path::Path::new(dir).is_dir())
-    });
-    if cuda_disabled && vaapi_disabled {
-        return Err("Vulkan Video decode disabled in CPU-only environment".into());
-    }
-    let lib = vk_open().ok_or("libvulkan.so.1 not present")?;
-    let get_inst_sym =
-        vk_sym(lib, "vkGetInstanceProcAddr").ok_or("Missing vkGetInstanceProcAddr")?;
-    let create_inst_sym = vk_sym(lib, "vkCreateInstance").ok_or("Missing vkCreateInstance")?;
-    let get_inst: FnGetInstProc = unsafe { std::mem::transmute(get_inst_sym) };
-    let create_inst: FnCreateInstance = unsafe { std::mem::transmute(create_inst_sym) };
-
-    let app_name = CString::new("DiscLibrary").unwrap();
-    let app_info = VkApplicationInfo {
-        s_type: VK_STRUCTURE_TYPE_APPLICATION_INFO,
-        p_next: null(),
-        p_application_name: app_name.as_ptr(),
-        application_version: 1,
-        p_engine_name: app_name.as_ptr(),
-        engine_version: 1,
-        api_version: VK_API_VERSION_1_3,
-    };
-    let inst_ci = VkInstanceCreateInfo {
-        s_type: VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO,
-        p_next: null(),
-        flags: 0,
-        p_application_info: &app_info,
-        enabled_layer_count: 0,
-        pp_enabled_layer_names: null(),
-        enabled_extension_count: 0,
-        pp_enabled_extension_names: null(),
-    };
-    let mut instance = null_mut();
-    let inst_res = unsafe { create_inst(&inst_ci, null_mut(), &mut instance) };
-    if inst_res != VK_SUCCESS || instance.is_null() {
-        return Err(format!("vkCreateInstance(1.3) failed (VkResult={inst_res})"));
-    }
-
-    let destroy_name = CString::new("vkDestroyInstance").unwrap();
-    let destroy_p = unsafe { get_inst(instance, destroy_name.as_ptr()) };
-    if destroy_p.is_null() {
-        return Err("Missing vkDestroyInstance".into());
-    }
-    let destroy_instance: FnDestroyInstance = unsafe { std::mem::transmute(destroy_p) };
+    let shared = shared_vk_instance()?;
+    let _probe_guard = vulkan_probe_lock();
+    let instance = shared.instance;
+    let get_inst = shared.get_inst;
 
     macro_rules! inst_fn {
         ($name:literal, $ty:ty) => {{
             let cname = CString::new($name).unwrap();
             let p = unsafe { get_inst(instance, cname.as_ptr()) };
             if p.is_null() {
-                unsafe { destroy_instance(instance, null_mut()) };
                 return Err(format!("Missing Vulkan instance symbol {}", $name));
             }
             unsafe { std::mem::transmute::<P, $ty>(p) }
@@ -529,7 +466,6 @@ fn select_decode_device(
     let get_video_caps_p =
         unsafe { get_inst(instance, c"vkGetPhysicalDeviceVideoCapabilitiesKHR".as_ptr()) };
     if get_video_caps_p.is_null() {
-        unsafe { destroy_instance(instance, null_mut()) };
         return Err("Vulkan driver does not expose vkGetPhysicalDeviceVideoCapabilitiesKHR".into());
     }
     let get_video_caps: FnGetVideoCaps = unsafe { std::mem::transmute(get_video_caps_p) };
@@ -557,13 +493,11 @@ fn select_decode_device(
     let mut dev_count = 0u32;
     let _ = unsafe { enum_phys(instance, &mut dev_count, null_mut()) };
     if dev_count == 0 {
-        unsafe { destroy_instance(instance, null_mut()) };
         return Err("No Vulkan physical devices available".into());
     }
     let mut phys_devs = vec![null_mut(); dev_count as usize];
     let enum_res = unsafe { enum_phys(instance, &mut dev_count, phys_devs.as_mut_ptr()) };
     if enum_res != VK_SUCCESS {
-        unsafe { destroy_instance(instance, null_mut()) };
         return Err(format!("vkEnumeratePhysicalDevices failed (VkResult={enum_res})"));
     }
 
@@ -863,8 +797,6 @@ fn select_decode_device(
             }
         }
         return Ok(SelectedDecodeDevice {
-            instance,
-            destroy_instance,
             get_mem_props,
             create_device,
             get_dev_proc,
@@ -881,7 +813,6 @@ fn select_decode_device(
         });
     }
 
-    unsafe { destroy_instance(instance, null_mut()) };
     let detail = if reasons.is_empty() {
         format!("No Vulkan physical device supports {required_codec_ext}")
     } else {
@@ -1150,17 +1081,11 @@ impl VulkanVideoDecoder {
             },
         };
 
-        let (max_dpb_slots, max_active_refs) = match validate_av1_decode_device_capacity(
+        let (max_dpb_slots, max_active_refs) = validate_av1_decode_device_capacity(
             &sel.device_name,
             sel.caps.max_dpb_slots,
             sel.caps.max_active_reference_pictures,
-        ) {
-            Ok(cap) => cap,
-            Err(err) => {
-                unsafe { (sel.destroy_instance)(sel.instance, null_mut()) };
-                return Err(err);
-            }
-        };
+        )?;
 
         let std_seq = seq.header.std_sequence_header();
         let av1_params_ci = VkVideoDecodeAV1SessionParametersCreateInfoKHR {
@@ -1168,13 +1093,7 @@ impl VulkanVideoDecoder {
             p_next: null(),
             p_std_sequence_header: &std_seq,
         };
-        let dpb = match Av1VulkanDpbTracker::new(max_dpb_slots, max_active_refs, (width, height)) {
-            Ok(tracker) => tracker,
-            Err(err) => {
-                unsafe { (sel.destroy_instance)(sel.instance, null_mut()) };
-                return Err(err);
-            }
-        };
+        let dpb = Av1VulkanDpbTracker::new(max_dpb_slots, max_active_refs, (width, height))?;
         let av1_state = Av1DecodeState {
             parser: Av1DecodeParser::new(seq.clone()),
             active_seq_obu: seq.header.obu.clone(),
@@ -1213,8 +1132,6 @@ impl VulkanVideoDecoder {
         av1_state: Option<Av1DecodeState>,
     ) -> Result<Self, String> {
         let SelectedDecodeDevice {
-            instance,
-            destroy_instance,
             get_mem_props,
             create_device,
             get_dev_proc,
@@ -1278,9 +1195,11 @@ impl VulkanVideoDecoder {
             p_enabled_features: null(),
         };
         let mut device = null_mut();
-        let dev_res = unsafe { create_device(phys_dev, &dev_ci, null_mut(), &mut device) };
+        let dev_res = {
+            let _probe_guard = vulkan_probe_lock();
+            unsafe { create_device(phys_dev, &dev_ci, null_mut(), &mut device) }
+        };
         if dev_res != VK_SUCCESS || device.is_null() {
-            unsafe { destroy_instance(instance, null_mut()) };
             return Err(format!(
                 "vkCreateDevice for Vulkan Video {codec:?} decode on {device_name} failed (VkResult={dev_res})"
             ));
@@ -1289,7 +1208,6 @@ impl VulkanVideoDecoder {
         let destroy_dev_name = CString::new("vkDestroyDevice").unwrap();
         let destroy_dev_p = unsafe { get_dev_proc(device, destroy_dev_name.as_ptr()) };
         if destroy_dev_p.is_null() {
-            unsafe { destroy_instance(instance, null_mut()) };
             return Err("Missing vkDestroyDevice".into());
         }
         let destroy_device: FnDestroyDevice = unsafe { std::mem::transmute(destroy_dev_p) };
@@ -1301,7 +1219,6 @@ impl VulkanVideoDecoder {
                 if p.is_null() {
                     unsafe {
                         destroy_device(device, null_mut());
-                        destroy_instance(instance, null_mut());
                     }
                     return Err(format!("Missing Vulkan device symbol {}", $name));
                 }
@@ -1388,7 +1305,6 @@ impl VulkanVideoDecoder {
 
         let mut decoder = VulkanVideoDecoder {
             device,
-            instance,
             queue,
             transfer_queue,
             decode_q_family,
@@ -1455,7 +1371,6 @@ impl VulkanVideoDecoder {
                 unmap_mem,
             },
             destroy: DestroyFns {
-                destroy_instance,
                 destroy_device,
                 destroy_cmd_pool,
                 destroy_fence,
@@ -3435,9 +3350,6 @@ impl Drop for VulkanVideoDecoder {
             }
             if !self.device.is_null() {
                 (self.destroy.destroy_device)(self.device, null_mut());
-            }
-            if !self.instance.is_null() {
-                (self.destroy.destroy_instance)(self.instance, null_mut());
             }
         }
     }
