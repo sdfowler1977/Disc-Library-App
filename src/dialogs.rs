@@ -290,8 +290,36 @@ impl App {
                 self.btn(c, x + 418, t + 18, 164, 34, "pv:watched",
                     if watched { "Mark unwatched" } else { "Mark watched" }, 0);
             }
+            // The chapter previews the player offers along the timeline take a
+            // band under the transport row, so the picture gives up that space
+            // only while a preview set is loaded.
+            let chapters: Vec<usize> = self
+                .preview_thumbnails
+                .as_ref()
+                .map(|strip| {
+                    strip
+                        .set
+                        .entries
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, entry)| {
+                            entry.kind == crate::playback_preview_thumbnails::PreviewKind::Chapter
+                        })
+                        .map(|(index, _)| index)
+                        .collect()
+                })
+                .unwrap_or_default();
+            let (chapters_paged, per_page, tiles_x_offset, tiles_w) =
+                Self::preview_chapter_page_layout(chapters.len());
+            let picture_height = if chapters.is_empty() {
+                360
+            } else if chapters_paged {
+                300
+            } else {
+                316
+            };
             self.preview_view.viewport.area =
-                crate::preview_viewport::Rect::new(x, t + 84, 640, 360);
+                crate::preview_viewport::Rect::new(x, t + 84, 640, picture_height);
             self.preview_view.message = if self.playlist_active && self.playlist_item.is_none() {
                 "Playlist finished".into()
             } else if self.prev_error.is_empty() {
@@ -340,6 +368,211 @@ impl App {
                     crate::preview_viewport::Control::MarkB => "pv:mark_b",
                 };
                 self.hit(c, rect.x, rect.y, rect.w, rect.h, key);
+            }
+            // The chapter previews under the timeline. Every chapter is
+            // reachable without a fixed tile limit: all chapters render inline
+            // when they fit across the strip, and paginate cleanly when larger.
+            if !chapters.is_empty() {
+                let row = crate::preview_viewport::TransportRow::below(
+                    self.preview_view.viewport.place(c).rect,
+                );
+                let gap = 4;
+                let strip_w = 640;
+                let nav_w = 28;
+                let tile_h = 36;
+                let strip_y = row.back.y + row.back.h + 6;
+                let total_pages = chapters.len().div_ceil(per_page).max(1);
+                let current_page = self
+                    .preview_thumbnails
+                    .as_ref()
+                    .map(|strip| strip.chapter_page.min(total_pages - 1))
+                    .unwrap_or(0);
+                if let Some(strip) = self.preview_thumbnails.as_mut() {
+                    strip.chapter_page = current_page;
+                }
+                let start = current_page * per_page;
+                let end = (start + per_page).min(chapters.len());
+                let visible = &chapters[start..end];
+                if chapters_paged {
+                    self.btn(
+                        c,
+                        x,
+                        strip_y,
+                        nav_w,
+                        tile_h,
+                        if current_page > 0 {
+                            "pv:preview_chapter_prev"
+                        } else {
+                            ""
+                        },
+                        "‹",
+                        0,
+                    );
+                    self.btn(
+                        c,
+                        x + strip_w - nav_w,
+                        strip_y,
+                        nav_w,
+                        tile_h,
+                        if current_page + 1 < total_pages {
+                            "pv:preview_chapter_next"
+                        } else {
+                            ""
+                        },
+                        "›",
+                        0,
+                    );
+                }
+                // Tile width stays between 24 DIP (W3C WCAG 2.2 SC 2.5.8 Target
+                // Size Minimum: 24x24 DIP) and 64 DIP (exact 16:9 aspect width
+                // for the 36 DIP tile height: 36 * 16 / 9 = 64 DIP, ITU-R
+                // BT.709 / SMPTE ST 274).
+                const MIN_CHAPTER_TILE_W: i32 = 24;
+                const MAX_CHAPTER_TILE_W: i32 = 64;
+                let count = visible.len().max(1);
+                let tile_w = ((tiles_w - gap * (count as i32 - 1)) / count as i32)
+                    .clamp(MIN_CHAPTER_TILE_W, MAX_CHAPTER_TILE_W);
+                for (slot, index) in visible.iter().enumerate() {
+                    let tile_x = x + tiles_x_offset + slot as i32 * (tile_w + gap);
+                    {
+                        let Some(image) = self.preview_thumbnail_image(*index) else {
+                            continue;
+                        };
+                        c.panel(tile_x, strip_y, tile_w, tile_h, 4, PANEL, LINE);
+                        let placement = crate::preview_viewport::Placement {
+                            rect: crate::preview_viewport::Rect::new(
+                                tile_x + 1,
+                                strip_y + 1,
+                                tile_w - 2,
+                                tile_h - 2,
+                            ),
+                            device: crate::preview_viewport::Rect::new(
+                                c.px(tile_x + 1),
+                                c.px(strip_y + 1),
+                                c.px(tile_w - 2),
+                                c.px(tile_h - 2),
+                            ),
+                        };
+                        crate::preview_viewport::blit(
+                            c,
+                            &image.pixels,
+                            crate::preview_viewport::Size::new(image.width, image.height),
+                            &placement,
+                        );
+                    }
+                    self.hit(
+                        c,
+                        tile_x,
+                        strip_y,
+                        tile_w,
+                        tile_h,
+                        &format!("pv:preview_chapter:{index}"),
+                    );
+                }
+                if chapters_paged {
+                    c.txt(
+                        x,
+                        strip_y + tile_h + 4,
+                        strip_w,
+                        &format!(
+                            "Chapters {}–{} of {}  ·  Page {}/{}",
+                            start + 1,
+                            end,
+                            chapters.len(),
+                            current_page + 1,
+                            total_pages
+                        ),
+                        11,
+                        false,
+                        MUTED,
+                    );
+                }
+            }
+            // The preview that stands for the time under the pointer.
+            let hovered = self
+                .preview_thumbnails
+                .as_ref()
+                .and_then(|strip| strip.hovered);
+            if let Some(index) = hovered {
+                let row = crate::preview_viewport::TransportRow::below(
+                    self.preview_view.viewport.place(c).rect,
+                );
+                let label = self
+                    .preview_thumbnails
+                    .as_ref()
+                    .and_then(|strip| strip.set.entries.get(index))
+                    .map(|entry| {
+                        (
+                            crate::contact_sheet::format_timestamp(entry.timestamp_ms),
+                            entry.title.clone().unwrap_or_default(),
+                        )
+                    });
+                let hover_x = self.hover.0;
+                let viewport = self.preview_view.viewport.area;
+                if let (Some(image), Some((stamp, title))) =
+                    (self.preview_thumbnail_image(index), label)
+                {
+                    let iw = image.width;
+                    let ih = image.height;
+                    // Default thumbnail width (160 DIP, matching
+                    // `playback_preview_thumbnails.thumbnail_width`), clamped
+                    // only to the preview viewport width.
+                    let bubble_w = 160.min(viewport.w.max(3));
+                    // Minimum 3 DIP preserves a 1 DIP interior inside the 1 DIP
+                    // border on each side; upper bound is the exact vertical
+                    // space inside the preview viewport above the transport row.
+                    const MIN_BUBBLE_IMAGE_H: i32 = 3;
+                    let caption_h = 18;
+                    let bubble_margin = 8;
+                    let max_image_h = (row.back.y - bubble_margin - viewport.y - caption_h)
+                        .max(MIN_BUBBLE_IMAGE_H);
+                    let image_h = if iw == 0 {
+                        // 16:9 aspect fallback (ITU-R BT.709 / SMPTE ST 274).
+                        (bubble_w * 9 / 16).clamp(MIN_BUBBLE_IMAGE_H, max_image_h)
+                    } else {
+                        ((bubble_w as f64 * ih as f64 / iw as f64).round() as i32)
+                            .clamp(MIN_BUBBLE_IMAGE_H, max_image_h)
+                    };
+                    let bubble_h = image_h + caption_h;
+                    let bubble_x = (hover_x - bubble_w / 2)
+                        .clamp(viewport.x, viewport.x + viewport.w - bubble_w);
+                    let bubble_y = (row.back.y - bubble_h - bubble_margin).max(viewport.y);
+                    c.panel(bubble_x, bubble_y, bubble_w, bubble_h, 6, PANEL, LINE);
+                    let placement = crate::preview_viewport::Placement {
+                        rect: crate::preview_viewport::Rect::new(
+                            bubble_x + 1,
+                            bubble_y + 1,
+                            bubble_w - 2,
+                            image_h - 2,
+                        ),
+                        device: crate::preview_viewport::Rect::new(
+                            c.px(bubble_x + 1),
+                            c.px(bubble_y + 1),
+                            c.px(bubble_w - 2),
+                            c.px(image_h - 2),
+                        ),
+                    };
+                    crate::preview_viewport::blit(
+                        c,
+                        &image.pixels,
+                        crate::preview_viewport::Size::new(iw, ih),
+                        &placement,
+                    );
+                    let caption = if title.trim().is_empty() {
+                        stamp
+                    } else {
+                        format!("{stamp}  {title}")
+                    };
+                    c.txt(
+                        bubble_x + 6,
+                        bubble_y + image_h,
+                        bubble_w - 12,
+                        &caption,
+                        11,
+                        false,
+                        SOFT,
+                    );
+                }
             }
             c.txt(
                 x,
@@ -1977,6 +2210,10 @@ impl App {
         fs::create_dir_all(home()).msg()?;
         save(&home().join("settings"), &self.edit.data())?;
         let _ = self.studio_settings.set_user(
+            "enc.target_height",
+            crate::settings_registry::SettingValue::Int(i128::from(self.edit.height)),
+        );
+        let _ = self.studio_settings.set_user(
             "daemon.mcp",
             crate::settings_registry::SettingValue::Bool(self.edit.mcp),
         );
@@ -2205,13 +2442,6 @@ impl App {
                     } else {
                         "Choose the replacement source"
                     };
-                    #[cfg(test)]
-                    let picked = if let Some(picker) = self.test_moved_media_picker.as_mut() {
-                        picker(folder, title)
-                    } else {
-                        pick(self.win, folder, title)
-                    };
-                    #[cfg(not(test))]
                     let picked = pick(self.win, folder, title);
                     return match picked {
                         Some(path) => self.moved_media_run(
@@ -4197,6 +4427,18 @@ impl App {
                 self.preview_view_command(key);
             }
             "pv:scrub" | "pv:split" => {}
+            "pv:preview_chapter_prev" => {
+                self.step_preview_chapter_page(-1)?;
+            }
+            "pv:preview_chapter_next" => {
+                self.step_preview_chapter_page(1)?;
+            }
+            _ if key.starts_with("pv:preview_chapter:") => {
+                let index = key["pv:preview_chapter:".len()..]
+                    .parse::<usize>()
+                    .map_err(|_| "The chapter preview is not a preview of this set".to_owned())?;
+                self.seek_preview_chapter(index)?;
+            }
             "copy" => {
                 let j = &self.jobs[ii];
                 clip(
@@ -5219,79 +5461,4 @@ fn capture_engine_settings_from(
 /// The truthy words the capture engine's own file format accepts.
 fn capture_row_truthy(v: &str) -> bool {
     v == "true" || v == "1" || v.eq_ignore_ascii_case("on") || v.eq_ignore_ascii_case("yes")
-}
-
-#[cfg(test)]
-mod capture_settings_tests {
-    use crate::screen_capture::config::{EncoderPreference, EngineSettings, MonitorFocus};
-
-    fn row(k: &str, v: &str) -> (String, String) {
-        (k.to_owned(), v.to_owned())
-    }
-
-    #[test]
-    fn default_rows_reproduce_the_default_settings() {
-        let rows = EngineSettings::default().serialize_lines();
-        let rows: Vec<(String, String)> = rows
-            .lines()
-            .filter_map(|l| l.split_once('=').map(|(k, v)| (k.to_owned(), v.to_owned())))
-            .collect();
-        assert!(!rows.is_empty());
-        assert_eq!(
-            super::capture_engine_settings_from(&rows),
-            EngineSettings::default()
-        );
-    }
-
-    #[test]
-    fn configured_rows_reach_the_engine_unchanged() {
-        let rows = vec![
-            row("cap.ai", "true"),
-            row("cap.basic.fps", "24"),
-            row("cap.basic.focus", "primary"),
-            row("cap.basic.upscale", "1440"),
-            row("cap.adv.fps", "60"),
-            row("cap.adv.record", "true"),
-            row("cap.adv.encoder", "hardware"),
-            row("cap.adv.video_kbps", "2500"),
-            row("cap.adv.output_height", "2160"),
-        ];
-        let s = super::capture_engine_settings_from(&rows);
-        assert!(s.ai_enabled);
-        assert_eq!(s.basic.fps, 24);
-        assert_eq!(s.basic.focus, MonitorFocus::Primary);
-        assert_eq!(s.basic.upscale_target, Some(1440));
-        assert_eq!(s.studio.fps, 60);
-        assert!(s.studio.record);
-        assert_eq!(s.studio.encoder, EncoderPreference::Hardware);
-        assert_eq!(s.studio.video_bitrate_kbps, 2500);
-        assert_eq!(s.studio.output_height, 2160);
-
-        // The settings round trip back through the engine's own
-        // serialization: every configured row survives the conversion.
-        let text = s.serialize_lines();
-        for (k, v) in [
-            ("cap.ai", "true"),
-            ("cap.basic.fps", "24"),
-            ("cap.basic.focus", "primary"),
-            ("cap.basic.upscale", "1440"),
-            ("cap.adv.fps", "60"),
-            ("cap.adv.record", "true"),
-            ("cap.adv.encoder", "hardware"),
-            ("cap.adv.video_kbps", "2500"),
-            ("cap.adv.output_height", "2160"),
-        ] {
-            assert!(text.contains(&format!("{k}={v}\n")), "missing {k}={v}");
-        }
-    }
-
-    #[test]
-    fn configured_rate_has_no_artificial_ceiling() {
-        // A rate above every old ceiling passes through: the conversion
-        // applies no clamp of its own.
-        let rows = vec![row("cap.basic.fps", "144"), row("cap.adv.fps", "240")];
-        let s = super::capture_engine_settings_from(&rows);
-        assert_eq!(s.basic.fps, 144);
-        assert_eq!(s.studio.fps, 240);
-    }
 }

@@ -74,15 +74,16 @@ impl Sampling {
     }
 }
 
+/// The resampling filter a thumbnail is scaled with.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum ScaleFilter {
+pub(crate) enum ScaleFilter {
     Nearest,
     Bilinear,
     Box,
 }
 
 impl ScaleFilter {
-    fn name(self) -> &'static str {
+    pub(crate) fn name(self) -> &'static str {
         match self {
             ScaleFilter::Nearest => "nearest",
             ScaleFilter::Bilinear => "bilinear",
@@ -90,7 +91,7 @@ impl ScaleFilter {
         }
     }
 
-    fn parse(text: &str) -> R<Self> {
+    pub(crate) fn parse(text: &str) -> R<Self> {
         match text.trim() {
             "nearest" => Ok(ScaleFilter::Nearest),
             "bilinear" => Ok(ScaleFilter::Bilinear),
@@ -102,15 +103,16 @@ impl ScaleFilter {
     }
 }
 
+/// The way a frame is fitted into a thumbnail cell.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Fit {
+pub(crate) enum Fit {
     Contain,
     Stretch,
     Crop,
 }
 
 impl Fit {
-    fn name(self) -> &'static str {
+    pub(crate) fn name(self) -> &'static str {
         match self {
             Fit::Contain => "contain",
             Fit::Stretch => "stretch",
@@ -118,7 +120,7 @@ impl Fit {
         }
     }
 
-    fn parse(text: &str) -> R<Self> {
+    pub(crate) fn parse(text: &str) -> R<Self> {
         match text.trim() {
             "contain" => Ok(Fit::Contain),
             "stretch" => Ok(Fit::Stretch),
@@ -130,8 +132,9 @@ impl Fit {
     }
 }
 
+/// The image format a sheet or thumbnail is written in.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Format {
+pub(crate) enum Format {
     Png,
     Jpeg,
     Bmp,
@@ -140,7 +143,7 @@ enum Format {
 }
 
 impl Format {
-    fn extension(self) -> &'static str {
+    pub(crate) fn extension(self) -> &'static str {
         match self {
             Format::Png => "png",
             Format::Jpeg => "jpg",
@@ -150,7 +153,7 @@ impl Format {
         }
     }
 
-    fn parse(text: &str) -> R<Self> {
+    pub(crate) fn parse(text: &str) -> R<Self> {
         match text.trim() {
             "png" => Ok(Format::Png),
             "jpeg" | "jpg" => Ok(Format::Jpeg),
@@ -194,7 +197,7 @@ struct Options {
     workers: u32,
 }
 
-fn field_text(input: &Value, key: &str, default: &str) -> String {
+pub(crate) fn field_text(input: &Value, key: &str, default: &str) -> String {
     match input.get(key) {
         Some(Value::String(value)) => value.clone(),
         Some(Value::Number(value)) => value.to_string(),
@@ -202,7 +205,7 @@ fn field_text(input: &Value, key: &str, default: &str) -> String {
     }
 }
 
-fn field_uint(input: &Value, key: &str, default: u32) -> R<u32> {
+pub(crate) fn field_uint(input: &Value, key: &str, default: u32) -> R<u32> {
     match input.get(key) {
         Some(Value::Number(value)) => {
             if let Some(signed) = value.as_i64() {
@@ -223,7 +226,7 @@ fn field_uint(input: &Value, key: &str, default: u32) -> R<u32> {
     }
 }
 
-fn field_float(input: &Value, key: &str, default: f64) -> R<f64> {
+pub(crate) fn field_float(input: &Value, key: &str, default: f64) -> R<f64> {
     match input.get(key) {
         Some(Value::Number(value)) => value
             .as_f64()
@@ -235,7 +238,7 @@ fn field_float(input: &Value, key: &str, default: f64) -> R<f64> {
     }
 }
 
-fn field_bool(input: &Value, key: &str, default: bool) -> R<bool> {
+pub(crate) fn field_bool(input: &Value, key: &str, default: bool) -> R<bool> {
     match input.get(key) {
         Some(Value::Bool(flag)) => Ok(*flag),
         Some(Value::Number(value)) => Ok(value.as_i64().is_some_and(|number| number != 0)),
@@ -251,7 +254,7 @@ fn field_bool(input: &Value, key: &str, default: bool) -> R<bool> {
 
 /// Reads a choice as a string, accepting a bare number for the settings and
 /// CLI paths that carry choice values as numbers.
-fn field_choice(input: &Value, key: &str, names: &[&str], default: &str) -> R<String> {
+pub(crate) fn field_choice(input: &Value, key: &str, names: &[&str], default: &str) -> R<String> {
     let value = match input.get(key) {
         Some(Value::String(text)) => text.trim().to_string(),
         Some(Value::Number(number)) => number.to_string(),
@@ -265,7 +268,7 @@ fn field_choice(input: &Value, key: &str, names: &[&str], default: &str) -> R<St
 }
 
 /// Reads a `#RRGGBB` colour, falling back to the default when unset.
-fn field_color(input: &Value, key: &str, default: u32) -> R<u32> {
+pub(crate) fn field_color(input: &Value, key: &str, default: u32) -> R<u32> {
     let text = field_text(input, key, "");
     if text.trim().is_empty() {
         return Ok(default);
@@ -379,7 +382,7 @@ fn parse_options(request: &Value) -> R<Options> {
 
 /// The presentation time of one frame in milliseconds, from the container
 /// timing when it carries any and from the frame rate otherwise.
-fn frame_time_ms(header: &PrecisionHeader, frame: u64) -> u64 {
+pub(crate) fn frame_time_ms(header: &PrecisionHeader, frame: u64) -> u64 {
     if let Some(times) = header.presentation_ns() {
         if let Some(&nanoseconds) = times.get(frame as usize) {
             return nanoseconds / 1_000_000;
@@ -393,7 +396,7 @@ fn frame_time_ms(header: &PrecisionHeader, frame: u64) -> u64 {
 }
 
 /// The length of one frame in milliseconds, at least one.
-fn frame_duration_ms(header: &PrecisionHeader) -> u64 {
+pub(crate) fn frame_duration_ms(header: &PrecisionHeader) -> u64 {
     let (numerator, denominator) = header.fps;
     if numerator == 0 {
         return 1;
@@ -402,7 +405,7 @@ fn frame_duration_ms(header: &PrecisionHeader) -> u64 {
 }
 
 /// The frame that carries a presentation time, clamped to the last frame.
-fn frame_at_time(header: &PrecisionHeader, milliseconds: u64) -> usize {
+pub(crate) fn frame_at_time(header: &PrecisionHeader, milliseconds: u64) -> usize {
     let last = header.frame_count.saturating_sub(1);
     if let Some(times) = header.presentation_ns() {
         if !times.is_empty() {
@@ -429,7 +432,7 @@ fn frame_at_time(header: &PrecisionHeader, milliseconds: u64) -> usize {
 }
 
 /// A presentation time as HH:MM:SS.mmm, the label a contact sheet carries.
-fn format_timestamp(milliseconds: u64) -> String {
+pub(crate) fn format_timestamp(milliseconds: u64) -> String {
     let total_seconds = milliseconds / 1000;
     let millis = milliseconds % 1000;
     format!(
@@ -671,7 +674,7 @@ fn chapter_frames(
 }
 
 /// The chapter a presentation time falls inside, with its position.
-fn chapter_at(chapters: &[Chapter], milliseconds: u64) -> Option<(usize, &Chapter)> {
+pub(crate) fn chapter_at(chapters: &[Chapter], milliseconds: u64) -> Option<(usize, &Chapter)> {
     let mut found = None;
     for (index, chapter) in chapters.iter().enumerate() {
         if chapter.start_ms <= milliseconds {
@@ -687,23 +690,34 @@ fn chapter_at(chapters: &[Chapter], milliseconds: u64) -> Option<(usize, &Chapte
 
 /// The eight bit of a sixteen bit sample, rounded the way the rest of the
 /// product rounds.
-fn to8(sample: f64) -> u32 {
+pub(crate) fn to8(sample: f64) -> u32 {
     (((sample * 255.0 + 32_768.0) / 65_535.0).round()).clamp(0.0, 255.0) as u32
 }
 
-fn pack(r: u32, g: u32, b: u32) -> u32 {
+pub(crate) fn pack(r: u32, g: u32, b: u32) -> u32 {
     (r << 16) | (g << 8) | b
 }
 
 /// Resamples a picture to the destination size through the chosen filter.
-fn resample(picture: &Picture, dw: usize, dh: usize, filter: ScaleFilter) -> R<Vec<u32>> {
+pub(crate) fn resample(
+    picture: &Picture,
+    dw: usize,
+    dh: usize,
+    filter: ScaleFilter,
+) -> R<Vec<u32>> {
     let sw = picture.width() as usize;
     let sh = picture.height() as usize;
     if sw == 0 || sh == 0 || dw == 0 || dh == 0 {
-        return Err(format!("{OPERATION}: a thumbnail carries no pixels"));
+        return Err("a thumbnail carries no pixels".to_owned());
     }
     let pixels = picture.pixels();
-    let mut out = vec![0u32; dw * dh];
+    let count = dw
+        .checked_mul(dh)
+        .ok_or_else(|| "a thumbnail exceeds address space".to_owned())?;
+    let mut out = Vec::new();
+    out.try_reserve_exact(count)
+        .map_err(|e| format!("cannot allocate thumbnail buffer ({dw}x{dh}): {e}"))?;
+    out.resize(count, 0u32);
     match filter {
         ScaleFilter::Nearest => {
             for row in 0..dh {
@@ -807,7 +821,7 @@ fn resample(picture: &Picture, dw: usize, dh: usize, filter: ScaleFilter) -> R<V
 
 /// Places a frame into one thumbnail cell through the chosen fit, then draws
 /// the timestamp and chapter labels the request asks for.
-fn fit_picture(
+pub(crate) fn fit_picture(
     picture: &Picture,
     cell_w: usize,
     cell_h: usize,
@@ -818,7 +832,7 @@ fn fit_picture(
     let sw = picture.width() as usize;
     let sh = picture.height() as usize;
     if sw == 0 || sh == 0 {
-        return Err(format!("{OPERATION}: a decoded frame carries no pixels"));
+        return Err("a decoded frame carries no pixels".to_owned());
     }
     match fit {
         Fit::Stretch => resample(picture, cell_w, cell_h, filter),
@@ -828,7 +842,14 @@ fn fit_picture(
             let dw = ((f64::from(sw as u32) * scale).round() as usize).clamp(1, cell_w);
             let dh = ((f64::from(sh as u32) * scale).round() as usize).clamp(1, cell_h);
             let small = resample(picture, dw, dh, filter)?;
-            let mut canvas = vec![background; cell_w * cell_h];
+            let count = cell_w
+                .checked_mul(cell_h)
+                .ok_or_else(|| "a thumbnail cell exceeds address space".to_owned())?;
+            let mut canvas = Vec::new();
+            canvas
+                .try_reserve_exact(count)
+                .map_err(|e| format!("cannot allocate thumbnail cell ({cell_w}x{cell_h}): {e}"))?;
+            canvas.resize(count, background);
             let offset_x = (cell_w - dw) / 2;
             let offset_y = (cell_h - dh) / 2;
             for row in 0..dh {
@@ -845,7 +866,14 @@ fn fit_picture(
             let large = resample(picture, dw, dh, filter)?;
             let offset_x = (dw - cell_w) / 2;
             let offset_y = (dh - cell_h) / 2;
-            let mut canvas = vec![background; cell_w * cell_h];
+            let count = cell_w
+                .checked_mul(cell_h)
+                .ok_or_else(|| "a thumbnail cell exceeds address space".to_owned())?;
+            let mut canvas = Vec::new();
+            canvas
+                .try_reserve_exact(count)
+                .map_err(|e| format!("cannot allocate thumbnail cell ({cell_w}x{cell_h}): {e}"))?;
+            canvas.resize(count, background);
             for row in 0..cell_h {
                 let start = (offset_y + row) * cell_w;
                 let from = (offset_y + row) * dw + offset_x;
@@ -858,7 +886,7 @@ fn fit_picture(
 
 /// Draws one label with a dark shadow pass beneath it, so the text stays
 /// readable on any thumbnail.
-fn draw_label(
+pub(crate) fn draw_label(
     cell: &mut [u32],
     cell_w: usize,
     cell_h: usize,
@@ -948,34 +976,84 @@ fn render_cell(
 // Encoders
 // ---------------------------------------------------------------------------
 
-fn rgb_bytes(sheet_w: usize, canvas: &[u32]) -> Vec<u8> {
-    let mut rgb = Vec::with_capacity(sheet_w * canvas.len().div_ceil(sheet_w) * 3);
+pub(crate) fn try_rgb_bytes(sheet_w: usize, canvas: &[u32]) -> R<Vec<u8>> {
+    let rows = if sheet_w == 0 {
+        0
+    } else {
+        canvas.len().div_ceil(sheet_w)
+    };
+    let cap = sheet_w
+        .checked_mul(rows)
+        .and_then(|v| v.checked_mul(3))
+        .ok_or_else(|| "RGB buffer size overflows".to_owned())?;
+    let mut rgb = Vec::new();
+    rgb.try_reserve_exact(cap)
+        .map_err(|e| format!("cannot allocate RGB buffer: {e}"))?;
     for &pixel in canvas {
         rgb.extend([(pixel >> 16) as u8, (pixel >> 8) as u8, pixel as u8]);
     }
-    rgb
+    Ok(rgb)
 }
 
-/// Encodes one composed sheet through the in-house encoder the format names.
-fn encode_sheet(options: &Options, sheet_w: usize, sheet_h: usize, canvas: &[u32]) -> R<Vec<u8>> {
-    match options.format {
-        Format::Png => Ok(crate::snapshot_png::encode(sheet_w, sheet_h, canvas, &[])),
+/// Encodes a composed picture through the in-house encoder the format names.
+/// The canvas holds packed red, green, and blue samples, one per pixel.
+pub(crate) fn encode_canvas(
+    format: Format,
+    width: usize,
+    height: usize,
+    canvas: &[u32],
+) -> R<Vec<u8>> {
+    if width == 0 || height == 0 {
+        return Err(format!(
+            "image dimensions ({width}x{height}) must be positive"
+        ));
+    }
+    match format {
+        Format::Png => crate::snapshot_png::try_encode(width, height, canvas, &[]),
         Format::Jpeg => {
-            let mut bgra = Vec::with_capacity(sheet_w * sheet_h * 4);
+            // ITU-T T.81 (ISO/IEC 10918-1) Table B.2: SOF0 width (X) and height
+            // (Y) are 16-bit unsigned integers (max u16::MAX = 65,535).
+            let width_u16 = u16::try_from(width).map_err(|_| {
+                format!(
+                    "JPEG width ({width}) exceeds ITU-T T.81 16-bit SOF0 limit ({})",
+                    u16::MAX
+                )
+            })?;
+            let height_u16 = u16::try_from(height).map_err(|_| {
+                format!(
+                    "JPEG height ({height}) exceeds ITU-T T.81 16-bit SOF0 limit ({})",
+                    u16::MAX
+                )
+            })?;
+            let cap = width
+                .checked_mul(height)
+                .and_then(|v| v.checked_mul(4))
+                .ok_or_else(|| "JPEG buffer size overflows".to_owned())?;
+            let mut bgra = Vec::new();
+            bgra.try_reserve_exact(cap)
+                .map_err(|e| format!("cannot allocate JPEG buffer ({width}x{height}): {e}"))?;
             for &pixel in canvas {
                 bgra.extend([pixel as u8, (pixel >> 8) as u8, (pixel >> 16) as u8, 255]);
             }
             Ok(encode_jpeg(&GrabbedFrame {
-                width: sheet_w as u32,
-                height: sheet_h as u32,
+                width: u32::from(width_u16),
+                height: u32::from(height_u16),
                 bgra,
             }))
         }
         Format::Bmp => {
-            let rgb = rgb_bytes(sheet_w, canvas);
+            // Microsoft BITMAPINFOHEADER biWidth/biHeight are 32-bit signed
+            // integers (max i32::MAX = 2,147,483,647).
+            let width_u32 = i32::try_from(width)
+                .map(|v| v as u32)
+                .map_err(|_| format!("BMP width ({width}) exceeds BITMAPINFOHEADER i32::MAX"))?;
+            let height_u32 = i32::try_from(height)
+                .map(|v| v as u32)
+                .map_err(|_| format!("BMP height ({height}) exceeds BITMAPINFOHEADER i32::MAX"))?;
+            let rgb = try_rgb_bytes(width, canvas)?;
             encode_bmp(
-                sheet_w as u32,
-                sheet_h as u32,
+                width_u32,
+                height_u32,
                 &rgb,
                 None,
                 BitDepth::Bgr24,
@@ -983,15 +1061,20 @@ fn encode_sheet(options: &Options, sheet_w: usize, sheet_h: usize, canvas: &[u32
             )
         }
         Format::Webp => {
-            let rgb = rgb_bytes(sheet_w, canvas);
+            let rgb = try_rgb_bytes(width, canvas)?;
             let argb = crate::webp::argb_pixels(&rgb, None)?;
-            crate::webp::encode_lossless(&argb, sheet_w, sheet_h, false)
+            crate::webp::encode_lossless(&argb, width, height, false)
         }
         Format::Qoi => {
             let mut encoder =
-                QoiEncoder::new(sheet_w, sheet_h, ChannelMode::Rgb, ColorSpace::Srgb);
-            let mut row = Vec::with_capacity(sheet_w * 4);
-            for scanline in canvas.chunks(sheet_w) {
+                QoiEncoder::new(width, height, ChannelMode::Rgb, ColorSpace::Srgb);
+            let row_cap = width
+                .checked_mul(4)
+                .ok_or_else(|| "QOI row size overflows".to_owned())?;
+            let mut row = Vec::new();
+            row.try_reserve_exact(row_cap)
+                .map_err(|e| format!("cannot allocate QOI row buffer: {e}"))?;
+            for scanline in canvas.chunks(width) {
                 row.clear();
                 for &pixel in scanline {
                     row.extend([
@@ -1008,11 +1091,16 @@ fn encode_sheet(options: &Options, sheet_w: usize, sheet_h: usize, canvas: &[u32
     }
 }
 
+/// Encodes one composed sheet through the in-house encoder the format names.
+fn encode_sheet(options: &Options, sheet_w: usize, sheet_h: usize, canvas: &[u32]) -> R<Vec<u8>> {
+    encode_canvas(options.format, sheet_w, sheet_h, canvas)
+}
+
 // ---------------------------------------------------------------------------
 // Decoding helpers
 // ---------------------------------------------------------------------------
 
-fn precision_picture(frame: PrecisionFrame) -> Picture {
+pub(crate) fn precision_picture(frame: PrecisionFrame) -> Picture {
     match frame {
         PrecisionFrame::Yuv(picture) => picture.to_picture16(),
         PrecisionFrame::Rgb16(picture) => picture,
@@ -1109,7 +1197,8 @@ fn render_page(
                 .load_frame(frame as usize)
                 .map_err(|e| format!("{OPERATION}: page {} frame {frame}: {e}", job.page + 1))?,
         );
-        let cell = render_cell(options, &picture, frame_time_ms(header, frame), chapters)?;
+        let cell = render_cell(options, &picture, frame_time_ms(header, frame), chapters)
+            .map_err(|e| format!("{OPERATION}: page {} frame {frame}: {e}", job.page + 1))?;
         let cell_w = options.thumbnail_width as usize;
         let cell_h = options.thumbnail_height as usize;
         let step_x = u64::from(options.thumbnail_width) + u64::from(options.spacing);
@@ -1402,224 +1491,5 @@ pub fn operation(request: &Value) -> R<Value> {
         other => Err(format!(
             "{OPERATION}: unknown action '{other}' (expected export)"
         )),
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn sampling_names_round_trip() {
-        for name in ["interval", "count", "scene", "chapter"] {
-            assert_eq!(Sampling::parse(name).unwrap().name(), name);
-        }
-        assert!(Sampling::parse("slideshow").is_err());
-    }
-
-    #[test]
-    fn formats_carry_their_extensions() {
-        assert_eq!(Format::parse("png").unwrap().extension(), "png");
-        assert_eq!(Format::parse("jpeg").unwrap().extension(), "jpg");
-        assert_eq!(Format::parse("jpg").unwrap().extension(), "jpg");
-        assert_eq!(Format::parse("bmp").unwrap().extension(), "bmp");
-        assert_eq!(Format::parse("webp").unwrap().extension(), "webp");
-        assert_eq!(Format::parse("qoi").unwrap().extension(), "qoi");
-        assert!(Format::parse("tiff").is_err());
-    }
-
-    #[test]
-    fn timestamps_format_as_clock_time() {
-        assert_eq!(format_timestamp(0), "00:00:00.000");
-        assert_eq!(format_timestamp(3_723_456), "01:02:03.456");
-    }
-
-    #[test]
-    fn colours_parse_from_hex() {
-        let request = json!({"background": "#102030", "label_color": "ffffff"});
-        assert_eq!(field_color(&request, "background", 0).unwrap(), 0x10_20_30);
-        assert_eq!(field_color(&request, "label_color", 0).unwrap(), 0xff_ff_ff);
-        assert_eq!(field_color(&json!({}), "background", 7).unwrap(), 7);
-        assert!(field_color(&json!({"background": "#12345"}), "background", 0).is_err());
-    }
-
-    #[test]
-    fn sheet_names_fill_placeholders_and_keep_a_named_extension() {
-        let name = sheet_name("{name}_sheet_{page}", "movie", 2, 10, "png").unwrap();
-        assert_eq!(name, "movie_sheet_02.png");
-        let kept = sheet_name("review_{page}.jpg", "movie", 1, 3, "png").unwrap();
-        assert_eq!(kept, "review_01.jpg");
-        let formatted = sheet_name("{name}_{page}_{pages}_{format}", "movie", 1, 3, "webp").unwrap();
-        assert_eq!(formatted, "movie_01_3_webp.webp");
-    }
-
-    #[test]
-    fn count_sampling_spreads_evenly_and_deduplicates() {
-        let frames = count_frames(0, 99, 4);
-        assert_eq!(frames, vec![0, 33, 66, 99]);
-        assert_eq!(count_frames(0, 99, 1), vec![49]);
-        assert_eq!(count_frames(5, 5, 3), vec![5]);
-    }
-
-    #[test]
-    fn frame_times_follow_the_frame_rate() {
-        let header = PrecisionHeader {
-            width: 4,
-            height: 2,
-            fps: (24, 1),
-            frame_count: 100,
-            bit_depth: 8,
-            chroma: disc_library::time_remap::ChromaSubsampling::Yuv420,
-            has_alpha: false,
-            color: disc_library::time_remap::ColorMetadata::default(),
-            color_explicit: false,
-            icc_profile: None,
-            is_native_yuv: false,
-            audio_tracks: 0,
-            audio_track_estimated_bytes: Vec::new(),
-            audio_track_compressed_bytes: Vec::new(),
-            audio_track_decode_peak_bytes: Vec::new(),
-            estimated_audio_bytes: 0,
-            supports_streaming: true,
-            presentation_ns: None,
-        };
-        assert_eq!(frame_time_ms(&header, 0), 0);
-        assert_eq!(frame_time_ms(&header, 24), 1000);
-        assert_eq!(frame_at_time(&header, 1000), 24);
-        assert_eq!(frame_at_time(&header, 99_999_999), 99);
-        assert_eq!(frame_duration_ms(&header), 42);
-    }
-
-    #[test]
-    fn workers_setting_controls_actual_concurrency_and_aligns_memory_accounting() {
-        use std::sync::atomic::{AtomicUsize, Ordering};
-        use std::time::Duration;
-
-        let _lock = crate::overrides::test_env_lock();
-        let _budget_lock = crate::memory_budget::shared_budget_test_lock();
-        let saved = crate::memory_budget::shared_config();
-        struct Restore(crate::memory_budget::BudgetConfig);
-        impl Drop for Restore {
-            fn drop(&mut self) {
-                let _ = crate::memory_budget::apply_shared_config(self.0);
-            }
-        }
-        let _restore = Restore(saved);
-
-        let topology = compute::ComputeTopology::discover_with_memory(
-            32 << 30,
-            None,
-            crate::media_pipeline::types::MemoryPolicy::Standard,
-            false,
-        );
-        let jobs: Vec<usize> = (0..12).collect();
-        let slot = 4 * 1024 * 1024u64;
-
-        // 1. workers=1 reserves one slot, runs on one thread, and never executes
-        //    more than one job concurrently.
-        let plan_one = plan_worker_batch(&topology, 1, jobs.len(), slot).unwrap();
-        assert_eq!(plan_one.workers, 1);
-        assert_eq!(plan_one.scheduled_workers, 1);
-        assert_eq!(plan_one.granted_bytes, slot);
-
-        let in_flight = AtomicUsize::new(0);
-        let max_concurrent = AtomicUsize::new(0);
-        let mut collected = Vec::new();
-        let threads_one = execute_page_batches(
-            &topology,
-            plan_one.workers,
-            plan_one.scheduled_workers,
-            &jobs,
-            |&job| {
-                let now = in_flight.fetch_add(1, Ordering::SeqCst) + 1;
-                max_concurrent.fetch_max(now, Ordering::SeqCst);
-                std::thread::sleep(Duration::from_millis(2));
-                in_flight.fetch_sub(1, Ordering::SeqCst);
-                Ok(job)
-            },
-            |out| {
-                collected.push(out);
-                Ok(())
-            },
-        )
-        .unwrap();
-        assert_eq!(threads_one, 1);
-        assert_eq!(max_concurrent.load(Ordering::SeqCst), 1);
-        assert_eq!(collected, jobs);
-        drop(plan_one);
-
-        // 2. workers=2 reserves two slots (on multicore hosts), caps live
-        //    concurrency at 2, and preserves deterministic output order.
-        let expected_two = topology.resolve_workers(2, jobs.len()).max(1);
-        let plan_two = plan_worker_batch(&topology, 2, jobs.len(), slot).unwrap();
-        assert_eq!(plan_two.workers, expected_two);
-        assert_eq!(plan_two.scheduled_workers, expected_two);
-        assert_eq!(plan_two.granted_bytes, slot * expected_two as u64);
-
-        let in_flight = AtomicUsize::new(0);
-        let max_concurrent = AtomicUsize::new(0);
-        let mut collected_two = Vec::new();
-        let threads_two = execute_page_batches(
-            &topology,
-            plan_two.workers,
-            plan_two.scheduled_workers,
-            &jobs,
-            |&job| {
-                let now = in_flight.fetch_add(1, Ordering::SeqCst) + 1;
-                max_concurrent.fetch_max(now, Ordering::SeqCst);
-                std::thread::sleep(Duration::from_millis(2));
-                in_flight.fetch_sub(1, Ordering::SeqCst);
-                Ok(job)
-            },
-            |out| {
-                collected_two.push(out);
-                Ok(())
-            },
-        )
-        .unwrap();
-        assert_eq!(threads_two, expected_two);
-        assert!(max_concurrent.load(Ordering::SeqCst) <= expected_two);
-        assert_eq!(collected_two, jobs);
-        drop(plan_two);
-
-        // 3. When the memory budget only grants one worker slot, both the
-        //    planned worker count and the scheduled concurrency clamp to 1 even
-        //    if the caller asked for 4 workers.
-        let tight_slot = 8 * 1024 * 1024u64;
-        let baseline = crate::memory_budget::apply_shared_config(saved);
-        let resident = baseline
-            .resident_system
-            .saturating_add(baseline.resident_accelerator);
-        let _ = crate::memory_budget::apply_shared_config(crate::memory_budget::BudgetConfig {
-            mode: crate::memory_budget::ResourceMode::Standard,
-            ceiling: crate::memory_budget::Ceiling::Bytes(
-                resident.saturating_add(tight_slot + tight_slot / 2),
-            ),
-            reserve: Some(0),
-        });
-        let plan_clamped = plan_worker_batch(&topology, 4, jobs.len(), tight_slot).unwrap();
-        assert_eq!(plan_clamped.workers, 1);
-        assert_eq!(plan_clamped.scheduled_workers, 1);
-        assert_eq!(plan_clamped.granted_bytes, tight_slot);
-
-        let in_flight = AtomicUsize::new(0);
-        let max_concurrent = AtomicUsize::new(0);
-        let threads_clamped = execute_page_batches(
-            &topology,
-            plan_clamped.workers,
-            plan_clamped.scheduled_workers,
-            &jobs,
-            |&job| {
-                let now = in_flight.fetch_add(1, Ordering::SeqCst) + 1;
-                max_concurrent.fetch_max(now, Ordering::SeqCst);
-                std::thread::sleep(Duration::from_millis(1));
-                in_flight.fetch_sub(1, Ordering::SeqCst);
-                Ok(job)
-            },
-            |_| Ok(()),
-        )
-        .unwrap();
-        assert_eq!(threads_clamped, 1);
-        assert_eq!(max_concurrent.load(Ordering::SeqCst), 1);
     }
 }

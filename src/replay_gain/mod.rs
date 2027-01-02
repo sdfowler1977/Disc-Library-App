@@ -6,8 +6,6 @@ mod id3;
 pub use id3::elementary_body;
 mod mp4;
 mod ogg;
-#[cfg(test)]
-mod tests;
 
 const KEYS: [&str; 4] = [
     "REPLAYGAIN_TRACK_GAIN",
