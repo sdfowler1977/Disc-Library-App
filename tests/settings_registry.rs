@@ -1,10 +1,13 @@
 //! The mode-aware settings registry: the layers, the bounds, the proposals,
 //! the audit and the saved document.
 
+pub use disc_library::actor_director_search_core;
+pub use disc_library::subtitle_search;
 pub use disc_library::audials_autotag;
 pub use disc_library::audio_ducking;
 pub use disc_library::audio_track_splitter;
 pub use disc_library::cd_rip;
+pub use disc_library::delivery_presets;
 pub use disc_library::frame_interpolation;
 pub use disc_library::intro_credits_markers;
 pub use disc_library::media_hub;
@@ -38,6 +41,142 @@ use settings_registry::{
 /// A key that only the basic mode shows and that no preset holds, so every
 /// layer of it can be walked one after another.
 const LAYER_KEY: &str = "cap.basic.motion_threshold";
+
+#[test]
+fn subtitle_search_settings_are_typed_and_offline_by_default() {
+    let mut registry = SettingsRegistry::new();
+    assert_eq!(registry.get_bool("subtitle_search.online"), Ok(false));
+    assert_eq!(registry.get_int("subtitle_search.workers"), Ok(0));
+    for (key, value) in [
+        ("subtitle_search.service", SettingValue::Text("subtitles.json".into())),
+        ("subtitle_search.language", SettingValue::Text("pt-BR".into())),
+        ("subtitle_search.workers", SettingValue::Int(513)),
+        ("subtitle_search.identity", SettingValue::Text("require".into())),
+        ("subtitle_search.delivery", SettingValue::Text("embed".into())),
+        ("subtitle_search.resource_mode", SettingValue::Text("yolo".into())),
+        ("subtitle_search.timeout_ms", SettingValue::Int(9000)),
+        ("subtitle_search.max_bytes", SettingValue::Int(1000000)),
+        ("subtitle_search.online", SettingValue::Bool(true)),
+    ] {
+        registry.set_user(key, value.clone()).unwrap();
+        assert_eq!(registry.get_with_origin(key).unwrap().0, value);
+    }
+    assert!(registry.set_user("subtitle_search.timeout_ms", SettingValue::Int(0)).is_err());
+    assert!(registry.set_user("subtitle_search.delivery", SettingValue::Text("erase".into())).is_err());
+}
+
+#[test]
+fn b_frame_setting_matches_the_encoder_field_range() {
+    let mut registry = SettingsRegistry::new();
+    registry
+        .set_user("output.bframes", SettingValue::Int(i128::from(u8::MAX)))
+        .expect("the encoder's maximum b-frame count is accepted");
+    assert_eq!(registry.get_int("output.bframes").unwrap(), i64::from(u8::MAX));
+    assert!(registry
+        .set_user("output.bframes", SettingValue::Int(i128::from(u8::MAX) + 1))
+        .is_err());
+}
+
+#[test]
+fn audio_bitcrusher_preferences_round_trip_without_destinations_or_overwrite() {
+    let mut registry = SettingsRegistry::new();
+    let key = "audio_bitcrusher";
+    let good = r#"{"bit_depth":4.5,"rate_divisor":2.75,"downsample_hz":8000,"mix":0.45,"dither":"highpass","low_bit_mode":"preserve","bit_op":"invert","bit_mask":128,"bit_copy_source":7,"in_gain_db":3.5,"out_gain_db":-1.5,"smooth":0.6,"scale":0.75,"jitter":0.25,"hp_cutoff_hz":120,"lp_cutoff_hz":6000,"seed":7,"hardware":false,"buffer_frames":2048,"workers":129,"resource_mode":"yolo","bitrate_kbps":160}"#;
+    registry.set_user(key, SettingValue::Text(good.into())).unwrap();
+    for bad in [
+        r#"{"output":"mix.wav"}"#, r#"{"track":1}"#, r#"{"overwrite":true}"#,
+        r#"{"dither":"wrong"}"#, r#"{"low_bit_mode":"wrong"}"#, r#"{"bit_op":"wrong"}"#,
+        r#"{"bit_depth":0}"#, r#"{"bit_depth":0.5}"#, r#"{"bit_depth":-1}"#,
+        r#"{"rate_divisor":0.5}"#, r#"{"downsample_hz":-10}"#,
+        r#"{"mix":1.01}"#, r#"{"smooth":-0.1}"#, r#"{"scale":1.5}"#, r#"{"jitter":2}"#,
+        r#"{"hp_cutoff_hz":-1}"#, r#"{"lp_cutoff_hz":-1}"#,
+        r#"{"workers":-1}"#, r#"{"seed":1.5}"#,
+    ] {
+        assert!(registry.set_user(key, SettingValue::Text(bad.into())).is_err(), "{bad}");
+    }
+    for deep in [
+        r#"{"bit_depth":1.5}"#,
+        r#"{"bit_depth":33}"#,
+        r#"{"bit_depth":64}"#,
+        r#"{"bit_depth":256}"#,
+        r#"{"bit_depth":2048}"#,
+    ] {
+        registry.set_user(key, SettingValue::Text(deep.into())).unwrap();
+        assert_eq!(registry.get_text(key).unwrap(), deep);
+    }
+    registry.set_user(key, SettingValue::Text(good.into())).unwrap();
+    let restored = SettingsRegistry::from_json(&registry.to_json_string()).unwrap();
+    assert_eq!(restored.get_text(key).unwrap(), good);
+}
+
+#[test]
+fn audio_dereverberation_preserves_other_filters_and_rejects_bad_source_controls() {
+    let mut registry = SettingsRegistry::new();
+    let document = r#"{"mic":{"gain_db":2,"dereverberation":{"strength":0.7,"decay_mode":"manual","decay_s":0.45,"mix":0.9,"workers":97,"resource_mode":"yolo"}}}"#;
+    let key = "audio.source_filters_json";
+    registry.set_user(key, SettingValue::Text(document.into())).unwrap();
+    for invalid in [
+        json!({"decay_s":0}), json!({"decay_mode":"oops"}), json!({"mix":1.1}),
+        json!({"strength":-0.1}), json!({"workers":-1}), json!({"unknown":1}),
+        json!({"bands":0}), json!({"analysis_ms":0}), json!({"early_ms":0}),
+        json!({"smoothing_ms":-1}), json!({"resource_mode":"other"}),
+    ] {
+        let raw = json!({"mic":{"dereverberation":invalid}}).to_string();
+        assert!(registry.set_user(key,SettingValue::Text(raw)).is_err());
+        assert_eq!(registry.get_text(key).unwrap(),document);
+    }
+    let defaults: Value = serde_json::from_str(&registry.get_text("audio_dereverberation").unwrap()).unwrap();
+    assert_eq!(defaults["decay_mode"], "auto");
+    assert_eq!(defaults["early_ms"], 50);
+    assert_eq!(defaults["workers"], 0);
+}
+
+#[test]
+fn capture_performance_settings_preserve_runtime_periods_and_summary_consent() {
+    let mut settings = SettingsRegistry::new();
+    assert!(settings.get_bool("capture_performance.enabled").unwrap());
+    assert!(!settings
+        .get_bool("capture_performance.record_summary")
+        .unwrap());
+    for name in [
+        "sample_every_frames",
+        "persist_every_frames",
+        "window_frames",
+    ] {
+        let key = format!("capture_performance.{name}");
+        assert!(settings.set_user(&key, SettingValue::Int(0)).is_err());
+        settings.set_user(&key, SettingValue::Int(7777)).unwrap();
+    }
+    settings
+        .set_user(
+            "capture_performance.record_summary",
+            SettingValue::Bool(true),
+        )
+        .unwrap();
+    settings
+        .set_user("capture_performance.ring_capacity", SettingValue::Int(0))
+        .unwrap();
+    let saved = SettingsRegistry::from_json_value(&settings.to_json()).unwrap();
+    assert!(saved
+        .get_bool("capture_performance.record_summary")
+        .unwrap());
+    assert_eq!(
+        saved.get_u64("capture_performance.ring_capacity").unwrap(),
+        0
+    );
+    for name in [
+        "sample_every_frames",
+        "persist_every_frames",
+        "window_frames",
+    ] {
+        assert_eq!(
+            saved
+                .get_u64(&format!("capture_performance.{name}"))
+                .unwrap(),
+            7777
+        );
+    }
+}
 
 #[test]
 fn the_render_delay_settings_are_read_back() {
@@ -1470,6 +1609,52 @@ fn music_video_rip_settings_match_effective_defaults() {
 }
 
 #[test]
+fn replay_gain_preferences_round_trip_without_paths_or_file_actions() {
+    let key = "replay_gain_tagging";
+    let mut registry = SettingsRegistry::new();
+    let defaults: Value = serde_json::from_str(&registry.get_text(key).unwrap()).unwrap();
+    assert_eq!(defaults, json!({
+        "target_lufs": -18.0, "peak_mode": "sample", "playback_mode": "track",
+        "preamp_db": 0.0, "prevent_clipping": true, "hardware": true,
+        "workers": 0, "resource_mode": "auto"
+    }));
+    let preferences = json!({
+        "target_lufs": -16.5, "peak_mode": "true_peak", "playback_mode": "album",
+        "preamp_db": 1.75, "prevent_clipping": false, "hardware": false,
+        "workers": 351, "resource_mode": "yolo"
+    });
+    registry.set_user(key, SettingValue::Text(preferences.to_string())).unwrap();
+    let mut loaded = SettingsRegistry::from_json(&registry.to_json().to_string()).unwrap();
+    loaded.set_mode(Mode::Professional);
+    let saved: Value = serde_json::from_str(&loaded.get_text(key).unwrap()).unwrap();
+    assert_eq!(saved, preferences);
+}
+
+#[test]
+fn generation_loss_detection_defaults_match_live_controls() {
+    let defaults: Value = serde_json::from_str(settings_registry::OPERATIONS.iter()
+        .find(|op| op.0 == "generation_loss_detection").unwrap().2).unwrap();
+    let mut registry = SettingsRegistry::new();
+    for (name, value) in defaults.as_object().unwrap() {
+        let key = format!("generation_loss_detection.{name}");
+        assert_eq!(registry.get(&key).unwrap().to_json(), *value, "{key}");
+    }
+    for name in ["source", "output", "action", "overwrite"] {
+        assert!(defaults.get(name).is_none());
+    }
+    for (name, value) in [("frame_count", 0), ("frame_start", 12), ("workers", 1_000_000), ("min_repetitions", 5)] {
+        let key = format!("generation_loss_detection.{name}");
+        registry.set_user(&key, SettingValue::Int(value)).unwrap();
+        assert_eq!(registry.get(&key).unwrap().to_json(), json!(value));
+    }
+    for name in ["cut_threshold", "sensitivity"] {
+        let key = format!("generation_loss_detection.{name}");
+        registry.set_user(&key, SettingValue::Float(35.25)).unwrap();
+        assert!(registry.set_user(&key, SettingValue::Float(101.0)).is_err());
+    }
+}
+
+#[test]
 fn desktop_audio_loopback_ships_a_valid_saved_default() {
     let (_, _, default) = settings_registry::OPERATIONS
         .iter()
@@ -1489,6 +1674,69 @@ fn desktop_audio_loopback_ships_a_valid_saved_default() {
     assert_eq!(saved["channels"].as_u64(), Some(2));
     assert_eq!(saved["bit_depth"].as_u64(), Some(16));
     assert_eq!(saved["sync_offset_ms"].as_u64(), Some(0));
+}
+
+#[test]
+fn silence_splitting_defaults_persist_and_respect_physical_bounds() {
+    let mut registry = SettingsRegistry::new();
+    let defaults: Value = serde_json::from_str(
+        settings_registry::OPERATIONS
+            .iter()
+            .find(|op| op.0 == "silence_splitting")
+            .unwrap()
+            .2,
+    )
+    .unwrap();
+    for (field, setting) in defaults.as_object().unwrap() {
+        let key = format!("silence_splitting.{field}");
+        assert_eq!(
+            registry.get_with_origin(&key).unwrap().0.to_json(),
+            *setting
+        );
+    }
+    for (field, value) in [
+        ("workers", 513),
+        ("min_silence_ms", 60001),
+        ("keep_silence_ms", 40000),
+        ("min_segment_ms", 630000),
+        ("audio_track", 4),
+    ] {
+        registry
+            .set_user(
+                &format!("silence_splitting.{field}"),
+                SettingValue::Int(value),
+            )
+            .unwrap();
+    }
+    registry
+        .set_user(
+            "silence_splitting.threshold_db",
+            SettingValue::Float(-125.25),
+        )
+        .unwrap();
+    assert!(registry
+        .set_user("silence_splitting.threshold_db", SettingValue::Float(0.25))
+        .is_err());
+    for (field, invalid) in [
+        ("min_silence_ms", 0),
+        ("keep_silence_ms", -1),
+        ("min_segment_ms", -1),
+        ("workers", -1),
+        ("audio_track", 0),
+    ] {
+        assert!(registry
+            .set_user(
+                &format!("silence_splitting.{field}"),
+                SettingValue::Int(invalid)
+            )
+            .is_err());
+    }
+    let loaded = SettingsRegistry::from_json(&registry.to_json_string()).unwrap();
+    assert_eq!(
+        loaded.get_float("silence_splitting.threshold_db").unwrap(),
+        -125.25
+    );
+    assert_eq!(loaded.get_int("silence_splitting.workers").unwrap(), 513);
 }
 
 #[test]
@@ -2076,6 +2324,149 @@ fn audio_json_whip_tracks_and_track_languages_reject_malformed_inputs() {
     assert_eq!(
         settings_registry::resolve_audio_track_language(Some(&registry), 3, *b"und"),
         *b"fra"
+    );
+}
+
+#[test]
+fn source_filter_loudness_fields_validate_types_ranges_and_unknown_names() {
+    let mut registry = SettingsRegistry::new();
+
+    // Valid loudness chains must be accepted, including the range edges: the
+    // knobs are runtime-configurable with no artificial caps inside them.
+    for good_filters in [
+        r#"{"desktop":{"loudness_enabled":true}}"#,
+        r#"{"mic":{"loudness_response_ms":30000,"loudness_ceiling_dbtp":-71,"loudness_target_lufs":-100}}"#,
+        r#"{"desktop":{"loudness_enabled":true,"loudness_target_lufs":-23.0,"loudness_ceiling_dbtp":-1.0,"loudness_response_ms":400.0,"loudness_bypass":false}}"#,
+        r#"{"mic":{"loudness_enabled":true,"loudness_target_lufs":-99.0,"loudness_ceiling_dbtp":-70.0,"loudness_response_ms":0.0}}"#,
+        r#"{"track:3":{"loudness_target_lufs":12.0,"loudness_ceiling_dbtp":0.0,"loudness_response_ms":5000.0,"loudness_bypass":true}}"#,
+        r#"{"scene-src-1":{"gain_db":-3.0,"loudness_enabled":true,"loudness_target_lufs":-16.0}}"#,
+        r#"{"desktop":{"loudness_channel_positions":[{"azimuth_degrees":-90,"elevation_degrees":0},{"azimuth_degrees":90,"elevation_degrees":0}],"loudness_render_context":{"loudspeaker_configuration":"2+5+0","rendering_algorithm":"rendered PCM"}}}"#,
+    ] {
+        registry
+            .set_user(
+                "audio.source_filters_json",
+                SettingValue::Text(good_filters.into()),
+            )
+            .unwrap_or_else(|e| panic!("audio.source_filters_json must accept {good_filters:?}: {e}"));
+    }
+
+    // Malformed loudness chains must be rejected.
+    for bad_filters in [
+        r#"{"desktop":{"loudness_enabled":"yes"}}"#,
+        r#"{"desktop":{"loudness_bypass":1}}"#,
+        r#"{"desktop":{"loudness_target_lufs":"loud"}}"#,
+        r#"{"desktop":{"loudness_target_lufs":1e300}}"#,
+        r#"{"desktop":{"loudness_ceiling_dbtp":0.5}}"#,
+        r#"{"desktop":{"loudness_response_ms":-1.0}}"#,
+        r#"{"desktop":{"loudness_channel_positions":[{"azimuth_degrees":181,"elevation_degrees":0}]}}"#,
+        r#"{"desktop":{"loudness_channel_positions":[{"azimuth_degrees":0}]}}"#,
+        r#"{"desktop":{"loudness_render_context":{"loudspeaker_configuration":"","rendering_algorithm":"rendered PCM"}}}"#,
+        r#"{"desktop":{"loudness_channel_positions":[]}}"#,
+        r#"{"desktop":{"loudness_targett_lufs":-23.0}}"#,
+        r#"{"desktop":{"loudness":{"target":-23.0}}}"#,
+    ] {
+        assert!(
+            registry
+                .set_user(
+                    "audio.source_filters_json",
+                    SettingValue::Text(bad_filters.into())
+                )
+                .is_err(),
+            "audio.source_filters_json must reject {bad_filters:?}"
+        );
+    }
+
+    // The descriptor documents the loudness fields so the RPC surface and the
+    // Settings tab can present them.
+    let descriptor = settings_registry::built_in_descriptors()
+        .into_iter()
+        .find(|d| d.key == "audio.source_filters_json")
+        .expect("the source filters setting is registered");
+    assert!(
+        descriptor.label.contains("loudness_enabled"),
+        "the descriptor must document loudness_enabled: {}",
+        descriptor.label
+    );
+    assert!(
+        descriptor.label.contains("loudness_bypass"),
+        "the descriptor must document loudness_bypass: {}",
+        descriptor.label
+    );
+    assert!(
+        descriptor.label.contains("loudness_channel_positions")
+            && descriptor.label.contains("loudness_render_context"),
+        "the descriptor must document advanced layout and object render metadata: {}",
+        descriptor.label
+    );
+}
+
+#[test]
+fn voice_loudness_channel_positions_validate_and_round_trip() {
+    let mut registry = SettingsRegistry::new();
+    assert_eq!(
+        registry
+            .get_text("audio.voice_loudness_channel_positions")
+            .unwrap(),
+        ""
+    );
+
+    // An empty value leaves the published weights of the channel count in
+    // charge, so it is not an error.
+    registry
+        .set_user(
+            "audio.voice_loudness_channel_positions",
+            SettingValue::Text("".into()),
+        )
+        .unwrap();
+
+    for good in [
+        r#"[{"azimuth_degrees":-90,"elevation_degrees":0}]"#,
+        r#"[{"azimuth_degrees":0,"elevation_degrees":0,"low_frequency_effect":true},{"azimuth_degrees":120,"elevation_degrees":0}]"#,
+        r#"[{"azimuth_degrees":-180,"elevation_degrees":-90},{"azimuth_degrees":180,"elevation_degrees":90}]"#,
+    ] {
+        registry
+            .set_user(
+                "audio.voice_loudness_channel_positions",
+                SettingValue::Text(good.into()),
+            )
+            .unwrap_or_else(|e| {
+                panic!("audio.voice_loudness_channel_positions must accept {good:?}: {e}")
+            });
+        assert_eq!(
+            registry
+                .get_text("audio.voice_loudness_channel_positions")
+                .unwrap(),
+            good
+        );
+    }
+
+    for bad in [
+        "not-json",
+        r#"{"azimuth_degrees":0}"#,
+        r#"[{"azimuth_degrees":181,"elevation_degrees":0}]"#,
+        r#"[{"azimuth_degrees":0,"elevation_degrees":91}]"#,
+        r#"[{"elevation_degrees":0}]"#,
+        r#"[{"azimuth_degrees":0,"elevation_degrees":0,"low_frequency_effect":"yes"}]"#,
+    ] {
+        assert!(
+            registry
+                .set_user(
+                    "audio.voice_loudness_channel_positions",
+                    SettingValue::Text(bad.into())
+                )
+                .is_err(),
+            "audio.voice_loudness_channel_positions must reject {bad:?}"
+        );
+    }
+
+    let descriptor = settings_registry::built_in_descriptors()
+        .into_iter()
+        .find(|d| d.key == "audio.voice_loudness_channel_positions")
+        .expect("the rendered speaker positions setting is registered");
+    assert!(
+        descriptor.label.contains("live voice loudness"),
+        "the descriptor must say what the positions are for: {}",
+        descriptor.label
     );
 }
 
@@ -3025,6 +3416,63 @@ fn watch_state_preferences_round_trip_and_invalid_threshold_is_scoped() {
 }
 
 #[test]
+fn teletext_subtitles_settings_keep_service_and_worker_preferences() {
+    let mut registry = SettingsRegistry::new();
+    let key = "teletext_subtitles";
+    let defaults = registry.get_text(key).unwrap();
+    let preferences = r#"{"page":777,"language":"deu","pid":258,"format":"vtt","workers":512,"resource_mode":"yolo"}"#;
+    registry
+        .set_user(key, SettingValue::Text(preferences.into()))
+        .unwrap();
+    let restored = SettingsRegistry::from_json(&registry.to_json_string()).unwrap();
+    assert_eq!(restored.get_text(key).unwrap(), preferences);
+    assert_eq!(SettingsRegistry::new().get_text(key).unwrap(), defaults);
+}
+
+#[test]
+fn keyframe_restoration_controls_keep_their_domains_and_large_worker_counts() {
+    let mut registry = SettingsRegistry::new();
+    let key = "keyframe_restoration.workers";
+    assert_eq!(registry.get_u64(key).unwrap(), 0);
+    registry.set_user(key, SettingValue::Int(513)).unwrap();
+    assert_eq!(registry.get_u64(key).unwrap(), 513);
+    for (name, invalid) in [
+        ("workers", SettingValue::Int(-1)),
+        ("max_distance", SettingValue::Int(-1)),
+        ("read_cache_frames", SettingValue::Int(1)),
+        ("search_radius", SettingValue::Int(0)),
+        ("window_radius", SettingValue::Int(0)),
+        ("decay", SettingValue::Float(1.01)),
+        ("scene_cut_threshold", SettingValue::Float(-0.1)),
+        ("correction_strength", SettingValue::Float(1.01)),
+        ("brightness", SettingValue::Float(-1.01)),
+        ("propagation", SettingValue::Text("unknown".into())),
+    ] {
+        assert!(
+            registry
+                .set_user(&format!("keyframe_restoration.{name}"), invalid)
+                .is_err(),
+            "{name}"
+        );
+    }
+    assert_eq!(registry.get_u64(key).unwrap(), 513);
+    assert_eq!(
+        registry
+            .get_float("keyframe_restoration.correction_strength")
+            .unwrap(),
+        1.
+    );
+    for direction in ["none", "forward", "backward", "bidirectional"] {
+        registry
+            .set_user(
+                "keyframe_restoration.propagation",
+                SettingValue::Text(direction.into()),
+            )
+            .unwrap();
+    }
+}
+
+#[test]
 fn intro_credits_markers_workers_has_no_256_cap() {
     let mut registry = SettingsRegistry::new();
     let descriptor = registry
@@ -3105,6 +3553,45 @@ fn radio_transport_timeout_setting_defaults_validates_and_round_trips() {
             assert!(!label.contains("shoutcast"), "{}", desc.label);
         }
     }
+}
+
+#[test]
+fn the_library_playlist_mode_setting_carries_the_four_playback_orders() {
+    let mut registry = SettingsRegistry::new();
+
+    // Every order the built-in player understands is accepted.
+    for mode in ["sequential", "shuffle", "repeat_one", "repeat_all"] {
+        registry
+            .set_user("library_playlists.mode", SettingValue::Text(mode.into()))
+            .unwrap_or_else(|e| panic!("library_playlists.mode={mode} is refused: {e}"));
+        assert_eq!(registry.get_text("library_playlists.mode").unwrap(), mode);
+    }
+
+    // An order the player does not have is refused, and the last good one
+    // survives the refusal.
+    assert!(registry
+        .set_user(
+            "library_playlists.mode",
+            SettingValue::Text("random".into())
+        )
+        .is_err());
+    assert_eq!(
+        registry.get_text("library_playlists.mode").unwrap(),
+        "repeat_all"
+    );
+
+    // The setting round-trips through saved JSON.
+    let saved = registry.to_json_string();
+    let loaded = SettingsRegistry::from_json(&saved).unwrap();
+    assert_eq!(
+        loaded.get_text("library_playlists.mode").unwrap(),
+        "repeat_all"
+    );
+
+    // The operation is described alongside the other published operations.
+    assert!(settings_registry::OPERATIONS
+        .iter()
+        .any(|(name, _, _)| *name == "library_playlists"));
 }
 
 #[test]
@@ -3425,6 +3912,172 @@ fn media_metadata_refresh_fields_and_sort_round_trip() {
         loaded.get_text("library.search.default_sort").unwrap(),
         "track"
     );
+}
+
+#[test]
+fn media_version_grouping_preferences_round_trip_without_library_selections() {
+    let mut reg = SettingsRegistry::new();
+    let key = "media_version_grouping";
+    let defaults: Value = serde_json::from_str(&reg.get_text(key).unwrap()).unwrap();
+    assert_eq!(defaults["workers"], 0);
+    assert_eq!(defaults["recursive"], true);
+    assert!(defaults.get("members").is_none());
+    assert!(defaults.get("root").is_none());
+    let options = json!({
+        "workers": 137,
+        "recursive": false,
+        "samples": 21,
+        "tolerance_ms": 0,
+        "similarity_percent": 92.25,
+        "tagged_percent": 85.5
+    });
+    reg.set_user(key, SettingValue::Text(options.to_string())).unwrap();
+    let loaded = SettingsRegistry::from_json(&reg.to_json_string()).unwrap();
+    let saved: Value = serde_json::from_str(&loaded.get_text(key).unwrap()).unwrap();
+    assert_eq!(saved, options);
+}
+
+#[test]
+fn library_tag_naming_preferences_round_trip_without_the_library_folder() {
+    let mut reg = SettingsRegistry::new();
+    let key = "library_tag_naming";
+    let defaults: Value = serde_json::from_str(&reg.get_text(key).unwrap()).unwrap();
+    assert_eq!(defaults["rules"], json!([]));
+    assert_eq!(defaults["folders"], "keep");
+    assert_eq!(defaults["collision"], "rename");
+    assert_eq!(defaults["case"], "as_is");
+    assert_eq!(defaults["separator"], " - ");
+    assert_eq!(defaults["recursive"], true);
+    assert_eq!(defaults["workers"], 0);
+    // The library folder and the preset name belong to a request, so a saved
+    // preference never carries either of them.
+    assert!(defaults.get("root").is_none());
+    assert!(defaults.get("preset").is_none());
+
+    let options = json!({
+        "rules":["movie_title_year_dash","series_show_season_episode"],
+        "folders":"rule",
+        "collision":"skip",
+        "case":"upper",
+        "separator":" _ ",
+        "recursive":false,
+        "workers":4,
+        "template":"{title}",
+        "folder_template":"{title} ({year})"
+    });
+    reg.set_user(key, SettingValue::Text(options.to_string())).unwrap();
+    let loaded = SettingsRegistry::from_json(&reg.to_json_string()).unwrap();
+    let saved: Value = serde_json::from_str(&loaded.get_text(key).unwrap()).unwrap();
+    assert_eq!(saved, options);
+}
+
+#[test]
+fn portable_device_transfer_preferences_round_trip_without_selections() {
+    let mut reg = SettingsRegistry::new();
+    let key = "portable_device_transfer";
+    let defaults: Value = serde_json::from_str(&reg.get_text(key).unwrap()).unwrap();
+    assert_eq!(defaults["format"], "source");
+    assert_eq!(defaults["collision"], "rename");
+    assert_eq!(defaults["verify"], true);
+    assert!(defaults.get("items").is_none());
+    assert!(defaults.get("destination").is_none());
+    let options = json!({
+        "format": "mp4",
+        "height": 720,
+        "folder_template": "{show}/{title}",
+        "file_template": "{title}",
+        "include_subtitles": false,
+        "include_artwork": true,
+        "collision": "fail",
+        "verify": false,
+        "workers": 3,
+        "reserve_bytes": 1024
+    });
+    reg.set_user(key, SettingValue::Text(options.to_string())).unwrap();
+    let loaded = SettingsRegistry::from_json(&reg.to_json_string()).unwrap();
+    let saved: Value = serde_json::from_str(&loaded.get_text(key).unwrap()).unwrap();
+    assert_eq!(saved, options);
+}
+
+#[test]
+fn audio_stereo_widening_settings_retain_band_gains_and_requested_workers() {
+    let key = "audio_stereo_widening";
+    let mut registry = SettingsRegistry::new();
+    let mut settings: Value = serde_json::from_str(&registry.get_text(key).unwrap()).unwrap();
+    assert_eq!(settings["workers"], 0);
+    assert!(settings["low_crossover_hz"].as_f64() < settings["high_crossover_hz"].as_f64());
+    settings["low_width"] = json!(0.5);
+    settings["mid_width"] = json!(1.375);
+    settings["high_width"] = json!(2.125);
+    settings["bass_mono_hz"] = json!(103.75);
+    settings["resource_mode"] = json!("yolo");
+    settings["workers"] = json!(513);
+    registry.set_user(key, SettingValue::Text(settings.to_string())).unwrap();
+    let loaded = SettingsRegistry::from_json(&registry.to_json_string()).unwrap();
+    let saved: Value = serde_json::from_str(&loaded.get_text(key).unwrap()).unwrap();
+    assert_eq!(settings, saved);
+}
+
+#[test]
+fn composition_outputs_registers_one_operation_over_the_saved_show() {
+    let key = "composition_outputs";
+    let registry = SettingsRegistry::new();
+    let defaults: Value = serde_json::from_str(&registry.get_text(key).unwrap()).unwrap();
+    assert_eq!(defaults, json!({}), "the composition show starts out empty");
+    let entry = settings_registry::OPERATIONS
+        .iter()
+        .find(|operation| operation.0 == key)
+        .unwrap_or_else(|| panic!("the {key} operation is registered"));
+    assert_eq!(entry.2, "{}", "the registered defaults are not the empty show");
+    for action in [
+        "status",
+        "list",
+        "add",
+        "remove",
+        "rename",
+        "enable",
+        "disable",
+        "bind",
+        "unbind",
+        "budget",
+        "start",
+        "stop",
+        "restart",
+        "check",
+    ] {
+        assert!(
+            entry.1.contains(action),
+            "the {key} description does not name {action}: {}",
+            entry.1
+        );
+    }
+    assert_eq!(
+        settings_registry::setting_category(key),
+        "broadcast_output",
+        "the {key} operation is not filed with the outputs"
+    );
+}
+
+#[test]
+fn ircam_audio_import_settings_retain_gain_and_requested_workers() {
+    let key = "ircam_audio_import";
+    let mut registry = SettingsRegistry::new();
+    let mut settings: Value = serde_json::from_str(&registry.get_text(key).unwrap()).unwrap();
+    assert_eq!(settings["format"], "auto");
+    assert_eq!(settings["bitrate_kbps"], 0);
+    assert_eq!(settings["gain_db"], 0);
+    assert_eq!(settings["workers"], 0);
+    assert_eq!(settings["resource_mode"], "auto");
+    assert_eq!(settings["overwrite"], false);
+    settings["gain_db"] = json!(4.5);
+    settings["bitrate_kbps"] = json!(192);
+    settings["resource_mode"] = json!("performance");
+    settings["workers"] = json!(513);
+    settings["overwrite"] = json!(true);
+    registry.set_user(key, SettingValue::Text(settings.to_string())).unwrap();
+    let loaded = SettingsRegistry::from_json(&registry.to_json_string()).unwrap();
+    let saved: Value = serde_json::from_str(&loaded.get_text(key).unwrap()).unwrap();
+    assert_eq!(settings, saved);
 }
 
 #[test]
@@ -3960,6 +4613,134 @@ fn min_int_and_bounded_float_rules_both_enforce_their_bounds() {
 }
 
 #[test]
+fn post_save_verification_tolerances_samples_and_workers_are_uncapped() {
+    let mut registry = SettingsRegistry::new();
+
+    for (key, rule, large_value, rejected) in [
+        ("post_save_verification.runtime_tolerance_ms", Rule::NonNegative, 10_000_000i64, -1i64),
+        ("post_save_verification.chapter_tolerance", Rule::NonNegative, 5_000i64, -1i64),
+        ("post_save_verification.timing_tolerance_ms", Rule::NonNegative, 300_000i64, -1i64),
+        ("post_save_verification.quality_samples", Rule::MinInt { min: 1 }, 1_000i64, 0i64),
+        ("post_save_verification.workers", Rule::NonNegative, 4_096i64, -1i64),
+    ] {
+        let desc = registry
+            .descriptors()
+            .iter()
+            .find(|d| d.key == key)
+            .unwrap_or_else(|| panic!("{key} descriptor must exist"));
+        assert_eq!(desc.rule, rule, "{key} must not carry a fixed upper ceiling");
+
+        registry
+            .set_user(key, SettingValue::Int(i128::from(large_value)))
+            .unwrap_or_else(|e| panic!("{key} must accept {large_value}: {e}"));
+        assert_eq!(registry.get_int(key).unwrap(), large_value);
+
+        assert!(
+            registry
+                .set_user(key, SettingValue::Int(i128::from(rejected)))
+                .is_err(),
+            "{key} must still reject {rejected}"
+        );
+    }
+}
+
+#[test]
+fn pcx_sequence_manifest_write_buffer_bytes_is_wide_persisted_and_validated() {
+    let mut registry = SettingsRegistry::new();
+    let desc = registry
+        .descriptors()
+        .iter()
+        .find(|d| d.key == "pcx_sequence.manifest_write_buffer_bytes")
+        .expect("pcx_sequence.manifest_write_buffer_bytes descriptor");
+    assert_eq!(desc.rule, Rule::NonNegativeU64);
+    assert_eq!(
+        registry
+            .get_u64("pcx_sequence.manifest_write_buffer_bytes")
+            .unwrap(),
+        0
+    );
+
+    for accepted in [0u64, 4096, 131_072, 4_294_967_296, u64::MAX] {
+        registry
+            .set_user(
+                "pcx_sequence.manifest_write_buffer_bytes",
+                SettingValue::Int(i128::from(accepted)),
+            )
+            .unwrap_or_else(|e| {
+                panic!("pcx_sequence.manifest_write_buffer_bytes must accept {accepted}: {e}")
+            });
+        assert_eq!(
+            registry
+                .get_u64("pcx_sequence.manifest_write_buffer_bytes")
+                .unwrap(),
+            accepted
+        );
+    }
+
+    for rejected in [
+        SettingValue::Int(-1),
+        SettingValue::Text("65536".into()),
+        SettingValue::Float(4096.5),
+    ] {
+        assert!(
+            registry
+                .set_user("pcx_sequence.manifest_write_buffer_bytes", rejected.clone())
+                .is_err(),
+            "pcx_sequence.manifest_write_buffer_bytes must reject {rejected:?}"
+        );
+    }
+    assert_eq!(
+        registry
+            .get_u64("pcx_sequence.manifest_write_buffer_bytes")
+            .unwrap(),
+        u64::MAX
+    );
+
+    // JSON round-trip preserves u64::MAX cleanly.
+    let doc = registry.to_json_string();
+    let loaded = SettingsRegistry::from_json(&doc).unwrap();
+    assert_eq!(
+        loaded
+            .get_u64("pcx_sequence.manifest_write_buffer_bytes")
+            .unwrap(),
+        u64::MAX
+    );
+
+    // CLI and RPC dispatch accept wide non-negative values.
+    let mut cli_reg = SettingsRegistry::new();
+    let outcome = cli_dispatch(
+        &[
+            "--settings-set".to_owned(),
+            "pcx_sequence.manifest_write_buffer_bytes=262144".to_owned(),
+        ],
+        &mut cli_reg,
+    );
+    match outcome {
+        CliOutcome::Set(view) => assert_eq!(view.value, SettingValue::Int(262_144)),
+        other => panic!("CLI must set pcx_sequence.manifest_write_buffer_bytes: {other:?}"),
+    }
+
+    let mut rpc_reg = SettingsRegistry::new();
+    let answered = rpc_dispatch(
+        &mut rpc_reg,
+        &json!({
+            "method": "settings.set",
+            "key": "pcx_sequence.manifest_write_buffer_bytes",
+            "value": 131_072u64
+        })
+        .to_string(),
+    );
+    let parsed: Value = serde_json::from_str(&answered).unwrap();
+    assert_eq!(parsed["ok"], json!(true));
+    assert_eq!(
+        rpc_reg
+            .get_u64("pcx_sequence.manifest_write_buffer_bytes")
+            .unwrap(),
+        131_072
+    );
+}
+
+#[test]
 fn audio_tremolo_preferences_survive_reload_without_request_fields() {
     let mut registry = SettingsRegistry::new();
     let key = "audio_tremolo";
@@ -4134,6 +4915,83 @@ fn audio_sync_offset_settings_honor_active_memory_budget_without_fixed_cap() {
 }
 
 #[test]
+fn lip_sync_correction_settings_retain_signed_values_and_worker_count() {
+    let key = "lip_sync_correction";
+    let mut registry = SettingsRegistry::new();
+    let mut options: Value = serde_json::from_str(&registry.get_text(key).unwrap()).unwrap();
+    assert_eq!(options["offset_mode"], "auto");
+    assert_eq!(options["mode"], "drift");
+    assert_eq!(options["workers"], 0);
+    assert_eq!(options["audio_codec"], "auto");
+    assert_eq!(options["audio_bit_depth"], "auto");
+    assert_eq!(options["audio_bitrate_kbps"], 0);
+    assert_eq!(options["fade_ms"], json!(4.0));
+    assert_eq!(options["segments"], json!([]));
+    for transient in ["source", "output", "overwrite"] {
+        assert!(options.get(transient).is_none());
+    }
+    // The segment-boundary fade is a documented runtime setting. The
+    // registry carries it like every other operation field; the refusal of
+    // a negative value is asserted where saved defaults are validated and
+    // where the operation parses it (lip_sync_correction_e2e).
+    let entry = settings_registry::OPERATIONS
+        .iter()
+        .find(|op| op.0 == key)
+        .unwrap();
+    assert!(entry.1.contains("fade_ms"));
+    let mut edited = options.clone();
+    edited["fade_ms"] = json!(2.5);
+    registry
+        .set_user(key, SettingValue::Text(edited.to_string()))
+        .unwrap();
+    let stored: Value = serde_json::from_str(&registry.get_text(key).unwrap()).unwrap();
+    assert_eq!(stored["fade_ms"], json!(2.5));
+    options["fade_ms"] = json!(2.5);
+    options["offset_mode"] = json!("manual");
+    options["offset_ms"] = json!(-17.125);
+    options["drift_ppm"] = json!(-512.0625);
+    options["workers"] = json!(521);
+    options["audio_codec"] = json!("alac");
+    options["audio_bit_depth"] = json!("32");
+    options["audio_bitrate_kbps"] = json!(0);
+    options["segments"] = json!([
+        {"start_ms": 0.0, "end_ms": 5000.0, "offset_ms": 120.5},
+        {"start_ms": 5000.0, "end_ms": 10000.0, "offset_ms": -80.25, "drift_ppm": 250.0}
+    ]);
+    registry.set_user(key, SettingValue::Text(options.to_string())).unwrap();
+    let restored = SettingsRegistry::from_json(&registry.to_json_string()).unwrap();
+    let loaded: Value = serde_json::from_str(&restored.get_text(key).unwrap()).unwrap();
+    assert_eq!(loaded, options);
+}
+
+#[test]
+fn private_data_redaction_settings_round_trip_with_categories_and_uncapped_workers() {
+    let key = "live_private_data_redaction";
+    let mut registry = SettingsRegistry::new();
+    let mut config: Value = serde_json::from_str(&registry.get_text(key).unwrap()).unwrap();
+    assert_eq!(config["enabled"], false);
+    assert_eq!(config["workers"], 0);
+    assert_eq!(config["style"], "solid");
+    for field in ["emails", "phones", "cards"] {
+        assert_eq!(config[field], true);
+    }
+    config["workers"] = json!(memory_budget::host_cpu_cores() + 7);
+    config["protected_windows"] = json!(["slides", "window:12"]);
+    config["enabled"] = json!(true);
+    config["phones"] = json!(false);
+    config["regions"] = json!([{"x":20,"y":16,"width":60,"height":30}]);
+    for mode in [Mode::Standard, Mode::Professional] {
+        registry.set_mode(mode);
+        registry
+            .set_user(key, SettingValue::Text(config.to_string()))
+            .unwrap();
+        let restored = SettingsRegistry::from_json(&registry.to_json_string()).unwrap();
+        let actual: Value = serde_json::from_str(&restored.get_text(key).unwrap()).unwrap();
+        assert_eq!(actual, config);
+    }
+}
+
+#[test]
 fn space_time_restoration_defaults_and_typed_overrides_are_validated_before_saving() {
     let mut registry = SettingsRegistry::new();
     let prefix = "space_time_restoration";
@@ -4239,12 +5097,18 @@ fn combing_detection_defaults_match_the_live_settings_and_preserve_worker_counts
 #[test]
 fn motion_blur_max_cached_frames_setting_validates_and_roundtrips_cli_rpc_and_json() {
     let mut registry = SettingsRegistry::new();
-    assert_eq!(registry.get_u64("motion_blur.max_cached_frames").unwrap(), 0);
+    assert_eq!(
+        registry.get_u64("motion_blur.max_cached_frames").unwrap(),
+        0
+    );
 
     registry
         .set_user("motion_blur.max_cached_frames", SettingValue::Int(12))
         .unwrap();
-    assert_eq!(registry.get_u64("motion_blur.max_cached_frames").unwrap(), 12);
+    assert_eq!(
+        registry.get_u64("motion_blur.max_cached_frames").unwrap(),
+        12
+    );
 
     registry
         .set_user(
@@ -4300,5 +5164,427 @@ fn motion_blur_max_cached_frames_setting_validates_and_roundtrips_cli_rpc_and_js
 
     let doc = via_rpc.to_json_string();
     let reloaded = SettingsRegistry::from_json(&doc).unwrap();
-    assert_eq!(reloaded.get_u64("motion_blur.max_cached_frames").unwrap(), 24);
+    assert_eq!(
+        reloaded.get_u64("motion_blur.max_cached_frames").unwrap(),
+        24
+    );
+}
+
+#[test]
+fn audio_vibrato_job_notifications_and_audio_fingerprint_validations_coexist() {
+    let mut reg = SettingsRegistry::new();
+
+    // Valid values for all three merged validators succeed.
+    reg.set_user(
+        "audio_vibrato",
+        SettingValue::Text(
+            r#"{"waveform":"triangle","rate_hz":5.5,"depth_cents":35,"mix":0.75}"#.into(),
+        ),
+    )
+    .expect("valid audio_vibrato preset");
+    reg.set_user(
+        "job_notifications.quiet_start",
+        SettingValue::Text("22:30".into()),
+    )
+    .expect("valid job_notifications.quiet_start");
+    reg.set_user(
+        "job_notifications.quiet_end",
+        SettingValue::Text("07:15".into()),
+    )
+    .expect("valid job_notifications.quiet_end");
+    reg.set_user(
+        "audio_fingerprint.audio_track",
+        SettingValue::Text("1".into()),
+    )
+    .expect("valid audio_fingerprint.audio_track");
+
+    // Invalid values for each merged validator are still refused without corrupting state.
+    assert!(reg
+        .set_user(
+            "audio_vibrato",
+            SettingValue::Text(r#"{"waveform":"pulse"}"#.into()),
+        )
+        .is_err());
+    assert!(reg
+        .set_user(
+            "audio_vibrato",
+            SettingValue::Text(r#"{"source":"voice.wav"}"#.into()),
+        )
+        .is_err());
+    assert!(reg
+        .set_user(
+            "job_notifications.quiet_start",
+            SettingValue::Text("25:99".into()),
+        )
+        .is_err());
+    assert!(reg
+        .set_user(
+            "audio_fingerprint.audio_track",
+            SettingValue::Text("not-a-track".into()),
+        )
+        .is_err());
+
+    assert_eq!(
+        reg.get_text("job_notifications.quiet_start").unwrap(),
+        "22:30"
+    );
+    assert_eq!(reg.get_text("audio_fingerprint.audio_track").unwrap(), "1");
+    assert!(reg.get_text("audio_vibrato").unwrap().contains("triangle"));
+}
+
+#[test]
+fn speech_boost_enabled_reflects_flv_single_track_default_and_explicit_override() {
+    let mut reg = SettingsRegistry::new();
+
+    // Default MP4 (Standard) and Hybrid MP4 (Professional): speech_boost.enabled defaults to true
+    // with no FLV compatibility notice.
+    let mp4_view = reg.view("speech_boost.enabled").unwrap();
+    assert_eq!(mp4_view.value, SettingValue::Bool(true));
+    assert_eq!(mp4_view.default, SettingValue::Bool(true));
+    assert_eq!(mp4_view.origin, Origin::BuiltInDefault);
+    assert!(mp4_view.notice.is_none());
+
+    // Selecting FLV flips the built-in default and effective value truthfully to false
+    // and attaches a clear FLV single-track compatibility notice.
+    reg.set_user("output.container", SettingValue::Text("flv".into()))
+        .unwrap();
+    assert!(reg.is_flv_container());
+    assert!(!reg.get_bool("speech_boost.enabled").unwrap());
+    let flv_view = reg.view("speech_boost.enabled").unwrap();
+    assert_eq!(flv_view.value, SettingValue::Bool(false));
+    assert_eq!(flv_view.default, SettingValue::Bool(false));
+    assert_eq!(flv_view.origin, Origin::BuiltInDefault);
+    assert!(flv_view.notice.is_some_and(|n| n.contains("FLV")));
+    let flv_json = settings_registry::view_to_json(&flv_view);
+    assert_eq!(flv_json["value"], json!(false));
+    assert_eq!(flv_json["default"], json!(false));
+    assert!(flv_json["notice"]
+        .as_str()
+        .is_some_and(|n| n.contains("FLV")));
+
+    // CLI `--settings-get speech_boost.enabled` matches the same view.
+    match cli_dispatch(
+        &[
+            "--settings-get".to_owned(),
+            "speech_boost.enabled".to_owned(),
+        ],
+        &mut reg,
+    ) {
+        CliOutcome::Got(view) => {
+            assert_eq!(view.value, SettingValue::Bool(false));
+            assert_eq!(view.default, SettingValue::Bool(false));
+            assert!(view.notice.is_some_and(|n| n.contains("FLV")));
+        }
+        other => panic!("expected Got for speech_boost.enabled under FLV: {other:?}"),
+    }
+
+    // Explicit user override speech_boost.enabled=true on FLV is honored and reports the
+    // FLV multitrack override notice while keeping effective default=false.
+    reg.set_user("speech_boost.enabled", SettingValue::Bool(true))
+        .unwrap();
+    assert!(reg.get_bool("speech_boost.enabled").unwrap());
+    let override_view = reg.view("speech_boost.enabled").unwrap();
+    assert_eq!(override_view.value, SettingValue::Bool(true));
+    assert_eq!(override_view.default, SettingValue::Bool(false));
+    assert_eq!(override_view.origin, Origin::UserOverride);
+    assert!(override_view
+        .notice
+        .is_some_and(|n| n.contains("multitrack")));
+
+    // Clearing the user override restores the truthful FLV built-in default (false).
+    reg.clear_user_override("speech_boost.enabled");
+    assert!(!reg.get_bool("speech_boost.enabled").unwrap());
+    let reset_view = reg.view("speech_boost.enabled").unwrap();
+    assert_eq!(reset_view.value, SettingValue::Bool(false));
+    assert_eq!(reset_view.origin, Origin::BuiltInDefault);
+
+    // Switching back to MKV restores the general multitrack default (true) with no FLV notice.
+    reg.set_user("output.container", SettingValue::Text("mkv".into()))
+        .unwrap();
+    assert!(!reg.is_flv_container());
+    let mkv_view = reg.view("speech_boost.enabled").unwrap();
+    assert_eq!(mkv_view.value, SettingValue::Bool(true));
+    assert_eq!(mkv_view.default, SettingValue::Bool(true));
+    assert_eq!(mkv_view.origin, Origin::BuiltInDefault);
+    assert!(mkv_view.notice.is_none());
+}
+
+#[test]
+fn actor_director_tag_search_settings_validate_sources_conflict_policy_and_defaults() {
+    let mut reg = SettingsRegistry::new();
+
+    // Built-in defaults keep local catalog search as default and preserve user edits.
+    assert!(!reg.get_bool("library.credits.online_enabled").unwrap());
+    assert_eq!(reg.get_text("library.credits.metadata_source").unwrap(), "");
+    assert_eq!(reg.get_text("library.credits.sources_json").unwrap(), "");
+    assert_eq!(reg.get_u64("library.credits.timeout_ms").unwrap(), 15_000);
+    assert_eq!(
+        reg.get_text("library.credits.conflict_policy").unwrap(),
+        "preserve_user_edits"
+    );
+    assert_eq!(reg.get_u64("library.credits.workers").unwrap(), 0);
+    assert!(reg.get_bool("library.credits.include_nfo").unwrap());
+    assert!(!reg.get_bool("library.credits.write_nfo").unwrap());
+    reg.set_user("library.credits.include_nfo", SettingValue::Bool(false))
+        .unwrap();
+    assert!(!reg.get_bool("library.credits.include_nfo").unwrap());
+    assert!(reg
+        .set_user(
+            "library.credits.include_nfo",
+            SettingValue::Text("yes".into())
+        )
+        .is_err());
+    reg.set_user("library.credits.include_nfo", SettingValue::Bool(true))
+        .unwrap();
+    assert!(reg.get_bool("library.credits.include_nfo").unwrap());
+    let lib_search_desc = settings_registry::OPERATIONS
+        .iter()
+        .find(|(name, _, _)| *name == "library_search")
+        .map(|(_, desc, _)| *desc)
+        .expect("library_search operation descriptor");
+    assert!(
+        lib_search_desc.contains("include_nfo"),
+        "library_search descriptor must mention include_nfo: {lib_search_desc}"
+    );
+    assert!(
+        lib_search_desc.contains("stops reading NFO files")
+            && lib_search_desc.contains("apply_credits")
+            && lib_search_desc.contains("edit_credits"),
+        "library_search descriptor must explain include_nfo=false keeps applied credits: {lib_search_desc}"
+    );
+    let include_nfo_desc = reg
+        .view("library.credits.include_nfo")
+        .expect("library.credits.include_nfo view")
+        .label;
+    assert!(
+        include_nfo_desc.contains("stops reading NFO files")
+            && include_nfo_desc.contains("already applied"),
+        "library.credits.include_nfo description must clarify applied credits precedence: {include_nfo_desc}"
+    );
+
+    // Operation key defaults round-trip and reject unknown or unsafe keys.
+    let op_defaults: Value =
+        serde_json::from_str(&reg.get_text("actor_director_tag_search").unwrap()).unwrap();
+    assert_eq!(op_defaults["online"], false);
+    assert_eq!(op_defaults["conflict_policy"], "preserve_user_edits");
+    assert_eq!(op_defaults["workers"], 0);
+
+    // Valid configured sources JSON and conflict policy choices round-trip cleanly.
+    let sources = json!([{
+        "name": "catalog_feed",
+        "url_template": "https://metadata.example/search?actor={actor}&director={director}",
+        "format": "json",
+        "timeout_ms": 8000,
+        "enabled": true
+    }]);
+    reg.set_user(
+        "library.credits.sources_json",
+        SettingValue::Text(sources.to_string()),
+    )
+    .unwrap();
+    reg.set_user(
+        "library.credits.metadata_source",
+        SettingValue::Text("catalog_feed".into()),
+    )
+    .unwrap();
+    for policy in ["preserve_user_edits", "merge_missing", "overwrite_confirmed"] {
+        reg.set_user(
+            "library.credits.conflict_policy",
+            SettingValue::Text(policy.into()),
+        )
+        .unwrap();
+        assert_eq!(
+            reg.get_text("library.credits.conflict_policy").unwrap(),
+            policy
+        );
+    }
+    reg.set_user("library.credits.workers", SettingValue::Int(12))
+        .unwrap();
+    reg.set_user("library.credits.timeout_ms", SettingValue::Int(2500))
+        .unwrap();
+
+    // Invalid values are refused at the settings boundary.
+    assert!(reg
+        .set_user(
+            "library.credits.sources_json",
+            SettingValue::Text(r#"[{"name":"bad","url_template":"javascript:alert(1)"}]"#.into()),
+        )
+        .is_err());
+    assert!(reg
+        .set_user(
+            "library.credits.conflict_policy",
+            SettingValue::Text("silent_overwrite".into()),
+        )
+        .is_err());
+    assert!(reg
+        .set_user("library.credits.timeout_ms", SettingValue::Int(0))
+        .is_err());
+    assert!(reg
+        .set_user("library.credits.workers", SettingValue::Int(-1))
+        .is_err());
+    assert!(reg
+        .set_user(
+            "actor_director_tag_search",
+            SettingValue::Text(r#"{"root":"/should/not/persist"}"#.into()),
+        )
+        .is_err());
+
+    // Plaintext credentials in library.credits.sources_json or operation defaults are refused
+    // and the rejected secret is never echoed in the error message.
+    let secret_probe = "secret_registry_probe_5512";
+    let plaintext_sources = json!([{
+        "name": "auth_feed",
+        "url_template": "https://metadata.example/auth",
+        "auth_header": "X-Catalog-Token",
+        "auth_token": secret_probe,
+        "enabled": true
+    }])
+    .to_string();
+    let err = reg
+        .set_user(
+            "library.credits.sources_json",
+            SettingValue::Text(plaintext_sources),
+        )
+        .unwrap_err()
+        .to_string();
+    assert!(!err.contains(secret_probe), "settings error echoed secret: {err}");
+
+    let alias_sources = json!([{
+        "name": "auth_feed",
+        "url_template": "https://metadata.example/auth",
+        "source_auth_token": secret_probe
+    }])
+    .to_string();
+    let err_alias = reg
+        .set_user(
+            "library.credits.sources_json",
+            SettingValue::Text(alias_sources),
+        )
+        .unwrap_err()
+        .to_string();
+    assert!(
+        !err_alias.contains(secret_probe),
+        "settings error echoed source_auth_token: {err_alias}"
+    );
+
+    let default_secret_err = reg
+        .set_user(
+            "actor_director_tag_search",
+            SettingValue::Text(json!({"source_auth_token": secret_probe}).to_string()),
+        )
+        .unwrap_err()
+        .to_string();
+    assert!(
+        !default_secret_err.contains(secret_probe),
+        "operation default error echoed secret: {default_secret_err}"
+    );
+
+    // Protected source metadata references round-trip cleanly without raw tokens.
+    let protected_sources = json!([{
+        "name": "auth_feed",
+        "url_template": "https://metadata.example/auth",
+        "format": "json",
+        "auth_header": "X-Catalog-Token",
+        "has_auth_token": true,
+        "auth_token_ref": "metadata_source:auth_feed",
+        "enabled": true
+    }])
+    .to_string();
+    reg.set_user(
+        "library.credits.sources_json",
+        SettingValue::Text(protected_sources),
+    )
+    .unwrap();
+
+    // Round-trip serialization preserves user settings intact.
+    let reloaded = SettingsRegistry::from_json(&reg.to_json_string()).unwrap();
+    assert_eq!(
+        reloaded.get_text("library.credits.metadata_source").unwrap(),
+        "catalog_feed"
+    );
+    assert_eq!(reloaded.get_u64("library.credits.workers").unwrap(), 12);
+    assert_eq!(
+        reloaded.get_u64("library.credits.timeout_ms").unwrap(),
+        2500
+    );
+    assert!(settings_registry::OPERATIONS
+        .iter()
+        .any(|(name, _, _)| *name == "actor_director_tag_search"));
+}
+
+#[test]
+fn save_locations_settings_are_folder_settings_with_closed_validation() {
+    for key in ["save_locations.audio_dir", "save_locations.video_dir"] {
+        let mut registry = SettingsRegistry::new();
+
+        // The key exists, starts empty, and reads through the built-in
+        // default: no separate location means the existing output location.
+        let descriptor = registry.descriptor(key).expect("the key exists");
+        assert_eq!(descriptor.kind, settings_registry::ValueType::Text);
+        assert_eq!(descriptor.unit, settings_registry::Unit::Folder);
+        assert_eq!(descriptor.rule, settings_registry::Rule::OutputFolder);
+        assert_eq!(registry.get_text(key).unwrap(), "");
+        assert_eq!(
+            registry.get_with_origin(key).unwrap().1,
+            Origin::BuiltInDefault
+        );
+
+        // An absolute folder path is accepted and reads back as a user
+        // override above the built-in default.
+        let folder = format!("/tmp/save-locations/{key}");
+        registry
+            .set_user(key, SettingValue::Text(folder.clone()))
+            .unwrap();
+        assert_eq!(registry.get_text(key).unwrap(), folder);
+        assert_eq!(
+            registry.get_with_origin(key).unwrap().1,
+            Origin::UserOverride
+        );
+
+        // The OutputFolder rule refuses parent-directory walks (with `/` or
+        // `\`) and NUL bytes, while a dotted segment that is not ".." stays
+        // valid.
+        for refused in [
+            "../x",
+            "a/../../b",
+            "a/../b",
+            "x/..",
+            r"..\x",
+            r"a\..\b",
+            r"x\..",
+            "nul\0byte",
+        ] {
+            assert!(
+                registry
+                    .set_user(key, SettingValue::Text(refused.to_owned()))
+                    .is_err(),
+                "{refused:?} must be refused for {key}"
+            );
+        }
+        registry
+            .set_user(key, SettingValue::Text("a/..b/c".to_owned()))
+            .expect("a dotted segment is not a parent-directory walk");
+        registry
+            .set_user(key, SettingValue::Text(r"a\..b\c".to_owned()))
+            .expect("a dotted backslash segment is not a parent-directory walk");
+
+        // An empty value clears the location and restores the default
+        // routing for that kind.
+        registry
+            .set_user(key, SettingValue::Text(String::new()))
+            .unwrap();
+        assert_eq!(registry.get_text(key).unwrap(), "");
+
+        // The keys sit in the disc tape and compute category, next to the
+        // other library and conversion settings.
+        assert_eq!(
+            settings_registry::setting_category(key),
+            "disc_tape_compute"
+        );
+    }
+
+    // The save_locations operation is published alongside the settings.
+    assert!(settings_registry::OPERATIONS
+        .iter()
+        .any(|&(name, _, _)| name == "save_locations"));
 }

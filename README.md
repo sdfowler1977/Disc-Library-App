@@ -14,7 +14,61 @@ Pure-Rust desktop and command-line media conversion, optical disc archival, audi
 - **Live Capture & Broadcast Studio**: Standard Mode (automated defaults with full tuning access) and Professional Mode (multi-pane studio workspace), both exposing **[application audio](docs/application_audio.md)** (per-process and per-window capture to separate files or labeled Studio tracks with independent program, stream, VOD, and isolated routing), sources, scenes, transitions, video/audio filters, multi-track audio mixing, hotkeys, replay buffers, output projectors, scene collections/profiles, crash-safe hybrid MP4 recording, virtual camera output, hardware H.264/HEVC/AV1 encoding with multicore CPU fallback, and native RTMP/RTMPS, SRT, WHIP/WHEP, HLS, MPEG-DASH, RTSP, and MPEG-TS stream protocols.
 - **Native Desktop Interface & Headless Automation**: Native Windows GUI and native Linux X11/Wayland wire-protocol GUI (zero external UI toolkits), paired with full CLI parity and local JSON-RPC/MCP/ACP/A2A operation surfaces, measured Autopilot planning with explicit review/acceptance and reversible review-folder undo.
 - **[Batch conversion and NLE ingest](docs/conversion-profiles.md)** — Choose a goal, save an encoding and audio routing preset, or export a frame-based XML timeline and JSON marker manifest for an existing recording.
+- **[Lip-sync correction](docs/lip-sync-correction.md)** measures speech against mouth motion and corrects a fixed delay or gradual drift while preserving pitch.
+- **[Save locations](docs/save-locations.md)** — Route audio-only and video conversion outputs to separate folders at runtime with destination previews and collision-safe naming.
+- **[Audio vibrato](docs/audio-vibrato.md)** — Modulate pitch in a recording or a selected movie soundtrack with adjustable depth, timing, stereo phase and wet/dry mix.
 
+
+## Live capture loudness
+
+See [speaker controls, measurement references and recording timing](docs/live-loudness.md).
+
+In the Studio audio mixer, select **LUFS** on an input row. Enable the
+filter, choose the target in LUFS, the ceiling in dBTP and the gain response
+in milliseconds, then select **Back** to see the input and output levels.
+**Bypass** leaves the audio unchanged and keeps both meters running. A dash
+means the first 400 ms window is incomplete or the window is digital silence.
+
+For precise values, edit `audio.source_filters_json` in Settings or use the CLI.
+Read the current map before replacing it so you keep other source settings.
+
+```sh
+disc-library --settings-get audio.source_filters_json
+disc-library --settings-set 'audio.source_filters_json={"mic":{"loudness_enabled":true,"loudness_target_lufs":-23,"loudness_ceiling_dbtp":-1,"loudness_response_ms":400,"loudness_bypass":false}}'
+```
+
+The keys can be `mic`, `desktop`, an application label, a scene source ID or
+`track:N`. Named sources take precedence over track numbers. The filter is
+off by default. A response of zero applies the new gain immediately after
+measurement. The ceiling must be at or below 0 dBTP and applies to the
+source before mixing. Summing multiple sources or encoding can change the
+peak of the finished programme.
+
+The filter uses the standard channel order for layouts through eight channels.
+For an advanced layout, add one `loudness_channel_positions` entry per channel
+in interleaved PCM order. Each entry has `azimuth_degrees`, `elevation_degrees`
+and an optional `low_frequency_effect` flag. The positions drive the Annex 3
+weighting; an advanced source without a complete map fails only that capture
+operation instead of receiving equal weights. Object-based audio must already
+be rendered to PCM before this filter runs. Add `loudness_render_context` with
+`loudspeaker_configuration` and `rendering_algorithm` to report that upstream
+render context with the live readings.
+
+```json
+{
+  "mic": {
+    "loudness_enabled": true,
+    "loudness_channel_positions": [
+      {"azimuth_degrees": -90, "elevation_degrees": 0},
+      {"azimuth_degrees": 90, "elevation_degrees": 0}
+    ],
+    "loudness_render_context": {
+      "loudspeaker_configuration": "custom 2-channel layout",
+      "rendering_algorithm": "render path"
+    }
+  }
+}
+```
 
 ## Job notifications
 
@@ -88,6 +142,34 @@ Settings also offers `watch_state.auto_resume` for ordinary file playback and
 resume on, 90 percent watched and a five-second interval. Zero milliseconds
 saves each displayed frame. Explicit Resume works with automatic resume off.
 
+## Capture performance
+
+During recording, the Capture page shows CPU and memory load, render and
+encode times, output write lag, dropped frames and audio underruns. Write lag
+is the time spent writing beyond one frame interval. A dash means a reading
+is unavailable. Warnings leave the recording running.
+
+Use **Operations → Capture performance → Thresholds** to change warning and
+critical levels. The monitor evaluates peak measurements and counts dropped
+frames and underruns over each window. The `capture_performance` RPC tool
+accepts the same JSON objects as the command line.
+
+```sh
+disc-library --capture-performance '{"action":"thresholds","cpu_warn_percent":80,"cpu_critical_percent":95,"window_frames":30}'
+disc-library --capture-performance '{"action":"status"}'
+disc-library --capture-performance '{"action":"summary"}'
+disc-library --settings-set capture_performance.record_summary=true
+```
+
+Settings also controls monitoring, the system load sampling interval
+(`sample_every_frames`), the interval between local snapshots
+(`persist_every_frames`) and the retained history (`ring_capacity`, zero
+keeps all samples). Each key uses the `capture_performance.` prefix. Status
+and Summary read the live monitor or its latest local snapshot. Enable
+`record_summary` to save measurements and warnings beside the recording as
+`name.capture-performance.json`. This extra file is off by default. A
+failure to write it leaves the recording intact.
+
 ## Remove commercial breaks or mark chapters
 
 Choose **Operations → Ad breaks & chapters**. In Standard, choose a finished recording and run **Auto cut**. The app saves a separate `name.clean.ext` and an adjacent `.chapters.json` file. Existing files are never overwritten. Enable `capture.clean_copy` to request the same edit when a Studio capture stops. This is independent of live recording pause.
@@ -141,6 +223,44 @@ Video outputs are MOV, MP4 and MKV. MOV and MP4 inputs exported to MOV or
 MP4 keep the original audio packets, presentation timing and timed captions.
 Use MOV for 16-bit RGBA playback or to retain audio edit lists.
 
+## Silence splitting
+
+In **Operations → Silence splitting**, select a recording and choose **Analyze**
+to review the proposed source intervals without creating files. **Split** saves
+numbered tracks in a folder. **Trim** removes just the quiet head and tail,
+keeping internal pauses. **Chapters** writes an ordered Matroska chapter XML
+or a JSON chapter list for the original recording.
+
+```text
+disc-library --silence-splitting analyze '{"source":"talk.wav","threshold_db":-48,"min_silence_ms":500}'
+disc-library --silence-splitting split '{"source":"show.mp4","output":"parts","audio_track":1,"keep_silence_ms":100,"min_segment_ms":1000,"workers":0}'
+disc-library --silence-splitting trim '{"source":"side.wav","output":"edit.wav"}'
+disc-library --silence-splitting chapters '{"source":"show.mp4","output":"show.xml"}'
+```
+
+The served `silence_splitting` operation takes the same fields plus `action`.
+Set defaults with `--settings-set silence_splitting.min_silence_ms=750` or
+in Settings. The examples show the initial values. Zero workers selects all
+available CPU cores. Positive counts request that exact number of workers.
+
+A gap qualifies when every channel of the selected audio track stays at or
+below the threshold in dBFS for the minimum silence duration. The first audio
+track is 1. Padding is kept on each side, dividing a short gap at its midpoint.
+If a cut would create a segment shorter than the selected minimum, the two
+sides remain together with their original pause. Frame positions in the result
+are exact audio sample frames, with the end excluded. Milliseconds are rounded
+down for display. An entirely quiet recording produces no tracks. When the
+selected audio starts late or finishes early, unrecorded picture time stays
+with the adjacent segment.
+
+PCM WAVE retains the original format and sample bytes. Finalized MP4, MOV,
+M4V, M4A and M4B recordings use sample copying and edit lists, so a decoder can start at
+the preceding keyframe while playback starts at the cut. A player must honor
+edit lists for accurate seeking and playback. For MP3, FLAC, Ogg, AIFF and
+single-track Matroska audio, use a .wav destination for decoded float audio.
+The source stays in place. Replacing files requires `"overwrite":true` or
+**Replace files** on that export. Cancel discards the staged set.
+
 ## Photo slideshow movies
 
 In **Operations → Photo slideshow**, choose a folder or add photos to a list in
@@ -190,6 +310,56 @@ MOV also accepts `h264`. Use `--settings-describe` to inspect the `slideshow.*`
 defaults and `--settings-set slideshow.duration_ms=5000` to change the hold time.
 Explicit request fields take priority over saved preferences.
 
+## Concurrent online metadata fetching
+
+In **Operations → Actor & director tag search**, choose **Online search** or
+enable `online` on **Search** to query multiple configured metadata sources in
+parallel. Pass `metadata_sources` as a JSON array or a comma-, semicolon-,
+pipe-, or newline-separated list of source names or explicit URLs. Set
+`source_workers` to `0` for automatic multicore worker selection, or pass any
+positive count to run that many worker threads across the requested sources.
+
+```sh
+disc-library --actor-director-tag-search '{"action":"online_search","director":"Denis Villeneuve","metadata_sources":["catalog_a","catalog_b"],"source_workers":4}'
+disc-library --settings-set library.credits.source_workers=4
+```
+
+The served `actor_director_tag_search` RPC/MCP operation accepts the same
+`metadata_sources` and `source_workers` fields and supports cancellation while
+streaming responses. Worker count resolution follows explicit `source_workers`,
+then explicit `workers`, then `library.credits.source_workers`, then automatic
+multicore sizing. Results are assembled in deterministic source and record
+order, per-source failures are isolated in `source_errors` with
+`online_status` set to `"partial"` when any source succeeds, and in-flight
+metadata memory is accounted against the shared resident memory budget. Local
+library files remain untouched unless credits are explicitly applied.
+
+## Delivery presets
+
+Choose **Operations → Delivery presets** or run `--delivery-presets` on the
+command line (and `delivery_presets` over JSON-RPC/MCP) to browse, customize,
+and validate delivery target presets without altering existing playback
+delivery profiles (`delivery_profiles`).
+
+Built-in presets cover archival mastering (`archival-master`), broadcast
+mastering (`broadcast-mastering`), web streaming (`web-streaming`), VOD upload
+(`vod-upload-1080p`), live broadcast (`live-broadcast-1080p60`), mobile
+playback (`mobile-playback`), optical disc targets (`optical-dvd`,
+`optical-bluray`), and editing intermediate (`editing-intermediate`).
+
+Supported actions are `list`, `catalog`, `plan`, `add`, `replace`, `remove`,
+`import`, and `export`. `plan` estimates total, video, and audio byte sizes and
+reports target compatibility checks (including DVD and HD/UHD Blu-ray picture,
+bitrate, and GOP limits) without clamping override values. Write actions
+(`add`, `replace`, `remove`, `import`) persist the updated catalog in
+`delivery_presets.catalog`, while `delivery_presets.overrides` and
+`delivery_presets` store optional default override tokens and request defaults.
+
+```sh
+disc-library --delivery-presets '{"action":"list"}'
+disc-library --delivery-presets '{"action":"plan","preset":"vod-upload-1080p","duration_seconds":60}'
+disc-library --delivery-presets '{"action":"export","output":"presets.json"}'
+```
 ## Quick Build & Verification
 
 See **[Build.md](Build.md)** for Windows and Linux build, cross-compilation, and test commands.

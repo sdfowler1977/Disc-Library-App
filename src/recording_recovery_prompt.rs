@@ -990,16 +990,20 @@ fn flv_scan(path: &Path, full: bool) -> Result<(FileState, Option<u64>), String>
                 .map_err(|e| e.to_string())?;
             let (kind, codec, track_key) = if tag[0] == 8 {
                 let sound_format = bytes[0] >> 4;
-                if sound_format == 9 && (bytes[0] & 0x0F) == 5 && count >= 7 && (bytes[1] >> 4) == 0
+                if let Some((fourcc, track_id, _pkt_type)) =
+                    disc_library::media_pipeline::flv_audio::peek_enhanced_audio_header(
+                        &bytes[..count],
+                    )
                 {
-                    let fourcc = match &bytes[2..6] {
+                    let fourcc_label = match &fourcc {
                         b"mp4a" => "mp4a",
                         b"Opus" => "opus",
                         b"fLaC" => "flac",
+                        b".mp3" => "mp3",
                         b"ac-3" => "ac3",
                         _ => "unknown",
                     };
-                    ("audio", fourcc, Some(bytes[6]))
+                    ("audio", fourcc_label, Some(track_id))
                 } else {
                     (
                         "audio",
@@ -1875,77 +1879,81 @@ fn verify_flv_playable_with_cancel(
                     last_media_ts_ms = last_media_ts_ms.max(ts_ms);
                 }
                 9 => {
-                    let pkt_type = flags & 0x0f;
-                    if pkt_type != 5 {
-                        return Err(format!(
-                            "Unsupported Enhanced FLV audio packet type {pkt_type}"
-                        ));
-                    }
-                    if payload.len() < 7 {
-                        return Err("Truncated Enhanced FLV multitrack audio tag".into());
-                    }
-                    let mt_type = payload[1] >> 4;
-                    let inner_pkt = payload[1] & 0x0f;
-                    if mt_type != 0 {
-                        return Err(format!(
-                            "Unsupported Enhanced FLV audio multitrack type {mt_type}"
-                        ));
-                    }
-                    let fourcc = &payload[2..6];
-                    let track_id = payload[6];
-                    let body = &payload[7..];
-                    if fourcc != b"mp4a" {
-                        return Err("Unsupported Enhanced FLV audio codec".into());
-                    }
-                    match inner_pkt {
-                        0 => {
-                            let (aac_rate, aac_ch) =
-                                disc_library::media_pipeline::aac_lc::validate_aac_lc_config(body)?;
-                            let ch = usize::from(aac_ch);
-                            let dec =
-                                disc_library::media_pipeline::aac_lc::AacLcStreamDecoder::new(
-                                    ch, aac_rate,
+                    use disc_library::media_pipeline::flv_audio::{
+                        format_fourcc, parse_enhanced_audio_tag, AUDIO_PACKET_CODED_FRAMES,
+                        AUDIO_PACKET_MULTICHANNEL_CONFIG, AUDIO_PACKET_SEQUENCE_END,
+                        AUDIO_PACKET_SEQUENCE_START,
+                    };
+                    let segments = parse_enhanced_audio_tag(&payload)?;
+                    for seg in segments {
+                        let body = &payload[seg.body_offset..seg.body_offset + seg.body_len];
+                        if &seg.fourcc != b"mp4a" {
+                            return Err(format!(
+                                "Unsupported Enhanced FLV audio codec {}",
+                                format_fourcc(seg.fourcc)
+                            ));
+                        }
+                        match seg.packet_type {
+                            AUDIO_PACKET_SEQUENCE_START => {
+                                let (aac_rate, aac_ch) =
+                                    disc_library::media_pipeline::aac_lc::validate_aac_lc_config(
+                                        body,
+                                    )?;
+                                let ch = usize::from(aac_ch);
+                                let dec =
+                                    disc_library::media_pipeline::aac_lc::AacLcStreamDecoder::new(
+                                        ch, aac_rate,
+                                    )?;
+                                let state_bytes = dec.state_bytes();
+                                // ISO/IEC 14496-3 AAC-LC frame length is 1024 samples per channel.
+                                let scratch_samples = 1024usize
+                                    .checked_mul(ch)
+                                    .ok_or("FLV AAC scratch size overflow")?;
+                                let scratch_bytes = u64::try_from(
+                                    scratch_samples
+                                        .checked_mul(std::mem::size_of::<f32>())
+                                        .ok_or("FLV AAC scratch byte count overflow")?,
+                                )
+                                .map_err(|_| "FLV AAC scratch byte count overflow".to_owned())?;
+                                let total_bytes = state_bytes
+                                    .checked_add(scratch_bytes)
+                                    .ok_or("FLV AAC decoder byte count overflow")?;
+                                let lease = disc_library::memory_budget::BudgetLease::reserve(
+                                    "flv-ex-aac-decoder",
+                                    total_bytes,
+                                    false,
                                 )?;
-                            let state_bytes = dec.state_bytes();
-                            let scratch_samples = 1024usize
-                                .checked_mul(ch)
-                                .ok_or("FLV AAC scratch size overflow")?;
-                            let scratch_bytes = u64::try_from(
-                                scratch_samples
-                                    .checked_mul(std::mem::size_of::<f32>())
-                                    .ok_or("FLV AAC scratch byte count overflow")?,
-                            )
-                            .map_err(|_| "FLV AAC scratch byte count overflow".to_owned())?;
-                            let total_bytes = state_bytes
-                                .checked_add(scratch_bytes)
-                                .ok_or("FLV AAC decoder byte count overflow")?;
-                            let lease = disc_library::memory_budget::BudgetLease::reserve(
-                                "flv-ex-aac-decoder",
-                                total_bytes,
-                                false,
-                            )?;
-                            let mut scratch = Vec::new();
-                            scratch
-                                .try_reserve_exact(scratch_samples)
-                                .map_err(|e| format!("Could not allocate FLV AAC scratch: {e}"))?;
-                            ex_aac_decoders.insert(track_id, (dec, ch, scratch, lease));
-                        }
-                        1 => {
-                            let (dec, ch, scratch, _) = ex_aac_decoders
-                                .get_mut(&track_id)
-                                .ok_or("Enhanced FLV AAC sample precedes decoder configuration")?;
-                            scratch.clear();
-                            dec.decode_frame(body, scratch)?;
-                            if scratch.is_empty() || scratch.len() % *ch != 0 {
-                                return Err("Enhanced FLV AAC sample decoded to empty audio".into());
+                                let mut scratch = Vec::new();
+                                scratch
+                                    .try_reserve_exact(scratch_samples)
+                                    .map_err(|e| {
+                                        format!("Could not allocate FLV AAC scratch: {e}")
+                                    })?;
+                                ex_aac_decoders.insert(seg.track_id, (dec, ch, scratch, lease));
                             }
-                            audio_frames = audio_frames
-                                .checked_add((scratch.len() / *ch) as u64)
-                                .ok_or("FLV audio frame count overflow")?;
-                            last_media_ts_ms = last_media_ts_ms.max(ts_ms);
+                            AUDIO_PACKET_CODED_FRAMES => {
+                                let (dec, ch, scratch, _) = ex_aac_decoders
+                                    .get_mut(&seg.track_id)
+                                    .ok_or("Enhanced FLV AAC sample precedes decoder configuration")?;
+                                scratch.clear();
+                                dec.decode_frame(body, scratch)?;
+                                if scratch.is_empty() || scratch.len() % *ch != 0 {
+                                    return Err(
+                                        "Enhanced FLV AAC sample decoded to empty audio".into(),
+                                    );
+                                }
+                                audio_frames = audio_frames
+                                    .checked_add((scratch.len() / *ch) as u64)
+                                    .ok_or("FLV audio frame count overflow")?;
+                                last_media_ts_ms = last_media_ts_ms.max(ts_ms);
+                            }
+                            AUDIO_PACKET_SEQUENCE_END | AUDIO_PACKET_MULTICHANNEL_CONFIG => {}
+                            other => {
+                                return Err(format!(
+                                    "Invalid Enhanced FLV AAC packet type {other}"
+                                ));
+                            }
                         }
-                        2 => {}
-                        _ => return Err("Invalid Enhanced FLV AAC packet type".into()),
                     }
                 }
                 other => return Err(format!("Unsupported FLV audio codec {other}")),
@@ -3490,8 +3498,32 @@ mod tests {
         assert_eq!(fs::read_to_string(&moves_path).unwrap(), "[]");
     }
 
+    // Decoder leases belong to the whole process. Other tests can be decoding
+    // while we change the ceiling or check that the last lease was released.
+    fn with_private_budget(check: fn()) {
+        let thread = std::thread::current();
+        let name = thread.name().expect("recovery test name");
+        if std::env::args_os().skip(1).eq(["--exact", name]) {
+            return check();
+        }
+        let result = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", name])
+            .output()
+            .expect("run recovery test in its own process");
+        let stdout = String::from_utf8_lossy(&result.stdout);
+        assert!(
+            result.status.success() && stdout.contains("1 passed"),
+            "{name}: {stdout}\n{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+    }
+
     #[test]
     fn audio_only_mkv_recovery_streams_under_tight_budget_honors_yolo_and_cancellation() {
+        with_private_budget(check_audio_only_mkv_recovery);
+    }
+
+    fn check_audio_only_mkv_recovery() {
         use disc_library::audio_track_splitter::mkv_audio;
         use disc_library::media_pipeline::aac_lc;
         use disc_library::media_pipeline::mkv::{MkvTrackKind, MkvTrackSpec, MkvWriter};
@@ -3728,6 +3760,10 @@ mod tests {
 
     #[test]
     fn flv_recovery_refuses_undecodable_media_retains_journal_and_verifies_real_playable_flv() {
+        with_private_budget(check_flv_recovery);
+    }
+
+    fn check_flv_recovery() {
         use crate::container_recording::{ContainerEncodeOptions, RecordingContainer};
         use disc_library::media_pipeline::compute::ComputeTopology;
         use disc_library::media_pipeline::h264::RealH264Encoder;

@@ -931,6 +931,7 @@ fn pcm_codec_name(depth: PcmDepth) -> &'static str {
     match depth {
         PcmDepth::Bits16 => "sowt",
         PcmDepth::Bits24 => "in24",
+        PcmDepth::Bits32 => "in32",
         PcmDepth::Float32 => "fl32",
         PcmDepth::Float64 => "fl64",
     }

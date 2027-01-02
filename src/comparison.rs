@@ -1299,6 +1299,110 @@ fn choose_stream_batch_size(
     Ok(fit.min(max_batch).max(1))
 }
 
+/// Measure the perceptual quality of a saved `second` against its `source` at
+/// up to `samples` evenly spread frames, running the existing decoders. This
+/// powers the post-save verification quality check: neither file is written,
+/// moved or deleted, and a codec the decoders cannot handle is reported rather
+/// than guessed.
+///
+/// `workers` is the runtime worker count: `0` selects the automatic multicore
+/// default for the active resource policy, and an explicit count is honoured
+/// (capped at the detected CPU count unless the policy is uncapped). Frame
+/// decoding reads the shared picture spool sequentially, then the pixel
+/// metrics of every sampled pair are computed across the worker pool, so the
+/// result is deterministic in input order. The returned JSON carries the
+/// per-sample and aggregate PSNR / SSIM / MSE together with the execution
+/// receipt, and reports when the two pictures could not be aligned.
+pub(crate) fn quality_report(
+    source: &Path,
+    second: &Path,
+    samples: usize,
+    workers: usize,
+) -> R<Value> {
+    let topology = active_topology();
+    let budget = BudgetGuard::from_topology(&topology);
+    let input = json!({
+        "source": source,
+        "second": second,
+        "alignment": "time",
+    });
+    let sources = Sources::open(&input, &budget)?;
+    let total = sources.count.max(1);
+    let samples = if samples == 0 { 1 } else { samples.min(total) };
+    let mut indices: Vec<usize> = (0..samples)
+        .map(|k| {
+            if samples == 1 {
+                total / 2
+            } else {
+                ((k as u128 * (total - 1) as u128) / (samples - 1) as u128) as usize
+            }
+        })
+        .collect();
+    indices.sort_unstable();
+    indices.dedup();
+    // Decode each sampled pair sequentially (the picture spool is a single
+    // shared file handle), then measure the pairs across the worker pool.
+    let mut pairs: Vec<(Frame, Frame)> = Vec::with_capacity(indices.len());
+    let mut pair_frames: Vec<usize> = Vec::with_capacity(indices.len());
+    for &index in &indices {
+        let extracted = sources.pair(index, &budget, false, |first, aligned, pair_index, _| {
+            Ok((first.to_owned(), aligned.to_owned(), pair_index))
+        })?;
+        pair_frames.push(extracted.2);
+        pairs.push((extracted.0, extracted.1));
+    }
+    let parallel_rows = topology.resolve_workers(workers, pairs.len()) <= 1;
+    let measurement_budget = budget;
+    let (metrics, receipt) = crate::media_pipeline::compute::parallel_map_scheduled(
+        &topology,
+        "post_save_quality",
+        workers,
+        &pairs,
+        |(first, second)| {
+            compare_frames_with_delta(first, second, &measurement_budget, parallel_rows, None)
+        },
+    );
+    let mut aggregate = Aggregate::default();
+    let mut per_sample = Vec::with_capacity(metrics.len());
+    for (index, result) in pair_frames.iter().zip(metrics.iter()) {
+        match result {
+            Ok(frame_metrics) => {
+                aggregate.add(frame_metrics);
+                per_sample.push(json!({
+                    "frame": index,
+                    "psnr_db": frame_metrics.psnr_db,
+                    "ssim": frame_metrics.ssim,
+                    "mse": frame_metrics.mse,
+                    "rmse": frame_metrics.rmse,
+                    "max_delta": frame_metrics.max_delta,
+                    "identical": frame_metrics.identical,
+                }));
+            }
+            Err(error) => per_sample.push(json!({
+                "frame": index,
+                "error": error,
+            })),
+        }
+    }
+    let dimensions_matched = !sources.dimension_mismatch;
+    let resampled = if sources.dimension_mismatch {
+        Some("second")
+    } else {
+        None
+    };
+    let mut report = aggregate.json_with_context(
+        "post_save_verification",
+        dimensions_matched,
+        resampled,
+    );
+    report["samples_detail"] = Value::Array(per_sample);
+    report["requested_workers"] = json!(workers);
+    report["threads"] = json!(receipt.threads);
+    report["engine"] = json!(receipt.engine);
+    report["timing_aligned"] = json!(sources.timed);
+    Ok(report)
+}
+
 // ---------------------------------------------------------------------------
 // The operation
 // ---------------------------------------------------------------------------
