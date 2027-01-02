@@ -10984,7 +10984,7 @@ fn operation_tool_four_xa_audio_import(entry: &mut V) {
         "action": {"type":"string","enum":["render","analyze"]},
         "source": {"type":"string","minLength":1},
         "output": {"type":"string","minLength":1},
-        "track": {"type":"integer","minimum":0,"description":"Zero-based audio stream, omitted for every stream"},
+        "track": {"type":"integer","minimum":0,"description":"Published soundtrack number (0 by default), omitted for every stream"},
         "workers": {"type":"integer","minimum":0},
         "resource_mode": {"type":"string","enum":["auto","standard","performance","yolo"]},
         "overwrite": {"type":"boolean"}

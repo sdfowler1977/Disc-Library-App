@@ -395,11 +395,11 @@ fn four_xa_soundtracks(bytes: &[u8]) -> Result<Vec<Soundtrack>, String> {
     let container = disc_library::four_xa::parse(bytes)?;
     let mut audio = Vec::new();
     for track in container.populated() {
-        let decoded = disc_library::four_xa::decode(bytes, &container, track.index, 0, None)?;
+        let decoded = disc_library::four_xa::decode(bytes, &container, track.id, 0, None)?;
         let mut soundtrack =
             Soundtrack::new(decoded.sample_rate, decoded.channels, decoded.samples);
         soundtrack.source_pcm_bits = Some(decoded.bit_depth);
-        soundtrack.name = format!("4X audio stream {}", track.index + 1);
+        soundtrack.name = format!("4X audio stream {}", u64::from(track.id) + 1);
         audio.push(soundtrack);
     }
     if audio.is_empty() {

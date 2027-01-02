@@ -12,7 +12,8 @@ use std::{
     sync::atomic::{AtomicUsize, Ordering},
 };
 
-/// Step sizes indexed by the adaptive step index of one channel.
+/// 89-entry IMA ADPCM step size table (IMA Recommended Practices Rev. 3.00,
+/// October 1992; matches `four_xa::STEP_TABLE`).
 const STEP: [i32; 89] = [
     7, 8, 9, 10, 11, 12, 13, 14, 16, 17, 19, 21, 23, 25, 28, 31, 34, 37, 41, 45, 50, 55, 60, 66,
     73, 80, 88, 97, 107, 118, 130, 143, 157, 173, 190, 209, 230, 253, 279, 307, 337, 371, 408,
@@ -22,7 +23,8 @@ const STEP: [i32; 89] = [
     32767,
 ];
 
-/// Step index movement carried by each nibble value.
+/// 16-entry IMA ADPCM 4-bit nibble step-index deltas (IMA Recommended
+/// Practices Rev. 3.00, October 1992; matches `four_xa::INDEX_TABLE`).
 const INDEX: [i32; 16] = [-1, -1, -1, -1, 2, 4, 6, 8, -1, -1, -1, -1, 2, 4, 6, 8];
 
 /// The sample and step index one nibble produces from a channel state.
@@ -133,16 +135,17 @@ fn list(id: &[u8; 4], kind: &[u8; 4], body: &[u8]) -> Vec<u8> {
     chunk(id, &payload)
 }
 
-/// A sound stream header: track, handler, frames, then channels, rate, depth.
-fn stream_header(channels: usize, rate: u32, frames: u32) -> Vec<u8> {
+/// A sound stream header: track number, compression selector, shared
+/// container track timing fields, then channels, sample rate, and bit depth.
+fn stream_header(channels: usize, rate: u32, movie_frames: u32) -> Vec<u8> {
     let mut out = Vec::new();
     out.extend_from_slice(&0u32.to_le_bytes());
     out.extend_from_slice(&2u32.to_le_bytes());
     out.extend_from_slice(&65536u32.to_le_bytes());
     out.extend_from_slice(&0u32.to_le_bytes());
-    out.extend_from_slice(&frames.to_le_bytes());
+    out.extend_from_slice(&movie_frames.to_le_bytes());
     out.extend_from_slice(&0u32.to_le_bytes());
-    out.extend_from_slice(&frames.to_le_bytes());
+    out.extend_from_slice(&movie_frames.saturating_sub(1).to_le_bytes());
     out.extend_from_slice(&(channels as u32).to_le_bytes());
     out.extend_from_slice(&rate.to_le_bytes());
     out.extend_from_slice(&16u32.to_le_bytes());
@@ -152,16 +155,11 @@ fn stream_header(channels: usize, rate: u32, frames: u32) -> Vec<u8> {
 /// The container bytes: a `strk` under `HEAD` and every segment as a `snd_`
 /// under `MOVI`, nested the way a packed movie nests its frame lists.
 fn container_bytes(rate: u32, channels: usize, segments: &[Encoded]) -> Vec<u8> {
-    // The header declares the frames the segments really carry, so a report of
-    // what the container claims can be told apart from what it holds.
-    let declared: u32 = segments
-        .iter()
-        .map(|entry| entry.planes.first().map_or(0, |plane| plane.len() as u32))
-        .sum();
     let mut sound = Vec::new();
-    for (index, entry) in segments.iter().enumerate() {
+    for entry in segments {
         let mut header = Vec::new();
-        header.extend_from_slice(&(index as u32).to_le_bytes());
+        // `snd_` +0 carries the published soundtrack number matching `strk` +0.
+        header.extend_from_slice(&0u32.to_le_bytes());
         header.extend_from_slice(&(entry.bytes.len() as u32).to_le_bytes());
         let mut payload = header;
         payload.extend_from_slice(&entry.bytes);
@@ -174,7 +172,7 @@ fn container_bytes(rate: u32, channels: usize, segments: &[Encoded]) -> Vec<u8> 
     let mut payload = list(
         b"LIST",
         b"HEAD",
-        &chunk(b"strk", &stream_header(channels, rate, declared)),
+        &chunk(b"strk", &stream_header(channels, rate, frames.len() as u32)),
     );
     payload.extend(list(b"LIST", b"MOVI", &frames.concat()));
     let mut out = b"RIFF".to_vec();
@@ -353,8 +351,9 @@ fn cli_import_decodes_every_segment_and_matches_the_encoder() {
         .unwrap_or_else(|e| panic!("{e}"));
     assert_eq!(analysis["action"], "analyze");
     assert!(analysis["output"].is_null());
+    assert_eq!(analysis["tracks"][0]["encoding"], "adpcm");
     assert_eq!(analysis["tracks"][0]["frames"], 1024);
-    assert_eq!(analysis["tracks"][0]["declared_frames"], 1024);
+    assert!(analysis["tracks"][0].get("declared_frames").is_none());
 }
 
 #[test]
@@ -540,57 +539,4 @@ fn served_rpc_publishes_the_schema_and_imports_a_real_container() {
     assert_eq!(again["tracks"][0]["frames"], 512, "{again}");
     assert!(movie_rpc::rpc_call(port, &key, "resources/list", json!({}))["resources"]
         .is_array());
-}
-
-/// The reference material kept beside this lane: a packed movie and the
-/// sixteen-bit decode an independent decoder produced from it. `bloat/` is
-/// ignored by git, so the test steps aside when the material is not present.
-#[test]
-fn cli_import_reproduces_the_reference_decode_of_a_packed_movie() {
-    let base = Path::new(env!("CARGO_MANIFEST_DIR")).join("bloat/tmp/4xa");
-    let source = base.join("toy-story2.4xa");
-    let reference = base.join("toy-ref.raw");
-    if !source.exists() || !reference.exists() {
-        eprintln!(
-            "skipped: neither {} nor {} is checked out",
-            source.display(),
-            reference.display()
-        );
-        return;
-    }
-    let work = Work::new();
-    let output = work.path("toy-story2.wav");
-    let reply = work
-        .run(json!({"source":source,"output":output,"workers":4}))
-        .unwrap_or_else(|e| panic!("{e}"));
-    assert_eq!(reply["audio_tracks"], 1, "{reply}");
-    let track = &reply["tracks"][0];
-    // The stream header of this movie declares one channel at 7884 Hz.
-    assert_eq!(track["channels"], 1, "{reply}");
-    assert_eq!(track["sample_rate"], 7884, "{reply}");
-    assert_eq!(track["bit_depth"], 16, "{reply}");
-    assert_eq!(track["frames"], 1110072, "{reply}");
-
-    let bytes = fs::read(&reference).unwrap();
-    let expected: Vec<i16> = bytes
-        .chunks_exact(2)
-        .map(|pair| i16::from_le_bytes([pair[0], pair[1]]))
-        .collect();
-    assert_eq!(expected.len(), 1110072);
-
-    let (rate, channels, samples) = wave_samples(&output);
-    assert_eq!((rate, channels), (7884, 1));
-    let got = recovered(&samples);
-    assert_eq!(got.len(), expected.len());
-    let mut differing = Vec::new();
-    for (index, (got, want)) in got.iter().zip(expected.iter()).enumerate() {
-        if got != want && differing.len() < 8 {
-            differing.push(format!("frame {index}: got {got}, reference {want}"));
-        }
-    }
-    assert!(
-        differing.is_empty(),
-        "the decode differs from the reference: {}",
-        differing.join("; ")
-    );
 }

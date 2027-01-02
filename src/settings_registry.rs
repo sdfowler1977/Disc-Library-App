@@ -7702,7 +7702,7 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
     ),
     (
         "four_xa_audio_import",
-        "Import the audio of a 4X movie container. Analyze or render a source to output. The importer walks the RIFF 4XMV chunk tree and decodes its four-bit adaptive differential pulse-code modulation segments. Track is zero-based; omit it for every audio stream. Output extension selects the format. Workers 0 uses all available cores.",
+        "Import the audio of a 4X movie container. Analyze or render a source to output. The importer walks the RIFF 4XMV chunk tree and decodes uncompressed PCM (8, 16, or 24-bit) and four-bit IMA ADPCM segments. Track selects a soundtrack by its declared track number (0 by default); omit it for every audio stream. Output extension selects the format. Workers 0 uses all available cores.",
         r#"{"workers":0,"resource_mode":"auto"}"#,
     ),
     (

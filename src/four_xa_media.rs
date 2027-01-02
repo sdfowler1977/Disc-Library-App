@@ -19,6 +19,19 @@ fn check(stop: &AtomicBool) -> R<()> {
     }
 }
 
+fn count_u32(input: &Value, key: &str) -> R<Option<u32>> {
+    input
+        .get(key)
+        .filter(|value| !value.is_null())
+        .map(|value| {
+            value
+                .as_u64()
+                .and_then(|n| u32::try_from(n).ok())
+                .ok_or_else(|| format!("{key} must be an unsigned 32-bit whole number"))
+        })
+        .transpose()
+}
+
 fn count(input: &Value, key: &str) -> R<Option<usize>> {
     input
         .get(key)
@@ -141,7 +154,7 @@ pub(crate) fn operation(input: &Value, cancel: Option<&AtomicBool>) -> R<Value> 
         _ => return Err("Unknown 4X movie audio import action".into()),
     };
     let overwrite = input["overwrite"].as_bool().unwrap_or(false);
-    let selected = count(input, "track")?;
+    let selected = count_u32(input, "track")?;
     let requested = count(input, "workers")?.unwrap_or(0);
     let workers = if requested == 0 {
         memory_budget::host_cpu_cores()
@@ -159,44 +172,44 @@ pub(crate) fn operation(input: &Value, cancel: Option<&AtomicBool>) -> R<Value> 
     }
     let bytes = crate::conversion_resources::read(source)?;
     let container = four_xa::parse(&bytes)?;
-    let selection: Vec<usize> = match selected {
-        Some(index) => {
-            if container.tracks.get(index).is_none() {
+    let selection: Vec<u32> = match selected {
+        Some(track_id) => {
+            if container.track(track_id).is_none() {
                 return Err(format!(
-                    "No audio stream {index} in this container; {} declared",
+                    "No audio stream {track_id} in this container; {} declared",
                     container.tracks.len()
                 ));
             }
-            vec![index]
+            vec![track_id]
         }
-        None => container
-            .populated()
-            .map(|track| track.index)
-            .collect(),
+        None => container.populated().map(|track| track.id).collect(),
     };
     if selection.is_empty() {
         return Err("4X movie container carries no audio segments".into());
     }
     let mut audio = Vec::with_capacity(selection.len());
     let mut reports = Vec::with_capacity(selection.len());
-    for index in selection {
-        let decoded = four_xa::decode(&bytes, &container, index, workers, Some(stop))?;
+    for track_id in selection {
+        let track = container
+            .track(track_id)
+            .ok_or_else(|| format!("No audio stream {track_id} in this container"))?;
+        let decoded = four_xa::decode(&bytes, &container, track_id, workers, Some(stop))?;
         let mut soundtrack = Soundtrack::new(decoded.sample_rate, decoded.channels, decoded.samples);
         soundtrack.source_pcm_bits = Some(decoded.bit_depth);
-        soundtrack.name = format!("4X audio stream {}", index + 1);
+        soundtrack.name = format!("4X audio stream {}", u64::from(track_id) + 1);
         let seconds = if decoded.sample_rate == 0 {
             0.0
         } else {
             decoded.frames as f64 / f64::from(decoded.sample_rate)
         };
         reports.push(json!({
-            "track": index,
+            "track": track.id,
+            "encoding": track.encoding.as_str(),
             "channels": decoded.channels,
             "sample_rate": decoded.sample_rate,
             "bit_depth": decoded.bit_depth,
             "frames": decoded.frames,
-            "segments": container.tracks[index].segments.len(),
-            "declared_frames": container.tracks[index].declared_frames,
+            "segments": track.segments.len(),
             "seconds": (seconds * 1000.0).round() / 1000.0,
             "participants": decoded.participants,
             "requested_workers": requested,
