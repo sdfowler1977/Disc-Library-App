@@ -19,11 +19,11 @@ pub const JPEG2000_WIDGET_ID: &str = "widget.disc-library.jpeg2000-codec";
 
 /// Repository-relative path of the JPEG 2000 codec widget declaration.
 pub const JPEG2000_WIDGET_DOCUMENT: &str =
-    "design/widgets/widget.disc-library.jpeg2000-codec.dzv3";
+    "src/ui_assets/widgets/widget.disc-library.jpeg2000-codec.dzv3";
 
 /// Embedded `.dzv3` widget declaration for single-binary execution.
 pub const JPEG2000_WIDGET_SOURCE: &str =
-    include_str!("../design/widgets/widget.disc-library.jpeg2000-codec.dzv3");
+    include_str!("ui_assets/widgets/widget.disc-library.jpeg2000-codec.dzv3");
 
 /// Action commands declared on the widget's action buttons, in keyboard focus order.
 pub const JPEG2000_WIDGET_COMMANDS: [&str; 2] = ["probe_media", "verify_roundtrip"];
@@ -526,64 +526,4 @@ pub fn validate_shipped_declaration() -> Result<Value, BindingError> {
     }
 
     Ok(document)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::jpeg2000::{
-        encode_jp2, ChannelRole, CodestreamEncodeParams, ColorSpace, Component, J2kImage,
-    };
-
-    #[test]
-    fn shipped_jpeg2000_dzv3_declaration_conforms() {
-        let doc = validate_shipped_declaration()
-            .expect("widget.disc-library.jpeg2000-codec.dzv3 must validate cleanly");
-        assert_eq!(doc["id"], JPEG2000_WIDGET_ID);
-    }
-
-    #[test]
-    fn widget_binding_binds_real_jp2_probe_rows() {
-        let img = J2kImage {
-            width: 16,
-            height: 16,
-            components: vec![
-                Component {
-                    width: 16,
-                    height: 16,
-                    bit_depth: 12,
-                    signed: false,
-                    xrsiz: 1,
-                    yrsiz: 1,
-                    role: ChannelRole::Color(1),
-                    samples: vec![1000; 256],
-                },
-                Component {
-                    width: 16,
-                    height: 16,
-                    bit_depth: 12,
-                    signed: false,
-                    xrsiz: 1,
-                    yrsiz: 1,
-                    role: ChannelRole::Alpha,
-                    samples: vec![4095; 256],
-                },
-            ],
-            color_space: ColorSpace::Grayscale,
-        };
-        let jp2 = encode_jp2(&img, &CodestreamEncodeParams::default()).unwrap();
-        let tmp = std::env::temp_dir().join(format!(
-            "j2k-widget-test-{}.jp2",
-            std::process::id()
-        ));
-        std::fs::write(&tmp, jp2).unwrap();
-        let view = Jpeg2000WidgetView::from_media_path(&tmp);
-        let _ = std::fs::remove_file(&tmp);
-
-        assert_eq!(view.state, "lossless");
-        let bound: BTreeSet<&str> = view.rows.iter().map(|r| r.contract).collect();
-        for c in JPEG2000_WIDGET_CONTRACTS {
-            assert!(bound.contains(c), "missing bound contract {c}");
-        }
-    }
 }

@@ -80,6 +80,7 @@ pub mod audio_waveform_editor;
 pub mod spectral_editor_defaults;
 pub mod tape_audio;
 pub mod audio_track_splitter;
+pub mod audio_stem_separation;
 pub mod audio_ducking;
     pub mod audio_stereo_widening;
     pub mod audio_tremolo;
@@ -239,26 +240,10 @@ pub mod media_pipeline {
     pub mod vp9;
 
     #[allow(unused_imports)]
-    pub use source::{probe, SourceKind};
+    pub use source::{probe, target_size_with_par, SourceKind};
     pub use topology::{active_memory_policy, active_topology};
     pub use types::{MarkerSpan, MediaTags};
 
-    /// A scratch directory for a test, emptied before the test uses it.
-    ///
-    /// The name carries a stamp, so two test runs on the same machine never
-    /// share a directory and one run cannot pull the ground from under
-    /// another.
-    #[cfg(test)]
-    pub(crate) fn scratch_dir(prefix: &str, tag: &str) -> std::path::PathBuf {
-        let stamp = std::time::SystemTime::now()
-            .duration_since(std::time::SystemTime::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0);
-        let dir = std::env::temp_dir().join(format!("{prefix}-{stamp}-{tag}"));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).expect("scratch");
-        dir
-    }
 }
 pub mod render_queue;
 pub mod watch_folder_convert;
