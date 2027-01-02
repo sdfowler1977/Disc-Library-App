@@ -422,7 +422,14 @@ pub fn apply_studio(
         engine.studio.keyframe_interval_frames = sec.saturating_mul(engine.studio.fps);
     }
     if let Some(SettingValue::Int(v)) = is_explicit("output.bframes") {
-        let bf = pixels_or_rate("output.bframes", v)?;
+        // Bounded by the unsigned 8-bit encoder field (`u8::MIN..=u8::MAX`, 0..=255)
+        // in `ContainerEncodeOptions::bframes` and `H264Config::b_frames`.
+        let bf = u8::try_from(v).map(u32::from).map_err(|_| {
+            format!(
+                "output.bframes value {v} is outside the 0..={} u8 encoder field range",
+                u8::MAX
+            )
+        })?;
         engine.basic.bframes = bf;
         engine.studio.bframes = bf;
     }
