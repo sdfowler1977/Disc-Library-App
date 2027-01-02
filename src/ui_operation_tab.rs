@@ -15801,7 +15801,7 @@ fn format_copy_repair_lines(resp: &OperationValue) -> Vec<String> {
     push_wrapped(
         &mut lines,
         format!(
-            "Settings: sector {block_size} B  ·  min match {min_match}%  ·  {workers} worker(s)  ·  mode {resource_mode}"
+            "Settings: comparison block {block_size} B  ·  min match {min_match}%  ·  {workers} worker(s)  ·  mode {resource_mode}"
         ),
     );
     if let Some(note) = resp["note"].as_str().filter(|s| !s.is_empty()) {

@@ -7094,6 +7094,12 @@ pub fn validate_descriptor_value(
             return Err("Choose an even movie dimension of at least 16 or zero for Auto".into());
         }
     }
+    if descriptor.key == "enc.target_height" {
+        let height = value.as_int().unwrap_or(-1);
+        if height != 0 && !(16..=4320).contains(&height) {
+            return Err("enc.target_height must be 0 or an even height between 16 and 4320".into());
+        }
+    }
     if descriptor.key == "restore_presets.target_height" {
         let height = value.as_int().unwrap_or(-1);
         if height != 0 && !(16..=4320).contains(&height) {
@@ -10316,7 +10322,7 @@ static STUDIO_SPECS_8: &[DescriptorSpec] = &[
         DefaultSpec::Bool(false), Rule::Boolean, BOTH_MODES, 2,
     ),
     DescriptorSpec::new(
-        "copy_repair.block_size", "Comparison block size in bytes (minimum 1 byte, smallest positive partition size; default 2048 per ECMA-119 / ISO/IEC 9660:2023, ECMA-267 DVD-ROM, OSTA UDF 2.60; no upper cap)", ValueType::Int, Unit::Bytes,
+        "copy_repair.block_size", "Comparison block size in bytes (minimum 1 byte, smallest positive partition size; default 2048 per ECMA-119 5th ed. / ISO/IEC 9660:2023 §7.1.2 optical disc logical sector size; no upper cap)", ValueType::Int, Unit::Bytes,
         DefaultSpec::Int(2048), Rule::MinInt { min: 1 }, BOTH_MODES, 2,
     ),
     DescriptorSpec::new(
