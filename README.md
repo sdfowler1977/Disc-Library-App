@@ -101,6 +101,9 @@ disc-library --delivery-presets '{"action":"list"}'
 disc-library --delivery-presets '{"action":"plan","preset":"vod-upload-1080p","duration_seconds":60}'
 disc-library --delivery-presets '{"action":"export","output":"presets.json"}'
 
+# Measure and write ReplayGain tags without re-encoding the audio
+disc-library --replay-gain-tagging '{"action":"analyze","source":"track.wav"}'
+
 # Query multiple metadata sources concurrently for actor/director credits
 disc-library --actor-director-tag-search '{"action":"online_search","director":"Denis Villeneuve","metadata_sources":["catalog_a","catalog_b"],"source_workers":4}'
 
@@ -162,6 +165,14 @@ Supported actions are `list`, `catalog`, `plan`, `add`, `replace`, `remove`, `im
 In **Operations → Actor & director tag search**, choose **Online search** or enable `online` on **Search** to query multiple configured metadata sources in parallel. Pass `metadata_sources` as a JSON array or a comma-, semicolon-, pipe-, or newline-separated list of source names or explicit URLs. Set `source_workers` to `0` for automatic multicore worker selection, or pass any positive count to run that many worker threads across the requested sources (`--settings-set library.credits.source_workers=4`).
 
 The served `actor_director_tag_search` RPC/MCP operation accepts the same `metadata_sources` and `source_workers` fields and supports cancellation while streaming responses. Worker count resolution follows explicit `source_workers`, then explicit `workers`, then `library.credits.source_workers`, then automatic multicore sizing. Results are assembled in deterministic source and record order, per-source failures are isolated in `source_errors` with `online_status` set to `"partial"` when any source succeeds, and in-flight metadata memory is accounted against the shared resident memory budget. Local library files remain untouched unless credits are explicitly applied.
+
+### ReplayGain Tagging
+
+Open **Operations → ReplayGain tagging** or run `--replay-gain-tagging` on the command line (and `replay_gain_tagging` over JSON-RPC/MCP) to measure and write ReplayGain tags without re-encoding the audio. Actions are `analyze`, `write`, `read`, `remove`, and `playback`. The measurement applies ITU-R BS.1770 K-weighting and speaker weights over gated 400 ms blocks, and writes `REPLAYGAIN_TRACK_GAIN`, `REPLAYGAIN_TRACK_PEAK`, `REPLAYGAIN_ALBUM_GAIN`, and `REPLAYGAIN_ALBUM_PEAK` losslessly into the container's own metadata (Vorbis comments for FLAC and Ogg, ID3 or APEv2 for MPEG audio, WAVE, and AIFF, freeform items for MP4 and M4A).
+
+Request fields: `action`, `source` or `sources`, `output`, `output_directory`, `in_place`, `overwrite`, `target_lufs` (default −18 LUFS), `peak_mode` (`sample` or `true_peak`), `undocumented_channels` (`equal` or `require_layout`), `playback_mode` (`track`, `album`, or `off`), `preamp_db`, `prevent_clipping`, `hardware`, `workers` (default `0` for automatic multicore sizing), and `resource_mode`. Saved defaults live under `replay_gain_tagging.*` settings; explicit request values take precedence.
+
+**Undocumented channel layouts.** A channel mask declared in the file header always decides the weights. When a track declares nothing usable past the published 1–8 channel orders, no surround is documented and no LFE is named, so ReplayGain 2.0 and ITU-R BS.1770-4 Annex 1 leave every channel at weight 1.0 and drop none: each channel counts once, and nine such channels measure 10 log10(9) ≈ 9.54 LU above the same tone on one channel because the standard sums channel powers rather than averaging them. Every such track reports `channel_weighting` beside its measurement, naming the mode, the channel count, the weight each unnamed channel received, the dropped-channel count, and the reference behind those weights. No gain is ever fabricated: a file whose layout the header never names is measured with all of its channels, or refused with a scoped error that names the channel count under `undocumented_channels: "require_layout"`. Declared layouts are unaffected either way.
 
 ### Audio Stem Separation and Voice Isolation
 
