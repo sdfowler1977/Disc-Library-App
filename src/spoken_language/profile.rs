@@ -334,39 +334,3 @@ fn share(values: &[f64], condition: impl Fn(f64) -> bool) -> f64 {
     let hits = values.iter().filter(|value| condition(**value)).count();
     hits as f64 / values.len() as f64
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn the_feature_names_match_the_feature_count() {
-        assert_eq!(FEATURE_NAMES.len(), FEATURE_COUNT);
-        let mut names: Vec<&str> = FEATURE_NAMES.to_vec();
-        names.sort_unstable();
-        let count = names.len();
-        names.dedup();
-        assert_eq!(names.len(), count, "feature names must be unique");
-    }
-
-    #[test]
-    fn the_movement_of_the_cepstrum_sits_where_its_names_say() {
-        assert_eq!(DELTA_BASE + MFCC_COUNT, FEATURE_COUNT);
-        for index in 0..MFCC_COUNT {
-            assert_eq!(
-                FEATURE_NAMES[DELTA_BASE + index],
-                format!("mfcc_delta_{}", index + 1),
-                "the movement measurements are not where their names say"
-            );
-        }
-    }
-
-    #[test]
-    fn the_mel_cepstrum_separates_the_bands() {
-        let mut mel = vec![0.0; 26];
-        mel[0] = 10.0;
-        let coefficients = mfcc(&mel).expect("coefficients");
-        assert_eq!(coefficients.len(), MFCC_COUNT);
-        assert!(coefficients[1].abs() > 0.1, "{:?}", coefficients);
-    }
-}

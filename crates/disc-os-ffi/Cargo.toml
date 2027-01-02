@@ -2,3 +2,6 @@
 name = "disc-os-ffi"
 edition = "2021"
 license-file = "../../LICENSE"
+autotests = false
+autoexamples = false
+autobenches = false

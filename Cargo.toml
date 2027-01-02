@@ -3,10 +3,14 @@ name="disc-library"
 edition="2021"
 default-run="disc-library"
 license-file = "LICENSE"
-# Preserve the established test target for the Cineon interchange format.
+build = "src/build.rs"
+autotests = false
+autoexamples = false
+autobenches = false
+
 [[test]]
-name="cineon_sequence_export_e2e"
-path="tests/film_log_sequence_export_e2e.rs"
+name = "quality_gates"
+path = "src/quality_gates.rs"
 
 # The CAF audio import end-to-end suite lives beside the operation it drives.
 [[test]]

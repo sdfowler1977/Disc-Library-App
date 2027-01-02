@@ -702,7 +702,7 @@ fn served_rpc_imports_and_publishes_the_tool_schema() {
         assert!(props[field].is_object(), "{field} is missing from the schema");
     }
     let widget: Value = serde_json::from_str(include_str!(
-        "../design/widgets/widget.disc-library.operations.dzv3"
+        "ui_assets/widgets/widget.disc-library.operations.dzv3"
     ))
     .unwrap();
     let fields = widget["controls"][OP]["fields"].as_array().unwrap();

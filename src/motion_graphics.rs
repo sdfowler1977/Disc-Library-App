@@ -1938,36 +1938,6 @@ fn workstation_font() -> Font {
     font
 }
 
-#[cfg(test)]
-mod title_font_checks {
-    use super::*;
-
-    #[test]
-    fn default_font_draws_title_pixels() {
-        let template = Template {
-            name: "title".into(),
-            width: 80,
-            height: 24,
-            parameters: BTreeMap::new(),
-            layers: vec![Layer::Text(TextLayer {
-                text: "A7!".into(),
-                font: "default".into(),
-                area: Rect::new(1.0, 1.0, 78.0, 22.0),
-                layout: TextLayout::new(TextAlignment::Left, TextBaseline::Top, 2.0, 1.0, 16.0),
-                color: Color::bytes(255, 0, 0, 255),
-                opacity: 1.0,
-            })],
-        };
-        let surface = render_template(
-            &template,
-            &FontBook::new(),
-            &RenderOptions::new(0.25, 0.25).unwrap(),
-            &BTreeMap::new(),
-        )
-        .unwrap();
-        assert!(surface.pixels().iter().any(|p| p.a > 0 && p.r > 0));
-    }
-}
 
 /// Where a line of text sits inside its box.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

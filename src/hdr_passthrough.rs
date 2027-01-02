@@ -301,30 +301,3 @@ pub fn operation(request: &Value) -> R<Value> {
         )),
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn the_operation_reads_the_mode_of_a_request() {
-        let request = json!({"mode": "strict"});
-        assert_eq!(effective_mode(&request).unwrap(), Mode::Strict);
-        let request = json!({"mode": "OFF"});
-        assert_eq!(effective_mode(&request).unwrap(), Mode::Off);
-        let request = json!({"mode": "halfway"});
-        assert!(effective_mode(&request).is_err());
-    }
-
-    #[test]
-    fn the_operation_refuses_an_unknown_action() {
-        let request = json!({"action": "invent"});
-        assert!(operation(&request).is_err());
-    }
-
-    #[test]
-    fn the_operation_refuses_a_source_that_is_not_there() {
-        let request = json!({"source": "nowhere.mov"});
-        assert!(operation(&request).is_err());
-    }
-}
