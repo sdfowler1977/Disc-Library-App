@@ -1,12 +1,13 @@
-//! In-house streaming import and decoding of SOL (.sol) audio.
+//! In-house streaming import and decoding of SOL (`.sol`, `.aud`, `.sfx`) audio.
 //!
 //! This operation wraps the library [`disc_library::sol_audio`] module: the
-//! `analyze` action parses and reports a source header, while `import`
-//! decodes the payload and publishes a .wav, .flac or .m4a copy through a
-//! hidden staging file. Neither the source nor an existing output is
-//! overwritten unless the caller asks for the replacement. The
-//! `low_pass_filter` setting applies the format reference's low-pass filter
-//! to the decoded samples; it is off unless the caller asks for it.
+//! `analyze` action parses and reports a source header (and every sequential
+//! record in `.aud`/`.sfx` resource collections), while `import` decodes the
+//! selected record and publishes a .wav, .flac or .m4a copy through a hidden
+//! staging file. Neither the source nor an existing output is overwritten
+//! unless the caller asks for the replacement. The `low_pass_filter` setting
+//! applies the format reference's low-pass filter to the decoded samples; it
+//! is off unless the caller asks for it.
 use crate::file_convert::{self, AudioTags};
 use crate::memory_budget::{self, BudgetLease};
 use disc_library::audio_codecs::AudioFormat;
@@ -121,6 +122,7 @@ pub fn schema() -> Value {
         "properties":{
             "action":{"type":"string","enum":["analyze","import"]},
             "source":path,"output":path,
+            "record_index":count,
             "pcm_endianness":{"type":"string","enum":["little_endian","little","le","big_endian","big","be"]},
             "workers":count,
             "bitrate_kbps":{"type":"integer","minimum":0,"maximum":u32::MAX},
@@ -138,6 +140,8 @@ fn parse_controls(x: &Value) -> R<()> {
     if let Some(value) = x["pcm_endianness"].as_str() {
         PcmEndianness::from_option(value)?;
     }
+    usize::try_from(x["record_index"].as_u64().unwrap_or(0))
+        .map_err(|_| "Invalid record_index".to_string())?;
     usize::try_from(x["workers"].as_u64().unwrap_or(0))
         .map_err(|_| "Invalid workers".to_string())?;
     u32::try_from(x["bitrate_kbps"].as_u64().unwrap_or(0))
@@ -181,11 +185,11 @@ fn output_format(output: &Path) -> R<String> {
 }
 
 /// Peak live host-memory bytes held across decode, widening (`Vec<i16>` ->
-/// `Vec<i32>`), and encoding for a SOL import.
+/// `Vec<i32>`), and encoding for importing one SOL record.
 ///
 /// Every component derives from exact buffer sizes and format standards:
-/// - Decode stage: raw file bytes + `Vec<i16>` (and parallel chunk buffers
-///   for multi-worker PCM decode).
+/// - Decode stage: record payload bytes (`header.data_size`) + `Vec<i16>` (and
+///   parallel chunk buffers for multi-task PCM decode).
 /// - Widen stage: co-resident `Vec<i16>` (`2 * S` bytes) + `Vec<i32>`
 ///   (`4 * S` bytes) = `6 * S` bytes (`12 * N` bytes for 8-bit DPCM).
 /// - Encode stage (after dropping `Vec<i16>`):
@@ -199,12 +203,11 @@ fn output_format(output: &Path) -> R<String> {
 ///     per channel) or the requested bitrate.
 fn estimate_import_peak_bytes(
     header: &SolHeader,
-    file_len: u64,
     workers: usize,
     format: &str,
     bitrate_kbps: u32,
 ) -> u64 {
-    let decode_peak = sol_audio::decode_peak_bytes(header, file_len, workers);
+    let decode_peak = sol_audio::decode_record_peak_bytes(header, workers);
     let sample_count = header.decoded_sample_count();
     let i16_bytes = header.decoded_i16_bytes();
     let i32_bytes = sample_count.saturating_mul(std::mem::size_of::<i32>() as u64);
@@ -281,6 +284,8 @@ pub(crate) fn operation(input: &Value, stop: Option<&AtomicBool>) -> R<Value> {
         Some(value) => PcmEndianness::from_option(value)?,
         None => PcmEndianness::default(),
     };
+    let record_index = usize::try_from(input["record_index"].as_u64().unwrap_or(0))
+        .map_err(|_| "Invalid record_index")?;
     let workers =
         usize::try_from(input["workers"].as_u64().unwrap_or(0)).map_err(|_| "Invalid workers")?;
     let workers = if workers == 0 {
@@ -309,11 +314,36 @@ pub(crate) fn operation(input: &Value, stop: Option<&AtomicBool>) -> R<Value> {
         "import" => Some(path(input, "output")?),
         _ => return Err("Unknown SOL import action".into()),
     };
-    let header = sol_audio::probe_file(source, endianness)?;
+    let container = sol_audio::probe_container_file(source, endianness)?;
+    let selected = container.record(record_index)?;
+    let header = selected.header;
+    let records_summary: Vec<Value> = container
+        .records
+        .iter()
+        .map(|rec| {
+            json!({
+                "index": rec.index,
+                "offset": rec.offset,
+                "version": rec.header.version,
+                "header_version": rec.header.header_version.label(),
+                "flags": rec.header.flags,
+                "sample_rate": rec.header.sample_rate,
+                "channels": rec.header.channels,
+                "encoding": rec.header.encoding.label(),
+                "data_start": rec.header.data_start,
+                "data_size": rec.header.data_size,
+                "frames": rec.header.frames(),
+                "duration_ms": rec.header.duration_ms(),
+            })
+        })
+        .collect();
     let mut result = json!({
         "operation": sol_audio::OPERATION,
         "action": action,
         "source": source,
+        "record_count": container.records.len(),
+        "record_index": record_index,
+        "records": records_summary,
         "version": header.version,
         "header_version": header.header_version.label(),
         "flags": header.flags,
@@ -347,13 +377,21 @@ pub(crate) fn operation(input: &Value, stop: Option<&AtomicBool>) -> R<Value> {
         )?;
     }
     validate_destination(source, output, replace)?;
-    let file_len = fs::metadata(source).map_err(io)?.len();
     let yolo = memory_budget::effective_config().mode.is_yolo();
-    let peak_bytes = estimate_import_peak_bytes(&header, file_len, workers, &format, bitrate);
+    let peak_bytes = estimate_import_peak_bytes(&header, workers, &format, bitrate);
     let mut lease = BudgetLease::reserve("sol audio import", peak_bytes, yolo)?;
-    let mut track =
-        sol_audio::decode_file(source, endianness, workers, limits.io_chunk_bytes, cancel)?;
+    let mut track = sol_audio::decode_record_file(
+        source,
+        record_index,
+        endianness,
+        workers,
+        limits.io_chunk_bytes,
+        cancel,
+    )?;
     check(cancel)?;
+    if track.frames() == 0 || track.samples.is_empty() {
+        return Err("SOL record decoded to zero audio frames".into());
+    }
     if low_pass_filter {
         // The reference filter averages each sample with the one two
         // positions later. The samples are interleaved, so two positions
@@ -452,15 +490,13 @@ mod tests {
             data_size: payload,
             encoding: SolEncoding::Dpcm8Old,
         };
-        let wav_peak = estimate_import_peak_bytes(&header, payload + 13, 1, "wav", 0);
+        let wav_peak = estimate_import_peak_bytes(&header, 1, "wav", 0);
         assert!(
             wav_peak >= payload * 12,
             "8-bit DPCM WAV reservation {wav_peak} must cover co-resident i16 + i32 ({} bytes)",
             payload * 12
         );
-        // M4A resampling 22050 Hz -> 48000 Hz + encoded frames needs more
-        // headroom than WAV alone.
-        let m4a_peak = estimate_import_peak_bytes(&header, payload + 13, 1, "m4a", 192);
+        let m4a_peak = estimate_import_peak_bytes(&header, 1, "m4a", 192);
         assert!(
             m4a_peak > wav_peak,
             "M4A reservation {m4a_peak} should exceed WAV reservation {wav_peak}"
@@ -470,21 +506,20 @@ mod tests {
     #[test]
     fn memory_reservation_covers_parallel_pcm_chunks_and_output_buffer() {
         let payload = 200_000u64;
-        let file_len = payload + 13;
         let header = SolHeader {
             version: 0x0D,
             header_version: SolHeaderVersion::Classic,
-            flags: 0x04,
+            flags: 0x0C,
             sample_rate: 22_050,
             channels: 1,
             data_start: 13,
             data_size: payload,
             encoding: SolEncoding::PcmS16Le,
         };
-        let decode_parallel = sol_audio::decode_peak_bytes(&header, file_len, 4);
-        let decode_serial = sol_audio::decode_peak_bytes(&header, file_len, 1);
+        let decode_parallel = sol_audio::decode_record_peak_bytes(&header, 4);
+        let decode_serial = sol_audio::decode_record_peak_bytes(&header, 1);
         assert!(decode_parallel > decode_serial);
-        let peak = estimate_import_peak_bytes(&header, file_len, 4, "wav", 0);
+        let peak = estimate_import_peak_bytes(&header, 4, "wav", 0);
         assert!(peak >= decode_parallel);
         // Co-resident Vec<i16> (payload bytes) + Vec<i32> (2 * payload bytes).
         assert!(peak >= payload * 3);

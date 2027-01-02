@@ -357,6 +357,8 @@ pub fn is_convertible_input(path: &Path) -> bool {
             | "m4a"
             | "ac3"
             | "sol"
+            | "aud"
+            | "sfx"
             | "pvf"
     )
 }
@@ -1726,7 +1728,8 @@ fn extract_audio_track(
     if disc_library::sol_audio::is_sol_head(&head) {
         let bytes = conversion_resources::read(path)?;
         let endianness = disc_library::sol_audio::PcmEndianness::LittleEndian;
-        let header = disc_library::sol_audio::probe(&bytes, bytes.len() as u64, endianness)?;
+        let container = disc_library::sol_audio::probe_container(&bytes, endianness)?;
+        let header = container.records[0].header;
         if let Some(job) = job {
             let decode_peak = disc_library::sol_audio::decode_peak_bytes(
                 &header,
@@ -1741,7 +1744,7 @@ fn extract_audio_track(
             job.ensure(decode_peak.max(widen_peak))?;
         }
         // The conversion path takes the native little-endian byte order; the
-        // import operation exposes the runtime endianness parameter.
+        // import operation exposes the runtime endianness and record_index parameters.
         let track = match job {
             Some(job) => disc_library::sol_audio::decode_bytes_with_schedule(
                 &bytes,
@@ -1755,7 +1758,7 @@ fn extract_audio_track(
         samples.extend(track.samples.iter().map(|&s| i32::from(s)));
         return Ok(ExtractedAudio::Pcm {
             sample_rate: track.sample_rate(),
-            channels: u16::try_from(track.channels()).unwrap_or(1),
+            channels: track.channels(),
             bit_depth: 16,
             samples,
         });

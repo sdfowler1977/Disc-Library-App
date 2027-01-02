@@ -292,7 +292,7 @@ pub(crate) fn detect_with_policy_and_workers(
             workers_used: 1,
             ..PictureAnalysis::default()
         };
-        let used = sound.workers_used.max(1).min(configured_workers);
+        let used = sound.workers_used.max(1);
         (sound, pictures, used)
     } else if configured_workers >= 2 {
         let video_worker_cap = configured_workers.saturating_sub(1).max(1);
@@ -1271,15 +1271,13 @@ fn analyse_sound_sol(
         ..SoundAnalysis::default()
     };
     let endianness = crate::sol_audio::PcmEndianness::LittleEndian;
-    let file_len = std::fs::metadata(path)
-        .map_err(|e| format!("Cannot read {}: {e}", path.display()))?
-        .len();
-    let header = crate::sol_audio::probe_file(path, endianness)?;
+    let container = crate::sol_audio::probe_container_file(path, endianness)?;
+    let header = container.records[0].header;
     let limits = policy.runtime_limits();
     let workers = workers.max(1);
     let ch = usize::from(header.channels).max(1);
     let chunk_samples = (limits.io_chunk_bytes / std::mem::size_of::<f32>() / ch).max(1) * ch;
-    let decode_peak = crate::sol_audio::decode_peak_bytes(&header, file_len, workers);
+    let decode_peak = crate::sol_audio::decode_record_peak_bytes(&header, workers);
     let analyze_peak = header.decoded_i16_bytes().saturating_add(
         (chunk_samples as u64).saturating_mul(std::mem::size_of::<f32>() as u64),
     );

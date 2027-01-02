@@ -20842,6 +20842,7 @@ impl App {
                 self.operation.output.clear();
                 self.operation.workers.clear();
                 self.operation.bitrate.clear();
+                self.operation.fields.remove("record_index");
                 crate::engine_cli::sol_panel_defaults()?
             } else if matches!(
                 value,
@@ -27058,6 +27059,7 @@ impl App {
                         ("audio_vibrato", "resource_mode") => "Resource mode".into(),
                         ("audio_vibrato", "format") => "Output format".into(),
                         ("sol_audio_import", "pcm_endianness") => "PCM byte order".into(),
+                        ("sol_audio_import", "record_index") => "Record index".into(),
                         ("audio_bitcrusher", "resource_mode") => "Resource mode".into(),
                         ("audio_bitcrusher", "dither") => "Dither".into(),
                         ("audio_bitcrusher", "low_bit_mode") => "Low-bit mode".into(),

@@ -4,7 +4,7 @@
   "id": "widget.disc-library.operations",
   "surface_identity": "page.disc-library.operations",
   "title": "Operations",
-  "content_digest": "sha256:6f3719180e111775ca6321a4ba6e6803797c7627e4f8c45e76faa7a49e611f90",
+  "content_digest": "sha256:6c61fc9d02aa1053265a3ccf0bad49176c10b36e7ecdf2498c4e18e6032e323d",
   "controls": {
     "teletext_subtitles": {
       "label": "Teletext subtitles",
@@ -2119,6 +2119,7 @@
       "fields": [
         "source:path",
         "output:path",
+        "record_index:uint",
         "pcm_endianness:choice:little_endian|big_endian",
         "workers:uint",
         "bitrate_kbps:uint",

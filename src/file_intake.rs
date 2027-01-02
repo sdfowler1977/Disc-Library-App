@@ -257,11 +257,11 @@ impl MediaInfo {
 }
 
 /// File extensions the survey accepts, including the legacy ones.
-pub const EXTENSIONS: [&str; 40] = [
+pub const EXTENSIONS: [&str; 42] = [
     "mkv", "mp4", "m4v", "mov", "qt", "avi", "mpg", "mpeg", "mpe", "m2v", "mpv", "vob", "ts",
     "m2ts", "mts", "asf", "wmv", "flv", "f4v", "ogv", "ogg", "webm", "rm", "rmvb", "3gp", "3g2",
     "divx", "xvid", "dv", "h264", "264", "h265", "265", "aac", "ac3", "wav", "wave", "flac", "m4a",
-    "sol",
+    "sol", "aud", "sfx",
 ];
 
 fn extension(path: &Path) -> String {
@@ -401,7 +401,7 @@ pub fn probe(path: &Path) -> R<MediaInfo> {
         Container::Ogg => probe_ogg(&head),
         Container::Wave => probe_wave(&head),
         Container::Flac => probe_flac(&head),
-        Container::Sol => probe_sol(&head, size),
+        Container::Sol => probe_sol(path),
         Container::Elementary => probe_elementary(path, &head, size),
         Container::Unknown => {
             let mut found = probe_elementary(path, &head, size);
@@ -1567,27 +1567,28 @@ fn probe_wave(head: &[u8]) -> MediaInfo {
     info
 }
 
-/// Report the geometry a SOL header states. A malformed or truncated
-/// header leaves the survey without an audio track rather than failing.
-fn probe_sol(head: &[u8], size: u64) -> MediaInfo {
+/// Report the geometry a standalone SOL file or sequential `.aud`/`.sfx`
+/// container states. A malformed or truncated container leaves the survey
+/// without an audio track rather than failing.
+fn probe_sol(path: &Path) -> MediaInfo {
     let mut info = MediaInfo {
         container: Container::Sol,
         ..MediaInfo::default()
     };
-    let header = match disc_library::sol_audio::probe(
-        head,
-        size,
+    let container = match disc_library::sol_audio::probe_container_file(
+        path,
         disc_library::sol_audio::PcmEndianness::LittleEndian,
     ) {
-        Ok(header) => header,
+        Ok(container) => container,
         Err(_) => return info,
     };
+    let header = container.records[0].header;
     info.audio = Some(AudioTrack {
         codec: AudioCodec::Sol,
         sample_rate: Some(header.sample_rate),
         channels: Some(u32::from(header.channels)),
     });
-    info.duration_ms = Some(header.duration_ms());
+    info.duration_ms = Some(container.total_duration_ms());
     info
 }
 

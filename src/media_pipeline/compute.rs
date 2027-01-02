@@ -823,6 +823,24 @@ impl ConversionSchedule {
         self.participants.load(Ordering::Relaxed)
     }
 
+    /// True once this schedule has initialized its worker pool.
+    pub fn has_started_pool(&self) -> bool {
+        self.pool.get().is_some_and(Option::is_some)
+    }
+
+    /// Number of background worker threads currently owned by this schedule.
+    pub fn started_pool_threads(&self) -> usize {
+        self.pool
+            .get()
+            .and_then(Option::as_ref)
+            .map_or(0, |group| group.threads.len())
+    }
+
+    /// Record worker participation measured on a scoped task-sized schedule.
+    pub fn record_participants(&self, participated: usize) {
+        self.participants.fetch_max(participated, Ordering::Relaxed);
+    }
+
     /// Jobs that require the requested pool size can report a resource
     /// failure instead of silently running the entire job on one thread.
     pub(crate) fn require_workers(&self) -> Result<(), String> {

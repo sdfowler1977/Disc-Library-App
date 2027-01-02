@@ -156,6 +156,8 @@ pub const READABLE_FORMATS: &[&str] = &[
     "mkv",
     "mka",
     "sol",
+    "aud",
+    "sfx",
 ];
 
 /// Recognize an input from its leading bytes.

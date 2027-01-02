@@ -7243,7 +7243,7 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
     ),
     (
         "sol_audio_import",
-        "In-house import of SOL (.sol) audio. Analyze a source header or import to a .wav, .flac or .m4a copy. Both header versions and the 8-bit and 16-bit PCM and DPCM encodings are detected. pcm_endianness selects the 16-bit byte order. bitrate_kbps sets the M4A bitrate (required for .m4a output; unused for lossless .wav and .flac). low_pass_filter applies the format reference's low-pass filter to the decoded samples and is off by default. Workers 0 selects all available cores.",
+        "In-house import of SOL (.sol, .aud, .sfx) audio and sequential SOL resource collections. Analyze headers and sequential records or import a selected record_index (0-based) to a .wav, .flac or .m4a copy. Both header versions, signed and unsigned 8-bit and 16-bit PCM, and 8-bit and 16-bit DPCM encodings are detected. pcm_endianness selects the 16-bit byte order. bitrate_kbps sets the M4A bitrate (required for .m4a output; unused for lossless .wav and .flac). low_pass_filter applies the format reference's low-pass filter to the decoded samples and is off by default. Workers 0 selects all available cores.",
         r#"{"pcm_endianness":"little_endian","workers":0,"bitrate_kbps":0,"low_pass_filter":false}"#,
     ),
     (

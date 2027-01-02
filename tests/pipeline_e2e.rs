@@ -3844,6 +3844,8 @@ mod audio_mastering;
 // The dereverberation operation is carried by the readers module below,
 // and the memory budget comes from the library so both sides share one
 // ResourceMode type instead of a second path-loaded copy.
+#[cfg(windows)]
+pub use disc_library::playback_loops;
 #[allow(dead_code)]
 #[cfg(windows)]
 #[path = "../src/audio_io.rs"]

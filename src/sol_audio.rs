@@ -1,31 +1,46 @@
-//! SOL (.sol) game audio: parsing and decoding of the SOL audio container.
+//! SOL (`.sol`, `.aud`, `.sfx`) game audio: parsing and decoding of standalone
+//! SOL files and sequential SOL audio resource containers.
 //!
 //! # Layout and codings
 //!
-//! Every constant, flag bit and algorithm below traces to the published
-//! write-ups listed under [Research references](#research-references).
+//! Every constant, flag bit, header layout, and decoding table below traces to
+//! the published write-ups listed under [Research references](#research-references).
 //!
-//! - The header carries a version byte, a shift byte, the `"SOL\0"` marker at
-//!   offsets 2..6, a little-endian sample rate at 6..8, flag bits at 8 and a
-//!   payload size at 9. Two layouts are documented: the 13-byte classic
-//!   header (little-endian 32-bit size at 9, audio data at `bShift + 2`,
-//!   exact file length `dwDataSize + bShift + 2`) and the 11-byte modern
-//!   header (16-bit size at 9, data at 11, exact file length `11 + size`).
-//!   Because `classic_start >= 13 > 11` and `classic_size >= modern_size`,
-//!   the two exact file-length checks are mutually exclusive; a file whose
-//!   length neither layout explains is refused rather than decoded.
-//! - Flag bits (Sierra Audio reference): `0x01` DPCM compression, `0x04`
-//!   16-bit audio, `0x10` stereo audio.
-//! - The audio reference's working scheme routes version byte `0x8D` files
-//!   to the old DPCM variant or plain 8-bit unsigned PCM, and routes every
-//!   other version byte through the 16-bit DPCM / new DPCM / 16-bit PCM /
-//!   8-bit PCM combinations. This module implements exactly that routing;
-//!   the classic header's bit meanings (compressed / 16-bit / signed /
-//!   stereo) agree with it.
-//! - The old and new 8-bit DPCM delta tables (the DPCM reference) are
+//! - Each record header carries a version byte at offset 0, a shift byte at
+//!   offset 1, the `"SOL\0"` marker at offsets 2..6, a little-endian 16-bit
+//!   sample rate at offsets 6..8, flag bits at offset 8, and a payload size at
+//!   offset 9. Two layouts are documented:
+//!   - Classic 13-byte `AUDHeader`: little-endian 32-bit `dwDataSize` at
+//!     offsets 9..13, audio data at `bShift + 2` (at least 13), record end at
+//!     `offset + bShift + 2 + dwDataSize`.
+//!   - Modern 11-byte header: little-endian 16-bit size at offsets 9..11,
+//!     audio data at `offset + 11`, record end at `offset + 11 + size`.
+//! - A standalone file contains a single record ending at the exact file
+//!   length. Because `classic_start >= 13 > 11` and `classic_size >=
+//!   modern_size`, `classic_end >= modern_end + 2`, so at most one layout can
+//!   match exact EOF.
+//! - Sequential `.aud`/`.sfx` resource files store back-to-back SOL records
+//!   where each record begins immediately at the previous record's declared
+//!   end and the final record ends at exact EOF. Every record in the sequence
+//!   is validated; truncated records or unexplained trailing bytes are refused
+//!   with a scoped error.
+//! - Flag bits (audio container reference):
+//!   - `0x01` (bit 0): DPCM/ADPCM compressed payload (0 = uncompressed PCM).
+//!   - `0x04` (bit 2): 16-bit audio (0 = 8-bit).
+//!   - `0x08` (bit 3): signed sample coding (0 = unsigned).
+//!   - `0x10` (bit 4): stereo audio (0 = mono).
+//! - Uncompressed PCM honors both bit depth (`0x04`) and signedness (`0x08`):
+//!   unsigned 8-bit (`pcm_u8`), signed 8-bit (`pcm_s8`), unsigned 16-bit
+//!   (`pcm_u16_le` / `pcm_u16_be`), and signed 16-bit (`pcm_s16_le` /
+//!   `pcm_s16_be`). A PCM payload whose byte length is not an exact multiple
+//!   of its sample size and channel frame size is refused with a scoped error.
+//! - Compressed DPCM selects 16-bit SOL ADPCM (`dpcm16`) when `0x04` is set,
+//!   old-variant 8-bit DPCM (`dpcm8_old`) for version `0x8D`, and new-variant
+//!   8-bit DPCM (`dpcm8_new`) for other versions (such as `0x0D`).
+//! - The old and new 8-bit DPCM delta tables (the DPCM coding reference) are
 //!   algebraically identical to the sign-magnitude `SOLTable3bit` scheme on
-//!   the audio reference: `DPCM_OLD[nib]` equals `+T3[nib]` below 8 and
-//!   `-T3[0xF - nib]` at 8 and above (the "old" `INDEX4`), and `DPCM_NEW`
+//!   the audio container reference: `DPCM_OLD[nib]` equals `+T3[nib]` below 8
+//!   and `-T3[0xF - nib]` at 8 and above (the "old" `INDEX4`), and `DPCM_NEW`
 //!   equals `-T3[nib & 7]` at 8 and above (the "new" `INDEX4`). The unit
 //!   tests verify that equivalence against the reference formulation.
 //! - 16-bit SOL ADPCM uses `SOLTable7bit` (128 entries) with the `0x80` sign
@@ -37,26 +52,33 @@
 //!   so byte order is a runtime parameter ([`PcmEndianness`]); the
 //!   little-endian reading is the documented default ("Multi-byte numbers
 //!   are stored in little-endian format").
-//! - 8-bit unsigned samples convert into the repository's signed 16-bit PCM
-//!   domain exactly: `(sample - 128) * 256`.
-//! - The audio reference documents a low-pass filter that averages every
-//!   sample with the one two positions later, `FilteredSound[i] =
+//! - Sample conversions into the repository's signed 16-bit PCM domain are
+//!   exact:
+//!   - Unsigned 8-bit: `(sample - 128) * 256`
+//!   - Signed 8-bit: `(sample as i8) as i16 * 256`
+//!   - Unsigned 16-bit: `(sample ^ 0x8000) as i16`
+//!   - Signed 16-bit: direct identity
+//! - The audio container reference documents a low-pass filter that averages
+//!   every sample with the one two positions later, `FilteredSound[i] =
 //!   (Sound[i] + Sound[i+2]) / 2`. It is offered as the optional
 //!   [`apply_low_pass_filter`] step and is off by default.
 //!
 //! PCM payloads decode in frame-aligned chunks across worker threads through
-//! the repository's own [`ConversionSchedule`]; DPCM payloads are a stateful
-//! recurrence and decode on the calling thread with cancellation checks.
-//! Nothing outside this crate is required.
+//! the repository's own [`ConversionSchedule`], starting only as many workers
+//! as there are frame tasks without capping the caller's configured worker
+//! count. DPCM payloads are a stateful recurrence and decode on the calling
+//! thread with cancellation checks. Nothing outside this crate is required.
 //!
 //! # Research references
 //!
 //! - Audio container write-up — <https://wiki.multimedia.cx/index.php/Sierra_Audio>
 //! - DPCM coding write-up — <https://wiki.multimedia.cx/index.php/Sierra_DPCM>
+//! - AUD/SFX resource layout write-up — <https://www.wiki.sierrahelp.com/index.php/AUD>
+//! - Sequential SOL collection notes — <https://old-file-viewer.bobpritchett.com/docs/sierra-audio-format/>
 
 use crate::media_pipeline::compute::ConversionSchedule;
-use std::fs::{self, File};
-use std::io::Read;
+use std::fs::File;
+use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -101,17 +123,23 @@ impl PcmEndianness {
 /// The coding a SOL payload uses.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SolEncoding {
-    /// Unsigned 8-bit PCM.
+    /// Unsigned 8-bit PCM (`flags & 0x04 == 0`, `flags & 0x08 == 0`).
     PcmU8,
-    /// Signed 16-bit little-endian PCM.
+    /// Signed 8-bit PCM (`flags & 0x04 == 0`, `flags & 0x08 != 0`).
+    PcmS8,
+    /// Unsigned 16-bit little-endian PCM (`flags & 0x04 != 0`, `flags & 0x08 == 0`).
+    PcmU16Le,
+    /// Unsigned 16-bit big-endian PCM (`flags & 0x04 != 0`, `flags & 0x08 == 0`).
+    PcmU16Be,
+    /// Signed 16-bit little-endian PCM (`flags & 0x04 != 0`, `flags & 0x08 != 0`).
     PcmS16Le,
-    /// Signed 16-bit big-endian PCM.
+    /// Signed 16-bit big-endian PCM (`flags & 0x04 != 0`, `flags & 0x08 != 0`).
     PcmS16Be,
     /// Old-variant 8-bit DPCM (the DPCM reference, "Old DPCM").
     Dpcm8Old,
     /// New-variant 8-bit DPCM (the DPCM reference, "New DPCM").
     Dpcm8New,
-    /// 16-bit SOL ADPCM (the audio reference, `SOLTable7bit`).
+    /// 16-bit SOL ADPCM (the audio container reference, `SOLTable7bit`).
     Dpcm16,
 }
 
@@ -120,6 +148,9 @@ impl SolEncoding {
     pub fn label(self) -> &'static str {
         match self {
             Self::PcmU8 => "pcm_u8",
+            Self::PcmS8 => "pcm_s8",
+            Self::PcmU16Le => "pcm_u16_le",
+            Self::PcmU16Be => "pcm_u16_be",
             Self::PcmS16Le => "pcm_s16_le",
             Self::PcmS16Be => "pcm_s16_be",
             Self::Dpcm8Old => "dpcm8_old",
@@ -130,7 +161,15 @@ impl SolEncoding {
 
     /// True for the plain PCM codings, which decode chunk-parallel.
     pub fn is_pcm(self) -> bool {
-        matches!(self, Self::PcmU8 | Self::PcmS16Le | Self::PcmS16Be)
+        matches!(
+            self,
+            Self::PcmU8
+                | Self::PcmS8
+                | Self::PcmU16Le
+                | Self::PcmU16Be
+                | Self::PcmS16Le
+                | Self::PcmS16Be
+        )
     }
 
     /// True for the compressed codings, which decode as one recurrence.
@@ -141,14 +180,14 @@ impl SolEncoding {
     /// Bytes one PCM sample occupies; zero for the DPCM codings.
     fn pcm_sample_bytes(self) -> usize {
         match self {
-            Self::PcmU8 => 1,
-            Self::PcmS16Le | Self::PcmS16Be => 2,
+            Self::PcmU8 | Self::PcmS8 => 1,
+            Self::PcmU16Le | Self::PcmU16Be | Self::PcmS16Le | Self::PcmS16Be => 2,
             _ => 0,
         }
     }
 }
 
-/// Which of the two documented header layouts a file uses.
+/// Which of the two documented header layouts a record uses.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SolHeaderVersion {
     /// 13-byte classic `AUDHeader`: 32-bit size at 9, data at `bShift + 2`.
@@ -181,8 +220,8 @@ pub struct SolHeader {
     pub sample_rate: u32,
     /// Channel count from the stereo flag.
     pub channels: u16,
-    /// File offset the payload starts at.
-    pub data_start: usize,
+    /// Absolute byte offset in the file where the payload starts.
+    pub data_start: u64,
     /// Declared payload length in bytes.
     pub data_size: u64,
     /// The coding the version byte and flags select.
@@ -194,8 +233,11 @@ impl SolHeader {
     pub fn frames(&self) -> u64 {
         let channels = u64::from(self.channels.max(1));
         match self.encoding {
-            SolEncoding::PcmU8 => self.data_size / channels,
-            SolEncoding::PcmS16Le | SolEncoding::PcmS16Be => self.data_size / (2 * channels),
+            SolEncoding::PcmU8 | SolEncoding::PcmS8 => self.data_size / channels,
+            SolEncoding::PcmU16Le
+            | SolEncoding::PcmU16Be
+            | SolEncoding::PcmS16Le
+            | SolEncoding::PcmS16Be => self.data_size / (2 * channels),
             SolEncoding::Dpcm8Old | SolEncoding::Dpcm8New => {
                 if self.channels == 2 {
                     self.data_size
@@ -217,8 +259,11 @@ impl SolHeader {
     /// this payload.
     pub fn decoded_sample_count(&self) -> u64 {
         match self.encoding {
-            SolEncoding::PcmU8 => self.data_size,
-            SolEncoding::PcmS16Le | SolEncoding::PcmS16Be => self.data_size / 2,
+            SolEncoding::PcmU8 | SolEncoding::PcmS8 => self.data_size,
+            SolEncoding::PcmU16Le
+            | SolEncoding::PcmU16Be
+            | SolEncoding::PcmS16Le
+            | SolEncoding::PcmS16Be => self.data_size / 2,
             SolEncoding::Dpcm8Old | SolEncoding::Dpcm8New => self.data_size.saturating_mul(2),
             SolEncoding::Dpcm16 => {
                 if self.channels == 2 {
@@ -246,43 +291,269 @@ impl SolHeader {
     }
 }
 
+/// One validated SOL record inside a standalone file or sequential `.aud`/`.sfx`
+/// resource container.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SolRecord {
+    /// Zero-based sequential record index within the container.
+    pub index: usize,
+    /// Absolute byte offset where this record's header begins.
+    pub offset: u64,
+    /// Parsed record header (`data_start` is an absolute byte offset).
+    pub header: SolHeader,
+}
+
+/// Parsed layout of a standalone SOL file or sequential `.aud`/`.sfx`
+/// resource container.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SolContainer {
+    /// Validated sequential records covering the file from offset 0 to EOF.
+    pub records: Vec<SolRecord>,
+}
+
+impl SolContainer {
+    /// Total playback duration across all sequential records in milliseconds.
+    pub fn total_duration_ms(&self) -> u64 {
+        self.records
+            .iter()
+            .fold(0u64, |acc, r| acc.saturating_add(r.header.duration_ms()))
+    }
+
+    /// Select a record by zero-based index, returning a scoped error if out of range.
+    pub fn record(&self, index: usize) -> R<&SolRecord> {
+        self.records.get(index).ok_or_else(|| {
+            format!(
+                "SOL record_index {index} is out of range (file contains {} record(s))",
+                self.records.len()
+            )
+        })
+    }
+}
+
 /// Quick magic check used by the container and stream detectors.
 ///
 /// Requires the `"SOL\0"` marker at offsets 2..6 plus one of the two
-/// documented version bytes, so unrelated binaries cannot pose as SOL.
+/// documented version bytes (`0x0D` or `0x8D`), so unrelated binaries
+/// (including non-SOL `.aud` or `.sfx` files) cannot pose as SOL.
 pub fn is_sol_head(head: &[u8]) -> bool {
     head.len() >= 6 && &head[2..6] == b"SOL\0" && matches!(head[0], 0x0D | 0x8D)
 }
 
-/// Sierra Audio `bFlags` bit 0 (`0x01`): DPCM/ADPCM compressed payload.
+/// Container `bFlags` bit 0 (`0x01`): DPCM/ADPCM compressed payload.
 const FLAG_DPCM: u8 = 0x01;
-/// Sierra Audio `bFlags` bit 2 (`0x04`): 16-bit audio (0 = 8-bit).
+/// Container `bFlags` bit 2 (`0x04`): 16-bit audio (0 = 8-bit).
 const FLAG_16BIT: u8 = 0x04;
-/// Sierra Audio `bFlags` bit 4 (`0x10`): stereo audio (0 = mono).
+/// Container `bFlags` bit 3 (`0x08`): signed audio (0 = unsigned).
+const FLAG_SIGNED: u8 = 0x08;
+/// Container `bFlags` bit 4 (`0x10`): stereo audio (0 = mono).
 const FLAG_STEREO: u8 = 0x10;
 
-/// Parse and validate a SOL header from the head of a file.
+/// Reject any PCM payload that carries an incomplete trailing sample or stereo frame.
+fn validate_pcm_alignment(header: &SolHeader, record_index: Option<usize>) -> R<()> {
+    if !header.encoding.is_pcm() {
+        return Ok(());
+    }
+    let sample_bytes = header.encoding.pcm_sample_bytes() as u64;
+    let channels = u64::from(header.channels.max(1));
+    let frame_bytes = sample_bytes.saturating_mul(channels);
+    let prefix = match record_index {
+        Some(idx) if idx > 0 => format!("SOL record {idx}: "),
+        _ => String::new(),
+    };
+    if header.data_size % sample_bytes != 0 {
+        return Err(format!(
+            "{prefix}Incomplete trailing PCM sample: payload declares {} byte(s), which is not a multiple of {} bytes per sample for {}",
+            header.data_size,
+            sample_bytes,
+            header.encoding.label()
+        ));
+    }
+    if header.data_size % frame_bytes != 0 {
+        return Err(format!(
+            "{prefix}Incomplete trailing PCM frame: payload declares {} byte(s), which is not a multiple of {} bytes per {}-channel frame for {}",
+            header.data_size,
+            frame_bytes,
+            channels,
+            header.encoding.label()
+        ));
+    }
+    Ok(())
+}
+
+/// Parse and validate a single standalone SOL header from the head of a file.
 ///
 /// `file_len` is the whole file size; it drives the exact classic-versus-modern
 /// consistency check (`dwDataSize + bShift + 2` for classic, `11 + size` for
-/// modern, per the Sierra Audio reference). `endianness` selects the 16-bit
+/// modern, per the audio container reference). `endianness` selects the 16-bit
 /// PCM reading for files whose flags carry no byte-order marker.
 pub fn probe(head: &[u8], file_len: u64, endianness: PcmEndianness) -> R<SolHeader> {
+    parse_record_at(0, 0, head, file_len, endianness, |_| Ok(false))
+}
+
+/// Parse and validate a standalone SOL file or sequential `.aud`/`.sfx`
+/// resource collection from an in-memory buffer.
+pub fn probe_container(bytes: &[u8], endianness: PcmEndianness) -> R<SolContainer> {
+    let file_len = bytes.len() as u64;
+    let mut records = Vec::new();
+    let mut offset = 0u64;
+    let mut index = 0usize;
+    loop {
+        let start = usize::try_from(offset)
+            .map_err(|_| "SOL record offset overflows this address space".to_string())?;
+        let slice = bytes
+            .get(start..)
+            .ok_or_else(|| format!("SOL record {index} offset {offset} exceeds buffer length"))?;
+        let head = &slice[..slice.len().min(13)];
+        let header = parse_record_at(index, offset, head, file_len, endianness, |next_pos| {
+            Ok(has_sol_marker_in_slice(bytes, next_pos))
+        })?;
+        let end = header
+            .data_start
+            .checked_add(header.data_size)
+            .ok_or_else(|| "SOL payload end offset overflows".to_string())?;
+        records.push(SolRecord {
+            index,
+            offset,
+            header,
+        });
+        if end == file_len {
+            break;
+        }
+        offset = end;
+        index += 1;
+    }
+    Ok(SolContainer { records })
+}
+
+/// Parse and validate a standalone SOL file or sequential `.aud`/`.sfx`
+/// resource collection from disk by seeking header-to-header without loading
+/// payload bytes into memory.
+pub fn probe_container_file(path: &Path, endianness: PcmEndianness) -> R<SolContainer> {
+    let mut file = File::open(path).map_err(|e| format!("Cannot open {}: {e}", path.display()))?;
+    let file_len = file
+        .metadata()
+        .map_err(|e| format!("Cannot read {}: {e}", path.display()))?
+        .len();
+    probe_container_reader(&mut file, file_len, endianness)
+        .map_err(|e| format!("{}: {e}", path.display()))
+}
+
+fn probe_container_reader<S: Read + Seek>(
+    reader: &mut S,
+    file_len: u64,
+    endianness: PcmEndianness,
+) -> R<SolContainer> {
+    let mut records = Vec::new();
+    let mut offset = 0u64;
+    let mut index = 0usize;
+    loop {
+        let mut head = [0u8; 13];
+        let filled = read_at(reader, offset, &mut head)?;
+        let header = parse_record_at(
+            index,
+            offset,
+            &head[..filled],
+            file_len,
+            endianness,
+            |next_pos| has_sol_marker_in_reader(reader, file_len, next_pos),
+        )?;
+        let end = header
+            .data_start
+            .checked_add(header.data_size)
+            .ok_or_else(|| "SOL payload end offset overflows".to_string())?;
+        records.push(SolRecord {
+            index,
+            offset,
+            header,
+        });
+        if end == file_len {
+            break;
+        }
+        offset = end;
+        index += 1;
+    }
+    Ok(SolContainer { records })
+}
+
+fn read_at<S: Read + Seek>(reader: &mut S, offset: u64, buf: &mut [u8]) -> R<usize> {
+    reader
+        .seek(SeekFrom::Start(offset))
+        .map_err(|e| format!("Cannot seek to offset {offset}: {e}"))?;
+    let mut filled = 0;
+    while filled < buf.len() {
+        match reader.read(&mut buf[filled..]) {
+            Ok(0) => break,
+            Ok(n) => filled += n,
+            Err(e) => return Err(format!("Cannot read at offset {offset}: {e}")),
+        }
+    }
+    Ok(filled)
+}
+
+fn has_sol_marker_in_slice(bytes: &[u8], pos: u64) -> bool {
+    let Ok(start) = usize::try_from(pos) else {
+        return false;
+    };
+    // Any valid subsequent SOL record carries at least an 11-byte modern header.
+    bytes
+        .get(start..start.saturating_add(11))
+        .is_some_and(|next| &next[2..6] == b"SOL\0")
+}
+
+fn has_sol_marker_in_reader<S: Read + Seek>(
+    reader: &mut S,
+    file_len: u64,
+    pos: u64,
+) -> R<bool> {
+    if pos.saturating_add(11) > file_len {
+        return Ok(false);
+    }
+    let mut probe_buf = [0u8; 6];
+    let n = read_at(reader, pos, &mut probe_buf)?;
+    Ok(n == 6 && &probe_buf[2..6] == b"SOL\0")
+}
+
+/// The header reading the layout consistency check selects for one record.
+struct Layout {
+    header_version: SolHeaderVersion,
+    data_start: u64,
+    data_size: u64,
+}
+
+fn parse_record_at<F>(
+    index: usize,
+    offset: u64,
+    head: &[u8],
+    file_len: u64,
+    endianness: PcmEndianness,
+    mut has_next_sol: F,
+) -> R<SolHeader>
+where
+    F: FnMut(u64) -> R<bool>,
+{
+    let loc = if index == 0 {
+        String::new()
+    } else {
+        format!(" (record {index} at offset {offset})")
+    };
     if head.len() < 11 {
-        return Err("SOL file is too short to carry a header".into());
+        return Err(format!("SOL file is too short to carry a header{loc}"));
     }
     if &head[2..6] != b"SOL\0" {
-        return Err("Not a SOL audio file: the SOL\\0 marker is missing at offset 2".into());
+        return Err(format!(
+            "Not a SOL audio file: the SOL\\0 marker is missing at offset {}",
+            offset + 2
+        ));
     }
     let version = head[0];
     let sample_rate = u16::from_le_bytes([head[6], head[7]]) as u32;
     let flags = head[8];
     if sample_rate == 0 {
-        return Err("SOL header declares a zero sample rate".into());
+        return Err(format!("SOL header declares a zero sample rate{loc}"));
     }
     let channels = if flags & FLAG_STEREO != 0 { 2 } else { 1 };
-    let layout = select_layout(head, file_len)?;
-    Ok(SolHeader {
+    let layout = select_layout_at(index, offset, head, file_len, &mut has_next_sol)?;
+    let header = SolHeader {
         version,
         header_version: layout.header_version,
         flags,
@@ -291,128 +562,162 @@ pub fn probe(head: &[u8], file_len: u64, endianness: PcmEndianness) -> R<SolHead
         data_start: layout.data_start,
         data_size: layout.data_size,
         encoding: encoding_for(version, flags, endianness),
-    })
+    };
+    validate_pcm_alignment(&header, Some(index))?;
+    Ok(header)
 }
 
-/// The header reading the exact file-length check selects.
-struct Layout {
-    header_version: SolHeaderVersion,
-    data_start: usize,
-    data_size: u64,
-}
-
-/// Pick the documented header layout whose exact file-size relationship
-/// matches `file_len`.
+/// Pick the documented header layout for a record starting at `offset` within
+/// a file of `file_len` bytes.
 ///
-/// Per the Sierra Audio reference:
+/// Per the audio container and AUD/SFX references:
 /// - Classic 13-byte `AUDHeader`: 32-bit LE `dwDataSize` at offsets 9..13,
-///   audio payload at `bShift + 2` (at least 13), exact file length
-///   `dwDataSize + bShift + 2`.
+///   audio payload at `offset + bShift + 2` (with `bShift >= 11`, so payload
+///   starts at or past byte 13), record end at `offset + bShift + 2 + dwDataSize`.
 /// - Modern 11-byte header: 16-bit LE size at offsets 9..11, audio payload at
-///   offset 11, exact file length `11 + size`.
+///   `offset + 11`, record end at `offset + 11 + size`.
 ///
-/// Because `classic_start >= 13 > 11` and `classic_size >= modern_size`,
-/// `classic_end >= modern_end + 2`, so at most one layout can match `file_len`.
-/// Files that are shorter or carry unexplained trailing bytes are refused.
-fn select_layout(head: &[u8], file_len: u64) -> R<Layout> {
+/// Exact end-of-file matches are checked first (mutually exclusive because
+/// `classic_end >= modern_end + 2`). If the record ends before `file_len`,
+/// classic and then modern boundaries are accepted only when the exact record
+/// end begins another valid `SOL\0` record header; the container walker then
+/// validates every subsequent record all the way to `file_len`.
+fn select_layout_at<F>(
+    index: usize,
+    offset: u64,
+    head: &[u8],
+    file_len: u64,
+    has_next_sol: &mut F,
+) -> R<Layout>
+where
+    F: FnMut(u64) -> R<bool>,
+{
     let shift = head[1] as u64;
     let modern_size = u16::from_le_bytes([head[9], head[10]]) as u64;
-    let modern_start = 11u64;
-    let modern_end = modern_start + modern_size;
-    let modern_exact = modern_end == file_len;
+    let modern_start = offset
+        .checked_add(11)
+        .ok_or_else(|| "SOL modern payload offset overflows".to_string())?;
+    let modern_end = modern_start
+        .checked_add(modern_size)
+        .ok_or_else(|| "SOL modern payload end overflows".to_string())?;
 
     let classic_size = if head.len() >= 13 {
         u32::from_le_bytes([head[9], head[10], head[11], head[12]]) as u64
     } else {
         0
     };
-    // The classic AUDHeader occupies bytes 0..13, so its payload cannot start
-    // before the header ends.
-    let classic_start = shift + 2;
-    let classic_end = classic_start + classic_size;
-    let classic_exact = head.len() >= 13 && classic_start >= 13 && classic_end == file_len;
+    let classic_rel_start = shift + 2;
+    let classic_valid_header = head.len() >= 13 && classic_rel_start >= 13;
+    let classic_start = offset
+        .checked_add(classic_rel_start)
+        .ok_or_else(|| "SOL classic payload offset overflows".to_string())?;
+    let classic_end = classic_start
+        .checked_add(classic_size)
+        .ok_or_else(|| "SOL classic payload end overflows".to_string())?;
 
-    if classic_exact {
+    // 1. Exact EOF matches (standalone file or final record of a collection).
+    if classic_valid_header && classic_end == file_len {
         return Ok(Layout {
             header_version: SolHeaderVersion::Classic,
-            data_start: classic_start as usize,
+            data_start: classic_start,
             data_size: classic_size,
         });
     }
-    if modern_exact {
+    if modern_end == file_len {
         return Ok(Layout {
             header_version: SolHeaderVersion::Modern,
-            data_start: modern_start as usize,
+            data_start: modern_start,
             data_size: modern_size,
         });
     }
 
-    let classic_short = head.len() >= 13 && classic_start >= 13 && file_len < classic_end;
+    // 2. Sequential collection interior records (next record starts right at end).
+    if classic_valid_header && classic_end < file_len && has_next_sol(classic_end)? {
+        return Ok(Layout {
+            header_version: SolHeaderVersion::Classic,
+            data_start: classic_start,
+            data_size: classic_size,
+        });
+    }
+    if modern_end < file_len && has_next_sol(modern_end)? {
+        return Ok(Layout {
+            header_version: SolHeaderVersion::Modern,
+            data_start: modern_start,
+            data_size: modern_size,
+        });
+    }
+
+    let loc = if index == 0 {
+        String::new()
+    } else {
+        format!(" (record {index} at offset {offset})")
+    };
+    let classic_short = classic_valid_header && file_len < classic_end;
     let modern_short = file_len < modern_end;
     if head.len() >= 13 {
-        if modern_short && (classic_start < 13 || classic_short) {
+        if modern_short && (!classic_valid_header || classic_short) {
             return Err(format!(
-                "Truncated SOL file: the header declares {classic_size} payload bytes at offset {classic_start} (classic layout) or {modern_size} bytes at offset {modern_start} (modern layout), but the file is only {file_len} bytes"
+                "Truncated SOL file{loc}: the header declares {classic_size} payload bytes at offset {classic_start} (classic layout) or {modern_size} bytes at offset {modern_start} (modern layout), but the file is only {file_len} bytes"
+            ));
+        }
+        if classic_short && index > 0 {
+            return Err(format!(
+                "Truncated SOL file{loc}: the header declares {classic_size} payload bytes at offset {classic_start} (classic layout), but the file is only {file_len} bytes"
             ));
         }
         return Err(format!(
-            "Invalid SOL file length: expected {classic_end} bytes (classic layout: {classic_size} payload bytes at offset {classic_start}) or {modern_end} bytes (modern layout: {modern_size} bytes at offset {modern_start}), but the file is {file_len} bytes"
+            "Invalid SOL file length{loc}: expected {classic_end} bytes (classic layout: {classic_size} payload bytes at offset {classic_start}) or {modern_end} bytes (modern layout: {modern_size} bytes at offset {modern_start}), but the file is {file_len} bytes"
         ));
     }
     if modern_short {
         return Err(format!(
-            "Truncated SOL file: the header declares {modern_size} payload bytes at offset {modern_start}, but the file is only {file_len} bytes"
+            "Truncated SOL file{loc}: the header declares {modern_size} payload bytes at offset {modern_start}, but the file is only {file_len} bytes"
         ));
     }
     Err(format!(
-        "Invalid SOL file length: expected {modern_end} bytes (modern layout: {modern_size} payload bytes at offset {modern_start}), but the file is {file_len} bytes"
+        "Invalid SOL file length{loc}: expected {modern_end} bytes (modern layout: {modern_size} payload bytes at offset {modern_start}), but the file is {file_len} bytes"
     ))
 }
 
-/// Read the head of a file and parse its SOL header.
+/// Read and validate a standalone SOL file or sequential `.aud`/`.sfx`
+/// container from disk, returning the first record's header.
 pub fn probe_file(path: &Path, endianness: PcmEndianness) -> R<SolHeader> {
-    let mut file = File::open(path).map_err(|e| format!("Cannot open {}: {e}", path.display()))?;
-    let len = file
-        .metadata()
-        .map_err(|e| format!("Cannot read {}: {e}", path.display()))?
-        .len();
-    // Classic AUDHeader is 13 bytes (Sierra Audio reference).
-    let mut head = [0u8; 13];
-    let mut filled = 0;
-    while filled < head.len() {
-        match file.read(&mut head[filled..]) {
-            Ok(0) => break,
-            Ok(n) => filled += n,
-            Err(e) => return Err(format!("Cannot read {}: {e}", path.display())),
-        }
-    }
-    probe(&head[..filled], len, endianness).map_err(|e| format!("{}: {e}", path.display()))
+    let container = probe_container_file(path, endianness)?;
+    Ok(container.records[0].header)
 }
 
-/// Route the version byte and flags to the documented coding (Sierra Audio /
-/// Sierra DPCM references).
+/// Route the version byte and flags to the documented coding (audio container
+/// and DPCM coding references).
+///
+/// - Bit 0 (`0x01`): DPCM/ADPCM compressed payload.
+/// - Bit 2 (`0x04`): 16-bit audio (0 = 8-bit).
+/// - Bit 3 (`0x08`): signed PCM (0 = unsigned PCM).
+/// - Version `0x8D` selects the old 8-bit DPCM delta table; other versions
+///   (such as `0x0D`) select the new 8-bit DPCM delta table.
 fn encoding_for(version: u8, flags: u8, endianness: PcmEndianness) -> SolEncoding {
-    if version == 0x8D {
-        return if flags & FLAG_DPCM != 0 {
-            SolEncoding::Dpcm8Old
-        } else {
-            SolEncoding::PcmU8
-        };
-    }
+    let is_16bit = flags & FLAG_16BIT != 0;
+    let is_signed = flags & FLAG_SIGNED != 0;
     if flags & FLAG_DPCM != 0 {
-        return if flags & FLAG_16BIT != 0 {
+        return if is_16bit {
             SolEncoding::Dpcm16
+        } else if version == 0x8D {
+            SolEncoding::Dpcm8Old
         } else {
             SolEncoding::Dpcm8New
         };
     }
-    if flags & FLAG_16BIT != 0 {
-        return match endianness {
+    match (is_16bit, is_signed) {
+        (false, false) => SolEncoding::PcmU8,
+        (false, true) => SolEncoding::PcmS8,
+        (true, true) => match endianness {
             PcmEndianness::LittleEndian => SolEncoding::PcmS16Le,
             PcmEndianness::BigEndian => SolEncoding::PcmS16Be,
-        };
+        },
+        (true, false) => match endianness {
+            PcmEndianness::LittleEndian => SolEncoding::PcmU16Le,
+            PcmEndianness::BigEndian => SolEncoding::PcmU16Be,
+        },
     }
-    SolEncoding::PcmU8
 }
 
 /// Old-variant 8-bit DPCM delta table (the DPCM reference, "Old DPCM").
@@ -422,7 +727,7 @@ const DPCM_OLD: [i16; 16] = [0, 1, 2, 3, 6, 10, 15, 21, -21, -15, -10, -6, -3, -
 /// second half of the old table reversed.
 const DPCM_NEW: [i16; 16] = [0, 1, 2, 3, 6, 10, 15, 21, 0, -1, -2, -3, -6, -10, -15, -21];
 
-/// `SOLTable7bit` from the audio reference, 128 entries.
+/// `SOLTable7bit` from the audio container reference, 128 entries.
 const SOL_T7: [i32; 128] = [
     0x0, 0x8, 0x10, 0x20, 0x30, 0x40, 0x50, 0x60, 0x70, 0x80, 0x90, 0xA0, 0xB0, 0xC0, 0xD0, 0xE0,
     0xF0, 0x100, 0x110, 0x120, 0x130, 0x140, 0x150, 0x160, 0x170, 0x180, 0x190, 0x1A0, 0x1B0,
@@ -462,25 +767,32 @@ impl SolTrack {
     }
 }
 
-/// Peak live system-memory bytes held during `decode_file` / `decode_bytes_*`
-/// for a SOL file of `file_len` bytes with the given `header` and `workers`.
+/// Peak live system-memory bytes held when decoding a single SOL record from
+/// an in-memory buffer of `raw_bytes` bytes with the given `header` and
+/// `workers`.
 ///
-/// Serial decoding (DPCM or single-worker PCM) holds the raw file buffer plus
-/// the decoded `Vec<i16>`. Parallel PCM decoding (`workers > 1`) additionally
-/// holds per-worker chunk buffers while assembling the contiguous output
-/// `Vec<i16>`.
-pub fn decode_peak_bytes(header: &SolHeader, file_len: u64, workers: usize) -> u64 {
+/// Serial decoding (DPCM or single-worker PCM) holds the raw buffer plus the
+/// decoded `Vec<i16>`. Parallel PCM decoding (`tasks > 1`) additionally holds
+/// per-task chunk buffers while assembling the contiguous output `Vec<i16>`.
+pub fn decode_peak_bytes(header: &SolHeader, raw_bytes: u64, workers: usize) -> u64 {
     let i16_bytes = header.decoded_i16_bytes();
     let effective_workers = resolve_worker_count(workers);
-    if header.encoding.is_pcm() && effective_workers > 1 && header.data_size > 0 {
-        let tasks = header.frames().min(effective_workers as u64).max(1);
+    let tasks = header.frames().min(effective_workers as u64).max(1);
+    if header.encoding.is_pcm() && tasks > 1 && header.data_size > 0 {
         let chunk_headers = tasks.saturating_mul(std::mem::size_of::<Vec<i16>>() as u64);
-        file_len
+        raw_bytes
             .saturating_add(i16_bytes.saturating_mul(2))
             .saturating_add(chunk_headers)
     } else {
-        file_len.saturating_add(i16_bytes)
+        raw_bytes.saturating_add(i16_bytes)
     }
+}
+
+/// Peak live system-memory bytes held during `decode_record_file` for one
+/// record (only that record's `header.data_size` payload bytes are read from
+/// disk, never the surrounding records of a multi-record `.aud`/`.sfx` file).
+pub fn decode_record_peak_bytes(header: &SolHeader, workers: usize) -> u64 {
+    decode_peak_bytes(header, header.data_size, workers)
 }
 
 fn resolve_worker_count(workers: usize) -> usize {
@@ -509,18 +821,41 @@ fn resolve_io_bytes(io_bytes: usize) -> usize {
     }
 }
 
-/// Parse and decode an already-read SOL buffer using the default multicore
-/// schedule for PCM payloads (DPCM decodes sequentially on the calling thread).
-pub fn decode_bytes(bytes: &[u8], endianness: PcmEndianness) -> R<SolTrack> {
-    decode_bytes_with_workers(bytes, endianness, 0, 0, None)
+/// Exact number of frame-aligned parallel tasks for a PCM payload.
+/// Never starts more tasks than available frames and never caps the caller's
+/// worker count.
+fn pcm_task_count(total_frames: usize, workers: usize) -> usize {
+    total_frames.min(workers.max(1)).max(1)
 }
 
-/// Parse and decode an already-read SOL buffer, honoring an explicit `workers`
-/// count (`0` selects the active conversion schedule or all available host CPU
-/// cores). PCM payloads decode in frame-aligned parallel chunks; DPCM payloads
-/// decode sequentially with cancellation checks.
+/// Parse and decode record 0 of an already-read SOL or sequential `.aud`/`.sfx`
+/// buffer using the default multicore schedule for PCM payloads (DPCM decodes
+/// sequentially on the calling thread).
+pub fn decode_bytes(bytes: &[u8], endianness: PcmEndianness) -> R<SolTrack> {
+    decode_record_bytes_with_workers(bytes, 0, endianness, 0, 0, None)
+}
+
+/// Parse and decode record 0 of an already-read SOL or sequential `.aud`/`.sfx`
+/// buffer, honoring an explicit `workers` count (`0` selects the active
+/// conversion schedule or all available host CPU cores).
 pub fn decode_bytes_with_workers(
     bytes: &[u8],
+    endianness: PcmEndianness,
+    workers: usize,
+    io_bytes: usize,
+    cancel: Option<&AtomicBool>,
+) -> R<SolTrack> {
+    decode_record_bytes_with_workers(bytes, 0, endianness, workers, io_bytes, cancel)
+}
+
+/// Parse and decode a specific zero-based `record_index` from an already-read
+/// SOL or sequential `.aud`/`.sfx` buffer, honoring an explicit `workers`
+/// count (`0` selects the active conversion schedule or all available host CPU
+/// cores). Only as many worker threads as there are PCM frame tasks are
+/// started, without capping the caller's worker setting.
+pub fn decode_record_bytes_with_workers(
+    bytes: &[u8],
+    record_index: usize,
     endianness: PcmEndianness,
     workers: usize,
     io_bytes: usize,
@@ -531,51 +866,30 @@ pub fn decode_bytes_with_workers(
             return Err("SOL import cancelled".into());
         }
     }
-    let header = probe(bytes, bytes.len() as u64, endianness)?;
+    let container = probe_container(bytes, endianness)?;
+    let header = container.record(record_index)?.header;
     let data = payload(&header, bytes)?;
-    let (samples, workers_used) = if header.encoding.is_pcm() && !data.is_empty() {
-        if workers == 0 {
-            if let Some(schedule) = ConversionSchedule::current() {
-                if schedule.workers > 1 {
-                    decode_pcm_parallel_with_schedule(&header, data, &schedule, cancel)?
-                } else {
-                    (decode_payload(&header, data, cancel), 1)
-                }
-            } else {
-                let effective_workers = resolve_worker_count(0);
-                if effective_workers > 1 {
-                    let schedule =
-                        ConversionSchedule::new(effective_workers, resolve_io_bytes(io_bytes));
-                    decode_pcm_parallel_with_schedule(&header, data, &schedule, cancel)?
-                } else {
-                    (decode_payload(&header, data, cancel), 1)
-                }
-            }
-        } else if workers > 1 {
-            let schedule = ConversionSchedule::new(workers, resolve_io_bytes(io_bytes));
-            decode_pcm_parallel_with_schedule(&header, data, &schedule, cancel)?
-        } else {
-            (decode_payload(&header, data, cancel), 1)
-        }
-    } else {
-        (decode_payload(&header, data, cancel), 1)
-    };
-    if let Some(cancel) = cancel {
-        if cancel.load(Ordering::Acquire) {
-            return Err("SOL import cancelled".into());
-        }
-    }
-    Ok(SolTrack {
-        header,
-        samples,
-        workers_used,
-    })
+    decode_validated_payload(header, data, workers, io_bytes, cancel)
 }
 
-/// Parse and decode an already-read SOL buffer on a caller-supplied
-/// [`ConversionSchedule`], recording worker participation on that schedule.
+/// Parse and decode record 0 of an already-read SOL or sequential `.aud`/`.sfx`
+/// buffer on a caller-supplied [`ConversionSchedule`], recording worker
+/// participation on that schedule.
 pub fn decode_bytes_with_schedule(
     bytes: &[u8],
+    endianness: PcmEndianness,
+    schedule: &ConversionSchedule,
+    cancel: Option<&AtomicBool>,
+) -> R<SolTrack> {
+    decode_record_bytes_with_schedule(bytes, 0, endianness, schedule, cancel)
+}
+
+/// Parse and decode a specific zero-based `record_index` from an already-read
+/// SOL or sequential `.aud`/`.sfx` buffer on a caller-supplied
+/// [`ConversionSchedule`], recording worker participation on that schedule.
+pub fn decode_record_bytes_with_schedule(
+    bytes: &[u8],
+    record_index: usize,
     endianness: PcmEndianness,
     schedule: &ConversionSchedule,
     cancel: Option<&AtomicBool>,
@@ -585,13 +899,16 @@ pub fn decode_bytes_with_schedule(
             return Err("SOL import cancelled".into());
         }
     }
-    let header = probe(bytes, bytes.len() as u64, endianness)?;
+    let container = probe_container(bytes, endianness)?;
+    let header = container.record(record_index)?.header;
     let data = payload(&header, bytes)?;
     let (samples, workers_used) =
         if header.encoding.is_pcm() && schedule.workers > 1 && !data.is_empty() {
             decode_pcm_parallel_with_schedule(&header, data, schedule, cancel)?
         } else {
-            (decode_payload(&header, data, cancel), 1)
+            let decoded = decode_payload(&header, data, cancel);
+            schedule.record_participants(1);
+            (decoded, 1)
         };
     if let Some(cancel) = cancel {
         if cancel.load(Ordering::Acquire) {
@@ -605,14 +922,29 @@ pub fn decode_bytes_with_schedule(
     })
 }
 
-/// Read, parse and fully decode a SOL file from disk.
-///
-/// PCM payloads decode in frame-aligned chunks across `workers` threads via
-/// the conversion schedule (`workers == 0` uses the active schedule or all
-/// available host CPU cores); DPCM payloads decode as one cancellation-aware
-/// recurrence on the calling thread.
+/// Read, parse, and decode record 0 of a SOL or sequential `.aud`/`.sfx` file
+/// from disk.
 pub fn decode_file(
     path: &Path,
+    endianness: PcmEndianness,
+    workers: usize,
+    io_bytes: usize,
+    cancel: &AtomicBool,
+) -> R<SolTrack> {
+    decode_record_file(path, 0, endianness, workers, io_bytes, cancel)
+}
+
+/// Read, parse, and decode a specific zero-based `record_index` from a
+/// standalone SOL file or sequential `.aud`/`.sfx` container on disk.
+///
+/// Validates all sequential headers first, then seeks directly to the selected
+/// record's payload so surrounding records are never loaded into memory.
+/// PCM payloads decode in frame-aligned chunks across up to `workers` threads
+/// bounded to the frame count; DPCM payloads decode as one cancellation-aware
+/// recurrence on the calling thread.
+pub fn decode_record_file(
+    path: &Path,
+    record_index: usize,
     endianness: PcmEndianness,
     workers: usize,
     io_bytes: usize,
@@ -621,13 +953,86 @@ pub fn decode_file(
     if cancel.load(Ordering::Acquire) {
         return Err("SOL import cancelled".into());
     }
-    let bytes = fs::read(path).map_err(|e| format!("Cannot read {}: {e}", path.display()))?;
-    decode_bytes_with_workers(&bytes, endianness, workers, io_bytes, Some(cancel)).map_err(|e| {
+    let mut file = File::open(path).map_err(|e| format!("Cannot open {}: {e}", path.display()))?;
+    let file_len = file
+        .metadata()
+        .map_err(|e| format!("Cannot read {}: {e}", path.display()))?
+        .len();
+    let container = probe_container_reader(&mut file, file_len, endianness)
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    let header = container
+        .record(record_index)
+        .map_err(|e| format!("{}: {e}", path.display()))?
+        .header;
+    if cancel.load(Ordering::Acquire) {
+        return Err("SOL import cancelled".into());
+    }
+    let size = usize::try_from(header.data_size)
+        .map_err(|_| format!("{}: SOL payload is too large for this address space", path.display()))?;
+    file.seek(SeekFrom::Start(header.data_start))
+        .map_err(|e| format!("Cannot seek {}: {e}", path.display()))?;
+    let mut data = vec![0u8; size];
+    file.read_exact(&mut data)
+        .map_err(|e| format!("Cannot read {}: {e}", path.display()))?;
+    decode_validated_payload(header, &data, workers, io_bytes, Some(cancel)).map_err(|e| {
         if e == "SOL import cancelled" {
             e
         } else {
             format!("{}: {e}", path.display())
         }
+    })
+}
+
+fn decode_validated_payload(
+    header: SolHeader,
+    data: &[u8],
+    workers: usize,
+    io_bytes: usize,
+    cancel: Option<&AtomicBool>,
+) -> R<SolTrack> {
+    let (samples, workers_used) = if header.encoding.is_pcm() && !data.is_empty() {
+        let frame = pcm_frame_bytes(&header);
+        let total_frames = data.len() / frame;
+        if workers == 0 {
+            if let Some(schedule) = ConversionSchedule::current() {
+                if schedule.workers > 1 {
+                    decode_pcm_parallel_with_schedule(&header, data, &schedule, cancel)?
+                } else {
+                    let decoded = decode_payload(&header, data, cancel);
+                    schedule.record_participants(1);
+                    (decoded, 1)
+                }
+            } else {
+                let effective_workers = resolve_worker_count(0);
+                let tasks = pcm_task_count(total_frames, effective_workers);
+                if tasks > 1 {
+                    let schedule = ConversionSchedule::new(tasks, resolve_io_bytes(io_bytes));
+                    decode_pcm_parallel_with_schedule(&header, data, &schedule, cancel)?
+                } else {
+                    (decode_payload(&header, data, cancel), 1)
+                }
+            }
+        } else {
+            let tasks = pcm_task_count(total_frames, workers);
+            if tasks > 1 {
+                let schedule = ConversionSchedule::new(tasks, resolve_io_bytes(io_bytes));
+                decode_pcm_parallel_with_schedule(&header, data, &schedule, cancel)?
+            } else {
+                (decode_payload(&header, data, cancel), 1)
+            }
+        }
+    } else {
+        (decode_payload(&header, data, cancel), 1)
+    };
+    if let Some(cancel) = cancel {
+        if cancel.load(Ordering::Acquire) {
+            return Err("SOL import cancelled".into());
+        }
+    }
+    Ok(SolTrack {
+        header,
+        samples,
+        workers_used,
     })
 }
 
@@ -652,23 +1057,36 @@ pub fn apply_low_pass_filter(samples: &mut [i16]) {
 
 /// The declared payload slice, bounds-checked against the buffer.
 fn payload<'a>(header: &SolHeader, bytes: &'a [u8]) -> R<&'a [u8]> {
+    let start = usize::try_from(header.data_start)
+        .map_err(|_| "SOL payload start offset is too large for this address space".to_string())?;
     let size = usize::try_from(header.data_size)
         .map_err(|_| "SOL payload is too large for this address space".to_string())?;
-    let end = header
-        .data_start
+    let end = start
         .checked_add(size)
         .ok_or_else(|| "SOL payload offset overflows".to_string())?;
     bytes
-        .get(header.data_start..end)
+        .get(start..end)
         .ok_or_else(|| "Truncated SOL payload".to_string())
+}
+
+fn pcm_frame_bytes(header: &SolHeader) -> usize {
+    let channels = usize::from(header.channels.max(1));
+    header
+        .encoding
+        .pcm_sample_bytes()
+        .saturating_mul(channels)
+        .max(1)
 }
 
 /// Decode one whole payload according to the header's coding.
 fn decode_payload(header: &SolHeader, data: &[u8], cancel: Option<&AtomicBool>) -> Vec<i16> {
     match header.encoding {
-        SolEncoding::PcmU8 | SolEncoding::PcmS16Le | SolEncoding::PcmS16Be => {
-            decode_pcm(&header.encoding, data)
-        }
+        SolEncoding::PcmU8
+        | SolEncoding::PcmS8
+        | SolEncoding::PcmU16Le
+        | SolEncoding::PcmU16Be
+        | SolEncoding::PcmS16Le
+        | SolEncoding::PcmS16Be => decode_pcm(&header.encoding, data),
         SolEncoding::Dpcm8Old => dpcm8(data, &DPCM_OLD, header.channels == 2, cancel),
         SolEncoding::Dpcm8New => dpcm8(data, &DPCM_NEW, header.channels == 2, cancel),
         SolEncoding::Dpcm16 => dpcm16(data, header.channels == 2, cancel),
@@ -681,6 +1099,15 @@ fn decode_pcm(encoding: &SolEncoding, data: &[u8]) -> Vec<i16> {
         SolEncoding::PcmU8 => data
             .iter()
             .map(|&b| ((i32::from(b) - 128) * 256) as i16)
+            .collect(),
+        SolEncoding::PcmS8 => data.iter().map(|&b| i16::from(b as i8) * 256).collect(),
+        SolEncoding::PcmU16Le => data
+            .chunks_exact(2)
+            .map(|c| (u16::from_le_bytes([c[0], c[1]]) ^ 0x8000) as i16)
+            .collect(),
+        SolEncoding::PcmU16Be => data
+            .chunks_exact(2)
+            .map(|c| (u16::from_be_bytes([c[0], c[1]]) ^ 0x8000) as i16)
             .collect(),
         SolEncoding::PcmS16Le => data
             .chunks_exact(2)
@@ -695,7 +1122,7 @@ fn decode_pcm(encoding: &SolEncoding, data: &[u8]) -> Vec<i16> {
 }
 
 /// PCM decode across the conversion schedule, one frame-aligned chunk per
-/// worker, with cancellation stopping every chunk.
+/// task, starting only as many worker threads as there are tasks.
 fn decode_pcm_parallel_with_schedule(
     header: &SolHeader,
     data: &[u8],
@@ -703,22 +1130,44 @@ fn decode_pcm_parallel_with_schedule(
     cancel: Option<&AtomicBool>,
 ) -> R<(Vec<i16>, usize)> {
     let channels = usize::from(header.channels.max(1));
-    let frame = header
-        .encoding
-        .pcm_sample_bytes()
-        .saturating_mul(channels)
-        .max(1);
+    let frame = pcm_frame_bytes(header);
     let total_frames = data.len() / frame;
     if total_frames == 0 {
+        schedule.record_participants(1);
         return Ok((Vec::new(), 1));
     }
-    let tasks = total_frames.min(schedule.workers.max(1)).max(1);
+    let tasks = pcm_task_count(total_frames, schedule.workers);
     if tasks <= 1 {
+        schedule.record_participants(1);
         return Ok((
             decode_pcm(&header.encoding, &data[..total_frames * frame]),
             1,
         ));
     }
+    // If an external schedule has more configured workers than frame tasks and
+    // has not yet started its pool, run on a task-sized scoped schedule so we
+    // never spawn idle OS threads beyond the available work.
+    if tasks < schedule.workers && !schedule.has_started_pool() {
+        let scoped = ConversionSchedule::new(tasks, schedule.io_bytes);
+        let (samples, participated) =
+            dispatch_pcm_tasks(header, data, frame, total_frames, channels, tasks, &scoped, cancel)?;
+        schedule.record_participants(participated);
+        return Ok((samples, participated));
+    }
+    dispatch_pcm_tasks(header, data, frame, total_frames, channels, tasks, schedule, cancel)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn dispatch_pcm_tasks(
+    header: &SolHeader,
+    data: &[u8],
+    frame: usize,
+    total_frames: usize,
+    channels: usize,
+    tasks: usize,
+    schedule: &ConversionSchedule,
+    cancel: Option<&AtomicBool>,
+) -> R<(Vec<i16>, usize)> {
     schedule.prepare_workers()?;
     let base = total_frames / tasks;
     let rem = total_frames % tasks;
@@ -760,7 +1209,7 @@ fn decode_pcm_parallel_with_schedule(
 }
 
 /// One 16-bit SOL ADPCM step: sign bit `0x80`, index `code & 0x7F`, clipped
-/// to the signed 16-bit PCM domain `i16::MIN..=i16::MAX` (Sierra Audio
+/// to the signed 16-bit PCM domain `i16::MIN..=i16::MAX` (audio container
 /// reference).
 fn step_t7(cur: i32, byte: u8) -> i32 {
     let next = if byte & 0x80 != 0 {
@@ -773,9 +1222,10 @@ fn step_t7(cur: i32, byte: u8) -> i32 {
 
 /// 8-bit DPCM decode. Mono processes the higher nibble first with one state;
 /// stereo carries the left channel in the higher nibble and the right in the
-/// lower one, each with its own state (Sierra Audio / Sierra DPCM references).
-/// States clip to the unsigned 8-bit PCM domain `u8::MIN..=u8::MAX` and
-/// convert exactly into signed 16-bit PCM via `(sample - 128) * 256`.
+/// lower one, each with its own state (audio container and DPCM coding
+/// references). States clip to the unsigned 8-bit PCM domain
+/// `u8::MIN..=u8::MAX` and convert exactly into signed 16-bit PCM via
+/// `(sample - 128) * 256`.
 fn dpcm8(data: &[u8], table: &[i16; 16], stereo: bool, cancel: Option<&AtomicBool>) -> Vec<i16> {
     let mut out = Vec::with_capacity(data.len() * 2);
     if stereo {
@@ -815,7 +1265,7 @@ fn dpcm8(data: &[u8], table: &[i16; 16], stereo: bool, cancel: Option<&AtomicBoo
 
 /// 16-bit SOL ADPCM decode. Stereo carries the left channel in the first
 /// byte of each pair and the right in the second, each with its own state;
-/// an odd trailing byte is an incomplete frame and is dropped (Sierra Audio
+/// an odd trailing byte is an incomplete frame and is dropped (audio container
 /// reference).
 fn dpcm16(data: &[u8], stereo: bool, cancel: Option<&AtomicBool>) -> Vec<i16> {
     if !stereo {
@@ -854,7 +1304,7 @@ mod tests {
     use super::*;
     use std::fs;
 
-    /// A classic-layout file: the 13-byte AUDHeader plus padding up to
+    /// A classic-layout record: the 13-byte AUDHeader plus padding up to
     /// `shift + 2`, then the payload.
     fn sol_file(
         version: u8,
@@ -875,7 +1325,7 @@ mod tests {
         out
     }
 
-    /// A modern-layout file: the 11-byte header, then the payload.
+    /// A modern-layout record: the 11-byte header, then the payload.
     fn modern_file(version: u8, rate: u32, flags: u8, size: u16, payload: &[u8]) -> Vec<u8> {
         let mut out = vec![version, 0x0B, b'S', b'O', b'L', 0x00];
         out.extend_from_slice(&(rate as u16).to_le_bytes());
@@ -928,9 +1378,40 @@ mod tests {
     }
 
     #[test]
+    fn incomplete_trailing_pcm_samples_and_frames_are_refused() {
+        // 1-byte mono 16-bit signed PCM (flags 0x0C) and unsigned 16-bit PCM (flags 0x04).
+        for flags in [0x04u8, 0x0C] {
+            let bytes = modern_file(0x0D, 22050, flags, 1, &[0x42]);
+            let err = probe(&bytes, bytes.len() as u64, PcmEndianness::LittleEndian)
+                .expect_err("1-byte 16-bit PCM must be refused");
+            assert!(err.contains("Incomplete trailing PCM sample"), "{err}");
+
+            // 3-byte mono 16-bit PCM leaves a trailing byte.
+            let bytes3 = modern_file(0x0D, 22050, flags, 3, &[0x01, 0x02, 0x03]);
+            let err3 = probe(&bytes3, bytes3.len() as u64, PcmEndianness::LittleEndian)
+                .expect_err("3-byte 16-bit PCM must be refused");
+            assert!(err3.contains("Incomplete trailing PCM sample"), "{err3}");
+        }
+
+        // 1-byte stereo 8-bit PCM (flags 0x10 unsigned, 0x18 signed) is an incomplete stereo frame.
+        for flags in [0x10u8, 0x18] {
+            let bytes = modern_file(0x0D, 22050, flags, 1, &[0x80]);
+            let err = probe(&bytes, bytes.len() as u64, PcmEndianness::LittleEndian)
+                .expect_err("1-byte stereo 8-bit PCM must be refused");
+            assert!(err.contains("Incomplete trailing PCM frame"), "{err}");
+        }
+
+        // 2-byte stereo 16-bit PCM (flags 0x1C signed, 0x14 unsigned) has only one channel sample.
+        for flags in [0x14u8, 0x1C] {
+            let bytes = modern_file(0x0D, 22050, flags, 2, &[0x00, 0x10]);
+            let err = probe(&bytes, bytes.len() as u64, PcmEndianness::LittleEndian)
+                .expect_err("2-byte stereo 16-bit PCM must be refused");
+            assert!(err.contains("Incomplete trailing PCM frame"), "{err}");
+        }
+    }
+
+    #[test]
     fn trailing_bytes_past_declared_payload_are_refused_for_both_layouts() {
-        // Classic layout with any trailing bytes (1, 2, 3, 4) must be refused
-        // rather than silently accepted under an uncited tail tolerance.
         for tail in 1usize..=4 {
             let mut bytes = sol_file(0x8D, 12, 22050, 0x00, 64, &[0x80; 64]);
             bytes.extend(std::iter::repeat_n(0xEEu8, tail));
@@ -942,7 +1423,6 @@ mod tests {
             );
         }
 
-        // Classic layout with bShift = 11 and trailing bytes must also be refused.
         for tail in 1usize..=4 {
             let mut bytes = sol_file(0x8D, 11, 22050, 0x00, 64, &[0x80; 64]);
             bytes.extend(std::iter::repeat_n(0xEEu8, tail));
@@ -954,8 +1434,6 @@ mod tests {
             );
         }
 
-        // Modern layout with non-zero leading payload bytes and any trailing
-        // bytes (1..=4) must be refused.
         for tail in 1usize..=4 {
             let mut bytes = modern_file(0x0D, 22050, 0x00, 64, &[0x80; 64]);
             bytes.extend(std::iter::repeat_n(0xEEu8, tail));
@@ -967,9 +1445,6 @@ mod tests {
             );
         }
 
-        // A modern-layout file whose payload begins with two zero bytes and
-        // has no trailing bytes reads as modern; 1, 3, or 4 trailing bytes
-        // are refused.
         let mut payload = vec![0x00u8, 0x00];
         payload.extend_from_slice(&[0x11; 62]);
         let exact = modern_file(0x0D, 22050, 0x00, payload.len() as u16, &payload);
@@ -991,10 +1466,91 @@ mod tests {
     }
 
     #[test]
+    fn sequential_aud_and_sfx_containers_parse_and_decode_every_record() {
+        let rec0 = sol_file(0x8D, 12, 22050, 0x0C, 8, &[0x10, 0x00, 0x20, 0x00, 0xF0, 0xFF, 0x00, 0x00]);
+        let rec1 = sol_file(0x8D, 11, 11025, 0x01, 3, &[0x01, 0x8F, 0x77]);
+        let rec2 = sol_file(0x0D, 12, 22050, 0x08, 4, &[0x00, 0x7F, 0x80, 0xFF]);
+
+        let mut container_bytes = Vec::new();
+        let off0 = 0u64;
+        container_bytes.extend_from_slice(&rec0);
+        let off1 = container_bytes.len() as u64;
+        container_bytes.extend_from_slice(&rec1);
+        let off2 = container_bytes.len() as u64;
+        container_bytes.extend_from_slice(&rec2);
+
+        let container =
+            probe_container(&container_bytes, PcmEndianness::LittleEndian).expect("container");
+        assert_eq!(container.records.len(), 3);
+        assert_eq!(container.records[0].offset, off0);
+        assert_eq!(container.records[0].header.encoding, SolEncoding::PcmS16Le);
+        assert_eq!(container.records[0].header.sample_rate, 22050);
+        assert_eq!(container.records[1].offset, off1);
+        assert_eq!(container.records[1].header.encoding, SolEncoding::Dpcm8Old);
+        assert_eq!(container.records[1].header.sample_rate, 11025);
+        assert_eq!(container.records[2].offset, off2);
+        assert_eq!(container.records[2].header.encoding, SolEncoding::PcmS8);
+
+        let t0 = decode_record_bytes_with_workers(
+            &container_bytes,
+            0,
+            PcmEndianness::LittleEndian,
+            1,
+            0,
+            None,
+        )
+        .expect("rec 0");
+        assert_eq!(t0.samples, vec![16, 32, -16, 0]);
+
+        let t1 = decode_record_bytes_with_workers(
+            &container_bytes,
+            1,
+            PcmEndianness::LittleEndian,
+            1,
+            0,
+            None,
+        )
+        .expect("rec 1");
+        assert_eq!(t1.samples, vec![0, 256, -5120, -5120, 256, 5632]);
+
+        let t2 = decode_record_bytes_with_workers(
+            &container_bytes,
+            2,
+            PcmEndianness::LittleEndian,
+            1,
+            0,
+            None,
+        )
+        .expect("rec 2");
+        assert_eq!(t2.samples, vec![0, 32512, -32768, -256]);
+
+        let err = decode_record_bytes_with_workers(
+            &container_bytes,
+            3,
+            PcmEndianness::LittleEndian,
+            1,
+            0,
+            None,
+        )
+        .expect_err("out of range");
+        assert!(err.contains("out of range"), "{err}");
+
+        // Truncated second record must fail container validation.
+        let truncated = &container_bytes[..container_bytes.len() - 1];
+        let err = probe_container(truncated, PcmEndianness::LittleEndian)
+            .expect_err("truncated sequential container");
+        assert!(err.contains("Truncated") || err.contains("Invalid SOL file length"), "{err}");
+
+        // Unexplained trailing bytes after a valid sequential container must fail.
+        let mut with_tail = container_bytes.clone();
+        with_tail.extend_from_slice(&[0xDE, 0xAD, 0xBE, 0xEF]);
+        let err = probe_container(&with_tail, PcmEndianness::LittleEndian)
+            .expect_err("trailing garbage after sequential container");
+        assert!(err.contains("Invalid SOL file length"), "{err}");
+    }
+
+    #[test]
     fn a_truncated_classic_file_is_refused_instead_of_read_as_modern() {
-        // A classic file cut in half no longer fits its 32-bit size, and
-        // the modern reading leaves most of the file unexplained, so the
-        // header describes no payload the file carries.
         let payload = vec![0x33u8; 4096];
         let bytes = sol_file(0x8D, 11, 22050, 0x01, payload.len() as u64, &payload);
         let mut truncated = bytes[..bytes.len() - 2048].to_vec();
@@ -1011,7 +1567,6 @@ mod tests {
 
     #[test]
     fn a_file_neither_layout_explains_is_refused() {
-        // The header declares a 16-bit payload the file does not carry.
         let bytes = modern_file(0x0D, 22050, 0x00, 400, &[0x00; 100]);
         let err =
             probe(&bytes, bytes.len() as u64, PcmEndianness::LittleEndian).expect_err("truncated");
@@ -1023,127 +1578,137 @@ mod tests {
     fn the_low_pass_filter_averages_each_sample_with_the_one_two_later() {
         let mut samples: Vec<i16> = (0..8i16).map(|i| i * 1000).collect();
         apply_low_pass_filter(&mut samples);
-        // FilteredSound[i] = (Sound[i] + Sound[i+2]) / 2, with the last two
-        // positions left as they were.
         assert_eq!(
             samples,
             vec![1000, 2000, 3000, 4000, 5000, 6000, 6000, 7000]
         );
 
-        // A negative sum truncates toward zero, like the reference's
-        // integer division.
         let mut samples = vec![-3i16, 0, -4, 0];
         apply_low_pass_filter(&mut samples);
         assert_eq!(samples, vec![-3, 0, -4, 0]);
 
-        // Short tracks pass through untouched.
         let mut samples = vec![7i16, 9];
         apply_low_pass_filter(&mut samples);
         assert_eq!(samples, vec![7, 9]);
     }
 
     #[test]
-    fn version_bytes_and_flags_route_to_the_documented_codings() {
-        // Sierra Audio reference flags: 0x01 DPCM, 0x04 16-bit, 0x10 stereo.
+    fn version_bytes_and_flags_route_to_the_documented_codings_including_signedness() {
+        // Container reference flags: 0x01 DPCM, 0x04 16-bit, 0x08 signed, 0x10 stereo.
+        // 8-bit DPCM: version 0x8D -> old table, other versions -> new table.
         assert_eq!(
             probe_synthetic(0x8D, 0x01, PcmEndianness::LittleEndian).encoding,
             SolEncoding::Dpcm8Old
         );
         assert_eq!(
-            probe_synthetic(0x8D, 0x00, PcmEndianness::LittleEndian).encoding,
-            SolEncoding::PcmU8
+            probe_synthetic(0x0D, 0x01, PcmEndianness::LittleEndian).encoding,
+            SolEncoding::Dpcm8New
         );
-        // The 0x8D routing ignores the 16-bit flag (0x04).
-        let h = probe_synthetic(0x8D, 0x04, PcmEndianness::LittleEndian);
-        assert_eq!(h.encoding, SolEncoding::PcmU8);
-        assert_eq!(h.channels, 1);
-        // With the DPCM bit set as well (0x05), the 16-bit flag changes nothing.
+        assert_eq!(
+            probe_synthetic(0x0D, 0x11, PcmEndianness::LittleEndian).encoding,
+            SolEncoding::Dpcm8New
+        );
+
+        // 16-bit DPCM: flags 0x01 | 0x04 = 0x05 (with optional signed 0x08 / stereo 0x10).
         assert_eq!(
             probe_synthetic(0x8D, 0x05, PcmEndianness::LittleEndian).encoding,
-            SolEncoding::Dpcm8Old
+            SolEncoding::Dpcm16
         );
-        // 0x10 alone is stereo 8-bit PCM (not mono 16-bit).
-        let stereo_u8 = probe_synthetic(0x0D, 0x10, PcmEndianness::LittleEndian);
-        assert_eq!(stereo_u8.encoding, SolEncoding::PcmU8);
-        assert_eq!(stereo_u8.channels, 2);
-        // 0x04 alone is mono 16-bit PCM (not stereo 8-bit).
-        let mono_s16 = probe_synthetic(0x0D, 0x04, PcmEndianness::LittleEndian);
-        assert_eq!(mono_s16.encoding, SolEncoding::PcmS16Le);
-        assert_eq!(mono_s16.channels, 1);
         assert_eq!(
-            probe_synthetic(0x0D, 0x04, PcmEndianness::BigEndian).encoding,
-            SolEncoding::PcmS16Be
+            probe_synthetic(0x0D, 0x05, PcmEndianness::LittleEndian).encoding,
+            SolEncoding::Dpcm16
         );
-        // 0x15 = DPCM (0x01) | 16-bit (0x04) | stereo (0x10).
         let stereo_dpcm16 = probe_synthetic(0x0D, 0x15, PcmEndianness::LittleEndian);
         assert_eq!(stereo_dpcm16.encoding, SolEncoding::Dpcm16);
         assert_eq!(stereo_dpcm16.channels, 2);
-        // 0x05 = DPCM (0x01) | 16-bit (0x04), mono.
-        let mono_dpcm16 = probe_synthetic(0x0D, 0x05, PcmEndianness::LittleEndian);
-        assert_eq!(mono_dpcm16.encoding, SolEncoding::Dpcm16);
-        assert_eq!(mono_dpcm16.channels, 1);
-        // 0x11 = DPCM (0x01) | stereo (0x10), 8-bit new DPCM.
-        let stereo_dpcm8 = probe_synthetic(0x0D, 0x11, PcmEndianness::LittleEndian);
-        assert_eq!(stereo_dpcm8.encoding, SolEncoding::Dpcm8New);
-        assert_eq!(stereo_dpcm8.channels, 2);
-        // 0x14 = 16-bit (0x04) | stereo (0x10), signed 16-bit stereo PCM.
-        let stereo_s16 = probe_synthetic(0x0D, 0x14, PcmEndianness::LittleEndian);
-        assert_eq!(stereo_s16.encoding, SolEncoding::PcmS16Le);
-        assert_eq!(stereo_s16.channels, 2);
-        assert_eq!(
-            probe_synthetic(0x0D, 0x14, PcmEndianness::BigEndian).encoding,
-            SolEncoding::PcmS16Be
-        );
-        assert_eq!(
-            probe_synthetic(0x0D, 0x00, PcmEndianness::LittleEndian).encoding,
-            SolEncoding::PcmU8
-        );
-        assert_eq!(
-            probe_synthetic(0x8D, 0x01, PcmEndianness::LittleEndian).channels,
-            1
-        );
+
+        // Uncompressed 8-bit PCM: 0x00 unsigned, 0x08 signed (both 0x8D and 0x0D).
+        for version in [0x8Du8, 0x0D] {
+            let u8_mono = probe_synthetic(version, 0x00, PcmEndianness::LittleEndian);
+            assert_eq!(u8_mono.encoding, SolEncoding::PcmU8);
+            assert_eq!(u8_mono.channels, 1);
+
+            let s8_mono = probe_synthetic(version, 0x08, PcmEndianness::LittleEndian);
+            assert_eq!(s8_mono.encoding, SolEncoding::PcmS8);
+            assert_eq!(s8_mono.channels, 1);
+
+            let u8_stereo = probe_synthetic(version, 0x10, PcmEndianness::LittleEndian);
+            assert_eq!(u8_stereo.encoding, SolEncoding::PcmU8);
+            assert_eq!(u8_stereo.channels, 2);
+
+            let s8_stereo = probe_synthetic(version, 0x18, PcmEndianness::LittleEndian);
+            assert_eq!(s8_stereo.encoding, SolEncoding::PcmS8);
+            assert_eq!(s8_stereo.channels, 2);
+        }
+
+        // Uncompressed 16-bit PCM: 0x04 unsigned, 0x0C (0x04 | 0x08) signed (both 0x8D and 0x0D).
+        for version in [0x8Du8, 0x0D] {
+            let u16_le = probe_synthetic(version, 0x04, PcmEndianness::LittleEndian);
+            assert_eq!(u16_le.encoding, SolEncoding::PcmU16Le);
+            assert_eq!(u16_le.channels, 1);
+            assert_eq!(
+                probe_synthetic(version, 0x04, PcmEndianness::BigEndian).encoding,
+                SolEncoding::PcmU16Be
+            );
+
+            let s16_le = probe_synthetic(version, 0x0C, PcmEndianness::LittleEndian);
+            assert_eq!(s16_le.encoding, SolEncoding::PcmS16Le);
+            assert_eq!(s16_le.channels, 1);
+            assert_eq!(
+                probe_synthetic(version, 0x0C, PcmEndianness::BigEndian).encoding,
+                SolEncoding::PcmS16Be
+            );
+
+            let s16_stereo = probe_synthetic(version, 0x1C, PcmEndianness::LittleEndian);
+            assert_eq!(s16_stereo.encoding, SolEncoding::PcmS16Le);
+            assert_eq!(s16_stereo.channels, 2);
+            assert_eq!(
+                probe_synthetic(version, 0x1C, PcmEndianness::BigEndian).encoding,
+                SolEncoding::PcmS16Be
+            );
+        }
     }
 
     #[test]
     fn frame_counts_and_durations_follow_the_encoding_geometry() {
-        // Old DPCM mono (0x01): two samples per payload byte.
         assert_eq!(
             probe_synthetic(0x8D, 0x01, PcmEndianness::LittleEndian).frames(),
             128
         );
-        // New DPCM stereo (0x01 | 0x10 = 0x11): one frame per payload byte.
         assert_eq!(
             probe_synthetic(0x0D, 0x11, PcmEndianness::LittleEndian).frames(),
             64
         );
-        // 16-bit ADPCM mono (0x01 | 0x04 = 0x05): one sample per payload byte.
         assert_eq!(
             probe_synthetic(0x0D, 0x05, PcmEndianness::LittleEndian).frames(),
             64
         );
-        // 16-bit ADPCM stereo (0x01 | 0x04 | 0x10 = 0x15): two bytes per frame.
         assert_eq!(
             probe_synthetic(0x0D, 0x15, PcmEndianness::LittleEndian).frames(),
             32
         );
-        // Unsigned 8-bit PCM mono (0x00): one frame per payload byte.
         assert_eq!(
             probe_synthetic(0x8D, 0x00, PcmEndianness::LittleEndian).frames(),
             64
         );
-        // Unsigned 8-bit PCM stereo (0x10): two payload bytes per frame.
+        assert_eq!(
+            probe_synthetic(0x0D, 0x08, PcmEndianness::LittleEndian).frames(),
+            64
+        );
         assert_eq!(
             probe_synthetic(0x0D, 0x10, PcmEndianness::LittleEndian).frames(),
             32
         );
-        // Signed 16-bit PCM mono (0x04): two payload bytes per frame.
         assert_eq!(
             probe_synthetic(0x0D, 0x04, PcmEndianness::LittleEndian).frames(),
             32
         );
-        // Signed 16-bit PCM stereo (0x04 | 0x10 = 0x14): four payload bytes per frame.
         assert_eq!(
-            probe_synthetic(0x0D, 0x14, PcmEndianness::LittleEndian).frames(),
+            probe_synthetic(0x0D, 0x0C, PcmEndianness::LittleEndian).frames(),
+            32
+        );
+        assert_eq!(
+            probe_synthetic(0x0D, 0x1C, PcmEndianness::LittleEndian).frames(),
             16
         );
 
@@ -1155,26 +1720,22 @@ mod tests {
 
     #[test]
     fn malformed_headers_report_scoped_errors() {
-        // A payload shorter than the header declares.
         let bytes = modern_file(0x0D, 22050, 0x01, 200, &[0x00; 50]);
         let err =
             probe(&bytes, bytes.len() as u64, PcmEndianness::LittleEndian).expect_err("truncated");
         assert!(err.contains("Truncated"), "{err}");
         assert!(err.contains("200"), "{err}");
 
-        // A zero sample rate.
         let bytes = sol_file(0x8D, 12, 0, 0x01, 64, &[0; 64]);
         let err = probe(&bytes, bytes.len() as u64, PcmEndianness::LittleEndian).expect_err("rate");
         assert!(err.contains("zero sample rate"), "{err}");
 
-        // A missing SOL marker.
         let mut bytes = sol_file(0x8D, 12, 22050, 0x01, 64, &[0; 64]);
         bytes[2] = b'X';
         let err =
             probe(&bytes, bytes.len() as u64, PcmEndianness::LittleEndian).expect_err("marker");
         assert!(err.contains("marker is missing"), "{err}");
 
-        // A buffer too short to carry any header.
         let err = probe(
             &[0x8D, 0x0C, b'S', b'O', b'L', 0x00, 0x22, 0x56, 0x01, 0x80],
             10,
@@ -1210,12 +1771,17 @@ mod tests {
     #[test]
     fn labels_and_predicates_name_every_coding() {
         assert_eq!(SolEncoding::PcmU8.label(), "pcm_u8");
+        assert_eq!(SolEncoding::PcmS8.label(), "pcm_s8");
+        assert_eq!(SolEncoding::PcmU16Le.label(), "pcm_u16_le");
+        assert_eq!(SolEncoding::PcmU16Be.label(), "pcm_u16_be");
         assert_eq!(SolEncoding::PcmS16Le.label(), "pcm_s16_le");
         assert_eq!(SolEncoding::PcmS16Be.label(), "pcm_s16_be");
         assert_eq!(SolEncoding::Dpcm8Old.label(), "dpcm8_old");
         assert_eq!(SolEncoding::Dpcm8New.label(), "dpcm8_new");
         assert_eq!(SolEncoding::Dpcm16.label(), "dpcm16");
         assert!(SolEncoding::PcmU8.is_pcm() && !SolEncoding::PcmU8.is_dpcm());
+        assert!(SolEncoding::PcmS8.is_pcm() && !SolEncoding::PcmS8.is_dpcm());
+        assert!(SolEncoding::PcmU16Le.is_pcm() && !SolEncoding::PcmU16Le.is_dpcm());
         assert!(SolEncoding::Dpcm16.is_dpcm() && !SolEncoding::Dpcm16.is_pcm());
         assert_eq!(SolHeaderVersion::Classic.label(), "classic");
         assert_eq!(SolHeaderVersion::Modern.label(), "modern");
@@ -1225,27 +1791,40 @@ mod tests {
     }
 
     #[test]
-    fn unsigned_eight_bit_samples_map_exactly_into_the_sixteen_bit_domain() {
+    fn signed_and_unsigned_eight_bit_samples_map_exactly_into_sixteen_bit_domain() {
         assert_eq!(
             decode_pcm(&SolEncoding::PcmU8, &[0x80, 0x00, 0xFF]),
             vec![0, -32768, 32512]
         );
+        assert_eq!(
+            decode_pcm(&SolEncoding::PcmS8, &[0x00, 0x80, 0x7F, 0xFF]),
+            vec![0, -32768, 32512, -256]
+        );
     }
 
     #[test]
-    fn sixteen_bit_pcm_honors_the_selected_byte_order() {
-        let bytes = [0x00u8, 0x80, 0xFF, 0x7F];
+    fn sixteen_bit_pcm_honors_signedness_and_byte_order() {
+        let bytes = [0x00u8, 0x80, 0xFF, 0x7F, 0x00, 0x00, 0xFF, 0xFF];
         assert_eq!(
             decode_pcm(&SolEncoding::PcmS16Le, &bytes),
-            vec![-32768, 32767]
+            vec![-32768, 32767, 0, -1]
         );
-        assert_eq!(decode_pcm(&SolEncoding::PcmS16Be, &bytes), vec![128, -129]);
+        assert_eq!(
+            decode_pcm(&SolEncoding::PcmS16Be, &bytes),
+            vec![128, -129, 0, -1]
+        );
+        assert_eq!(
+            decode_pcm(&SolEncoding::PcmU16Le, &bytes),
+            vec![0, -1, -32768, 32767]
+        );
+        assert_eq!(
+            decode_pcm(&SolEncoding::PcmU16Be, &bytes),
+            vec![-32640, 32639, -32768, 32767]
+        );
     }
 
     #[test]
     fn old_eight_bit_dpcm_follows_the_documented_recurrence() {
-        // Hand-computed against the old delta table: the state walks
-        // 128, 129, 108, 108, 129, 150 mapped through (value - 128) * 256.
         assert_eq!(
             dpcm8(&[0x01, 0x8F, 0x77], &DPCM_OLD, false, None),
             vec![0, 256, -5120, -5120, 256, 5632]
@@ -1266,14 +1845,11 @@ mod tests {
 
     #[test]
     fn stereo_eight_bit_dpcm_splits_nibbles_across_two_states() {
-        // 0x1E: the left channel steps +1 from 128, the right steps -1.
         assert_eq!(dpcm8(&[0x1E], &DPCM_OLD, true, None), vec![256, -256]);
     }
 
     #[test]
-    fn sixteen_bit_adpcm_follows_the_seventy_bit_table() {
-        // T7[0x41] is 0x300: the wiki table rows are eight values wide, so
-        // index 65 lands on row 8, position 1.
+    fn sixteen_bit_adpcm_follows_the_seven_bit_table() {
         assert_eq!(
             dpcm16(&[0x00, 0x01, 0x81, 0x41, 0xC1], false, None),
             vec![0, 8, 0, 768, 0]
@@ -1360,19 +1936,49 @@ mod tests {
     }
 
     #[test]
-    fn decode_bytes_round_trips_modern_sixteen_bit_pcm() {
+    fn decode_bytes_round_trips_modern_sixteen_bit_signed_pcm() {
         let mut payload = Vec::new();
         for i in 0i16..64 {
             payload.extend_from_slice(&i.to_le_bytes());
         }
-        let bytes = modern_file(0x0D, 22050, 0x14, 128, &payload);
+        // 0x1C = 16-bit (0x04) | signed (0x08) | stereo (0x10).
+        let bytes = modern_file(0x0D, 22050, 0x1C, 128, &payload);
         let track = decode_bytes(&bytes, PcmEndianness::LittleEndian).expect("decode");
         assert_eq!(track.header.header_version, SolHeaderVersion::Modern);
+        assert_eq!(track.header.encoding, SolEncoding::PcmS16Le);
         assert_eq!(track.samples, (0i16..64).collect::<Vec<_>>());
         assert_eq!(track.frames(), 32);
         let big = decode_bytes(&bytes, PcmEndianness::BigEndian).expect("decode");
         assert_eq!(big.header.encoding, SolEncoding::PcmS16Be);
         assert_ne!(big.samples, track.samples);
+    }
+
+    #[test]
+    fn small_pcm_inputs_only_start_workers_for_available_tasks() {
+        // Two frames on an unstarted 32-worker schedule must NOT spin up the
+        // 31-thread pool; it must use a 2-task scoped schedule and leave the
+        // 32-worker schedule's pool uninitialized.
+        let bytes = modern_file(0x0D, 22050, 0x0C, 4, &[0x10, 0x00, 0x20, 0x00]);
+        let schedule = ConversionSchedule::new(32, 4096);
+        let track = decode_bytes_with_schedule(&bytes, PcmEndianness::LittleEndian, &schedule, None)
+            .expect("2-frame decode");
+        assert_eq!(track.samples, vec![16, 32]);
+        assert!(track.workers_used >= 1 && track.workers_used <= 2);
+        assert_eq!(
+            schedule.started_pool_threads(),
+            0,
+            "32-worker schedule must not start 31 idle threads for 2 frames"
+        );
+        assert!(schedule.observed_workers() >= 1 && schedule.observed_workers() <= 2);
+
+        // Even an explicit huge worker setting on a 2-frame file spawns at
+        // most 1 background worker (2 tasks total) without capping the user
+        // setting or failing to spawn threads.
+        let track_large =
+            decode_bytes_with_workers(&bytes, PcmEndianness::LittleEndian, 1024, 0, None)
+                .expect("2-frame decode with workers=1024");
+        assert_eq!(track_large.samples, vec![16, 32]);
+        assert!(track_large.workers_used >= 1 && track_large.workers_used <= 2);
     }
 
     // Regression fragments taken from real samples: an old-DPCM fragment,
@@ -1448,8 +2054,6 @@ mod tests {
             0x06, 0x87, 0x02, 0x85, 0x00, 0x81, 0x01, 0x03, 0x88, 0x00, 0x85, 0x02, 0x84, 0x03,
             0x88, 0x03,
         ];
-        // A classic header carrying the 0x0D version byte: the layout and
-        // the version are orthogonal.
         let bytes = sol_file(0x0D, 12, 22050, 0x1D, FRAGMENT.len() as u64, &FRAGMENT);
         let track = decode_bytes(&bytes, PcmEndianness::LittleEndian).expect("decode");
         assert_eq!(track.header.header_version, SolHeaderVersion::Classic);
@@ -1483,7 +2087,7 @@ mod tests {
     fn decode_file_parallel_matches_sequential() {
         let path = std::env::temp_dir().join("sol-audio-parallel-check.sol");
         let payload: Vec<u8> = (0u32..8192).map(|i| (i % 251) as u8).collect();
-        fs::write(&path, sol_file(0x0D, 12, 22050, 0x14, 8192, &payload)).expect("write");
+        fs::write(&path, sol_file(0x0D, 12, 22050, 0x1C, 8192, &payload)).expect("write");
         let cancel = AtomicBool::new(false);
         let serial =
             decode_file(&path, PcmEndianness::LittleEndian, 1, 0, &cancel).expect("serial");
@@ -1496,7 +2100,6 @@ mod tests {
             "parallel PCM decode should use multiple workers, got {}",
             parallel.workers_used
         );
-        // 8192 payload bytes of stereo 16-bit PCM hold 4096 samples.
         assert_eq!(serial.samples.len(), 4096);
         fs::remove_file(&path).ok();
     }
@@ -1504,7 +2107,7 @@ mod tests {
     #[test]
     fn decode_bytes_uses_parallel_workers_for_pcm_and_honors_explicit_workers() {
         let payload: Vec<u8> = (0u32..32_768).map(|i| (i % 251) as u8).collect();
-        let bytes = sol_file(0x0D, 12, 22050, 0x04, payload.len() as u64, &payload);
+        let bytes = sol_file(0x0D, 12, 22050, 0x0C, payload.len() as u64, &payload);
         let single = decode_bytes_with_workers(&bytes, PcmEndianness::LittleEndian, 1, 0, None)
             .expect("single");
         let explicit = decode_bytes_with_workers(&bytes, PcmEndianness::LittleEndian, 3, 0, None)
@@ -1520,7 +2123,6 @@ mod tests {
                 "decode_bytes should decode PCM in parallel when multiple cores exist"
             );
         }
-        // DPCM remains sequential regardless of worker request.
         let dpcm_bytes = sol_file(0x0D, 12, 22050, 0x01, 4096, &[0x37; 4096]);
         let dpcm = decode_bytes_with_workers(&dpcm_bytes, PcmEndianness::LittleEndian, 4, 0, None)
             .expect("dpcm");
