@@ -6766,6 +6766,16 @@ fn replay_gain_lines(response: &OperationValue) -> Vec<String> {
         {
             lines.push("No ReplayGain tags".into());
         }
+        if let Some(weighting) = row.get("channel_weighting") {
+            if let (Some(channels), Some(weight)) = (
+                weighting["channels"].as_u64(),
+                weighting["weight"].as_f64(),
+            ) {
+                lines.push(format!(
+                    "{channels} channels · no declared layout · weight {weight:.1} each"
+                ));
+            }
+        }
         let play = &row["playback"];
         if let Some(gain) = play["applied_gain_db"].as_f64() {
             let mode = play["used"].as_str().unwrap_or_default();
@@ -17073,7 +17083,7 @@ impl OperationPanel {
                 "output" | "output_directory" | "overwrite" => {
                     editing && !self.effective_bool("in_place")
                 }
-                "workers" | "target_lufs" | "peak_mode" => {
+                "workers" | "target_lufs" | "peak_mode" | "undocumented_channels" => {
                     matches!(self.action, "analyze" | "write")
                 }
                 "playback_mode" | "preamp_db" | "prevent_clipping" | "hardware" => {
@@ -28706,6 +28716,9 @@ impl App {
                         ("audio_stereo_widening", "resource_mode") => "Resource mode".into(),
                         ("replay_gain_tagging", "resource_mode") => "Resource mode".into(),
                         ("replay_gain_tagging", "peak_mode") => "Peak measurement".into(),
+                        ("replay_gain_tagging", "undocumented_channels") => {
+                            "Unnamed channels".into()
+                        }
                         ("replay_gain_tagging", "playback_mode") => "Saved gain".into(),
                         ("ircam_audio_import", "format") => "Output format".into(),
                         ("ircam_audio_import", "resource_mode") => "Resource mode".into(),

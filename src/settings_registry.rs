@@ -7908,8 +7908,8 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
     ),
     (
         "replay_gain_tagging",
-        "ReplayGain track and album loudness, peak tags and playback without changing encoded audio (action, source, sources, output, output_directory, in_place, overwrite, target_lufs, peak_mode, playback_mode, preamp_db, prevent_clipping, hardware, workers, resource_mode)",
-        r#"{"target_lufs":-18.0,"peak_mode":"sample","playback_mode":"track","preamp_db":0.0,"prevent_clipping":true,"hardware":true,"workers":0,"resource_mode":"auto"}"#,
+        "ReplayGain track and album loudness, peak tags and playback without changing encoded audio (action, source, sources, output, output_directory, in_place, overwrite, target_lufs, peak_mode, undocumented_channels, playback_mode, preamp_db, prevent_clipping, hardware, workers, resource_mode)",
+        r#"{"target_lufs":-18.0,"peak_mode":"sample","undocumented_channels":"equal","playback_mode":"track","preamp_db":0.0,"prevent_clipping":true,"hardware":true,"workers":0,"resource_mode":"auto"}"#,
     ),
     (
         "loudness_normalizer",
