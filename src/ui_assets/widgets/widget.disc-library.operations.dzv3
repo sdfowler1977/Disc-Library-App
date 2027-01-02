@@ -4,7 +4,7 @@
   "id": "widget.disc-library.operations",
   "surface_identity": "page.disc-library.operations",
   "title": "Operations",
-  "content_digest": "sha256:0afdb6f55f51a3dfefc044f8baf711148992cf249ce270920fa50ff5b2161d2f",
+  "content_digest": "sha256:61efa5d76f21907cb3be9926d6df78995255149d39797e3fb962441629d3cd4c",
   "controls": {
     "teletext_subtitles": {
       "label": "Teletext subtitles",
@@ -903,6 +903,40 @@
         "start_ms:uint",
         "end_ms:uint",
         "workers:uint"
+      ]
+    },
+    "playback_preview_thumbnails": {
+      "label": "Playback preview thumbnails",
+      "actions": ["generate", "regenerate", "cancel", "export", "lookup", "status"],
+      "fields": [
+        "source:path",
+        "output_dir:path",
+        "interval_seconds:float",
+        "chapter_thumbnails:bool",
+        "thumbnail_width:uint",
+        "thumbnail_height:uint",
+        "scale_filter:choice:nearest|bilinear|box",
+        "fit:choice:contain|stretch|crop",
+        "background:text",
+        "label_timestamp:bool",
+        "label_chapter:bool",
+        "label_px:uint",
+        "label_color:text",
+        "sheet_rows:uint",
+        "sheet_columns:uint",
+        "sheet_spacing:uint",
+        "sheet_margin:uint",
+        "sheet_cell_width:uint",
+        "sheet_cell_height:uint",
+        "sheet_name_pattern:text",
+        "format:choice:png|jpeg|webp",
+        "index_name:text",
+        "sheet_index_name:text",
+        "start_ms:uint",
+        "end_ms:uint",
+        "workers:uint",
+        "force:bool",
+        "position_ms:uint"
       ]
     },
     "hdr_metadata": {

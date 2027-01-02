@@ -8272,6 +8272,107 @@ fn format_contact_sheet_lines(response: &OperationValue) -> Vec<String> {
     lines
 }
 
+fn format_playback_preview_thumbnails_lines(response: &OperationValue) -> Vec<String> {
+    let mut lines = Vec::new();
+    let action = response["action"].as_str().unwrap_or("generate");
+    match action {
+        "export" => {
+            let sheets = response["sheets"].as_u64().unwrap_or(0);
+            let width = response["sheet_width"].as_u64().unwrap_or(0);
+            let height = response["sheet_height"].as_u64().unwrap_or(0);
+            let rows = response["rows"].as_u64().unwrap_or(0);
+            let columns = response["columns"].as_u64().unwrap_or(0);
+            let cells = response["cells"].as_u64().unwrap_or(0);
+            let format = response["format"].as_str().unwrap_or("png").to_uppercase();
+            let sheet_word = if sheets == 1 { "sheet" } else { "sheets" };
+            lines.push(format!(
+                "{cells} cells on {sheets} {sheet_word} · {width} x {height} {format}"
+            ));
+            lines.push(format!("{rows} x {columns} grid"));
+        }
+        "lookup" => {
+            let position = response["position_ms"].as_u64().unwrap_or(0);
+            let preview = &response["preview"];
+            match preview["file"].as_str() {
+                Some(file) => {
+                    let timestamp = preview["timestamp_ms"].as_u64().unwrap_or(0);
+                    lines.push(format!(
+                        "{:.2} seconds → {} at {:.2} seconds",
+                        position as f64 / 1000.0,
+                        file,
+                        timestamp as f64 / 1000.0
+                    ));
+                }
+                None => lines.push(format!("{:.2} seconds · no preview", position as f64 / 1000.0)),
+            }
+            if let Some(title) = response["chapter"]["title"].as_str() {
+                let start = response["chapter"]["start_ms"].as_u64().unwrap_or(0);
+                lines.push(format!("Chapter: {title} at {:.2} seconds", start as f64 / 1000.0));
+            }
+        }
+        "status" => {
+            let previews = response["previews"].as_u64().unwrap_or(0);
+            let chapters = response["chapters"].as_u64().unwrap_or(0);
+            let exists = response["exists"].as_bool().unwrap_or(false);
+            let running = response["running"].as_bool().unwrap_or(false);
+            let complete = response["complete"].as_bool().unwrap_or(true);
+            let state = if running {
+                "generating"
+            } else if exists && !complete {
+                "incomplete"
+            } else if exists {
+                "ready"
+            } else {
+                "missing"
+            };
+            lines.push(format!("Preview set {state} · {previews} previews · {chapters} chapters"));
+            if let Some(up_to_date) = response["up_to_date"].as_bool() {
+                lines.push(if up_to_date {
+                    "The source has not changed".to_string()
+                } else if exists && !complete {
+                    "The preview set is incomplete".to_string()
+                } else {
+                    "The source has changed".to_string()
+                });
+            }
+        }
+        "cancel" => {
+            let requested = response["cancel_requested"].as_bool().unwrap_or(false);
+            lines.push(if requested {
+                "Cancellation requested".to_string()
+            } else {
+                "No generation is running".to_string()
+            });
+        }
+        _ => {
+            let previews = response["previews"].as_u64().unwrap_or(0);
+            let chapters = response["chapter_previews"].as_u64().unwrap_or(0);
+            let intervals = response["interval_previews"].as_u64().unwrap_or(0);
+            let width = response["thumbnail_width"].as_u64().unwrap_or(0);
+            let height = response["thumbnail_height"].as_u64().unwrap_or(0);
+            let format = response["format"].as_str().unwrap_or("png").to_uppercase();
+            lines.push(format!(
+                "{previews} previews · {chapters} chapters · {intervals} intervals"
+            ));
+            let mut details = format!("{width} x {height} {format}");
+            if let Some(threads) = response["threads"].as_u64() {
+                details.push_str(&format!(" · workers {threads}"));
+            }
+            if response["cancelled"].as_bool().unwrap_or(false) {
+                details.push_str(" · cancelled");
+            }
+            lines.push(details);
+            if let Some(reason) = response["reason"].as_str() {
+                lines.push(reason.to_string());
+            }
+        }
+    }
+    if let Some(directory) = response["output_dir"].as_str() {
+        push_wrapped(&mut lines, format!("Saved to {directory}"));
+    }
+    lines
+}
+
 fn format_hdr_metadata_lines(response: &OperationValue) -> Vec<String> {
     let mut lines = Vec::new();
     let high = response["high_dynamic_range"].as_bool().unwrap_or(false);
@@ -14395,6 +14496,12 @@ fn operation_result_lines(
                 return Some((lines, "Contact sheet"));
             }
         }
+        if kind == "playback_preview_thumbnails" {
+            let lines = format_playback_preview_thumbnails_lines(resp);
+            if !lines.is_empty() {
+                return Some((lines, "Previews"));
+            }
+        }
         if kind == "hdr_metadata" {
             let lines = format_hdr_metadata_lines(resp);
             if !lines.is_empty() {
@@ -15791,7 +15898,7 @@ fn format_copy_repair_lines(resp: &OperationValue) -> Vec<String> {
     push_wrapped(
         &mut lines,
         format!(
-            "Settings: sector {block_size} B  ·  min match {min_match}%  ·  {workers} worker(s)  ·  mode {resource_mode}"
+            "Settings: comparison block {block_size} B  ·  min match {min_match}%  ·  {workers} worker(s)  ·  mode {resource_mode}"
         ),
     );
     if let Some(note) = resp["note"].as_str().filter(|s| !s.is_empty()) {
@@ -17087,6 +17194,35 @@ impl OperationPanel {
                     )
                 });
             }
+        } else if self.kind == "playback_preview_thumbnails" {
+            // Each action reads its own fields: a cancellation names the set,
+            // a lookup names the time, and only the two that build images
+            // carry the picture and sheet settings.
+            fields.retain(|field| {
+                let key = field.split(':').next().unwrap_or("");
+                match self.action {
+                    "cancel" | "status" => matches!(key, "source" | "output_dir" | "index_name"),
+                    "lookup" => matches!(
+                        key,
+                        "source" | "output_dir" | "index_name" | "position_ms"
+                    ),
+                    "export" => matches!(
+                        key,
+                        "source"
+                            | "output_dir"
+                            | "index_name"
+                            | "sheet_index_name"
+                            | "sheet_rows"
+                            | "sheet_columns"
+                            | "sheet_spacing"
+                            | "sheet_margin"
+                            | "sheet_cell_width"
+                            | "sheet_cell_height"
+                            | "sheet_name_pattern"
+                    ),
+                    _ => true,
+                }
+            });
         } else if self.kind == "recording_recovery_prompt" {
             // The list action scans everything; the decision actions name one
             // recording.
@@ -18639,6 +18775,7 @@ impl OperationPanel {
                 | "studio_compositor"
                 | "sgi_rgb_sequence"
                 | "contact_sheet"
+                | "playback_preview_thumbnails"
                 | "verified_copy_repair"
                 | "copy_repair"
                 | "hdr_metadata"
@@ -20473,6 +20610,61 @@ impl App {
         }
     }
 
+    fn sync_playback_preview_bool_defaults(&mut self) {
+        if self.operation.kind != "playback_preview_thumbnails" {
+            return;
+        }
+        for (field, dotted, fallback) in [
+            (
+                "chapter_thumbnails",
+                "playback_preview_thumbnails.chapter_thumbnails",
+                true,
+            ),
+            (
+                "label_timestamp",
+                "playback_preview_thumbnails.label_timestamp",
+                false,
+            ),
+            (
+                "label_chapter",
+                "playback_preview_thumbnails.label_chapter",
+                false,
+            ),
+            ("force", "playback_preview_thumbnails.force", false),
+        ] {
+            let enabled = self.studio_settings.get_bool(dotted).unwrap_or(fallback);
+            self.operation.bool_defaults.insert(field.into(), enabled);
+        }
+    }
+
+    fn refresh_playback_preview_bool_defaults(&mut self) {
+        if self.operation.kind != "playback_preview_thumbnails" {
+            return;
+        }
+        let settings = crate::engine_cli::runtime_settings().unwrap_or_default();
+        for (field, dotted, fallback) in [
+            (
+                "chapter_thumbnails",
+                "playback_preview_thumbnails.chapter_thumbnails",
+                true,
+            ),
+            (
+                "label_timestamp",
+                "playback_preview_thumbnails.label_timestamp",
+                false,
+            ),
+            (
+                "label_chapter",
+                "playback_preview_thumbnails.label_chapter",
+                false,
+            ),
+            ("force", "playback_preview_thumbnails.force", false),
+        ] {
+            let enabled = settings.get_bool(dotted).unwrap_or(fallback);
+            self.operation.bool_defaults.insert(field.into(), enabled);
+        }
+    }
+
     fn ab_preview_refresh(&mut self) -> R<()> {
         self.operation.ab_pair = None;
         let index = self
@@ -20838,6 +21030,7 @@ impl App {
         if key == "operations_page" {
             self.page = Page::Operations;
             self.refresh_ab_compare_bool_defaults();
+            self.refresh_playback_preview_bool_defaults();
             return Ok(());
         }
         if key == "op:menu-close" || key == "op:menu-view" {
@@ -21885,6 +22078,8 @@ impl App {
                 "encode"
             } else if value == "cineon_sequence_export" || value == "contact_sheet" {
                 "export"
+            } else if value == "playback_preview_thumbnails" {
+                "generate"
             } else if value == "hdr_metadata" {
                 "preserve"
             } else if value == "midi_control" {
@@ -23308,6 +23503,9 @@ impl App {
                     }
                 }
             }
+            if value == "playback_preview_thumbnails" {
+                self.refresh_playback_preview_bool_defaults();
+            }
             if value == "layout_scaling" {
                 self.operation
                     .fields
@@ -23525,6 +23723,9 @@ impl App {
             }
             if self.operation.kind == "ab_compare" {
                 self.refresh_ab_compare_bool_defaults();
+            }
+            if self.operation.kind == "playback_preview_thumbnails" {
+                self.refresh_playback_preview_bool_defaults();
             }
             let next = if self.operation.effective_bool(field) {
                 "false"
@@ -27926,6 +28127,7 @@ impl App {
             });
         }
         self.refresh_ab_compare_bool_defaults();
+        self.refresh_playback_preview_bool_defaults();
         // Keep all shortcut preferences together on the second settings page.
         let shortcut_start = (self.operation.kind == "job_notifications")
             .then(|| {

@@ -101,12 +101,23 @@ disc-library --delivery-presets '{"action":"list"}'
 disc-library --delivery-presets '{"action":"plan","preset":"vod-upload-1080p","duration_seconds":60}'
 disc-library --delivery-presets '{"action":"export","output":"presets.json"}'
 
+# Generate, inspect, and export playback preview thumbnails
+disc-library --playback-preview-thumbnails '{"action":"generate","source":"movie.mov","interval_seconds":5.0}'
+disc-library --playback-preview-thumbnails '{"action":"status","source":"movie.mov"}'
+disc-library --playback-preview-thumbnails '{"action":"regenerate","source":"movie.mov"}'
+disc-library --playback-preview-thumbnails '{"action":"lookup","source":"movie.mov","position_ms":12500}'
+disc-library --playback-preview-thumbnails '{"action":"export","source":"movie.mov","sheet_rows":4,"sheet_columns":5}'
+disc-library --playback-preview-thumbnails '{"action":"cancel","source":"movie.mov"}'
+
 # Configure opt-in sleep or orderly shutdown after the conversion queue finishes
 disc-library --conversion-queue-completion-actions '{"action":"status"}'
 disc-library --conversion-queue-completion-actions '{"action":"configure","power":"sleep","countdown_seconds":60,"failed_jobs":"skip","backend":"os"}'
 
 # Query multiple metadata sources concurrently for actor/director credits
 disc-library --actor-director-tag-search '{"action":"online_search","director":"Denis Villeneuve","metadata_sources":["catalog_a","catalog_b"],"source_workers":4}'
+
+# Preview or run verified copy repair on damaged files or disc folders
+disc-library --verified-copy-repair '{"source":"damaged.m2v","copies":["copy-a.m2v","copy-b.m2v"],"output":"repaired.m2v","action":"repair"}'
 
 # Capture live HLS, DASH, RTSP, or MPEG-TS streams
 disc-library --stream-ingest https://example.invalid/live.m3u8 --out ./captures --title "Live Event"
@@ -187,6 +198,29 @@ disc-library --audio-stem-separation '{"action":"separate","input":"mix.wav","ou
 disc-library --audio-stem-separation '{"action":"voice_isolate","input":"mix.wav","output_dir":"vocals"}'
 disc-library --settings-set audio_stem_separation.stem_mode=five_stem
 ```
+
+### Copy Repair
+
+Open **Operations → Copy repair** (or **Verified copy repair**), or run `--copy-repair` / `--verified-copy-repair` on the command line (and `copy_repair` / `verified_copy_repair` over JSON-RPC/MCP) to recover damaged media files or disc folders from user-selected candidate copies. Both routes share the same verification engine (`src/copy_repair.rs`) and never overwrite a differing region without explicit proof:
+
+- **`source_digest`**: Whole-file SHA-256 verification against `expected_sha256` or `<source>.sha256` (**NIST FIPS 180-4** §1, §6.2). If the source already matches its expected digest, every comparison block is reported `intact` and no candidate may overwrite it; a candidate's own `.sha256` sidecar is never trusted.
+- **`consensus`**: Strict multi-copy majority voting requiring at least two distinct physical candidate files (deduplicated by OS file identity so hard links, symlinks, and path aliases cannot double-vote) that agree on a replacement block digest and strictly outvote both the source and every competing value with no ties.
+- **`media_decode`**: For MPEG-2 streams (`.mpg`, `.mpeg`, `.m2v`, `.m2p`, `.mpv`, `.vob`, `.evo`), per-region verification through the built-in **ISO/IEC 13818-2** resilient decoder; an already cleanly playable source is left untouched, and single-copy replacements are accepted only when they strictly improve measured decode integrity with zero regressions.
+
+Block-size and execution parameters (`copy_repair.*` settings or request fields):
+
+- **`block_size`**: Comparison block size in bytes — defaults to `2048` bytes (the optical disc logical sector size defined by **ECMA-119 (5th ed.) / ISO/IEC 9660:2023 §7.1.2**), minimum `1` byte (smallest positive integer partition size), with no upper cap.
+- **`min_match_percent`**: `51`–`100`% (default `51`%, smallest whole percentage strictly greater than `50%`).
+- **`workers`**: `0` for automatic multicore sizing by `resource_mode` (`standard`: `(cores / 2).max(2).min(cores)`, `performance`: `cores.saturating_sub(1).max(1)`, `yolo`: `cores`), or any explicit count `>= 1` honoured verbatim without an upper cap.
+- Streaming I/O follows the active `resource_mode` budget (`auto`, `standard`, `performance`, or `yolo`), and `.sha256` sidecar files stream through Rust's standard `std::io::BufReader` with UTF-8 validation through EOF. When `action` is `repair` and zero repairable regions can be verified, the operation fails truthfully without creating or modifying the output.
+
+In the Operations panel, both `copy_repair` and `verified_copy_repair` render paginated reports showing the headline summary (`repaired`, `intact`, `unrecoverable` of `total`, bytes recovered, and repaired file count for folders), source and output paths, a `Settings:` line reporting `comparison block <N> B`, minimum match percentage, worker count, and resource mode, warnings/notes and media verification metrics, candidate copy stats, and per-region proof details.
+
+### Playback Preview Thumbnails
+
+In **Operations → Playback preview thumbnails**, choose a video source and run `generate`, `regenerate`, `cancel`, `export`, `lookup`, or `status`. The CLI flag `--playback-preview-thumbnails` and the served MCP tool `playback_preview_thumbnails` accept the same JSON fields and inherit saved defaults from the `playback_preview_thumbnails.*` settings namespace (`chapter_thumbnails` defaults to `true`).
+
+A preview set lives in `output_dir` (or `<stem>_previews` beside the source when empty) and stores chapter thumbnails (when `chapter_thumbnails` is enabled), interval thumbnails across `start_ms..end_ms`, and a local cache index (`preview_index.json` by default) that binds the cached images to a non-identifying SHA-256 hash of the source media bytes without persisting source paths, output paths, generation timestamps, or user/creator metadata. Images are rendered across the active multicore compute topology with hardware and CPU vector accelerators enabled by default (and deterministic scalar CPU fallback when accelerators are explicitly disabled), encoded through the built-in PNG, JPEG, or WebP encoders, and verified by full image decoding on `status`, `lookup`, `export`, `regenerate`, and player loading. Missing, truncated, or corrupt thumbnails mark the set incomplete and are replaced atomically on `regenerate`. Generation, sheet export, and player LRU caching reserve exact working-set host memory leases through the shared memory budget ledger (`Standard`, `Performance`, and `YOLO` modes; `playback_preview_thumbnails.cache_max_bytes` uses automatic headroom at `0`).
 
 ### Conversion Queue Completion Actions
 
