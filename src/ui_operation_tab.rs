@@ -58145,6 +58145,77 @@ mod operation_tests {
     }
 
     #[test]
+    fn library_search_ui_streams_over_16_mib_nfo_sidecar_and_isolates_malformed_sibling() {
+        use std::io::{BufWriter, Write};
+
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("library-search-over16m-nfo-gui");
+        let lib_root = data.path.join("library");
+        std::fs::create_dir_all(&lib_root).unwrap();
+
+        let large_movie = lib_root.join("Over16MiB Epic (2025).mkv");
+        std::fs::write(&large_movie, b"untagged-large-nfo-video").unwrap();
+        let large_nfo = large_movie.with_extension("nfo");
+        {
+            let mut w = BufWriter::new(std::fs::File::create(&large_nfo).unwrap());
+            w.write_all(b"<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<movie><title>Over16MiB Epic</title><plot>")
+                .unwrap();
+            let filler = vec![b'P'; 64 * 1024];
+            for _ in 0..272 {
+                w.write_all(&filler).unwrap();
+            }
+            w.write_all(
+                b"</plot><director>Park Chan-wook</director><actor><name>Tang Wei</name><role>Seo-rae</role></actor></movie>",
+            )
+            .unwrap();
+            w.flush().unwrap();
+        }
+        assert!(std::fs::metadata(&large_nfo).unwrap().len() > 16 * 1024 * 1024);
+
+        let broken = lib_root.join("Broken Sibling (2025).mkv");
+        std::fs::write(&broken, b"untagged-broken-video").unwrap();
+        std::fs::write(
+            broken.with_extension("nfo"),
+            "<movie><director>Bad XML</actor></movie>",
+        )
+        .unwrap();
+
+        let mut app = App::new(start(true));
+        app.cfg.dest = lib_root.display().to_string();
+        let mut canvas = Canvas::new(1440, 900);
+
+        // Operations UI executes library_search and matches the >16 MiB sidecar.
+        app.page = Page::Operations;
+        app.action("op:kind:library_search").unwrap();
+        *app.operation.field_mut("root").unwrap() = lib_root.display().to_string();
+        *app.operation.field_mut("actor").unwrap() = "Tang Wei".into();
+        let payload = app.operation.payload().unwrap();
+        let resp = crate::engine_cli::gui_operation("library_search", &payload).unwrap();
+        assert_eq!(resp["include_nfo"], true);
+        assert_eq!(resp["matched"], 1);
+        assert_eq!(resp["results"][0]["directors"], json!(["Park Chan-wook"]));
+        assert_eq!(resp["nfo_errors"].as_array().unwrap().len(), 1);
+        assert_eq!(resp["nfo_errors"][0]["path"], broken.display().to_string());
+
+        // Native Library UI saves and restores an include_nfo=true search over the >16 MiB sidecar.
+        app.page = Page::Library;
+        app.lib.library_view = true;
+        app.lib.search_filters_open = true;
+        app.action("lib:edit:library-search-director").unwrap();
+        app.input("Park Chan-wook");
+        app.action("lib:library-filter-nfo-on").unwrap();
+        app.action("lib:library-filters-apply").unwrap();
+        assert_eq!(app.lib.search_json["matched"], 1);
+        assert_eq!(app.lib.search_json["include_nfo"], true);
+        assert!(
+            app.lib.note.contains("1 malformed NFO skipped"),
+            "expected scoped malformed NFO notice, got: {}",
+            app.lib.note
+        );
+        app.draw(&mut canvas);
+    }
+
+    #[test]
     fn actor_director_tag_search_secret_widget_masks_token_protects_and_uses_credential() {
         use std::io::{Read, Write};
         use std::net::TcpListener;
