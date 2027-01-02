@@ -1218,3 +1218,165 @@ fn cli_and_rpc_authentic_degraded_real_footage_mp4_tracking_and_recovery() {
         );
     }
 }
+
+#[test]
+fn cli_blend_feather_and_detection_threshold_runtime_range_and_isolation() {
+    let dir = ScratchDir::new("feather-threshold-cli");
+    let data = dir.join("data");
+    fs::create_dir_all(&data).unwrap();
+
+    // Degraded two-face portrait with strong synthetic faces.
+    let (w, h) = (320usize, 192usize);
+    let mut clean = studio_backdrop(w, h);
+    paint_face_rgb24(&mut clean, w, h, 84.0, 96.0, 36.0, 44.0, [0.84, 0.64, 0.52]);
+    paint_face_rgb24(&mut clean, w, h, 236.0, 96.0, 36.0, 44.0, [0.76, 0.56, 0.44]);
+    let mut degraded = clean.clone();
+    degrade_rgb24(&mut degraded, w, h, 20, 1);
+    let source = dir.join("two_faces.ppm");
+    write_ppm(&source, w, h, &degraded);
+
+    // 1. Ordinary success: blend_feather 0.8 — above the feather mask's former
+    //    0.5 clamp — is honored end to end at a detection_threshold these
+    //    faces clear: the receipt echoes the runtime values, both faces are
+    //    recovered, and every recovered region improves against ground truth.
+    let out_wide = dir.join("wide.ppm");
+    let rec = cli_ok(
+        &data,
+        &json!({
+            "action": "recover",
+            "source": source,
+            "output": out_wide,
+            "blend_feather": 0.8,
+            "detection_threshold": 0.5,
+        }),
+    );
+    assert!(out_wide.is_file());
+    assert_eq!(rec["face_recovery"]["action"], "recover");
+    assert_eq!(rec["face_recovery"]["blend_feather"], 0.8);
+    assert_eq!(rec["face_recovery"]["detection_threshold"], 0.5);
+    assert_eq!(rec["face_recovery"]["faces_recovered_total"], 2);
+    let regions = rec["face_recovery"]["regions"]
+        .as_array()
+        .expect("receipt must list recovered regions");
+    assert_eq!(regions.len(), 2);
+    let (rw, rh, out_wide_rgb) = read_ppm(&out_wide);
+    assert_eq!((rw, rh), (w, h));
+    for region in regions {
+        let b = &region["bounds"];
+        let (bx, by) = (
+            b["x"].as_u64().unwrap() as usize,
+            b["y"].as_u64().unwrap() as usize,
+        );
+        let (bw, bh) = (
+            b["width"].as_u64().unwrap() as usize,
+            b["height"].as_u64().unwrap() as usize,
+        );
+        let before = mse_rgb24(&clean, &degraded, w, bx, by, bw, bh);
+        let after = mse_rgb24(&clean, &out_wide_rgb, w, bx, by, bw, bh);
+        assert!(
+            after < before,
+            "wide-feather recovery must improve MSE in every region: before={before:.2} after={after:.2}"
+        );
+    }
+
+    // 2. blend_feather is a live runtime control: the same request at the
+    //    default 0.22 feather produces a different blended output.
+    let out_default_feather = dir.join("default-feather.ppm");
+    let rec_default = cli_ok(
+        &data,
+        &json!({
+            "action": "recover",
+            "source": source,
+            "output": out_default_feather,
+            "detection_threshold": 0.5,
+        }),
+    );
+    assert_eq!(rec_default["face_recovery"]["blend_feather"], 0.22);
+    assert_eq!(rec_default["face_recovery"]["faces_recovered_total"], 2);
+    assert_ne!(
+        fs::read(&out_wide).unwrap(),
+        fs::read(&out_default_feather).unwrap(),
+        "blend_feather 0.8 must change the blended output against the default 0.22"
+    );
+
+    // 3. detection_threshold is a live control across the whole natural range:
+    //    a permissive 0.05 still recovers both faces, and a strict 0.97 is
+    //    accepted and echoed even though the raw final gate then finds no
+    //    face above it — neither end is clamped away.
+    let out_low = dir.join("low.ppm");
+    let rec_low = cli_ok(
+        &data,
+        &json!({
+            "action": "recover",
+            "source": source,
+            "output": out_low,
+            "blend_feather": 0.8,
+            "detection_threshold": 0.05,
+        }),
+    );
+    assert_eq!(rec_low["face_recovery"]["detection_threshold"], 0.05);
+    assert!(out_low.is_file());
+    assert!(
+        rec_low["face_recovery"]["faces_recovered_total"]
+            .as_u64()
+            .unwrap()
+            >= 2,
+        "a permissive detection_threshold must still recover both faces: {}",
+        rec_low["face_recovery"]
+    );
+
+    let out_high = dir.join("high.ppm");
+    let rec_high = cli_ok(
+        &data,
+        &json!({
+            "action": "recover",
+            "source": source,
+            "output": out_high,
+            "blend_feather": 0.8,
+            "detection_threshold": 0.97,
+        }),
+    );
+    assert!(out_high.is_file());
+    assert_eq!(rec_high["face_recovery"]["detection_threshold"], 0.97);
+    assert_eq!(
+        rec_high["face_recovery"]["faces_recovered_total"], 0,
+        "a strict detection_threshold must suppress recovery of these faces: {}",
+        rec_high["face_recovery"]
+    );
+
+    // 4. Scoped failures: values outside the natural [0, 1] range are refused
+    //    with a range error, and no output file is written for a refused run.
+    for (name, request, field) in [
+        (
+            "bad_feather_high.ppm",
+            json!({"action": "recover", "source": source, "output": dir.join("bad_feather_high.ppm"), "blend_feather": 1.5}),
+            "blend_feather",
+        ),
+        (
+            "bad_feather_low.ppm",
+            json!({"action": "recover", "source": source, "output": dir.join("bad_feather_low.ppm"), "blend_feather": -0.1}),
+            "blend_feather",
+        ),
+        (
+            "bad_threshold_high.ppm",
+            json!({"action": "recover", "source": source, "output": dir.join("bad_threshold_high.ppm"), "detection_threshold": 1.5}),
+            "detection_threshold",
+        ),
+        (
+            "bad_threshold_low.ppm",
+            json!({"action": "recover", "source": source, "output": dir.join("bad_threshold_low.ppm"), "detection_threshold": -0.2}),
+            "detection_threshold",
+        ),
+    ] {
+        let err = cli_err(&data, &request);
+        assert!(err.contains(field), "refusal must name {field}: {err}");
+        assert!(
+            err.contains("out of range"),
+            "refusal must state the range violation: {err}"
+        );
+        assert!(
+            !dir.join(name).is_file(),
+            "refused {name} must not be written"
+        );
+    }
+}

@@ -817,8 +817,8 @@ fn properties_face_recovery(_name: &str, props: &mut Value) {
     ] {
         props[key] = json!({"type":"number","minimum":0,"maximum":1});
     }
-    props["blend_feather"] = json!({"type":"number","minimum":0,"maximum":0.5});
-    props["detection_threshold"] = json!({"type":"number","minimum":0.05,"maximum":0.95});
+    props["blend_feather"] = json!({"type":"number","minimum":0,"maximum":1});
+    props["detection_threshold"] = json!({"type":"number","minimum":0,"maximum":1});
     props["min_face_size"] = json!({"type":"integer","minimum":8});
     props["max_faces"] = json!({"type":"integer","minimum":0});
     props["analysis_max_dim"] = json!({"type":"integer","minimum":0});
@@ -1898,6 +1898,43 @@ mod tests {
             false,
         )
         .expect("contract accepts text selected_regions");
+        for bounded in ["blend_feather", "detection_threshold"] {
+            assert_eq!(
+                props[bounded]["minimum"],
+                json!(0),
+                "face_recovery.{bounded} carries the natural minimum: {}",
+                props[bounded]
+            );
+            assert_eq!(
+                props[bounded]["maximum"],
+                json!(1),
+                "face_recovery.{bounded} carries the natural maximum: {}",
+                props[bounded]
+            );
+        }
+        check(
+            "face_recovery",
+            &json!({
+                "action": "recover",
+                "source": "in.png",
+                "output": "out.png",
+                "blend_feather": 0.8,
+                "detection_threshold": 0.97,
+            }),
+            false,
+        )
+        .expect("contract accepts blend_feather and detection_threshold anywhere in [0, 1]");
+        for refused in [
+            json!({"source": "in.png", "blend_feather": 1.5}),
+            json!({"source": "in.png", "blend_feather": -0.1}),
+            json!({"source": "in.png", "detection_threshold": 1.5}),
+            json!({"source": "in.png", "detection_threshold": -0.2}),
+        ] {
+            assert!(
+                check("face_recovery", &refused, false).is_err(),
+                "contract must refuse out-of-natural-range {refused}"
+            );
+        }
         assert!(
             check(
                 "face_recovery",

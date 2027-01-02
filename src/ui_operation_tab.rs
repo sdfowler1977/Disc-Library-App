@@ -20640,6 +20640,8 @@ impl App {
             self.operation
                 .fields
                 .insert("selected_regions".into(), sel.format_text());
+            return Ok(());
+        }
         if key == "op:privacy-close" || key == "op:privacy-view" {
             self.operation.privacy_view =
                 key == "op:privacy-view" && self.operation.privacy_frame.is_some();
@@ -25296,7 +25298,6 @@ impl App {
             self.operation.paint_view = false;
         }
         if let Some(rx) = &self.operation.face_recovery_preview_rx {
-        if let Some(rx) = &self.operation.emboss_preview_rx {
             let completed = match rx.try_recv() {
                 Ok(value) => Some(value),
                 Err(mpsc::TryRecvError::Disconnected) => {
@@ -25326,7 +25327,15 @@ impl App {
                 }
             }
         }
-        let face_request = (self.operation.kind == "face_recovery")
+        if let Some(rx) = &self.operation.emboss_preview_rx {
+            let completed = match rx.try_recv() {
+                Ok(value) => Some(value),
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    Some(Err("Preview stopped unexpectedly".into()))
+                }
+                Err(mpsc::TryRecvError::Empty) => None,
+            };
+            if let Some(result) = completed {
                 self.operation.emboss_preview_rx = None;
                 if self.operation.emboss_preview_key == self.operation.emboss_preview_pending {
                     match result {
@@ -25344,6 +25353,11 @@ impl App {
                 }
             }
         }
+        let face_request = (self.operation.kind == "face_recovery")
+            .then(|| self.operation.payload().ok())
+            .flatten()
+            .and_then(|payload| serde_json::from_str::<OperationValue>(&payload).ok())
+            .filter(|value| value["source"].as_str().is_some_and(|s| !s.is_empty()));
         // The relief is previewed as the panel changes, so the picture before
         // the relief and the picture the relief is cast over are on show
         // before the operation runs.
@@ -25353,7 +25367,6 @@ impl App {
             .and_then(|payload| serde_json::from_str::<OperationValue>(&payload).ok())
             .filter(|value| value["source"].as_str().is_some_and(|s| !s.is_empty()));
         if let Some(mut value) = face_request {
-        if let Some(mut value) = request {
             if let Some(object) = value.as_object_mut() {
                 object.remove("output");
             }
@@ -25383,6 +25396,12 @@ impl App {
             self.operation.face_recovery_frame = None;
             self.operation.face_recovery_regions.clear();
             self.operation.face_recovery_view = false;
+        }
+        if let Some(mut value) = request {
+            if let Some(object) = value.as_object_mut() {
+                object.remove("output");
+            }
+            let key = value.to_string();
             if key != self.operation.emboss_preview_pending {
                 self.operation.emboss_frames = None;
                 self.operation.emboss_view = false;
@@ -29935,12 +29954,21 @@ impl App {
                 else if self.operation.emboss_frames.is_some() { "View before and after" }
                 else { "Preview unavailable" };
             self.btn(c, x + 198, submit_y, 160, 40,
-                if self.operation.paint_frame.is_some() { "op:paint-view" } else { "" }, label, 0);
+                if self.operation.emboss_frames.is_some() { "op:emboss-view" } else { "" }, label, 0);
         } else if self.operation.kind == "face_recovery" {
             let label = if self.operation.face_recovery_preview_rx.is_some() { "Detecting faces…" }
                 else if self.operation.face_recovery_frame.is_some() { "Inspect faces" }
                 else { "Preview unavailable" };
-                if self.operation.emboss_frames.is_some() { "op:emboss-view" } else { "" }, label, 0);
+            self.btn(
+                c,
+                x + 198,
+                submit_y,
+                160,
+                40,
+                if self.operation.face_recovery_frame.is_some() { "op:face-recovery-view" } else { "" },
+                label,
+                0,
+            );
         } else if self.operation.kind == "posterize_effect" {
             let label = if self.operation.posterize_preview_rx.is_some() { "Updating preview…" }
                 else if self.operation.posterize_frames.is_some() { "View before + after" }
@@ -29961,7 +29989,6 @@ impl App {
                 submit_y,
                 160,
                 40,
-                if self.operation.face_recovery_frame.is_some() { "op:face-recovery-view" } else { "" },
                 if self.operation.privacy_frame.is_some() {
                     "op:privacy-view"
                 } else {
@@ -30427,8 +30454,6 @@ impl App {
             if self.operation.kind == "face_recovery" && !self.operation.face_recovery_preview_error.is_empty() {
                 c.txt(x + 108, result_y, width - 320, &format!("Preview: {}", self.operation.face_recovery_preview_error), 13, false, AMBER);
             }
-            if self.operation.kind == "color_scopes" && self.operation.action == "grade"
-                && self.operation.last_response.is_none() && self.operation.result.is_empty()
             if self.operation.kind == "emboss_effect"
                 && !self.operation.emboss_preview_error.is_empty()
             {

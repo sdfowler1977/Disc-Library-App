@@ -289,7 +289,7 @@ pub fn detect_faces_neural(
         return Ok((Vec::new(), backend));
     }
 
-    let p_thresh = (threshold as f32 * 0.65).clamp(0.25, 0.48);
+    let p_thresh = threshold as f32 * 0.65;
 
     // Stage 1: Multi-scale P-Net proposals (parallelized deterministically across pyramid levels).
     let scan_level = |sw: usize, sh: usize, scale: f32| -> (Vec<(f32, [f32; 4])>, &'static str) {
@@ -419,7 +419,7 @@ pub fn detect_faces_neural(
     }
 
     // Stage 2: R-Net 48x48 refinement + centered re-refinement + 5-point landmark regression.
-    let recenter_gate = (threshold * 0.55).clamp(0.18, 0.45);
+    let recenter_gate = threshold * 0.55;
     let eval_proposal = |pbox: [f32; 4]| -> (Option<(f32, [f32; 4], [f32; 10])>, &'static str) {
         let cx = 0.5 * (pbox[0] + pbox[2]);
         let cy = 0.5 * (pbox[1] + pbox[3]);

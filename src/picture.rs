@@ -6875,7 +6875,7 @@ fn face_recovery_operation(x: &Value) -> R<Value> {
                 }));
             }
             if source_depth > 8 {
-                write_samples16_as_ppm_streaming(output, w, h, &samples, &policy)?;
+                write_samples16_as_ppm_streaming("Face recovery", output, w, h, &samples, &policy)?;
             } else {
                 write_samples_as_ppm_streaming("Face recovery", output, w, h, &samples, &policy)?;
             }

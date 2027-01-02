@@ -538,24 +538,14 @@ impl Settings {
             ("deblur", self.deblur),
             ("skin_preserve", self.skin_preserve),
             ("temporal_smoothing", self.temporal_smoothing),
+            ("blend_feather", self.blend_feather),
+            ("detection_threshold", self.detection_threshold),
         ] {
             if !(0.0..=1.0).contains(&val) {
                 return Err(format!(
                     "{name} carries {val}, which is outside the range 0.0 to 1.0"
                 ));
             }
-        }
-        if !(0.0..=0.5).contains(&self.blend_feather) {
-            return Err(format!(
-                "blend_feather carries {}, which is outside the range 0.0 to 0.5",
-                self.blend_feather
-            ));
-        }
-        if !(0.05..=0.95).contains(&self.detection_threshold) {
-            return Err(format!(
-                "detection_threshold carries {}, which is outside the range 0.05 to 0.95",
-                self.detection_threshold
-            ));
         }
         if self.min_face_size < 8 {
             return Err(format!(
@@ -2308,7 +2298,7 @@ fn elliptical_feather_mask(x: usize, y: usize, b: FaceBox, feather: f64) -> f64 
     if r >= 1.0 {
         return 0.0;
     }
-    let f = feather.clamp(0.0, 0.5);
+    let f = feather.clamp(0.0, 1.0);
     let inner = (1.0 - f).max(0.0);
     if r <= inner || f <= 1e-6 {
         1.0
@@ -3641,6 +3631,92 @@ mod tests {
         assert!(validate_defaults(&json!({"strength": 1.5})).is_err());
         assert!(validate_defaults(&json!({"min_face_size": 4})).is_err());
         assert!(validate_defaults(&json!({"unknown_field": 1})).is_err());
+    }
+
+    #[test]
+    fn blend_feather_and_detection_threshold_follow_the_natural_unit_range() {
+        let mut settings = Settings::default();
+        settings.blend_feather = 0.8;
+        settings.detection_threshold = 0.97;
+        settings
+            .validate()
+            .expect("0.8 and 0.97 sit inside the natural 0.0 to 1.0 range");
+        settings.blend_feather = 1.0;
+        settings.detection_threshold = 0.0;
+        settings.validate().expect("range endpoints stay valid");
+        settings.blend_feather = 1.5;
+        let err = settings
+            .validate()
+            .expect_err("blend_feather above 1.0 must be refused");
+        assert!(
+            err.contains("blend_feather") && err.contains("outside the range 0.0 to 1.0"),
+            "{err}"
+        );
+        settings.blend_feather = -0.1;
+        assert!(
+            settings.validate().is_err(),
+            "blend_feather below 0.0 must be refused"
+        );
+        settings.blend_feather = 0.5;
+        settings.detection_threshold = 1.5;
+        let err = settings
+            .validate()
+            .expect_err("detection_threshold above 1.0 must be refused");
+        assert!(
+            err.contains("detection_threshold")
+                && err.contains("outside the range 0.0 to 1.0"),
+            "{err}"
+        );
+        settings.detection_threshold = -0.2;
+        assert!(
+            settings.validate().is_err(),
+            "detection_threshold below 0.0 must be refused"
+        );
+
+        // Runtime requests carry the full natural range end to end.
+        let runtime = Settings::from_json(&json!({
+            "action": "recover",
+            "source": "in.png",
+            "output": "out.png",
+            "blend_feather": 0.8,
+            "detection_threshold": 0.97,
+        }))
+        .expect("from_json accepts the full natural range");
+        assert!((runtime.blend_feather - 0.8).abs() < 1e-12);
+        assert!((runtime.detection_threshold - 0.97).abs() < 1e-12);
+        validate_defaults(&json!({"blend_feather": 0.8, "detection_threshold": 0.97})).unwrap();
+        assert!(validate_defaults(&json!({"blend_feather": 1.5})).is_err());
+        assert!(validate_defaults(&json!({"detection_threshold": -0.2})).is_err());
+
+        // The elliptical feather mask honors blend_feather above the former 0.5
+        // clamp: at a pixel the old clamp forced to a 0.5-width feather, 0.8 must
+        // now soften the blend further, and 1.0 must soften still more.
+        let face = FaceBox {
+            x: 0,
+            y: 0,
+            width: 100,
+            height: 100,
+        };
+        // Pixel (75, 75): r = hypot(0.51, 0.51) ≈ 0.7212, inside the ellipse and
+        // beyond the old clamp's inner radius of 0.5, so the old code produced
+        // identical weights for every feather at or above 0.5.
+        let r = 0.51f64.hypot(0.51);
+        assert!(r > 0.5 && r < 1.0);
+        let w_half = elliptical_feather_mask(75, 75, face, 0.5);
+        let w_wide = elliptical_feather_mask(75, 75, face, 0.8);
+        let w_full = elliptical_feather_mask(75, 75, face, 1.0);
+        assert!(
+            w_wide < w_half - 1e-6,
+            "feather 0.8 must not be clamped to 0.5: w_half={w_half} w_wide={w_wide}"
+        );
+        assert!(
+            w_full < w_wide && w_full >= 0.0 && w_wide <= 1.0 && w_half <= 1.0,
+            "feather widening must stay monotone within [0, 1]: w_half={w_half} w_wide={w_wide} w_full={w_full}"
+        );
+        // The ellipse center stays fully recovered under a wide feather, and
+        // pixels outside the ellipse stay untouched even at feather 1.0.
+        assert_eq!(elliptical_feather_mask(50, 50, face, 0.8), 1.0);
+        assert_eq!(elliptical_feather_mask(0, 0, face, 1.0), 0.0);
     }
 
     #[test]
