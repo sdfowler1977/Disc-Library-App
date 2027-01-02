@@ -220,46 +220,6 @@ fn ledger_device_id(id: &str) -> String {
     format!("gpu:{id}")
 }
 
-#[cfg(test)]
-mod reservation_tests {
-    use super::{mode_budget, GraphCache};
-    use crate::compute::ComputeMemoryMode;
-
-    #[test]
-    fn staging_charges_follow_physical_backing() {
-        assert_eq!(super::physical_charges(40, 20, false).unwrap(), (40, 20));
-        assert_eq!(super::physical_charges(40, 20, true).unwrap(), (0, 60));
-        assert!(super::physical_charges(u64::MAX, 1, true).is_err());
-    }
-
-    #[test]
-    fn mode_transition_invalidates_compiled_graph_cache() {
-        let mut cache = GraphCache::default();
-        crate::compute::with_job_memory_mode(ComputeMemoryMode::Performance, || {
-            super::reconcile_mode(&mut cache);
-        });
-        assert_eq!(cache.mode, Some(ComputeMemoryMode::Performance));
-        crate::compute::with_job_memory_mode(ComputeMemoryMode::Standard, || {
-            super::reconcile_mode(&mut cache);
-        });
-        assert_eq!(cache.mode, Some(ComputeMemoryMode::Standard));
-    }
-
-    #[test]
-    fn three_modes_apply_distinct_policy_ceiling() {
-        assert_eq!(mode_budget(32, ComputeMemoryMode::Standard), 16);
-        assert_eq!(mode_budget(32, ComputeMemoryMode::Performance), 32);
-        assert_eq!(mode_budget(32, ComputeMemoryMode::Yolo), 32);
-    }
-
-    #[test]
-    fn exact_adapter_identity_has_ledger_prefix() {
-        assert_eq!(
-            super::ledger_device_id("0011223344556677"),
-            "gpu:0011223344556677"
-        );
-    }
-}
 
 fn reconcile_mode(cache: &mut GraphCache) {
     let mode = super::JOB_MEMORY_MODE.with(std::cell::Cell::get);

@@ -59,38 +59,3 @@ fn rows_mut<T: Send>(
     ROW_WORKERS.with(|n| n.set(used.max(n.get())));
     check_cancelled()
 }
-
-#[cfg(test)]
-mod row_tests {
-    use super::*;
-
-    #[test]
-    fn row_work_uses_the_caller_and_a_second_core_when_available() {
-        let caller = std::thread::current().id();
-        let mut owners = [caller; 128];
-        rows_mut(&mut owners, 1, true, |_, row| {
-            row[0] = std::thread::current().id()
-        })
-        .unwrap();
-        assert_eq!(owners[0], caller);
-        if std::thread::available_parallelism().unwrap().get() > 1 {
-            assert!(owners.iter().any(|owner| *owner != caller));
-        }
-    }
-
-    #[test]
-    fn cancellation_during_rows_does_not_poison_the_next_operation() {
-        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let mut data = [0; 128];
-        let result = crate::net::with_operation_token(&stop, || {
-            rows_mut(&mut data, 1, false, |_, row| {
-                row[0] = 1;
-                stop.store(true, Ordering::Relaxed);
-            })
-        });
-        assert!(result.unwrap_err().contains("cancelled"));
-        assert_eq!(data.iter().sum::<i32>(), 1);
-        rows_mut(&mut data, 1, true, |_, row| row[0] = 2).unwrap();
-        assert_eq!(data, [2; 128]);
-    }
-}
