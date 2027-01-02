@@ -7672,7 +7672,7 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
     ),
     (
         "au_import",
-        "Import Sun/NeXT AU audio (.au / .snd) detected by content: G.711 mu-law, A-law, big-endian linear PCM (8/16/24/32-bit) and IEEE float (32/64-bit) samples, preserving sample rate, channel count and sample fidelity with annotation titles, decoded across all CPU cores by default and written to any existing output format (source, output, track, format, bitrate_kbps, overwrite, workers, resource_mode)",
+        "Import Sun/NeXT AU audio (.au / .snd) detected by content: G.711 mu-law, A-law, big-endian linear PCM (8/16/24/32-bit), IEEE float (32/64-bit) and the ADPCM family the NeXT table reserves (G.726 at 2/3/4/5 bits per sample, G.722 64 kbit/s sub-band ADPCM) samples, preserving sample rate, channel count and sample fidelity with annotation titles, decoded across all CPU cores by default — an ADPCM payload is the one exception, decoding as a single sequential range — and written to any existing output format (source, output, track, format, bitrate_kbps, overwrite, workers, resource_mode)",
         r#"{"track":0,"format":"auto","bitrate_kbps":0,"workers":0,"resource_mode":"auto","overwrite":false}"#,
     ),
     (
