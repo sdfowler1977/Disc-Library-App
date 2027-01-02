@@ -165,6 +165,9 @@ fn is_mkv_path(path: &Path) -> bool {
 enum Mp4DecoderKind {
     Avc(BaselineH264Decoder),
     Hevc(crate::legacy_footage::hevc::dec::HvccStreamDecoder),
+    Vp8,
+    Vp9(Box<crate::media_pipeline::vp9::Vp9Decoder>),
+    Av1(Box<crate::media_pipeline::av1::SoftwareAv1Decoder>),
     V210(disc_library::time_remap::ColorMetadata),
     Yuv16(
         disc_library::time_remap::ChromaSubsampling,
@@ -587,6 +590,9 @@ impl FrameReader for Mp4FrameReader {
                 }
                 Ok(Some(rgb))
             }
+            Mp4DecoderKind::Vp8 | Mp4DecoderKind::Vp9(_) | Mp4DecoderKind::Av1(_) => {
+                Err("Unexpected MP4 decoder".into())
+            }
         }
     }
 }
@@ -624,8 +630,7 @@ struct AviHeaderInfo {
     fps: (u32, u32),
     codec: AviVideoCodec,
     expected_bytes: Option<usize>,
-    movi_start: u64,
-    movi_end: u64,
+    movi_spans: Vec<(u64, u64)>,
     audio_stream_count: usize,
 }
 
@@ -703,7 +708,7 @@ fn parse_avi_headers(path: &Path) -> R<Option<AviHeaderInfo>> {
 
     let yolo = is_yolo();
     let mut streams = AccountedVec::<AviStreamHdr>::new("video_stabilizer:avi_streams", yolo);
-    let mut movi_span: Option<(u64, u64)> = None;
+    let mut movi_spans: Vec<(u64, u64)> = Vec::new();
 
     avi_walk_chunks(&mut file, 12, riff_end, |file, tag, start, end| {
         if tag != b"LIST" || end - start < 4 {
@@ -759,15 +764,51 @@ fn parse_avi_headers(path: &Path) -> R<Option<AviHeaderInfo>> {
                 streams.push(stream)?;
                 Ok(())
             })?;
-        } else if &kind == b"movi" && movi_span.is_none() {
-            movi_span = Some((body_start, end));
+        } else if &kind == b"movi" {
+            movi_spans.push((body_start, end));
         }
         Ok(())
     })?;
 
-    let Some((movi_start, movi_end)) = movi_span else {
+    // Walk any OpenDML trailing RIFF AVIX segments to collect additional movi spans.
+    let mut seg_pos = riff_end.checked_add(riff_end & 1).unwrap_or(file_len);
+    while seg_pos + 12 <= file_len {
+        file.seek(SeekFrom::Start(seg_pos)).map_err(|e| e.to_string())?;
+        let mut hdr = [0u8; 8];
+        file.read_exact(&mut hdr).map_err(|e| e.to_string())?;
+        let seg_size = u64::from(read_u32_le(&hdr, 4)?);
+        let seg_body_start = seg_pos + 8;
+        let seg_body_end = seg_body_start
+            .checked_add(seg_size)
+            .ok_or("AVI segment size overflow")?;
+        if seg_body_end > file_len {
+            break;
+        }
+        if &hdr[..4] == b"RIFF" && seg_size >= 4 {
+            let mut form = [0u8; 4];
+            file.read_exact(&mut form).map_err(|e| e.to_string())?;
+            if &form == b"AVIX" {
+                avi_walk_chunks(&mut file, seg_body_start + 4, seg_body_end, |file, tag, start, end| {
+                    if tag == b"LIST" && end - start >= 4 {
+                        file.seek(SeekFrom::Start(start)).map_err(|e| e.to_string())?;
+                        let mut kind = [0u8; 4];
+                        file.read_exact(&mut kind).map_err(|e| e.to_string())?;
+                        if &kind == b"movi" {
+                            movi_spans.push((start + 4, end));
+                        }
+                    }
+                    Ok(())
+                })?;
+            }
+        }
+        seg_pos = seg_body_end
+            .checked_add(seg_size & 1)
+            .unwrap_or(file_len);
+    }
+
+    if movi_spans.is_empty() {
         return Ok(None);
-    };
+    }
     let Some(video_index) = streams.iter().position(|s| s.kind == *b"vids") else {
         return Ok(None);
     };
@@ -853,8 +894,7 @@ fn parse_avi_headers(path: &Path) -> R<Option<AviHeaderInfo>> {
         fps: reduce_rational(video.rate, video.scale),
         codec,
         expected_bytes,
-        movi_start,
-        movi_end,
+        movi_spans,
         audio_stream_count,
     }))
 }
@@ -934,14 +974,16 @@ impl AviFrameReader {
             })
         }
 
-        collect_movi(
-            &mut file,
-            info.movi_start,
-            info.movi_end,
-            target_index,
-            expected,
-            &mut spans,
-        )?;
+        for &(movi_start, movi_end) in &info.movi_spans {
+            collect_movi(
+                &mut file,
+                movi_start,
+                movi_end,
+                target_index,
+                expected,
+                &mut spans,
+            )?;
+        }
 
         let packet_buf = AccountedVec::try_with_exact_capacity(
             spans.iter().map(|&(_, len)| len).max().unwrap_or(0),
@@ -1101,6 +1143,16 @@ impl MkvFrameReader {
             "V_MPEGH/ISO/HEVC" => Mp4DecoderKind::Hevc(
                 crate::legacy_footage::hevc::dec::HvccStreamDecoder::from_hvcc(&video.private)?,
             ),
+            "V_VP8" => Mp4DecoderKind::Vp8,
+            "V_VP9" => Mp4DecoderKind::Vp9(Box::new(crate::media_pipeline::vp9::Vp9Decoder::new())),
+            "V_AV1" => {
+                let dec = if !video.private.is_empty() {
+                    crate::media_pipeline::av1::SoftwareAv1Decoder::from_av1c(&video.private)?
+                } else {
+                    return Err("Matroska AV1 track missing CodecPrivate av1C configuration".into());
+                };
+                Mp4DecoderKind::Av1(Box::new(dec))
+            }
             "V_UNCOMPRESSED" => {
                 let meta = video.color.unwrap_or_else(disc_library::time_remap::ColorMetadata::bt709);
                 match &video.fourcc() {
@@ -1156,6 +1208,36 @@ impl FrameReader for MkvFrameReader {
                     }
                     let (matrix, full) = crate::legacy_footage::mkv_avc_colour(dec, colour, w, h);
                     color::yuv420p_matrix_to_rgb24(&pic.y, &pic.u, &pic.v, w, h, matrix, full)?
+                }
+                Mp4DecoderKind::Vp8 => {
+                    let (fw, fh, y, u, v) = crate::media_pipeline::vp8::decode_vp8_keyframe(data)?;
+                    if (fw, fh) != (w, h) {
+                        return Err("Matroska VP8 picture dimensions differ from track".into());
+                    }
+                    color::yuv420p_to_rgb24(&y, &u, &v, w, h)?
+                }
+                Mp4DecoderKind::Vp9(dec) => {
+                    let pic = dec.decode_packet(data)?;
+                    if (pic.width, pic.height) != (w, h) {
+                        return Err("Matroska VP9 picture dimensions differ from track".into());
+                    }
+                    // VP9 bitstream specification (8/10/12-bit) scaled to 8-bit u8::MAX (255) for RGB24 analysis frames.
+                    let shift = pic.bit_depth.saturating_sub(8);
+                    let y: Vec<u8> = pic.y.iter().map(|&v| (v >> shift).min(255) as u8).collect();
+                    let u: Vec<u8> = pic.u.iter().map(|&v| (v >> shift).min(255) as u8).collect();
+                    let v: Vec<u8> = pic.v.iter().map(|&v| (v >> shift).min(255) as u8).collect();
+                    color::yuv420p_to_rgb24(&y, &u, &v, w, h)?
+                }
+                Mp4DecoderKind::Av1(dec) => {
+                    let frames = dec.decode_temporal_unit(data)?;
+                    let pic = frames
+                        .into_iter()
+                        .next()
+                        .ok_or("Matroska AV1 temporal unit produced no picture")?;
+                    if (pic.width, pic.height) != (w, h) {
+                        return Err("Matroska AV1 picture dimensions differ from track".into());
+                    }
+                    color::yuv420p_to_rgb24(&pic.y, &pic.u, &pic.v, w, h)?
                 }
                 Mp4DecoderKind::V210(meta) => crate::footage::unpack_v210(data, w, h, *meta)?.to_rgb24(),
                 Mp4DecoderKind::Yuv16(chroma, meta) =>
@@ -2321,7 +2403,7 @@ impl ProgramSink for MkvStreamingSink {
 // Host Registration
 // ---------------------------------------------------------------------------
 
-struct DiscLibraryStabilizerHost;
+pub(super) struct DiscLibraryStabilizerHost;
 
 impl StreamingHost for DiscLibraryStabilizerHost {
     fn probe(&self, source: &Path) -> R<SourceStreamInfo> {

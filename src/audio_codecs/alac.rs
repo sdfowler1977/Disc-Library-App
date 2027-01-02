@@ -318,21 +318,41 @@ fn alac_elements(channels: usize) -> Result<Vec<(u8, Vec<usize>)>, String> {
     })
 }
 
+// Apple ALAC specification: signed two's-complement N-bit PCM sample range
+// [-2^(N-1), 2^(N-1) - 1] for N in {16, 24, 32}.
+fn f64_to_alac_i32(sample: f64, bit_depth: u8) -> i32 {
+    if !sample.is_finite() {
+        return 0;
+    }
+    let half = (1i64 << (bit_depth - 1)) as f64;
+    let min = -(1i64 << (bit_depth - 1));
+    let max = (1i64 << (bit_depth - 1)) - 1;
+    ((sample * half).round() as i64).clamp(min, max) as i32
+}
+
 fn encode_element_compressed(
     tag: u8,
     instance: u8,
     ch_samples: &[&[i32]],
     frame_samples: u32,
     is_partial: bool,
+    bit_depth: u8,
 ) -> Vec<u8> {
-    // 24-bit compressed ALAC splits samples into top 16 bits (delta coded) +
-    // bottom 8 bits (`extraBits`, bytes_shifted = 1) per official ALAC spec.
+    // 16-bit uses bytes_shifted=0; 24-bit splits into top 16 + bottom 8
+    // (bytes_shifted=1); 32-bit splits into top 16 + bottom 16 (bytes_shifted=2).
+    let bytes_shifted: u8 = (bit_depth / 8).saturating_sub(2);
+    let extra_bits: u8 = bytes_shifted * 8;
+    let extra_mask: u32 = if extra_bits == 0 {
+        0
+    } else {
+        (1u32 << extra_bits) - 1
+    };
     let mut bw = BitWriter::new();
     bw.write(u32::from(tag), 3);
     bw.write(u32::from(instance), 4);
     bw.write(0, 12); // unused
     bw.write(u32::from(is_partial), 1);
-    bw.write(1, 2); // bytes_shifted = 1 (8 trailing bits for 24-bit audio)
+    bw.write(u32::from(bytes_shifted), 2);
     bw.write(0, 1); // escapeFlag = 0 (compressed)
     if is_partial {
         bw.write(frame_samples, 32);
@@ -353,10 +373,11 @@ fn encode_element_compressed(
             bw.write(0, 16);
         }
     }
-    // Write bottom 8 bits (`extraBits`) interleaved per frame
-    for i in 0..n {
-        for ch in ch_samples {
-            bw.write((ch[i] as u32) & 0xFF, 8);
+    if extra_bits > 0 {
+        for i in 0..n {
+            for ch in ch_samples {
+                bw.write((ch[i] as u32) & extra_mask, extra_bits);
+            }
         }
     }
     // Write top 16-bit delta residuals per channel with adaptive Golomb-Rice
@@ -366,7 +387,7 @@ fn encode_element_compressed(
         let mut residuals = Vec::with_capacity(n);
         let mut prev = 0i32;
         for (idx, &s) in ch.iter().enumerate() {
-            let hi = s >> 8;
+            let hi = s >> extra_bits;
             let delta = if idx == 0 {
                 hi
             } else {
@@ -386,6 +407,7 @@ fn encode_element_uncompressed(
     ch_samples: &[&[i32]],
     frame_samples: u32,
     is_partial: bool,
+    bit_depth: u8,
 ) -> Vec<u8> {
     let mut bw = BitWriter::new();
     bw.write(u32::from(tag), 3);
@@ -397,27 +419,33 @@ fn encode_element_uncompressed(
     if is_partial {
         bw.write(frame_samples, 32);
     }
+    let mask = if bit_depth >= 32 {
+        u32::MAX
+    } else {
+        (1u32 << bit_depth) - 1
+    };
     let n = frame_samples as usize;
     for i in 0..n {
         for ch in ch_samples {
-            bw.write((ch[i] as u32) & 0xFF_FFFF, 24);
+            bw.write((ch[i] as u32) & mask, bit_depth);
         }
     }
     bw.finish()
 }
 
-fn encode_alac_frame_interleaved(
+fn encode_alac_frame_interleaved_i32(
     elements: &[(u8, Vec<usize>)],
     channels: usize,
-    samples: &[f32],
+    samples: &[i32],
     count: usize,
+    bit_depth: u8,
 ) -> Vec<u8> {
     let is_partial = count != ALAC_FRAME_LENGTH as usize;
     let mut ch_bufs = vec![Vec::with_capacity(count); channels];
     for i in 0..count {
         let base = i * channels;
         for c in 0..channels {
-            ch_bufs[c].push(f32_to_i24(samples[base + c]));
+            ch_bufs[c].push(samples[base + c]);
         }
     }
     let mut pkt = BitWriter::new();
@@ -447,8 +475,22 @@ fn encode_alac_frame_interleaved(
             .iter()
             .map(|&idx| ch_bufs[idx].as_slice())
             .collect();
-        let comp = encode_element_compressed(*tag, instance, &refs, count as u32, is_partial);
-        let raw = encode_element_uncompressed(*tag, instance, &refs, count as u32, is_partial);
+        let comp = encode_element_compressed(
+            *tag,
+            instance,
+            &refs,
+            count as u32,
+            is_partial,
+            bit_depth,
+        );
+        let raw = encode_element_uncompressed(
+            *tag,
+            instance,
+            &refs,
+            count as u32,
+            is_partial,
+            bit_depth,
+        );
         let use_comp = comp.len() < raw.len();
         write_element_into(
             &mut pkt,
@@ -458,23 +500,38 @@ fn encode_alac_frame_interleaved(
             count as u32,
             is_partial,
             use_comp,
+            bit_depth,
         );
     }
     pkt.write(u32::from(ID_END), 3);
     pkt.finish()
 }
 
-/// Build a 24-byte `ALACSpecificConfig` magic cookie.
-pub fn build_alac_magic_cookie(
+fn encode_alac_frame_interleaved(
+    elements: &[(u8, Vec<usize>)],
+    channels: usize,
+    samples: &[f32],
+    count: usize,
+) -> Vec<u8> {
+    let mut quantized = Vec::with_capacity(count * channels);
+    for &s in &samples[..count * channels] {
+        quantized.push(f32_to_i24(s));
+    }
+    encode_alac_frame_interleaved_i32(elements, channels, &quantized, count, 24)
+}
+
+/// Build a 24-byte `ALACSpecificConfig` magic cookie with an explicit bit depth (16, 24, or 32).
+pub fn build_alac_magic_cookie_with_depth(
     sample_rate: u32,
     channels: usize,
+    bit_depth: u8,
     max_frame_bytes: u32,
     avg_bitrate: u32,
 ) -> Vec<u8> {
     let mut cookie = Vec::with_capacity(24);
     cookie.extend_from_slice(&ALAC_FRAME_LENGTH.to_be_bytes());
     cookie.push(0); // compatibleVersion
-    cookie.push(24); // bitDepth
+    cookie.push(bit_depth);
     cookie.push(ALAC_PB);
     cookie.push(ALAC_MB);
     cookie.push(ALAC_KB);
@@ -486,55 +543,85 @@ pub fn build_alac_magic_cookie(
     cookie
 }
 
+/// Build a 24-byte `ALACSpecificConfig` magic cookie (24-bit).
+pub fn build_alac_magic_cookie(
+    sample_rate: u32,
+    channels: usize,
+    max_frame_bytes: u32,
+    avg_bitrate: u32,
+) -> Vec<u8> {
+    build_alac_magic_cookie_with_depth(sample_rate, channels, 24, max_frame_bytes, avg_bitrate)
+}
+
 /// Streaming ALAC encoder that encodes bounded 4096-frame chunks directly into
 /// packets without retaining full-track PCM or full packet arrays in memory.
+/// Supports 16-, 24-, and 32-bit lossless encoding directly from `f64` or `f32`.
 pub struct AlacStreamEncoder {
     sample_rate: u32,
     channels: usize,
+    bit_depth: u8,
     elements: Vec<(u8, Vec<usize>)>,
-    pending: Vec<f32>,
+    pending: Vec<i32>,
 }
 
 impl AlacStreamEncoder {
     pub fn new(sample_rate: u32, channels: usize) -> Result<Self, String> {
+        Self::new_with_bit_depth(sample_rate, channels, 24)
+    }
+
+    pub fn new_with_bit_depth(
+        sample_rate: u32,
+        channels: usize,
+        bit_depth: u8,
+    ) -> Result<Self, String> {
         if sample_rate == 0 {
             return Err("ALAC sample rate must be positive".into());
+        }
+        if !matches!(bit_depth, 16 | 24 | 32) {
+            return Err(format!("ALAC supports 16, 24, or 32-bit samples, got {bit_depth}"));
         }
         let elements = alac_elements(channels)?;
         Ok(Self {
             sample_rate,
             channels,
+            bit_depth,
             elements,
             pending: Vec::with_capacity(ALAC_FRAME_LENGTH as usize * channels),
         })
     }
 
-    /// Conservative streaming `ALACSpecificConfig` magic cookie valid for any
-    /// 24-bit 4096-sample ALAC stream with this channel count and sample rate.
-    pub fn magic_cookie(&self) -> Vec<u8> {
-        // Uncompressed worst-case 24-bit packet size + per-element headers.
-        let worst_case_bytes = ALAC_FRAME_LENGTH
-            .saturating_mul(self.channels as u32)
-            .saturating_mul(3)
-            .saturating_add(64);
-        build_alac_magic_cookie(self.sample_rate, self.channels, worst_case_bytes, 0)
+    pub fn bit_depth(&self) -> u8 {
+        self.bit_depth
     }
 
-    /// Push interleaved f32 samples and emit every completed 4096-frame packet.
-    pub fn push_f32(&mut self, interleaved: &[f32]) -> Result<Vec<(Vec<u8>, u32)>, String> {
-        if interleaved.len() % self.channels != 0 {
-            return Err("ALAC interleaved chunk is not aligned to channel count".into());
-        }
-        self.pending.extend_from_slice(interleaved);
+    /// Conservative streaming `ALACSpecificConfig` magic cookie valid for any
+    /// 4096-sample ALAC stream with this bit depth, channel count, and sample rate.
+    pub fn magic_cookie(&self) -> Vec<u8> {
+        let bytes_per_sample = u32::from(self.bit_depth / 8);
+        let worst_case_bytes = ALAC_FRAME_LENGTH
+            .saturating_mul(self.channels as u32)
+            .saturating_mul(bytes_per_sample)
+            .saturating_add(64);
+        build_alac_magic_cookie_with_depth(
+            self.sample_rate,
+            self.channels,
+            self.bit_depth,
+            worst_case_bytes,
+            0,
+        )
+    }
+
+    fn drain_complete_frames(&mut self) -> Vec<(Vec<u8>, u32)> {
         let frame_samples = ALAC_FRAME_LENGTH as usize * self.channels;
         let mut out = Vec::new();
         let mut consumed = 0usize;
         while self.pending.len().saturating_sub(consumed) >= frame_samples {
-            let pkt = encode_alac_frame_interleaved(
+            let pkt = encode_alac_frame_interleaved_i32(
                 &self.elements,
                 self.channels,
                 &self.pending[consumed..consumed + frame_samples],
                 ALAC_FRAME_LENGTH as usize,
+                self.bit_depth,
             );
             out.push((pkt, ALAC_FRAME_LENGTH));
             consumed += frame_samples;
@@ -542,7 +629,37 @@ impl AlacStreamEncoder {
         if consumed > 0 {
             self.pending.drain(..consumed);
         }
-        Ok(out)
+        out
+    }
+
+    /// Push interleaved f64 samples at full precision and emit every completed 4096-frame packet.
+    pub fn push_f64(&mut self, interleaved: &[f64]) -> Result<Vec<(Vec<u8>, u32)>, String> {
+        if interleaved.len() % self.channels != 0 {
+            return Err("ALAC interleaved chunk is not aligned to channel count".into());
+        }
+        self.pending.reserve(interleaved.len());
+        for &s in interleaved {
+            self.pending.push(f64_to_alac_i32(s, self.bit_depth));
+        }
+        Ok(self.drain_complete_frames())
+    }
+
+    /// Push interleaved f32 samples and emit every completed 4096-frame packet.
+    pub fn push_f32(&mut self, interleaved: &[f32]) -> Result<Vec<(Vec<u8>, u32)>, String> {
+        if interleaved.len() % self.channels != 0 {
+            return Err("ALAC interleaved chunk is not aligned to channel count".into());
+        }
+        self.pending.reserve(interleaved.len());
+        if self.bit_depth == 24 {
+            for &s in interleaved {
+                self.pending.push(f32_to_i24(s));
+            }
+        } else {
+            for &s in interleaved {
+                self.pending.push(f64_to_alac_i32(f64::from(s), self.bit_depth));
+            }
+        }
+        Ok(self.drain_complete_frames())
     }
 
     /// Flush any final partial frame (< 4096 samples) as an ALAC packet.
@@ -552,11 +669,12 @@ impl AlacStreamEncoder {
             self.pending.clear();
             return Ok(None);
         }
-        let pkt = encode_alac_frame_interleaved(
+        let pkt = encode_alac_frame_interleaved_i32(
             &self.elements,
             self.channels,
             &self.pending[..rem_frames * self.channels],
             rem_frames,
+            self.bit_depth,
         );
         self.pending.clear();
         Ok(Some((pkt, rem_frames as u32)))
@@ -606,6 +724,7 @@ fn write_element_into(
     frame_samples: u32,
     is_partial: bool,
     compressed: bool,
+    bit_depth: u8,
 ) {
     bw.write(u32::from(tag), 3);
     bw.write(u32::from(instance), 4);
@@ -617,15 +736,27 @@ fn write_element_into(
         if is_partial {
             bw.write(frame_samples, 32);
         }
+        let mask = if bit_depth >= 32 {
+            u32::MAX
+        } else {
+            (1u32 << bit_depth) - 1
+        };
         let n = frame_samples as usize;
         for i in 0..n {
             for ch in ch_samples {
-                bw.write((ch[i] as u32) & 0xFF_FFFF, 24);
+                bw.write((ch[i] as u32) & mask, bit_depth);
             }
         }
         return;
     }
-    bw.write(1, 2); // bytes_shifted = 1
+    let bytes_shifted: u8 = (bit_depth / 8).saturating_sub(2);
+    let extra_bits: u8 = bytes_shifted * 8;
+    let extra_mask: u32 = if extra_bits == 0 {
+        0
+    } else {
+        (1u32 << extra_bits) - 1
+    };
+    bw.write(u32::from(bytes_shifted), 2);
     bw.write(0, 1); // escapeFlag = 0
     if is_partial {
         bw.write(frame_samples, 32);
@@ -644,9 +775,11 @@ fn write_element_into(
             bw.write(0, 16);
         }
     }
-    for i in 0..n {
-        for ch in ch_samples {
-            bw.write((ch[i] as u32) & 0xFF, 8);
+    if extra_bits > 0 {
+        for i in 0..n {
+            for ch in ch_samples {
+                bw.write((ch[i] as u32) & extra_mask, extra_bits);
+            }
         }
     }
     let pb = u32::from(ALAC_PB);
@@ -655,7 +788,7 @@ fn write_element_into(
         let mut residuals = Vec::with_capacity(n);
         let mut prev = 0i32;
         for (idx, &s) in ch.iter().enumerate() {
-            let hi = s >> 8;
+            let hi = s >> extra_bits;
             let delta = if idx == 0 {
                 hi
             } else {
@@ -792,8 +925,19 @@ impl AlacStreamDecoder {
         self.channels
     }
 
+    pub fn bit_depth(&self) -> u8 {
+        self.bit_depth
+    }
+
     pub fn decode_packet(&self, pkt: &[u8], samples: &mut Vec<f32>) -> Result<(), String> {
         self.decode_packet_with_limit(pkt, samples, None)
+            .map(|_| ())
+    }
+
+    /// Decode one ALAC packet directly into `f64` samples without downcasting
+    /// through `f32`, preserving full 16-, 24-, and 32-bit integer precision.
+    pub fn decode_packet_f64(&self, pkt: &[u8], samples: &mut Vec<f64>) -> Result<(), String> {
+        self.decode_packet_f64_with_limit(pkt, samples, None)
             .map(|_| ())
     }
 
@@ -809,20 +953,24 @@ impl AlacStreamDecoder {
         Ok(())
     }
 
-    /// Return the working bytes for the packet, retained PCM and channel data.
-    /// The caller's operation ceiling can only tighten the system allowance.
-    pub fn decode_packet_with_limit(
+    fn decode_packet_channels(
         &self,
         pkt: &[u8],
-        samples: &mut Vec<f32>,
+        existing_len: usize,
+        existing_cap: usize,
+        sample_size: usize,
         limit: Option<u64>,
-    ) -> Result<usize, String> {
+    ) -> Result<(Vec<Vec<i32>>, usize, usize), String> {
         self.check_packet_length(pkt.len())?;
         let mut br = BitReader::new(pkt);
         let mut budget = ParseBudget::system().limited_to(limit);
         let initial = budget.remaining();
         budget.claim(pkt.len())?;
-        budget.claim_items::<f32>(samples.capacity())?;
+        budget.claim(
+            existing_cap
+                .checked_mul(sample_size)
+                .ok_or("ALAC sample buffer size overflow")?,
+        )?;
         let mut elem_outputs: Vec<Vec<Vec<i32>>> = Vec::new();
         let mut pkt_frames = 0usize;
 
@@ -870,14 +1018,17 @@ impl AlacStreamDecoder {
                 let count = n
                     .checked_mul(self.channels)
                     .ok_or("ALAC decoded frame size overflow")?;
-                let end = samples
-                    .len()
+                let end = existing_len
                     .checked_add(count)
                     .ok_or("ALAC sample count overflow")?;
                 // The same channel buffers hold residuals and reconstructed
                 // samples. Shifted low bits are read directly from the packet.
                 budget.claim_items::<i32>(count)?;
-                budget.claim_items::<f32>(end.saturating_sub(samples.capacity()))?;
+                budget.claim(
+                    end.saturating_sub(existing_cap)
+                        .checked_mul(sample_size)
+                        .ok_or("ALAC sample growth overflow")?,
+                )?;
                 pkt_frames = n;
             }
             let extra_bits = bytes_shifted * 8;
@@ -900,7 +1051,7 @@ impl AlacStreamDecoder {
                 if bits > pkt.len().saturating_mul(8).saturating_sub(br.bit_pos) {
                     return Err("Truncated ALAC raw samples".into());
                 }
-            let mut chs = vec![Vec::new(); ch_count];
+                let mut chs = vec![Vec::new(); ch_count];
                 for ch in &mut chs {
                     ch.try_reserve_exact(n)
                         .map_err(|_| "ALAC channel allocation failed")?;
@@ -994,6 +1145,24 @@ impl AlacStreamDecoder {
                 frame_chs[dst_ch] = data;
             }
         }
+        Ok((frame_chs, pkt_frames, initial - budget.remaining()))
+    }
+
+    /// Return the working bytes for the packet, retained PCM and channel data.
+    /// The caller's operation ceiling can only tighten the system allowance.
+    pub fn decode_packet_with_limit(
+        &self,
+        pkt: &[u8],
+        samples: &mut Vec<f32>,
+        limit: Option<u64>,
+    ) -> Result<usize, String> {
+        let (frame_chs, pkt_frames, used) = self.decode_packet_channels(
+            pkt,
+            samples.len(),
+            samples.capacity(),
+            size_of::<f32>(),
+            limit,
+        )?;
         samples
             .try_reserve_exact(pkt_frames * self.channels)
             .map_err(|_| "ALAC output allocation failed".to_string())?;
@@ -1007,7 +1176,32 @@ impl AlacStreamDecoder {
                 samples.push(s);
             }
         }
-        Ok(initial - budget.remaining())
+        Ok(used)
+    }
+
+    /// Decode directly into `f64` with bounded memory accounting.
+    pub fn decode_packet_f64_with_limit(
+        &self,
+        pkt: &[u8],
+        samples: &mut Vec<f64>,
+        limit: Option<u64>,
+    ) -> Result<usize, String> {
+        let (frame_chs, pkt_frames, used) = self.decode_packet_channels(
+            pkt,
+            samples.len(),
+            samples.capacity(),
+            size_of::<f64>(),
+            limit,
+        )?;
+        samples
+            .try_reserve_exact(pkt_frames * self.channels)
+            .map_err(|_| "ALAC output allocation failed".to_string())?;
+        for i in 0..pkt_frames {
+            for c in 0..self.channels {
+                samples.push(f64::from(frame_chs[c][i]) / self.scale);
+            }
+        }
+        Ok(used)
     }
 }
 
@@ -1178,5 +1372,55 @@ mod tests {
         assert!(decoder
             .decode_packet(&bits.finish(), &mut Vec::new())
             .is_err());
+    }
+
+    #[test]
+    fn alac_f64_roundtrip_preserves_16_24_and_32_bit_precision() {
+        for bit_depth in [16u8, 24, 32] {
+            let scale = (1u64 << (bit_depth - 1)) as f64;
+            for channels in [1usize, 2] {
+                let mut encoder =
+                    AlacStreamEncoder::new_with_bit_depth(48_000, channels, bit_depth).unwrap();
+                let cookie = encoder.magic_cookie();
+                assert_eq!(cookie[5], bit_depth);
+                let decoder = AlacStreamDecoder::new(&cookie).unwrap();
+                assert_eq!(decoder.bit_depth(), bit_depth);
+                let frames = 4200usize;
+                let mut input = Vec::with_capacity(frames * channels);
+                for i in 0..frames {
+                    for c in 0..channels {
+                        let raw: i32 = match bit_depth {
+                            16 => ((i as i32 * 257 + c as i32 * 911) % 60_000) - 30_000,
+                            24 => ((i as i32 * 65_537 + c as i32 * 13_331) % 16_000_000) - 8_000_000,
+                            // Include low 8-bit values that f32 cannot represent alongside high bits.
+                            32 => {
+                                let base = ((i as i32).wrapping_mul(1_048_573)
+                                    ^ (c as i32).wrapping_mul(0x1357_9BDF))
+                                    & !0xFF;
+                                base | ((i as i32 * 7 + c as i32 * 3 + 1) & 0xFF)
+                            }
+                            _ => unreachable!(),
+                        };
+                        input.push(f64::from(raw) / scale);
+                    }
+                }
+                let mut packets = encoder.push_f64(&input).unwrap();
+                if let Some(last) = encoder.finish().unwrap() {
+                    packets.push(last);
+                }
+                let mut decoded = Vec::new();
+                for (pkt, _) in &packets {
+                    decoder.decode_packet_f64(pkt, &mut decoded).unwrap();
+                }
+                assert_eq!(decoded.len(), input.len());
+                for (idx, (&a, &b)) in input.iter().zip(&decoded).enumerate() {
+                    assert_eq!(
+                        (a * scale).round() as i64,
+                        (b * scale).round() as i64,
+                        "bit_depth={bit_depth} channels={channels} sample={idx}"
+                    );
+                }
+            }
+        }
     }
 }

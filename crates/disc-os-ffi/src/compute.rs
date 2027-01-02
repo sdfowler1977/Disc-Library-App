@@ -320,7 +320,11 @@ mod npu_provider;
 mod npu_tiles;
 mod stdout_silence;
 
-pub use npu_lock::is_npu_contention_error;
+pub use npu_lock::{
+    finish_process_exit_if_npu_detached, has_detached_npu_driver, is_npu_contention_error,
+    is_npu_shutdown_error, NpuBoundedSession, NpuCancelToken, NpuSessionLock, NPU_MUTEX_NAME,
+    NPU_SHUTDOWN_GRACE_MS, NPU_WAIT_TIMEOUT_MS,
+};
 pub use stdout_silence::StdoutSilence;
 
 #[cfg(windows)]
@@ -491,8 +495,16 @@ fn report_has_npu_contention(report: &Report) -> bool {
         .is_some_and(|err| is_npu_contention_error(err))
 }
 
+fn report_has_npu_shutdown(report: &Report) -> bool {
+    report
+        .npu
+        .as_ref()
+        .err()
+        .is_some_and(|err| is_npu_shutdown_error(err))
+}
+
 fn probe_entry_is_reusable<F: PartialEq>(cached_fp: &F, current_fp: &F, report: &Report) -> bool {
-    cached_fp == current_fp && !report_has_npu_contention(report)
+    cached_fp == current_fp && !report_has_npu_contention(report) && !report_has_npu_shutdown(report)
 }
 
 static PROBE_CACHE: std::sync::Mutex<Option<(ProbeFingerprint, Report)>> =
@@ -531,6 +543,9 @@ pub fn probe_snapshot() -> ProbeSnapshot {
 /// this repeatedly without enumerating hardware on the calling thread.
 pub fn request_probe_refresh() -> Result<bool, String> {
     use std::sync::atomic::Ordering;
+    if crate::fs::shutdown_requested() || has_detached_npu_driver() {
+        return Ok(false);
+    }
     if PROBE_REFRESHING.swap(true, Ordering::AcqRel) {
         return Ok(false);
     }
@@ -605,6 +620,19 @@ pub fn cached_probe() -> Option<Report> {
         .map(|(_, report)| current_pressure(report.clone()))
 }
 
+/// Whether the operating-system environment masks hardware compute
+/// accelerators from process visibility.
+pub fn accelerators_masked() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        driver::accelerators_masked()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        false
+    }
+}
+
 /// Fast OS adapter identity check for whether an explicit `npu:<device_id>`
 /// exists on the current host before opening any NPU session.
 pub fn has_npu_adapter_id(device_id: &str) -> bool {
@@ -628,6 +656,9 @@ fn verify_compute_adapter(npu: bool, device_id: &str) -> Result<(), String> {
         device_id
     )));
     let outcome = (|| {
+        if npu && (crate::fs::shutdown_requested() || has_detached_npu_driver()) {
+            return Err("NPU shutdown requested during adapter verification".into());
+        }
         // Batch all three real NPU verification dispatches into one scoped
         // session (1 mutex acquisition, 2 compiled graphs with scale-2 reused,
         // 3 real NPU executions) and release the NPU mutex immediately on exit.
@@ -642,11 +673,17 @@ fn verify_compute_adapter(npu: bool, device_id: &str) -> Result<(), String> {
         {
             return Err("device returned incorrect denoise impulse response".into());
         }
+        if npu && crate::fs::shutdown_requested() {
+            return Err("NPU shutdown requested during adapter verification".into());
+        }
         let constant = [0.5f32; 25];
         let values = dispatch(npu, &constant, 5, 5, 2)
             .map_err(|error| format!("device bicubic probe failed: {error}"))?;
         if values.len() != 100 || !values.iter().all(|v| (*v - 0.5).abs() <= 0.02) {
             return Err("device bicubic constant-field probe failed".into());
+        }
+        if npu && crate::fs::shutdown_requested() {
+            return Err("NPU shutdown requested during adapter verification".into());
         }
         let mut impulse2 = [0.0f32; 25];
         impulse2[12] = 1.0;
@@ -786,11 +823,11 @@ fn probe_uncached() -> Report {
                 Err(error) => {
                     if npu {
                         let summary = format!("{}: {error}", device.name);
-                        if is_npu_contention_error(&error) {
+                        if is_npu_contention_error(&error) || is_npu_shutdown_error(&error) {
                             // Keep a discovered NPU in `devices` when only the
-                            // bounded contention wait was exceeded so transient
-                            // contention is reported truthfully rather than
-                            // turning a present NPU into hardware absence.
+                            // bounded contention wait or process shutdown aborted
+                            // verification so transient state is never reported
+                            // as hardware absence.
                             verified.push(device);
                         }
                         npu_err.push(summary);
@@ -915,6 +952,9 @@ pub fn dispatch_bound_kernel(
     match launch {
         #[cfg(windows)]
         KernelLaunch::Neural => {
+            if crate::fs::shutdown_requested() || has_detached_npu_driver() {
+                return Err("NPU shutdown requested; aborted NPU kernel dispatch".into());
+            }
             let device = select_npu_for_dispatch()?;
             let (values, detail) = npu_tiles::dispatch_kernel(kernel, pixels, width, height, scale)?;
             NPU_DETAIL.set(Some(format!("device={}; {detail}", device.id)));
@@ -956,6 +996,9 @@ pub fn dispatch(
     #[cfg(windows)]
     {
         if npu {
+            if crate::fs::shutdown_requested() || has_detached_npu_driver() {
+                return Err("NPU shutdown requested; aborted NPU dispatch".into());
+            }
             let device = select_npu_for_dispatch()?;
             let (values, detail) = npu_tiles::dispatch(pixels, width, height, scale)?;
             NPU_DETAIL.set(Some(format!("device={}; {detail}", device.id)));
@@ -1015,6 +1058,9 @@ pub fn convolve(
     #[cfg(windows)]
     {
         if npu {
+            if crate::fs::shutdown_requested() || has_detached_npu_driver() {
+                return Err("NPU shutdown requested; aborted NPU convolution".into());
+            }
             let device = select_npu_for_dispatch()?;
             let (values, detail) = npu_tiles::convolve(
                 pixels,
@@ -1113,6 +1159,9 @@ pub fn convolve_model_nhwc_f16_into(
     }
     #[cfg(windows)]
     {
+        if crate::fs::shutdown_requested() || has_detached_npu_driver() {
+            return Err("NPU shutdown requested; aborted NPU model dispatch".into());
+        }
         let device = select_npu_for_dispatch()?;
         let detail = npu_tiles::convolve_model_nhwc_f16_into(
             pixels,
@@ -1206,6 +1255,9 @@ pub fn convolve_model(
     }
     #[cfg(windows)]
     {
+        if crate::fs::shutdown_requested() || has_detached_npu_driver() {
+            return Err("NPU shutdown requested; aborted NPU model dispatch".into());
+        }
         let device = select_npu_for_dispatch()?;
         let (values, detail) = npu_tiles::convolve_model(
             pixels,
@@ -1435,6 +1487,14 @@ mod tests {
         assert!(
             !probe_entry_is_reusable(&10u32, &10u32, &contended),
             "contended probe must never stick as permanently unavailable"
+        );
+
+        let shutdown = sample_report(Err(
+            "Neural Processing Unit: NPU shutdown: in-flight NPU call exceeded 2000 ms shutdown grace",
+        ));
+        assert!(
+            !probe_entry_is_reusable(&10u32, &10u32, &shutdown),
+            "shutdown-aborted probe must never stick as permanently unavailable"
         );
     }
 

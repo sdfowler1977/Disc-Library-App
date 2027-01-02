@@ -132,6 +132,22 @@ fn trusted(t: &[&str], i: usize, arg: &[&str]) -> bool {
     }
     if matches!(
         name,
+        "Path::new(binary())"
+            | "std::path::Path::new(binary())"
+            | "PathBuf::from(binary())"
+            | "Path::new(bin_path())"
+            | "std::path::Path::new(bin_path())"
+            | "PathBuf::from(bin_path())"
+    ) {
+        let helper = if name.contains("bin_path()") {
+            "bin_path()"
+        } else {
+            "binary()"
+        };
+        return trusted(t, i, &[helper]);
+    }
+    if matches!(
+        name,
         "workspace_binary::verified(bin)"
             | "workspace_binary::verified(binary)"
             | "workspace_binary::verified(&copied_bin)"
@@ -170,6 +186,23 @@ fn trusted(t: &[&str], i: usize, arg: &[&str]) -> bool {
                 if owned(&value)
                     || (matches!(value.as_str(), "binary()" | "bin_path()")
                         && trusted(t, i, &[&value]))
+                    || (matches!(
+                        value.as_str(),
+                        "Path::new(binary())"
+                            | "std::path::Path::new(binary())"
+                            | "PathBuf::from(binary())"
+                            | "Path::new(bin_path())"
+                            | "std::path::Path::new(bin_path())"
+                            | "PathBuf::from(bin_path())"
+                    ) && trusted(
+                        t,
+                        i,
+                        &[if value.contains("bin_path()") {
+                            "bin_path()"
+                        } else {
+                            "binary()"
+                        }],
+                    ))
                 {
                     aliases.insert(var);
                 } else {
@@ -395,6 +428,10 @@ fn launch_detection_is_independent_of_program_name() {
     }
     assert!(violations(
         r#"Command::new(env!("CARGO_BIN_EXE_disc-library")); // Command::new(other)"#
+    )
+    .is_empty());
+    assert!(violations(
+        r#"fn bin_path() -> &'static str { env!("CARGO_BIN_EXE_disc-library") } fn run() { let exe = Path::new(bin_path()); Command::new(exe).status(); }"#
     )
     .is_empty());
 }

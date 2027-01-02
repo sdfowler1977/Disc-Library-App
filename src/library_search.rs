@@ -100,6 +100,12 @@ pub struct SearchDoc {
     pub year: Option<i64>,
     /// The people the container tags name: directors, actors and the rest.
     pub people: Vec<String>,
+    /// The actors credited by container tags, sidecars, or applied credit edits.
+    #[serde(default)]
+    pub actors: Vec<String>,
+    /// The directors credited by container tags, sidecars, or applied credit edits.
+    #[serde(default)]
+    pub directors: Vec<String>,
     /// The genre the container tags state, when it states one.
     pub genre: Option<String>,
     /// The collection the file belongs to: the container's part-of-set tag,
@@ -203,6 +209,8 @@ impl SearchDoc {
         self.has_cover_art |= previous.has_cover_art;
         for (values, prior) in [
             (&mut self.people, &previous.people),
+            (&mut self.actors, &previous.actors),
+            (&mut self.directors, &previous.directors),
             (&mut self.codecs, &previous.codecs),
             (&mut self.audio_languages, &previous.audio_languages),
             (&mut self.subtitle_languages, &previous.subtitle_languages),
@@ -227,6 +235,8 @@ impl SearchDoc {
             parts.push(year.to_string());
         }
         parts.extend(self.people.iter().cloned());
+        parts.extend(self.actors.iter().cloned());
+        parts.extend(self.directors.iter().cloned());
         if let Some(genre) = &self.genre {
             parts.push(genre.clone());
         }
@@ -375,6 +385,10 @@ pub struct SearchQuery {
     pub collection: Option<String>,
     /// A person substring a match must carry.
     pub person: Option<String>,
+    /// An actor substring a match must carry.
+    pub actor: Option<String>,
+    /// A director substring a match must carry.
+    pub director: Option<String>,
     /// An artist substring a match must carry.
     pub artist: Option<String>,
     /// An album-artist substring a match must carry.
@@ -401,6 +415,9 @@ pub struct SearchQuery {
     pub max_duration_seconds: Option<u64>,
     /// Whether the matches must (or must not) be duplicates of another file.
     pub has_duplicate: Option<bool>,
+    /// Whether sibling NFO sidecar actor and director credits are included
+    /// when this query runs; `None` inherits `library.credits.include_nfo`.
+    pub include_nfo: Option<bool>,
     /// The sort instructions, applied in order.
     pub sort: Vec<SortSpec>,
     /// The first match the report carries.
@@ -448,6 +465,8 @@ impl SearchQuery {
             "genre",
             "collection",
             "person",
+            "actor",
+            "director",
             "artist",
             "album_artist",
             "album",
@@ -464,6 +483,8 @@ impl SearchQuery {
                     "genre" => query.genre = Some(text),
                     "collection" => query.collection = Some(text),
                     "person" => query.person = Some(text),
+                    "actor" => query.actor = Some(text),
+                    "director" => query.director = Some(text),
                     "artist" => query.artist = Some(text),
                     "album_artist" => query.album_artist = Some(text),
                     "album" => query.album = Some(text),
@@ -527,6 +548,26 @@ impl SearchQuery {
                     .ok_or("The library search has_cover_art filter must be true or false")?,
             );
         }
+        if let Some(filters_obj) = &filters {
+            if let Some(value) = filters_obj
+                .get("include_nfo")
+                .filter(|value| !value.is_null())
+            {
+                query.include_nfo = Some(
+                    value
+                        .as_bool()
+                        .ok_or("The library search include_nfo must be true or false.")?,
+                );
+            }
+        }
+        if let Some(value) = input.get("include_nfo").filter(|value| !value.is_null()) {
+            let parsed = value
+                .as_bool()
+                .ok_or("The library search include_nfo must be true or false.")?;
+            if query.include_nfo.is_none() {
+                query.include_nfo = Some(parsed);
+            }
+        }
         if let Some(sort) = input
             .get("sort")
             .filter(|value| !value.is_null())
@@ -585,6 +626,8 @@ impl SearchQuery {
             ("genre", self.genre.as_deref()),
             ("collection", self.collection.as_deref()),
             ("person", self.person.as_deref()),
+            ("actor", self.actor.as_deref()),
+            ("director", self.director.as_deref()),
             ("artist", self.artist.as_deref()),
             ("album_artist", self.album_artist.as_deref()),
             ("album", self.album.as_deref()),
@@ -627,6 +670,9 @@ impl SearchQuery {
         if let Some(cover) = self.has_cover_art {
             object.insert("has_cover_art".into(), json!(cover));
         }
+        if let Some(include_nfo) = self.include_nfo {
+            object.insert("include_nfo".into(), json!(include_nfo));
+        }
         if !self.sort.is_empty() {
             object.insert(
                 "sort".into(),
@@ -642,10 +688,36 @@ impl SearchQuery {
         Value::Object(object)
     }
 
-    /// The query with the named request's sort and page applied over it, so
-    /// a saved search can still be re-sorted or re-paged per request.
+    /// The query with the named request's sort, page and NFO override applied
+    /// over it, so a saved search can still be re-sorted, re-paged or have its
+    /// NFO inclusion choice overridden per request.
     fn overridden_by(&self, input: &Value) -> R<Self> {
         let mut query = self.clone();
+        if let Some(filters_val) = input.get("filters").filter(|value| !value.is_null()) {
+            let filters_obj = filters_val.as_object().ok_or_else(|| {
+                format!(
+                    "The library search filters must be an object, not {}",
+                    kind_name(filters_val)
+                )
+            })?;
+            if let Some(value) = filters_obj
+                .get("include_nfo")
+                .filter(|value| !value.is_null())
+            {
+                query.include_nfo = Some(
+                    value
+                        .as_bool()
+                        .ok_or("The library search include_nfo must be true or false.")?,
+                );
+            }
+        }
+        if let Some(value) = input.get("include_nfo").filter(|value| !value.is_null()) {
+            query.include_nfo = Some(
+                value
+                    .as_bool()
+                    .ok_or("The library search include_nfo must be true or false.")?,
+            );
+        }
         if let Some(sort) = input.get("sort").filter(|value| !value.is_null()) {
             query.sort = match sort {
                 Value::Array(items) => items
@@ -776,6 +848,76 @@ pub fn field_selection_for(input: &Value) -> R<FieldSelection> {
         None => field_selection(),
         Some(Value::String(text)) => FieldSelection::parse(text),
         Some(_) => Err("The library search fields must be text".to_owned()),
+    }
+}
+
+/// Concise description of `include_nfo` shared across CLI help, served RPC
+/// tool schemas, settings metadata, and Operations UI.
+pub const INCLUDE_NFO_DESCRIPTION: &str = "Read sibling and single-movie folder NFO sidecar credits. Setting false stops reading NFO files but keeps credits already applied via apply_credits or edit_credits.";
+
+/// Short clarification shown in the Library search filters popup (fits cleanly at 640x480).
+pub const INCLUDE_NFO_POPUP_NOTE_COMPACT: &str =
+    "Skip NFO stops reading NFO files; credits already applied stay.";
+
+/// Full clarification shown in the Library search filters popup on wide windows.
+pub const INCLUDE_NFO_POPUP_NOTE_WIDE: &str =
+    "Skip NFO stops reading NFO files; credits already applied via apply_credits or edit_credits stay.";
+
+/// Usage text printed by `--library-search --help` and `--library-search -h`.
+pub fn cli_help() -> String {
+    format!(
+        r#"usage: --library-search [search|save|list_saved|delete_saved|index|reindex] JSON
+
+Search or index the local media library.
+
+Actions:
+  search        Search the library index (default when action is omitted)
+  save          Save a named search
+  list_saved    List saved searches
+  delete_saved  Delete a saved search by name
+  index         Incrementally index the library root
+  reindex       Rebuild the library index from scratch
+
+Key fields:
+  root / directory     Library root folder (defaults to disc.movie_folder)
+  query / text / q     Free-text search across indexed metadata
+  actor / director     Role-specific credit filters (person matches any role)
+  include_nfo          bool (default from library.credits.include_nfo, built-in true):
+                       {INCLUDE_NFO_DESCRIPTION}
+  workers              Worker count (0 = automatic multicore CPU; positive = explicit)
+  digest               bool: compute content digests during catalog scan
+  refresh              "auto" | "force" | "never"
+  sort / limit / offset / fields / saved / name
+
+Settings:
+  library.credits.include_nfo    Default for include_nfo (true). Setting false stops
+                                 reading NFO files but keeps credits already applied.
+
+Examples:
+  --library-search '{{"root":"/media","actor":"Greta Lee"}}'
+  --library-search '{{"root":"/media","actor":"Greta Lee","include_nfo":false}}'
+  --library-search reindex '{{"root":"/media","workers":4}}'
+"#
+    )
+}
+
+/// Reads whether sibling NFO sidecar actor and director credits are included
+/// from the `library.credits.include_nfo` setting (defaulting to `true`).
+pub fn include_nfo_setting() -> bool {
+    crate::engine_cli::runtime_settings()
+        .ok()
+        .and_then(|settings| settings.get_bool("library.credits.include_nfo").ok())
+        .unwrap_or(true)
+}
+
+/// Reads whether one request includes sibling NFO sidecar actor and director
+/// credits: an explicit boolean `include_nfo` field overrides
+/// `library.credits.include_nfo` for that request only.
+pub fn include_nfo_for(input: &Value) -> R<bool> {
+    match input.get("include_nfo").filter(|value| !value.is_null()) {
+        None => Ok(include_nfo_setting()),
+        Some(Value::Bool(flag)) => Ok(*flag),
+        Some(_) => Err("The library search include_nfo must be true or false.".to_owned()),
     }
 }
 
@@ -1061,6 +1203,168 @@ impl SearchIndex {
         Ok(stats)
     }
 
+    /// Overlays optional sibling NFO sidecar actor/director credits (across a
+    /// bounded multicore worker pool in deterministic order) and persisted
+    /// credit overrides (which preserve user edits over both container tags
+    /// and NFO sidecars) onto the in-memory index documents.
+    ///
+    /// A malformed or unreadable NFO file is recorded as a scoped
+    /// [`disc_library::actor_director_search_core::NfoSidecarError`] and never
+    /// discards the item's container metadata or prevents other items from
+    /// being enriched and found.
+    pub fn apply_nfo_and_credit_overrides(
+        &mut self,
+        include_nfo: bool,
+        credits: Option<&disc_library::actor_director_search_core::CreditsStore>,
+        workers: usize,
+    ) -> Vec<disc_library::actor_director_search_core::NfoSidecarError> {
+        use disc_library::actor_director_search_core::{
+            read_nfo_credits_sidecar, NfoCredits, NfoSidecarError,
+        };
+
+        let mut nfo_errors: Vec<NfoSidecarError> = Vec::new();
+        if include_nfo && !self.docs.is_empty() {
+            let mut folder_movie_counts: HashMap<PathBuf, usize> = HashMap::new();
+            for doc in self.docs.values() {
+                if doc.format == "movie" {
+                    if let Some(parent) = Path::new(&doc.path).parent() {
+                        *folder_movie_counts.entry(parent.to_path_buf()).or_insert(0) += 1;
+                    }
+                }
+            }
+            let targets: Vec<(String, bool)> = self
+                .docs
+                .values()
+                .map(|doc| {
+                    let allow_folder_movie = doc.format == "movie"
+                        && Path::new(&doc.path)
+                            .parent()
+                            .and_then(|p| folder_movie_counts.get(p))
+                            .is_some_and(|count| *count == 1);
+                    (doc.path.clone(), allow_folder_movie)
+                })
+                .collect();
+
+            let pool_size = workers.max(1).min(targets.len());
+            let outcomes: Vec<(usize, Result<Option<(PathBuf, NfoCredits)>, NfoSidecarError>)> =
+                if pool_size <= 1 {
+                    targets
+                        .iter()
+                        .enumerate()
+                        .map(|(idx, (path, allow_folder))| {
+                            (idx, read_nfo_credits_sidecar(Path::new(path), *allow_folder))
+                        })
+                        .collect()
+                } else {
+                    let cursor = AtomicUsize::new(0);
+                    let local_budget = crate::memory_budget::local_config();
+                    let drain = || {
+                        let _budget_guard =
+                            local_budget.map(crate::memory_budget::enter_local_config);
+                        let mut local = Vec::new();
+                        loop {
+                            let idx = cursor.fetch_add(1, Ordering::Relaxed);
+                            if idx >= targets.len() {
+                                break;
+                            }
+                            let (ref path, allow_folder) = targets[idx];
+                            local.push((
+                                idx,
+                                read_nfo_credits_sidecar(Path::new(path), allow_folder),
+                            ));
+                        }
+                        local
+                    };
+                    let mut collected = Vec::with_capacity(targets.len());
+                    std::thread::scope(|scope| {
+                        let mut handles = Vec::with_capacity(pool_size - 1);
+                        for _ in 1..pool_size {
+                            match std::thread::Builder::new().spawn_scoped(scope, drain) {
+                                Ok(handle) => handles.push(handle),
+                                Err(_) => break,
+                            }
+                        }
+                        collected.extend(drain());
+                        for handle in handles {
+                            if let Ok(part) = handle.join() {
+                                collected.extend(part);
+                            }
+                        }
+                    });
+                    if collected.len() < targets.len() {
+                        let mut present = vec![false; targets.len()];
+                        for (idx, _) in &collected {
+                            if let Some(slot) = present.get_mut(*idx) {
+                                *slot = true;
+                            }
+                        }
+                        for (idx, covered) in present.into_iter().enumerate() {
+                            if !covered {
+                                let (ref path, allow_folder) = targets[idx];
+                                collected.push((
+                                    idx,
+                                    read_nfo_credits_sidecar(Path::new(path), allow_folder),
+                                ));
+                            }
+                        }
+                    }
+                    collected.sort_by_key(|(idx, _)| *idx);
+                    collected
+                };
+
+            for (idx, result) in outcomes {
+                let path = &targets[idx].0;
+                match result {
+                    Ok(Some((_nfo_path, nfo))) => {
+                        if let Some(doc) = self.docs.get_mut(path) {
+                            for actor in nfo.actors {
+                                if !doc.actors.iter().any(|a| a.eq_ignore_ascii_case(&actor)) {
+                                    doc.actors.push(actor);
+                                }
+                            }
+                            for director in nfo.directors {
+                                if !doc
+                                    .directors
+                                    .iter()
+                                    .any(|d| d.eq_ignore_ascii_case(&director))
+                                {
+                                    doc.directors.push(director);
+                                }
+                            }
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(err) => nfo_errors.push(err),
+                }
+            }
+        }
+
+        if let Some(store) = credits {
+            for (path, rec) in &store.items {
+                if let Some(doc) = self.docs.get_mut(path) {
+                    if !rec.actors.is_empty() || rec.user_edited_actors {
+                        doc.actors = rec.actors.clone();
+                    }
+                    if !rec.directors.is_empty() || rec.user_edited_directors {
+                        doc.directors = rec.directors.clone();
+                    }
+                }
+            }
+        }
+
+        // Sync resolved actors and directors into `people` after user edits
+        // take precedence so overridden NFO names never leak into `people`.
+        for doc in self.docs.values_mut() {
+            for person in doc.actors.iter().chain(doc.directors.iter()) {
+                if !doc.people.iter().any(|p| p.eq_ignore_ascii_case(person)) {
+                    doc.people.push(person.clone());
+                }
+            }
+        }
+
+        nfo_errors
+    }
+
     /// Marks every file another indexed file carries the same content of.
     fn recompute_duplicates(&mut self) {
         for doc in self.docs.values_mut() {
@@ -1173,7 +1477,27 @@ impl SearchIndex {
                     if !doc
                         .people
                         .iter()
+                        .chain(doc.actors.iter())
+                        .chain(doc.directors.iter())
                         .any(|candidate| candidate.to_lowercase().contains(person.as_str()))
+                    {
+                        return false;
+                    }
+                }
+                if let Some(actor) = &query.actor {
+                    if !doc
+                        .actors
+                        .iter()
+                        .any(|candidate| candidate.to_lowercase().contains(actor.as_str()))
+                    {
+                        return false;
+                    }
+                }
+                if let Some(director) = &query.director {
+                    if !doc
+                        .directors
+                        .iter()
+                        .any(|candidate| candidate.to_lowercase().contains(director.as_str()))
                     {
                         return false;
                     }
@@ -1453,6 +1777,8 @@ fn index_entry(entry: &CatalogEntry, selection: &FieldSelection) -> SearchDoc {
         format,
         year: tags.year.filter(|year| *year > 0).map(i64::from),
         people: Vec::new(),
+        actors: Vec::new(),
+        directors: Vec::new(),
         genre: None,
         collection: None,
         audio_languages: Vec::new(),
@@ -1495,7 +1821,7 @@ fn index_entry(entry: &CatalogEntry, selection: &FieldSelection) -> SearchDoc {
                 other,
                 "mp3" | "mp2" | "flac" | "aac" | "ogg" | "oga" | "opus" | "wav" | "wave"
                 | "wma" | "aif" | "aiff" | "aifc" | "mka" | "amr" | "au" | "snd" | "caf"
-                | "ac3" | "eac3" | "dts" | "wv" | "ape" | "mpc" | "pcm"
+                | "ac3" | "eac3" | "dts" | "wv" | "ape" | "mpc" | "pcm" | "pvf" | "sf"
             ) {
                 doc.format = "audio".to_owned();
             } else if crate::media_metadata::IMAGE_EXTENSIONS.contains(&other) {
@@ -1599,6 +1925,16 @@ fn fold_extraction(doc: &mut SearchDoc, path: &Path, selection: &FieldSelection)
         for person in &descriptive.people {
             if !doc.people.contains(person) {
                 doc.people.push(person.clone());
+            }
+        }
+        for actor in &descriptive.actors {
+            if !doc.actors.contains(actor) {
+                doc.actors.push(actor.clone());
+            }
+        }
+        for director in &descriptive.directors {
+            if !doc.directors.contains(director) {
+                doc.directors.push(director.clone());
             }
         }
     }
@@ -1716,9 +2052,28 @@ fn probe_mkv(path: &Path, doc: &mut SearchDoc) {
                     doc.title = value.to_owned();
                 }
             }
-            "DIRECTOR" | "DIRECTORS" | "ACTOR" | "ACTORS" | "CAST" | "PERFORMER"
-            | "PERFORMERS" | "WRITER" | "WRITERS" | "SCREENPLAY" | "AUTHOR" | "COMPOSER"
-            | "CREATEDBY" => {
+            "DIRECTOR" | "DIRECTORS" => {
+                for person in split_people(value) {
+                    if !doc.directors.contains(&person) {
+                        doc.directors.push(person.clone());
+                    }
+                    if !doc.people.contains(&person) {
+                        doc.people.push(person);
+                    }
+                }
+            }
+            "ACTOR" | "ACTORS" | "CAST" => {
+                for person in split_people(value) {
+                    if !doc.actors.contains(&person) {
+                        doc.actors.push(person.clone());
+                    }
+                    if !doc.people.contains(&person) {
+                        doc.people.push(person);
+                    }
+                }
+            }
+            "PERFORMER" | "PERFORMERS" | "WRITER" | "WRITERS" | "SCREENPLAY" | "AUTHOR"
+            | "COMPOSER" | "CREATEDBY" => {
                 for person in split_people(value) {
                     if !doc.people.contains(&person) {
                         doc.people.push(person);
@@ -1768,6 +2123,20 @@ fn probe_mp4(path: &Path, doc: &mut SearchDoc) {
             for person in split_people(raw_person) {
                 if !doc.people.contains(&person) {
                     doc.people.push(person);
+                }
+            }
+        }
+        for raw_actor in &meta.actors {
+            for actor in split_people(raw_actor) {
+                if !doc.actors.contains(&actor) {
+                    doc.actors.push(actor);
+                }
+            }
+        }
+        for raw_director in &meta.directors {
+            for director in split_people(raw_director) {
+                if !doc.directors.contains(&director) {
+                    doc.directors.push(director);
                 }
             }
         }
@@ -1927,6 +2296,8 @@ pub fn allowed_fields_for_action(action: &str) -> R<&'static [&'static str]> {
             "genre",
             "collection",
             "person",
+            "actor",
+            "director",
             "artist",
             "album_artist",
             "album",
@@ -1940,6 +2311,7 @@ pub fn allowed_fields_for_action(action: &str) -> R<&'static [&'static str]> {
             "min_duration_seconds",
             "max_duration_seconds",
             "has_duplicate",
+            "include_nfo",
             "refresh",
             "fields",
             "sort",
@@ -1964,6 +2336,8 @@ pub fn allowed_fields_for_action(action: &str) -> R<&'static [&'static str]> {
             "genre",
             "collection",
             "person",
+            "actor",
+            "director",
             "artist",
             "album_artist",
             "album",
@@ -1977,6 +2351,7 @@ pub fn allowed_fields_for_action(action: &str) -> R<&'static [&'static str]> {
             "min_duration_seconds",
             "max_duration_seconds",
             "has_duplicate",
+            "include_nfo",
             "sort",
             "limit",
             "offset",
@@ -1989,6 +2364,7 @@ pub fn allowed_fields_for_action(action: &str) -> R<&'static [&'static str]> {
             "directory",
             "digest",
             "workers",
+            "include_nfo",
             "refresh",
             "fields",
         ],
@@ -2143,12 +2519,21 @@ fn resolve_root(input: &Value) -> R<PathBuf> {
 
 /// Opens the catalog for one operation, scanning the root first when the
 /// request names one so the index never trails the library, then brings the
-/// persisted index in line with it incrementally.
+/// persisted index in line with it incrementally and overlays dynamic sibling
+/// NFO credits (when enabled) and persisted credit edits.
 fn open_indexed_catalog(
     input: &Value,
     config: &Config,
     force_rebuild: bool,
-) -> R<(Catalog, SearchIndex, SyncStats, PathBuf)> {
+    include_nfo: bool,
+) -> R<(
+    Catalog,
+    SearchIndex,
+    SyncStats,
+    PathBuf,
+    bool,
+    Vec<disc_library::actor_director_search_core::NfoSidecarError>,
+)> {
     let root = resolve_root(input)?;
     let catalog_dir = argument_dir(input, config)?;
     let digest = match input.get("digest") {
@@ -2194,10 +2579,16 @@ fn open_indexed_catalog(
             }
         }
     }
+    // Persist container-probed documents before applying dynamic NFO sidecars
+    // and user credit overrides so toggling `library.credits.include_nfo` or
+    // editing/deleting NFO files or credit edits always takes effect immediately.
     index
         .save_cache(&cache_path)
         .map_err(|e| format!("library_search: writing the search index: {e}"))?;
-    Ok((catalog, index, stats, catalog_dir))
+    let credits = crate::actor_director_tag_search::load_credits_store(&catalog_dir).ok();
+    let nfo_errors =
+        index.apply_nfo_and_credit_overrides(include_nfo, credits.as_ref(), stats.workers);
+    Ok((catalog, index, stats, catalog_dir, include_nfo, nfo_errors))
 }
 
 /// One search result row, as the report carries it.
@@ -2208,6 +2599,8 @@ fn result_json(doc: &SearchDoc) -> Value {
         "format": doc.format,
         "year": doc.year,
         "people": doc.people,
+        "actors": doc.actors,
+        "directors": doc.directors,
         "genre": doc.genre,
         "collection": doc.collection,
         "audio_languages": doc.audio_languages,
@@ -2278,7 +2671,6 @@ fn search_operation(input: &Value, config: &Config) -> R<Value> {
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|text| !text.is_empty());
-    let (catalog, index, stats, catalog_dir) = open_indexed_catalog(input, config, false)?;
     let mut query = match saved_name {
         Some(name) => {
             let searches = load_saved_searches()?;
@@ -2290,6 +2682,9 @@ fn search_operation(input: &Value, config: &Config) -> R<Value> {
         }
         None => SearchQuery::from_request(input)?,
     };
+    let requested_include_nfo = query.include_nfo.unwrap_or_else(include_nfo_setting);
+    let (catalog, index, stats, catalog_dir, include_nfo, nfo_errors) =
+        open_indexed_catalog(input, config, false, requested_include_nfo)?;
     if query.sort.is_empty() {
         query.sort = default_sort();
     }
@@ -2314,6 +2709,8 @@ fn search_operation(input: &Value, config: &Config) -> R<Value> {
         "total_indexed": index.len(),
         "indexed_files": catalog.entries().len(),
         "workers": stats.workers,
+        "include_nfo": include_nfo,
+        "nfo_errors": nfo_errors,
         "refresh": stats.refresh,
         "incremental": {
             "added": stats.added,
@@ -2384,7 +2781,9 @@ fn delete_saved_operation(input: &Value) -> R<Value> {
 /// Reports or rebuilds the index: how many files it carries and what one
 /// incremental sync re-probed.
 fn index_operation(input: &Value, config: &Config, force_rebuild: bool) -> R<Value> {
-    let (_, index, stats, catalog_dir) = open_indexed_catalog(input, config, force_rebuild)?;
+    let requested_include_nfo = include_nfo_for(input)?;
+    let (_, index, stats, catalog_dir, include_nfo, nfo_errors) =
+        open_indexed_catalog(input, config, force_rebuild, requested_include_nfo)?;
     Ok(json!({
         "action": if force_rebuild {"reindex"} else {"index"},
         "root": resolve_root(input)?.display().to_string(),
@@ -2392,6 +2791,8 @@ fn index_operation(input: &Value, config: &Config, force_rebuild: bool) -> R<Val
         "documents": index.len(),
         "generated_ns": index.generated_ns(),
         "workers": stats.workers,
+        "include_nfo": include_nfo,
+        "nfo_errors": nfo_errors,
         "refresh": stats.refresh,
         "incremental": {
             "added": stats.added,
@@ -2693,8 +3094,8 @@ mod tests {
 
     #[test]
     fn saved_searches_round_trip_through_the_file() {
-        let dir = temp_dir("saved");
-        std::env::set_var("DISC_LIBRARY_DATA", &dir);
+        let _lock = crate::overrides::test_env_lock();
+        let _data = crate::overrides::TestDataDir::new("library-search-saved");
         let query = SearchQuery {
             text: Some("dune".to_owned()),
             format: Some("movie".to_owned()),
@@ -2709,7 +3110,43 @@ mod tests {
         assert_eq!(loaded.len(), 1);
         assert_eq!(loaded[0].name, "Dune films");
         assert_eq!(loaded[0].query.text.as_deref(), Some("dune"));
-        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn saved_searches_env_lock_isolates_parallel_data_dirs() {
+        let handles: Vec<_> = (0..4)
+            .map(|idx| {
+                std::thread::spawn(move || {
+                    let _lock = crate::overrides::test_env_lock();
+                    let _data = crate::overrides::TestDataDir::new(&format!(
+                        "library-search-saved-parallel-{idx}"
+                    ));
+                    let name = format!("Parallel query {idx}");
+                    let term = format!("film-{idx}");
+                    let query = SearchQuery {
+                        text: Some(term.clone()),
+                        format: Some("movie".to_owned()),
+                        include_nfo: Some(idx % 2 == 0),
+                        ..SearchQuery::default()
+                    };
+                    save_saved_searches(&[SavedSearch {
+                        name: name.clone(),
+                        query,
+                    }])
+                    .unwrap();
+                    let loaded = load_saved_searches().unwrap();
+                    assert_eq!(loaded.len(), 1);
+                    assert_eq!(loaded[0].name, name);
+                    assert_eq!(loaded[0].query.text.as_deref(), Some(term.as_str()));
+                    assert_eq!(loaded[0].query.include_nfo, Some(idx % 2 == 0));
+                })
+            })
+            .collect();
+        for handle in handles {
+            handle
+                .join()
+                .expect("parallel saved-search worker panicked");
+        }
     }
 
     #[test]
@@ -2754,8 +3191,9 @@ mod tests {
 
     #[test]
     fn operation_reports_the_index_without_a_query() {
-        let root = temp_dir("operation");
-        std::env::set_var("DISC_LIBRARY_DATA", &root);
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("library-search-operation");
+        let root = &data.path;
         let catalog_dir = root.join("catalog");
         let config = Config {
             catalog_dir: catalog_dir.clone(),
@@ -2778,7 +3216,6 @@ mod tests {
         .unwrap();
         assert_eq!(empty["matched"], 0);
         assert_eq!(empty["total_indexed"], 0);
-        std::fs::remove_dir_all(&root).ok();
     }
 
     fn write_real_mp4(
@@ -3008,16 +3445,843 @@ mod tests {
         assert_eq!(declared, computed, "operations widget content_digest is stale");
 
         let control = &doc["controls"]["library_search"];
+        let op_desc = control["description"]
+            .as_str()
+            .expect("library_search description");
+        assert!(
+            op_desc.contains("NFO") && op_desc.contains("applied"),
+            "library_search description must clarify NFO vs applied credits: {op_desc}"
+        );
+        let include_nfo_desc = control["field_descriptions"]["include_nfo"]
+            .as_str()
+            .expect("library_search include_nfo field description");
+        assert!(
+            include_nfo_desc.contains("NFO")
+                && include_nfo_desc.contains("apply_credits")
+                && include_nfo_desc.contains("edit_credits"),
+            "include_nfo field description must clarify applied credits precedence: {include_nfo_desc}"
+        );
         let fields = control["fields"].as_array().expect("library_search fields");
         assert!(fields.iter().any(|f| f == "workers:uint"));
         assert!(fields.iter().any(|f| f == "genre:text"));
         assert!(fields.iter().any(|f| f == "audio_language:text"));
-        for spec in ["fields:text", "refresh:text", "artist:text", "has_cover_art:bool", "has_chapters:bool"] {
+        for spec in [
+            "fields:text",
+            "refresh:text",
+            "include_nfo:bool",
+            "artist:text",
+            "has_cover_art:bool",
+            "has_chapters:bool",
+        ] {
             assert!(fields.iter().any(|f| f == spec), "{spec}");
         }
         let extraction = doc["controls"]["media_metadata"]["fields"].as_array().unwrap();
         for spec in ["root:path", "path:path", "fields:text", "workers:uint"] {
             assert!(extraction.iter().any(|f| f == spec), "{spec}");
         }
+    }
+
+    #[test]
+    fn nfo_only_credits_found_with_role_separation_user_edit_preservation_and_malformed_nfo_isolation() {
+        use crate::media_pipeline::mp4::encode_ilst_freeform;
+        use disc_library::actor_director_search_core::{CreditEditRecord, CreditsStore};
+
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("nfo-only-credits-unit");
+        let root = data.path.join("library");
+        std::fs::create_dir_all(&root).unwrap();
+
+        // 1. Existing container-tagged MP4 (no NFO).
+        let container_movie = root.join("Container Classic (2020).mp4");
+        let mut ilst = Vec::new();
+        ilst.extend_from_slice(&encode_ilst_freeform(
+            "com.apple.iTunes",
+            "ACTOR",
+            "Container Actor",
+        ));
+        ilst.extend_from_slice(&encode_ilst_freeform(
+            "com.apple.iTunes",
+            "DIRECTOR",
+            "Container Director",
+        ));
+        write_real_mp4(
+            &container_movie,
+            320,
+            240,
+            10,
+            10,
+            *b"eng",
+            None,
+            ilst,
+        );
+
+        // 2. NFO-only movie (media file has no container actor/director tags).
+        let nfo_only = root.join("Portrait of a Lady on Fire (2019).mkv");
+        std::fs::write(&nfo_only, b"nfo-only-placeholder").unwrap();
+        std::fs::write(
+            nfo_only.with_extension("nfo"),
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<movie>
+  <title>Portrait of a Lady on Fire</title>
+  <year>2019</year>
+  <director>Céline Sciamma</director>
+  <actor><name>Adèle Haenel</name><role>Héloïse</role></actor>
+  <actor><name>Noémie Merlant</name><role>Marianne</role></actor>
+</movie>"#,
+        )
+        .unwrap();
+
+        // 3. Single-movie subfolder with Kodi movie.nfo sidecar.
+        let folder_dir = root.join("Parasite (2019)");
+        std::fs::create_dir_all(&folder_dir).unwrap();
+        let folder_movie = folder_dir.join("Parasite (2019).mkv");
+        std::fs::write(&folder_movie, b"folder-nfo-placeholder").unwrap();
+        std::fs::write(
+            folder_dir.join("movie.nfo"),
+            "<movie><director>Bong Joon-ho</director><actor><name>Song Kang-ho</name></actor></movie>",
+        )
+        .unwrap();
+
+        // 4. NFO-backed movie that also has a persisted user edit (must override NFO).
+        let edited_movie = root.join("User Edited Film (2022).mkv");
+        std::fs::write(&edited_movie, b"edited-placeholder").unwrap();
+        std::fs::write(
+            edited_movie.with_extension("nfo"),
+            "<movie><director>Stale NFO Director</director><actor><name>Stale NFO Actor</name></actor></movie>",
+        )
+        .unwrap();
+
+        // 5. Movie with a malformed NFO sidecar (scoped failure).
+        let broken_movie = root.join("Corrupt Sidecar Film (2023).mkv");
+        std::fs::write(&broken_movie, b"broken-nfo-placeholder").unwrap();
+        std::fs::write(
+            broken_movie.with_extension("nfo"),
+            "<movie><director>Should Not Index</actor></movie>",
+        )
+        .unwrap();
+
+        let catalog_dir = data.path.join("catalog");
+        let config = Config {
+            catalog_dir: catalog_dir.clone(),
+            scan: ScanOptions::default(),
+            digest_content: false,
+            auto_group_franchises: false,
+        };
+
+        // Persist user edit for `edited_movie`.
+        let mut store = CreditsStore::default();
+        store.items.insert(
+            edited_movie.display().to_string(),
+            CreditEditRecord {
+                path: edited_movie.display().to_string(),
+                actors: vec!["Preferred User Actor".into()],
+                directors: vec!["Preferred User Director".into()],
+                actor_roles: BTreeMap::new(),
+                user_edited_actors: true,
+                user_edited_directors: true,
+                actors_source: "user".into(),
+                directors_source: "user".into(),
+                updated_ns: 1,
+            },
+        );
+        store
+            .save_atomic(&catalog_dir.join(crate::actor_director_tag_search::CREDITS_STORE_FILE))
+            .unwrap();
+
+        // Ordinary success with library.credits.include_nfo default (true).
+        let by_actor = operation(
+            &json!({
+                "action": "search",
+                "root": root.display().to_string(),
+                "actor": "Adèle Haenel",
+                "workers": 4
+            }),
+            &config,
+        )
+        .unwrap();
+        assert_eq!(by_actor["include_nfo"], true);
+        assert_eq!(by_actor["workers"], 4);
+        assert_eq!(by_actor["matched"], 1);
+        assert_eq!(by_actor["results"][0]["path"], nfo_only.display().to_string());
+        assert_eq!(by_actor["results"][0]["directors"], json!(["Céline Sciamma"]));
+        // Malformed NFO is reported as a scoped failure without blocking valid results.
+        let nfo_errs = by_actor["nfo_errors"].as_array().unwrap();
+        assert_eq!(nfo_errs.len(), 1, "{nfo_errs:?}");
+        assert_eq!(nfo_errs[0]["path"], broken_movie.display().to_string());
+        assert_eq!(
+            nfo_errs[0]["nfo_path"],
+            broken_movie.with_extension("nfo").display().to_string()
+        );
+
+        // NFO-only director search works too (including single-movie folder movie.nfo).
+        let by_director = operation(
+            &json!({
+                "action": "search",
+                "root": root.display().to_string(),
+                "director": "Bong Joon-ho",
+                "workers": 1
+            }),
+            &config,
+        )
+        .unwrap();
+        assert_eq!(by_director["matched"], 1);
+        assert_eq!(by_director["results"][0]["path"], folder_movie.display().to_string());
+
+        // Strict actor/director role separation preserved.
+        let wrong_actor = operation(
+            &json!({
+                "action": "search",
+                "root": root.display().to_string(),
+                "actor": "Céline Sciamma"
+            }),
+            &config,
+        )
+        .unwrap();
+        assert_eq!(wrong_actor["matched"], 0);
+        let wrong_director = operation(
+            &json!({
+                "action": "search",
+                "root": root.display().to_string(),
+                "director": "Adèle Haenel"
+            }),
+            &config,
+        )
+        .unwrap();
+        assert_eq!(wrong_director["matched"], 0);
+
+        // Existing container actor/director tags remain searchable.
+        let container_res = operation(
+            &json!({
+                "action": "search",
+                "root": root.display().to_string(),
+                "actor": "Container Actor",
+                "director": "Container Director"
+            }),
+            &config,
+        )
+        .unwrap();
+        assert_eq!(container_res["matched"], 1);
+        assert_eq!(
+            container_res["results"][0]["path"],
+            container_movie.display().to_string()
+        );
+
+        // User edits override NFO sidecars; stale NFO names are not matched.
+        let stale_nfo = operation(
+            &json!({
+                "action": "search",
+                "root": root.display().to_string(),
+                "actor": "Stale NFO Actor"
+            }),
+            &config,
+        )
+        .unwrap();
+        assert_eq!(stale_nfo["matched"], 0);
+        let user_edited = operation(
+            &json!({
+                "action": "search",
+                "root": root.display().to_string(),
+                "actor": "Preferred User Actor",
+                "director": "Preferred User Director"
+            }),
+            &config,
+        )
+        .unwrap();
+        assert_eq!(user_edited["matched"], 1);
+        assert_eq!(
+            user_edited["results"][0]["path"],
+            edited_movie.display().to_string()
+        );
+
+        // The item with a malformed NFO is still indexed and findable by title.
+        let broken_by_title = operation(
+            &json!({
+                "action": "search",
+                "root": root.display().to_string(),
+                "query": "Corrupt Sidecar Film"
+            }),
+            &config,
+        )
+        .unwrap();
+        assert_eq!(broken_by_title["matched"], 1);
+        assert_eq!(broken_by_title["results"][0]["actors"], json!([]));
+        assert_eq!(broken_by_title["results"][0]["directors"], json!([]));
+
+        // Disabling include_nfo excludes NFO-only credits immediately without cache staleness,
+        // preserves container + user-edited credits, and produces zero NFO errors.
+        let disabled = operation(
+            &json!({
+                "action": "search",
+                "root": root.display().to_string(),
+                "actor": "Adèle Haenel",
+                "include_nfo": false
+            }),
+            &config,
+        )
+        .unwrap();
+        assert_eq!(disabled["include_nfo"], false);
+        assert_eq!(disabled["matched"], 0);
+        assert_eq!(disabled["nfo_errors"], json!([]));
+
+        let container_when_disabled = operation(
+            &json!({
+                "action": "search",
+                "root": root.display().to_string(),
+                "director": "Container Director",
+                "include_nfo": false
+            }),
+            &config,
+        )
+        .unwrap();
+        assert_eq!(container_when_disabled["matched"], 1);
+
+        // Credits already applied/edited still take precedence when include_nfo is false.
+        let edited_when_disabled = operation(
+            &json!({
+                "action": "search",
+                "root": root.display().to_string(),
+                "actor": "Preferred User Actor",
+                "director": "Preferred User Director",
+                "include_nfo": false
+            }),
+            &config,
+        )
+        .unwrap();
+        assert_eq!(edited_when_disabled["include_nfo"], false);
+        assert_eq!(edited_when_disabled["matched"], 1);
+        assert_eq!(
+            edited_when_disabled["results"][0]["path"],
+            edited_movie.display().to_string()
+        );
+        assert_eq!(edited_when_disabled["nfo_errors"], json!([]));
+
+        let stale_nfo_when_disabled = operation(
+            &json!({
+                "action": "search",
+                "root": root.display().to_string(),
+                "actor": "Stale NFO Actor",
+                "include_nfo": false
+            }),
+            &config,
+        )
+        .unwrap();
+        assert_eq!(stale_nfo_when_disabled["matched"], 0);
+    }
+
+    #[test]
+    fn library_search_cli_help_explains_include_nfo_keeps_applied_credits() {
+        let text = cli_help();
+        assert!(text.contains("--library-search"), "{text}");
+        assert!(text.contains("include_nfo"), "{text}");
+        assert!(text.contains("stops reading NFO files"), "{text}");
+        assert!(text.contains("apply_credits"), "{text}");
+        assert!(text.contains("edit_credits"), "{text}");
+        assert!(text.contains("library.credits.include_nfo"), "{text}");
+    }
+
+    #[test]
+    fn saved_searches_persist_and_restore_include_nfo_legacy_and_invalid_values() {
+        use crate::media_pipeline::mp4::encode_ilst_freeform;
+
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("nfo-saved-searches-unit");
+        let root = data.path.join("library");
+        std::fs::create_dir_all(&root).unwrap();
+
+        // 1. Confirm `save` allows `include_nfo`.
+        let save_allowed = allowed_fields_for_action("save").unwrap();
+        assert!(
+            save_allowed.contains(&"include_nfo"),
+            "save action must allow include_nfo: {save_allowed:?}"
+        );
+
+        // Real container-tagged MP4 + NFO-only MKV + malformed NFO movie.
+        let container_movie = root.join("Container Film (2021).mp4");
+        let mut ilst = Vec::new();
+        ilst.extend_from_slice(&encode_ilst_freeform(
+            "com.apple.iTunes",
+            "ACTOR",
+            "Container Star",
+        ));
+        write_real_mp4(&container_movie, 320, 240, 10, 10, *b"eng", None, ilst);
+
+        let nfo_only = root.join("Sidecar Drama (2022).mkv");
+        std::fs::write(&nfo_only, b"untagged-sidecar-bytes").unwrap();
+        std::fs::write(
+            nfo_only.with_extension("nfo"),
+            "<movie><director>Sidecar Director</director><actor><name>Sidecar Actor</name></actor></movie>",
+        )
+        .unwrap();
+
+        let malformed = root.join("Malformed Sidecar (2023).mkv");
+        std::fs::write(&malformed, b"malformed-sidecar-bytes").unwrap();
+        std::fs::write(
+            malformed.with_extension("nfo"),
+            "<movie><actor><name>Broken</director></movie>",
+        )
+        .unwrap();
+
+        let catalog_dir = data.path.join("catalog");
+        let config = Config {
+            catalog_dir,
+            scan: ScanOptions::default(),
+            digest_content: false,
+            auto_group_franchises: false,
+        };
+
+        // Save both explicit true and explicit false, plus nested filters form and omitted form.
+        let saved_on = operation(
+            &json!({
+                "action": "save",
+                "name": "NFO On",
+                "actor": "Sidecar Actor",
+                "include_nfo": true
+            }),
+            &config,
+        )
+        .unwrap();
+        assert_eq!(saved_on["query"]["include_nfo"], true);
+
+        let saved_off = operation(
+            &json!({
+                "action": "save",
+                "name": "NFO Off",
+                "actor": "Sidecar Actor",
+                "include_nfo": false
+            }),
+            &config,
+        )
+        .unwrap();
+        assert_eq!(saved_off["query"]["include_nfo"], false);
+
+        let saved_nested = operation(
+            &json!({
+                "action": "save",
+                "name": "Nested NFO Off",
+                "filters": { "actor": "Container Star", "include_nfo": false }
+            }),
+            &config,
+        )
+        .unwrap();
+        assert_eq!(saved_nested["query"]["include_nfo"], false);
+
+        let saved_inherit = operation(
+            &json!({
+                "action": "save",
+                "name": "NFO Inherit",
+                "actor": "Sidecar Actor",
+                "include_nfo": null
+            }),
+            &config,
+        )
+        .unwrap();
+        assert!(saved_inherit["query"].get("include_nfo").is_none());
+
+        // Reload via list_saved and file loader; both true and false survive round-trip.
+        let listed = operation(&json!({"action": "list_saved"}), &config).unwrap();
+        let searches = listed["searches"].as_array().unwrap();
+        assert_eq!(searches.len(), 4);
+        assert_eq!(searches[0]["query"]["include_nfo"], true);
+        assert_eq!(searches[1]["query"]["include_nfo"], false);
+        assert_eq!(searches[2]["query"]["include_nfo"], false);
+        assert!(searches[3]["query"].get("include_nfo").is_none());
+
+        let reloaded = load_saved_searches().unwrap();
+        assert_eq!(reloaded[0].query.include_nfo, Some(true));
+        assert_eq!(reloaded[1].query.include_nfo, Some(false));
+        assert_eq!(reloaded[2].query.include_nfo, Some(false));
+        assert_eq!(reloaded[3].query.include_nfo, None);
+
+        // With default runtime setting (library.credits.include_nfo = true):
+        // - "NFO Off" excludes NFO-only credits and reports zero NFO errors.
+        let run_off = operation(
+            &json!({
+                "action": "search",
+                "saved": "NFO Off",
+                "root": root.display().to_string()
+            }),
+            &config,
+        )
+        .unwrap();
+        assert_eq!(run_off["include_nfo"], false);
+        assert_eq!(run_off["query"]["include_nfo"], false);
+        assert_eq!(run_off["matched"], 0);
+        assert_eq!(run_off["nfo_errors"], json!([]));
+
+        // - "Nested NFO Off" still finds container-tagged actor with include_nfo=false.
+        let run_nested = operation(
+            &json!({
+                "action": "search",
+                "saved": "Nested NFO Off",
+                "root": root.display().to_string()
+            }),
+            &config,
+        )
+        .unwrap();
+        assert_eq!(run_nested["include_nfo"], false);
+        assert_eq!(run_nested["matched"], 1);
+        assert_eq!(
+            run_nested["results"][0]["path"],
+            container_movie.display().to_string()
+        );
+
+        // - Per-request include_nfo override beats the saved search choice for that run only.
+        let override_on = operation(
+            &json!({
+                "action": "search",
+                "saved": "NFO Off",
+                "root": root.display().to_string(),
+                "include_nfo": true
+            }),
+            &config,
+        )
+        .unwrap();
+        assert_eq!(override_on["include_nfo"], true);
+        assert_eq!(override_on["matched"], 1);
+        assert_eq!(override_on["nfo_errors"].as_array().unwrap().len(), 1);
+
+        // Now disable library.credits.include_nfo in settings:
+        // - "NFO On" still restores include_nfo=true and finds the NFO-only movie.
+        // - "NFO Inherit" follows the disabled runtime setting.
+        crate::engine_cli::settings_command(&[
+            "--settings-set".to_owned(),
+            "library.credits.include_nfo=false".to_owned(),
+        ])
+        .unwrap();
+
+        let run_on_while_setting_off = operation(
+            &json!({
+                "action": "search",
+                "saved": "NFO On",
+                "root": root.display().to_string()
+            }),
+            &config,
+        )
+        .unwrap();
+        assert_eq!(run_on_while_setting_off["include_nfo"], true);
+        assert_eq!(run_on_while_setting_off["query"]["include_nfo"], true);
+        assert_eq!(run_on_while_setting_off["matched"], 1);
+        assert_eq!(
+            run_on_while_setting_off["results"][0]["path"],
+            nfo_only.display().to_string()
+        );
+
+        let run_inherit_setting_off = operation(
+            &json!({
+                "action": "search",
+                "saved": "NFO Inherit",
+                "root": root.display().to_string()
+            }),
+            &config,
+        )
+        .unwrap();
+        assert_eq!(run_inherit_setting_off["include_nfo"], false);
+        assert!(run_inherit_setting_off["query"].get("include_nfo").is_none());
+        assert_eq!(run_inherit_setting_off["matched"], 0);
+
+        // Invalid values are rejected without altering saved searches on disk.
+        for bad in [
+            json!({"action": "save", "name": "Bad1", "actor": "x", "include_nfo": "yes"}),
+            json!({"action": "save", "name": "Bad2", "actor": "x", "include_nfo": 1}),
+            json!({"action": "save", "name": "Bad3", "filters": {"include_nfo": "false"}}),
+            json!({"action": "search", "saved": "NFO On", "root": root.display().to_string(), "include_nfo": "nope"}),
+        ] {
+            let err = operation(&bad, &config).unwrap_err();
+            assert!(
+                err.contains("include_nfo must be true or false"),
+                "unexpected error for {bad}: {err}"
+            );
+        }
+        assert_eq!(load_saved_searches().unwrap().len(), 4);
+
+        // Legacy saved-search JSON omitting include_nfo (plus a corrupted entry beside it)
+        // loads cleanly, isolates the bad entry, and follows runtime library.credits.include_nfo.
+        let legacy_path = saved_searches_path();
+        std::fs::write(
+            &legacy_path,
+            json!({
+                "version": 1,
+                "searches": [
+                    { "name": "Legacy Search", "query": { "actor": "Sidecar Actor" } },
+                    { "name": "Corrupt NFO", "query": { "actor": "Sidecar Actor", "include_nfo": "not-bool" } }
+                ]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let loaded_legacy = load_saved_searches().unwrap();
+        assert_eq!(loaded_legacy.len(), 1);
+        assert_eq!(loaded_legacy[0].name, "Legacy Search");
+        assert_eq!(loaded_legacy[0].query.include_nfo, None);
+
+        let legacy_when_off = operation(
+            &json!({
+                "action": "search",
+                "saved": "Legacy Search",
+                "root": root.display().to_string()
+            }),
+            &config,
+        )
+        .unwrap();
+        assert_eq!(legacy_when_off["include_nfo"], false);
+        assert_eq!(legacy_when_off["matched"], 0);
+
+        crate::engine_cli::settings_command(&[
+            "--settings-set".to_owned(),
+            "library.credits.include_nfo=true".to_owned(),
+        ])
+        .unwrap();
+        let legacy_when_on = operation(
+            &json!({
+                "action": "search",
+                "saved": "Legacy Search",
+                "root": root.display().to_string()
+            }),
+            &config,
+        )
+        .unwrap();
+        assert_eq!(legacy_when_on["include_nfo"], true);
+        assert_eq!(legacy_when_on["matched"], 1);
+        assert_eq!(
+            legacy_when_on["results"][0]["path"],
+            nfo_only.display().to_string()
+        );
+    }
+
+    #[test]
+    fn cli_help_preserves_indentation_and_documents_include_nfo() {
+        let help = cli_help();
+        assert!(help.starts_with("usage: --library-search "), "{help}");
+        for expected in [
+            "\nActions:\n  search        ",
+            "\n  save          ",
+            "\n  list_saved    ",
+            "\n  delete_saved  ",
+            "\n  index         ",
+            "\n  reindex       ",
+            "\nKey fields:\n  root / directory     ",
+            "\n  include_nfo          bool (default from library.credits.include_nfo, built-in true):\n                       ",
+            INCLUDE_NFO_DESCRIPTION,
+            "\nSettings:\n  library.credits.include_nfo    Default for include_nfo (true). Setting false stops\n                                 reading NFO files but keeps credits already applied.",
+            "\nExamples:\n  --library-search '{\"root\":\"/media\",\"actor\":\"Greta Lee\"}'",
+            "\n  --library-search '{\"root\":\"/media\",\"actor\":\"Greta Lee\",\"include_nfo\":false}'",
+            "\n  --library-search reindex '{\"root\":\"/media\",\"workers\":4}'",
+        ] {
+            assert!(
+                help.contains(expected),
+                "cli_help missing expected indented section {expected:?}:\n{help}"
+            );
+        }
+    }
+
+    #[test]
+    fn library_search_and_saved_searches_match_over_16_mib_nfo_sidecar_with_scoped_malformed_isolation() {
+        use std::io::{BufWriter, Write};
+
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("nfo-over-16-mib-unit");
+        let root = data.path.join("library");
+        std::fs::create_dir_all(&root).unwrap();
+
+        let large_movie = root.join("Dune Epic (2024).mkv");
+        std::fs::write(&large_movie, b"untagged-large-nfo-movie").unwrap();
+        let large_nfo = large_movie.with_extension("nfo");
+        {
+            let mut w = BufWriter::new(std::fs::File::create(&large_nfo).unwrap());
+            w.write_all(b"<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<movie>\n<title>Dune Epic</title>\n<plot>")
+                .unwrap();
+            let chunk = vec![b'X'; 64 * 1024];
+            for _ in 0..272 {
+                w.write_all(&chunk).unwrap();
+            }
+            w.write_all(
+                b"</plot>\n<director>Denis Villeneuve</director>\n<actor><name>Rebecca Ferguson</name><role>Lady Jessica</role></actor>\n</movie>\n",
+            )
+            .unwrap();
+            w.flush().unwrap();
+        }
+        assert!(std::fs::metadata(&large_nfo).unwrap().len() > 16 * 1024 * 1024);
+
+        let broken_movie = root.join("Broken Sibling (2024).mkv");
+        std::fs::write(&broken_movie, b"untagged-broken-movie").unwrap();
+        std::fs::write(
+            broken_movie.with_extension("nfo"),
+            "<movie><director>Unclosed</actor></movie>",
+        )
+        .unwrap();
+
+        let config = Config {
+            catalog_dir: data.path.join("catalog"),
+            scan: ScanOptions::default(),
+            digest_content: false,
+            auto_group_franchises: false,
+        };
+
+        // Direct search finds >16 MiB NFO sidecar by actor and director while
+        // isolating only the malformed sibling in nfo_errors.
+        let by_actor = operation(
+            &json!({
+                "action": "search",
+                "root": root.display().to_string(),
+                "actor": "Rebecca Ferguson",
+                "include_nfo": true,
+                "workers": 2
+            }),
+            &config,
+        )
+        .unwrap();
+        assert_eq!(by_actor["include_nfo"], true);
+        assert_eq!(by_actor["matched"], 1);
+        assert_eq!(
+            by_actor["results"][0]["path"],
+            large_movie.display().to_string()
+        );
+        assert_eq!(
+            by_actor["results"][0]["directors"],
+            json!(["Denis Villeneuve"])
+        );
+        let errs = by_actor["nfo_errors"].as_array().unwrap();
+        assert_eq!(errs.len(), 1);
+        assert_eq!(errs[0]["path"], broken_movie.display().to_string());
+
+        let by_director = operation(
+            &json!({
+                "action": "search",
+                "root": root.display().to_string(),
+                "director": "Denis Villeneuve",
+                "include_nfo": true
+            }),
+            &config,
+        )
+        .unwrap();
+        assert_eq!(by_director["matched"], 1);
+        assert_eq!(
+            by_director["results"][0]["path"],
+            large_movie.display().to_string()
+        );
+
+        // Role separation holds on streamed >16 MiB NFO credits.
+        let wrong_role = operation(
+            &json!({
+                "action": "search",
+                "root": root.display().to_string(),
+                "actor": "Denis Villeneuve",
+                "include_nfo": true
+            }),
+            &config,
+        )
+        .unwrap();
+        assert_eq!(wrong_role["matched"], 0);
+
+        // Saved search with include_nfo=true matches the >16 MiB NFO sidecar
+        // even when global library.credits.include_nfo is false.
+        operation(
+            &json!({
+                "action": "save",
+                "name": "Large NFO Saved",
+                "actor": "Rebecca Ferguson",
+                "include_nfo": true
+            }),
+            &config,
+        )
+        .unwrap();
+        crate::engine_cli::settings_command(&[
+            "--settings-set".to_owned(),
+            "library.credits.include_nfo=false".to_owned(),
+        ])
+        .unwrap();
+        let saved_run = operation(
+            &json!({
+                "action": "search",
+                "saved": "Large NFO Saved",
+                "root": root.display().to_string()
+            }),
+            &config,
+        )
+        .unwrap();
+        assert_eq!(saved_run["include_nfo"], true);
+        assert_eq!(saved_run["matched"], 1);
+        assert_eq!(
+            saved_run["results"][0]["path"],
+            large_movie.display().to_string()
+        );
+        assert_eq!(saved_run["nfo_errors"].as_array().unwrap().len(), 1);
+        assert_eq!(
+            saved_run["nfo_errors"][0]["path"],
+            broken_movie.display().to_string()
+        );
+    }
+
+    #[test]
+    fn library_search_reports_scoped_nfo_error_for_malformed_xml_name_while_matching_valid_sibling()
+    {
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("nfo-malformed-xml-name-unit");
+        let root = data.path.join("library");
+        std::fs::create_dir_all(&root).unwrap();
+
+        let good_movie = root.join("Valid Cinema (2025).mkv");
+        std::fs::write(&good_movie, b"untagged-valid-movie").unwrap();
+        std::fs::write(
+            good_movie.with_extension("nfo"),
+            "<movie><director>C\u{00E9}line Sciamma</director><actor><name>Ad\u{00E8}le Haenel</name></actor></movie>",
+        )
+        .unwrap();
+
+        let bad_name_movie = root.join("Malformed Name (2025).mkv");
+        std::fs::write(&bad_name_movie, b"untagged-bad-name-movie").unwrap();
+        std::fs::write(
+            bad_name_movie.with_extension("nfo"),
+            "<movie><\u{200B}actor><name>Ghost Person</name></\u{200B}actor></movie>",
+        )
+        .unwrap();
+
+        let config = Config {
+            catalog_dir: data.path.join("catalog"),
+            scan: ScanOptions::default(),
+            digest_content: false,
+            auto_group_franchises: false,
+        };
+
+        let search_ghost = operation(
+            &json!({
+                "action": "search",
+                "root": root.display().to_string(),
+                "actor": "Ghost Person",
+                "include_nfo": true
+            }),
+            &config,
+        )
+        .unwrap();
+        assert_eq!(search_ghost["include_nfo"], true);
+        assert_eq!(search_ghost["matched"], 0);
+        let errs = search_ghost["nfo_errors"].as_array().unwrap();
+        assert_eq!(errs.len(), 1);
+        assert_eq!(errs[0]["path"], bad_name_movie.display().to_string());
+        assert!(errs[0]["error"]
+            .as_str()
+            .unwrap_or("")
+            .contains("Invalid XML name"));
+
+        let search_valid = operation(
+            &json!({
+                "action": "search",
+                "root": root.display().to_string(),
+                "actor": "Ad\u{00E8}le Haenel",
+                "include_nfo": true
+            }),
+            &config,
+        )
+        .unwrap();
+        assert_eq!(search_valid["matched"], 1);
+        assert_eq!(
+            search_valid["results"][0]["path"],
+            good_movie.display().to_string()
+        );
+        assert_eq!(search_valid["nfo_errors"].as_array().unwrap().len(), 1);
+        assert_eq!(
+            search_valid["nfo_errors"][0]["path"],
+            bad_name_movie.display().to_string()
+        );
     }
 }

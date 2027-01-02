@@ -1,5 +1,13 @@
 //! File and folder delivery through the recording engine. A profile describes
 //! output intent only. Resource policy is resolved by the shared sink.
+//!
+//! Conversion chapters and timeline markers leave the operation as sidecars
+//! in one of four formats: the standard XML timeline plus JSON manifest pair,
+//! the JSON manifest alone, a streamed CSV marker table, or an edit decision
+//! list built on the shared [`timeline_edl`] marker model. The
+//! [`Request::export_format`] field picks the format,
+//! [`Request::csv_delimiter`] the CSV delimiter and
+//! [`Request::export_frame_rate`] the clock an EDL is written on.
 use crate::container_recording::{
     ContainerEncodeOptions, RecordingAudioCodec, RecordingContainer, RecordingVideoCodec,
 };
@@ -10,8 +18,148 @@ use std::{
     path::{Path, PathBuf},
 };
 mod ingest;
+mod marker_export;
 mod transcode;
 type R<T> = Result<T, String>;
+
+/// The sidecar format a conversion job publishes its markers in.
+///
+/// [`ExportFormat::Xml`] keeps the standard XML interchange timeline plus JSON
+/// manifest pair; [`ExportFormat::Json`] publishes the manifest alone;
+/// [`ExportFormat::Csv`] streams every marker as one row of a flat table;
+/// [`ExportFormat::Edl`] writes an edit decision list on top of the shared
+/// [`crate::timeline_edl`] marker model.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ExportFormat {
+    Xml,
+    Json,
+    Csv,
+    Edl,
+}
+
+impl ExportFormat {
+    pub(crate) fn parse(value: &str) -> R<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "xml" => Ok(Self::Xml),
+            "json" => Ok(Self::Json),
+            "csv" => Ok(Self::Csv),
+            "edl" => Ok(Self::Edl),
+            _ => Err(format!(
+                "Unknown marker export format {value:?}; use xml, json, csv or edl"
+            )),
+        }
+    }
+
+    /// The published sidecar name this format writes.
+    pub(crate) fn published_name(self) -> &'static str {
+        match self {
+            Self::Xml => "xml",
+            Self::Json => "ingest.json",
+            Self::Csv => "csv",
+            Self::Edl => "edl",
+        }
+    }
+
+    /// The extension a batch export plans its outputs with. It is the last
+    /// part of the published name, so the published name is derived from the
+    /// planned path by replacing its extension.
+    pub(crate) fn planned_extension(self) -> &'static str {
+        match self {
+            Self::Xml => "xml",
+            Self::Json => "json",
+            Self::Csv => "csv",
+            Self::Edl => "edl",
+        }
+    }
+
+    /// The published sidecar path for the media file at `out`.
+    ///
+    /// The output may already carry the published name — a batch export
+    /// plans its outputs by this rule and a caller may name one
+    /// explicitly — so a path that already ends in the published name keeps
+    /// it rather than gaining the name twice.
+    pub(crate) fn sidecar_path(self, out: &Path) -> PathBuf {
+        let name = self.published_name();
+        let suffix = format!(".{name}");
+        if out
+            .file_name()
+            .is_some_and(|file| file.to_string_lossy().ends_with(&suffix))
+        {
+            return out.to_owned();
+        }
+        out.with_extension(name)
+    }
+
+    /// The published manifest path for the media file at `out`. The XML
+    /// format publishes the manifest beside its timeline and the JSON
+    /// format publishes the manifest alone.
+    pub(crate) fn manifest_path(out: &Path) -> PathBuf {
+        Self::Json.sidecar_path(out)
+    }
+
+    /// Whether this format publishes an `xmeml` version 5 XML timeline whose
+    /// edit units must fit the 32-bit XML integer range (`0..=4_294_967_295`).
+    pub(crate) fn uses_xml_units(self) -> bool {
+        matches!(self, Self::Xml)
+    }
+}
+
+/// A frame rate written either as an integer or as a `[numerator,
+/// denominator]` pair. The pair form is the shape the `cfr` override
+/// accepts; the scalar form spares command line users the brackets.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct FrameRate(pub(crate) (u32, u32));
+
+impl<'de> Deserialize<'de> for FrameRate {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct FrameRateVisitor;
+        impl<'de> serde::de::Visitor<'de> for FrameRateVisitor {
+            type Value = FrameRate;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
+                formatter.write_str(
+                    "a frame rate as an integer or a [numerator, denominator] pair",
+                )
+            }
+
+            fn visit_u64<E>(self, value: u64) -> Result<Self::Value, E>
+            where
+                E: serde::de::Error,
+            {
+                let num =
+                    u32::try_from(value).map_err(|_| E::custom("the frame rate exceeds 32 bits"))?;
+                if num == 0 {
+                    return Err(E::custom("A positive frame rate is required"));
+                }
+                Ok(FrameRate((num, 1)))
+            }
+
+            fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+            where
+                A: serde::de::SeqAccess<'de>,
+            {
+                let positive = |value: u32| (value > 0).then_some(value);
+                let zero = || serde::de::Unexpected::Other("zero");
+                let num = seq
+                    .next_element::<u32>()?
+                    .and_then(positive)
+                    .ok_or_else(|| <A::Error as serde::de::Error>::invalid_value(zero(), &self))?;
+                let den = seq
+                    .next_element::<u32>()?
+                    .and_then(positive)
+                    .ok_or_else(|| <A::Error as serde::de::Error>::invalid_value(zero(), &self))?;
+                if seq.next_element::<serde::de::IgnoredAny>()?.is_some() {
+                    return Err(<A::Error as serde::de::Error>::invalid_length(3, &self));
+                }
+                Ok(FrameRate((num, den)))
+            }
+        }
+        deserializer.deserialize_any(FrameRateVisitor)
+    }
+}
 
 pub const GOALS: [(&str, &str); 4] = [
     ("edit", "Edit in NLE"),
@@ -259,7 +407,7 @@ impl Profile {
         o.video_codec = if self.codec == "dnxhr_hq" {
             RecordingVideoCodec::DnxHrHq
         } else {
-            RecordingVideoCodec::parse(&self.codec)?
+            RecordingVideoCodec::parse_for_container(&self.codec, container)?
         };
         o.rate_control = self.rate_control.clone();
         o.max_bitrate_kbps =
@@ -358,6 +506,9 @@ pub fn properties() -> Value {
         "markers":{"type":"array","items":marker},
         "start_frame":{"type":"integer","minimum":0},
         "workers":{"type":["integer","null"],"minimum":0},
+        "export_format":{"type":["string","null"],"enum":["xml","json","csv","edl",null],"description":"The sidecar format the export publishes: the standard XML timeline plus JSON manifest pair, the JSON manifest alone, a streamed CSV table or an edit decision list."},
+        "csv_delimiter":{"type":["string","null"],"description":"The CSV field separator: comma, semicolon, tab or pipe, or any single character other than double quote or control characters."},
+        "export_frame_rate":{"type":["integer","array","null"],"minimum":1,"minItems":2,"maxItems":2,"items":{"type":"integer","minimum":1}},
         "overrides":{"type":"object","additionalProperties":false,"properties":fields.clone()}
     });
     document["completion"] = crate::completion_actions::plan_schema();
@@ -444,6 +595,29 @@ struct Request {
     markers: Vec<ingest::Marker>,
     start_frame: u64,
     workers: Option<usize>,
+    /// The marker sidecar format: `xml` (the default, the standard XML
+    /// timeline plus JSON manifest pair), `json` (the manifest alone), `csv`
+    /// (a streamed marker table) or `edl` (an edit decision list).
+    export_format: Option<String>,
+    /// The CSV delimiter: `comma`, `semicolon`, `tab` or `pipe`, or any
+    /// single character other than double quote or control characters. Only
+    /// read when the format is `csv`.
+    csv_delimiter: Option<String>,
+    /// The clock an EDL is written on, as an integer or a
+    /// `[numerator, denominator]` pair. Defaults to the conversion clock.
+    /// Only read when the format is `edl`.
+    export_frame_rate: Option<FrameRate>,
+}
+
+impl Request {
+    /// The marker export format the request asks for, defaulting to the
+    /// long-standing XML pair.
+    fn export_format(&self) -> R<ExportFormat> {
+        match self.export_format.as_deref() {
+            None => Ok(ExportFormat::Xml),
+            Some(value) => ExportFormat::parse(value),
+        }
+    }
 }
 
 /// Resolve batch concurrency for folder conversion from an optional explicit
@@ -512,11 +686,20 @@ pub(crate) fn convert_request(value: &Value, mut progress: impl FnMut(f32, Strin
             || req.reference.is_some()
             || !req.markers.is_empty()
             || req.start_frame != 0)
-        || action != "apply" && req.workers.is_some()
+        || !job
+            && (req.export_format.is_some()
+                || req.csv_delimiter.is_some()
+                || req.export_frame_rate.is_some())
+        || !job && req.workers.is_some()
         || action != "save" && req.name.is_some()
         || matches!(action, "list" | "" | "load") && !req.overrides.is_empty()
     {
         return Err("Unexpected conversion fields for this action".into());
+    }
+    // Validate the marker export request fields once, before any media work.
+    let export_format = req.export_format()?;
+    if let Some(delimiter) = req.csv_delimiter.as_deref() {
+        marker_export::parse_csv_delimiter(delimiter)?;
     }
     if matches!(action, "list" | "") {
         let mut custom = Vec::new();
@@ -556,6 +739,14 @@ pub(crate) fn convert_request(value: &Value, mut progress: impl FnMut(f32, Strin
             Ok(json!({"name":name,"profile":p}))
         }
         "apply" | "export" => {
+            if action == "export"
+                && req.overrides.get("sidecars").and_then(Value::as_bool) == Some(false)
+            {
+                return Err(
+                    "Export publishes marker sidecars; omit sidecars=false or use apply to convert without sidecars"
+                        .into(),
+                );
+            }
             let src = req
                 .source
                 .as_deref()
@@ -584,9 +775,6 @@ pub(crate) fn convert_request(value: &Value, mut progress: impl FnMut(f32, Strin
                     progress(f, src.display().to_string())
                 });
             }
-            if action == "export" {
-                return Err("Choose an individual movie for sidecar export".into());
-            }
             if output.exists() && !output.is_dir() {
                 return Err("Batch output must be a folder".into());
             }
@@ -601,7 +789,22 @@ pub(crate) fn convert_request(value: &Value, mut progress: impl FnMut(f32, Strin
                 return Err("No convertible sources in folder".into());
             }
             sources.sort();
-            batch(&sources, output, &p, &req, progress)
+            // A folder export publishes one sidecar per movie next to it, or
+            // inside the requested output folder; an apply publishes the
+            // converted movies themselves.
+            let planned_outputs = if action == "export" {
+                batch_output_paths(&sources, output, export_format.planned_extension())
+            } else {
+                batch_output_paths(&sources, output, &p.container)
+            };
+            let (results, errors, worker_count) =
+                run_batch(&sources, &planned_outputs, &p, &req, progress)?;
+            let receipt = if action == "export" {
+                json!({"exported":results.len(),"failed":errors.len(),"workers":worker_count,"outputs":results,"errors":errors})
+            } else {
+                json!({"converted":results.len(),"failed":errors.len(),"workers":worker_count,"outputs":results,"errors":errors})
+            };
+            Ok(receipt)
         }
         _ => Err(format!("Unknown conversion profile action {action:?}")),
     }
@@ -618,17 +821,30 @@ pub(crate) fn apply_published(
 ) -> R<Value> {
     let p = load(profile)?;
     let req = Request { action: "apply".into(), workers, ..Default::default() };
-    batch(sources, output, &p, &req, |_, _| check())
+    let planned_outputs = batch_output_paths(sources, output, &p.container);
+    let (results, errors, worker_count) =
+        run_batch(sources, &planned_outputs, &p, &req, |_, _| check())?;
+    Ok(
+        json!({"converted":results.len(),"failed":errors.len(),"workers":worker_count,"outputs":results,"errors":errors}),
+    )
 }
 
-fn batch(
+/// Run one conversion or marker export job over a sorted batch of sources.
+///
+/// A single source runs on the calling thread; a larger batch is spread over
+/// the workers `resolve_batch_workers` resolves, so the automatic multicore
+/// default applies unless the request carries an explicit worker count. Every
+/// source runs the very same [`transcode::run`] pipeline a single file would,
+/// so a folder export publishes exactly the sidecars an individual export
+/// would. Returns the per-source receipts, the per-source errors, and the
+/// worker count the batch ran on.
+fn run_batch(
     sources: &[PathBuf],
-    output: &Path,
+    planned_outputs: &[PathBuf],
     p: &Profile,
     req: &Request,
     mut progress: impl FnMut(f32, String) -> R<()>,
-) -> R<Value> {
-    let planned_outputs = batch_output_paths(sources, output, &p.container);
+) -> R<(Vec<Value>, Vec<Value>, usize)> {
     let worker_count = resolve_batch_workers(req.workers, sources.len());
     let mut results = vec![];
     let mut errors = vec![];
@@ -762,14 +978,15 @@ fn batch(
             }
         }
     }
-    Ok(
-        json!({"converted":results.len(),"failed":errors.len(),"workers":worker_count,"outputs":results,"errors":errors}),
-    )
+    Ok((results, errors, worker_count))
 }
 
 /// Build deterministic, collision-safe batch output paths inside `output_dir`.
 ///
-/// Inputs whose stems are unique within the batch keep `<stem>.<container>` so
+/// `extension` is the file extension every planned path carries: the target
+/// container for a batch conversion, or the planned extension of the marker
+/// sidecar for a batch marker export. Inputs
+/// whose stems are unique within the batch keep `<stem>.<extension>` so
 /// existing output names remain unchanged and re-running into the same folder
 /// refuses to overwrite existing files. When two or more batch inputs map to
 /// the same case-insensitive stem (for example `clip.mp4` and `clip.mkv`, or
@@ -781,7 +998,7 @@ fn batch(
 pub(crate) fn batch_output_paths(
     sources: &[PathBuf],
     output_dir: &Path,
-    container: &str,
+    extension: &str,
 ) -> Vec<PathBuf> {
     use sha2::{Digest, Sha256};
     use std::collections::{HashMap, HashSet};
@@ -888,7 +1105,7 @@ pub(crate) fn batch_output_paths(
 
     candidates
         .into_iter()
-        .map(|stem| output_dir.join(format!("{stem}.{container}")))
+        .map(|stem| output_dir.join(format!("{stem}.{extension}")))
         .collect()
 }
 
@@ -931,6 +1148,126 @@ mod tests {
         assert!(save("EDIT", &Profile::default()).is_err());
         assert!(validate_defaults(json!({"action":"apply"}).as_object().unwrap()).is_err());
         assert!(validate_defaults(json!({"profile":"edit"}).as_object().unwrap()).is_ok());
+    }
+
+    #[test]
+    fn export_format_parses_the_published_names() {
+        assert_eq!(ExportFormat::parse("xml").unwrap(), ExportFormat::Xml);
+        assert_eq!(ExportFormat::parse(" XML ").unwrap(), ExportFormat::Xml);
+        assert_eq!(ExportFormat::parse("Json").unwrap(), ExportFormat::Json);
+        assert_eq!(ExportFormat::parse("csv").unwrap(), ExportFormat::Csv);
+        assert_eq!(ExportFormat::parse("EDL").unwrap(), ExportFormat::Edl);
+        assert_eq!(ExportFormat::Xml.published_name(), "xml");
+        assert_eq!(ExportFormat::Json.published_name(), "ingest.json");
+        assert_eq!(ExportFormat::Csv.published_name(), "csv");
+        assert_eq!(ExportFormat::Edl.published_name(), "edl");
+        assert_eq!(ExportFormat::Json.planned_extension(), "json");
+        assert!(ExportFormat::Xml.uses_xml_units());
+        assert!(!ExportFormat::Json.uses_xml_units());
+        assert!(!ExportFormat::Csv.uses_xml_units());
+        assert!(!ExportFormat::Edl.uses_xml_units());
+        let fault = ExportFormat::parse("yaml").unwrap_err();
+        assert!(fault.contains("use xml, json, csv or edl"), "{fault}");
+        assert!(ExportFormat::parse("").is_err());
+    }
+
+    #[test]
+    fn frame_rate_accepts_a_scalar_or_a_pair_and_refuses_zero() {
+        let scalar: FrameRate = serde_json::from_str("25").unwrap();
+        assert_eq!(scalar, FrameRate((25, 1)));
+        let pair: FrameRate = serde_json::from_str("[30000, 1001]").unwrap();
+        assert_eq!(pair, FrameRate((30000, 1001)));
+        assert!(serde_json::from_str::<FrameRate>("0").is_err());
+        assert!(serde_json::from_str::<FrameRate>("[30000, 0]").is_err());
+        assert!(serde_json::from_str::<FrameRate>("[0, 1001]").is_err());
+        // A rate that does not fit a 32-bit pair or carries extra items is refused, never truncated.
+        assert!(serde_json::from_str::<FrameRate>("5000000000").is_err());
+        assert!(serde_json::from_str::<FrameRate>("[5000000000, 1]").is_err());
+        assert!(serde_json::from_str::<FrameRate>("[30000, 1001, 1]").is_err());
+    }
+
+    #[test]
+    fn the_published_sidecar_name_is_derived_once() {
+        use std::path::Path;
+        // A planned batch output carries the last part of the published name,
+        // so the published name is derived from it without doubling.
+        for (format, planned, published) in [
+            (ExportFormat::Xml, "movie.xml", "movie.xml"),
+            (ExportFormat::Json, "movie.json", "movie.ingest.json"),
+            (ExportFormat::Csv, "movie.csv", "movie.csv"),
+            (ExportFormat::Edl, "movie.edl", "movie.edl"),
+        ] {
+            let planned = Path::new(planned);
+            assert_eq!(
+                format.sidecar_path(planned),
+                Path::new(published),
+                "{format:?}"
+            );
+            // An output that already carries the published name keeps it.
+            assert_eq!(
+                format.sidecar_path(Path::new(published)),
+                Path::new(published),
+                "{format:?}"
+            );
+        }
+        // A stem ending with the format name still receives its extension.
+        assert_eq!(
+            ExportFormat::Csv.sidecar_path(Path::new("my_csv")),
+            Path::new("my_csv.csv")
+        );
+        // The manifest keeps its long-standing name beside the media.
+        assert_eq!(
+            ExportFormat::manifest_path(Path::new("movie.mp4")),
+            Path::new("movie.ingest.json")
+        );
+    }
+
+    #[test]
+    fn export_controls_are_validated_before_any_media_work() {
+        let src = Path::new("nowhere/missing.mp4");
+        let fault = operation(
+            &json!({"action":"export","source":src,"export_format":"yaml"}),
+            |_, _| Ok(()),
+        )
+        .unwrap_err();
+        assert!(fault.contains("use xml, json, csv or edl"), "{fault}");
+        let fault = operation(
+            &json!({"action":"export","source":src,"csv_delimiter":"||"}),
+            |_, _| Ok(()),
+        )
+        .unwrap_err();
+        assert!(fault.contains("comma, semicolon, tab or pipe"), "{fault}");
+        let fault = operation(
+            &json!({"action":"export","source":src,"csv_delimiter":"\""}),
+            |_, _| Ok(()),
+        )
+        .unwrap_err();
+        assert!(fault.contains("double quote"), "{fault}");
+        let fault = operation(
+            &json!({"action":"export","source":src,"overrides":{"sidecars":false}}),
+            |_, _| Ok(()),
+        )
+        .unwrap_err();
+        assert!(fault.contains("sidecars=false"), "{fault}");
+        let fault = operation(
+            &json!({"action":"export","source":src,"sidecars":false}),
+            |_, _| Ok(()),
+        )
+        .unwrap_err();
+        assert!(fault.contains("sidecars=false"), "{fault}");
+        let fault = operation(
+            &json!({"action":"export","source":src,"export_frame_rate":[25,0]}),
+            |_, _| Ok(()),
+        )
+        .unwrap_err();
+        assert!(fault.contains("Conversion profiles"), "{fault}");
+        // The export controls belong to apply and export, not to the list actions.
+        let fault = operation(
+            &json!({"action":"list","export_format":"csv"}),
+            |_, _| Ok(()),
+        )
+        .unwrap_err();
+        assert!(fault.contains("Unexpected conversion fields"), "{fault}");
     }
 
     #[test]

@@ -7274,6 +7274,9 @@ pub fn load_radio_podcast_settings() -> crate::settings_registry::SettingsRegist
                 "radio.podcast_directory_url",
                 "podcast.auto_download",
                 "output.directory",
+                "radio_song_history.retention_seconds",
+                "radio_song_history.keep_audio",
+                "radio_song_history.workers",
             ] {
                 if let Some(val) = obj.get(key) {
                     if let Some(desc) = partial.descriptor(key) {
@@ -7301,6 +7304,9 @@ pub fn load_radio_podcast_settings() -> crate::settings_registry::SettingsRegist
         "radio.podcast_directory_url",
         "podcast.auto_download",
         "output.directory",
+        "radio_song_history.retention_seconds",
+        "radio_song_history.keep_audio",
+        "radio_song_history.workers",
     ] {
         let env_name = format!(
             "DISC_LIBRARY_{}",

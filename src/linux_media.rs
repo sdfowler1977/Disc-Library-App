@@ -99,7 +99,7 @@ pub fn probe(path: &Path) -> R<Info> {
 
 /// The output picture size for a source of the given geometry.
 pub fn target(info: &Info, height: u32) -> R<(u32, u32)> {
-    media_pipeline::target_size(info.size, height)
+    media_pipeline::target_size_with_par(info.size, info.par, height)
 }
 
 /// Encode a source into an MP4 file.
@@ -142,40 +142,4 @@ pub fn preview(
     mut frame: impl FnMut(Vec<u32>, (u32, u32), i64) -> bool,
 ) -> R<()> {
     media_pipeline::preview_stream_from(source, start_ms, &mut frame)
-}
-
-/// Decoded preview audio: PCM sample count, peak level and recent level in dBFS (x10).
-#[derive(Default)]
-pub struct PreviewAudio {
-    pub samples: std::sync::atomic::AtomicU64,
-    pub peak: std::sync::atomic::AtomicU32,
-    pub recent_peak: std::sync::atomic::AtomicU32,
-    pub done: std::sync::atomic::AtomicBool,
-}
-
-impl PreviewAudio {
-    pub fn db(level: u32) -> f32 {
-        if level == 0 {
-            -96.0
-        } else {
-            20.0 * (level as f32 / 32768.0).log10()
-        }
-    }
-}
-
-/// Read the audio track of a preview source and record its length.
-///
-/// The pipeline carries the soundtrack through without decoding it, so the
-/// level of the track cannot be measured here. The length of the track is
-/// reported so the interface still shows that audio is present.
-pub fn preview_audio(source: &Path, stats: &std::sync::Arc<PreviewAudio>) -> R<()> {
-    use std::sync::atomic::Ordering::Relaxed;
-    let info = media_pipeline::probe(source)?;
-    if info.audio == 0 {
-        return Err("The source has no audio track".into());
-    }
-    let samples = info.ticks / 100;
-    stats.samples.store(samples, Relaxed);
-    stats.done.store(true, Relaxed);
-    Ok(())
 }

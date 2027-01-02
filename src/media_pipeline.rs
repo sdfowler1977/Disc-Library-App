@@ -54,6 +54,17 @@ type R<T> = Result<T, String>;
 
 pub use disc_library::media_pipeline::reframe::{ReframeHook, ReframePlan};
 
+/// The filter for the eight-bit delivery path. The precision reader and
+/// writer handle deep sources separately.
+///
+/// The engine is handed the luma, the two chroma planes and the geometry of
+/// the picture at the size of the source, and answers with the three planes
+/// that are written. It is the directional relief, and it keeps the size of
+/// the picture it is handed.
+pub type PictureHook = Box<
+    dyn FnMut(&[u8], &[u8], &[u8], usize, usize) -> Result<(Vec<u8>, Vec<u8>, Vec<u8>), String>,
+>;
+
 /// What to encode and how.
 pub struct EncodeRequest<'a> {
     /// The file to read.
@@ -117,6 +128,12 @@ pub struct EncodeRequest<'a> {
     /// answers with the part of it the delivery keeps. It is the automatic
     /// reframe, and it never lets the delivery carry a black bar.
     pub reframe: Option<ReframeHook>,
+    /// The engine that treats each decoded picture.
+    ///
+    /// The engine is given each decoded picture at the size of the source and
+    /// answers with the picture that is written. It is the directional
+    /// relief, and it keeps the size of the picture it is handed.
+    pub picture_hook: Option<PictureHook>,
     /// Called with the fraction of the source that has been read.
     pub progress: &'a mut dyn FnMut(f32) -> R<()>,
 }
@@ -129,20 +146,7 @@ impl<'a> EncodeRequest<'a> {
 
 /// The output picture size for a source of the given geometry.
 pub fn target_size(size: (u32, u32), height: u32) -> R<(u32, u32)> {
-    let (width, source_height) = size;
-    if width < 16 || source_height < 16 || width > 8192 || source_height > 4320 {
-        return Err("Unsupported picture size".into());
-    }
-    if height == 0 {
-        return Ok((width & !1, source_height & !1));
-    }
-    let aspect = f64::from(width) / f64::from(source_height);
-    if !(0.25..=4.0).contains(&aspect) {
-        return Err("Invalid aspect ratio".into());
-    }
-    let even = |x: f64| (x * 0.5).round() as u32 * 2;
-    let out_height = f64::from(height).min(f64::from(height) * 16.0 / 9.0 / aspect);
-    Ok((even(out_height * aspect), even(out_height)))
+    target_size_with_par(size, (1, 1), height)
 }
 
 /// The output picture size for a request.
@@ -150,6 +154,14 @@ pub fn target_size(size: (u32, u32), height: u32) -> R<(u32, u32)> {
 /// A request that names the size it wants is taken at its word. Otherwise the
 /// size follows from the output height and the shape of the source.
 fn output_size(request: &EncodeRequest, source: (u32, u32)) -> R<(u32, u32)> {
+    output_size_with_par(request, source, (1, 1))
+}
+
+fn output_size_with_par(
+    request: &EncodeRequest,
+    source: (u32, u32),
+    par: (u32, u32),
+) -> R<(u32, u32)> {
     match request.target {
         Some((width, height)) => {
             if width < 16 || height < 16 || width > 8192 || height > 4320 {
@@ -157,7 +169,7 @@ fn output_size(request: &EncodeRequest, source: (u32, u32)) -> R<(u32, u32)> {
             }
             Ok((width & !1, height & !1))
         }
-        None => target_size(source, request.height),
+        None => target_size_with_par(source, par, request.height),
     }
 }
 
@@ -191,6 +203,7 @@ pub struct PictureState<'a> {
     preserve_source_color: bool,
     neural: Option<&'a mut dyn FnMut(&[u8], usize, usize, usize, usize) -> R<Vec<u8>>>,
     reframe: Option<ReframeHook>,
+    picture_hook: Option<PictureHook>,
     rescale: scale::Scratch,
     out_y: Vec<u8>,
     out_u: Vec<u8>,
@@ -207,6 +220,7 @@ impl<'a> PictureState<'a> {
             preserve_source_color: false,
             neural,
             reframe: None,
+            picture_hook: None,
             rescale: scale::Scratch::new(),
             out_y: Vec::new(),
             out_u: Vec::new(),
@@ -221,6 +235,17 @@ impl<'a> PictureState<'a> {
     /// cleaned up, scaled or written.
     pub fn with_reframe(mut self, reframe: Option<ReframeHook>) -> Self {
         self.reframe = reframe;
+        self
+    }
+
+    /// Carry a picture engine with the pictures.
+    ///
+    /// The engine treats each decoded picture. It is given the picture at
+    /// the size of the source and answers before the picture is cleaned up,
+    /// scaled or written, so the treatment it casts lands on the picture the
+    /// delivery carries.
+    pub fn with_picture_hook(mut self, picture_hook: Option<PictureHook>) -> Self {
+        self.picture_hook = picture_hook;
         self
     }
 
@@ -418,6 +443,25 @@ pub fn prepare<'s>(
         source_height = cut_height;
     }
     let (luma_in, cb_in, cr_in): (&[u8], &[u8], &[u8]) = match &cut_planes {
+        Some((luma, cb, cr)) => (luma, cb, cr),
+        None => (luma_in, cb_in, cr_in),
+    };
+    // The picture engine treats the picture before the clean-up, the scale
+    // and the write, so the treatment it casts lands on the picture the
+    // delivery carries.
+    let mut treated_planes: Option<(Vec<u8>, Vec<u8>, Vec<u8>)> = None;
+    let mut hook = state.picture_hook.take();
+    if let Some(picture_hook) = hook.as_mut() {
+        treated_planes = Some(picture_hook(
+            luma_in,
+            cb_in,
+            cr_in,
+            source_width,
+            source_height,
+        )?);
+    }
+    state.picture_hook = hook;
+    let (luma_in, cb_in, cr_in): (&[u8], &[u8], &[u8]) = match &treated_planes {
         Some((luma, cb, cr)) => (luma, cb, cr),
         None => (luma_in, cb_in, cr_in),
     };
@@ -965,8 +1009,12 @@ fn encode_with_pool_inner(
                 || request.reframe.is_some()
                 || mp4::read_tracks(request.source).ok().is_some_and(|tracks| {
                     tracks.iter().find(|t| t.is_video()).is_some_and(|v| {
-                        output_size(request, (v.width, v.height))
-                            .is_ok_and(|out| out != (v.width & !1, v.height & !1))
+                        output_size_with_par(
+                            request,
+                            (v.width, v.height),
+                            v.pixel_aspect.unwrap_or((1, 1)),
+                        )
+                        .is_ok_and(|out| out != (v.width & !1, v.height & !1))
                     })
                 });
             if needs_transcode {
@@ -1177,7 +1225,7 @@ fn apply_work(
 }
 
 /// The frame rate to encode at, as a whole number of frames per second.
-fn frame_rate(fps: (u32, u32)) -> u32 {
+pub(crate) fn frame_rate(fps: (u32, u32)) -> u32 {
     if fps.0 == 0 {
         return 25;
     }
@@ -1409,7 +1457,8 @@ pub(crate) fn encode_program_stream(
     }
 
     let mut state = PictureState::new(request.detail, request.grain.clone(), request.neural.take())
-        .with_reframe(request.reframe.take());
+        .with_reframe(request.reframe.take())
+        .with_picture_hook(request.picture_hook.take());
     let source_path = request.source.to_path_buf();
     let audio_stream = effective_audio_stream;
     let deinterlace = request.deinterlace;
@@ -2598,7 +2647,7 @@ fn encode_mpeg2_elementary(request: &mut EncodeRequest) -> R<String> {
         }
     };
     let fps = frame_rate((rate_num, rate_den));
-    let (scaled_width, scaled_height) = target_size(info.size, request.height)?;
+    let (scaled_width, scaled_height) = output_size_with_par(request, info.size, info.par)?;
     let ((width, height), pad) = padded_size(request, (scaled_width, scaled_height));
     let topology = active_topology(crate::overrides::accelerators_enabled());
     let mut enc_cfg = H264EncoderConfig::new(
@@ -2623,7 +2672,8 @@ fn encode_mpeg2_elementary(request: &mut EncodeRequest) -> R<String> {
 
     let mut reader = Mpeg2Reader::resilient();
     let mut state = PictureState::new(request.detail, request.grain.clone(), request.neural.take())
-        .with_reframe(request.reframe.take());
+        .with_reframe(request.reframe.take())
+        .with_picture_hook(request.picture_hook.take());
     let mut pictures = Pictures::new(request.deinterlace);
     let mut frame_index = 0u64;
     let mut pictures_written = 0u64;
@@ -2754,7 +2804,11 @@ fn encode_movie(
         video.timescale.max(1),
         video.sample_delta.max(1),
     ));
-    let (scaled_width, scaled_height) = output_size(request, (video.width, video.height))?;
+    let (scaled_width, scaled_height) = output_size_with_par(
+        request,
+        (video.width, video.height),
+        video.pixel_aspect.unwrap_or((1, 1)),
+    )?;
     let ((width, height), pad) = padded_size(request, (scaled_width, scaled_height));
     let topology = active_topology(crate::overrides::accelerators_enabled());
     let mut enc_cfg = H264EncoderConfig::new(
@@ -2781,6 +2835,11 @@ fn encode_movie(
     )?;
     writer.set_picture_rate(video.timescale, video.sample_delta)?;
     writer.set_video_config(encoder.avcc_record());
+    if request.height == 0 && request.target.is_none() && pad.is_none() {
+        if let Some((h_spacing, v_spacing)) = video.pixel_aspect {
+            writer.set_pixel_aspect(h_spacing, v_spacing);
+        }
+    }
     let mut mp2_aac_encoders: Vec<Option<aac::AacEncoder>> = Vec::new();
     let mut audio_tracks: Vec<usize> = Vec::new();
     for track in &sounds {
@@ -2849,12 +2908,16 @@ fn encode_movie(
             None
         };
     let mut state = PictureState::new(request.detail, request.grain.clone(), neural_cb)
-        .with_reframe(request.reframe.take());
+        .with_reframe(request.reframe.take())
+        .with_picture_hook(request.picture_hook.take());
     let total = video.sizes.len().max(1) as f32;
     let mut pictures_written = 0u64;
     let cleanup = request.cleanup;
     let resampler = request.resampler;
     video_track::stream_ordered_platform_video_frames(&mut file, video, |index, frame| {
+        if state.picture_hook.is_some() && frame.bit_depth() > 8 {
+            return Err("The decoded picture exceeds the eight-bit filter depth".into());
+        }
         let (y, u, v) = prepare(
             &frame.y,
             &frame.u,
@@ -2977,7 +3040,11 @@ fn encode_matroska_from(
     } else {
         24
     };
-    let (scaled_width, scaled_height) = output_size(request, (video.width.max(16), video.height.max(16)))?;
+    let (scaled_width, scaled_height) = output_size_with_par(
+        request,
+        (video.width.max(16), video.height.max(16)),
+        video.pixel_aspect.unwrap_or((1, 1)),
+    )?;
     let ((width, height), pad) = padded_size(request, (scaled_width, scaled_height));
     let topology = active_topology(crate::overrides::accelerators_enabled());
     let mut enc_cfg = H264EncoderConfig::new(
@@ -3003,6 +3070,11 @@ fn encode_matroska_from(
         chapters,
     )?;
     writer.set_video_config(encoder.avcc_record());
+    if request.height == 0 && request.target.is_none() && pad.is_none() {
+        if let Some((h_spacing, v_spacing)) = video.pixel_aspect {
+            writer.set_pixel_aspect(h_spacing, v_spacing);
+        }
+    }
 
     // Preserve AC-3 and AAC audio tracks directly; transcode MP2 audio to AAC-LC.
     let mut audio_map: std::collections::BTreeMap<u64, (usize, String)> =
@@ -3083,7 +3155,8 @@ fn encode_matroska_from(
             None
         };
     let mut state = PictureState::new(request.detail, request.grain.clone(), neural_cb)
-        .with_reframe(request.reframe.take());
+        .with_reframe(request.reframe.take())
+        .with_picture_hook(request.picture_hook.take());
     let cleanup = request.cleanup;
     let resampler = request.resampler;
 
@@ -3351,6 +3424,9 @@ pub fn remux_mp4(
     if video.timescale > 0 && video.sample_delta > 0 {
         writer.set_picture_rate(video.timescale, video.sample_delta)?;
     }
+    if let Some((h_spacing, v_spacing)) = video.pixel_aspect {
+        writer.set_pixel_aspect(h_spacing, v_spacing);
+    }
     match video.codec.as_str() {
         "av01" => writer.set_video_codec(*b"av01", *b"av1C", video.avcc_record.clone()),
         "hvc1" => writer.set_video_codec(*b"hvc1", *b"hvcC", video.avcc_record.clone()),
@@ -3479,18 +3555,13 @@ pub fn remux_mp4(
     }
     for (track_index, track) in written_audio {
         if let Some(pcm) = track.pcm {
-            let native_output_order = matches!(
-                (pcm.depth, pcm.order),
-                (mp4::PcmDepth::Bits16, mp4::PcmOrder::Little)
-                    | (mp4::PcmDepth::Bits24, mp4::PcmOrder::Big)
-            );
-            if !native_output_order {
+            if pcm.order != mp4::PcmFormat::output(pcm.depth).order {
                 let mut decoded = Vec::new();
                 let packets = (0..track.sizes.len()).map(|i| (track, i, ()));
                 mp4::visit_samples(request.source, packets, |(), sample| {
                     decoded.clear();
-                    pcm.decode(&sample, usize::from(track.channels.max(1)), &mut decoded)?;
-                    writer.write_pcm_samples(track_index, &decoded)
+                    pcm.decode_f64(&sample, usize::from(track.channels.max(1)), &mut decoded)?;
+                    writer.write_pcm_samples_f64(track_index, &decoded)
                 })?;
                 continue;
             }

@@ -21,6 +21,9 @@ use super::profile::Colour;
 
 type R<T> = Result<T, String>;
 
+#[path = "mkv_soundtrack.rs"]
+pub mod soundtrack;
+
 // ---------------------------------------------------------------------------
 // EBML Variable-Length Integer (VINT) & Element Encoding
 // ---------------------------------------------------------------------------
@@ -220,6 +223,14 @@ pub struct MkvWriter {
     cluster_buf: Vec<u8>,
     direct_blocks: bool,
     max_ts_ms: u64,
+    source_duration: Option<f64>,
+}
+
+#[derive(Default)]
+struct SoundtrackLayout {
+    entries: Vec<u8>,
+    scale: u64,
+    duration: f64,
 }
 
 const BUFFER_SIZE: usize = 4 * 1024 * 1024;
@@ -227,6 +238,79 @@ const BUFFER_SIZE: usize = 4 * 1024 * 1024;
 pub const WRITER_BUFFER_BYTES: u64 = (3 * BUFFER_SIZE) as u64;
 
 impl MkvWriter {
+    /// Keep the original track numbers, video headers (including color and
+    /// display geometry), subtitle settings, language and selection flags.
+    /// Only the requested tracks get a new PCM sample description.
+    pub fn for_soundtracks(source: &Path, output: File, depths: &BTreeMap<u64, u16>) -> R<Self> {
+        fn children(mut body: &[u8]) -> R<Vec<(u32, &[u8])>> {
+            let mut out = Vec::new();
+            while !body.is_empty() {
+                let (id, pos) = read_vint_id_slice(body, 0).ok_or("Invalid track field")?;
+                let (size, start) = read_vint_size_slice(body, pos).ok_or("Invalid track size")?;
+                let len = usize::try_from(size.ok_or("Unknown track size")?)
+                    .map_err(|_| "Track size overflow")?;
+                let end = start.checked_add(len).ok_or("Track size overflow")?;
+                out.push((id, body.get(start..end).ok_or("Truncated track entry")?));
+                body = &body[end..];
+            }
+            Ok(out)
+        }
+        let mut layout = SoundtrackLayout::default();
+        let meta = metadata_with_entries(source, Some(&mut layout))?;
+        let (scale, duration) = (layout.scale, layout.duration);
+        let mut tracks = Vec::new();
+        for (id, entry) in children(&layout.entries)? {
+            if id != 0xAE {
+                continue;
+            }
+            let fields = children(entry)?;
+            let number = fields.iter().find(|f| f.0 == 0xD7)
+                .map(|f| read_ebml_uint_slice(f.1)).ok_or("Missing track number")?;
+            let Some(&bits) = depths.get(&number) else {
+                tracks.extend(elem_bytes(id, entry));
+                continue;
+            };
+            let mut edited = elem_str(0x86, "A_PCM/FLOAT/IEEE");
+            for (field, data) in fields {
+                match field {
+                    // Codec ID, private data, delay, preroll, packet duration,
+                    // codec name and checksum no longer describe this stream.
+                    0x86 | 0x63A2 | 0x56AA | 0x56BB | 0x23E383 | 0x258688 | 0xBF => {}
+                    0x6D80 => return Err("Encoded track contents require decoding".into()),
+                    0xE1 => {
+                        let mut audio = elem_uint(0x6264, u64::from(bits));
+                        for (key, value) in children(data)? {
+                            if !matches!(key, 0x6264 | 0xBF) {
+                                audio.extend(elem_bytes(key, value));
+                            }
+                        }
+                        edited.extend(elem_bytes(field, &audio));
+                    }
+                    _ => edited.extend(elem_bytes(field, data)),
+                }
+            }
+            tracks.extend(elem_bytes(id, &edited));
+        }
+        if tracks.is_empty() {
+            return Err("Missing Matroska track entries".into());
+        }
+        Self::with_file(
+            output,
+            "",
+            &[],
+            &[],
+            &[],
+            &meta.attachments,
+            false,
+            "matroska",
+            Some(SoundtrackLayout {
+                entries: tracks,
+                scale,
+                duration,
+            }),
+        )
+    }
+
     /// Start a Matroska file that carries no tags.
     pub fn create(output: &Path, title: &str, tracks: &[MkvTrackSpec]) -> R<Self> {
         Self::create_with_tags(output, title, tracks, &[])
@@ -257,31 +341,145 @@ impl MkvWriter {
     ) -> R<Self> {
         let file = File::create(output)
             .map_err(|e| format!("Cannot create Matroska file {}: {e}", output.display()))?;
-        Self::with_file(file, title, tracks, tags, attachments, false, "matroska")
+        Self::with_file(file, title, tracks, &[], tags, attachments, false, "matroska", None)
     }
 
     /// Start a WebM file (`DocType = "webm"`).
     pub fn create_webm(output: &Path, title: &str, tracks: &[MkvTrackSpec]) -> R<Self> {
         let file = File::create(output)
             .map_err(|e| format!("Cannot create WebM file {}: {e}", output.display()))?;
-        Self::with_file(file, title, tracks, &[], &[], false, "webm")
+        Self::with_file(file, title, tracks, &[], &[], &[], false, "webm", None)
     }
 
     /// A seekable output owned by the caller. Emit each block directly in
     /// its own sized cluster instead of buffering copies of media payloads.
     pub fn streaming(file: File, title: &str, tracks: &[MkvTrackSpec]) -> R<Self> {
-        Self::with_file(file, title, tracks, &[], &[], true, "matroska")
+        Self::with_file(file, title, tracks, &[], &[], &[], true, "matroska", None)
+    }
+
+    /// Create a Matroska or WebM writer over a caller-owned seekable file,
+    /// carrying explicit per-track audio bit depths, tags, and attachments.
+    pub fn create_with_options(
+        file: File,
+        title: &str,
+        tracks: &[MkvTrackSpec],
+        audio_bit_depths: &[(u64, u16)],
+        tags: &[(String, String)],
+        attachments: &[MkvAttachment],
+        doc_type: &str,
+    ) -> R<Self> {
+        Self::with_file(
+            file,
+            title,
+            tracks,
+            audio_bit_depths,
+            tags,
+            attachments,
+            false,
+            doc_type,
+            None,
+        )
+    }
+
+    /// Retain original playback descriptions (including colour, languages,
+    /// channel layouts and subtitle configuration) on a soundtrack edit.
+    /// Only the selected track's codec and PCM format are replaced.
+    pub fn soundtrack(
+        file: File,
+        source: &Path,
+        index: usize,
+        rate: u32,
+        channels: usize,
+    ) -> R<(Self, MkvMetadata, u64)> {
+        let mut layout = SoundtrackLayout::default();
+        let meta = metadata_with_entries(source, Some(&mut layout))?;
+        let number = meta.tracks.iter().filter(|t| t.track_type == 2)
+            .nth(index).ok_or("Missing Matroska soundtrack")?.track_number;
+        let mut tracks = Vec::new();
+        let mut changed = 0;
+        walk_ebml(&layout.entries, |id, entry| {
+            if id != 0xAE { return; }
+            let mut selected = false;
+            walk_ebml(entry, |tag, value| {
+                if tag == 0xD7 { selected = read_ebml_uint_slice(value) == number; }
+            });
+            if !selected {
+                tracks.extend(elem_bytes(id, entry));
+                return;
+            }
+            changed += 1;
+            let mut body = Vec::new();
+            walk_ebml(entry, |tag, data| {
+                // Drop the old format, pre-roll, packet defaults and CRC.
+                // An Opus decoder already consumed the codec delay.
+                let consumed = tag == 0x56AA && meta.tracks.iter()
+                    .any(|t| t.track_number == number && t.codec_id == "A_OPUS");
+                if !consumed && !matches!(tag, 0x86 | 0x63A2 | 0xE1 | 0x56BB | 0x23E383 | 0x9C | 0x6D80 | 0xBF) {
+                    body.extend(elem_bytes(tag, data));
+                }
+            });
+            body.extend(elem_str(0x86, "A_PCM/FLOAT/IEEE"));
+            body.extend(elem_uint(0x9C, 0));
+            let mut audio = elem_f64(0xB5, f64::from(rate));
+            audio.extend(elem_uint(0x9F, channels as u64));
+            let wide = meta.tracks.iter().any(|t| t.track_number == number && t.wide_pcm());
+            audio.extend(elem_uint(0x6264, if wide { 64 } else { 32 }));
+            body.extend(elem_bytes(0xE1, &audio));
+            tracks.extend(elem_bytes(id, &body));
+        });
+        if changed != 1 || parse_mkv_track_entries(&tracks).len() != meta.tracks.len() {
+            return Err("Incomplete Matroska track descriptions".into());
+        }
+        layout.entries = tracks;
+        let writer = Self::with_file(file, "", &[], &[], &[], &meta.attachments, false, "matroska", Some(layout))?;
+        Ok((writer, meta, number))
+    }
+
+    /// Keep the original signed tick offset and the entire block group for
+    /// untouched streams, including lacing, references and subtitle timing.
+    pub fn soundtrack_block(&mut self, source: SourceBlock<'_>, pcm: Option<&[u8]>) -> R<()> {
+        if self.current_cluster_ts != Some(source.cluster) || self.cluster_buf.len() >= BUFFER_SIZE {
+            self.flush_cluster()?;
+            self.current_cluster_ts = Some(source.cluster);
+        }
+        let Some(pcm) = pcm else {
+            self.cluster_buf.extend(elem_bytes(source.tag, source.body));
+            return Ok(());
+        };
+        let mut packet = Vec::new();
+        write_vint_track_num(&mut packet, source.track);
+        packet.extend(source.offset.to_be_bytes());
+        packet.push(if source.tag == 0xA3 { 0x80 } else { 0 });
+        packet.extend_from_slice(pcm);
+        if source.tag == 0xA3 {
+            self.cluster_buf.extend(elem_bytes(0xA3, &packet));
+        } else {
+            let mut group = elem_bytes(0xA1, &packet);
+            walk_ebml(source.body, |tag, body| {
+                if matches!(tag, 0x9B | 0x75A2) { // BlockDuration, DiscardPadding
+                    group.extend(elem_bytes(tag, body));
+                }
+            });
+            self.cluster_buf.extend(elem_bytes(0xA0, &group));
+        }
+        Ok(())
     }
 
     fn with_file(
         file: File,
         title: &str,
         tracks: &[MkvTrackSpec],
+        audio_bit_depths: &[(u64, u16)],
         tags: &[(String, String)],
         attachments: &[MkvAttachment],
         direct_blocks: bool,
         doc_type: &str,
+        layout: Option<SoundtrackLayout>,
     ) -> R<Self> {
+        let (mut tracks_body, scale, source_duration) = match layout {
+            Some(layout) => (layout.entries, layout.scale, Some(layout.duration)),
+            None => (Vec::new(), 1_000_000, None),
+        };
         let mut writer = if direct_blocks {
             BufWriter::new(file)
         } else {
@@ -317,7 +515,7 @@ impl MkvWriter {
         // 3. Info (0x1549A966) with fixed 8-byte Duration f64 placeholder
         // Omit MuxingApp (0x4D80) and WritingApp (0x5741) to enforce zero provenance trail.
         let mut info_body = Vec::new();
-        info_body.extend_from_slice(&elem_uint(0x2AD7B1, 1_000_000)); // TimestampScale = 1ms
+        info_body.extend_from_slice(&elem_uint(0x2AD7B1, scale));
         if !title.is_empty() {
             info_body.extend_from_slice(&elem_str(0x7BA9, title));
         }
@@ -332,7 +530,6 @@ impl MkvWriter {
             .map_err(|e| format!("Write MKV Info: {e}"))?;
 
         // 4. Tracks (0x1654AE6B)
-        let mut tracks_body = Vec::new();
         for tr in tracks {
             let mut entry = Vec::new();
             entry.extend_from_slice(&elem_uint(0xD7, tr.track_number)); // TrackNumber
@@ -406,7 +603,12 @@ impl MkvWriter {
                     let mut abody = Vec::new();
                     abody.extend_from_slice(&elem_f64(0xB5, f64::from((*sample_rate).max(1))));
                     abody.extend_from_slice(&elem_uint(0x9F, u64::from((*channels).max(1))));
-                    if tr.codec_id == "A_PCM/FLOAT/IEEE" {
+                    if let Some(&(_, bits)) = audio_bit_depths
+                        .iter()
+                        .find(|&&(num, bits)| num == tr.track_number && bits > 0)
+                    {
+                        abody.extend_from_slice(&elem_uint(0x6264, u64::from(bits)));
+                    } else if tr.codec_id == "A_PCM/FLOAT/IEEE" {
                         abody.extend_from_slice(&elem_uint(0x6264, 32));
                     }
                     entry.extend_from_slice(&elem_bytes(0xE1, &abody));
@@ -449,6 +651,7 @@ impl MkvWriter {
             cluster_buf: if direct_blocks { Vec::new() } else { Vec::with_capacity(512 * 1024) },
             direct_blocks,
             max_ts_ms: 0,
+            source_duration,
         })
     }
 
@@ -647,12 +850,20 @@ impl MkvWriter {
         let vint_seg = seg_size | 0x0100_0000_0000_0000;
         file.write_all(&vint_seg.to_be_bytes())
             .map_err(|e| format!("Patch MKV Segment size: {e}"))?;
-        // Patch Duration f64 (ms)
-        let dur_ms = total_duration_ms.unwrap_or(self.max_ts_ms.max(40)) as f64;
-        file.seek(SeekFrom::Start(self.duration_pos))
-            .map_err(|e| format!("Seek MKV Duration: {e}"))?;
-        file.write_all(&dur_ms.to_be_bytes())
-            .map_err(|e| format!("Patch MKV Duration: {e}"))?;
+        // A soundtrack edit uses the source clock and its unrounded duration.
+        if self.source_duration == Some(0.0) {
+            // No declared duration in a streaming source. Leave it unspecified
+            // by filling the eleven-byte placeholder with an EBML Void.
+            file.seek(SeekFrom::Start(self.duration_pos - 3))
+                .and_then(|_| file.write_all(&elem_bytes(0xEC, &[0; 9])))
+                .map_err(|e| format!("Clear MKV Duration: {e}"))?;
+        } else {
+            let duration = self.source_duration.unwrap_or_else(||
+                total_duration_ms.unwrap_or(self.max_ts_ms.max(40)) as f64);
+            file.seek(SeekFrom::Start(self.duration_pos))
+                .and_then(|_| file.write_all(&duration.to_be_bytes()))
+                .map_err(|e| format!("Patch MKV Duration: {e}"))?;
+        }
         file.flush().map_err(|e| format!("Flush MKV patch: {e}"))?;
         Ok(())
     }
@@ -1428,9 +1639,17 @@ pub struct MkvDemuxTrack {
     pub default_duration_ns: u64,
     pub width: u32,
     pub height: u32,
+    pub pixel_aspect: Option<(u32, u32)>,
     pub sample_rate: u32,
     pub channels: u16,
     pub bit_depth: u16,
+}
+
+impl MkvDemuxTrack {
+    pub fn wide_pcm(&self) -> bool {
+        matches!((self.codec_id.as_str(), self.bit_depth),
+            ("A_PCM/FLOAT/IEEE", 64) | ("A_PCM/INT/BIG" | "A_PCM/INT/LIT", 32))
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -1550,6 +1769,7 @@ fn parse_mkv_track_entries(tracks_payload: &[u8]) -> Vec<MkvDemuxTrack> {
                 default_duration_ns: 0,
                 width: 0,
                 height: 0,
+                pixel_aspect: None,
                 sample_rate: 48_000,
                 channels: 2,
                 bit_depth: 16,
@@ -1574,6 +1794,9 @@ fn parse_mkv_track_entries(tracks_payload: &[u8]) -> Vec<MkvDemuxTrack> {
                     0x536E => tr.name = String::from_utf8_lossy(body).into_owned(),
                     0x23E383 => tr.default_duration_ns = read_ebml_uint_slice(body),
                     0xE0 => {
+                        let mut display_w = 0u32;
+                        let mut display_h = 0u32;
+                        let mut display_unit = 0u64;
                         let mut vp = 0usize;
                         while let Some((vid, av)) = read_vint_id_slice(body, vp) {
                             let Some((vs, vd)) = read_vint_size_slice(body, av) else {
@@ -1585,9 +1808,24 @@ fn parse_mkv_track_entries(tracks_payload: &[u8]) -> Vec<MkvDemuxTrack> {
                             match vid {
                                 0xB0 => tr.width = read_ebml_uint_slice(&body[vd..ve]) as u32,
                                 0xBA => tr.height = read_ebml_uint_slice(&body[vd..ve]) as u32,
+                                0x54B0 => display_w = read_ebml_uint_slice(&body[vd..ve]) as u32,
+                                0x54BA => display_h = read_ebml_uint_slice(&body[vd..ve]) as u32,
+                                0x54B2 => display_unit = read_ebml_uint_slice(&body[vd..ve]),
                                 _ => {}
                             }
                             vp = ve;
+                        }
+                        if tr.width > 0 && tr.height > 0 && display_w > 0 && display_h > 0 {
+                            let par = super::containers::par_from_display_size(
+                                tr.width,
+                                tr.height,
+                                display_w,
+                                display_h,
+                                display_unit,
+                            );
+                            if par != (1, 1) {
+                                tr.pixel_aspect = Some(par);
+                            }
                         }
                     }
                     0xE1 => {
@@ -2250,6 +2488,10 @@ pub fn normalize_video_nal_lengths(frame: &[u8], nal_len_size: usize) -> Vec<u8>
 /// `Attachments`) by streaming the EBML structure and seeking over all
 /// `Cluster` media payloads without reading them into memory.
 pub fn read_mkv_metadata(path: &Path) -> R<MkvMetadata> {
+    metadata_with_entries(path, None)
+}
+
+fn metadata_with_entries(path: &Path, mut layout: Option<&mut SoundtrackLayout>) -> R<MkvMetadata> {
     let mut file = File::open(path).map_err(|e| format!("Open Matroska {}: {e}", path.display()))?;
     let file_len = file
         .metadata()
@@ -2301,6 +2543,10 @@ pub fn read_mkv_metadata(path: &Path) -> R<MkvMetadata> {
                 0x1654_AE6B => {
                     read_file_exact_into(&mut file, len, &mut buf, &mut scratch_lease)?;
                     meta.tracks = parse_mkv_track_entries(&buf);
+                    if let Some(out) = layout.as_deref_mut() {
+                        out.entries.clear();
+                        out.entries.extend_from_slice(&buf);
+                    }
                 }
                 0x1043_A770 => {
                     read_file_exact_into(&mut file, len, &mut buf, &mut scratch_lease)?;
@@ -2324,6 +2570,10 @@ pub fn read_mkv_metadata(path: &Path) -> R<MkvMetadata> {
         break;
     }
 
+    if let Some(out) = layout {
+        out.scale = meta.timestamp_scale;
+        out.duration = duration_raw;
+    }
     if duration_raw > 0.0 {
         meta.duration_ms = (duration_raw * meta.timestamp_scale as f64 / 1_000_000.0).round() as u64;
     }
@@ -2338,6 +2588,28 @@ pub fn read_mkv_metadata(path: &Path) -> R<MkvMetadata> {
 pub fn stream_mkv_blocks(
     path: &Path,
     mut on_block: impl FnMut(&MkvMetadata, &MkvStreamBlock<'_>) -> R<bool>,
+) -> R<MkvMetadata> {
+    stream_source_blocks(path, |meta, block, _| on_block(meta, block))
+}
+
+/// Source representation borrowed until the next block is read.
+pub struct SourceBlock<'a> {
+    cluster: u64,
+    offset: i16,
+    track: u64,
+    tag: u32,
+    body: &'a [u8],
+}
+
+impl SourceBlock<'_> {
+    pub fn ticks(&self) -> u64 {
+        self.cluster.saturating_add_signed(i64::from(self.offset))
+    }
+}
+
+pub fn stream_source_blocks(
+    path: &Path,
+    mut on_block: impl FnMut(&MkvMetadata, &MkvStreamBlock<'_>, SourceBlock<'_>) -> R<bool>,
 ) -> R<MkvMetadata> {
     let mut file = File::open(path).map_err(|e| format!("Open Matroska {}: {e}", path.display()))?;
     let file_len = file
@@ -2410,6 +2682,7 @@ pub fn stream_mkv_blocks(
                     let unknown_cluster = csz.is_none();
                     let cluster_limit = cend;
                     let mut cluster_ts_ms = 0u64;
+                    let mut cluster_ticks = 0u64;
                     while !stopped
                         && file.stream_position().map_err(|e| format!("Seek MKV: {e}"))? < cluster_limit
                     {
@@ -2434,6 +2707,7 @@ pub fn stream_mkv_blocks(
                             0xE7 => {
                                 read_file_exact_into(&mut file, blen, &mut scratch, &mut scratch_lease)?;
                                 let raw_ts = read_ebml_uint_slice(&scratch);
+                                cluster_ticks = raw_ts;
                                 cluster_ts_ms =
                                     raw_ts.saturating_mul(meta.timestamp_scale) / 1_000_000;
                             }
@@ -2451,7 +2725,9 @@ pub fn stream_mkv_blocks(
                                         keyframe: (flags & 0x80) != 0,
                                         frames,
                                     };
-                                    if !on_block(&meta, &blk)? {
+                                    let raw = SourceBlock { cluster: cluster_ticks, offset: rel,
+                                        track: tn, tag: bid, body: &scratch };
+                                    if !on_block(&meta, &blk, raw)? {
                                         stopped = true;
                                     }
                                 }
@@ -2488,7 +2764,9 @@ pub fn stream_mkv_blocks(
                                             keyframe: !has_ref,
                                             frames,
                                         };
-                                        if !on_block(&meta, &blk)? {
+                                        let raw = SourceBlock { cluster: cluster_ticks, offset: rel,
+                                            track: tn, tag: bid, body: &scratch };
+                                        if !on_block(&meta, &blk, raw)? {
                                             stopped = true;
                                         }
                                     }
@@ -3366,6 +3644,7 @@ pub fn read_transport_subtitles(path: &Path) -> R<Vec<(MkvDemuxTrack, Vec<MkvBlo
                 default_duration_ns: 0,
                 width: 0,
                 height: 0,
+                pixel_aspect: None,
                 sample_rate: 0,
                 channels: 0,
                 bit_depth: 0,
@@ -3580,6 +3859,17 @@ pub struct MkvAudioTrack {
     pub packets: Vec<MkvPacket>,
 }
 
+/// One timed-text or binary subtitle stream to mux into Matroska.
+#[derive(Debug, Clone)]
+pub struct MkvSubtitleTrack {
+    pub codec_id: String, // e.g. "S_TEXT/UTF8"
+    pub codec_private: Vec<u8>,
+    pub language: [u8; 3],
+    pub name: String,
+    pub default_track: bool,
+    pub packets: Vec<MkvPacket>,
+}
+
 /// One timestamped access unit in milliseconds (stored in decode order;
 /// `timestamp_ms` is the presentation timestamp).
 #[derive(Debug, Clone)]
@@ -3642,7 +3932,6 @@ fn build_simple_block(track_num: u64, rel_ts: i16, keyframe: bool, data: &[u8]) 
 
 /// Build an Xiph-laced `CodecPrivate` blob for Matroska `A_VORBIS` from the
 /// 3 Vorbis header packets (`\x01vorbis`, `\x03vorbis`, `\x05vorbis`).
-#[cfg(test)]
 pub fn xiph_lace_vorbis_headers(headers: &[Vec<u8>]) -> Result<Vec<u8>, String> {
     if headers.len() != 3 {
         return Err("Matroska A_VORBIS requires exactly 3 header packets".into());
@@ -3815,8 +4104,19 @@ pub fn encode_mkv_bytes(
     video: Option<&MkvVideoTrack>,
     audio: &[MkvAudioTrack],
 ) -> Result<Vec<u8>, String> {
-    if video.is_none() && audio.is_empty() {
-        return Err("Cannot write Matroska with no video or audio tracks".into());
+    encode_mkv_bytes_with_subtitles(video, audio, &[])
+}
+
+/// Mux an optional video stream, one or more audio streams, and zero or more
+/// subtitle streams into clean, playback-only Matroska bytes verified against
+/// the metadata policy.
+pub fn encode_mkv_bytes_with_subtitles(
+    video: Option<&MkvVideoTrack>,
+    audio: &[MkvAudioTrack],
+    subtitles: &[MkvSubtitleTrack],
+) -> Result<Vec<u8>, String> {
+    if video.is_none() && audio.is_empty() && subtitles.is_empty() {
+        return Err("Cannot write Matroska with no video, audio, or subtitle tracks".into());
     }
 
     // 1. EBML Header
@@ -3870,6 +4170,14 @@ pub fn encode_mkv_bytes(
             } else {
                 1
             };
+            total_dur_ms = total_dur_ms.max(rebased_ts.saturating_add(pkt_dur));
+        }
+    }
+    for s in subtitles {
+        for pkt in &s.packets {
+            let rebased_ts = pkt.timestamp_ms.saturating_sub(origin_ms);
+            // RFC 9559 §5.1.4.1.24 positive BlockDuration (>= 1 tick at 1 ms TimestampScale).
+            let pkt_dur = pkt.duration_ms.max(1);
             total_dur_ms = total_dur_ms.max(rebased_ts.saturating_add(pkt_dur));
         }
     }
@@ -3948,6 +4256,30 @@ pub fn encode_mkv_bytes(
         te.extend_from_slice(&elem(0xE1, &aud));
         tracks_body.extend_from_slice(&elem(0xAE, &te));
     }
+
+    let mut subtitle_track_nums = Vec::with_capacity(subtitles.len());
+    for s in subtitles {
+        let num = next_track_num;
+        next_track_num += 1;
+        subtitle_track_nums.push(num);
+
+        let mut te = Vec::new();
+        te.extend_from_slice(&elem_uint(0xD7, num)); // TrackNumber
+        te.extend_from_slice(&elem_uint(0x73C5, num)); // TrackUID
+        te.extend_from_slice(&elem_uint(0x83, 17)); // RFC 9559 §5.1.4.1.33.5 TrackType = 0x11 (subtitle)
+        te.extend_from_slice(&elem_uint(0xB9, 1)); // FlagEnabled
+        te.extend_from_slice(&elem_uint(0x88, u64::from(s.default_track))); // FlagDefault
+        te.extend_from_slice(&elem_uint(0x9C, 0)); // FlagLacing = 0
+        te.extend_from_slice(&elem(0x22B5_9C, &s.language)); // Language
+        if !s.name.is_empty() && !super::metadata::looks_like_provenance(&s.name) {
+            te.extend_from_slice(&elem(0x536E, s.name.as_bytes())); // Name
+        }
+        te.extend_from_slice(&elem(0x86, s.codec_id.as_bytes())); // CodecID
+        if !s.codec_private.is_empty() {
+            te.extend_from_slice(&elem(0x63A2, &s.codec_private)); // CodecPrivate
+        }
+        tracks_body.extend_from_slice(&elem(0xAE, &te));
+    }
     let tracks_elem = elem(0x1654_AE6B, &tracks_body);
 
     // 5. Gather packets while strictly preserving per-track decode order (never
@@ -3956,6 +4288,7 @@ pub fn encode_mkv_bytes(
     struct TaggedPacket {
         track_num: u64,
         is_video: bool,
+        is_subtitle: bool,
         mux_order_ms: u64,
         seq: usize,
         pts_ms: u64,
@@ -4012,6 +4345,7 @@ pub fn encode_mkv_bytes(
             timeline.push(TaggedPacket {
                 track_num: vnum,
                 is_video: true,
+                is_subtitle: false,
                 mux_order_ms: dts_ms,
                 seq,
                 pts_ms: rebased_pts,
@@ -4032,11 +4366,30 @@ pub fn encode_mkv_bytes(
             timeline.push(TaggedPacket {
                 track_num: anum,
                 is_video: false,
+                is_subtitle: false,
                 mux_order_ms: order_ms,
                 seq,
                 pts_ms: rebased_pts,
                 explicit_duration_ms: None,
                 keyframe: pkt.keyframe,
+                data: pkt.data.clone(),
+            });
+            seq += 1;
+        }
+    }
+    for (s, &snum) in subtitles.iter().zip(subtitle_track_nums.iter()) {
+        for pkt in &s.packets {
+            let rebased_pts = pkt.timestamp_ms.saturating_sub(origin_ms);
+            timeline.push(TaggedPacket {
+                track_num: snum,
+                is_video: false,
+                is_subtitle: true,
+                mux_order_ms: rebased_pts,
+                seq,
+                pts_ms: rebased_pts,
+                // RFC 9559 §5.1.4.1.24 positive BlockDuration (>= 1 tick at 1 ms TimestampScale).
+                explicit_duration_ms: Some(pkt.duration_ms.max(1)),
+                keyframe: true,
                 data: pkt.data.clone(),
             });
             seq += 1;
@@ -4049,6 +4402,9 @@ pub fn encode_mkv_bytes(
     let mut cluster_base: Option<u64> = None;
 
     for tp in timeline {
+        if !subtitles.is_empty() && !tp.is_subtitle {
+            super::metadata::verify_clean_metadata(&tp.data)?;
+        }
         let ts = tp.pts_ms;
         let need_new = match cluster_base {
             None => true,
@@ -4106,7 +4462,22 @@ pub fn encode_mkv_bytes(
     file_bytes.extend_from_slice(&ebml_hdr);
     file_bytes.extend_from_slice(&segment);
 
-    super::metadata::verify_clean_metadata(&file_bytes)?;
+    if subtitles.is_empty() {
+        super::metadata::verify_clean_metadata(&file_bytes)?;
+    } else {
+        // Verify container headers (EBML, Segment Info, Tracks) against the
+        // provenance policy without falsely flagging user subtitle dialogue
+        // text inside timed-text blocks (video/audio payloads are verified
+        // individually above after SEI stripping).
+        let mut header_check =
+            Vec::with_capacity(ebml_hdr.len() + info_elem.len() + tracks_elem.len() + 16);
+        header_check.extend_from_slice(&ebml_hdr);
+        let mut header_seg = Vec::with_capacity(info_elem.len() + tracks_elem.len());
+        header_seg.extend_from_slice(&info_elem);
+        header_seg.extend_from_slice(&tracks_elem);
+        header_check.extend_from_slice(&elem(0x1853_8067, &header_seg));
+        super::metadata::verify_clean_metadata(&header_check)?;
+    }
     Ok(file_bytes)
 }
 
@@ -4117,7 +4488,18 @@ pub fn write_mkv(
     video: Option<&MkvVideoTrack>,
     audio: &[MkvAudioTrack],
 ) -> Result<(), String> {
-    let file_bytes = encode_mkv_bytes(video, audio)?;
+    write_mkv_with_subtitles(target, video, audio, &[])
+}
+
+/// Mux an optional video stream, one or more audio streams, and zero or more
+/// subtitle streams into a clean, playback-only Matroska file at `target`.
+pub fn write_mkv_with_subtitles(
+    target: &Path,
+    video: Option<&MkvVideoTrack>,
+    audio: &[MkvAudioTrack],
+    subtitles: &[MkvSubtitleTrack],
+) -> Result<(), String> {
+    let file_bytes = encode_mkv_bytes_with_subtitles(video, audio, subtitles)?;
     fs::write(target, &file_bytes)
         .map_err(|e| format!("Cannot write Matroska output {}: {e}", target.display()))
 }
@@ -4728,6 +5110,8 @@ pub struct MkvVideoStreamIndex {
 #[derive(Debug)]
 pub struct BudgetedMkvVideoStreamIndex {
     track: MkvVideoStreamIndex,
+    default_duration_ns: u64,
+    timestamp_span_ms: u64,
     _leases: Vec<crate::memory_budget::BudgetLease>,
 }
 
@@ -4735,6 +5119,23 @@ impl BudgetedMkvVideoStreamIndex {
     /// Shared view of the indexed track metadata and packet table.
     pub fn track(&self) -> &MkvVideoStreamIndex {
         &self.track
+    }
+
+    /// A rate derived from track timing, excluding the playback default for
+    /// a single untimed packet. Keep fractional rates for bitrate calculation.
+    pub fn measured_rate(&self) -> Option<(u32, u32)> {
+        let (n, d) = if self.default_duration_ns != 0 {
+            (1_000_000_000, self.default_duration_ns)
+        } else if self.timestamp_span_ms != 0 {
+            ((self.track.packets.len() as u64 - 1) * 1000, self.timestamp_span_ms)
+        } else {
+            return None;
+        };
+        let (mut a, mut b) = (n, d);
+        while b != 0 {
+            (a, b) = (b, a % b);
+        }
+        Some((u32::try_from(n / a).ok()?, u32::try_from(d / a).ok()?))
     }
 
     /// Total bytes currently held in the R16 memory ledger for this index.
@@ -5920,6 +6321,8 @@ pub fn index_mkv_video_streaming_budgeted(
     }
 
     Ok(Some(BudgetedMkvVideoStreamIndex {
+        default_duration_ns: default_dur_ns,
+        timestamp_span_ms: max_ts.saturating_sub(min_ts),
         track: MkvVideoStreamIndex {
             codec_id,
             codec_private: codec_private_vec,
@@ -6666,6 +7069,15 @@ mod playback_tests {
             Ceiling, ResourceMode,
         };
         let _test_lock = shared_budget_test_lock();
+        let occupied_system_bytes = || {
+            let status = shared_status();
+            let ceiling = if status.unified {
+                status.combined_ceiling
+            } else {
+                status.system_ceiling
+            };
+            ceiling.saturating_sub(status.headroom_system)
+        };
 
         let dir = std::env::temp_dir().join(format!(
             "disc-lib-mkv-large-codec-id-{}",
@@ -6712,14 +7124,14 @@ mod playback_tests {
                 "{label}: Tracks element ({tracks_len}) must contain the CodecID ({codec_id_len})"
             );
 
-            // 1. Parse-time boundary: ceiling fits `mkv_reader:tracks` alone,
+            // 1. Parse-time boundary: the configured ceiling fits `mkv_reader:tracks` alone,
             //    but cannot fit `tracks + codec_id` while CodecID is copied
             //    beside the live Tracks buffer. Must refuse specifically at
             //    `mkv_reader:codec_id` and leave the ledger clean.
-            let baseline = shared_status().resident_system;
+            let baseline = occupied_system_bytes();
             {
                 let _tight = enter_local_config(BudgetConfig {
-                    mode: ResourceMode::Standard,
+                    mode: ResourceMode::Performance,
                     ceiling: Ceiling::Bytes(baseline + tracks_len + codec_id_len / 2),
                     reserve: None,
                 });
@@ -6754,13 +7166,13 @@ mod playback_tests {
                 );
             }
 
-            // 3. Sufficient Standard ceiling succeeds, releases `mkv_reader:tracks`,
+            // 3. A sufficient configured ceiling succeeds and releases `mkv_reader:tracks`,
             //    and keeps `mkv_reader:codec_id` pinned in the ledger until the
             //    returned `BudgetedMkvVideoStreamIndex` drops.
-            let baseline = shared_status().resident_system;
+            let baseline = occupied_system_bytes();
             {
                 let _fit = enter_local_config(BudgetConfig {
-                    mode: ResourceMode::Standard,
+                    mode: ResourceMode::Performance,
                     ceiling: Ceiling::Bytes(baseline + tracks_len + codec_id_len + 16_384),
                     reserve: None,
                 });
@@ -6801,7 +7213,7 @@ mod playback_tests {
                 );
 
                 // Concurrent allocation cannot double-spend the live codec_id bytes.
-                let live_total = shared_status().resident_system;
+                let live_total = occupied_system_bytes();
                 let _tight_live = enter_local_config(BudgetConfig {
                     mode: ResourceMode::Standard,
                     ceiling: Ceiling::Bytes(live_total + codec_id_len / 2),
@@ -6824,7 +7236,7 @@ mod playback_tests {
             }
 
             // 4. Performance mode honors the same CodecID boundary; YOLO lifts it.
-            let baseline = shared_status().resident_system;
+            let baseline = occupied_system_bytes();
             {
                 let _perf = enter_local_config(BudgetConfig {
                     mode: ResourceMode::Performance,
@@ -6853,7 +7265,7 @@ mod playback_tests {
 
         // 5. Lossy UTF-8 decoding with trailing NUL trimming preserves semantics
         //    and accounts for expanded replacement-character bytes.
-        let baseline = shared_status().resident_system;
+        let baseline = occupied_system_bytes();
         {
             let _std = enter_local_config(BudgetConfig {
                 mode: ResourceMode::Standard,

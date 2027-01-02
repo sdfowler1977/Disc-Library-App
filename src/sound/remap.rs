@@ -2197,6 +2197,171 @@ impl RemapExecTelemetry {
     }
 }
 
+/// Native accelerator route for the separable smoothing pass used by keyframe
+/// motion pyramids. It shares the product's verified GPU/NPU discovery and
+/// keeps a per-operation receipt of device work that actually completed.
+pub(crate) struct KeyframeMotionConvolver {
+    choice: AcceleratorChoice,
+    plan: AccelRoutePlan,
+    telemetry: RemapExecTelemetry,
+    fallback_reason: Mutex<Option<String>>,
+}
+
+impl KeyframeMotionConvolver {
+    pub(crate) fn new(raw: &str) -> Result<Self, String> {
+        let choice = AcceleratorChoice::parse(raw)?;
+        let mut plan = resolve_hw_compute(choice);
+        // The keyframe pyramid filter is independent for every pixel and can
+        // use the native convolution path at any image extent.
+        plan.min_pixels = 0;
+        Ok(Self {
+            choice,
+            plan,
+            telemetry: RemapExecTelemetry::new(),
+            fallback_reason: Mutex::new(None),
+        })
+    }
+
+    pub(crate) fn convolve(
+        &self,
+        pixels: &[f32],
+        width: usize,
+        height: usize,
+        kernel: &[f32; 9],
+    ) -> Option<Vec<f32>> {
+        let Some(pixel_count) = width.checked_mul(height).filter(|n| *n > 0) else {
+            self.record_fallback("motion convolution dimensions overflow".into());
+            return None;
+        };
+        if pixel_count != pixels.len()
+            || pixels.iter().chain(kernel).any(|value| !value.is_finite())
+        {
+            self.record_fallback("motion convolution input is invalid".into());
+            return None;
+        }
+        if pixel_count < self.plan.min_pixels || self.plan.scheduled_devices.is_empty() {
+            return None;
+        }
+
+        let output_bytes = match pixel_count
+            .checked_mul(size_of::<f32>())
+            .and_then(|bytes| u64::try_from(bytes).ok())
+        {
+            Some(bytes) => bytes,
+            None => {
+                self.record_fallback("motion convolution output size overflow".into());
+                return None;
+            }
+        };
+        let _output_lease = match crate::memory_budget::reserve_dispatch(
+            &crate::memory_budget::shared_system_policy(),
+            output_bytes,
+            None,
+        ) {
+            Ok(lease) => lease,
+            Err(error) => {
+                self.record_fallback(format!("accelerator output residency refused: {error}"));
+                return None;
+            }
+        };
+
+        let start = self.plan.rr_cursor.fetch_add(1, Ordering::Relaxed)
+            % self.plan.scheduled_devices.len();
+        let mut failures = Vec::new();
+        for offset in 0..self.plan.scheduled_devices.len() {
+            let device = &self.plan.scheduled_devices
+                [(start + offset) % self.plan.scheduled_devices.len()];
+            let started = Instant::now();
+            let result = if device.backend == "npu" {
+                disc_os_ffi::signal::convolve(pixels, width, height, 1, 1, kernel)
+            } else {
+                let _pin = JobDeviceGuard::set(device.route_id.clone());
+                disc_os_ffi::compute::convolve(false, pixels, width, height, 1, 1, kernel)
+            };
+            match result {
+                Ok(output)
+                    if output.len() == pixel_count
+                        && output.iter().all(|value| value.is_finite()) =>
+                {
+                    let input_bytes = (pixels.len() * size_of::<f32>()) as u64;
+                    let kernel_bytes = (kernel.len() * size_of::<f32>()) as u64;
+                    self.telemetry.record_device_dispatch(
+                        device,
+                        input_bytes,
+                        kernel_bytes,
+                        output_bytes,
+                        started.elapsed().as_micros() as u64,
+                    );
+                    return Some(output);
+                }
+                Ok(_) => failures.push(format!(
+                    "{} returned an invalid motion convolution result",
+                    device.route_id
+                )),
+                Err(error) => failures.push(format!("{}: {error}", device.route_id)),
+            }
+        }
+        self.record_fallback(format!(
+            "all compatible accelerators rejected the motion pass: {}",
+            failures.join("; ")
+        ));
+        None
+    }
+
+    fn record_fallback(&self, reason: String) {
+        self.telemetry.runtime_fallbacks.fetch_add(1, Ordering::Relaxed);
+        *self
+            .fallback_reason
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = Some(reason);
+    }
+
+    pub(crate) fn receipt(&self) -> Value {
+        let (primary, devices) = self.telemetry.executed_devices_summary();
+        let dispatches = self
+            .telemetry
+            .accelerator_dispatches
+            .load(Ordering::Relaxed);
+        let fallback_dispatches = self
+            .telemetry
+            .runtime_fallbacks
+            .load(Ordering::Relaxed);
+        let selected = primary
+            .as_ref()
+            .map_or("cpu", |(_, _, backend)| backend.as_str());
+        let fallback_reason = self
+            .fallback_reason
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone()
+            .or_else(|| self.plan.fallback_reason.clone())
+            .or_else(|| {
+                (dispatches == 0 && self.choice != AcceleratorChoice::Cpu).then(|| {
+                    if self.plan.discovered_devices.is_empty() {
+                        "no compatible accelerator was discovered; motion ran on the multicore CPU"
+                            .to_owned()
+                    } else {
+                        "no accelerator motion pass completed; motion ran on the multicore CPU"
+                            .to_owned()
+                    }
+                })
+            });
+        json!({
+            "requested": self.choice.key(),
+            "selected": selected,
+            "device_id": primary.as_ref().map(|(id, _, _)| id),
+            "discovered_devices": self.plan.discovered_ids,
+            "executed_devices": devices,
+            "dispatches": dispatches,
+            "fallback_dispatches": fallback_dispatches,
+            "fallback_used": fallback_dispatches > 0
+                || (self.choice != AcceleratorChoice::Cpu && selected == "cpu"),
+            "fallback_reason": fallback_reason,
+            "precision": "fp32",
+        })
+    }
+}
+
 fn hw_conv3x3(
     plan: &AccelRoutePlan,
     telemetry: &RemapExecTelemetry,
@@ -6026,6 +6191,7 @@ pub(super) fn execute_video(x: &Value) -> Result<Value, String> {
             enc_opts.cfr = matches!(timeline.timing, Timing::Constant(_));
             enc_opts.video_codec = match video_codec {
                 VideoCodecChoice::HevcIntra => RecordingVideoCodec::Hevc,
+                VideoCodecChoice::Vp8 => RecordingVideoCodec::Vp8,
                 _ => RecordingVideoCodec::H264,
             };
             enc_opts.video_bit_depth = out_bit_depth;
@@ -6696,5 +6862,81 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn webm_default_codec_and_incompatible_codec_rejection_in_delivery_plan() {
+        let auto_opts = Options::parse(&Map::new()).unwrap();
+        let webm_plan = resolve_video_codec(
+            &auto_opts,
+            VideoContainer::WebM,
+            8,
+            ChromaSubsampling::Yuv420,
+            false,
+            ColorMetadata::bt709(),
+        )
+        .unwrap();
+        assert_eq!(webm_plan.video_codec, VideoCodecChoice::Vp8);
+        assert_eq!(webm_plan.audio_codec, AudioCodecChoice::Vorbis);
+
+        let mut explicit_vp8 = Map::new();
+        explicit_vp8.insert("video_codec".into(), json!("vp8"));
+        let vp8_plan = resolve_video_codec(
+            &Options::parse(&explicit_vp8).unwrap(),
+            VideoContainer::WebM,
+            8,
+            ChromaSubsampling::Yuv420,
+            false,
+            ColorMetadata::bt709(),
+        )
+        .unwrap();
+        assert_eq!(vp8_plan.video_codec, VideoCodecChoice::Vp8);
+        assert_eq!(vp8_plan.audio_codec, AudioCodecChoice::Vorbis);
+
+        for incompatible in ["h264", "h264_intra", "hevc_intra", "v210", "yuv16", "rgba16"] {
+            let mut fields = Map::new();
+            fields.insert("video_codec".into(), json!(incompatible));
+            let err = resolve_video_codec(
+                &Options::parse(&fields).unwrap(),
+                VideoContainer::WebM,
+                8,
+                ChromaSubsampling::Yuv420,
+                false,
+                ColorMetadata::bt709(),
+            )
+            .err()
+            .unwrap_or_else(|| panic!("WebM must reject incompatible codec {incompatible}"));
+            assert!(
+                !err.is_empty(),
+                "WebM refusal for {incompatible} must produce a non-empty error"
+            );
+        }
+
+        // Default behavior for non-WebM containers remains H.264 for 8-bit 4:2:0 SDR.
+        for other in [
+            VideoContainer::Mp4,
+            VideoContainer::HybridMp4,
+            VideoContainer::Fmp4,
+            VideoContainer::Mov,
+            VideoContainer::Mkv,
+            VideoContainer::Avi,
+            VideoContainer::Ts,
+            VideoContainer::Flv,
+        ] {
+            let plan = resolve_video_codec(
+                &auto_opts,
+                other,
+                8,
+                ChromaSubsampling::Yuv420,
+                false,
+                ColorMetadata::bt709(),
+            )
+            .unwrap();
+            assert_eq!(
+                plan.video_codec,
+                VideoCodecChoice::H264,
+                "default 8-bit 4:2:0 SDR codec for {other:?} must remain H.264"
+            );
+        }
     }
 }
