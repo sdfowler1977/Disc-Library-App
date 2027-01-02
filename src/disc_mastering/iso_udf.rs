@@ -45,12 +45,34 @@ pub fn safe_image_component(name: &str) -> Result<(), String> {
     {
         return Err(format!("Unsafe disc identifier {name:?}"));
     }
-    let stem = name.split('.').next().unwrap_or("").to_ascii_uppercase();
-    if matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
-        || (stem.len() == 4
-            && (stem.starts_with("COM") || stem.starts_with("LPT"))
-            && matches!(stem.as_bytes()[3], b'1'..=b'9'))
-    {
+    let stem = name
+        .split('.')
+        .next()
+        .unwrap_or("")
+        .trim_end_matches(' ')
+        .to_ascii_uppercase();
+    let port = stem
+        .strip_prefix("COM")
+        .or_else(|| stem.strip_prefix("LPT"));
+    if matches!(
+        stem.as_str(),
+        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+    ) || port.is_some_and(|suffix| {
+        matches!(
+            suffix,
+            "1" | "2"
+                | "3"
+                | "4"
+                | "5"
+                | "6"
+                | "7"
+                | "8"
+                | "9"
+                | "\u{00B9}"
+                | "\u{00B2}"
+                | "\u{00B3}"
+        )
+    }) {
         return Err(format!("Reserved disc identifier {name:?}"));
     }
     Ok(())
@@ -277,7 +299,8 @@ struct TreeDir {
     unique_id: u64,
 }
 
-/// Normalize a user-supplied disc path into clean path components, rejecting traversal.
+/// Normalize a user-supplied disc path into clean path components, rejecting
+/// traversal and unsafe or reserved cross-platform component names.
 pub fn normalize_disc_path(raw: &str) -> Result<Vec<String>, String> {
     let trimmed = raw.trim().replace('\\', "/");
     let mut parts = Vec::new();
@@ -292,6 +315,7 @@ pub fn normalize_disc_path(raw: &str) -> Result<Vec<String>, String> {
         if seg.contains('\0') {
             return Err(format!("Disc path contains NUL byte: {raw:?}"));
         }
+        safe_image_component(seg)?;
         parts.push(seg.to_owned());
     }
     if parts.is_empty() {
