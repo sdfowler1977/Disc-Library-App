@@ -331,22 +331,7 @@ fn vaapi_disabled_by_env() -> bool {
 }
 
 fn vulkan_disabled_by_env() -> bool {
-    for key in ["VK_ICD_FILENAMES", "VK_DRIVER_FILES"] {
-        if let Ok(raw) = std::env::var(key) {
-            let trimmed = raw.trim();
-            if trimmed.is_empty()
-                || !trimmed
-                    .split(':')
-                    .filter(|part| !part.is_empty())
-                    .any(|entry| std::path::Path::new(entry).exists())
-            {
-                return true;
-            }
-        }
-    }
-    let cuda_disabled = std::env::var("CUDA_VISIBLE_DEVICES")
-        .is_ok_and(|v| v.trim().is_empty() || v.trim() == "-1");
-    cuda_disabled && vaapi_disabled_by_env()
+    crate::vulkan_video::vulkan_disabled_by_env().is_some()
 }
 
 /// The render node the driver library is asked about.
@@ -510,8 +495,6 @@ fn driver_library_families() -> Vec<EncoderFamily> {
 }
 
 // The graphics interface's video constants.
-const STRUCTURE_APPLICATION_INFO: u32 = 0;
-const STRUCTURE_INSTANCE_CREATE_INFO: u32 = 1;
 const STRUCTURE_VIDEO_PROFILE_INFO: u32 = 1000023000;
 const STRUCTURE_VIDEO_CAPABILITIES: u32 = 1000023001;
 const STRUCTURE_VIDEO_PROFILE_LIST_INFO: u32 = 1000023013;
@@ -529,33 +512,8 @@ const BIT_DEPTH_8: u32 = 0x0000_0001;
 const BIT_DEPTH_10: u32 = 0x0000_0004;
 /// The result that means the interface took the request.
 const RESULT_SUCCESS: i32 = 0;
-/// The version one point one of the interface.
-const API_VERSION_1_1: u32 = (1 << 22) | (1 << 12);
 /// The extension that publishes the video interfaces.
 const VIDEO_QUEUE_EXTENSION: &str = "VK_KHR_video_queue";
-
-#[repr(C)]
-struct VkApplicationInfo {
-    kind: u32,
-    next: *const c_void,
-    application_name: *const i8,
-    application_version: u32,
-    engine_name: *const i8,
-    engine_version: u32,
-    api_version: u32,
-}
-
-#[repr(C)]
-struct VkInstanceCreateInfo {
-    kind: u32,
-    next: *const c_void,
-    flags: u32,
-    application_info: *const VkApplicationInfo,
-    enabled_layer_count: u32,
-    enabled_layer_names: *const *const i8,
-    enabled_extension_count: u32,
-    enabled_extension_names: *const *const i8,
-}
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -604,13 +562,6 @@ struct VkVideoCapabilities {
     header_version: VkExtensionProperties,
 }
 
-type VkGetInstanceProcAddr = unsafe extern "C" fn(instance: P, name: *const i8) -> P;
-type VkCreateInstance = unsafe extern "C" fn(
-    info: *const VkInstanceCreateInfo,
-    allocator: P,
-    instance: *mut P,
-) -> i32;
-type VkDestroyInstance = unsafe extern "C" fn(instance: P, allocator: P);
 type VkEnumerateInstanceExtensionProperties = unsafe extern "C" fn(
     layer: *const i8,
     count: *mut u32,
@@ -635,48 +586,44 @@ fn graphics_interface_families() -> Vec<EncoderFamily> {
     if vulkan_disabled_by_env() {
         return Vec::new();
     }
+    crate::vulkan_video::run_on_vulkan_thread(graphics_interface_families_on_thread)
+        .unwrap_or_default()
+}
+
+fn graphics_interface_families_on_thread() -> Vec<EncoderFamily> {
     let Some(handle) = open("libvulkan.so.1") else {
         return Vec::new();
     };
-    let Some(address) = lookup(handle, "vkGetInstanceProcAddr") else {
+    let Some(enumerate_extensions_sym) = lookup(handle, "vkEnumerateInstanceExtensionProperties")
+    else {
         return Vec::new();
     };
     // SAFETY: the address was found in the library that was opened, and it
     // is called with the arguments its interface takes.
-    let (get_proc, create_instance, destroy_instance, enumerate_extensions) = unsafe {
-        (
-            std::mem::transmute::<P, VkGetInstanceProcAddr>(address),
-            std::mem::transmute::<P, VkCreateInstance>(lookup(handle, "vkCreateInstance").unwrap_or(null_mut())),
-            std::mem::transmute::<P, VkDestroyInstance>(lookup(handle, "vkDestroyInstance").unwrap_or(null_mut())),
-            std::mem::transmute::<P, VkEnumerateInstanceExtensionProperties>(
-                lookup(handle, "vkEnumerateInstanceExtensionProperties").unwrap_or(null_mut()),
-            ),
-        )
-    };
-    if create_instance as P == null_mut()
-        || destroy_instance as P == null_mut()
-        || enumerate_extensions as P == null_mut()
-    {
-        return Vec::new();
-    }
+    let enumerate_extensions: VkEnumerateInstanceExtensionProperties =
+        unsafe { std::mem::transmute(enumerate_extensions_sym) };
     if !has_video_queue(enumerate_extensions) {
         return Vec::new();
     }
-    let Some(instance) = open_instance(create_instance) else {
+    let Ok(shared) = crate::vulkan_video::shared_vk_instance_on_thread() else {
         return Vec::new();
     };
+    let _probe_guard = crate::vulkan_video::vulkan_probe_lock();
+    let instance = shared.instance;
+    let get_proc = shared.get_inst;
     let mut families = Vec::new();
-    // SAFETY: the instance was created by the interface and every entry
-    // point is looked up in it.
+    // SAFETY: the shared process-wide instance is valid for the process
+    // lifetime and every entry point is looked up in it.
     unsafe {
         let enumerate = get_proc(instance, c"vkEnumeratePhysicalDevices".as_ptr().cast());
-        let capabilities = get_proc(instance, c"vkGetPhysicalDeviceVideoCapabilitiesKHR".as_ptr().cast());
+        let capabilities =
+            get_proc(instance, c"vkGetPhysicalDeviceVideoCapabilitiesKHR".as_ptr().cast());
         if enumerate.is_null() || capabilities.is_null() {
-            destroy_instance(instance, null_mut());
             return Vec::new();
         }
         let enumerate: VkEnumeratePhysicalDevices = std::mem::transmute(enumerate);
-        let capabilities: VkGetPhysicalDeviceVideoCapabilities = std::mem::transmute(capabilities);
+        let capabilities: VkGetPhysicalDeviceVideoCapabilities =
+            std::mem::transmute(capabilities);
         let mut count = 0u32;
         if enumerate(instance, &mut count, null_mut()) == RESULT_SUCCESS && count > 0 {
             let mut devices = vec![null_mut(); count as usize];
@@ -686,7 +633,6 @@ fn graphics_interface_families() -> Vec<EncoderFamily> {
                 }
             }
         }
-        destroy_instance(instance, null_mut());
     }
     families
 }
@@ -721,38 +667,6 @@ fn has_video_queue(enumerate: VkEnumerateInstanceExtensionProperties) -> bool {
             .collect::<String>();
         name == VIDEO_QUEUE_EXTENSION
     })
-}
-
-/// Open an interface instance with the video extension turned on.
-fn open_instance(create_instance: VkCreateInstance) -> Option<P> {
-    let name = CString::new(VIDEO_QUEUE_EXTENSION).ok()?;
-    let names = [name.as_ptr()];
-    let application = VkApplicationInfo {
-        kind: STRUCTURE_APPLICATION_INFO,
-        next: null(),
-        application_name: null(),
-        application_version: 0,
-        engine_name: null(),
-        engine_version: 0,
-        api_version: API_VERSION_1_1,
-    };
-    let info = VkInstanceCreateInfo {
-        kind: STRUCTURE_INSTANCE_CREATE_INFO,
-        next: null(),
-        flags: 0,
-        application_info: &application,
-        enabled_layer_count: 0,
-        enabled_layer_names: null(),
-        enabled_extension_count: 1,
-        enabled_extension_names: names.as_ptr().cast(),
-    };
-    let mut instance = null_mut();
-    // SAFETY: the description is live for the call and the instance is
-    // written into a live variable.
-    if unsafe { create_instance(&info, null_mut(), &mut instance) } != RESULT_SUCCESS {
-        return None;
-    }
-    Some(instance)
 }
 
 /// The encoders one physical device offers.

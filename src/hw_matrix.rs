@@ -979,4 +979,22 @@ mod tests {
             crate::media_pipeline::hardware_decode::HardwareDecodeConfig::default(),
         );
     }
+
+    #[test]
+    fn hw_verify_concurrent_ephemeral_threads_exit_cleanly() {
+        // Mirror the 4 baseline hw_matrix tests running concurrently on short-lived
+        // threads to guard against thread-exit TSD crashes under X11 displays.
+        let labels = ["simd", "smoke", "decoders", "settings"];
+        let handles: Vec<_> = labels
+            .into_iter()
+            .map(|_| std::thread::spawn(|| run_hw_verify(true)))
+            .collect();
+        for handle in handles {
+            let report = handle
+                .join()
+                .expect("hw_verify thread must exit cleanly without crashing")
+                .expect("run_hw_verify(true) must succeed");
+            assert_eq!(report["verified"], json!(true), "report: {report}");
+        }
+    }
 }
