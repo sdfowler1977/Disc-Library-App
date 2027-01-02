@@ -1035,6 +1035,7 @@ pub(crate) fn enrich_tool(entry: &mut V) {
                 | "scene_cut"
                 | "beat_analysis"
                 | "audio_track_splitter"
+                | "audio_stem_separation"
                 | "music_video_rip"
                 | "intro_credits_markers"
                 | "spectral_audio_editor"
@@ -1066,6 +1067,7 @@ pub(crate) fn enrich_tool(entry: &mut V) {
                 | "audio_stereo_widening"
                 | "ircam_audio_import"
                 | "surround_upmix"
+                | "custom_capture_profiles"
                 | "flanger_effect"
                 | "library_export"
                 | "media_version_grouping"
@@ -1427,11 +1429,35 @@ pub(crate) fn normalize_operation(name: &str, args: &V) -> R<V> {
         "library_catalog" | "whep_studio" | "library_search" | "actor_director_tag_search" => &["action"],
         "sdi_input" => &["action", "key_fill_mode", "timecode_source", "timecode_drop_frame", "pixel_format"],
         "per_app_audio" => &["action", "format", "mode", "audio_source", "match_priority", "channel_layout"],
+        "audio_stem_separation" => &["action", "stem_mode"],
         _ => &[],
     };
     for &key in folded {
         if let Some(text) = request[key].as_str() {
             request[key] = V::String(text.trim().to_ascii_lowercase());
+        }
+    }
+    if name == "audio_stem_separation" {
+        if let Some(action) = request["action"].as_str() {
+            let canonical = match action {
+                "analyse" => Some("analyze"),
+                "stems" => Some("separate"),
+                "isolate" | "voice" => Some("voice_isolate"),
+                _ => None,
+            };
+            if let Some(canonical) = canonical {
+                request["action"] = V::String(canonical.to_owned());
+            }
+        }
+        if let Some(mode) = request["stem_mode"].as_str() {
+            let canonical = match mode {
+                "four" | "4" => Some("four_stem"),
+                "five" | "5" => Some("five_stem"),
+                _ => None,
+            };
+            if let Some(canonical) = canonical {
+                request["stem_mode"] = V::String(canonical.to_owned());
+            }
         }
     }
     if name == "hotkey_macros" {
@@ -1474,7 +1500,11 @@ fn operation_payload(name: &str, args: &V) -> R<V> {
     let Some(input) = object.get("input") else { return Ok(args.clone()) };
     if matches!(
         name,
-        "audio_track_splitter" | "audiobook_hub" | "beat_analysis" | "music_video_rip"
+        "audio_track_splitter"
+            | "audio_stem_separation"
+            | "audiobook_hub"
+            | "beat_analysis"
+            | "music_video_rip"
             | "premiere_ingest"
     ) && input
         .as_str()

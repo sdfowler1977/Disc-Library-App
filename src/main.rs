@@ -75,6 +75,7 @@ mod crash_safe_mp4;
 mod container_recording;
 mod vc3_codec;
 mod conversion_profiles;
+mod custom_capture_profiles;
 mod recording_recovery_prompt;
 mod queue_widgets;
 #[allow(dead_code)] mod restore_widgets;
@@ -184,6 +185,7 @@ mod dpx_sequence;
 mod tiff_sequence;
 mod film_log_sequence;
 mod contact_sheet;
+mod playback_preview_thumbnails;
 mod webp;
 mod webp_sequence;
 mod jpeg_sequence;
@@ -226,7 +228,7 @@ use disc_library::{denoise_grain, delivery_presets, capture_playbooks, dispatch_
 use disc_library::{scaling_widgets, memory_budget};
 use disc_library::jpeg;
 use disc_library::{simulcast_failover, streaming_outputs, composition_outputs, stream_health, jpeg2000, hdr_replay_widgets, monitor_picker, studio_mixer_widgets, studio_shell, scene_transitions, timeline_edl, multicam_sync, quality_guard};
-use disc_library::{video_filters, video_stabilizer, studio_audio_mixer, studio_compositor, proxy_smartrender, time_remap, keyframe_motion, interchange_atoms, live_chapter_markers, media_hub, media_organizer, motion_graphics, audio_restoration, audio_track_splitter, audio_ducking, audials_autotag, radio_recorder, broadcast_capture, music_video_rip, desktop_audio_loopback, cd_rip, chroma_key, disc_mastering, iso_archive, render_queue, scene_collections, captions_engine, tape_audio, premiere_ingest, watch_folder_convert, web_page};
+use disc_library::{video_filters, video_stabilizer, studio_audio_mixer, studio_compositor, proxy_smartrender, time_remap, keyframe_motion, interchange_atoms, live_chapter_markers, media_hub, media_organizer, motion_graphics, audio_restoration, audio_stem_separation, audio_track_splitter, audio_ducking, audials_autotag, radio_recorder, broadcast_capture, music_video_rip, desktop_audio_loopback, cd_rip, chroma_key, disc_mastering, iso_archive, render_queue, scene_collections, captions_engine, tape_audio, premiere_ingest, watch_folder_convert, web_page};
 mod ui;
 fn main() {
     disc_os_ffi::fs::ensure_system_env();

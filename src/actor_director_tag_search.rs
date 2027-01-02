@@ -1217,7 +1217,7 @@ fn execute_online_sources_concurrent(
     cancel: Option<&AtomicBool>,
     streamed_count: &mut usize,
     on_event: &mut dyn FnMut(&SearchStreamEvent) -> R<()>,
-) -> R<(Vec<String>, Vec<Value>, Vec<Value>, ConcurrentFetchStats)> {
+) -> R<(Vec<String>, Vec<Value>, Vec<(usize, Value)>, ConcurrentFetchStats)> {
     let queried_sources: Vec<String> = sources.iter().map(|s| s.name.clone()).collect();
     let tasks: Vec<MetadataFetchTask> = sources
         .iter()
@@ -1295,8 +1295,34 @@ fn execute_online_sources_concurrent(
     indexed_errors.sort_by_key(|(src_idx, _)| *src_idx);
 
     let online_results = indexed_results.into_iter().map(|(_, _, row)| row).collect();
-    let source_errors = indexed_errors.into_iter().map(|(_, err)| err).collect();
-    Ok((queried_sources, online_results, source_errors, fetch_stats))
+    Ok((queried_sources, online_results, indexed_errors, fetch_stats))
+}
+
+fn format_all_sources_failed_error(total_sources: usize, source_errors: &[Value]) -> String {
+    let prefix = format!("{NAME}: ");
+    let mut details = Vec::with_capacity(source_errors.len());
+    for entry in source_errors {
+        let source = entry["source"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .unwrap_or("unknown");
+        let raw_err = entry["error"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .unwrap_or("online metadata source failed");
+        let trimmed_err = raw_err.strip_prefix(&prefix).unwrap_or(raw_err);
+        details.push(format!("{source}: {trimmed_err}"));
+    }
+    let count = total_sources.max(details.len());
+    let noun = if count == 1 { "source" } else { "sources" };
+    if details.is_empty() {
+        format!("{NAME}: all {count} metadata {noun} failed")
+    } else {
+        format!(
+            "{NAME}: all {count} metadata {noun} failed: {}",
+            details.join("; ")
+        )
+    }
 }
 
 fn search_action(
@@ -1369,17 +1395,23 @@ fn search_action(
             }
             Ok(sources) => {
                 let total_sources = sources.len();
+                let mut indexed_errors: Vec<(usize, Value)> = Vec::new();
                 let mut fetchable: Vec<MetadataSource> = Vec::new();
-                for resolved in sources {
+                let mut fetchable_orig_indices: Vec<usize> = Vec::new();
+                for (orig_idx, resolved) in sources.into_iter().enumerate() {
                     let source = resolved.source;
                     if let Some(err_msg) = resolved.credential_error {
                         on_event(&SearchStreamEvent::SourceError {
                             source: source.name.clone(),
                             error: err_msg.clone(),
                         })?;
-                        source_errors.push(json!({"source": source.name, "error": err_msg}));
+                        indexed_errors.push((
+                            orig_idx,
+                            json!({"source": source.name, "error": err_msg}),
+                        ));
                         continue;
                     }
+                    fetchable_orig_indices.push(orig_idx);
                     fetchable.push(source);
                 }
                 let (queried, results, errors, stats_out) = execute_online_sources_concurrent(
@@ -1394,11 +1426,19 @@ fn search_action(
                 )?;
                 queried_sources = queried;
                 online_results = results;
-                source_errors.extend(errors);
+                for (fetch_idx, err) in errors {
+                    let orig_idx = fetchable_orig_indices
+                        .get(fetch_idx)
+                        .copied()
+                        .unwrap_or(total_sources + fetch_idx);
+                    indexed_errors.push((orig_idx, err));
+                }
+                indexed_errors.sort_by_key(|(idx, _)| *idx);
+                source_errors.extend(indexed_errors.into_iter().map(|(_, err)| err));
                 fetch_stats = stats_out;
                 online_status = if source_errors.is_empty() {
                     "queried"
-                } else if source_errors.len() == total_sources && online_results.is_empty() {
+                } else if source_errors.len() >= total_sources && online_results.is_empty() {
                     "error"
                 } else {
                     "partial"
@@ -1490,18 +1530,20 @@ fn online_search_action(
 
     let mut streamed_count = 0usize;
     let total_sources = sources.len();
-    let mut source_errors: Vec<Value> = Vec::new();
+    let mut indexed_errors: Vec<(usize, Value)> = Vec::new();
     let mut fetchable: Vec<MetadataSource> = Vec::new();
-    for resolved in sources {
+    let mut fetchable_orig_indices: Vec<usize> = Vec::new();
+    for (orig_idx, resolved) in sources.into_iter().enumerate() {
         let source = resolved.source;
         if let Some(err_msg) = resolved.credential_error {
             on_event(&SearchStreamEvent::SourceError {
                 source: source.name.clone(),
                 error: err_msg.clone(),
             })?;
-            source_errors.push(json!({"source": source.name, "error": err_msg}));
+            indexed_errors.push((orig_idx, json!({"source": source.name, "error": err_msg})));
             continue;
         }
+        fetchable_orig_indices.push(orig_idx);
         fetchable.push(source);
     }
     let (queried_sources, online_results, fetch_errors, fetch_stats) =
@@ -1515,14 +1557,23 @@ fn online_search_action(
             &mut streamed_count,
             on_event,
         )?;
-    source_errors.extend(fetch_errors);
+    for (fetch_idx, err) in fetch_errors {
+        let orig_idx = fetchable_orig_indices
+            .get(fetch_idx)
+            .copied()
+            .unwrap_or(total_sources + fetch_idx);
+        indexed_errors.push((orig_idx, err));
+    }
+    indexed_errors.sort_by_key(|(idx, _)| *idx);
+    let source_errors: Vec<Value> = indexed_errors.into_iter().map(|(_, err)| err).collect();
 
-    // If every targeted online source failed, return a scoped error truthfully.
-    if source_errors.len() == total_sources {
-        let first_err = source_errors[0]["error"]
-            .as_str()
-            .unwrap_or("Online metadata source failed");
-        return Err(first_err.to_owned());
+    // If every targeted online source failed, return a scoped error truthfully
+    // stating that all metadata sources failed with every source's error.
+    if total_sources > 0 && source_errors.len() >= total_sources {
+        return Err(format_all_sources_failed_error(
+            total_sources,
+            &source_errors,
+        ));
     }
 
     let total_matched = online_results.len();

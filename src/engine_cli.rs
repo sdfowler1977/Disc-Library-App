@@ -2523,6 +2523,9 @@ pub(crate) fn validate_strict_operation_fields(
         "scene_collections" => {
             crate::scene_collections::validate_request_object(fields)?;
         }
+        "custom_capture_profiles" => {
+            crate::custom_capture_profiles::validate_request_object(fields)?;
+        }
         "bmp_sequence" => {
             let action = match fields.get("action") {
                 None => "export",
@@ -2908,6 +2911,87 @@ pub(crate) fn validate_strict_operation_fields(
             for key in fields.keys() {
                 if !allowed.contains(&key.as_str()) {
                     return Err(format!("Unknown audio_track_splitter field {key:?}"));
+                }
+            }
+        }
+        "audio_stem_separation" => {
+            let action = match fields.get("action") {
+                None => "status",
+                Some(v) => v
+                    .as_str()
+                    .ok_or("The audio stem separation action must be text")?,
+            };
+            let analysis_fields: &[&str] = &[
+                "action",
+                "input",
+                "stem_mode",
+                "fft_size",
+                "hop_size",
+                "window",
+                "kaiser_beta",
+                "mask_strength",
+                "hpss_time_width",
+                "hpss_freq_width",
+                "voice_band_low_hz",
+                "voice_band_high_hz",
+                "voice_center_weight",
+                "voice_tonality_weight",
+                "residual_share",
+                "bass_band_low_hz",
+                "bass_band_high_hz",
+                "repetition_separation",
+                "repetition_max_lag",
+                "repetition_weight",
+                "workers",
+            ];
+            let output_fields: &[&str] = &[
+                "action",
+                "input",
+                "output_dir",
+                "stems",
+                "stem_mode",
+                "output_format",
+                "output_bit_depth",
+                "output_float",
+                "bitrate_kbps",
+                "stem_template",
+                "stem_peak_normalize",
+                "stem_peak_target",
+                "write_tags",
+                "stream_block_samples",
+                "fft_size",
+                "hop_size",
+                "window",
+                "kaiser_beta",
+                "mask_strength",
+                "hpss_time_width",
+                "hpss_freq_width",
+                "voice_band_low_hz",
+                "voice_band_high_hz",
+                "voice_center_weight",
+                "voice_tonality_weight",
+                "residual_share",
+                "bass_band_low_hz",
+                "bass_band_high_hz",
+                "repetition_separation",
+                "repetition_max_lag",
+                "repetition_weight",
+                "workers",
+            ];
+            let allowed: &[&str] = match action {
+                "analyze" | "analyse" => analysis_fields,
+                "separate" | "stems" | "voice_isolate" | "isolate" | "voice" => output_fields,
+                "status" => &["action"],
+                other => {
+                    return Err(format!(
+                        "Unknown audio stem separation action {other}; the operation answers \
+analyze, separate, voice_isolate and status"
+                    ))
+                }
+            };
+            for key in fields.keys() {
+                if !allowed.contains(&key.as_str()) {
+                    return Err(format!("Unknown audio_stem_separation field {key:?}"));
                 }
             }
         }
@@ -7050,6 +7134,7 @@ pub fn operation_arguments(name: &str, args: &[String]) -> R<String> {
             | "preview_viewport"
             | "output_projector"
             | "audio_track_splitter"
+            | "audio_stem_separation"
             | "music_video_rip"
             | "audio_ducking"
             | "audio_stereo_widening"
@@ -7091,6 +7176,7 @@ pub fn operation_arguments(name: &str, args: &[String]) -> R<String> {
             | "jpeg2000"
             | "live_chapter_markers"
             | "scene_collections"
+            | "custom_capture_profiles"
             | "studio_compositor"
             | "scene_cut"
             | "combing_detection"
@@ -7459,6 +7545,43 @@ pub(crate) fn sync_encode_device_from_settings(
         "enc.device",
         crate::settings_registry::SettingValue::Text(saved_device),
     );
+}
+
+pub(crate) fn sync_target_height_from_settings(
+    settings: &mut crate::settings_registry::SettingsRegistry,
+) {
+    if !crate::queue::home().join("settings").is_file() {
+        return;
+    }
+    let saved_height = crate::queue::Config::load().height;
+    if settings.get_int("enc.target_height").ok() == Some(i64::from(saved_height)) {
+        return;
+    }
+    let _ = settings.set_user(
+        "enc.target_height",
+        crate::settings_registry::SettingValue::Int(i128::from(saved_height)),
+    );
+}
+
+/// Resolve the live target output height for video pipelines when no explicit
+/// CLI override is provided: honors an explicit queue resolution row saved in
+/// `settings`, falling back to `enc.target_height` from `studio.json` (default
+/// 1080, 0 = keep original resolution).
+pub(crate) fn resolve_live_target_height() -> R<u32> {
+    let reg = runtime_settings()?;
+    let settings_path = crate::queue::home().join("settings");
+    if settings_path.is_file() {
+        let text = std::fs::read_to_string(&settings_path)
+            .map_err(|e| format!("{}: {e}", settings_path.display()))?;
+        if let Some(raw) = text.lines().nth(1).map(str::trim).filter(|s| !s.is_empty()) {
+            if let Ok(saved) = raw.parse::<u32>() {
+                return Ok(saved);
+            }
+        }
+    }
+    let value = reg.get_int("enc.target_height").map_err(|e| e.to_string())?;
+    u32::try_from(value)
+        .map_err(|_| "enc.target_height must be a non-negative picture height".into())
 }
 
 pub(crate) fn is_daemon_endpoint_setting(key: &str) -> bool {
@@ -8077,6 +8200,9 @@ fn operation_defaults_inner(
     if name == "audio_track_splitter" {
         crate::audio_track_splitter::validate_defaults(&values)?;
     }
+    if name == "audio_stem_separation" {
+        crate::audio_stem_separation::validate_defaults(&values)?;
+    }
     if name == "music_video_rip" {
         crate::music_video_rip::validate_defaults(&values)?;
     }
@@ -8270,6 +8396,9 @@ fn operation_defaults_inner(
     if name == "scene_collections" {
         crate::scene_collections::validate_saved_defaults(&values)?;
     }
+    if name == "custom_capture_profiles" {
+        crate::custom_capture_profiles::validate_defaults(&values)?;
+    }
     if name == "scene_cut" {
         crate::scene_cut::validate_defaults(&values)?;
     }
@@ -8406,10 +8535,10 @@ fn operation_defaults_inner(
             }
         }
     }
-    if !matches!(name, "restore_presets" | "scene_collections" | "disc_mastering"
-        | "audio_track_splitter" | "output_projector" | "layout_scaling" | "vhs_calibration"
-        | "vhs_restore" | "legacy_intake" | "workload_scheduler" | "accel_kernels"
-        | "premiere_ingest")
+    if !matches!(name, "restore_presets" | "scene_collections" | "custom_capture_profiles" | "disc_mastering"
+        | "audio_track_splitter" | "audio_stem_separation" | "output_projector" | "layout_scaling"
+        | "vhs_calibration" | "vhs_restore" | "legacy_intake" | "workload_scheduler"
+        | "accel_kernels" | "premiere_ingest")
     {
         crate::operation_contract::check(name, &Value::Object(values.clone()), true)?;
     }
@@ -8435,6 +8564,9 @@ pub(crate) fn validate_dotted_operation_setting(
     }
     if let Some(field) = key.strip_prefix("audio_track_splitter.") {
         crate::audio_track_splitter::validate_default_field(field, value.to_json())?;
+    }
+    if let Some(field) = key.strip_prefix("audio_stem_separation.") {
+        crate::audio_stem_separation::validate_default_field(field, value.to_json())?;
     }
     if let Some(field) = key.strip_prefix("audio_ducking.") {
         crate::audio_ducking::validate_default_field(field, value.to_json())?;
@@ -8984,12 +9116,76 @@ pub fn operation_cancellable(
             let x = operation_input(name, input, false)?;
             crate::tga_sequence::operation_with_cancel(&x, Some(cancel))
         }
+        "playback_preview_thumbnails" => {
+            sync_memory_budget_settings()?;
+            let x = operation_input(name, input, false)?;
+            playback_preview_thumbnails_operation(&x, Some(cancel))
+        }
         _ => execute_operation(name, input, false, None),
     }
 }
 
 pub fn gui_operation(name: &str, input: &str) -> R<Value> {
     execute_operation(name, input, true, None)
+}
+
+fn host_value_to_preview_json(value: &Value) -> crate::playback_preview_thumbnails::JsonValue {
+    use crate::playback_preview_thumbnails::JsonValue;
+    match value {
+        Value::Null => JsonValue::Null,
+        Value::Bool(flag) => JsonValue::Bool(*flag),
+        Value::Number(number) => {
+            if let Some(u) = number.as_u64() {
+                JsonValue::UInt(u)
+            } else if let Some(i) = number.as_i64() {
+                JsonValue::Int(i)
+            } else if let Some(f) = number.as_f64().filter(|n| n.is_finite()) {
+                JsonValue::Float(f)
+            } else {
+                JsonValue::Null
+            }
+        }
+        Value::String(text) => JsonValue::String(text.clone()),
+        Value::Array(items) => {
+            JsonValue::Array(items.iter().map(host_value_to_preview_json).collect())
+        }
+        Value::Object(entries) => JsonValue::Object(
+            entries
+                .iter()
+                .map(|(k, v)| (k.clone(), host_value_to_preview_json(v)))
+                .collect(),
+        ),
+    }
+}
+
+fn preview_json_to_host_value(value: crate::playback_preview_thumbnails::JsonValue) -> Value {
+    use crate::playback_preview_thumbnails::JsonValue;
+    match value {
+        JsonValue::Null => Value::Null,
+        JsonValue::Bool(flag) => Value::Bool(flag),
+        JsonValue::UInt(u) => Value::from(u),
+        JsonValue::Int(i) => Value::from(i),
+        JsonValue::Float(f) => Value::from(f),
+        JsonValue::String(text) => Value::String(text),
+        JsonValue::Array(items) => {
+            Value::Array(items.into_iter().map(preview_json_to_host_value).collect())
+        }
+        JsonValue::Object(entries) => Value::Object(
+            entries
+                .into_iter()
+                .map(|(k, v)| (k, preview_json_to_host_value(v)))
+                .collect(),
+        ),
+    }
+}
+
+pub(crate) fn playback_preview_thumbnails_operation(
+    fields: &Value,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
+) -> R<Value> {
+    let request = host_value_to_preview_json(fields);
+    let response = crate::playback_preview_thumbnails::operation_value(&request, cancel)?;
+    Ok(preview_json_to_host_value(response))
 }
 
 pub(crate) fn teleprompter_operation(
@@ -9140,6 +9336,7 @@ pub(crate) fn operation_error(name: &str, request: &Value, error: String) -> Str
             _ => Ok(()),
         },
         "audio_track_splitter" => crate::audio_track_splitter::validate_policy(request),
+        "audio_stem_separation" => crate::audio_stem_separation::validate_request_value(request),
         "spectral_audio_editor" => crate::spectral_audio_editor::validate_policy(request),
         "audio_fingerprint" => crate::audio_fingerprint::validate_policy(request),
         "audio_loudness" | "audio_mastering" | "audio_route" | "speech_boost"
@@ -9448,6 +9645,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
             | "per_app_audio"
             | "output_projector"
             | "audio_track_splitter"
+            | "audio_stem_separation"
             | "music_video_rip"
             | "radio_recorder"
             | "radio_song_history"
@@ -9479,6 +9677,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
             | "jpeg2000"
             | "live_chapter_markers"
             | "scene_collections"
+            | "custom_capture_profiles"
             | "studio_compositor"
             | "scene_cut"
             | "beat_analysis"
@@ -9528,7 +9727,38 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
     if name == "layout_scaling" {
         crate::scaling_widgets::validate_explicit_layout_request(&Value::Object(explicit.clone()))?;
     }
-    crate::operation_contract::check(name, request, defaults)
+    let contract_request = if name == "audio_stem_separation" {
+        let mut normalized = request.clone();
+        if let Some(action) = normalized
+            .get("action")
+            .and_then(Value::as_str)
+            .map(|s| s.trim().to_ascii_lowercase())
+        {
+            let canonical = match action.as_str() {
+                "analyse" => "analyze",
+                "stems" => "separate",
+                "isolate" | "voice" => "voice_isolate",
+                other => other,
+            };
+            normalized["action"] = Value::String(canonical.to_owned());
+        }
+        if let Some(mode) = normalized
+            .get("stem_mode")
+            .and_then(Value::as_str)
+            .map(|s| s.trim().to_ascii_lowercase())
+        {
+            let canonical = match mode.as_str() {
+                "four" | "4" => "four_stem",
+                "five" | "5" => "five_stem",
+                other => other,
+            };
+            normalized["stem_mode"] = Value::String(canonical.to_owned());
+        }
+        std::borrow::Cow::Owned(normalized)
+    } else {
+        std::borrow::Cow::Borrowed(request)
+    };
+    crate::operation_contract::check(name, &contract_request, defaults)
         .map_err(|error| operation_error(name, request, error))?;
     if name == crate::private_data_redaction::NAME && !defaults {
         crate::private_data_redaction::validate_fields(&explicit)?;
@@ -9583,6 +9813,14 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
             .and_then(Value::as_str)
             .unwrap_or("export");
         let allowed = crate::dds_sequence::allowed_fields_for_action(action)?;
+        fields.retain(|key, _| allowed.contains(&key.as_str()));
+        Some(allowed)
+    } else if name == "custom_capture_profiles" {
+        let action = explicit
+            .get("action")
+            .and_then(Value::as_str)
+            .unwrap_or("list");
+        let allowed = crate::custom_capture_profiles::allowed_fields_for_action(action)?;
         fields.retain(|key, _| allowed.contains(&key.as_str()));
         Some(allowed)
     } else if name == "composition_outputs" {
@@ -10003,8 +10241,10 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
             name,
             "scene_collections"
                 | "delivery_presets"
+                | "custom_capture_profiles"
                 | "ab_compare"
                 | "audio_track_splitter"
+                | "audio_stem_separation"
                 | "subtitle_alignment"
                 | "music_video_rip"
                 | "conversion_profiles"
@@ -10074,12 +10314,14 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
                 | "ab_compare"
                 | "per_app_audio"
                 | "audio_track_splitter"
+                | "audio_stem_separation"
                 | "music_video_rip"
                 | "audio_ducking"
                 | "motion_tracking_masks"
                 | "loudness_normalizer"
                 | "audio_reverb"
                 | "surround_upmix"
+                | "custom_capture_profiles"
                 | "subtitle_alignment"
                 | "flanger_effect"
                 | "spectral_audio_editor"
@@ -10111,12 +10353,14 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
                     "ask",
                 ],
                 "audio_track_splitter" => crate::audio_track_splitter::SAVED_DEFAULT_FIELDS,
+                "audio_stem_separation" => crate::audio_stem_separation::SAVED_DEFAULT_FIELDS,
                 "music_video_rip" => crate::music_video_rip::SAVED_DEFAULT_FIELDS,
                 "audio_ducking" => crate::audio_ducking::SAVED_DEFAULT_FIELDS,
                 "motion_tracking_masks" => crate::motion_tracking_masks::SAVED_DEFAULT_FIELDS,
                 "loudness_normalizer" => crate::loudness_normalizer::SAVED_DEFAULT_FIELDS,
                 "audio_reverb" => crate::audio_reverb::SAVED_DEFAULT_FIELDS,
                 "surround_upmix" => crate::surround_upmix::SAVED_DEFAULT_FIELDS,
+                "custom_capture_profiles" => crate::custom_capture_profiles::SAVED_DEFAULT_FIELDS,
                 "subtitle_alignment" => crate::subtitle_alignment::SAVED_DEFAULT_FIELDS,
                 "flanger_effect" => crate::flanger_effect::SAVED_DEFAULT_FIELDS,
                 "spectral_audio_editor" => crate::spectral_audio_editor::SAVED_DEFAULT_FIELDS,
@@ -10135,6 +10379,9 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
             if name == "audio_track_splitter" {
                 crate::audio_track_splitter::validate_defaults(&saved_map)?;
             }
+            if name == "audio_stem_separation" {
+                crate::audio_stem_separation::validate_defaults(&saved_map)?;
+            }
             if name == "music_video_rip" {
                 crate::music_video_rip::validate_defaults(&saved_map)?;
             } else if name == "audio_ducking" {
@@ -10151,6 +10398,9 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
             }
             if name == "surround_upmix" {
                 crate::surround_upmix::validate_defaults(&saved_map)?;
+            }
+            if name == "custom_capture_profiles" {
+                crate::custom_capture_profiles::validate_defaults(&saved_map)?;
             }
             if name == "subtitle_alignment" {
                 crate::subtitle_alignment::validate_defaults(&saved_map)?;
@@ -10340,6 +10590,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
         "tiff_sequence_export" => Some("tiff_sequence."),
         "cineon_sequence_export" => Some("cineon_sequence_export."),
         "contact_sheet" => Some("contact_sheet."),
+        "playback_preview_thumbnails" => Some("playback_preview_thumbnails."),
         "hdr_metadata" => Some("hdr_metadata."),
         "webp_sequence" => Some("webp_sequence."),
         "jpeg_sequence" => Some("jpeg_sequence."),
@@ -10355,6 +10606,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
         "pcx_sequence" => Some("pcx_sequence."),
         "jpeg_xl_sequence_export" => Some("jpeg_xl_sequence_export."),
         "audio_track_splitter" => Some("audio_track_splitter."),
+        "audio_stem_separation" => Some("audio_stem_separation."),
         "music_video_rip" => Some("music_video_rip."),
         "audio_ducking" => Some("audio_ducking."),
         "intro_credits_markers" => Some("intro_credits_markers."),
@@ -11395,6 +11647,7 @@ fn run_operation_inner(
         "tiff_sequence_export" => crate::tiff_sequence::operation(&x),
         "cineon_sequence_export" => crate::film_log_sequence::operation(&x),
         "contact_sheet" => crate::contact_sheet::operation(&x),
+        "playback_preview_thumbnails" => playback_preview_thumbnails_operation(&x, None),
         "watch_state" if x["action"] == "library" => {
             let catalog = library_catalog::Catalog::open(&library_catalog_config().catalog_dir)?;
             crate::watch_state::operation_with_catalog(
@@ -11453,6 +11706,7 @@ fn run_operation_inner(
         "frame_interpolation" => sound::operation(name, &x),
         "ab_compare" => comparison::operation(&x),
         "scene_collections" => scene_collections_operation(&x),
+        "custom_capture_profiles" => crate::custom_capture_profiles::operation(&x),
         "scene_cut" => crate::scene_cut::operation(&x),
         "combing_detection" => crate::combing_video::operation(&x, &Default::default(), None),
         "silence_splitting" => crate::silence_splitting::operation(&x, None),
@@ -11485,6 +11739,10 @@ fn run_operation_inner(
         "audio_track_splitter" => {
             sync_memory_budget_settings()?;
             crate::audio_track_splitter::operation(&x)
+        }
+        "audio_stem_separation" => {
+            sync_memory_budget_settings()?;
+            crate::audio_stem_separation::operation(&x)
         }
         "music_video_rip" => {
             sync_memory_budget_settings()?;
@@ -14549,6 +14807,17 @@ pub(crate) fn save_runtime_settings_and_encode_device(
     settings: &crate::settings_registry::SettingsRegistry,
     encode_device: Option<&str>,
 ) -> R<()> {
+    save_runtime_settings_with_sync(settings, encode_device, None)
+}
+
+/// Persist a validated `SettingsRegistry` snapshot to `studio.json` and
+/// synchronize `enc.device` (row 13) and/or `enc.target_height` (row 2) of
+/// `settings` under the same `studio.lock` critical section.
+pub(crate) fn save_runtime_settings_with_sync(
+    settings: &crate::settings_registry::SettingsRegistry,
+    encode_device: Option<&str>,
+    target_height: Option<u32>,
+) -> R<()> {
     let findings = settings.audit();
     if let Some(first) = findings.first() {
         return Err(format!(
@@ -14568,6 +14837,9 @@ pub(crate) fn save_runtime_settings_and_encode_device(
     save_settings_store(settings, &dir)?;
     if let Some(device) = encode_device {
         crate::overrides::save_encode_device(device)?;
+    }
+    if let Some(height) = target_height {
+        crate::overrides::save_target_height(height)?;
     }
     Ok(())
 }
@@ -14654,6 +14926,7 @@ pub fn settings_command(args: &[String]) -> R<String> {
         Some("--settings-describe") => {
             picture_settings(&mut settings, None)?;
             sync_encode_device_from_settings(&mut settings);
+            sync_target_height_from_settings(&mut settings);
             sync_daemon_endpoints_from_settings(&mut settings);
         }
         Some("--settings-get") => {
@@ -14662,6 +14935,8 @@ pub fn settings_command(args: &[String]) -> R<String> {
                     picture_settings(&mut settings, Some(key))?;
                 } else if key == "enc.device" {
                     sync_encode_device_from_settings(&mut settings);
+                } else if key == "enc.target_height" {
+                    sync_target_height_from_settings(&mut settings);
                 } else if is_daemon_endpoint_setting(key) {
                     sync_daemon_endpoints_from_settings(&mut settings);
                 }
@@ -14876,6 +15151,11 @@ pub fn settings_command(args: &[String]) -> R<String> {
             if final_row.key == "enc.device" {
                 if let Some(device) = final_row.value.as_text() {
                     crate::overrides::save_encode_device(device)?;
+                }
+            }
+            if final_row.key == "enc.target_height" {
+                if let Some(height) = final_row.value.as_int().and_then(|v| u32::try_from(v).ok()) {
+                    crate::overrides::save_target_height(height)?;
                 }
             }
             if is_daemon_endpoint_setting(final_row.key) {

@@ -1039,7 +1039,9 @@ pub fn save_encode_device(device: &str) -> Result<(), String> {
         .map_err(|e| e.to_string())?;
     let current = match fs::read_to_string(&path) {
         Ok(text) => text,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => default_base_rows().join("\n"),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            default_base_rows_for_dir(path.parent()).join("\n")
+        }
         Err(error) => return Err(error.to_string()),
     };
     let mut lines: Vec<String> = current.lines().map(str::to_owned).collect();
@@ -1067,13 +1069,57 @@ pub fn save_encode_device(device: &str) -> Result<(), String> {
     write_atomic_settings(&path, body.as_bytes())
 }
 
+/// Persist the target output height into base row 2 (index 1) of the unified
+/// settings file without modifying any other base, `adv.*`, or `cap.*` row.
+pub fn save_target_height(height: u32) -> Result<(), String> {
+    if height != 0 && (!(16..=4320).contains(&height) || height % 2 != 0) {
+        return Err("enc.target_height must be 0 or an even height between 16 and 4320".into());
+    }
+    let _io_guard = SETTINGS_IO.lock().unwrap_or_else(|e| e.into_inner());
+    let path = unified_data_dir().join("settings");
+    fs::create_dir_all(path.parent().ok_or("Missing settings directory")?)
+        .map_err(|e| e.to_string())?;
+    let current = match fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            default_base_rows_for_dir(path.parent()).join("\n")
+        }
+        Err(error) => return Err(error.to_string()),
+    };
+    let mut lines: Vec<String> = current.lines().map(str::to_owned).collect();
+    let base_count = lines
+        .iter()
+        .position(|line| {
+            line.split_once('=').is_some_and(|(key, _)| {
+                !key.is_empty()
+                    && key
+                        .chars()
+                        .all(|ch| ch.is_ascii_alphanumeric() || ch == '_' || ch == '.')
+            })
+        })
+        .unwrap_or(lines.len())
+        .min(16);
+    if base_count < 16 {
+        let defaults = default_base_rows();
+        lines.splice(
+            base_count..base_count,
+            defaults[base_count..].iter().map(|row| (*row).to_owned()),
+        );
+    }
+    lines[1] = height.to_string();
+    let body = format!("{}\n", lines.join("\n"));
+    write_atomic_settings(&path, body.as_bytes())
+}
+
 fn save_setting_lines(changes: &[(&str, String)]) -> Result<(), String> {
     let _io_guard = SETTINGS_IO.lock().unwrap_or_else(|e| e.into_inner());
     let path = unified_data_dir().join("settings");
     fs::create_dir_all(path.parent().ok_or("Missing settings directory")?).map_err(|e| e.to_string())?;
     let current = match fs::read_to_string(&path) {
         Ok(text) => text,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => default_base_rows().join("\n"),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            default_base_rows_for_dir(path.parent()).join("\n")
+        }
         Err(error) => return Err(error.to_string()),
     };
     let mut lines: Vec<String> = current.lines().filter(|line| !changes.iter().any(|(key, _)| line.starts_with(&format!("{key}=")))).map(str::to_owned).collect();
@@ -1128,6 +1174,30 @@ pub fn load_capture_rows() -> Vec<(String, String)> {
 /// row falls back to these values on load, so materialising them when the cap.*
 /// rows fold into a data folder that never saved a settings file keeps the
 /// positional base layout intact without rewriting any saved choice.
+fn default_base_rows_for_dir(dir: Option<&Path>) -> [String; 16] {
+    let mut rows = default_base_rows().map(str::to_owned);
+    if let Some(dir) = dir {
+        if let Ok(raw) = fs::read_to_string(dir.join("studio.json")) {
+            if let Ok(doc) = serde_json::from_str::<serde_json::Value>(&raw) {
+                for section in ["overrides", "profile"] {
+                    if let Some(h) = doc
+                        .get(section)
+                        .and_then(|s| s.get("enc.target_height"))
+                        .and_then(serde_json::Value::as_u64)
+                        .and_then(|v| u32::try_from(v).ok())
+                    {
+                        if h == 0 || ((16..=4320).contains(&h) && h % 2 == 0) {
+                            rows[1] = h.to_string();
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    rows
+}
+
 fn default_base_rows() -> [&'static str; 16] {
     [
         "",
