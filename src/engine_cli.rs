@@ -11085,10 +11085,13 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
             ("timeout_ms", "library.credits.timeout_ms"),
             ("conflict_policy", "library.credits.conflict_policy"),
             ("workers", "library.credits.workers"),
+            ("source_workers", "library.credits.source_workers"),
             ("include_nfo", "library.credits.include_nfo"),
             ("write_nfo", "library.credits.write_nfo"),
         ] {
-            if explicit.contains_key(field) {
+            if explicit.contains_key(field)
+                || (field == "source_workers" && explicit.contains_key("workers"))
+            {
                 continue;
             }
             if let Ok((saved, origin)) = settings.get_with_origin(key) {
