@@ -463,7 +463,8 @@ fn video_name(codec: &[u8]) -> String {
     match codec {
         b"avc1" | b"avc3" => "h264".into(),
         b"hvc1" | b"hev1" => "hevc".into(),
-        b"vp09" | b"vp08" => "vp9".into(),
+        b"vp08" => "vp8".into(),
+        b"vp09" => "vp9".into(),
         b"mp4v" => "mpeg4".into(),
         b"mjpg" | b"jpeg" => "mjpeg".into(),
         b"av01" => "av1".into(),

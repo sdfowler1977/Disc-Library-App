@@ -13691,6 +13691,13 @@ fn decode_color_scopes_video(
                 selected_frame,
                 |i| crate::media_pipeline::mp4::read_sample(&mut file, video, i),
             )?,
+            "vp08" => {
+                let sample =
+                    crate::media_pipeline::mp4::read_sample(&mut file, video, target_decode_idx)?;
+                let (fw, fh, y, u, v) =
+                    crate::media_pipeline::vp8::decode_vp8_keyframe(&sample)?;
+                scope_signal(fw, fh, &y, &u, &v, 8, (None, None, None, None), tags)?
+            }
             "jpeg" | "mjpg" | "png " => {
                 let sample =
                     crate::media_pipeline::mp4::read_sample(&mut file, video, target_decode_idx)?;
@@ -13737,6 +13744,10 @@ fn decode_color_scopes_video(
             scope_hevc(&track.config, tags, total_frames, selected_frame, |i| {
                 Ok(track.packets[i].clone())
             })?
+        } else if track.codec == "V_VP8" {
+            let sample = &track.packets[track.display_to_decode[selected_frame]];
+            let (fw, fh, y, u, v) = crate::media_pipeline::vp8::decode_vp8_keyframe(sample)?;
+            scope_signal(fw, fh, &y, &u, &v, 8, (None, None, None, None), tags)?
         } else {
             scope_avc(
                 &track.config,

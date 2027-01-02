@@ -3020,7 +3020,8 @@ fn encode_matroska_from(
         .ok_or("Matroska source has no video track")?;
     let is_h264 = video.codec_id.starts_with("V_MPEG4/ISO/AVC");
     let is_mpeg2 = video.codec_id.starts_with("V_MPEG2");
-    if !is_h264 && !is_mpeg2 {
+    let is_vp8 = video.codec_id == "V_VP8";
+    if !is_h264 && !is_mpeg2 && !is_vp8 {
         return Err(format!(
             "Matroska video codec {} cannot be re-encoded in process; use lossless MKV preservation",
             video.codec_id
@@ -3162,6 +3163,28 @@ fn encode_matroska_from(
                     &frame.v,
                     frame.width,
                     frame.height,
+                    scaled_width as usize,
+                    scaled_height as usize,
+                    pad,
+                    &topology,
+                    &cleanup,
+                    resampler,
+                    &mut state,
+                )?;
+                let keyframe = pictures_written % 48 == 0;
+                let pts_us = pictures_written * 1_000_000 / u64::from(fps.max(1));
+                let (encoded, _) =
+                    encoder.encode_yuv420p(&topology, &y, &u, &v, pts_us, keyframe);
+                writer.write_video_sample(&encoded.avcc_sample, encoded.keyframe)?;
+                pictures_written += 1;
+            } else if is_vp8 {
+                let (fw, fh, fy, fu, fv) = vp8::decode_vp8_keyframe(&blk.data)?;
+                let (y, u, v) = prepare(
+                    &fy,
+                    &fu,
+                    &fv,
+                    fw,
+                    fh,
                     scaled_width as usize,
                     scaled_height as usize,
                     pad,

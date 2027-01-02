@@ -1417,12 +1417,19 @@ fn cut_mp4_reencoded_to_mkv_attempt(
     })
 }
 
+enum MkvPictureDecoder {
+    H264 {
+        decoder: BaselineH264Decoder,
+        nal_len_size: usize,
+    },
+    Vp8,
+}
+
 /// Decoder state is kept per track. Both container writers share the same
 /// frame clock and decode preroll, even when audio or subtitle tracks differ.
 pub(super) struct PictureEncoder {
-    decoder: BaselineH264Decoder,
+    decoder: MkvPictureDecoder,
     encoder: ScheduledH264Encoder,
-    nal_len_size: usize,
     _lease: super::BudgetLease,
 }
 
@@ -1434,18 +1441,27 @@ impl PictureEncoder {
         topology: ComputeTopology,
         forced_cpu_fallback_reason: Option<String>,
     ) -> R<Self> {
-        if video.codec_id != "V_MPEG4/ISO/AVC" || video.codec_private.is_empty() {
+        let is_vp8 = video.codec_id == "V_VP8";
+        if !is_vp8 && (video.codec_id != "V_MPEG4/ISO/AVC" || video.codec_private.is_empty()) {
             return Err(format!("Cannot re-encode Matroska video codec {:?}", video.codec_id));
         }
         let frames = u64::from(video.width.max(16)) * u64::from(video.height.max(16));
         let lease = super::acquire_budget(policy, "reencode_mkv", frames.saturating_mul(6))?;
-        let mut avcc = video.codec_private.clone();
-        let nal_len_size = if avcc.len() >= 5 && avcc[0] == 1 {
-            let n = usize::from((avcc[4] & 3) + 1);
-            avcc[4] |= 3;
-            n
+        let decoder = if is_vp8 {
+            MkvPictureDecoder::Vp8
         } else {
-            4
+            let mut avcc = video.codec_private.clone();
+            let nal_len_size = if avcc.len() >= 5 && avcc[0] == 1 {
+                let n = usize::from((avcc[4] & 3) + 1);
+                avcc[4] |= 3;
+                n
+            } else {
+                4
+            };
+            MkvPictureDecoder::H264 {
+                decoder: BaselineH264Decoder::from_avcc(&avcc)?,
+                nal_len_size,
+            }
         };
         let fps = if video.default_duration_ns > 0 {
             ((1_000_000_000 + video.default_duration_ns / 2) / video.default_duration_ns).max(1) as u32
@@ -1453,7 +1469,7 @@ impl PictureEncoder {
             24
         };
         Ok(Self {
-            decoder: BaselineH264Decoder::from_avcc(&avcc)?,
+            decoder,
             encoder: ScheduledH264Encoder::new(
                 video.width as usize,
                 video.height as usize,
@@ -1462,7 +1478,6 @@ impl PictureEncoder {
                 topology,
                 forced_cpu_fallback_reason,
             ),
-            nal_len_size,
             _lease: lease,
         })
     }
@@ -1486,16 +1501,30 @@ impl PictureEncoder {
         if pts >= end {
             return Ok(Vec::new());
         }
-        let sample = mkv::normalize_video_nal_lengths(raw, self.nal_len_size);
-        let picture = self
-            .decoder
-            .decode_avcc_sample(&sample)
-            .map_err(EncodeStepError::Fatal)?;
-        if pts < start {
-            return Ok(Vec::new());
+        match &mut self.decoder {
+            MkvPictureDecoder::H264 {
+                decoder,
+                nal_len_size,
+            } => {
+                let sample = mkv::normalize_video_nal_lengths(raw, *nal_len_size);
+                let picture = decoder
+                    .decode_avcc_sample(&sample)
+                    .map_err(EncodeStepError::Fatal)?;
+                if pts < start {
+                    return Ok(Vec::new());
+                }
+                self.encoder
+                    .encode_yuv420p(&picture.y, &picture.u, &picture.v, pts - start, first)
+            }
+            MkvPictureDecoder::Vp8 => {
+                if pts < start {
+                    return Ok(Vec::new());
+                }
+                let (_w, _h, y, u, v) = crate::media_pipeline::vp8::decode_vp8_keyframe(raw)
+                    .map_err(EncodeStepError::Fatal)?;
+                self.encoder.encode_yuv420p(&y, &u, &v, pts - start, first)
+            }
         }
-        self.encoder
-            .encode_yuv420p(&picture.y, &picture.u, &picture.v, pts - start, first)
     }
 
     pub(super) fn flush(&mut self) -> Result<Vec<EncodedH264Unit>, EncodeStepError> {

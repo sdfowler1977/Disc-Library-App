@@ -1580,7 +1580,10 @@ pub(crate) fn matroska_video_packets(path: &Path) -> Result<MatroskaVideoPackets
     let mut budget = ParseBudget::system();
     let header = scan_matroska_header_and_clusters(&mut file, &mut budget)?;
     let track = header.tracks.iter().find(|track| track.kind == 1).ok_or("Matroska has no video track")?;
-    if !matches!(track.codec.as_str(), "V_MPEG4/ISO/AVC" | "V_MPEGH/ISO/HEVC") {
+    if !matches!(
+        track.codec.as_str(),
+        "V_MPEG4/ISO/AVC" | "V_MPEGH/ISO/HEVC" | "V_VP8"
+    ) {
         return Err(format!("Unsupported Matroska video codec {}", track.codec));
     }
     let timeline = matroska_timeline(&mut file, &header, track, &mut budget, |_| Ok(()))?;
@@ -1800,6 +1803,32 @@ pub(crate) fn mkv_avc_colour(
             _ => None,
         })
         .unwrap_or(false);
+    (matrix, full_range)
+}
+
+pub(crate) fn mkv_vp8_colour(colour: MatroskaColour, width: usize, height: usize) -> (u16, bool) {
+    let primaries = colour
+        .primaries
+        .and_then(|code| u16::try_from(code).ok())
+        .filter(|&code| code != 2);
+    let matrix = colour
+        .matrix
+        .and_then(|matrix| u16::try_from(matrix).ok())
+        .filter(|&matrix| matrix != 2)
+        .unwrap_or_else(|| {
+            if primaries == Some(9) {
+                9
+            } else if width >= 1280 || height >= 720 {
+                1
+            } else {
+                6
+            }
+        });
+    let full_range = match colour.range {
+        Some(1) => false,
+        Some(2) => true,
+        _ => false,
+    };
     (matrix, full_range)
 }
 fn read_matroska(path: &Path) -> Result<Clip, String> {
@@ -2555,6 +2584,20 @@ fn read_matroska_inner(
                 shape = Some((width, height));
                 frames = decoded;
             }
+            "V_VP8" => {
+                for &(off, len, _) in &timeline.frames {
+                    let packet = MediaSpan { start: off, end: off + len as u64 }.read(&mut file, &budget)?;
+                    let (fw, fh, y, u, v) = crate::media_pipeline::vp8::decode_vp8_keyframe(&packet)?;
+                    let dims = (fw, fh);
+                    if shape.replace(dims).is_some_and(|prev| prev != dims) {
+                        return Err("Matroska picture dimensions change".into());
+                    }
+                    let (matrix, full_range) = mkv_vp8_colour(video.colour, fw, fh);
+                    frames.push(crate::media_pipeline::color::yuv420p_matrix_to_rgb24(
+                        &y, &u, &v, fw, fh, matrix, full_range,
+                    )?);
+                }
+            }
             "V_MS/VFW/FOURCC" => {
                 let header = &video.private;
                 let depth = u16le(header, 14)?;
@@ -3269,6 +3312,39 @@ pub(crate) fn read_matroska_precision(path: &Path) -> Result<crate::footage::Pre
                 out,
             )
         }
+        "V_VP8" => {
+            let mut out = Vec::with_capacity(timeline.frames.len());
+            let mut dims = None;
+            for &(start, len, _) in &timeline.frames {
+                let packet = MediaSpan { start, end: start + len as u64 }.read(&mut file, &budget)?;
+                let (fw, fh, y, u, v) = crate::media_pipeline::vp8::decode_vp8_keyframe(&packet)?;
+                if dims.is_some_and(|prev| prev != (fw, fh)) {
+                    return Err("Matroska picture dimensions change".into());
+                }
+                dims = Some((fw, fh));
+                out.push(crate::footage::PrecisionFrame::Yuv(
+                    disc_library::time_remap::YuvPicture::from_yuv420p8(
+                        fw,
+                        fh,
+                        fallback_color,
+                        &y,
+                        &u,
+                        &v,
+                    )
+                    .map_err(|e| e.to_string())?,
+                ));
+            }
+            let (w, h) = dims.ok_or("Matroska VP8 contains no pictures")?;
+            (
+                w,
+                h,
+                8u8,
+                disc_library::time_remap::ChromaSubsampling::Yuv420,
+                false,
+                fallback_color,
+                out,
+            )
+        }
         "V_UNCOMPRESSED" => {
             use disc_library::time_remap::ChromaSubsampling;
             use crate::footage::PrecisionFrame;
@@ -3414,7 +3490,7 @@ pub(crate) fn probe_matroska_precision_index(path: &Path) -> Result<MkvPrecision
                 video.color.is_some() || sps_col.is_some(),
             )
         }
-        "V_MPEG4/ISO/AVC" => (
+        "V_MPEG4/ISO/AVC" | "V_VP8" => (
             8u8,
             disc_library::time_remap::ChromaSubsampling::Yuv420,
             false,

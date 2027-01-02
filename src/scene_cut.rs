@@ -895,6 +895,7 @@ fn is_supported_mp4_video_codec(codec: &str) -> bool {
             | "jpeg"
             | "mjpa"
             | "mjpg"
+            | "vp08"
             | "png "
     )
 }
@@ -922,6 +923,7 @@ fn is_intra_only_mp4_codec(codec: &str) -> bool {
             | "jpeg"
             | "mjpa"
             | "mjpg"
+            | "vp08"
             | "png "
     )
 }
@@ -1409,6 +1411,20 @@ fn plan_matroska_units(
     if limit == 0 {
         return Vec::new();
     }
+    if packets.codec == "V_VP8" {
+        let monotonic = packets.display_to_decode.iter().copied().eq(0..packets.packets.len());
+        if monotonic && limit >= 2 {
+            let mut units = Vec::new();
+            let mut start = 0usize;
+            while start < limit {
+                let end = (start + INTRA_CHUNK_FRAMES).min(limit);
+                units.push(start..end);
+                start = end;
+            }
+            return units;
+        }
+        return vec![0..limit];
+    }
     let is_h264 = packets.codec == "V_MPEG4/ISO/AVC";
     let is_hevc = packets.codec == "V_MPEGH/ISO/HEVC";
     if (!is_h264 && !is_hevc) || packets.config.is_empty() || limit < 2 {
@@ -1596,6 +1612,10 @@ fn decode_intra_mp4_sample_luma(
                 .map(|&v| ((v >> 2).min(255)) as u8)
                 .collect();
             Ok((luma, decoded.width, decoded.height))
+        }
+        "vp08" => {
+            let (fw, fh, y, _u, _v) = crate::media_pipeline::vp8::decode_vp8_keyframe(sample)?;
+            Ok((y, fw, fh))
         }
         "jpeg" | "mjpa" | "mjpg" | "png " => {
             crate::color_scopes::decode_still_luma8(path, sample)
@@ -1809,6 +1829,39 @@ fn decode_matroska_range(
             }
             for ready in window.drain() {
                 emit(ready)?;
+            }
+            Ok(())
+        }
+        "V_VP8" => {
+            let mut display_of = vec![0usize; packets.packets.len()];
+            for (ordinal, decode_index) in packets.display_to_decode.iter().enumerate() {
+                display_of[*decode_index] = ordinal;
+            }
+            let mut window = ReorderWindow::new();
+            let mut emitted = 0u64;
+            for index in range {
+                if max_frames_cap.is_some_and(|cap| emitted >= cap) {
+                    break;
+                }
+                let (width, height, y, _u, _v) =
+                    crate::media_pipeline::vp8::decode_vp8_keyframe(&packets.packets[index])?;
+                check_dimensions(width, height, timing)?;
+                let picture = picture_of_luma(y, width, height, bins);
+                let key = i64::try_from(display_of[index]).unwrap_or(i64::MAX);
+                for ready in window.push(key, index as u64, picture) {
+                    if max_frames_cap.is_some_and(|cap| emitted >= cap) {
+                        break;
+                    }
+                    emit(ready)?;
+                    emitted += 1;
+                }
+            }
+            for ready in window.drain() {
+                if max_frames_cap.is_some_and(|cap| emitted >= cap) {
+                    break;
+                }
+                emit(ready)?;
+                emitted += 1;
             }
             Ok(())
         }
@@ -4063,6 +4116,16 @@ fn decode_intra_mp4_sample_yuv420(
             let pic = crate::footage::unpack_b64a(sample, width, height)?;
             rgb24_frame_to_yuv420p(&pic.to_rgb24(), width, height)
         }
+        "vp08" => {
+            let (fw, fh, y, u, v) = crate::media_pipeline::vp8::decode_vp8_keyframe(sample)?;
+            Ok(Yuv420Picture {
+                y,
+                u,
+                v,
+                width: fw,
+                height: fh,
+            })
+        }
         "jpeg" | "mjpa" | "mjpg" | "png " => {
             let (frame, _) = crate::color_scopes::decode_still_picture(path, sample, false)?;
             let (r, g, b) = frame.to_eight_bit();
@@ -4532,6 +4595,49 @@ fn reencode_matroska_plans_streaming(
                         height: frame.height,
                     };
                     let done = sink.push_frame(emitted, &pic, &mut write_audio)?;
+                    emitted += 1;
+                    if done {
+                        break;
+                    }
+                }
+            }
+        }
+        "V_VP8" => {
+            if packets.packets.is_empty() {
+                return Err("The Matroska video track has no samples".to_owned());
+            }
+            let mut display_of = vec![0usize; packets.packets.len()];
+            for (ordinal, &decode_index) in packets.display_to_decode.iter().enumerate() {
+                if decode_index < display_of.len() {
+                    display_of[decode_index] = ordinal;
+                }
+            }
+            let mut window = YuvReorderWindow::new();
+            for index in 0..packets.packets.len() {
+                if sink.is_done() {
+                    break;
+                }
+                let (width, height, y, u, v) =
+                    crate::media_pipeline::vp8::decode_vp8_keyframe(&packets.packets[index])?;
+                let pic = Yuv420Picture {
+                    y,
+                    u,
+                    v,
+                    width,
+                    height,
+                };
+                let key = i64::try_from(display_of[index]).unwrap_or(i64::MAX);
+                for ready in window.push(key, index as u64, pic) {
+                    let done = sink.push_frame(emitted, &ready, &mut write_audio)?;
+                    emitted += 1;
+                    if done {
+                        break;
+                    }
+                }
+            }
+            if !sink.is_done() {
+                for ready in window.drain() {
+                    let done = sink.push_frame(emitted, &ready, &mut write_audio)?;
                     emitted += 1;
                     if done {
                         break;
