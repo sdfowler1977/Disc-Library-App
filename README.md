@@ -101,10 +101,6 @@ disc-library --delivery-presets '{"action":"list"}'
 disc-library --delivery-presets '{"action":"plan","preset":"vod-upload-1080p","duration_seconds":60}'
 disc-library --delivery-presets '{"action":"export","output":"presets.json"}'
 
-# Measure and write ReplayGain tags without re-encoding the audio
-disc-library --replay-gain-tagging '{"action":"analyze","source":"track.wav"}'
-disc-library --replay-gain-tagging '{"action":"write","sources":["01.wav","02.wav"],"output_directory":"album","album_title":"Silver Lining","album_artist":"The Quiet Hours"}'
-
 # Manage, validate, apply, and record with custom capture profiles
 disc-library --custom-capture-profiles list
 disc-library --custom-capture-profiles create '{"name":"Studio-1080p60","container":"mp4","video_codec":"h264","rate_control":"vbr","bitrate_kbps":12000,"max_bitrate_kbps":16000,"width":1920,"height":1080,"scaling_mode":"fit","scaling_filter":"lanczos","fps_num":60000,"fps_den":1001,"frame_timing":"cfr","audio_codec":"aac","audio_channels":"stereo","audio_sample_rate_hz":48000,"audio_bitrate_kbps":256}'
@@ -117,6 +113,10 @@ disc-library --playback-preview-thumbnails '{"action":"regenerate","source":"mov
 disc-library --playback-preview-thumbnails '{"action":"lookup","source":"movie.mov","position_ms":12500}'
 disc-library --playback-preview-thumbnails '{"action":"export","source":"movie.mov","sheet_rows":4,"sheet_columns":5}'
 disc-library --playback-preview-thumbnails '{"action":"cancel","source":"movie.mov"}'
+
+# Measure and write ReplayGain tags without re-encoding the audio
+disc-library --replay-gain-tagging '{"action":"analyze","source":"track.wav"}'
+disc-library --replay-gain-tagging '{"action":"write","sources":["01.wav","02.wav"],"output_directory":"album","album_title":"Silver Lining","album_artist":"The Quiet Hours"}'
 
 # Query multiple metadata sources concurrently for actor/director credits
 disc-library --actor-director-tag-search '{"action":"online_search","director":"Denis Villeneuve","metadata_sources":["catalog_a","catalog_b"],"source_workers":4}'
@@ -169,6 +169,12 @@ The ADPCM family (codes 23–26 and `0x37323632`) is mono and expands in pure Ru
 
 Request fields: `source` (required), `output` (required), `track` (default `0`; single-track only), `format` (default `auto`), `bitrate_kbps` (default `0`), `workers` (default `0` for automatic multicore chunked decoding; ADPCM decodes sequentially on one core), `resource_mode` (`auto`, `standard`, `performance`, or `yolo`), and `overwrite` (default `false`). The import report records `decode_workers_used` for the measured AU decode stage (`1` for sequential ADPCM regardless of payload size) and `workers_used` for peak worker participation across the full import job (decode plus output encoding). Standing preferences can be set via `au_import.*` settings (e.g., `--settings-set au_import.workers=4`); explicit request fields override saved defaults. Malformed, truncated, misaligned, or unsupported inputs return scoped errors, self-replacement (`output` equal to `source`) is refused, and symlinked output ancestors are rejected before decoding starts.
 
+### Core Audio Format (CAF) Audio Import
+
+Open **Operations → CAF audio import**, select a `.caf` file and choose an output path, or run `--caf-audio-import` on the command line (and `caf_audio_import` over JSON-RPC/MCP). The pure-Rust CAF reader detects files by the `caff` header, parses `'desc'`, `'data'`, `'pakt'`, `'chan'`, `'kuki'`, and `'info'` chunks (supporting both indexed `CAFStringID` offset tables and sequential NUL-terminated key/value strings), decodes linear PCM (`lpcm`, `twos`, `sowt` — 8/12/16/18/20/24/32-bit signed integers and 32/64-bit floats, big- and little-endian, packed and high-aligned unpacked) across the multicore CPU pool, and decodes G.711 mu-law/A-law, ALAC, MPEG Layer II/III, and AAC-LC sequentially.
+
+Request fields: `source` (required), `output` (required), `format` (default `auto`), `bitrate_kbps` (default `0`), `gain_db` (default `0`), `workers` (default `0` for automatic budget-driven multicore selection), `resource_mode` (`auto`, `standard`, `performance`, or `yolo`), and `overwrite` (default `false`). Parsed `'info'` metadata is returned in the import response, exposed to library indexing and `--media-metadata`, and carries `title` to the output track. Malformed or truncated chunks return scoped errors without writing partial outputs.
+
 ### Delivery Presets
 
 Choose **Operations → Delivery presets** or run `--delivery-presets` on the command line (and `delivery_presets` over JSON-RPC/MCP) to browse, customize, and validate delivery target presets without altering existing playback delivery profiles (`delivery_profiles`).
@@ -217,11 +223,13 @@ When `include_nfo` is enabled in `library_search` or `actor_director_tag_search`
 
 ### ReplayGain Tagging
 
-Open **Operations → ReplayGain**, or run `--replay-gain-tagging` on the command line (and `replay_gain_tagging` over JSON-RPC/MCP), to measure and write ReplayGain tags without re-encoding the audio. Actions are `analyze`, `write`, `read`, `remove`, and `playback`. The measurement applies ITU-R BS.1770 K-weighting and speaker weights over gated 400 ms blocks, and writes `REPLAYGAIN_TRACK_GAIN`, `REPLAYGAIN_TRACK_PEAK`, `REPLAYGAIN_ALBUM_GAIN`, and `REPLAYGAIN_ALBUM_PEAK` losslessly into the container's own metadata (Vorbis comments for FLAC and Ogg, ID3 for MPEG audio, WAVE, and AIFF, and items for MP4 and M4A).
+Open **Operations → ReplayGain tagging** or run `--replay-gain-tagging` on the command line (and `replay_gain_tagging` over JSON-RPC/MCP) to measure and write ReplayGain tags without re-encoding the audio. Actions are `analyze`, `write`, `read`, `remove`, and `playback`. The measurement applies ITU-R BS.1770 K-weighting and speaker weights over gated 400 ms blocks, and writes `REPLAYGAIN_TRACK_GAIN`, `REPLAYGAIN_TRACK_PEAK`, `REPLAYGAIN_ALBUM_GAIN`, and `REPLAYGAIN_ALBUM_PEAK` losslessly into the container's own metadata (Vorbis comments for FLAC and Ogg, ID3 or APEv2 for MPEG audio, WAVE, and AIFF, freeform items for MP4 and M4A).
 
-Request fields: `action`, `source` or `sources`, `output`, `output_directory`, `in_place`, `overwrite`, `target_lufs` (default −18 LUFS), `peak_mode` (`sample` or `true_peak`), `playback_mode` (`track`, `album`, or `off`), `preamp_db`, `prevent_clipping`, `hardware`, `album_title`, `album_artist`, `workers` (default `0` for automatic multicore sizing), and `resource_mode`. Saved defaults live under `replay_gain_tagging.*` settings; explicit request values take precedence.
+Request fields: `action`, `source` or `sources`, `output`, `output_directory`, `in_place`, `overwrite`, `target_lufs` (default −18 LUFS), `peak_mode` (`sample` or `true_peak`), `undocumented_channels` (`equal` or `require_layout`), `playback_mode` (`track`, `album`, or `off`), `preamp_db`, `prevent_clipping`, `hardware`, `album_title`, `album_artist`, `workers` (default `0` for automatic multicore sizing), and `resource_mode`. Saved defaults live under `replay_gain_tagging.*` settings; explicit request values take precedence.
 
 **Album identity.** `album_title` and `album_artist` name the album whose tags are written. The `write` action stores them in the container's own album fields beside the gain tags — `ALBUM` and `ALBUMARTIST` comments for FLAC and Ogg, `TALB` and `TPE2` text frames for MPEG audio, WAVE, and AIFF, and the `©alb` and `aART` items for MP4 and M4A — so the tagged files carry the album they were measured as. A field the request leaves unset keeps the tag the file already carries, and `read` reports both fields per track. Only `write` writes an identity; asking any other action for one fails with a scoped error naming the field, and a value that is empty, not text, or carries control characters is refused before a single byte is written.
+
+**Undocumented channel layouts.** A channel mask declared in the file header always decides the weights. When a track declares nothing usable past the published 1–8 channel orders, no surround is documented and no LFE is named, so ReplayGain 2.0 and ITU-R BS.1770-4 Annex 1 leave every channel at weight 1.0 and drop none: each channel counts once, and nine such channels measure 10 log10(9) ≈ 9.54 LU above the same tone on one channel because the standard sums channel powers rather than averaging them. Every such track reports `channel_weighting` beside its measurement, naming the mode, the channel count, the weight each unnamed channel received, the dropped-channel count, and the reference behind those weights. No gain is ever fabricated: a file whose layout the header never names is measured with all of its channels, or refused with a scoped error that names the channel count under `undocumented_channels: "require_layout"`. Declared layouts are unaffected either way.
 
 ```sh
 # Write the album's tags and name the album in the same pass

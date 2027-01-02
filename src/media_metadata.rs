@@ -52,6 +52,8 @@ pub enum Container {
     Aiff,
     /// An IRCAM sound file (`.sf`).
     Ircam,
+    /// An Apple Core Audio Format file (`.caf`).
+    Caf,
     /// A RIFF AVI file.
     Avi,
     /// An Advanced Systems Format file: WMA, WMV, ASF.
@@ -93,6 +95,7 @@ impl Container {
             Self::Wav => "wav",
             Self::Aiff => "aiff",
             Self::Ircam => "ircam",
+            Self::Caf => "caf",
             Self::Avi => "avi",
             Self::Asf => "asf",
             Self::MpegTs => "mpegts",
@@ -517,6 +520,9 @@ pub fn detect_container(path: &Path, head: &[u8]) -> Container {
         if disc_library::audio_codecs::ircam::looks_like_ircam(head) {
             return Container::Ircam;
         }
+        if disc_library::audio_codecs::caf::looks_like_caf(head) {
+            return Container::Caf;
+        }
         if head.len() >= 8 && &head[4..8] == b"ftyp" {
             return Container::Mp4;
         }
@@ -559,6 +565,7 @@ pub fn detect_container(path: &Path, head: &[u8]) -> Container {
         Some("wav" | "wave") => Container::Wav,
         Some("aif" | "aiff" | "aifc" | "ainc") => Container::Aiff,
         Some("sf") => Container::Ircam,
+        Some("caf" | "caff") => Container::Caf,
         Some("avi") => Container::Avi,
         Some("asf" | "wmv" | "wma") => Container::Asf,
         Some("ts" | "m2ts" | "mts" | "m2t" | "mod" | "tod" | "trp") => Container::MpegTs,
@@ -637,15 +644,15 @@ fn apply_tag_key(descriptive: &mut Descriptive, raw_key: &str, value: &str) {
         "TITLE" => "title",
         "SUBTITLE" => "subtitle",
         "ARTIST" => "artist",
-        "ALBUMARTIST" | "ALBUM ARTIST" => "album_artist",
+        "ALBUMARTIST" | "ALBUM ARTIST" | "ALBUM_ARTIST" => "album_artist",
         "ALBUM" => "album",
-        "DATE" | "YEAR" => "date",
-        "TRACKNUMBER" | "TRACK" => "tracknumber",
+        "DATE" | "YEAR" | "RECORDED DATE" => "date",
+        "TRACKNUMBER" | "TRACK" | "TRACK NUMBER" => "tracknumber",
         "TRACKTOTAL" | "TOTALTRACKS" => "tracktotal",
         "DISCNUMBER" | "DISC" => "discnumber",
         "DISCTOTAL" | "TOTALDISCS" => "disctotal",
         "GENRE" => "genre",
-        "COMMENT" | "DESCRIPTION" => "comment",
+        "COMMENT" | "COMMENTS" | "DESCRIPTION" => "comment",
         "LYRICS" | "UNSYNCEDLYRICS" => "lyrics",
         "COMPOSER" => "composer",
         "ORGANIZATION" | "PUBLISHER" => "publisher",
@@ -2160,6 +2167,75 @@ fn read_ircam(
         bit_depth: technical.bit_depth,
         duration_seconds: technical.duration_seconds,
     });
+    Ok(())
+}
+
+/// The codec identifier and bit depth a CAF file's audio format carries,
+/// aligned with [`wav_codec`]. Linear PCM reports the depth its description
+/// states, and floating point reports `pcm_float`; G.711 reports 8-bit;
+/// Apple Lossless reports the depth its magic cookie states. Stream codecs
+/// and formats this decoder reports but does not decode carry no depth.
+fn caf_codec(file: &disc_library::audio_codecs::caf::CafFile) -> (&'static str, Option<u32>) {
+    use disc_library::audio_codecs::caf::{encoding_fidelity, FLAG_IS_FLOAT};
+    let format = &file.format;
+    if format.is_linear_pcm() {
+        let float = format.format_flags & FLAG_IS_FLOAT != 0;
+        return (
+            if float { "pcm_float" } else { "pcm" },
+            u32::try_from(format.bits_per_channel).ok().filter(|&bits| bits > 0),
+        );
+    }
+    match &format.format_id {
+        b"ulaw" => ("uLaw", Some(8)),
+        b"alaw" => ("aLaw", Some(8)),
+        b"alac" => ("alac", encoding_fidelity(file).0.map(u32::from)),
+        b".mp3" => ("mp3", None),
+        b".mp2" => ("mp2", None),
+        b"aac " | b"mp4a" => ("aac", None),
+        b"ima4" => ("ima_adpcm", None),
+        b"MAC3" => ("mac3", None),
+        b"MAC6" => ("mac6", None),
+        b".mp1" => ("mp1", None),
+        b"QClp" => ("qcelp", None),
+        _ => ("unknown", None),
+    }
+}
+
+/// Reads one Apple Core Audio Format file: the `'desc'` chunk's audio format
+/// becomes the technical record and its audio stream, and the `'info'`
+/// chunk's entries fold into the descriptive record.
+fn read_caf(
+    bytes: &[u8],
+    descriptive: &mut Descriptive,
+    technical: &mut Technical,
+    streams: &mut Vec<Stream>,
+) -> R<()> {
+    let file = disc_library::audio_codecs::caf::parse(bytes)?;
+    let (codec, bit_depth) = caf_codec(&file);
+    let frames = file.frame_count();
+    let sample_rate = file.sample_rate_u32();
+    technical.sample_rate_hz = Some(sample_rate);
+    technical.channels = u32::try_from(file.format.channels).ok();
+    technical.bit_depth = bit_depth;
+    technical.audio_codec = Some(codec.to_owned());
+    technical.duration_seconds =
+        (sample_rate > 0 && frames > 0).then(|| frames as f64 / f64::from(sample_rate));
+    streams.push(Stream {
+        index: 0,
+        kind: "audio".to_owned(),
+        codec: codec.to_owned(),
+        language: None,
+        name: None,
+        width: None,
+        height: None,
+        sample_rate_hz: technical.sample_rate_hz,
+        channels: technical.channels,
+        bit_depth: technical.bit_depth,
+        duration_seconds: technical.duration_seconds,
+    });
+    for entry in &file.info {
+        apply_tag_key(descriptive, &entry.key, &entry.value);
+    }
     Ok(())
 }
 
@@ -4120,6 +4196,7 @@ fn fill_bytes(
         Container::Wav => read_wav(bytes, descriptive, technical, streams, chapters, cover),
         Container::Aiff => read_aiff(bytes, descriptive, technical, streams, chapters, cover),
         Container::Ircam => read_ircam(bytes, bytes.len() as u64, technical, streams),
+        Container::Caf => read_caf(bytes, descriptive, technical, streams),
         Container::Avi => read_avi(bytes, descriptive, technical, streams),
         Container::Asf => read_asf(bytes, descriptive, technical, streams),
 

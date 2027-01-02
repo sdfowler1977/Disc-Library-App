@@ -7908,8 +7908,8 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
     ),
     (
         "replay_gain_tagging",
-        "ReplayGain track and album loudness, peak tags and playback without changing encoded audio (action, source, sources, output, output_directory, in_place, overwrite, target_lufs, peak_mode, playback_mode, preamp_db, prevent_clipping, hardware, album_title, album_artist, workers, resource_mode)",
-        r#"{"target_lufs":-18.0,"peak_mode":"sample","playback_mode":"track","preamp_db":0.0,"prevent_clipping":true,"hardware":true,"workers":0,"resource_mode":"auto"}"#,
+        "ReplayGain track and album loudness, peak tags and playback without changing encoded audio (action, source, sources, output, output_directory, in_place, overwrite, target_lufs, peak_mode, undocumented_channels, playback_mode, preamp_db, prevent_clipping, hardware, album_title, album_artist, workers, resource_mode)",
+        r#"{"target_lufs":-18.0,"peak_mode":"sample","undocumented_channels":"equal","playback_mode":"track","preamp_db":0.0,"prevent_clipping":true,"hardware":true,"workers":0,"resource_mode":"auto"}"#,
     ),
     (
         "loudness_normalizer",
@@ -7944,6 +7944,11 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
     (
         "ircam_audio_import",
         "Stream import of an IRCAM sound file (.sf) into the library audio pipeline: the in-house multicore decoder reads the masked-marker header (big- or little-endian, 16-bit PCM, 32-bit PCM, 32-bit float, mu-law or A-law) and publishes the audio through the verified library writer. Output extension selects the format unless format overrides it; bitrate_kbps 0 keeps the format default; gain_db trims the imported level; workers 0 uses the automatic budget-driven multicore count. (source, output, format, bitrate_kbps, gain_db, workers, resource_mode, overwrite)",
+        r#"{"format":"auto","bitrate_kbps":0,"gain_db":0,"workers":0,"resource_mode":"auto","overwrite":false}"#,
+    ),
+    (
+        "caf_audio_import",
+        "Import of an Apple Core Audio Format file (.caf) into the library audio pipeline: the in-house pure-Rust CAF parser reads the file header and chunks (desc, data, pakt, chan, info, kuki) and decodes linear PCM (8/16/24/32-bit signed integers and 32/64-bit floats, both endiannesses) across all CPU cores by default, with G.711 mu-law, G.711 A-law, Apple Lossless, MPEG Layer II/III and AAC-LC through their in-house decoders. Output extension selects the format unless format overrides it; bitrate_kbps 0 keeps the format default; gain_db trims the imported level; workers 0 uses the automatic budget-driven multicore count. (source, output, format, bitrate_kbps, gain_db, workers, resource_mode, overwrite)",
         r#"{"format":"auto","bitrate_kbps":0,"gain_db":0,"workers":0,"resource_mode":"auto","overwrite":false}"#,
     ),
     (
