@@ -15864,6 +15864,13 @@ fn space_time_restoration_lines(resp: &OperationValue) -> Vec<String> {
             execution["cpu_vector_isa"].as_str().unwrap_or("scalar")
         ),
         format!(
+            "Motion: {}   ·   Reconstruction: {}",
+            execution["motion_engine"].as_str().unwrap_or("cpu-single"),
+            execution["reconstruction_engine"]
+                .as_str()
+                .unwrap_or("cpu-single")
+        ),
+        format!(
             "Encoder: {} on {}",
             execution["encoder_engine"]
                 .as_str()
@@ -28391,6 +28398,7 @@ impl App {
                     match (self.operation.kind, key) {
                         ("music_video_rip", "container") => "Container".into(),
                         ("target_quality_encoding", "shortfall") => "If below target".into(),
+                        ("space_time_restoration", "accelerator") => "Compute accelerator".into(),
                         ("space_time_restoration", "video_codec") => "Video codec".into(),
                         ("keyframe_restoration", "propagation") => "Propagation direction".into(),
                         ("keyframe_restoration", "accelerator") => "Motion accelerator".into(),
@@ -28623,7 +28631,8 @@ impl App {
                     "spherical_video" | "keyframe_restoration"
                 )
                     || (self.operation.kind == "faded_color_restoration" && key == "accelerator")
-                    || (self.operation.kind == "space_time_restoration" && key == "video_codec")
+                    || (self.operation.kind == "space_time_restoration"
+                        && matches!(key, "video_codec" | "accelerator"))
                     || self.operation.kind == "audio_bitcrusher"
                     || self.operation.kind == "replay_gain_tagging"
                     || self.operation.kind == "audio_declipping"
@@ -28754,6 +28763,9 @@ impl App {
                     } else if self.operation.kind == "space_time_restoration" {
                         match *choice {
                             "auto" => "Auto",
+                            "gpu" => "GPU",
+                            "npu" => "NPU",
+                            "cpu" => "CPU",
                             "h264" => "H.264",
                             "yuv16" => "YUV16",
                             "rgba16" => "RGBA16",

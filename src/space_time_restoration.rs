@@ -1,14 +1,19 @@
 //! Joint reconstruction of picture samples at an arbitrary position and time.
-//! Motion is measured in source pixels once per interval. The same visible
-//! source samples contribute both to intermediate pictures and to fine detail
-//! at the original presentation instants.
+//! Multi-frame continuous trajectories are estimated once per interval with
+//! structure-aware sub-pixel refinement and default accelerator dispatch, then
+//! fused with residual iterative back-projection onto the output grid.
 mod clock;
+mod compute;
 mod motion;
 mod reconstruction;
 
 use crate::media_pipeline::compute::{parallel_map_workers, ComputeTopology};
+use crate::media_pipeline::types::MemoryPolicy;
 use crate::time_remap::{ChromaSubsampling, ColorMetadata, Colour, Picture, YuvPicture};
 pub use clock::{Rate, Timeline};
+pub use compute::{
+    AcceleratorMode, ComputeBackend, DeviceReceipt, NativeComputeBackend, Stage, StageReceipt,
+};
 use serde_json::{Map, Value};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -30,6 +35,7 @@ pub struct Options {
     pub search_radius: u32,
     pub block_size: u32,
     pub workers: usize,
+    pub accelerator: AcceleratorMode,
     pub video_codec: Codec,
     pub bitrate_kbps: u32,
     pub keyframe_interval: u32,
@@ -49,6 +55,7 @@ impl Options {
             search_radius: 0,
             block_size: 8,
             workers: 0,
+            accelerator: AcceleratorMode::Auto,
             video_codec: Codec::Auto,
             bitrate_kbps: 0,
             keyframe_interval: 0,
@@ -100,6 +107,10 @@ impl Options {
                         .and_then(|v| usize::try_from(v).ok())
                         .ok_or_else(invalid)?
                 }
+                "accelerator" => {
+                    let raw = value.as_str().ok_or_else(invalid)?;
+                    options.accelerator = AcceleratorMode::parse(raw)?;
+                }
                 "video_codec" => {
                     options.video_codec = match value.as_str() {
                         Some("auto") => Codec::Auto,
@@ -146,6 +157,7 @@ impl Options {
 
 /// Full-precision components. YUV stays in code-value space to avoid clipping
 /// headroom, footroom or wide-gamut samples during repeated colour conversions.
+#[derive(Clone)]
 pub struct Frame {
     width: usize,
     height: usize,
@@ -190,6 +202,18 @@ impl Frame {
             yuv: true,
             alpha: p.alpha().is_some(),
         }
+    }
+
+    pub fn width(&self) -> usize {
+        self.width
+    }
+
+    pub fn height(&self) -> usize {
+        self.height
+    }
+
+    pub fn pixels(&self) -> &[[u16; 4]] {
+        &self.pixels
     }
 
     fn alpha_plane(&self) -> Option<Vec<u16>> {
@@ -241,18 +265,40 @@ impl Frame {
     }
 }
 
-#[derive(Default, Debug)]
+#[derive(Default, Debug, Clone)]
 pub struct Measurements {
     pub motion_pairs: usize,
     pub scene_cuts: usize,
     pub occluded_samples: u64,
     pub workers_used: usize,
+    pub motion_workers_used: usize,
+    pub reconstruction_workers_used: usize,
+    pub motion_cpu_dispatches: u64,
+    pub reconstruction_cpu_dispatches: u64,
+    pub multi_frame_windows: usize,
+    pub ibp_iterations: usize,
+    pub frames_rendered: usize,
+}
+
+enum BackendRef<'a> {
+    Owned(NativeComputeBackend),
+    Borrowed(&'a dyn ComputeBackend),
+}
+
+impl BackendRef<'_> {
+    fn as_dyn(&self) -> &dyn ComputeBackend {
+        match self {
+            Self::Owned(b) => b,
+            Self::Borrowed(b) => *b,
+        }
+    }
 }
 
 pub struct Engine<'a> {
     topology: &'a ComputeTopology,
     pub options: &'a Options,
     pub measurements: Measurements,
+    backend: BackendRef<'a>,
     cancelled: &'a (dyn Fn() -> bool + Sync),
 }
 
@@ -262,10 +308,29 @@ impl<'a> Engine<'a> {
         topology: &'a ComputeTopology,
         cancelled: &'a (dyn Fn() -> bool + Sync),
     ) -> Self {
+        let yolo = topology.memory.policy == MemoryPolicy::Yolo;
+        let native =
+            NativeComputeBackend::new(options.accelerator, topology.accelerators_enabled, yolo);
         Self {
             topology,
             options,
             measurements: Measurements::default(),
+            backend: BackendRef::Owned(native),
+            cancelled,
+        }
+    }
+
+    pub fn with_backend(
+        options: &'a Options,
+        topology: &'a ComputeTopology,
+        backend: &'a dyn ComputeBackend,
+        cancelled: &'a (dyn Fn() -> bool + Sync),
+    ) -> Self {
+        Self {
+            topology,
+            options,
+            measurements: Measurements::default(),
+            backend: BackendRef::Borrowed(backend),
             cancelled,
         }
     }
@@ -278,6 +343,28 @@ impl<'a> Engine<'a> {
         }
     }
 
+    pub fn motion_receipt(&self) -> StageReceipt {
+        self.backend.as_dyn().stage_receipt(
+            Stage::Motion,
+            self.measurements.motion_workers_used,
+            self.measurements.motion_cpu_dispatches,
+            self.measurements.motion_pairs > 0,
+        )
+    }
+
+    pub fn reconstruction_receipt(&self) -> StageReceipt {
+        self.backend.as_dyn().stage_receipt(
+            Stage::Reconstruction,
+            self.measurements.reconstruction_workers_used,
+            self.measurements.reconstruction_cpu_dispatches,
+            self.measurements.frames_rendered > 0,
+        )
+    }
+
+    pub fn discovered_accelerators(&self) -> Vec<String> {
+        self.backend.as_dyn().discovered_devices()
+    }
+
     fn check(&self) -> Result<(), String> {
         if (self.cancelled)() {
             Err("Space-time restoration cancelled".into())
@@ -288,8 +375,9 @@ impl<'a> Engine<'a> {
 
     // Partition the flattened grid, so even a short image can keep an
     // explicit pool busy. Each range owns its results, concatenated in order.
-    fn map<T: Send>(
+    fn map_stage<T: Send>(
         &mut self,
+        stage: Stage,
         len: usize,
         f: impl Fn(usize) -> T + Sync,
     ) -> Result<Vec<T>, String> {
@@ -324,6 +412,26 @@ impl<'a> Engine<'a> {
             },
         );
         self.measurements.workers_used = self.measurements.workers_used.max(receipt.threads);
+        match stage {
+            Stage::Motion => {
+                self.measurements.motion_workers_used =
+                    self.measurements.motion_workers_used.max(receipt.threads);
+                self.measurements.motion_cpu_dispatches = self
+                    .measurements
+                    .motion_cpu_dispatches
+                    .saturating_add(1);
+            }
+            Stage::Reconstruction => {
+                self.measurements.reconstruction_workers_used = self
+                    .measurements
+                    .reconstruction_workers_used
+                    .max(receipt.threads);
+                self.measurements.reconstruction_cpu_dispatches = self
+                    .measurements
+                    .reconstruction_cpu_dispatches
+                    .saturating_add(1);
+            }
+        }
         self.check()?;
         if self.options.workers != 0 && receipt.threads < tasks {
             return Err(format!(
@@ -340,28 +448,160 @@ impl<'a> Engine<'a> {
         }
         Ok(result)
     }
+
+    /// Execute a signed 3x3 CHW convolution (`[in_c][h][w]` -> `[out_c][h][w]`,
+    /// OIHW weights `[out_c][in_c][3][3]`) on an eligible accelerator for
+    /// `stage`, falling back deterministically to the multicore CPU scheduler.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn convolve_stage(
+        &mut self,
+        stage: Stage,
+        pixels: &[f32],
+        width: usize,
+        height: usize,
+        in_channels: usize,
+        out_channels: usize,
+        weights: &[f32],
+    ) -> Result<Vec<f32>, String> {
+        self.check()?;
+        let plane = width
+            .checked_mul(height)
+            .ok_or("Convolution dimensions overflow")?;
+        let out_len = plane
+            .checked_mul(out_channels)
+            .ok_or("Convolution output overflow")?;
+        if let Some(accelerated) = self.backend.as_dyn().convolve(
+            stage,
+            pixels,
+            width,
+            height,
+            in_channels,
+            out_channels,
+            weights,
+        ) {
+            if accelerated.len() == out_len && accelerated.iter().all(|v| v.is_finite()) {
+                return Ok(accelerated);
+            }
+        }
+        // Deterministic multicore CPU fallback matching exact zero-padded 3x3 CHW semantics.
+        self.map_stage(stage, out_len, |idx| {
+            let oc = idx / plane;
+            let p = idx % plane;
+            let y = p / width;
+            let x = p % width;
+            let mut sum = 0.0f32;
+            for ic in 0..in_channels {
+                let in_base = ic * plane;
+                let w_base = (oc * in_channels + ic) * 9;
+                for ky in 0..3usize {
+                    let sy = y as isize + ky as isize - 1;
+                    if sy < 0 || sy >= height as isize {
+                        continue;
+                    }
+                    let row = in_base + sy as usize * width;
+                    for kx in 0..3usize {
+                        let sx = x as isize + kx as isize - 1;
+                        if sx < 0 || sx >= width as isize {
+                            continue;
+                        }
+                        sum += pixels[row + sx as usize] * weights[w_base + ky * 3 + kx];
+                    }
+                }
+            }
+            sum
+        })
+    }
+
+    pub(crate) fn resample_2x_stage(
+        &mut self,
+        stage: Stage,
+        pixels: &[f32],
+        width: usize,
+        height: usize,
+    ) -> Option<Vec<f32>> {
+        self.backend
+            .as_dyn()
+            .resample_2x(stage, pixels, width, height)
+    }
 }
 
 #[derive(Clone, Copy, Default)]
-struct Vector {
-    x: f32,
-    y: f32,
+pub(crate) struct Vector {
+    pub x: f32,
+    pub y: f32,
 }
 
 #[derive(Clone, Copy)]
-struct Track {
-    offset: Vector,
-    confidence: f32,
+pub(crate) struct Track {
+    pub offset: Vector,
+    pub confidence: f32,
+}
+
+/// Owned bidirectional correspondence field for one adjacent source interval.
+/// Separating the motion field from frame borrows allows a zero-copy 4-frame
+/// sliding window in the streaming adapter without redundant motion passes.
+pub struct MotionField {
+    pub(crate) tracks: Option<Vec<Track>>,
+}
+
+impl MotionField {
+    pub fn is_cut(&self) -> bool {
+        self.tracks.is_none()
+    }
 }
 
 /// One visibility field in each direction. A cut has no cross-shot tracks.
 pub struct Interval<'a> {
-    first: &'a Frame,
-    second: &'a Frame,
-    tracks: Option<Vec<Track>>,
+    pub(crate) first: &'a Frame,
+    pub(crate) second: &'a Frame,
+    pub(crate) tracks: Option<Vec<Track>>,
 }
 
-impl Interval<'_> {
+impl<'a> Interval<'a> {
+    pub fn from_field(first: &'a Frame, second: &'a Frame, field: &'a MotionField) -> IntervalRef<'a> {
+        IntervalRef {
+            first,
+            second,
+            tracks: field.tracks.as_deref(),
+        }
+    }
+
+    pub fn as_ref(&'a self) -> IntervalRef<'a> {
+        IntervalRef {
+            first: self.first,
+            second: self.second,
+            tracks: self.tracks.as_deref(),
+        }
+    }
+
+    pub fn is_cut(&self) -> bool {
+        self.tracks.is_none()
+    }
+
+    pub fn into_field(self) -> MotionField {
+        MotionField {
+            tracks: self.tracks,
+        }
+    }
+
+    /// Confidence and offset of track `index` (`0..n` forward, `n..2*n` backward).
+    pub fn track_summary(&self, index: usize) -> Option<(f32, f32, f32)> {
+        self.tracks
+            .as_ref()
+            .and_then(|t| t.get(index))
+            .map(|tr| (tr.offset.x, tr.offset.y, tr.confidence))
+    }
+}
+
+/// Borrowed view over an adjacent source pair and its optional tracks.
+#[derive(Clone, Copy)]
+pub struct IntervalRef<'a> {
+    pub(crate) first: &'a Frame,
+    pub(crate) second: &'a Frame,
+    pub(crate) tracks: Option<&'a [Track]>,
+}
+
+impl IntervalRef<'_> {
     pub fn is_cut(&self) -> bool {
         self.tracks.is_none()
     }

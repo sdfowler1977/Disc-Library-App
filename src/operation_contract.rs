@@ -127,6 +127,7 @@ fn properties_space_time_restoration(_name: &str, props: &mut Value) {
         props[key] = json!({"type":"number","minimum":0,"maximum":1});
     }
     props["block_size"]["minimum"] = json!(1);
+    props["accelerator"] = json!({"type":"string","enum":["auto","gpu","npu","cpu"]});
 }
 
 #[inline(never)]

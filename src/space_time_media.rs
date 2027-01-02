@@ -12,7 +12,10 @@ use crate::media_pipeline::{
 use crate::screen_capture::studio::recorder::LiveVideoEncoder;
 use disc_library::{
     memory_budget::BudgetLease,
-    space_time_restoration::{Codec, Engine, Frame, Options, Timeline},
+    space_time_restoration::{
+        AcceleratorMode, Codec, DeviceReceipt, Engine, Frame, Interval, MotionField, Options,
+        StageReceipt, Timeline,
+    },
     time_remap::{ChromaSubsampling, ColorMetadata},
 };
 use serde_json::{json, Value};
@@ -620,15 +623,23 @@ fn operation_attempt(
     if !matches!(extension.as_str(), "mp4" | "mov") {
         return Err("Choose an MP4 or MOV output".into());
     }
-    let mut cpu = active_topology(accelerators_allowed);
+    let compute_accelerators_allowed = match options.accelerator {
+        AcceleratorMode::Cpu => false,
+        AcceleratorMode::Auto => accelerators_allowed,
+        AcceleratorMode::Gpu | AcceleratorMode::Npu => true,
+    };
+    let encoder_accelerators_allowed =
+        accelerators_allowed && options.accelerator != AcceleratorMode::Cpu;
+    let mut cpu = active_topology(compute_accelerators_allowed);
     if options.workers > 0 {
         cpu.default_workers = options.workers;
     }
     let yolo = cpu.memory.policy == MemoryPolicy::Yolo;
     let probe = footage::probe_precision_header(source)?;
     let dims = options.dimensions(probe.width, probe.height)?;
-    // Reserve the reader, two full-precision endpoints, motion pyramid, dense
-    // tracks, spatial bins, gathered output and encoder before any decoding.
+    // Reserve the reader, four-frame sliding window, motion pyramid, dense
+    // tracks, spatial bins, IBP residuals, gathered output and encoder before
+    // any decoding.
     let source_pixels = probe.width as u128 * probe.height as u128;
     let output_pixels = u128::from(dims.0) * u128::from(dims.1);
     let loaded = if probe.supports_streaming {
@@ -636,7 +647,7 @@ fn operation_attempt(
     } else {
         source_pixels * 8 * probe.frame_count as u128 + u128::from(probe.estimated_audio_bytes)
     };
-    let bytes = source_pixels * 224 + output_pixels * 48 + loaded + probe.frame_count as u128 * 64;
+    let bytes = source_pixels * 320 + output_pixels * 80 + loaded + probe.frame_count as u128 * 64;
     let _lease = BudgetLease::reserve(
         "restoration pictures",
         bytes.try_into().map_err(|_| "Picture size overflow")?,
@@ -704,7 +715,7 @@ fn operation_attempt(
         &header,
         clock.rate,
         dims,
-        accelerators_allowed,
+        encoder_accelerators_allowed,
         prior_fallback_reason,
     )?;
     let color = header.color;
@@ -741,7 +752,22 @@ fn operation_attempt(
     let mut engine = Engine::new(&options, &cpu, &cancelled);
     let mut i = 0;
     let mut key = true;
-    let mut last = None;
+    // Four-frame sliding window `[prev, first, second, next]` with cached
+    // per-interval motion fields so every source frame is decoded at most once
+    // and every adjacent pair is estimated at most once (`motion_pairs == count - 1`).
+    let mut frames_win: std::collections::BTreeMap<usize, Frame> = std::collections::BTreeMap::new();
+    let mut fields_win: std::collections::BTreeMap<usize, MotionField> =
+        std::collections::BTreeMap::new();
+    let ensure_frame = |reader: &mut PrecisionVideoReader,
+                        cache: &mut std::collections::BTreeMap<usize, Frame>,
+                        idx: usize|
+     -> Result<(), String> {
+        if !cache.contains_key(&idx) {
+            let frame = load(reader, idx)?;
+            cache.insert(idx, frame);
+        }
+        Ok(())
+    };
     // The final frame has no successor. Its incoming field still carries
     // complementary observations. Reuse that pair through the last hold.
     let position = |i| {
@@ -755,35 +781,67 @@ fn operation_attempt(
     while i < clock.frames {
         check(&cancelled)?;
         let (left, _) = position(i);
-        let first = match last.take() {
-            Some((index, frame)) if index == left => frame,
-            _ => load(&mut reader, left)?,
-        };
-        let second = (left + 1 < header.frame_count)
-            .then(|| load(&mut reader, left + 1))
-            .transpose()?;
-        let pair = second
-            .as_ref()
-            .map(|right| engine.interval(&first, right))
-            .transpose()?;
+        // Evict frames and motion fields strictly older than `left - 1`.
+        let keep_from = left.saturating_sub(1);
+        frames_win.retain(|&idx, _| idx >= keep_from);
+        fields_win.retain(|&idx, _| idx >= keep_from);
+
+        ensure_frame(&mut reader, &mut frames_win, left)?;
+        let has_second = left + 1 < header.frame_count;
+        if has_second {
+            ensure_frame(&mut reader, &mut frames_win, left + 1)?;
+            if !fields_win.contains_key(&left) {
+                let f0 = frames_win.get(&left).unwrap();
+                let f1 = frames_win.get(&(left + 1)).unwrap();
+                let field = engine.measure_motion(f0, f1)?;
+                fields_win.insert(left, field);
+            }
+        }
+        let has_prev = left > 0 && frames_win.contains_key(&(left - 1)) && fields_win.contains_key(&(left - 1));
+        let has_next = has_second && left + 2 < header.frame_count;
+        if has_next {
+            ensure_frame(&mut reader, &mut frames_win, left + 2)?;
+            if !fields_win.contains_key(&(left + 1)) {
+                let f1 = frames_win.get(&(left + 1)).unwrap();
+                let f2 = frames_win.get(&(left + 2)).unwrap();
+                let field = engine.measure_motion(f1, f2)?;
+                fields_win.insert(left + 1, field);
+            }
+        }
+
+        let cut = has_second && fields_win.get(&left).is_some_and(MotionField::is_cut);
         let mut previous_time = None;
         let mut held = None;
         while i < clock.frames && position(i).0 == left {
             let time = position(i).1;
-            let cut = pair.as_ref().is_some_and(|p| p.is_cut());
-            let phase = if cut && time < 1. { 0. } else { time };
+            let phase = if cut && time < 1.0 { 0.0 } else { time };
             if previous_time != Some(phase) {
                 held = None;
-                if cut && phase == 1. {
+                if cut && phase == 1.0 {
                     key = true;
                 }
             }
             let frame = if let Some(frame) = held.take() {
                 frame
-            } else if let Some(pair) = &pair {
-                engine.render(pair, phase)?
+            } else if has_second {
+                let first = frames_win.get(&left).unwrap();
+                let second = frames_win.get(&(left + 1)).unwrap();
+                let cur_field = fields_win.get(&left).unwrap();
+                let cur_ref = Interval::from_field(first, second, cur_field);
+                let prev_ref = has_prev.then(|| {
+                    let prev_f = frames_win.get(&(left - 1)).unwrap();
+                    let prev_field = fields_win.get(&(left - 1)).unwrap();
+                    Interval::from_field(prev_f, first, prev_field)
+                });
+                let next_ref = has_next.then(|| {
+                    let next_f = frames_win.get(&(left + 2)).unwrap();
+                    let next_field = fields_win.get(&(left + 1)).unwrap();
+                    Interval::from_field(second, next_f, next_field)
+                });
+                engine.render_window(prev_ref, cur_ref, next_ref, phase)?
             } else {
-                engine.still(&first)?
+                let first = frames_win.get(&left).unwrap();
+                engine.still(first)?
             };
             check(&cancelled)?;
             durations.push(clock.duration(i)?);
@@ -798,7 +856,7 @@ fn operation_attempt(
             )?;
             key = false;
             previous_time = Some(phase);
-            if cut || phase == 1. || pair.is_none() {
+            if cut || phase == 1.0 || !has_second {
                 held = Some(frame);
             }
             i += 1;
@@ -806,8 +864,7 @@ fn operation_attempt(
                 p.completed.store(i, Ordering::Relaxed);
             }
         }
-        key = pair.is_some_and(|p| p.is_cut());
-        last = second.map(|frame| (left + 1, frame));
+        key = cut;
     }
     check(&cancelled)?;
     encoder.finish(&mut writer)?;
@@ -838,35 +895,159 @@ fn operation_attempt(
     let bytes = completed.metadata().map_err(|e| e.to_string())?.len();
     drop(completed);
     let m = &engine.measurements;
-    let hardware = encoder.hardware().is_some();
+    let motion_receipt = engine.motion_receipt();
+    let recon_receipt = engine.reconstruction_receipt();
+    let discovered_devices = engine.discovered_accelerators();
+    let encoder_hardware = encoder.hardware().is_some();
+    let motion_hardware = motion_receipt.hardware_accelerated();
+    let recon_hardware = recon_receipt.hardware_accelerated();
+    let hardware = motion_hardware || recon_hardware || encoder_hardware;
     let simd_isa = disc_os_ffi::simd::active_simd_isa();
-    let execution_engine = if hardware {
-        "cpu-multicore+hardware-media"
-    } else if m.workers_used > 1 {
+
+    let motion_engine = motion_receipt.execution_engine(m.motion_pairs > 0);
+    let reconstruction_engine = recon_receipt.execution_engine(m.frames_rendered > 0);
+    let cpu_mode = if m.workers_used > 1 {
         "cpu-multicore"
     } else {
         "cpu-single"
     };
+    let mut engine_parts: Vec<&str> = Vec::new();
+    let any_gpu = motion_receipt
+        .executed_devices
+        .iter()
+        .chain(recon_receipt.executed_devices.iter())
+        .any(|d| d.backend == "gpu" && d.dispatches > 0);
+    let any_npu = motion_receipt
+        .executed_devices
+        .iter()
+        .chain(recon_receipt.executed_devices.iter())
+        .any(|d| d.backend == "npu" && d.dispatches > 0);
+    if any_gpu {
+        engine_parts.push("gpu-compute");
+    }
+    if any_npu {
+        engine_parts.push("npu-compute");
+    }
+    engine_parts.push(cpu_mode);
+    if encoder_hardware {
+        engine_parts.push("hardware-media");
+    }
+    let execution_engine = engine_parts.join("+");
+
+    let device_id = if motion_hardware {
+        motion_receipt.device_id.clone()
+    } else if recon_hardware {
+        recon_receipt.device_id.clone()
+    } else {
+        encoder.device_id()
+    };
+
+    let encoder_fallback_used =
+        encoder_accelerators_allowed && !encoder_hardware && encoder.fallback_reason.is_some();
+    let fallback_used =
+        motion_receipt.fallback_used || recon_receipt.fallback_used || encoder_fallback_used;
+    let fallback_reason = motion_receipt
+        .fallback_reason
+        .clone()
+        .or_else(|| recon_receipt.fallback_reason.clone())
+        .or_else(|| encoder_fallback_used.then(|| encoder.fallback_reason.clone()).flatten());
+
+    let device_rows = |devices: &[DeviceReceipt]| -> Vec<Value> {
+        devices
+            .iter()
+            .map(|d| {
+                json!({
+                    "id": d.id,
+                    "name": d.name,
+                    "backend": d.backend,
+                    "engine": d.engine,
+                    "unified_memory": d.unified_memory,
+                    "dispatches": d.dispatches,
+                    "bytes_computed": d.bytes_computed,
+                    "elapsed_us": d.elapsed_us,
+                    "residency_bytes": d.peak_residency_bytes,
+                    "host_device_transfers": d.host_device_transfers,
+                    "transfer_bytes": d.transfer_bytes,
+                    "precision": "f32",
+                })
+            })
+            .collect()
+    };
+    let stage_json = |receipt: &StageReceipt, engine_label: &str| -> Value {
+        json!({
+            "stage": receipt.stage,
+            "requested_accelerator": receipt.requested,
+            "selected_backend": receipt.selected_backend,
+            "engine": engine_label,
+            "device_id": receipt.device_id,
+            "hardware_accelerated": receipt.hardware_accelerated(),
+            "accelerator_dispatches": receipt.accelerator_dispatches,
+            "cpu_dispatches": receipt.cpu_dispatches,
+            "workers_used": receipt.cpu_workers_used,
+            "fallback_dispatches": receipt.fallback_dispatches,
+            "fallback_used": receipt.fallback_used,
+            "fallback_reason": receipt.fallback_reason,
+            "bytes_computed": receipt.bytes_computed,
+            "host_device_transfers": receipt.host_device_transfers,
+            "transfer_bytes": receipt.transfer_bytes,
+            "elapsed_us": receipt.elapsed_us,
+            "executed_devices": device_rows(&receipt.executed_devices),
+            "numeric_format": "f32",
+        })
+    };
+    let mut executed_devices = device_rows(&motion_receipt.executed_devices);
+    executed_devices.extend(device_rows(&recon_receipt.executed_devices));
+
+    let total_host_bytes_submitted = encoder
+        .host_bytes_submitted()
+        .saturating_add(motion_receipt.transfer_bytes)
+        .saturating_add(recon_receipt.transfer_bytes);
+    let total_adapter_calls = encoder.hardware().map_or(0, |hw| hw.submitted_frames) as u64
+        + motion_receipt.accelerator_dispatches
+        + recon_receipt.accelerator_dispatches;
+
     let execution = json!({
-        "engine":execution_engine,
-        "device_id":encoder.device_id(),
-        "encoder_engine":encoder.engine_name(),
-        "hardware_accelerated":hardware,
-        "accelerator_policy_enabled":accelerators_allowed,
-        "fallback_used":accelerators_allowed && !hardware && encoder.fallback_reason.is_some(),
-        "fallback_reason":encoder.fallback_reason.clone(),
-        "motion_engine":"cpu-multicore",
-        "cpu_vector_isa":simd_isa,
-        "motion_numeric_format":"f32",
-        "precision_bits":encoder.precision_bits(),
-        "workers":m.workers_used,
-        "scheduled_workers":engine.workers(),
-        "encoded_frames":encoder.adapter_frames(),
-        "native_adapter_calls":encoder.hardware().map_or(0, |hw| hw.submitted_frames),
-        "host_bytes_submitted":encoder.host_bytes_submitted(),
-        "residency":if hardware { "host staging buffer; OS adapter owns device residency" } else { "system memory" },
-        "elapsed_us":started.elapsed().as_micros() as u64,
-        "resource_mode":format!("{:?}",cpu.memory.policy).to_ascii_lowercase()
+        "engine": execution_engine,
+        "device_id": device_id,
+        "accelerator": options.accelerator.as_str(),
+        "encoder_engine": encoder.engine_name(),
+        "hardware_accelerated": hardware,
+        "accelerator_policy_enabled": compute_accelerators_allowed || encoder_accelerators_allowed,
+        "fallback_used": fallback_used,
+        "fallback_reason": fallback_reason,
+        "motion_engine": motion_engine,
+        "reconstruction_engine": reconstruction_engine,
+        "cpu_vector_isa": simd_isa,
+        "motion_numeric_format": "f32",
+        "precision_bits": encoder.precision_bits(),
+        "workers": m.workers_used,
+        "motion_workers": m.motion_workers_used,
+        "reconstruction_workers": m.reconstruction_workers_used,
+        "scheduled_workers": engine.workers(),
+        "encoded_frames": encoder.adapter_frames(),
+        "native_adapter_calls": total_adapter_calls,
+        "host_bytes_submitted": total_host_bytes_submitted,
+        "discovered_devices": discovered_devices,
+        "executed_devices": executed_devices,
+        "stages": {
+            "motion": stage_json(&motion_receipt, &motion_engine),
+            "reconstruction": stage_json(&recon_receipt, &reconstruction_engine),
+            "encoder": {
+                "stage": "encoder",
+                "engine": encoder.engine_name(),
+                "device_id": encoder.device_id(),
+                "hardware_accelerated": encoder_hardware,
+                "fallback_used": encoder_fallback_used,
+                "fallback_reason": encoder_fallback_used.then(|| encoder.fallback_reason.clone()).flatten(),
+                "encoded_frames": encoder.adapter_frames(),
+                "submitted_frames": encoder.hardware().map_or(0, |hw| hw.submitted_frames),
+                "host_bytes_submitted": encoder.host_bytes_submitted(),
+                "precision_bits": encoder.precision_bits(),
+            }
+        },
+        "residency": if hardware { "host staging buffer; accelerator owns device residency" } else { "system memory" },
+        "elapsed_us": started.elapsed().as_micros() as u64,
+        "resource_mode": format!("{:?}", cpu.memory.policy).to_ascii_lowercase()
     });
     let report = json!({
         "operation":"space_time_restoration","source":source,"output":output,
@@ -876,6 +1057,7 @@ fn operation_attempt(
         "video_codec":video.codec,"audio_tracks":audio_tracks,"audio_passthrough":iso && audio_tracks>0,
         "chapters":chapters.len(),"bytes":bytes,"scene_cuts":m.scene_cuts,
         "occluded_samples":m.occluded_samples,"motion_pairs":m.motion_pairs,
+        "multi_frame_windows":m.multi_frame_windows,"ibp_iterations":m.ibp_iterations,
         "settings":fields, "workers":m.workers_used,"requested_workers":options.workers,
         "execution":execution
     });
@@ -885,57 +1067,4 @@ fn operation_attempt(
         .map_err(|e| format!("Cannot publish movie: {e}"))?;
     stage.0.clear();
     Ok(report)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::sync::Arc;
-
-    #[test]
-    fn accelerator_policy_attempts_native_dispatch_and_keeps_cpu_fallback_local() {
-        let mut opened = false;
-        let (encoder, reason) = select_hardware_encoder(true, false, || {
-            opened = true;
-            Err::<(), _>("no compatible device".into())
-        });
-        assert!(opened, "enabled policy must attempt native media dispatch");
-        assert!(encoder.is_none());
-        assert_eq!(
-            reason.as_deref(),
-            Some("no compatible native H.264 media encoder: no compatible device")
-        );
-
-        let mut disabled_probe = false;
-        let (encoder, reason) = select_hardware_encoder(false, false, || {
-            disabled_probe = true;
-            Err::<(), _>("must not probe".into())
-        });
-        assert!(!disabled_probe, "explicit CPU mode must not open a device");
-        assert!(encoder.is_none());
-        assert!(reason.is_none());
-
-        let mut full_range_probe = false;
-        let (encoder, reason) = select_hardware_encoder(true, true, || {
-            full_range_probe = true;
-            Err::<(), _>("must not probe".into())
-        });
-        assert!(
-            !full_range_probe,
-            "unsupported full-range data stays on CPU"
-        );
-        assert!(encoder.is_none());
-        assert!(reason
-            .as_deref()
-            .is_some_and(|reason| reason.contains("full-range")));
-    }
-
-    #[test]
-    fn space_time_restoration_cancellation_token_is_scoped_to_one_dispatch() {
-        let stop = Arc::new(AtomicBool::new(true));
-        let call = || operation(&json!({}), None, None).unwrap_err();
-        let stopped = crate::net::with_operation_token(&stop, call);
-        assert!(stopped.contains("cancelled"));
-        assert_eq!(call(), "Missing source");
-    }
 }

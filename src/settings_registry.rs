@@ -7588,8 +7588,8 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
     ),
     (
         "space_time_restoration",
-        "Space-time restoration of video with shared motion (source or source_path, output, output_width, output_height, target_fps, detail_strength, scene_cut_threshold, occlusion_threshold, search_radius, block_size, workers, video_codec, bitrate_kbps, keyframe_interval)",
-        r#"{"output_width":0,"output_height":0,"target_fps":"double","detail_strength":0.65,"scene_cut_threshold":0.2,"occlusion_threshold":0.12,"search_radius":0,"block_size":8,"workers":0,"video_codec":"auto","bitrate_kbps":0,"keyframe_interval":0}"#,
+        "Space-time restoration of video with shared motion (source or source_path, output, output_width, output_height, target_fps, detail_strength, scene_cut_threshold, occlusion_threshold, search_radius, block_size, workers, accelerator, video_codec, bitrate_kbps, keyframe_interval)",
+        r#"{"output_width":0,"output_height":0,"target_fps":"double","detail_strength":0.65,"scene_cut_threshold":0.2,"occlusion_threshold":0.12,"search_radius":0,"block_size":8,"workers":0,"accelerator":"auto","video_codec":"auto","bitrate_kbps":0,"keyframe_interval":0}"#,
     ),
     (
         "ab_compare",
@@ -9093,6 +9093,16 @@ static SPACE_TIME_RESTORATION_SPECS: &[DescriptorSpec] = &[
         Unit::FramesPerSecond,
         DefaultSpec::Text("double"),
         Rule::Text,
+        BOTH_MODES,
+        2,
+    ),
+    DescriptorSpec::new(
+        "space_time_restoration.accelerator",
+        "Compute accelerator route",
+        ValueType::Text,
+        Unit::Choice,
+        DefaultSpec::Text("auto"),
+        Rule::Choice(&["auto", "gpu", "npu", "cpu"]),
         BOTH_MODES,
         2,
     ),
