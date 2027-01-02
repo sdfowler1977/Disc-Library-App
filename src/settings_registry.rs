@@ -8301,6 +8301,11 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         r#"{}"#,
     ),
     (
+        "conversion_queue_completion_actions",
+        "Completion actions for the watch-folder conversion queue (status, configure, start, cancel; power none sleep shutdown, countdown_seconds, failed_jobs skip proceed, backend os simulated, offset, limit)",
+        r#"{"power":"none","countdown_seconds":60,"failed_jobs":"skip","backend":"os"}"#,
+    ),
+    (
         "conversion_profiles",
         "Batch conversion profiles and NLE marker sidecars (list, load, save, validate, apply, export; profile, name, overrides, markers, source, output, reference, export_format, csv_delimiter, export_frame_rate). CFR, VBR 1/2-pass, CQP/CRF/CBR, intra-frame mezzanine codecs, lossless FFV1 and routed stems; markers as standard XML plus JSON manifest, JSON manifest only, streamed CSV or EDL",
         "{}",
@@ -8399,7 +8404,7 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
     ),
     (
         "actor_director_tag_search",
-        "Search library media by actor and director (local catalog default with optional user-triggered concurrent online metadata search through configurable sources, streaming matches, and conflict-safe credit application that preserves user edits; search, online_search, apply_credits, edit_credits, list_edits, clear_edits, sources, index, reindex)",
+        "Search library media by actor and director (local catalog default with optional user-triggered concurrent online metadata search through configurable sources, streaming matches, and conflict-safe credit application that preserves user edits; search, online_search, apply_credits, edit_credits, list_edits, clear_edits, sources, index, reindex; include_nfo defaults to library.credits.include_nfo). Setting include_nfo=false stops reading sibling NFO and single-movie folder movie.nfo files during search while keeping credits already applied via apply_credits or edit_credits.",
         r#"{"online":false,"role":"any","match_mode":"contains","conflict_policy":"preserve_user_edits","include_nfo":true,"write_nfo":false,"timeout_ms":15000,"workers":0,"source_workers":0}"#,
     ),
     (
@@ -16805,7 +16810,7 @@ static STUDIO_SPECS_19: &[DescriptorSpec] = &[
     ),
     DescriptorSpec::new(
         "library.credits.include_nfo",
-        "Read sibling NFO actor and director credits when indexing local library items (false stops reading NFO files but keeps credits already applied)",
+        "Read sibling NFO and single-movie folder movie.nfo actor and director credits during search (library_search and actor_director_tag_search; false stops reading NFO files but keeps credits already applied)",
         ValueType::Bool,
         Unit::None,
         DefaultSpec::Bool(true),

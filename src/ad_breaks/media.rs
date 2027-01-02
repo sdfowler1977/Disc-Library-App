@@ -652,7 +652,7 @@ fn stream_mp4_audio_bins(
 }
 
 fn can_stream_mkv_video(codec_id: &str) -> bool {
-    matches!(codec_id, "V_FFV1" | "V_MPEG4/ISO/AVC" | "V_MS/VFW/FOURCC")
+    matches!(codec_id, "V_FFV1" | "V_MPEG4/ISO/AVC" | "V_VP8" | "V_MS/VFW/FOURCC")
 }
 
 fn can_stream_mkv_audio(codec_id: &str) -> bool {
@@ -1524,6 +1524,11 @@ impl Recording {
                                 let dec = h264_dec.as_mut().unwrap();
                                 let frame = dec.decode_avcc_sample(&blk_buf)?;
                                 thumbnail(frame.width, frame.height, &frame.y, &frame.u, &frame.v)?
+                            }
+                            "V_VP8" => {
+                                let (fw, fh, y, u, v) =
+                                    crate::media_pipeline::vp8::decode_vp8_keyframe(&blk_buf)?;
+                                thumbnail(fw, fh, &y, &u, &v)?
                             }
                             "V_MS/VFW/FOURCC" => {
                                 vfw_dib_thumbnail(&vt.codec_private, &blk_buf, w, h)?

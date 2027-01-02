@@ -833,7 +833,10 @@ fn matroska_video_packets(path: &Path) -> R<MkvVideoPackets> {
 
     let (_number, codec, config, width, height) =
         video.ok_or("Matroska has no video track")?;
-    if !matches!(codec.as_str(), "V_MPEG4/ISO/AVC" | "V_MPEGH/ISO/HEVC") {
+    if !matches!(
+        codec.as_str(),
+        "V_MPEG4/ISO/AVC" | "V_MPEGH/ISO/HEVC" | "V_VP8"
+    ) {
         return Err(format!("Unsupported Matroska video codec {codec}"));
     }
     if found.is_empty() {
@@ -927,6 +930,23 @@ fn analyse_mkv_video(path: &Path, settings: &Settings, fps: f64) -> R<Option<Vid
                         break;
                     }
                 }
+            }
+        }
+        "V_VP8" => {
+            for index in 0..packets.packets.len() {
+                if emitted >= cap {
+                    break;
+                }
+                let (luma_width, luma_height, luma, _u, _v) =
+                    crate::media_pipeline::vp8::decode_vp8_keyframe(&packets.packets[index])?;
+                let t_ms = packet_time(index);
+                if pending.len() >= next_sample {
+                    let mut stat = frame_statistics(&luma, luma_width, luma_height);
+                    stat.t_ms = t_ms;
+                    pending.push(stat);
+                    next_sample += stride;
+                }
+                emitted += 1;
             }
         }
         other => {

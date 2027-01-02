@@ -467,7 +467,8 @@ impl LocalItem {
 }
 
 /// Build an enriched local item combining container tags, optional sibling NFO
-/// credits, and persisted credit overrides (user edits take highest precedence).
+/// or single-movie folder `movie.nfo` credits at search time, and persisted
+/// credit overrides (user edits take highest precedence).
 /// Returns any scoped NFO parse/read error alongside the item without dropping
 /// container metadata or user edits.
 fn enrich_local_doc(

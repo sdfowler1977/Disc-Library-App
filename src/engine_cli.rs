@@ -7199,6 +7199,7 @@ pub fn operation_arguments(name: &str, args: &[String]) -> R<String> {
             | "motion_tracking_masks"
             | "live_private_data_redaction"
             | "watch_folder_auto_convert"
+            | "conversion_queue_completion_actions"
             | "spectral_audio_editor"
             | "audio_fingerprint"
             | "pcx_sequence"
@@ -8162,6 +8163,10 @@ fn operation_defaults_inner(
     }
     if name == "media_version_grouping" {
         crate::media_version_grouping::validate(&values, true)?;
+    }
+    if name == crate::queue_completion_actions::OPERATION {
+        crate::queue_completion_actions::validate_defaults(&Value::Object(values.clone()))?;
+        return Ok(values);
     }
     if name == "actor_director_tag_search" {
         disc_library::actor_director_search_core::validate_defaults(&values)?;
@@ -9128,6 +9133,11 @@ pub fn operation_cancellable(
             let x = operation_input(name, input, false)?;
             crate::watch_folder_convert_live::operation_with_stop(&x, Some(cancel))
         }
+        "conversion_queue_completion_actions" => {
+            sync_memory_budget_settings()?;
+            let x = operation_input(name, input, false)?;
+            crate::queue_completion_actions::operation(&x, Some(cancel))
+        }
         "tiff_sequence_export" => {
             sync_memory_budget_settings()?;
             let x = operation_input(name, input, false)?;
@@ -9416,6 +9426,9 @@ pub(crate) fn operation_error(name: &str, request: &Value, error: String) -> Str
                 }
                 Ok(())
             })
+        }
+        "conversion_queue_completion_actions" => {
+            crate::queue_completion_actions::validate_request_fields(request)
         }
         "time_remap" => {
             let mut normalized = fields.clone();
@@ -12100,6 +12113,10 @@ fn run_operation_inner(
             lip_sync_media::operation(&x, &std::sync::atomic::AtomicBool::new(false))
         }
         "watch_folder_auto_convert" => crate::watch_folder_convert_live::operation(&x),
+        "conversion_queue_completion_actions" => {
+            sync_memory_budget_settings()?;
+            crate::queue_completion_actions::operation(&x, None)
+        }
         "midi_control" => midi_control_operation(&x),
         "timecode_slate" => crate::timecode_slate::operation(&x),
         "tga_sequence_export" => crate::tga_sequence::operation(&x),
@@ -12702,6 +12719,13 @@ fn decode_color_scopes_video(
                 selected_frame,
                 |i| crate::media_pipeline::mp4::read_sample(&mut file, video, i),
             )?,
+            "vp08" => {
+                let sample =
+                    crate::media_pipeline::mp4::read_sample(&mut file, video, target_decode_idx)?;
+                let (fw, fh, y, u, v) =
+                    crate::media_pipeline::vp8::decode_vp8_keyframe(&sample)?;
+                scope_signal(fw, fh, &y, &u, &v, 8, (None, None, None, None), tags)?
+            }
             "jpeg" | "mjpg" | "png " => {
                 let sample =
                     crate::media_pipeline::mp4::read_sample(&mut file, video, target_decode_idx)?;
@@ -12748,6 +12772,10 @@ fn decode_color_scopes_video(
             scope_hevc(&track.config, tags, total_frames, selected_frame, |i| {
                 Ok(track.packets[i].clone())
             })?
+        } else if track.codec == "V_VP8" {
+            let sample = &track.packets[track.display_to_decode[selected_frame]];
+            let (fw, fh, y, u, v) = crate::media_pipeline::vp8::decode_vp8_keyframe(sample)?;
+            scope_signal(fw, fh, &y, &u, &v, 8, (None, None, None, None), tags)?
         } else {
             scope_avc(
                 &track.config,

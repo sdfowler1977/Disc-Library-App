@@ -151,6 +151,7 @@ enum Decoder {
     Avc(BaselineH264Decoder),
     Hevc(Box<HvccStreamDecoder>),
     Av1(Box<Av1SoftwareDecoder>),
+    Vp8,
 }
 
 fn indexed(
@@ -187,6 +188,11 @@ fn indexed(
             a.report.quantizer_unit = "displayed_base_qindex";
             Decoder::Av1(Box::new(Av1SoftwareDecoder::from_av1c(config)?))
         }
+        "vp08" | "V_VP8" => {
+            a.report.codec = "VP8";
+            a.report.quantizer_unit = "vp8_y_ac_qindex";
+            Decoder::Vp8
+        }
         _ => {
             return Err(format!(
                 "Unsupported video codec for generation analysis: {codec}"
@@ -208,7 +214,9 @@ fn indexed(
         .map(|s| s.decode_index)
         .max()
         .unwrap();
-    let from = if matches!(decoder, Decoder::Avc(_)) && codec != "avc3" {
+    let from = if matches!(decoder, Decoder::Vp8) {
+        first
+    } else if matches!(decoder, Decoder::Avc(_)) && codec != "avc3" {
         (0..=first).rev().find(|&i| sync[i]).unwrap_or(0)
     } else {
         0
@@ -268,6 +276,15 @@ fn indexed(
                         coding.quantizers.insert(i16::from(q), 1);
                     }
                     planes.insert(rank, luma(f, yolo)?);
+                }
+            }
+            Decoder::Vp8 => {
+                let (w, h, q, y, _u, _v) =
+                    crate::media_pipeline::vp8::decode_vp8_keyframe_with_qindex(&samples)?;
+                if include {
+                    coding.key = true;
+                    coding.quantizers.insert(i16::from(q), 1);
+                    planes.insert(rank, Picture::new(w, h, 8, Plane::Byte(y), yolo)?);
                 }
             }
             Decoder::Hevc(d) => {

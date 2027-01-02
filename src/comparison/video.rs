@@ -818,6 +818,9 @@ enum VideoDecoder {
     ProRes {
         container_color: VideoColorSpec,
     },
+    Vp8 {
+        container_color: VideoColorSpec,
+    },
     Av1 {
         dec: Box<crate::media_pipeline::av1_comparison_codec::Av1Decoder>,
         container_color: VideoColorSpec,
@@ -859,6 +862,10 @@ impl VideoDecoder {
         Self::ProRes { container_color }
     }
 
+    fn vp8(container_color: VideoColorSpec) -> Self {
+        Self::Vp8 { container_color }
+    }
+
     fn av1(config: &[u8], container_color: VideoColorSpec, budget: &BudgetGuard) -> R<Self> {
         check_cancelled()?;
         budget.check(
@@ -879,7 +886,7 @@ impl VideoDecoder {
         match self {
             Self::Avc { dec, .. } => dec.resident_bytes(),
             Self::Hevc { dec, .. } => HEVC_PARAMETERS.saturating_add(dec.picture_bytes()),
-            Self::ProRes { .. } => 0,
+            Self::ProRes { .. } | Self::Vp8 { .. } => 0,
             Self::Av1 { dec, .. } => dec.resident_bytes(),
         }
     }
@@ -956,6 +963,29 @@ impl VideoDecoder {
                     "ProRes decoded high-depth picture",
                 )?;
                 emit(&pic, &live)
+            }
+            Self::Vp8 { container_color } => {
+                let (width, height, y, u, v) =
+                    crate::media_pipeline::vp8::decode_vp8_keyframe(sample)?;
+                let planes = y.capacity() + u.capacity() + v.capacity();
+                let live = budget.with_reserved(planes as u64, "VP8 decoded YUV planes")?;
+                let color = ResolvedVideoColor::resolve(
+                    VideoColorSpec::default(),
+                    *container_color,
+                    width,
+                    height,
+                );
+                let rgb24 = video_rgb(width, height, &y, &u, &v, color, &live)?;
+                let rgb_cap = rgb24.capacity() as u64;
+                let pic = DecodedPicture {
+                    width,
+                    height,
+                    bit_depth: 8,
+                    color,
+                    rgb24,
+                    rgba16: None,
+                };
+                emit(&pic, &live.with_reserved(rgb_cap, "VP8 RGB picture")?)
             }
             Self::Av1 {
                 dec,
@@ -1812,6 +1842,7 @@ fn load_matroska_video(
     let mut decoder = match track.codec.as_str() {
         "V_MPEG4/ISO/AVC" => VideoDecoder::new(false, &track.private, container_color, &base)?,
         "V_MPEGH/ISO/HEVC" => VideoDecoder::new(true, &track.private, container_color, &base)?,
+        "V_VP8" => VideoDecoder::vp8(container_color),
         "V_AV1" => VideoDecoder::av1(&track.private, container_color, &base)?,
         "V_QUICKTIME"
             if track

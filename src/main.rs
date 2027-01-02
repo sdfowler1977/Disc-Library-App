@@ -224,6 +224,7 @@ mod picture_clock;
 use disc_library::{design_widgets, pcx, playback_loops, preview_media_io, preview_stills, preview_viewport, tiff};
 mod studio_viewport;
 mod queue;
+mod queue_completion_actions;
 mod queue_device;
 mod serve_controls;
 mod watch_folder_convert_live;

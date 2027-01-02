@@ -206,7 +206,7 @@ fn decode_mkv_first_frame(bytes: &[u8], available: usize) -> R<DecodedMedia> {
     use crate::media_pipeline::{color, h264::BaselineH264Decoder, hevc, mkv};
     let tmp = write_temp_media("mkv", bytes)?;
     let result = (|| -> R<DecodedMedia> {
-        let Some(video) = mkv::extract_mkv_video(&tmp)? else {
+        let Some(video) = mkv::extract_mkv_video_any(&tmp)? else {
             return Err("Matroska media contains no decodable video track".into());
         };
         let first = video
@@ -214,24 +214,35 @@ fn decode_mkv_first_frame(bytes: &[u8], available: usize) -> R<DecodedMedia> {
             .into_iter()
             .next()
             .ok_or("Matroska video track contains no frames")?;
-        let picture = if video.codec_id == "V_MPEGH/ISO/HEVC" {
-            let (w, h, frames) = hevc::decode_hvcc_samples(&video.codec_private, &[first.data])?;
-            let rgb = frames
-                .into_iter()
-                .next()
-                .ok_or("HEVC frame decode yielded no pixels")?;
-            rgb24_to_picture(&rgb, w, h, available)?
-        } else {
-            let mut dec = BaselineH264Decoder::from_avcc(&video.codec_private)?;
-            let frame = dec.decode_avcc_sample(&first.data)?;
-            let rgb = color::yuv420p_to_rgb24(
-                &frame.y,
-                &frame.u,
-                &frame.v,
-                frame.width,
-                frame.height,
-            )?;
-            rgb24_to_picture(&rgb, frame.width, frame.height, available)?
+        let picture = match video.codec_id.as_str() {
+            "V_MPEGH/ISO/HEVC" => {
+                let (w, h, frames) = hevc::decode_hvcc_samples(&video.codec_private, &[first.data])?;
+                let rgb = frames
+                    .into_iter()
+                    .next()
+                    .ok_or("HEVC frame decode yielded no pixels")?;
+                rgb24_to_picture(&rgb, w, h, available)?
+            }
+            "V_VP8" => {
+                let (w, h, y, u, v) = crate::media_pipeline::vp8::decode_vp8_keyframe(&first.data)?;
+                let rgb = color::yuv420p_to_rgb24(&y, &u, &v, w, h)?;
+                rgb24_to_picture(&rgb, w, h, available)?
+            }
+            "V_MPEG4/ISO/AVC" => {
+                let mut dec = BaselineH264Decoder::from_avcc(&video.codec_private)?;
+                let frame = dec.decode_avcc_sample(&first.data)?;
+                let rgb = color::yuv420p_to_rgb24(
+                    &frame.y,
+                    &frame.u,
+                    &frame.v,
+                    frame.width,
+                    frame.height,
+                )?;
+                rgb24_to_picture(&rgb, frame.width, frame.height, available)?
+            }
+            other => {
+                return Err(format!("Unsupported Matroska video codec {other}"));
+            }
         };
         Ok(DecodedMedia {
             picture: Some(picture),

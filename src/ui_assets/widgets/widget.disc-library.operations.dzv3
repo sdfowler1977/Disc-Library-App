@@ -4,7 +4,7 @@
   "id": "widget.disc-library.operations",
   "surface_identity": "page.disc-library.operations",
   "title": "Operations",
-  "content_digest": "sha256:311c9eab28f7f5667dc811e7c2c68a6fd23f409231e7ae71ba03b5d8fc720d0b",
+  "content_digest": "sha256:3be7e27a34922ffe074f85908ce84f2b4c7f2b2b88d547421a5b3f8458321ad7",
   "controls": {
     "teletext_subtitles": {
       "label": "Teletext subtitles",
@@ -4334,7 +4334,7 @@
       "label": "Library search",
       "description": "Turning off NFO stops reading NFO files; applied credits stay.",
       "field_descriptions": {
-        "include_nfo": "Read sibling and single-movie folder NFO sidecar credits. Setting false stops reading NFO files but keeps credits already applied via apply_credits or edit_credits."
+        "include_nfo": "Read sibling NFO and single-movie folder movie.nfo actor and director credits during search (library_search and actor_director_tag_search; overrides library.credits.include_nfo). Setting false stops reading NFO files but keeps credits already applied via apply_credits or edit_credits."
       },
       "actions": [
         "search",
@@ -4387,6 +4387,10 @@
     },
     "actor_director_tag_search": {
       "label": "Actor and director search",
+      "description": "Search local or online credits; turning off NFO keeps applied credits.",
+      "field_descriptions": {
+        "include_nfo": "Read sibling NFO and single-movie folder movie.nfo actor and director credits during search (library_search and actor_director_tag_search; overrides library.credits.include_nfo). Setting false stops reading NFO files but keeps credits already applied via apply_credits or edit_credits."
+      },
       "actions": [
         "search",
         "online_search",
@@ -4715,6 +4719,24 @@
         "backoff_growth:float",
         "duration_ms:uint",
         "id:uint"
+      ]
+    },
+    "conversion_queue_completion_actions": {
+      "label": "Queue completion actions",
+      "actions": [
+        "status",
+        "configure",
+        "start",
+        "cancel"
+      ],
+      "fields": [
+        "power:choice:none|sleep|shutdown",
+        "countdown_seconds:uint",
+        "failed_jobs:choice:skip|proceed",
+        "backend:choice:os|simulated",
+        "id:uint",
+        "offset:uint",
+        "limit:uint"
       ]
     },
     "spectral_audio_editor": {
