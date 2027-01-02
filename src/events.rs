@@ -17,14 +17,44 @@ fn keyboard_target(app: &mut App, key: usize, shift: bool) -> Option<usize> {
 
 pub fn run(mut skip_disc: Option<&str>, snapshot: Option<&str>, screen: &str) -> R<()> {
     let startup_target = crate::engine_cli::gui_layout_target()?;
-    let win = start_scaled(
-        snapshot.is_some(),
-        startup_target.physical_width,
-        startup_target.physical_height,
-        startup_target.physical_margin,
-    );
-    let mut a = App::try_new(win)?;
-    let mut c = a.create_canvas();
+    let win = if snapshot.is_some() {
+        // Software snapshots render into an in-memory Canvas without mapping a
+        // window; on Linux reuse x11::create's existing headless handle (1)
+        // instead of opening an X11 connection just to build an unmapped window.
+        #[cfg(target_os = "linux")]
+        {
+            1
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            start_scaled(
+                true,
+                startup_target.physical_width,
+                startup_target.physical_height,
+                startup_target.physical_margin,
+            )
+        }
+    } else {
+        start_scaled(
+            false,
+            startup_target.physical_width,
+            startup_target.physical_height,
+            startup_target.physical_margin,
+        )
+    };
+    let (mut a, mut c) = if snapshot.is_some() {
+        let a = App::try_new_with_options(win, false)?;
+        let c = Canvas::new_scaled(
+            startup_target.physical_width as i32,
+            startup_target.physical_height as i32,
+            startup_target.scale,
+        );
+        (a, c)
+    } else {
+        let a = App::try_new(win)?;
+        let c = a.create_canvas();
+        (a, c)
+    };
     if let Some(p) = snapshot {
         a.drives = drives();
         if screen == "advanced-main" {
@@ -115,7 +145,15 @@ pub fn run(mut skip_disc: Option<&str>, snapshot: Option<&str>, screen: &str) ->
             )
         {
             a.page = Page::Capture;
-            a.cap_sources = crate::capture::list_sources();
+            #[cfg(not(windows))]
+            {
+                a.cap_sources =
+                    crate::capture::sources_from_inventory(&a.cap_displays, &a.cap_windows);
+            }
+            #[cfg(windows)]
+            {
+                a.cap_sources = crate::capture::list_sources();
+            }
             if screen != "capture" {
                 a.edit.extra.capture_mode = "professional".into();
                 a.studio_settings.set_mode(crate::settings_registry::Mode::Professional);
@@ -139,13 +177,16 @@ pub fn run(mut skip_disc: Option<&str>, snapshot: Option<&str>, screen: &str) ->
             }
             if screen == "preview" {
                 a.preview();
+                a.preview_audio.enabled = false;
                 // Films often open on black frames, so keep frames until the preview
                 // clock passes 5 s and capture that picture instead of the first frame.
                 if let Some(rx) = a.stream.as_ref() {
                     let deadline = Instant::now() + Duration::from_secs(20);
                     while let Some(left) = deadline.checked_duration_since(Instant::now()) {
                         match rx.recv_timeout(left) {
-                            Ok(Ok((buf, size, ms))) => {
+                            Ok(Ok(PreviewPacket::Sound(block))) => a.preview_audio.play(block),
+                            Ok(Ok(PreviewPacket::AudioError(e))) => a.preview_audio.error = Some(e),
+                            Ok(Ok(PreviewPacket::Picture(buf, size, ms))) => {
                                 a.viewport.publish_program(
                                     buf,
                                     crate::preview_viewport::Size::new(size.0, size.1),
@@ -161,15 +202,15 @@ pub fn run(mut skip_disc: Option<&str>, snapshot: Option<&str>, screen: &str) ->
                     }
                 }
                 if let Some(out) = std::env::var_os("DISC_SNAPSHOT_AUDIO_LOG") {
-                    use std::sync::atomic::Ordering::Relaxed;
+                    use crate::preview_audio::PreviewAudio;
                     let s = &a.preview_audio;
                     let line = format!(
                         "preview audio: decoded_samples={} peak={} ({:.1} dBFS) recent_peak={} ({:.1} dBFS) frame_ms={}\n",
-                        s.samples.load(Relaxed),
-                        s.peak.load(Relaxed),
-                        media::PreviewAudio::db(s.peak.load(Relaxed)),
-                        s.recent_peak.load(Relaxed),
-                        media::PreviewAudio::db(s.recent_peak.load(Relaxed)),
+                        s.samples,
+                        s.peak,
+                        PreviewAudio::db(s.peak),
+                        s.recent_peak,
+                        PreviewAudio::db(s.recent_peak),
                         a.ms
                     );
                     let _ = std::fs::write(out, line);
@@ -541,7 +582,11 @@ pub fn run(mut skip_disc: Option<&str>, snapshot: Option<&str>, screen: &str) ->
         if sync_wayland_text_input(win, &a) {
             dirty = true;
         }
-        if a.page == Page::Operations && (a.operation.running || a.operation.color_preview_rx.is_some()) { dirty = true; }
+        if a.page == Page::Operations && (a.operation.running || a.operation.color_preview_rx.is_some()
+            || a.operation.prompter.as_ref().is_some_and(|frame| frame.due()))
+        {
+            dirty = true;
+        }
         #[cfg(target_os = "linux")]
         if wayland::preedit(win) != last_preedit {
             dirty = true;
@@ -594,7 +639,9 @@ pub fn run(mut skip_disc: Option<&str>, snapshot: Option<&str>, screen: &str) ->
     crate::dvd_remote_window::close_active_window();
     crate::desktop_audio_loopback::shutdown();
     let audio_result = crate::per_app_audio::shutdown();
-    studio_result.and(audio_result)
+    let exit_result = studio_result.and(audio_result);
+    disc_os_ffi::compute::finish_process_exit_if_npu_detached(if exit_result.is_ok() { 0 } else { 1 });
+    exit_result
 }
 #[cfg(target_os = "linux")]
 fn sync_wayland_text_input(win: H, app: &App) -> bool {

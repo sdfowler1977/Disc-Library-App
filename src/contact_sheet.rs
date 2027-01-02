@@ -1003,6 +1003,11 @@ pub(crate) fn encode_canvas(
     height: usize,
     canvas: &[u32],
 ) -> R<Vec<u8>> {
+    if width == 0 || height == 0 {
+        return Err(format!(
+            "image dimensions ({width}x{height}) must be positive"
+        ));
+    }
     match format {
         Format::Png => crate::snapshot_png::try_encode(width, height, canvas, &[]),
         Format::Jpeg => {

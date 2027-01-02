@@ -65,10 +65,16 @@ struct Api {
     sync: unsafe extern "C" fn() -> i32,
 }
 
+/// Whether the Linux process environment masks GPU compute devices from
+/// visibility.
+pub(crate) fn accelerators_masked() -> bool {
+    std::env::var_os("CUDA_VISIBLE_DEVICES").is_some_and(|s| s.is_empty() || s == "-1")
+}
+
 impl Api {
     fn open() -> Result<Self, String> {
-        if std::env::var_os("CUDA_VISIBLE_DEVICES").is_some_and(|s| s.is_empty() || s == "-1") {
-            return Err("GPU disabled by CUDA_VISIBLE_DEVICES".into());
+        if accelerators_masked() {
+            return Err("GPU disabled by host device visibility mask".into());
         }
         // SAFETY: NUL-terminated constant, Linux loader returns an owned handle or null.
         let raw = unsafe { dlopen(c"libcuda.so.1".as_ptr(), 2) };

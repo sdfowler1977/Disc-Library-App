@@ -24,10 +24,19 @@ const FINGERPRINT_WINDOW: u64 = 64 * 1024;
 /// The full content digest of a file: the SHA-256 of every byte, read in
 /// fixed-size chunks so a large rip is never held in memory.
 pub fn content_digest(path: &std::path::Path) -> Result<String, String> {
+    content_digest_with_check(path, || Ok(()))
+}
+
+/// Allow a media job to stop between reads of a feature-length source.
+pub fn content_digest_with_check(
+    path: &std::path::Path,
+    check: impl Fn() -> Result<(), String>,
+) -> Result<String, String> {
     let mut file = File::open(path).map_err(|e| format!("Cannot open {}: {e}", path.display()))?;
     let mut digest = Sha256::new();
     let mut buffer = vec![0u8; CHUNK];
     loop {
+        check()?;
         let read = file
             .read(&mut buffer)
             .map_err(|e| format!("Cannot read {}: {e}", path.display()))?;

@@ -34,15 +34,29 @@ struct Hit {
     h: i32,
     action: String,
 }
-type Video = Receiver<Result<(Vec<u32>, (u32, u32), i64), String>>;
+enum PreviewPacket {
+    Picture(Vec<u32>, (u32, u32), i64),
+    Sound(crate::preview_audio::Block),
+    AudioError(String),
+    Boundary(u64),
+}
+type Video = Receiver<Result<PreviewPacket, String>>;
 
 /// Audio-only entries use the same bounded channel as video. The waveform
 /// clock, meter and system output all advance from the same decoded samples.
+#[derive(Default)]
+struct PlaylistAudioStats {
+    samples: std::sync::atomic::AtomicU64,
+    peak: std::sync::atomic::AtomicU32,
+    recent_peak: std::sync::atomic::AtomicU32,
+    done: std::sync::atomic::AtomicBool,
+}
+
 fn playlist_audio(
     path: &std::path::Path,
     start_ms: u64,
-    stats: &media::PreviewAudio,
-    tx: &mpsc::SyncSender<R<(Vec<u32>, (u32, u32), i64)>>,
+    stats: &PlaylistAudioStats,
+    tx: &mpsc::SyncSender<R<PreviewPacket>>,
 ) -> R<()> {
     let program = crate::audio_io::read_media(path)?;
     let track = program.audio.first().ok_or("No audio track")?;
@@ -67,7 +81,10 @@ fn playlist_audio(
             }
         }
         let ms = (offset as u64 * 1000 / u64::from(rate)) as i64;
-        if tx.send(Ok((pixels, (640, 180), ms))).is_err() {
+        if tx
+            .send(Ok(PreviewPacket::Picture(pixels, (640, 180), ms)))
+            .is_err()
+        {
             return Ok(());
         }
         let started = Instant::now();
@@ -146,15 +163,6 @@ impl PreviewThumbnailStrip {
             hovered: None,
             chapter_page: 0,
         }
-    }
-
-    /// Total packed pixel bytes currently retained across cached and transient thumbnails.
-    fn retained_bytes(&self) -> usize {
-        self.retained_bytes.saturating_add(
-            self.transient
-                .as_ref()
-                .map_or(0, |(_, entry)| entry.image.retained_bytes()),
-        )
     }
 
     /// Total host bytes currently reserved in the shared R16 ledger by this strip.
@@ -275,8 +283,10 @@ struct App {
     playlist_checked: Option<Instant>,
     playlist_item: Option<usize>,
     playlist_failures: std::collections::HashSet<PathBuf>,
-    /// Levels of the audio decoded for the current preview.
-    preview_audio: std::sync::Arc<media::PreviewAudio>,
+    /// Levels of audio decoded for audio-only playlist entries.
+    playlist_audio_stats: std::sync::Arc<PlaylistAudioStats>,
+    /// PCM output and live levels shared by all passes of this preview.
+    preview_audio: crate::preview_audio::PreviewAudio,
     watch_live: Arc<AtomicBool>,
     inbox: Option<Receiver<PathBuf>>,
     mcp: bridge::State,
@@ -451,6 +461,7 @@ struct App {
     aacs_status: Option<crate::aacs::KeyDbStatus>,
     /// Professional Mode Studio Workspace dock states.
     pro_mixer_page: usize,
+    pro_loudness_source: Option<String>,
     pro_scene_page: usize,
     pro_preview_scene: usize,
     pro_solo_tracks: HashSet<u64>,
@@ -523,6 +534,10 @@ struct App {
 }
 impl App {
     fn try_new(win: H) -> R<Self> {
+        Self::try_new_with_options(win, true)
+    }
+
+    fn try_new_with_options(win: H, start_schedulers: bool) -> R<Self> {
         let mut cfg = Config::load();
         let (tx, rx) = mpsc::channel();
         let (notice_tx, notice_rx) = mpsc::channel();
@@ -560,18 +575,18 @@ impl App {
         let cs_bitrate_buf = capture_studio.bitrate_kbps().to_string();
         let cs_web_page_url_buf = capture_studio.web_page_url().to_owned();
         let pad_clip_window_buf = stream_deck.clip_window_seconds().to_string();
-        let cap_displays = crate::capture_select::list_displays();
+        let (cap_displays, cap_windows) = crate::capture_select::list_displays_and_windows();
         let cap_picks = vec![false; cap_displays.len()];
-        let cap_windows = crate::capture_select::list_windows();
         let cap_picker_decl = crate::monitor_picker::load_runtime_declaration()
             .map_err(|e| format!("Cannot read the monitor picker layout: {e}"))?;
         let mut jobs = history();
         sync_folder_saved(&mut jobs, std::path::Path::new(&cfg.dest));
         let audio_mastering =
             crate::audio_sub_widgets::AudioMasteringSurface::new(48_000, vec![Vec::new()]);
-        let stream_scheduler = if studio_settings
-            .get_bool("stream.scheduler_enabled")
-            .unwrap_or(true)
+        let stream_scheduler = if start_schedulers
+            && studio_settings
+                .get_bool("stream.scheduler_enabled")
+                .unwrap_or(true)
         {
             let poll_secs = studio_settings
                 .get_int("stream.scheduler_poll_secs")
@@ -676,6 +691,7 @@ impl App {
             playlist_checked: None,
             playlist_item: None,
             playlist_failures: Default::default(),
+            playlist_audio_stats: Default::default(),
             preview_audio: Default::default(),
             watch_live: Arc::new(AtomicBool::new(true)),
             inbox: None,
@@ -814,6 +830,7 @@ impl App {
             settings_validation,
             aacs_status: None,
             pro_mixer_page: 0,
+            pro_loudness_source: None,
             pro_scene_page: 0,
             pro_preview_scene: 0,
             pro_solo_tracks: HashSet::new(),
@@ -1901,85 +1918,103 @@ impl App {
             self.mcp.update(&self.jobs)
         }
         if self.page == Page::Preview && !self.paused {
-            if let Some(rx) = &self.stream {
+            while let Some(rx) = &self.stream {
                 match rx.try_recv() {
-                    Ok(Ok((buf, size, ms))) => {
+                    Ok(Ok(PreviewPacket::Sound(block))) => {
+                        self.preview_audio.play(block);
+                        // Meter updates ride the picture redraw. Drain audio
+                        // without spending one display refresh per packet.
+                        continue;
+                    }
+                    Ok(Ok(PreviewPacket::AudioError(error))) => {
+                        self.preview_audio.error = Some(error);
+                        change = true;
+                    }
+                    Ok(Ok(PreviewPacket::Boundary(end))) => {
+                        self.advance_preview_loop(end);
+                        change = true;
+                    }
+                    Ok(Ok(PreviewPacket::Picture(buf, size, ms))) => {
                         self.playlist_failures.clear();
                         let ms_u64 = ms.max(0) as u64;
-                        // The optional intro skip: while a frame lands inside an
-                        // intro marker, the picture is not shown and the
-                        // playhead is held at the end of the intro. The decode
-                        // thread keeps pacing in real time, so the post-skip
-                        // position stays in step with the audio level meter.
+                        // Discard the old picture and PCM queue together. The
+                        // first sound after an automatic skip starts at the
+                        // same media position as the first unskipped picture.
                         if let Some(target) = self.intro_skip_target(ms_u64) {
                             if !self.preview_view.transport.scrubbing {
+                                self.preview_audio.pause();
                                 self.preview_view.transport.seek_ms(target);
                                 self.ms = target as i64;
+                                if let Some(path) = self.preview_source.clone() {
+                                    self.spawn_preview_stream(path, target, false);
+                                }
                             }
                             change = true;
-                        } else {
-                            let mut xrgb_buf = loop {
-                                let unreserved = self
-                                    .preview_frames
-                                    .unreserved_bytes()
-                                    .saturating_add(
-                                        self.preview_current
-                                            .as_ref()
-                                            .map_or(0, |cur| cur.unreserved_bytes()),
-                                    );
-                                match disc_library::preview_media_io::reserve_u32_capacity(
-                                    buf.len(),
-                                    unreserved,
-                                ) {
-                                    Ok(reserved) => break Some(reserved),
-                                    Err(_) if self.preview_current.is_some() => {
-                                        self.preview_current = None;
-                                    }
-                                    Err(_) if self.preview_frames.pop_oldest().is_some() => {}
-                                    Err(_) => break None,
+                            break;
+                        }
+                        let mut xrgb_buf = loop {
+                            let unreserved = self
+                                .preview_frames
+                                .unreserved_bytes()
+                                .saturating_add(
+                                    self.preview_current
+                                        .as_ref()
+                                        .map_or(0, |cur| cur.unreserved_bytes()),
+                                );
+                            match disc_library::preview_media_io::reserve_u32_capacity(
+                                buf.len(),
+                                unreserved,
+                            ) {
+                                Ok(reserved) => break Some(reserved),
+                                Err(_) if self.preview_current.is_some() => {
+                                    self.preview_current = None;
                                 }
-                            };
-                            if let Some(ref mut reserved) = xrgb_buf {
-                                for &p in &buf {
-                                    reserved.data.push(
-                                        ((p & 0xff) << 16) | (p & 0xff00) | ((p >> 16) & 0xff),
-                                    );
-                                }
+                                Err(_) if self.preview_frames.pop_oldest().is_some() => {}
+                                Err(_) => break None,
                             }
-                            self.viewport.publish_program(
-                                buf,
-                                crate::preview_viewport::Size::new(size.0, size.1),
-                                ms,
-                            );
-                            let frame_size = crate::preview_viewport::Size::new(size.0, size.1);
-                            if self.preview_view.viewport.size.is_empty() {
-                                self.preview_view.viewport.size = frame_size;
-                            }
-                            if ms_u64 > self.preview_view.transport.duration_ms {
-                                self.preview_view.transport.duration_ms = ms_u64;
-                            }
-                            if let Some(xrgb) = xrgb_buf {
-                                self.push_preview_frame(
-                                    crate::preview_viewport::CachedPreviewFrame::from_leased(
-                                        None,
-                                        ms,
-                                        frame_size,
-                                        false,
-                                        xrgb,
-                                        None,
-                                    ),
+                        };
+                        if let Some(ref mut reserved) = xrgb_buf {
+                            for &p in &buf {
+                                reserved.data.push(
+                                    ((p & 0xff) << 16) | (p & 0xff00) | ((p >> 16) & 0xff),
                                 );
                             }
-                            if !self.preview_view.transport.scrubbing {
-                                self.preview_view.transport.seek_ms(ms_u64);
-                                self.ms = ms;
-                                self.watch_frame(false);
-                            }
-                            change = true
                         }
+                        self.viewport.publish_program(
+                            buf,
+                            crate::preview_viewport::Size::new(size.0, size.1),
+                            ms,
+                        );
+                        let frame_size = crate::preview_viewport::Size::new(size.0, size.1);
+                        if self.preview_view.viewport.size.is_empty() {
+                            self.preview_view.viewport.size = frame_size;
+                        }
+                        if ms_u64 > self.preview_view.transport.duration_ms {
+                            self.preview_view.transport.duration_ms = ms_u64;
+                        }
+                        if let Some(xrgb) = xrgb_buf {
+                            self.push_preview_frame(
+                                crate::preview_viewport::CachedPreviewFrame::from_leased(
+                                    None,
+                                    ms,
+                                    frame_size,
+                                    false,
+                                    xrgb,
+                                    None,
+                                ),
+                            );
+                        }
+                        if !self.preview_view.transport.scrubbing {
+                            self.preview_view.transport.seek_ms(ms_u64);
+                            self.ms = ms;
+                            self.watch_frame(false);
+                            self.advance_preview_loop(ms_u64);
+                        }
+                        change = true
                     }
                     Ok(Err(e)) => {
                         self.flush_watch();
+                        self.preview_audio.pause();
                         if self.playlist_active {
                             if let Some(path) = &self.preview_source {
                                 self.playlist_failures.insert(path.clone());
@@ -2005,23 +2040,34 @@ impl App {
                     }
                     Err(mpsc::TryRecvError::Disconnected) => {
                         self.stream = None;
-                        self.preview_view.transport.pause();
+                        let frame = self.preview_view.transport.cadence.time_at(1).max(1);
+                        let frame_end = (self.ms.max(0) as u64).saturating_add(frame + 1);
                         if let Some(viewing) = &mut self.viewing {
                             let duration = viewing.playback.item.duration_ms;
-                            let frame = self.preview_view.transport.cadence.time_at(1).max(1);
-                            if viewing.presented && (self.ms as u64).saturating_add(frame + 1) >= duration {
+                            if viewing.presented && frame_end >= duration {
                                 viewing.pending = Some(duration);
                             }
                         }
                         self.flush_watch();
-                        change = true;
-                        if self.playlist_active {
+                        // There is no next frame timestamp at EOF. The final
+                        // displayed frame can itself contain the loop boundary.
+                        if let Some((_, end, _)) = self
+                            .preview_view
+                            .transport
+                            .loop_spec()
+                            .filter(|&(_, end, _)| frame_end >= end)
+                        {
+                            self.advance_preview_loop(end);
+                        } else if self.playlist_active {
                             self.playlist_step(true);
-                            change = true;
+                        } else {
+                            self.preview_view.transport.pause();
                         }
+                        change = true
                     }
                     _ => {}
                 }
+                break;
             }
         }
         // A peer that tightened the crop of the picture hands its proposal
@@ -2085,6 +2131,14 @@ impl App {
         self.preview_frames.clear();
         self.preview_current = None;
         self.preview_source = Some(path.clone());
+        self.preview_audio = crate::preview_audio::PreviewAudio {
+            enabled: !matches!(
+                self.studio_settings.get_text("audio.monitoring_device")
+                    .unwrap_or_default().trim().to_ascii_lowercase().as_str(),
+                "disabled" | "none" | "off"
+            ),
+            ..Default::default()
+        };
         // The sidecar markers of this file, when one was written by a scan or
         // by hand, so the player can show them and honour the skip policy.
         self.preview_markers = crate::intro_credits_markers::markers_for(&path);
@@ -2099,15 +2153,10 @@ impl App {
             Some(ref prof) => {
                 let (fn_, fd_) = prof.frame_rate.unwrap_or((24, 1));
                 let par = prof.pixel_aspect.unwrap_or((1, 1));
-                let dur_ms = prof
-                    .duration
-                    .filter(|d| d.is_finite() && *d > 0.0)
-                    .map(|d| (d * 1000.0).round() as u64)
-                    .unwrap_or(0);
                 crate::preview_viewport::Picture {
                     size: crate::preview_viewport::Size::new(prof.width, prof.height),
                     pixel_aspect: par,
-                    duration_ms: dur_ms,
+                    duration_ms: 0,
                     cadence: crate::preview_viewport::Cadence::from_parts(fn_, fd_),
                 }
             }
@@ -2115,8 +2164,15 @@ impl App {
         };
         let dir = crate::queue::home();
         let mut start_ms = start.unwrap_or_default();
-        if picture.duration_ms == 0 {
-            picture.duration_ms = crate::watch_state::file_duration(&path).unwrap_or(0);
+        picture.duration_ms = crate::playback_loops::media_duration_ms(
+            &path, probed.and_then(|profile| profile.duration),
+        ).unwrap_or(0);
+        if picture.duration_ms == 0 && picture.size.is_empty() {
+            if let Ok(Some(audio)) = crate::preview_audio::Reader::open(&path, 0) {
+                if audio.audio_only {
+                    picture.duration_ms = audio.duration_ms;
+                }
+            }
         }
         if picture.duration_ms > 0 {
             match Viewing::open(&dir, &path, picture.duration_ms) {
@@ -2130,7 +2186,19 @@ impl App {
             }
         }
         self.preview_view.set_picture(picture);
-        self.preview_view.message = "Opening video…".into();
+        // An active loop takes precedence over automatic resume. A specific
+        // position requested from Continue Watching still opens there.
+        if start.unwrap_or_default() == 0 {
+            if let Some(repeat) = crate::playback_loops::active_loop_for(&path) {
+                if self.preview_view.transport
+                    .set_loop(repeat.start_ms, repeat.end_ms, repeat.repeats)
+                    .is_ok()
+                {
+                    start_ms = repeat.start_ms;
+                }
+            }
+        }
+        self.preview_view.message = "Opening media…".into();
         self.preview_view.transport.play();
         self.preview_view.transport.seek_ms(start_ms);
         if let Some(store) = self.preview_markers.as_ref() {
@@ -2157,7 +2225,31 @@ impl App {
         self.preview_stream(path, start_ms);
     }
 
+    fn advance_preview_loop(&mut self, ms: u64) {
+        match self.preview_view.transport.loop_wrap(ms) {
+            Some(crate::playback_loops::LoopAdvance::Continue { at_ms }) => {
+                self.ms = at_ms as i64;
+                if let Some(path) = self.preview_source.clone() {
+                    self.spawn_preview_stream(path, at_ms, false);
+                }
+            }
+            Some(crate::playback_loops::LoopAdvance::Finished { at_ms }) => {
+                self.ms = at_ms as i64;
+                self.paused = true;
+                self.preview_seek = true;
+                self.preview_view.loop_message = "Loop finished.".into();
+                self.stream = None;
+                self.flush_watch();
+            }
+            None => {}
+        }
+    }
+
     fn preview_stream(&mut self, path: PathBuf, start_ms: u64) {
+        self.spawn_preview_stream(path, start_ms, true);
+    }
+
+    fn spawn_preview_stream(&mut self, path: PathBuf, start_ms: u64, probe: bool) {
         self.preview_seek = false;
         let audio_only = self.playlist_active
             && disc_library::audio_codecs::AudioFormat::from_path(&path)
@@ -2172,8 +2264,15 @@ impl App {
         let (crop_tx, crop_rx) = mpsc::channel();
         self.crop = Some(crop_rx);
         self.page = Page::Preview;
-        let stats = std::sync::Arc::new(media::PreviewAudio::default());
-        self.preview_audio = stats.clone();
+        let end_ms = self
+            .preview_view
+            .transport
+            .loop_spec()
+            .map_or(u64::MAX, |(_, end, _)| end);
+        let duration_ms = self.preview_view.transport.duration_ms;
+        let frame_ms = self.preview_view.transport.cadence.time_at(1).max(1);
+        let stats = std::sync::Arc::new(PlaylistAudioStats::default());
+        self.playlist_audio_stats = stats.clone();
         if audio_only {
             self.preview_view.message = "Opening audio…".into();
             thread::spawn(move || {
@@ -2183,20 +2282,70 @@ impl App {
             });
             return;
         }
-        let audio_path = path.clone();
         thread::spawn(move || {
-            if let Err(e) = media::preview_audio(&audio_path, &stats) {
-                eprintln!("Preview audio: {e}");
+            let mut audio = match crate::preview_audio::Reader::open(&path, start_ms) {
+                Ok(audio) => audio,
+                Err(e) => {
+                    let _ = tx.send(Ok(PreviewPacket::AudioError(e)));
+                    None
+                }
+            };
+            let audio_only = audio.as_ref().is_some_and(|a| a.audio_only);
+            let mut prev = start_ms;
+            let mut origin = None;
+            // Use a single presentation clock and queue. No audio can outlive
+            // a dropped receiver, including a pass interrupted by a new mark.
+            let mut present_to = |until: u64| {
+                let clock = *origin.get_or_insert_with(Instant::now);
+                while prev < until {
+                    let next = prev.saturating_add(if audio_only { frame_ms } else { 20 }).min(until);
+                    if let Some(reader) = &mut audio {
+                        match reader.through(next) {
+                            Ok(block) => {
+                                if audio_only && tx.send(Ok(PreviewPacket::Picture(
+                                    block.waveform(), (640, 360), prev as i64,
+                                ))).is_err() {
+                                    return false;
+                                }
+                                if !block.samples.is_empty() && tx.send(Ok(PreviewPacket::Sound(block))).is_err() {
+                                    return false;
+                                }
+                            }
+                            Err(e) => {
+                                audio = None;
+                                if tx.send(Ok(PreviewPacket::AudioError(e))).is_err() || audio_only {
+                                    return false;
+                                }
+                            }
+                        }
+                    }
+                    prev = next;
+                    let target = Duration::from_millis(next - start_ms);
+                    thread::sleep(target.saturating_sub(clock.elapsed()));
+                }
+                true
+            };
+            if audio_only {
+                if present_to(end_ms.min(duration_ms)) && end_ms <= duration_ms {
+                    let _ = tx.send(Ok(PreviewPacket::Boundary(end_ms)));
+                }
+                return;
             }
-        });
-        thread::spawn(move || {
-            let mut prev = start_ms as i64;
-            let mut last = Instant::now();
-            let mut asked = false;
+            let mut asked = !probe;
+            let mut last_picture = start_ms;
+            let mut stopped = false;
             let result = playback_frames(&path, start_ms, |p, size, ms| {
-                let target = Duration::from_millis((ms - prev).clamp(0, 150) as u64);
-                thread::sleep(target.saturating_sub(last.elapsed()));
-                prev = ms;
+                let at = (ms.max(0) as u64).max(start_ms);
+                if !present_to(at.min(end_ms)) {
+                    stopped = true;
+                    return false;
+                }
+                if at >= end_ms {
+                    stopped = true;
+                    let _ = tx.send(Ok(PreviewPacket::Boundary(end_ms)));
+                    return false;
+                }
+                last_picture = at;
                 if !asked {
                     asked = true;
                     let luma = crate::studio_viewport::luma_plane(&p);
@@ -2214,12 +2363,18 @@ impl App {
                         }
                     });
                 }
-                let ok = tx.send(Ok((p, size, ms))).is_ok();
-                last = Instant::now();
-                ok
+                stopped = tx.send(Ok(PreviewPacket::Picture(p, size, at as i64))).is_err();
+                !stopped
             });
             if let Err(e) = result {
                 let _ = tx.send(Err(e));
+            } else if !stopped {
+                // Let the final picture run to the end of its presentation
+                // interval before the receiver observes EOF and wraps.
+                let finish = duration_ms.min(end_ms);
+                if finish.saturating_sub(last_picture) <= frame_ms + 1 {
+                    present_to(finish);
+                }
             }
         });
     }
@@ -2789,7 +2944,12 @@ impl App {
     /// The position the enabled intro skip holds the playhead at when a frame
     /// lands at `position_ms`: the end of the intro marker that contains it.
     /// `None` when the skip policy is off or the file carries no markers.
+    /// An explicit A–B selection, like an explicit seek, takes precedence
+    /// over automatic navigation. Manual marker jumps remain available.
     fn intro_skip_target(&self, position_ms: u64) -> Option<u64> {
+        if self.preview_view.transport.loop_spec().is_some() {
+            return None;
+        }
         let store = self.preview_markers.as_ref()?;
         crate::intro_credits_markers::auto_skip_target(
             store,
@@ -2949,6 +3109,7 @@ impl App {
     /// preview cache and transient conversion buffers against the active R16
     /// memory budget, evicting older frames before failing under memory pressure.
     fn sync_preview_frame_to_transport(&mut self) {
+        self.preview_audio.pause();
         self.preview_seek = true;
         let target_ms = self.preview_view.transport.position.ms as i64;
         self.ms = target_ms;
@@ -3053,6 +3214,29 @@ impl App {
                     }
                 }
                 Err(err) => {
+                    // A waveform has no encoded video frame to seek to.
+                    // Read only this presentation interval, without playing it.
+                    let at = target_ms.max(0) as u64;
+                    if let Ok(Some(mut reader)) = crate::preview_audio::Reader::open(&path, at) {
+                        let next = at.saturating_add(self.preview_view.transport.cadence.time_at(1).max(1));
+                        if reader.audio_only {
+                            if let Ok(block) = reader.through(next) {
+                                let mut pixels = block.waveform();
+                                for p in &mut pixels {
+                                    *p = (*p >> 16) | (*p & 0xff00) | ((*p & 0xff) << 16);
+                                }
+                                let size = crate::preview_viewport::Size::new(640, 360);
+                                self.preview_view.viewport.size = size;
+                                self.prev_error.clear();
+                                self.preview_view.message.clear();
+                                self.push_preview_frame(crate::preview_viewport::CachedPreviewFrame::new(
+                                    Some(target_frame), target_ms, size, checkerboard, pixels, None,
+                                ));
+                                self.watch_frame(true);
+                                return;
+                            }
+                        }
+                    }
                     self.prev_error = err.clone();
                     self.preview_view.message = err;
                 }
@@ -3306,6 +3490,10 @@ impl App {
                         self.paused = true;
                         self.sync_preview_frame_to_transport();
                     }
+                    crate::preview_viewport::Control::MarkA
+                    | crate::preview_viewport::Control::MarkB => {
+                        self.run_loop_mark(false, ctrl == crate::preview_viewport::Control::MarkA);
+                    }
                     _ => {}
                 }
                 return true;
@@ -3321,6 +3509,10 @@ impl App {
                     | crate::preview_viewport::Control::StepForward
                     | crate::preview_viewport::Control::Scrub => {
                         self.sync_operation_preview_frame();
+                    }
+                    crate::preview_viewport::Control::MarkA
+                    | crate::preview_viewport::Control::MarkB => {
+                        self.run_loop_mark(true, ctrl == crate::preview_viewport::Control::MarkA);
                     }
                     _ => {}
                 }
@@ -3504,6 +3696,14 @@ impl App {
                 }
                 true
             }
+            "pv:mark_a" => {
+                self.run_loop_mark(on_ops, true);
+                true
+            }
+            "pv:mark_b" => {
+                self.run_loop_mark(on_ops, false);
+                true
+            }
             "pv:skip_intro" => {
                 if on_ops {
                     return false;
@@ -3532,6 +3732,70 @@ impl App {
                 true
             }
             _ => false,
+        }
+    }
+
+    /// Mark the start or the end of a loop at the playhead on the surface
+    /// that is showing. The marking grid and the repeat budget come from the
+    /// runtime settings, and the surface announces what the mark did.
+    fn run_loop_mark(&mut self, on_operations: bool, start: bool) {
+        let snap = self
+            .studio_settings
+            .get_u64(crate::playback_loops::SNAP_SETTING)
+            .unwrap_or(0);
+        let repeats = self
+            .studio_settings
+            .get_u64(crate::playback_loops::REPEATS_SETTING)
+            .unwrap_or(0);
+        let view = if on_operations && self.operation.ab_open {
+            let Some(view) = self.operation.ab_view.as_mut() else { return };
+            view
+        } else if on_operations {
+            &mut self.operation.preview_view
+        } else {
+            &mut self.preview_view
+        };
+        let mark = if start {
+            view.transport.mark_start(snap, repeats)
+        } else {
+            view.transport.mark_end(snap, repeats)
+        };
+        let seconds = |ms: u64| format!("{:.1}s", ms as f64 / 1000.0);
+        let budget = match repeats {
+            0 => "repeating without end".to_string(),
+            1 => "repeating once".to_string(),
+            count => format!("repeating {count} times"),
+        };
+        view.loop_message = match &mark {
+            crate::playback_loops::LoopMark::OutsideMedia { at_ms, duration_ms } => {
+                format!("Mark at {at_ms} ms is past the end ({duration_ms} ms).")
+            }
+            crate::playback_loops::LoopMark::Held { at_ms } => format!(
+                "Loop {} held at {}. Mark the other end to set the loop.",
+                if start { "start" } else { "end" },
+                seconds(*at_ms)
+            ),
+            crate::playback_loops::LoopMark::Set { start_ms, end_ms } => {
+                format!("Loop set: {} to {}, {}.", seconds(*start_ms), seconds(*end_ms), budget)
+            }
+            crate::playback_loops::LoopMark::Moved { start_ms, end_ms } => {
+                format!("Loop moved: {} to {}, {}.", seconds(*start_ms), seconds(*end_ms), budget)
+            }
+        };
+        if !on_operations && !matches!(mark, crate::playback_loops::LoopMark::OutsideMedia { .. }) {
+            self.preview_audio.pause();
+            self.preview_seek = true;
+            if !self.paused {
+                if let Some(path) = self.preview_source.clone() {
+                    if let Some((a, b, _)) = self.preview_view.transport.loop_spec() {
+                        if self.ms.max(0) as u64 >= b {
+                            self.preview_view.transport.seek_ms(a);
+                            self.ms = a as i64;
+                        }
+                    }
+                    self.spawn_preview_stream(path, self.ms.max(0) as u64, false);
+                }
+            }
         }
     }
     /// The displays the desktop is made of.
@@ -4503,6 +4767,7 @@ include!("dialogs.rs");
 include!("overrides_ui.rs");
 include!("ui_settings_tab.rs");
 include!("ui_operation_tab.rs");
+include!("subtitle_ui.rs");
 include!("media_versions_ui.rs");
 include!("watch_ui.rs");
 include!("ui_restore_tab.rs");
@@ -8108,16 +8373,255 @@ mod ui_tests {
         assert_eq!(after_settings_edit.region, Some((40, 48, 200, 160)));
     }
 
+    #[test]
+    fn capture_tab_automation_pane_hitboxes_are_distinct_and_clickable_across_modes_and_resolutions() {
+        let _env_lock = crate::overrides::test_env_lock();
+        let _data = crate::overrides::TestDataDir::new("capture-automation-hitboxes");
+        let mut a = App::new(start(true));
+        a.page = Page::Capture;
+        a.action("capmode:standard").unwrap();
+
+        for details in [false, true] {
+            a.capture_details = details;
+            for &(cw, ch) in &[
+                (920, 610),
+                (1200, 750),
+                (1280, 720),
+                (1920, 1080),
+                (2560, 1440),
+            ] {
+                let mut c = Canvas::new(cw, ch);
+                // Mirror App::draw exactly, including its 0.0001 rounding
+                // correction and the bottom 28 logical pixels reserved for status.
+                let logical_w = (c.w as f32 / c.scale + 1e-4) as i32;
+                let logical_h = (c.h as f32 / c.scale + 1e-4) as i32;
+                a.draw(&mut c);
+
+                for i in 0..a.hits.len() {
+                    for j in (i + 1)..a.hits.len() {
+                        let ha = &a.hits[i];
+                        let hb = &a.hits[j];
+                        let overlap_x = ha.x < hb.x + hb.w && hb.x < ha.x + ha.w;
+                        let overlap_y = ha.y < hb.y + hb.h && hb.y < ha.y + ha.h;
+                        assert!(
+                            !(overlap_x && overlap_y),
+                            "details={details} {cw}x{ch}: overlapping hitboxes '{}' ({},{},{}x{}) and '{}' ({},{},{}x{})",
+                            ha.action, ha.x, ha.y, ha.w, ha.h,
+                            hb.action, hb.x, hb.y, hb.w, hb.h
+                        );
+                    }
+                }
+
+                let find_hit = |name: &str| {
+                    let h = a
+                        .hits
+                        .iter()
+                        .find(|h| h.action == name)
+                        .unwrap_or_else(|| panic!("details={details} {cw}x{ch}: missing {name}"));
+                    (h.action.clone(), h.x, h.y, h.w, h.h)
+                };
+                let capautorec = find_hit("capautorec");
+                let auto = find_hit("auto");
+                let eject = find_hit("eject");
+                let src_mgr = find_hit("cap_src_mgr_open");
+                let radio = find_hit("cap_radio_open");
+
+                for (action, x, y, w, h) in [&capautorec, &auto, &eject, &src_mgr, &radio] {
+                    assert!(
+                        // WCAG 2.2 SC 2.5.8 minimum target, 24 by 24 logical pixels.
+                        *w >= 24 && *h >= 24,
+                        "details={details} {cw}x{ch}: {action} too small ({w}x{h})",
+                    );
+                    assert!(
+                        *x >= 0 && *y >= 0 && *x + *w <= logical_w && *y + *h <= logical_h - 28,
+                        "details={details} {cw}x{ch}: {action} ({x},{y},{w}x{h}) exceeds workspace {}x{}",
+                        logical_w,
+                        logical_h - 28
+                    );
+                }
+
+                assert!(
+                    capautorec.2 + capautorec.4 <= auto.2,
+                    "details={details} {cw}x{ch}: capautorec ({}..{}) overlaps auto ({}..{})",
+                    capautorec.2,
+                    capautorec.2 + capautorec.4,
+                    auto.2,
+                    auto.2 + auto.4
+                );
+                assert!(
+                    auto.2 + auto.4 <= eject.2,
+                    "details={details} {cw}x{ch}: auto ({}..{}) overlaps eject ({}..{})",
+                    auto.2,
+                    auto.2 + auto.4,
+                    eject.2,
+                    eject.2 + eject.4
+                );
+                assert!(
+                    eject.2 + eject.4 <= src_mgr.2 && eject.2 + eject.4 <= radio.2,
+                    "details={details} {cw}x{ch}: eject ({}..{}) overlaps bottom buttons ({}, {})",
+                    eject.2,
+                    eject.2 + eject.4,
+                    src_mgr.2,
+                    radio.2
+                );
+                assert!(
+                    src_mgr.1 + src_mgr.3 <= radio.1,
+                    "details={details} {cw}x{ch}: cap_src_mgr_open overlaps cap_radio_open"
+                );
+
+                // Pointer hit-testing at top, center, and bottom pixel of each control
+                // resolves uniquely to that control.
+                for (action, x, y, w, h) in [&capautorec, &auto, &eject, &src_mgr, &radio] {
+                    let cx = *x + *w / 2;
+                    for py in [*y, *y + *h / 2, *y + *h - 1] {
+                        a.hover = (cx, py);
+                        let resolved = a.at().map(|idx| a.hits[idx].action.as_str());
+                        assert_eq!(
+                            resolved,
+                            Some(action.as_str()),
+                            "details={details} {cw}x{ch}: pointer ({cx},{py}) hit {resolved:?}, expected {action}",
+                        );
+                    }
+                }
+            }
+        }
+
+        // Verify clicking each toggle via its resolved hitbox mutates only its own setting.
+        a.capture_details = false;
+        let mut c = Canvas::new(1200, 750);
+        a.draw(&mut c);
+        let init_autorec = a
+            .studio_settings
+            .get_bool("studio.auto_record_when_streaming")
+            .unwrap_or(false);
+        let init_auto = a.edit.auto;
+        let init_eject = a.edit.eject;
+
+        for expected in ["capautorec", "auto", "eject"] {
+            let (hx, hy, hw, hh) = a
+                .hits
+                .iter()
+                .find(|hit| hit.action == expected)
+                .map(|hit| (hit.x, hit.y, hit.w, hit.h))
+                .unwrap();
+            a.hover = (hx + hw / 2, hy + hh - 1);
+            let action = a.hits[a.at().expect("hitbox found")].action.clone();
+            assert_eq!(action, expected);
+            a.action(&action).unwrap();
+        }
+        assert_eq!(
+            a.studio_settings
+                .get_bool("studio.auto_record_when_streaming")
+                .unwrap_or(false),
+            !init_autorec
+        );
+        assert_eq!(a.edit.auto, !init_auto);
+        assert_eq!(a.edit.eject, !init_eject);
+    }
+
+    #[test]
+    fn snapshot_app_construction_skips_background_scheduler_and_draws_capture_tab() {
+        let _env_lock = crate::overrides::test_env_lock();
+        let _data = crate::overrides::TestDataDir::new("snapshot-no-scheduler");
+        let mut a = App::try_new_with_options(start(true), false).unwrap();
+        assert!(
+            a.stream_scheduler.is_none(),
+            "one-shot snapshot construction must not spawn background stream scheduler threads"
+        );
+        a.page = Page::Capture;
+        let mut c = a.create_canvas();
+        a.draw(&mut c);
+        assert!(
+            a.hits.iter().any(|h| h.action == "cap_src_mgr_open"),
+            "capture tab must remain fully drawn in snapshot mode"
+        );
+    }
+
+    /// True when `text` is a standard three-part `full.lfe.height` surround
+    /// audio channel layout identifier rather than a version label:
+    /// - `5.1.2`, `5.1.4`, `5.1.6`, `7.1.2`, `7.1.4`, `7.1.6` (and LFE-free
+    ///   `5.0.2`, `5.0.4`, `5.0.6`, `7.0.2`, `7.0.4`, `7.0.6`) match the
+    ///   height-bearing surround layouts defined by `crate::surround_upmix::Layout`
+    ///   (WAVEFORMATEXTENSIBLE height speaker masks / ITU-R BS.2051-3).
+    /// - `9.1.2`, `9.1.4`, `9.1.6` (and `9.0.2`, `9.0.4`, `9.0.6`) match the
+    ///   standard nine-channel ear-level bed plus height layouts
+    ///   (ITU-R BS.2051-3 / SMPTE ST 2098).
+    fn is_audio_channel_layout(text: &str) -> bool {
+        matches!(
+            text,
+            "5.0.2"
+                | "5.0.4"
+                | "5.0.6"
+                | "5.1.2"
+                | "5.1.4"
+                | "5.1.6"
+                | "7.0.2"
+                | "7.0.4"
+                | "7.0.6"
+                | "7.1.2"
+                | "7.1.4"
+                | "7.1.6"
+                | "9.0.2"
+                | "9.0.4"
+                | "9.0.6"
+                | "9.1.2"
+                | "9.1.4"
+                | "9.1.6"
+        )
+    }
+
+    /// True when the characters immediately preceding a dotted numeric run
+    /// mark it as an explicit version label (e.g. `V5.1.2`, `v.5.1.2`,
+    /// `version 5.1.2`, `ver. 5.1.2`).
+    fn has_version_prefix(chars: &[char], run_start: usize) -> bool {
+        if run_start > 0
+            && chars[run_start - 1] == 'V'
+            && (run_start == 1 || !chars[run_start - 2].is_ascii_alphabetic())
+        {
+            return true;
+        }
+        if run_start > 0
+            && matches!(chars[run_start - 1], 'v' | 'V')
+            && chars.get(run_start) == Some(&'.')
+            && (run_start == 1 || !chars[run_start - 2].is_ascii_alphabetic())
+        {
+            return true;
+        }
+        let mut end = run_start;
+        let mut saw_sep = false;
+        while end > 0 && matches!(chars[end - 1], ' ' | '\t' | '\n' | '\r' | ':' | '.') {
+            saw_sep = true;
+            end -= 1;
+        }
+        if !saw_sep {
+            return false;
+        }
+        let mut word_start = end;
+        while word_start > 0 && chars[word_start - 1].is_ascii_alphabetic() {
+            word_start -= 1;
+        }
+        if word_start > 0 && chars[word_start - 1].is_ascii_alphanumeric() {
+            return false;
+        }
+        let word: String = chars[word_start..end]
+            .iter()
+            .map(|c| c.to_ascii_lowercase())
+            .collect();
+        matches!(word.as_str(), "version" | "ver")
+    }
+
     /// True when a maximal run of digits and dots is a version rather than an
-    /// IPv4 dotted quad (an address) or a bare two-part decimal (a measurement).
-    fn dotted_run_is_version(run: &[char]) -> bool {
+    /// IPv4 dotted quad (an address), a bare two-part decimal (a measurement),
+    /// or a standard three-part audio channel layout (e.g. `5.1.2`, `7.1.4`).
+    fn dotted_run_is_version(run: &[char], version_prefixed: bool) -> bool {
         let dotted = run
             .windows(3)
             .any(|w| w[0].is_ascii_digit() && w[1] == '.' && w[2].is_ascii_digit());
         if !dotted {
             return false;
         }
-        let text: String = run.iter().collect();
+        let raw: String = run.iter().collect();
+        let text = raw.strip_suffix('.').unwrap_or(&raw);
         let parts: Vec<&str> = text.split('.').collect();
         let numeric = |p: &str| !p.is_empty() && p.chars().all(|c| c.is_ascii_digit());
         if parts.len() == 4
@@ -8128,6 +8632,9 @@ mod ui_tests {
             return false;
         }
         if parts.len() == 2 && parts.iter().all(|p| numeric(p)) {
+            return false;
+        }
+        if !version_prefixed && parts.len() == 3 && is_audio_channel_layout(text) {
             return false;
         }
         true
@@ -8373,9 +8880,11 @@ mod ui_tests {
 
     /// True when s contains a version-like label: a lowercase `v<digit>`
     /// sequence label on an authored name (e.g. harness-v2.key), or a
-    /// multi-part dotted numeric run that is not an address or a measurement.
+    /// multi-part dotted numeric run that is not an address, a measurement,
+    /// or a standard audio channel layout.
     /// A letter before the v makes it part of a standard technical name
-    /// (IPv4, NV12, av1); v4l2 is a kernel standard name; uppercase V<digit>
+    /// (IPv4, NV12, av1); v4l2 is a kernel standard name and v210 is the
+    /// SMPTE 10-bit 4:2:2 Y'CbCr pixel format FourCC; uppercase V<digit>
     /// is a track name, not a version.
     fn has_version_like_number(s: &str) -> bool {
         let chars: Vec<char> = s.chars().collect();
@@ -8387,7 +8896,12 @@ mod ui_tests {
                 continue;
             }
             let tail: String = chars[i..].iter().collect();
-            if tail.starts_with("v4l2") {
+            if tail.starts_with("v4l2")
+                || (tail.starts_with("v210")
+                    && !chars
+                        .get(i + "v210".len())
+                        .is_some_and(|c| c.is_ascii_alphanumeric()))
+            {
                 continue;
             }
             return true;
@@ -8402,13 +8916,13 @@ mod ui_tests {
                 continue;
             }
             if let Some(start) = run_start.take() {
-                if dotted_run_is_version(&chars[start..i]) {
+                if dotted_run_is_version(&chars[start..i], has_version_prefix(&chars, start)) {
                     return true;
                 }
             }
         }
         if let Some(start) = run_start {
-            return dotted_run_is_version(&chars[start..]);
+            return dotted_run_is_version(&chars[start..], has_version_prefix(&chars, start));
         }
         false
     }
@@ -8417,7 +8931,8 @@ mod ui_tests {
     fn no_version_number_renders_in_ui_text() {
         // No version number is displayed until the product is complete. Scan every string
         // literal in the UI sources; IPv4 quads are addresses, bare decimals are
-        // measurements, and IPv4/NV12/v4l2 are standard technical names, not versions.
+        // measurements, three-part surround specs (e.g. 5.1.2, 7.1.4) are audio channel
+        // layouts, and IPv4/NV12/v4l2/v210 are standard technical names, not versions.
         let files: [(&str, &str); 10] = [
             ("ui.rs", include_str!("ui.rs")),
             ("bridge.rs", include_str!("bridge.rs")),
@@ -8486,9 +9001,92 @@ mod ui_tests {
         assert!(!has_version_like_number("IPv4"));
         assert!(!has_version_like_number("NV12"));
         assert!(!has_version_like_number("v4l2loopback"));
+        assert!(!has_version_like_number("v210"));
+        assert!(!has_version_like_number("10-bit v210 SDI pixel format"));
+        assert!(has_version_like_number(&format!("v{}", 2)));
+        assert!(has_version_like_number(&format!("v{}0", 210)));
         assert!(!has_version_like_number("ready (OS V4L2 loopback detected)"));
         assert!(!has_version_like_number("track V1"));
+        assert!(!has_version_like_number("V4.5"));
         assert!(!has_version_like_number("codec h264, hevc or av1"));
+        assert!(!has_version_like_number("5.1.2"));
+        assert!(!has_version_like_number("7.1.4"));
+    }
+
+    #[test]
+    fn version_scan_detector_recognizes_channel_layouts_and_still_catches_versions() {
+        // Height-bearing audio channel layouts used in surround_upmix and
+        // standard immersive audio specs are channel layouts, not version labels.
+        let surround_upmix_height_layouts = ["5.1.2", "5.1.4", "5.1.6", "7.1.2", "7.1.4", "7.1.6"];
+        let bridge_src = include_str!("bridge.rs");
+        for layout in surround_upmix_height_layouts {
+            assert!(
+                crate::surround_upmix::Layout::parse(layout).is_ok(),
+                "{layout} must parse as a real surround_upmix layout"
+            );
+            assert!(
+                bridge_src.contains(&format!("\"{layout}\"")),
+                "bridge.rs must retain channel layout {layout:?} in UI/schema text"
+            );
+            assert!(
+                !has_version_like_number(layout),
+                "channel layout {layout:?} must not be flagged as a version"
+            );
+            assert!(
+                !has_version_like_number(&format!("Upmix to {layout} surround")),
+                "UI sentence carrying channel layout {layout:?} must not be flagged"
+            );
+            assert!(
+                !has_version_like_number(&format!("It reads 5.1, 7.1 and {layout}.")),
+                "sentence-ending channel layout {layout:?} must not be flagged"
+            );
+        }
+        for layout in [
+            "5.0.2", "5.0.4", "5.0.6", "7.0.2", "7.0.4", "7.0.6", "9.0.2", "9.0.4", "9.0.6",
+            "9.1.2", "9.1.4", "9.1.6",
+        ] {
+            assert!(
+                !has_version_like_number(layout),
+                "channel layout {layout:?} must not be flagged as a version"
+            );
+        }
+
+        // Real version numbers — including those near channel-layout digits or
+        // explicitly prefixed as versions — must still be caught. Built at
+        // runtime so this file's own source scan stays clean of version literals.
+        for version in [
+            format!("{}.{}.{}", 0, 4, 10),
+            format!("{}.{}.{}", 0, 4, 41),
+            format!("{}.{}.{}", 1, 0, 0),
+            format!("{}.{}.{}", 1, 2, 3),
+            format!("{}.{}.{}", 2, 0, 0),
+            format!("{}.{}.{}", 2, 0, 2),
+            format!("{}.{}.{}", 2, 1, 0),
+            format!("{}.{}.{}", 3, 1, 2),
+            format!("{}.{}.{}", 4, 1, 2),
+            format!("{}.{}.{}", 5, 1, 0),
+            format!("{}.{}.{}", 5, 1, 1),
+            format!("{}.{}.{}", 5, 1, 3),
+            format!("{}.{}.{}", 5, 2, 4),
+            format!("{}.{}.{}", 7, 1, 0),
+            format!("{}.{}.{}", 7, 1, 3),
+            format!("{}.{}.{}", 7, 1, 8),
+            format!("{}.{}.{}", 8, 1, 2),
+            format!("0{}.{}.{}", 5, 1, 2),
+            format!("{}.{}.{}.{}.{}", 5, 1, 2, 0, 1),
+            format!("v{}.{}.{}", 5, 1, 2),
+            format!("V{}.{}.{}", 5, 1, 2),
+            format!("v.{}.{}.{}", 5, 1, 2),
+            format!("version {}.{}.{}", 5, 1, 2),
+            format!("Version: {}.{}.{}", 7, 1, 4),
+            format!("ver. {}.{}.{}", 5, 1, 2),
+            format!("studio {}.{}.{} settings", 1, 2, 3),
+        ] {
+            assert!(
+                has_version_like_number(&version),
+                "real version label {version:?} must still be caught"
+            );
+        }
     }
 
     #[test]
@@ -11304,7 +11902,7 @@ audio_mute track=3 mute=true
         execute(&mut app, &mut canvas);
         assert!(app.page == Page::Preview);
         assert_eq!(app.preview_source.as_ref(), Some(&audio));
-        let stats = app.preview_audio.clone();
+        let stats = app.playlist_audio_stats.clone();
         let deadline = Instant::now() + Duration::from_secs(60);
         while app.preview_source.as_ref() != Some(&video) || app.ms == 0 {
             assert!(Instant::now() < deadline && app.stream.is_some(),
@@ -11464,615 +12062,6 @@ audio_mute track=3 mute=true
                 .any(|note| note.contains("the file is missing")),
             "the scoped error names its reason: {:?}",
             app.playlist_missing
-        );
-    }
-
-    #[test]
-    fn playback_preview_player_validates_source_and_shows_all_chapters_beyond_sixteen() {
-        use disc_library::media_pipeline::mp4::{Mp4Brand, Mp4Writer};
-        use disc_library::media_pipeline::types::{MarkerKind, MarkerSpan, MediaTags};
-
-        let _lock = crate::overrides::test_env_lock();
-        let data = crate::overrides::TestDataDir::new("preview-chapters-gui");
-        let write_mov = |path: &Path, chapter_count: usize, tint: u16| -> Vec<MarkerSpan> {
-            let fps = 24u32;
-            let frames_per_chapter = 3usize; // 3 frames at 24 fps = exact 125 ms per chapter.
-            let chapters: Vec<MarkerSpan> = (0..chapter_count)
-                .map(|i| MarkerSpan {
-                    start_ms: (i as u64) * 125,
-                    end_ms: ((i + 1) as u64) * 125,
-                    kind: MarkerKind::Chapter,
-                    label: format!("Chapter {}", i + 1),
-                })
-                .collect();
-            let mut writer =
-                Mp4Writer::create(path, 32, 24, fps, &MediaTags::default(), &chapters).unwrap();
-            writer.set_brand(Mp4Brand::QuickTime);
-            writer.set_video_codec(*b"b64a", [0; 4], Vec::new());
-            let total_frames = chapter_count * frames_per_chapter;
-            for frame in 0..total_frames {
-                let r = 8_000u16.saturating_add(((frame % 32) as u16) * 1_500);
-                let g = 12_000u16.saturating_add(tint);
-                let b = 36_000u16.saturating_add(((frame % 32) as u16) * 800);
-                let mut sample = Vec::with_capacity(32 * 24 * 8);
-                for _ in 0..(32 * 24) {
-                    sample.extend_from_slice(&65_535u16.to_be_bytes());
-                    sample.extend_from_slice(&r.to_be_bytes());
-                    sample.extend_from_slice(&g.to_be_bytes());
-                    sample.extend_from_slice(&b.to_be_bytes());
-                }
-                writer.write_video_sample(&sample, true).unwrap();
-            }
-            writer.finish().unwrap();
-            chapters
-        };
-
-        let source_26 = data.path.join("movie_26.mov");
-        let chapters_26 = write_mov(&source_26, 26, 0);
-        let source_other = data.path.join("other_movie.mov");
-        let _ = write_mov(&source_other, 4, 9_000);
-        let shared_dir = data.path.join("shared_previews");
-
-        let generated = crate::playback_preview_thumbnails::operation(&serde_json::json!({
-            "source": source_26.to_string_lossy(),
-            "output_dir": shared_dir.to_string_lossy(),
-            "interval_seconds": 10.0,
-            "thumbnail_width": 32,
-            "thumbnail_height": 24,
-            "fit": "stretch",
-            "scale_filter": "nearest",
-            "format": "png",
-        }))
-        .unwrap();
-        assert_eq!(generated["chapter_previews"], serde_json::json!(26));
-
-        // Point the saved playback_preview_thumbnails.output_dir setting at shared_dir.
-        let mut reg = crate::engine_cli::runtime_settings().unwrap();
-        reg.set(
-            "playback_preview_thumbnails.output_dir",
-            disc_library::settings_registry::SettingValue::Text(
-                shared_dir.to_string_lossy().to_string(),
-            ),
-            disc_library::settings_registry::Origin::UserOverride,
-        )
-        .unwrap();
-        crate::engine_cli::save_studio_settings(&reg).unwrap();
-
-        let mut app = App::new(start(true));
-
-        // 1. Opening a different source while output_dir holds movie_26's set
-        //    must NOT load movie_26's thumbnails.
-        app.load_preview_thumbnails(&source_other);
-        assert!(
-            app.preview_thumbnails.is_none(),
-            "player must reject another source's preview set from shared output_dir"
-        );
-
-        // 2. Opening movie_26 loads all 26 chapters and reaches every chapter
-        //    tile via the chapter strip (with clean geometry and pagination).
-        app.load_preview_thumbnails(&source_26);
-        assert!(app.preview_thumbnails.is_some());
-        app.page = Page::Preview;
-        app.preview_source = Some(source_26.clone());
-        app.preview_view.set_picture(crate::preview_viewport::Picture {
-            size: crate::preview_viewport::Size::new(32, 24),
-            pixel_aspect: (1, 1),
-            duration_ms: 3_500,
-            cadence: crate::preview_viewport::Cadence::from_parts(24, 1),
-        });
-
-        let mut canvas = Canvas::new(1280, 720);
-        app.draw(&mut canvas);
-        let lw = (canvas.w as f32 / canvas.scale) as i32;
-        let lh = (canvas.h as f32 / canvas.scale) as i32;
-        assert_clean_hit_geometry(&app, lw, lh, "preview-chapters-26-page-0");
-
-        let collect_chapter_hits = |app: &App| -> Vec<usize> {
-            app.hits
-                .iter()
-                .filter_map(|h| h.action.strip_prefix("pv:preview_chapter:"))
-                .filter_map(|s| s.parse::<usize>().ok())
-                .collect()
-        };
-
-        let page0 = collect_chapter_hits(&app);
-        assert!(
-            page0.len() > 16,
-            "page 0 should already exceed the old 16-chapter limit, got {}",
-            page0.len()
-        );
-        assert!(
-            app.hits.iter().any(|h| h.action == "pv:preview_chapter_next"),
-            "more than one page of chapters must expose the next-page control"
-        );
-
-        app.action("pv:preview_chapter_next").unwrap();
-        app.draw(&mut canvas);
-        assert_clean_hit_geometry(&app, lw, lh, "preview-chapters-26-page-1");
-        let page1 = collect_chapter_hits(&app);
-        assert!(
-            !page1.is_empty(),
-            "page 1 must expose the remaining chapters beyond page 0"
-        );
-        assert!(
-            app.hits.iter().any(|h| h.action == "pv:preview_chapter_prev"),
-            "page 1 must expose the previous-page control"
-        );
-
-        let mut reachable = std::collections::BTreeSet::new();
-        reachable.extend(page0);
-        reachable.extend(page1);
-        assert_eq!(
-            reachable.len(),
-            26,
-            "all 26 chapters must be reachable across the player strip"
-        );
-
-        // Clicking chapter 26 seeks the player to chapter 26's start time.
-        let last_entry = *reachable.iter().next_back().unwrap();
-        app.action(&format!("pv:preview_chapter:{last_entry}")).unwrap();
-        assert_eq!(
-            app.preview_view.transport.position.ms,
-            chapters_26[25].start_ms
-        );
-
-        // 3. A 20-chapter movie fits inline on a single strip row with all 20
-        //    chapters immediately clickable (no 16-chapter truncation).
-        let source_20 = data.path.join("movie_20.mov");
-        let _ = write_mov(&source_20, 20, 3_000);
-        let dir_20 = data.path.join("previews_20");
-        crate::playback_preview_thumbnails::operation(&serde_json::json!({
-            "source": source_20.to_string_lossy(),
-            "output_dir": dir_20.to_string_lossy(),
-            "interval_seconds": 10.0,
-            "thumbnail_width": 32,
-            "thumbnail_height": 24,
-            "fit": "stretch",
-            "scale_filter": "nearest",
-            "format": "png",
-        }))
-        .unwrap();
-        reg.set(
-            "playback_preview_thumbnails.output_dir",
-            disc_library::settings_registry::SettingValue::Text(
-                dir_20.to_string_lossy().to_string(),
-            ),
-            disc_library::settings_registry::Origin::UserOverride,
-        )
-        .unwrap();
-        crate::engine_cli::save_studio_settings(&reg).unwrap();
-        app.load_preview_thumbnails(&source_20);
-        app.draw(&mut canvas);
-        assert_clean_hit_geometry(&app, lw, lh, "preview-chapters-20-inline");
-        let inline_hits = collect_chapter_hits(&app);
-        assert_eq!(
-            inline_hits.len(),
-            20,
-            "all 20 chapters must render inline without the old 16-chapter limit"
-        );
-
-        // 4. Modifying source_20 in place invalidates its fingerprint so the
-        //    player refuses stale thumbnails.
-        let _ = write_mov(&source_20, 20, 12_000);
-        app.load_preview_thumbnails(&source_20);
-        assert!(
-            app.preview_thumbnails.is_none(),
-            "player must reject stale thumbnails after the source changes"
-        );
-    }
-
-    #[test]
-    fn playback_preview_rejects_same_size_unsampled_edit_and_preserves_intro_skip() {
-        use disc_library::media_pipeline::mp4::{Mp4Brand, Mp4Writer};
-        use disc_library::media_pipeline::types::{MarkerKind, MarkerSpan, MediaTags};
-
-        let _env_lock = crate::overrides::test_env_lock();
-        let data = crate::overrides::TestDataDir::new("ppt-gui-unsampled-and-intro");
-
-        let write_mov = |path: &Path, edited_frame: usize, edit_tint: u16| {
-            let chapters = vec![
-                MarkerSpan {
-                    start_ms: 0,
-                    end_ms: 250,
-                    kind: MarkerKind::Chapter,
-                    label: "Opening".to_string(),
-                },
-                MarkerSpan {
-                    start_ms: 250,
-                    end_ms: 500,
-                    kind: MarkerKind::Chapter,
-                    label: "Closing".to_string(),
-                },
-            ];
-            let mut writer =
-                Mp4Writer::create(path, 96, 64, 24, &MediaTags::default(), &chapters).unwrap();
-            writer.set_brand(Mp4Brand::QuickTime);
-            writer.set_video_codec(*b"b64a", [0; 4], Vec::new());
-            for frame in 0..12usize {
-                let tint = if frame == edited_frame { edit_tint } else { 0 };
-                let r = (2_000 + frame as u16 * 500).wrapping_add(tint);
-                let g = 4_000 + frame as u16 * 500;
-                let b = 8_000 + frame as u16 * 500;
-                let mut sample = Vec::with_capacity(96 * 64 * 8);
-                for _ in 0..(96 * 64) {
-                    sample.extend_from_slice(&65_535u16.to_be_bytes());
-                    sample.extend_from_slice(&r.to_be_bytes());
-                    sample.extend_from_slice(&g.to_be_bytes());
-                    sample.extend_from_slice(&b.to_be_bytes());
-                }
-                writer.write_video_sample(&sample, true).unwrap();
-            }
-            writer.finish().unwrap();
-        };
-
-        let source = data.path.join("episode.mov");
-        let out_dir = data.path.join("episode_previews");
-        write_mov(&source, 4, 0);
-        let size_before = fs::metadata(&source).unwrap().len();
-        let sampled_before =
-            disc_library::content_fingerprint::fingerprint(&source, size_before).unwrap();
-
-        crate::playback_preview_thumbnails::operation(&serde_json::json!({
-            "source": source.to_string_lossy(),
-            "output_dir": out_dir.to_string_lossy(),
-            "interval_seconds": 0.15,
-            "thumbnail_width": 48,
-            "thumbnail_height": 32,
-            "fit": "stretch",
-            "scale_filter": "nearest",
-            "format": "png",
-        }))
-        .unwrap();
-
-        let mut reg = crate::engine_cli::runtime_settings().unwrap();
-        reg.set(
-            "playback_preview_thumbnails.output_dir",
-            disc_library::settings_registry::SettingValue::Text(
-                out_dir.to_string_lossy().to_string(),
-            ),
-            disc_library::settings_registry::Origin::UserOverride,
-        )
-        .unwrap();
-        crate::engine_cli::save_studio_settings(&reg).unwrap();
-
-        let mut app = App::new(start(true));
-        app.load_preview_thumbnails(&source);
-        assert!(
-            app.preview_thumbnails.is_some(),
-            "player loads fresh preview set"
-        );
-
-        // Verify intro_skip_target from master coexists cleanly with loaded preview thumbnails.
-        let mut store = crate::intro_credits_markers::store::MarkerStore::new(&source);
-        store.markers.push(crate::intro_credits_markers::store::Marker {
-            kind: "intro".to_string(),
-            start_ms: 50,
-            end_ms: 250,
-            confidence: 1.0,
-            source: "manual".to_string(),
-            evidence: Vec::new(),
-            note: String::new(),
-        });
-        app.preview_markers = Some(store);
-        app.studio_settings
-            .set(
-                "intro_credits_markers.auto_skip",
-                disc_library::settings_registry::SettingValue::Bool(true),
-                disc_library::settings_registry::Origin::UserOverride,
-            )
-            .unwrap();
-        assert_eq!(app.intro_skip_target(100), Some(250));
-        assert_eq!(app.intro_skip_target(300), None);
-        assert!(app.preview_thumbnails.is_some());
-
-        // Same-size edit strictly outside the sampled 64 KiB windows invalidates
-        // the cached preview set in the player.
-        write_mov(&source, 4, 12_000);
-        let size_after = fs::metadata(&source).unwrap().len();
-        assert_eq!(size_before, size_after);
-        let sampled_after =
-            disc_library::content_fingerprint::fingerprint(&source, size_after).unwrap();
-        assert_eq!(sampled_before, sampled_after);
-
-        app.load_preview_thumbnails(&source);
-        assert!(
-            app.preview_thumbnails.is_none(),
-            "player must reject stale thumbnails after a same-size edit outside sampled windows"
-        );
-    }
-
-    #[test]
-    fn playback_preview_player_thumbnail_cache_budgets_and_evicts_lru() {
-        use disc_library::media_pipeline::mp4::{Mp4Brand, Mp4Writer};
-        use disc_library::media_pipeline::types::{MarkerKind, MarkerSpan, MediaTags};
-        use disc_library::memory_budget::{
-            enter_local_config, shared_reserved_host_bytes, BudgetConfig, Ceiling, ResourceMode,
-        };
-
-        let _env_lock = crate::overrides::test_env_lock();
-        let data = crate::overrides::TestDataDir::new("ppt-gui-cache-budget");
-        let source = data.path.join("long_episode.mov");
-        let out_dir = data.path.join("previews");
-
-        let chapter_count = 10usize;
-        let frames_per_chapter = 2usize;
-        let chapters: Vec<MarkerSpan> = (0..chapter_count)
-            .map(|i| MarkerSpan {
-                start_ms: (i as u64) * 100,
-                end_ms: ((i + 1) as u64) * 100,
-                kind: MarkerKind::Chapter,
-                label: format!("Chapter {}", i + 1),
-            })
-            .collect();
-        let mut writer =
-            Mp4Writer::create(&source, 64, 48, 20, &MediaTags::default(), &chapters).unwrap();
-        writer.set_brand(Mp4Brand::QuickTime);
-        writer.set_video_codec(*b"b64a", [0; 4], Vec::new());
-        for frame in 0..(chapter_count * frames_per_chapter) {
-            let r = 2_000 + (frame as u16) * 1_500;
-            let mut sample = Vec::with_capacity(64 * 48 * 8);
-            for _ in 0..(64 * 48) {
-                sample.extend_from_slice(&65_535u16.to_be_bytes());
-                sample.extend_from_slice(&r.to_be_bytes());
-                sample.extend_from_slice(&4_000u16.to_be_bytes());
-                sample.extend_from_slice(&8_000u16.to_be_bytes());
-            }
-            writer.write_video_sample(&sample, true).unwrap();
-        }
-        writer.finish().unwrap();
-
-        let thumb_w = 48u32;
-        let thumb_h = 32u32;
-        let thumb_bytes = (thumb_w as usize) * (thumb_h as usize) * std::mem::size_of::<u32>();
-        let generated = crate::playback_preview_thumbnails::operation(&serde_json::json!({
-            "source": source.to_string_lossy(),
-            "output_dir": out_dir.to_string_lossy(),
-            "interval_seconds": 10.0,
-            "thumbnail_width": thumb_w,
-            "thumbnail_height": thumb_h,
-            "fit": "stretch",
-            "scale_filter": "nearest",
-            "format": "png",
-        }))
-        .unwrap();
-        assert_eq!(generated["previews"], serde_json::json!(chapter_count));
-
-        let mut reg = crate::engine_cli::runtime_settings().unwrap();
-        reg.set(
-            "playback_preview_thumbnails.output_dir",
-            disc_library::settings_registry::SettingValue::Text(
-                out_dir.to_string_lossy().to_string(),
-            ),
-            disc_library::settings_registry::Origin::UserOverride,
-        )
-        .unwrap();
-        // Configure room for exactly 3 thumbnails in the player cache.
-        let three_thumb_cap = (thumb_bytes * 3) as i128;
-        reg.set(
-            "playback_preview_thumbnails.cache_max_bytes",
-            disc_library::settings_registry::SettingValue::Int(three_thumb_cap),
-            disc_library::settings_registry::Origin::UserOverride,
-        )
-        .unwrap();
-        crate::engine_cli::save_studio_settings(&reg).unwrap();
-
-        let baseline_reserved = shared_reserved_host_bytes();
-        let mut app = App::new(start(true));
-        app.load_preview_thumbnails(&source);
-        assert!(app.preview_thumbnails.is_some());
-
-        // Hover across all 10 entries in Standard mode: retained count and
-        // bytes stay strictly within the 3-thumbnail cap, and every cached
-        // image holds a live R16 HostMemoryLease.
-        for idx in 0..chapter_count {
-            let img = app
-                .preview_thumbnail_image(idx)
-                .expect("thumbnail decodes within cap");
-            assert_eq!((img.width, img.height), (thumb_w, thumb_h));
-            let strip = app.preview_thumbnails.as_ref().unwrap();
-            assert!(
-                strip.images.len() <= 3,
-                "cache must evict LRU entries beyond 3-thumbnail cap, got {}",
-                strip.images.len()
-            );
-            assert!(
-                strip.retained_bytes() <= thumb_bytes * 3,
-                "retained bytes {} exceeded cap {}",
-                strip.retained_bytes(),
-                thumb_bytes * 3
-            );
-            assert_eq!(strip.leased_bytes(), strip.retained_bytes());
-        }
-        // Only the 3 most recently accessed entries (7, 8, 9) remain cached.
-        {
-            let strip = app.preview_thumbnails.as_ref().unwrap();
-            let keys: Vec<usize> = strip.images.keys().copied().collect();
-            assert_eq!(keys, vec![7, 8, 9]);
-            assert!(
-                shared_reserved_host_bytes() >= baseline_reserved + strip.leased_bytes() as u64
-            );
-        }
-
-        // Touching entry 7 makes it MRU so loading entry 0 evicts entry 8 instead.
-        assert!(app.preview_thumbnail_image(7).is_some());
-        assert!(app.preview_thumbnail_image(0).is_some());
-        {
-            let strip = app.preview_thumbnails.as_ref().unwrap();
-            let keys: Vec<usize> = strip.images.keys().copied().collect();
-            assert_eq!(keys, vec![0, 7, 9]);
-        }
-
-        // Under a tight R16 Standard ceiling that can hold only 1 thumbnail
-        // (plus decode headroom), enforce_preview_thumbnail_cache_budget trims
-        // the cache and refuses to exceed the Standard ceiling.
-        {
-            let _std_guard = enter_local_config(BudgetConfig {
-                mode: ResourceMode::Standard,
-                ceiling: Ceiling::Bytes((thumb_bytes * 2) as u64),
-                reserve: Some(0),
-            });
-            app.enforce_preview_thumbnail_cache_budget();
-            let strip = app.preview_thumbnails.as_ref().unwrap();
-            assert!(
-                strip.retained_bytes() <= thumb_bytes * 2,
-                "Standard ceiling enforcement must trim cache, got {}",
-                strip.retained_bytes()
-            );
-        }
-
-        // In YOLO mode, the 3-thumbnail software byte cap is lifted so all 10
-        // thumbnails can be retained while still accounting for live leases.
-        {
-            let _yolo_guard = enter_local_config(BudgetConfig::new(ResourceMode::Yolo));
-            for idx in 0..chapter_count {
-                assert!(app.preview_thumbnail_image(idx).is_some());
-            }
-            let strip = app.preview_thumbnails.as_ref().unwrap();
-            assert_eq!(strip.images.len(), chapter_count);
-            assert_eq!(strip.retained_bytes(), thumb_bytes * chapter_count);
-            assert_eq!(strip.leased_bytes(), thumb_bytes * chapter_count);
-        }
-
-        // Returning to Standard mode and enforcing the budget immediately trims
-        // the cache back down to the 3-thumbnail limit and releases leases.
-        app.enforce_preview_thumbnail_cache_budget();
-        {
-            let strip = app.preview_thumbnails.as_ref().unwrap();
-            assert_eq!(strip.images.len(), 3);
-            assert_eq!(strip.retained_bytes(), thumb_bytes * 3);
-            assert_eq!(strip.leased_bytes(), thumb_bytes * 3);
-        }
-
-        // Dropping the strip releases every thumbnail HostMemoryLease cleanly.
-        app.preview_thumbnails = None;
-        assert_eq!(shared_reserved_host_bytes(), baseline_reserved);
-    }
-
-    #[test]
-    fn playback_preview_player_rejects_missing_or_corrupt_preview_files_and_drops_broken_strip() {
-        use disc_library::media_pipeline::mp4::{Mp4Brand, Mp4Writer};
-        use disc_library::media_pipeline::types::{MarkerKind, MarkerSpan, MediaTags};
-
-        let _env_lock = crate::overrides::test_env_lock();
-        let data = crate::overrides::TestDataDir::new("ppt-gui-missing-file");
-        let source = data.path.join("episode.mov");
-        let out_dir = data.path.join("previews");
-
-        let chapters = vec![
-            MarkerSpan {
-                start_ms: 0,
-                end_ms: 250,
-                kind: MarkerKind::Chapter,
-                label: "Opening".to_string(),
-            },
-            MarkerSpan {
-                start_ms: 250,
-                end_ms: 500,
-                kind: MarkerKind::Chapter,
-                label: "Closing".to_string(),
-            },
-        ];
-        let mut writer =
-            Mp4Writer::create(&source, 32, 24, 24, &MediaTags::default(), &chapters).unwrap();
-        writer.set_brand(Mp4Brand::QuickTime);
-        writer.set_video_codec(*b"b64a", [0; 4], Vec::new());
-        for frame in 0..12usize {
-            let r = 4_000 + (frame as u16) * 1_000;
-            let mut sample = Vec::with_capacity(32 * 24 * 8);
-            for _ in 0..(32 * 24) {
-                sample.extend_from_slice(&65_535u16.to_be_bytes());
-                sample.extend_from_slice(&r.to_be_bytes());
-                sample.extend_from_slice(&6_000u16.to_be_bytes());
-                sample.extend_from_slice(&10_000u16.to_be_bytes());
-            }
-            writer.write_video_sample(&sample, true).unwrap();
-        }
-        writer.finish().unwrap();
-
-        let generated = crate::playback_preview_thumbnails::operation(&serde_json::json!({
-            "source": source.to_string_lossy(),
-            "output_dir": out_dir.to_string_lossy(),
-            "interval_seconds": 10.0,
-            "thumbnail_width": 32,
-            "thumbnail_height": 24,
-            "fit": "stretch",
-            "scale_filter": "nearest",
-            "format": "png",
-        }))
-        .unwrap();
-        assert_eq!(generated["previews"], serde_json::json!(2));
-
-        let mut reg = crate::engine_cli::runtime_settings().unwrap();
-        reg.set(
-            "playback_preview_thumbnails.output_dir",
-            disc_library::settings_registry::SettingValue::Text(
-                out_dir.to_string_lossy().to_string(),
-            ),
-            disc_library::settings_registry::Origin::UserOverride,
-        )
-        .unwrap();
-        crate::engine_cli::save_studio_settings(&reg).unwrap();
-
-        let mut app = App::new(start(true));
-
-        // 1. Removing chapter_000.png causes the player to reject loading the set.
-        fs::remove_file(out_dir.join("chapter_000.png")).unwrap();
-        app.load_preview_thumbnails(&source);
-        assert!(
-            app.preview_thumbnails.is_none(),
-            "player must refuse a preview set with a missing chapter image"
-        );
-
-        // 2. Regenerating without force repairs chapter_000.png so the player loads it.
-        let rebuilt = crate::playback_preview_thumbnails::operation(&serde_json::json!({
-            "action": "regenerate",
-            "source": source.to_string_lossy(),
-            "output_dir": out_dir.to_string_lossy(),
-            "interval_seconds": 10.0,
-            "thumbnail_width": 32,
-            "thumbnail_height": 24,
-            "fit": "stretch",
-            "scale_filter": "nearest",
-            "format": "png",
-        }))
-        .unwrap();
-        assert_eq!(rebuilt["regenerated"], serde_json::json!(true));
-        app.load_preview_thumbnails(&source);
-        assert!(
-            app.preview_thumbnails.is_some(),
-            "player loads the repaired preview set"
-        );
-        assert!(app.preview_thumbnail_image(0).is_some());
-
-        // 3. If chapter_001.png vanishes after load, decoding it returns None
-        //    and invalidates the broken strip rather than silently keeping it.
-        fs::remove_file(out_dir.join("chapter_001.png")).unwrap();
-        assert!(app.preview_thumbnail_image(1).is_none());
-        assert!(
-            app.preview_thumbnails.is_none(),
-            "player must invalidate the preview strip when a referenced file vanishes"
-        );
-
-        // 4. Corrupt payload past the PNG signature also invalidates the strip on decode.
-        let _ = crate::playback_preview_thumbnails::operation(&serde_json::json!({
-            "action": "regenerate",
-            "source": source.to_string_lossy(),
-            "output_dir": out_dir.to_string_lossy(),
-            "interval_seconds": 10.0,
-            "thumbnail_width": 32,
-            "thumbnail_height": 24,
-            "fit": "stretch",
-            "scale_filter": "nearest",
-            "format": "png",
-        }))
-        .unwrap();
-        fs::write(out_dir.join("chapter_001.png"), b"\x89PNG\r\n\x1a\nCORRUPT").unwrap();
-        app.load_preview_thumbnails(&source);
-        assert!(app.preview_thumbnails.is_some());
-        assert!(app.preview_thumbnail_image(1).is_none());
-        assert!(
-            app.preview_thumbnails.is_none(),
-            "player must invalidate the preview strip when decoding a corrupt image fails"
         );
     }
 

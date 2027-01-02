@@ -329,6 +329,32 @@ mod tests {
     }
 
     #[test]
+    fn speaker_edits_reach_the_chain_and_rejected_edits_keep_the_layout() {
+        let mut surface = LiveVoiceSurface::new(VoicePreset::Streaming);
+        let field = "voice_loudness_channel_positions";
+        let positions = json!([{"azimuth_degrees": 90.0, "elevation_degrees": 0.0}]);
+        surface.set_value(field, positions.clone()).unwrap();
+        let settings = surface.settings().unwrap();
+        assert_eq!(settings.loudness.channel_positions[0].azimuth_degrees, 90.0);
+        // Elevation ends at the pole (90 degrees).
+        let invalid = json!([{"azimuth_degrees": 0.0, "elevation_degrees": 91.0}]);
+        assert!(surface
+            .set_value(field, invalid)
+            .unwrap_err()
+            .contains("elevation"));
+        assert_eq!(surface.value(field), Some(&positions));
+        surface.run(48_000, 1, &mut vec![0.1; 4_800]).unwrap();
+        assert!(surface.report().is_some());
+        surface.set_value(field, json!([])).unwrap();
+        assert!(surface
+            .settings()
+            .unwrap()
+            .loudness
+            .channel_positions
+            .is_empty());
+    }
+
+    #[test]
     fn a_field_the_declaration_does_not_name_is_refused() {
         let mut surface = LiveVoiceSurface::new(VoicePreset::Podcast);
         let error = surface

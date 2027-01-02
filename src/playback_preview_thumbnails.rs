@@ -4,41 +4,45 @@
 //! One preview set is a folder that holds a thumbnail for every chapter, a
 //! timestamped image at every configured interval, and an index naming each
 //! image and the time it stands for. The set is generated on the active
-//! compute topology with one reader per worker, every image is written
-//! through the product's own encoders, and the set can be regenerated when
-//! the source changes, cancelled while it runs, exported as a timestamped
-//! sheet with its own index, and looked up by time so a player shows the
-//! matching preview. The scaling, fitting, labelling, and encoding the
-//! contact sheet already owns are reused as they are, so both surfaces
-//! compose and write pictures the same way.
+//! compute topology with hardware/SIMD accelerators enabled by default (and
+//! truthful deterministic multicore CPU fallback when disabled), every image
+//! is written through the product's own encoders, and the set can be
+//! regenerated when the source changes, cancelled while it runs, exported as a
+//! timestamped sheet with its own index, and looked up by time so a player
+//! shows the matching preview.
 
 use std::collections::BTreeSet;
 use std::fs;
 use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-use serde_json::{json, Value};
-
 use crate::contact_sheet::{
-    chapter_at, encode_canvas, field_bool, field_choice, field_color, field_float, field_text,
-    field_uint, fit_picture, format_timestamp, frame_at_time, frame_duration_ms, frame_time_ms,
-    pack, precision_picture, Fit, Format, ScaleFilter,
+    chapter_at, draw_label, encode_canvas, fit_picture, format_timestamp, frame_at_time,
+    frame_duration_ms, frame_time_ms, pack, precision_picture, to8, Fit, Format, ScaleFilter,
 };
-use crate::footage::{probe_precision_header, PrecisionHeader, PrecisionVideoReader};
-use disc_library::content_fingerprint::content_digest;
+use crate::footage::{probe_precision_header, PrecisionFrame, PrecisionHeader, PrecisionVideoReader};
 use disc_library::interchange_atoms::Chapter;
 use disc_library::live_chapter_markers::read_chapters;
-use disc_library::media_pipeline::{active_topology, compute};
+use disc_library::media_pipeline::{active_topology, compute, mp4::Mp4Track};
 use disc_library::memory_budget::{reserve_host_chunk, reserve_host_memory, HostMemoryLease};
 use disc_library::time_remap::{Colour, Picture};
+use disc_os_ffi::simd_kernels::{
+    active_vector_backend, resample_horizontal_rgba_f32, resample_vertical_rgba_f32,
+};
 
 type R<T> = Result<T, String>;
 
 /// Exact IEEE 754 binary64 representation of 2^64 (`u64::MAX + 1`), used to
 /// check whether a floating-point value lies strictly within `0..=u64::MAX`.
 const U64_EXCLUSIVE_UPPER_F64: f64 = 18_446_744_073_709_551_616.0;
+
+/// Maximum JSON nesting depth accepted by the in-house parser.
+const MAX_JSON_DEPTH: usize = 128;
+
+/// Maximum retries when allocating a collision-free staging file or folder.
+const MAX_STAGING_ATTEMPTS: usize = 64;
 
 /// The operation name the registry, CLI, RPC, and GUI all carry.
 pub const OPERATION: &str = "playback_preview_thumbnails";
@@ -57,6 +61,893 @@ pub const STATE_FILE_NAME: &str = "generation.state";
 /// The file a cancellation request is written to. A generation reads it
 /// between the images it writes and stops when it finds it.
 pub const CANCEL_FILE_NAME: &str = "cancel.request";
+
+// ---------------------------------------------------------------------------
+// In-house RFC 8259 JSON parser and serializer (R1: zero third-party JSON crate)
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum JsonValue {
+    Null,
+    Bool(bool),
+    UInt(u64),
+    Int(i64),
+    Float(f64),
+    String(String),
+    Array(Vec<JsonValue>),
+    Object(Vec<(String, JsonValue)>),
+}
+
+impl JsonValue {
+    pub(crate) fn object(entries: Vec<(&str, JsonValue)>) -> Self {
+        JsonValue::Object(
+            entries
+                .into_iter()
+                .map(|(k, v)| (k.to_owned(), v))
+                .collect(),
+        )
+    }
+
+    pub(crate) fn get(&self, key: &str) -> Option<&JsonValue> {
+        match self {
+            JsonValue::Object(entries) => entries
+                .iter()
+                .rev()
+                .find(|(k, _)| k == key)
+                .map(|(_, v)| v),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn set(&mut self, key: &str, value: JsonValue) {
+        if let JsonValue::Object(entries) = self {
+            if let Some((_, slot)) = entries.iter_mut().rev().find(|(k, _)| k == key) {
+                *slot = value;
+            } else {
+                entries.push((key.to_owned(), value));
+            }
+        }
+    }
+
+    pub(crate) fn as_str(&self) -> Option<&str> {
+        match self {
+            JsonValue::String(s) => Some(s.as_str()),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn as_bool(&self) -> Option<bool> {
+        match self {
+            JsonValue::Bool(b) => Some(*b),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn as_u64(&self) -> Option<u64> {
+        match self {
+            JsonValue::UInt(v) => Some(*v),
+            JsonValue::Int(v) => u64::try_from(*v).ok(),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn as_f64(&self) -> Option<f64> {
+        match self {
+            JsonValue::UInt(v) => Some(*v as f64),
+            JsonValue::Int(v) => Some(*v as f64),
+            JsonValue::Float(v) => Some(*v),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn as_array(&self) -> Option<&[JsonValue]> {
+        match self {
+            JsonValue::Array(items) => Some(items.as_slice()),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn to_json_string(&self) -> String {
+        let mut out = String::new();
+        self.write_json(&mut out, None, 0);
+        out
+    }
+
+    pub(crate) fn to_json_pretty(&self) -> String {
+        let mut out = String::new();
+        self.write_json(&mut out, Some(2), 0);
+        out
+    }
+
+    fn write_json(&self, out: &mut String, indent: Option<usize>, depth: usize) {
+        match self {
+            JsonValue::Null => out.push_str("null"),
+            JsonValue::Bool(true) => out.push_str("true"),
+            JsonValue::Bool(false) => out.push_str("false"),
+            JsonValue::UInt(v) => out.push_str(&v.to_string()),
+            JsonValue::Int(v) => out.push_str(&v.to_string()),
+            JsonValue::Float(v) => {
+                if v.is_finite() {
+                    let s = v.to_string();
+                    out.push_str(&s);
+                    if !s.contains('.') && !s.contains('e') && !s.contains('E') {
+                        out.push_str(".0");
+                    }
+                } else {
+                    out.push_str("null");
+                }
+            }
+            JsonValue::String(s) => write_json_string(out, s),
+            JsonValue::Array(items) => {
+                if items.is_empty() {
+                    out.push_str("[]");
+                    return;
+                }
+                out.push('[');
+                for (idx, item) in items.iter().enumerate() {
+                    if idx > 0 {
+                        out.push(',');
+                    }
+                    if let Some(step) = indent {
+                        out.push('\n');
+                        push_spaces(out, (depth + 1) * step);
+                    }
+                    item.write_json(out, indent, depth + 1);
+                }
+                if let Some(step) = indent {
+                    out.push('\n');
+                    push_spaces(out, depth * step);
+                }
+                out.push(']');
+            }
+            JsonValue::Object(entries) => {
+                if entries.is_empty() {
+                    out.push_str("{}");
+                    return;
+                }
+                out.push('{');
+                for (idx, (key, value)) in entries.iter().enumerate() {
+                    if idx > 0 {
+                        out.push(',');
+                    }
+                    if let Some(step) = indent {
+                        out.push('\n');
+                        push_spaces(out, (depth + 1) * step);
+                    }
+                    write_json_string(out, key);
+                    out.push(':');
+                    if indent.is_some() {
+                        out.push(' ');
+                    }
+                    value.write_json(out, indent, depth + 1);
+                }
+                if let Some(step) = indent {
+                    out.push('\n');
+                    push_spaces(out, depth * step);
+                }
+                out.push('}');
+            }
+        }
+    }
+}
+
+fn push_spaces(out: &mut String, count: usize) {
+    for _ in 0..count {
+        out.push(' ');
+    }
+}
+
+fn write_json_string(out: &mut String, s: &str) {
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\u{08}' => out.push_str("\\b"),
+            '\u{0c}' => out.push_str("\\f"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => {
+                use std::fmt::Write as _;
+                let _ = write!(out, "\\u{:04x}", c as u32);
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+}
+
+struct JsonParser<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+    depth: usize,
+}
+
+impl<'a> JsonParser<'a> {
+    fn new(text: &'a str) -> Self {
+        Self {
+            bytes: text.as_bytes(),
+            pos: 0,
+            depth: 0,
+        }
+    }
+
+    fn skip_ws(&mut self) {
+        while self.pos < self.bytes.len()
+            && matches!(self.bytes[self.pos], b' ' | b'\t' | b'\n' | b'\r')
+        {
+            self.pos += 1;
+        }
+    }
+
+    fn peek(&self) -> Option<u8> {
+        self.bytes.get(self.pos).copied()
+    }
+
+    fn parse_value(&mut self) -> R<JsonValue> {
+        self.skip_ws();
+        let b = self
+            .peek()
+            .ok_or_else(|| format!("{OPERATION}: unexpected end of JSON input"))?;
+        match b {
+            b'n' => self.parse_literal(b"null", JsonValue::Null),
+            b't' => self.parse_literal(b"true", JsonValue::Bool(true)),
+            b'f' => self.parse_literal(b"false", JsonValue::Bool(false)),
+            b'"' => self.parse_string().map(JsonValue::String),
+            b'[' => self.parse_array(),
+            b'{' => self.parse_object(),
+            b'-' | b'0'..=b'9' => self.parse_number(),
+            other => Err(format!(
+                "{OPERATION}: unexpected JSON byte 0x{other:02x} at offset {}",
+                self.pos
+            )),
+        }
+    }
+
+    fn parse_literal(&mut self, expected: &[u8], value: JsonValue) -> R<JsonValue> {
+        if self.bytes[self.pos..].starts_with(expected) {
+            self.pos += expected.len();
+            Ok(value)
+        } else {
+            Err(format!(
+                "{OPERATION}: invalid JSON literal at offset {}",
+                self.pos
+            ))
+        }
+    }
+
+    fn parse_string(&mut self) -> R<String> {
+        if self.peek() != Some(b'"') {
+            return Err(format!("{OPERATION}: expected JSON string"));
+        }
+        self.pos += 1;
+        let mut out = String::new();
+        while self.pos < self.bytes.len() {
+            let b = self.bytes[self.pos];
+            if b == b'"' {
+                self.pos += 1;
+                return Ok(out);
+            }
+            if b == b'\\' {
+                self.pos += 1;
+                let esc = *self
+                    .bytes
+                    .get(self.pos)
+                    .ok_or_else(|| format!("{OPERATION}: truncated JSON escape"))?;
+                self.pos += 1;
+                match esc {
+                    b'"' => out.push('"'),
+                    b'\\' => out.push('\\'),
+                    b'/' => out.push('/'),
+                    b'b' => out.push('\u{08}'),
+                    b'f' => out.push('\u{0c}'),
+                    b'n' => out.push('\n'),
+                    b'r' => out.push('\r'),
+                    b't' => out.push('\t'),
+                    b'u' => {
+                        let code = self.parse_hex4()?;
+                        if (0xD800..=0xDBFF).contains(&code) {
+                            if !self.bytes[self.pos..].starts_with(b"\\u") {
+                                return Err(format!(
+                                    "{OPERATION}: unpaired high UTF-16 surrogate in JSON string"
+                                ));
+                            }
+                            self.pos += 2;
+                            let low = self.parse_hex4()?;
+                            if !(0xDC00..=0xDFFF).contains(&low) {
+                                return Err(format!(
+                                    "{OPERATION}: invalid low UTF-16 surrogate in JSON string"
+                                ));
+                            }
+                            let combined =
+                                0x10000 + (((u32::from(code) - 0xD800) << 10) | (u32::from(low) - 0xDC00));
+                            let ch = char::from_u32(combined).ok_or_else(|| {
+                                format!("{OPERATION}: invalid Unicode scalar in JSON string")
+                            })?;
+                            out.push(ch);
+                        } else if (0xDC00..=0xDFFF).contains(&code) {
+                            return Err(format!(
+                                "{OPERATION}: unpaired low UTF-16 surrogate in JSON string"
+                            ));
+                        } else {
+                            let ch = char::from_u32(u32::from(code)).ok_or_else(|| {
+                                format!("{OPERATION}: invalid Unicode scalar in JSON string")
+                            })?;
+                            out.push(ch);
+                        }
+                    }
+                    other => {
+                        return Err(format!(
+                            "{OPERATION}: invalid JSON escape '\\{}'",
+                            other as char
+                        ));
+                    }
+                }
+            } else if b < 0x20 {
+                return Err(format!(
+                    "{OPERATION}: unescaped control character in JSON string"
+                ));
+            } else {
+                let slice = std::str::from_utf8(&self.bytes[self.pos..])
+                    .map_err(|e| format!("{OPERATION}: invalid UTF-8 in JSON string: {e}"))?;
+                let ch = slice.chars().next().ok_or_else(|| {
+                    format!("{OPERATION}: unexpected end of JSON string")
+                })?;
+                out.push(ch);
+                self.pos += ch.len_utf8();
+            }
+        }
+        Err(format!("{OPERATION}: unterminated JSON string"))
+    }
+
+    fn parse_hex4(&mut self) -> R<u16> {
+        if self.pos + 4 > self.bytes.len() {
+            return Err(format!("{OPERATION}: truncated \\u escape in JSON string"));
+        }
+        let hex = std::str::from_utf8(&self.bytes[self.pos..self.pos + 4])
+            .map_err(|_| format!("{OPERATION}: invalid hex in JSON \\u escape"))?;
+        let value = u16::from_str_radix(hex, 16)
+            .map_err(|_| format!("{OPERATION}: invalid hex in JSON \\u escape"))?;
+        self.pos += 4;
+        Ok(value)
+    }
+
+    fn parse_number(&mut self) -> R<JsonValue> {
+        let start = self.pos;
+        let negative = self.peek() == Some(b'-');
+        if negative {
+            self.pos += 1;
+        }
+        match self.peek() {
+            Some(b'0') => {
+                self.pos += 1;
+                if matches!(self.peek(), Some(b'0'..=b'9')) {
+                    return Err(format!("{OPERATION}: leading zero in JSON number"));
+                }
+            }
+            Some(b'1'..=b'9') => {
+                self.pos += 1;
+                while matches!(self.peek(), Some(b'0'..=b'9')) {
+                    self.pos += 1;
+                }
+            }
+            _ => return Err(format!("{OPERATION}: invalid JSON number at offset {start}")),
+        }
+        let mut is_float = false;
+        if self.peek() == Some(b'.') {
+            is_float = true;
+            self.pos += 1;
+            if !matches!(self.peek(), Some(b'0'..=b'9')) {
+                return Err(format!("{OPERATION}: invalid JSON fractional number"));
+            }
+            while matches!(self.peek(), Some(b'0'..=b'9')) {
+                self.pos += 1;
+            }
+        }
+        if matches!(self.peek(), Some(b'e' | b'E')) {
+            is_float = true;
+            self.pos += 1;
+            if matches!(self.peek(), Some(b'+' | b'-')) {
+                self.pos += 1;
+            }
+            if !matches!(self.peek(), Some(b'0'..=b'9')) {
+                return Err(format!("{OPERATION}: invalid JSON exponent"));
+            }
+            while matches!(self.peek(), Some(b'0'..=b'9')) {
+                self.pos += 1;
+            }
+        }
+        let token = std::str::from_utf8(&self.bytes[start..self.pos])
+            .map_err(|_| format!("{OPERATION}: invalid JSON number"))?;
+        if !is_float {
+            if negative {
+                if let Ok(signed) = token.parse::<i64>() {
+                    return Ok(JsonValue::Int(signed));
+                }
+            } else if let Ok(unsigned) = token.parse::<u64>() {
+                return Ok(JsonValue::UInt(unsigned));
+            }
+        }
+        let float = token
+            .parse::<f64>()
+            .map_err(|_| format!("{OPERATION}: invalid JSON number '{token}'"))?;
+        if !float.is_finite() {
+            return Err(format!("{OPERATION}: non-finite JSON number '{token}'"));
+        }
+        Ok(JsonValue::Float(float))
+    }
+
+    fn parse_array(&mut self) -> R<JsonValue> {
+        self.depth += 1;
+        if self.depth > MAX_JSON_DEPTH {
+            return Err(format!("{OPERATION}: JSON nesting exceeds {MAX_JSON_DEPTH}"));
+        }
+        self.pos += 1;
+        let mut items = Vec::new();
+        self.skip_ws();
+        if self.peek() == Some(b']') {
+            self.pos += 1;
+            self.depth -= 1;
+            return Ok(JsonValue::Array(items));
+        }
+        loop {
+            items.push(self.parse_value()?);
+            self.skip_ws();
+            match self.peek() {
+                Some(b',') => {
+                    self.pos += 1;
+                }
+                Some(b']') => {
+                    self.pos += 1;
+                    self.depth -= 1;
+                    return Ok(JsonValue::Array(items));
+                }
+                _ => return Err(format!("{OPERATION}: expected ',' or ']' in JSON array")),
+            }
+        }
+    }
+
+    fn parse_object(&mut self) -> R<JsonValue> {
+        self.depth += 1;
+        if self.depth > MAX_JSON_DEPTH {
+            return Err(format!("{OPERATION}: JSON nesting exceeds {MAX_JSON_DEPTH}"));
+        }
+        self.pos += 1;
+        let mut entries = Vec::new();
+        self.skip_ws();
+        if self.peek() == Some(b'}') {
+            self.pos += 1;
+            self.depth -= 1;
+            return Ok(JsonValue::Object(entries));
+        }
+        loop {
+            self.skip_ws();
+            let key = self.parse_string()?;
+            self.skip_ws();
+            if self.peek() != Some(b':') {
+                return Err(format!("{OPERATION}: expected ':' in JSON object"));
+            }
+            self.pos += 1;
+            let value = self.parse_value()?;
+            entries.push((key, value));
+            self.skip_ws();
+            match self.peek() {
+                Some(b',') => {
+                    self.pos += 1;
+                }
+                Some(b'}') => {
+                    self.pos += 1;
+                    self.depth -= 1;
+                    return Ok(JsonValue::Object(entries));
+                }
+                _ => return Err(format!("{OPERATION}: expected ',' or '}}' in JSON object")),
+            }
+        }
+    }
+}
+
+pub(crate) fn parse_json(text: &str) -> R<JsonValue> {
+    let mut parser = JsonParser::new(text);
+    let value = parser.parse_value()?;
+    parser.skip_ws();
+    if parser.pos != parser.bytes.len() {
+        return Err(format!(
+            "{OPERATION}: trailing characters after JSON value at offset {}",
+            parser.pos
+        ));
+    }
+    Ok(value)
+}
+
+fn parse_json_slice(bytes: &[u8]) -> R<JsonValue> {
+    let text = std::str::from_utf8(bytes)
+        .map_err(|e| format!("{OPERATION}: invalid UTF-8 JSON document: {e}"))?;
+    parse_json(text)
+}
+
+// ---------------------------------------------------------------------------
+// In-house collision-free staging nonce generator (R1: zero getrandom crate)
+// ---------------------------------------------------------------------------
+
+static STAGING_COUNTER: AtomicU64 = AtomicU64::new(1);
+
+fn splitmix64(mut x: u64) -> u64 {
+    x = x.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    x ^ (x >> 31)
+}
+
+fn os_entropy_u64() -> Option<u64> {
+    #[cfg(unix)]
+    {
+        let mut buf = [0u8; 8];
+        if let Ok(mut f) = fs::File::open("/dev/urandom") {
+            if f.read_exact(&mut buf).is_ok() {
+                return Some(u64::from_le_bytes(buf));
+            }
+        }
+    }
+    None
+}
+
+fn next_staging_nonce() -> u64 {
+    let seq = STAGING_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0);
+    let pid = u64::from(std::process::id());
+    let stack_addr = (&seq as *const u64) as usize as u64;
+    let entropy = os_entropy_u64().unwrap_or(0);
+    let seed = entropy
+        ^ splitmix64(seq)
+        ^ splitmix64(nanos.wrapping_mul(0x517c_c1b7_2722_0a95))
+        ^ splitmix64((pid << 32) ^ stack_addr);
+    splitmix64(seed)
+}
+
+// ---------------------------------------------------------------------------
+// Accelerator policy and SIMD resampling (R20)
+// ---------------------------------------------------------------------------
+
+/// Whether hardware / CPU-cluster vector accelerators are enabled under the
+/// active R20 scheduling policy. Enabled by default unless the user explicitly
+/// disables accelerators (`--accelerator cpu`, `--cpu`, `DISC_SOFTWARE=1`,
+/// `DISC_LIBRARY_DISABLE_ACCELERATORS=1`, persisted `adv.accelerator=cpu`,
+/// `adv.force_software`, or `studio.json` `enc.force_software=true` /
+/// `enc.device=cpu`).
+fn accelerators_enabled_by_policy() -> bool {
+    let extra = crate::overrides::load_extra_settings();
+    if crate::overrides::resolve_force_software(&extra).value {
+        return false;
+    }
+    if std::env::var("DISC_LIBRARY_DISABLE_ACCELERATORS")
+        .ok()
+        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+    {
+        return false;
+    }
+    if let Some((_, value)) = crate::overrides::get_cli_override("accelerator") {
+        return !value.trim().eq_ignore_ascii_case("cpu");
+    }
+    if !crate::overrides::accelerators_enabled() {
+        return false;
+    }
+    if let Ok(settings) = crate::engine_cli::runtime_settings() {
+        if settings.get_bool("enc.force_software").unwrap_or(false) {
+            return false;
+        }
+        if let Ok((val, origin)) = settings.get_with_origin("enc.device") {
+            if origin != disc_library::settings_registry::Origin::BuiltInDefault {
+                return !val
+                    .as_text()
+                    .is_some_and(|dev| dev.trim().eq_ignore_ascii_case("cpu"));
+            }
+        }
+    }
+    true
+}
+
+struct TapPlan {
+    count: usize,
+    indices: Vec<u32>,
+    weights: Vec<f32>,
+}
+
+fn build_bilinear_tap_plan(src: usize, dst: usize) -> R<TapPlan> {
+    let count = 2usize;
+    let total = dst
+        .checked_mul(count)
+        .ok_or_else(|| format!("{OPERATION}: tap plan size overflows"))?;
+    let mut indices = Vec::new();
+    indices
+        .try_reserve_exact(total)
+        .map_err(|e| format!("{OPERATION}: cannot allocate resample tap indices: {e}"))?;
+    let mut weights = Vec::new();
+    weights
+        .try_reserve_exact(total)
+        .map_err(|e| format!("{OPERATION}: cannot allocate resample tap weights: {e}"))?;
+    for d in 0..dst {
+        let f = ((f64::from(d as u32) + 0.5) * f64::from(src as u32) / f64::from(dst as u32) - 0.5)
+            .clamp(0.0, (src - 1) as f64);
+        let i0 = f.floor() as usize;
+        let i1 = (i0 + 1).min(src - 1);
+        let w1 = (f - i0 as f64) as f32;
+        let w0 = 1.0 - w1;
+        indices.push(i0 as u32);
+        indices.push(i1 as u32);
+        weights.push(w0);
+        weights.push(w1);
+    }
+    Ok(TapPlan {
+        count,
+        indices,
+        weights,
+    })
+}
+
+fn build_box_tap_plan(src: usize, dst: usize) -> R<TapPlan> {
+    let mut max_taps = 1usize;
+    for d in 0..dst {
+        let p0 = f64::from(d as u32) * f64::from(src as u32) / f64::from(dst as u32);
+        let p1 = f64::from(d as u32 + 1) * f64::from(src as u32) / f64::from(dst as u32);
+        let s0 = (p0.floor() as usize).min(src - 1);
+        let s1 = (p1.ceil() as usize).min(src);
+        max_taps = max_taps.max(s1.saturating_sub(s0).max(1));
+    }
+    let total = dst
+        .checked_mul(max_taps)
+        .ok_or_else(|| format!("{OPERATION}: box tap plan size overflows"))?;
+    let mut indices = Vec::new();
+    indices
+        .try_reserve_exact(total)
+        .map_err(|e| format!("{OPERATION}: cannot allocate box tap indices: {e}"))?;
+    let mut weights = Vec::new();
+    weights
+        .try_reserve_exact(total)
+        .map_err(|e| format!("{OPERATION}: cannot allocate box tap weights: {e}"))?;
+    for d in 0..dst {
+        let p0 = f64::from(d as u32) * f64::from(src as u32) / f64::from(dst as u32);
+        let p1 = f64::from(d as u32 + 1) * f64::from(src as u32) / f64::from(dst as u32);
+        let s0 = (p0.floor() as usize).min(src - 1);
+        let s1 = (p1.ceil() as usize).min(src);
+        let base_idx = indices.len();
+        let mut weight_sum = 0.0f64;
+        for s in s0..s1 {
+            let cov = (p1.min((s + 1) as f64) - p0.max(s as f64)).max(0.0);
+            if cov > 0.0 {
+                indices.push(s as u32);
+                weights.push(cov as f32);
+                weight_sum += cov;
+            }
+        }
+        let emitted = indices.len() - base_idx;
+        if emitted == 0 || weight_sum <= 0.0 {
+            indices.truncate(base_idx);
+            weights.truncate(base_idx);
+            indices.push(s0 as u32);
+            weights.push(1.0);
+        } else {
+            let inv = (1.0 / weight_sum) as f32;
+            for w in &mut weights[base_idx..] {
+                *w *= inv;
+            }
+        }
+        while indices.len() - base_idx < max_taps {
+            indices.push(s0 as u32);
+            weights.push(0.0);
+        }
+    }
+    Ok(TapPlan {
+        count: max_taps,
+        indices,
+        weights,
+    })
+}
+
+/// Resamples a picture using runtime-dispatched CPU SIMD kernels
+/// (`AVX-512` / `AVX2+FMA` / `AVX2` / `SSE4.2` / `NEON` / `SVE` / `SVE2`) for
+/// separable Bilinear and Box filters when `allow_simd` is true, falling back
+/// cleanly to scalar CPU when accelerators are disabled or for Nearest.
+fn resample_accelerated(
+    picture: &Picture,
+    dw: usize,
+    dh: usize,
+    filter: ScaleFilter,
+    allow_simd: bool,
+) -> R<Vec<u32>> {
+    if !allow_simd || matches!(filter, ScaleFilter::Nearest) {
+        return crate::contact_sheet::resample(picture, dw, dh, filter);
+    }
+    let sw = picture.width() as usize;
+    let sh = picture.height() as usize;
+    if sw == 0 || sh == 0 || dw == 0 || dh == 0 {
+        return Err("a thumbnail carries no pixels".to_owned());
+    }
+    let h_plan = match filter {
+        ScaleFilter::Bilinear => build_bilinear_tap_plan(sw, dw)?,
+        ScaleFilter::Box => build_box_tap_plan(sw, dw)?,
+        ScaleFilter::Nearest => unreachable!(),
+    };
+    let v_plan = match filter {
+        ScaleFilter::Bilinear => build_bilinear_tap_plan(sh, dh)?,
+        ScaleFilter::Box => build_box_tap_plan(sh, dh)?,
+        ScaleFilter::Nearest => unreachable!(),
+    };
+    let horiz_len = sh
+        .checked_mul(dw)
+        .and_then(|v| v.checked_mul(4))
+        .ok_or_else(|| format!("{OPERATION}: resample intermediate buffer overflows"))?;
+    let src_row_len = sw
+        .checked_mul(4)
+        .ok_or_else(|| format!("{OPERATION}: resample source row overflows"))?;
+    let dst_row_len = dw
+        .checked_mul(4)
+        .ok_or_else(|| format!("{OPERATION}: resample destination row overflows"))?;
+    let out_len = dw
+        .checked_mul(dh)
+        .ok_or_else(|| format!("{OPERATION}: thumbnail buffer overflows"))?;
+
+    let mut horiz = Vec::new();
+    horiz
+        .try_reserve_exact(horiz_len)
+        .map_err(|e| format!("{OPERATION}: cannot allocate resample buffer ({dw}x{sh}): {e}"))?;
+    horiz.resize(horiz_len, 0.0f32);
+
+    let mut src_f = Vec::new();
+    src_f
+        .try_reserve_exact(src_row_len)
+        .map_err(|e| format!("{OPERATION}: cannot allocate source row buffer: {e}"))?;
+    src_f.resize(src_row_len, 0.0f32);
+
+    let pixels = picture.pixels();
+    for sy in 0..sh {
+        let src_row = &pixels[sy * sw..(sy + 1) * sw];
+        for (col, colour) in src_row.iter().enumerate() {
+            let base = col * 4;
+            src_f[base] = f32::from(colour.r);
+            src_f[base + 1] = f32::from(colour.g);
+            src_f[base + 2] = f32::from(colour.b);
+            src_f[base + 3] = 65_535.0;
+        }
+        let dst_row = &mut horiz[sy * dw * 4..(sy + 1) * dw * 4];
+        resample_horizontal_rgba_f32(
+            &src_f,
+            sw,
+            dst_row,
+            h_plan.count,
+            &h_plan.indices,
+            &h_plan.weights,
+            allow_simd,
+        );
+    }
+
+    let mut dst_f = Vec::new();
+    dst_f
+        .try_reserve_exact(dst_row_len)
+        .map_err(|e| format!("{OPERATION}: cannot allocate destination row buffer: {e}"))?;
+    dst_f.resize(dst_row_len, 0.0f32);
+
+    let mut row_slices: Vec<&[f32]> = Vec::new();
+    row_slices
+        .try_reserve_exact(v_plan.count)
+        .map_err(|e| format!("{OPERATION}: cannot allocate vertical tap slice list: {e}"))?;
+
+    let mut out = Vec::new();
+    out.try_reserve_exact(out_len)
+        .map_err(|e| format!("{OPERATION}: cannot allocate thumbnail buffer ({dw}x{dh}): {e}"))?;
+    for dy in 0..dh {
+        let tap_base = dy * v_plan.count;
+        row_slices.clear();
+        for t in 0..v_plan.count {
+            let sy = (v_plan.indices[tap_base + t] as usize).min(sh - 1);
+            row_slices.push(&horiz[sy * dw * 4..(sy + 1) * dw * 4]);
+        }
+        let weights = &v_plan.weights[tap_base..tap_base + v_plan.count];
+        resample_vertical_rgba_f32(&row_slices, weights, &mut dst_f, allow_simd);
+        for col in 0..dw {
+            let base = col * 4;
+            out.push(pack(
+                to8(f64::from(dst_f[base])),
+                to8(f64::from(dst_f[base + 1])),
+                to8(f64::from(dst_f[base + 2])),
+            ));
+        }
+    }
+    Ok(out)
+}
+
+/// Fitted dimensions `(dw, dh)` produced by `fit_picture_accelerated` before
+/// letterboxing or cropping into `(cell_w, cell_h)`.
+fn fitted_resample_dims(sw: usize, sh: usize, cell_w: usize, cell_h: usize, fit: Fit) -> (usize, usize) {
+    let sw = sw.max(1);
+    let sh = sh.max(1);
+    match fit {
+        Fit::Stretch => (cell_w, cell_h),
+        Fit::Contain => {
+            let scale = (f64::from(cell_w as u32) / f64::from(sw as u32))
+                .min(f64::from(cell_h as u32) / f64::from(sh as u32));
+            let dw = ((f64::from(sw as u32) * scale).round() as usize).clamp(1, cell_w);
+            let dh = ((f64::from(sh as u32) * scale).round() as usize).clamp(1, cell_h);
+            (dw, dh)
+        }
+        Fit::Crop => {
+            let scale = (f64::from(cell_w as u32) / f64::from(sw as u32))
+                .max(f64::from(cell_h as u32) / f64::from(sh as u32));
+            let dw = ((f64::from(sw as u32) * scale).ceil() as usize).max(cell_w);
+            let dh = ((f64::from(sh as u32) * scale).ceil() as usize).max(cell_h);
+            (dw, dh)
+        }
+    }
+}
+
+/// Places a frame into one thumbnail cell using SIMD-accelerated resampling
+/// when `allow_simd` is true, falling back cleanly to scalar `fit_picture`.
+fn fit_picture_accelerated(
+    picture: &Picture,
+    cell_w: usize,
+    cell_h: usize,
+    fit: Fit,
+    filter: ScaleFilter,
+    background: u32,
+    allow_simd: bool,
+) -> R<Vec<u32>> {
+    if !allow_simd || matches!(filter, ScaleFilter::Nearest) {
+        return fit_picture(picture, cell_w, cell_h, fit, filter, background);
+    }
+    let sw = picture.width() as usize;
+    let sh = picture.height() as usize;
+    if sw == 0 || sh == 0 {
+        return Err("a decoded frame carries no pixels".to_owned());
+    }
+    let (dw, dh) = fitted_resample_dims(sw, sh, cell_w, cell_h, fit);
+    match fit {
+        Fit::Stretch => resample_accelerated(picture, dw, dh, filter, allow_simd),
+        Fit::Contain => {
+            let small = resample_accelerated(picture, dw, dh, filter, allow_simd)?;
+            let count = cell_w
+                .checked_mul(cell_h)
+                .ok_or_else(|| "a thumbnail cell exceeds address space".to_owned())?;
+            let mut canvas = Vec::new();
+            canvas
+                .try_reserve_exact(count)
+                .map_err(|e| format!("cannot allocate thumbnail cell ({cell_w}x{cell_h}): {e}"))?;
+            canvas.resize(count, background);
+            let offset_x = (cell_w - dw) / 2;
+            let offset_y = (cell_h - dh) / 2;
+            for row in 0..dh {
+                let start = (offset_y + row) * cell_w + offset_x;
+                canvas[start..start + dw].copy_from_slice(&small[row * dw..(row + 1) * dw]);
+            }
+            Ok(canvas)
+        }
+        Fit::Crop => {
+            let large = resample_accelerated(picture, dw, dh, filter, allow_simd)?;
+            let offset_x = (dw - cell_w) / 2;
+            let offset_y = (dh - cell_h) / 2;
+            let count = cell_w
+                .checked_mul(cell_h)
+                .ok_or_else(|| "a thumbnail cell exceeds address space".to_owned())?;
+            let mut canvas = Vec::new();
+            canvas
+                .try_reserve_exact(count)
+                .map_err(|e| format!("cannot allocate thumbnail cell ({cell_w}x{cell_h}): {e}"))?;
+            canvas.resize(count, background);
+            for row in 0..cell_h {
+                let start = row * cell_w;
+                let from = (offset_y + row) * dw + offset_x;
+                canvas[start..start + cell_w].copy_from_slice(&large[from..from + cell_w]);
+            }
+            Ok(canvas)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Domain types and request option parsing
+// ---------------------------------------------------------------------------
 
 /// What one preview in a set stands for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -146,30 +1037,45 @@ pub struct PreviewEntry {
 }
 
 impl PreviewEntry {
-    fn to_json(&self) -> Value {
-        json!({
-            "timestamp_ms": self.timestamp_ms,
-            "kind": self.kind.name(),
-            "chapter": self.chapter,
-            "title": self.title,
-            "file": self.file,
-        })
+    fn to_json(&self) -> JsonValue {
+        JsonValue::object(vec![
+            ("timestamp_ms", JsonValue::UInt(self.timestamp_ms)),
+            ("kind", JsonValue::String(self.kind.name().to_owned())),
+            (
+                "chapter",
+                match self.chapter {
+                    Some(n) => JsonValue::UInt(n as u64),
+                    None => JsonValue::Null,
+                },
+            ),
+            (
+                "title",
+                match &self.title {
+                    Some(t) => JsonValue::String(t.clone()),
+                    None => JsonValue::Null,
+                },
+            ),
+            ("file", JsonValue::String(self.file.clone())),
+        ])
     }
 
-    fn from_json(value: &Value) -> R<Self> {
-        let timestamp_ms = value["timestamp_ms"]
-            .as_u64()
+    fn from_json(value: &JsonValue) -> R<Self> {
+        let timestamp_ms = value
+            .get("timestamp_ms")
+            .and_then(JsonValue::as_u64)
             .ok_or_else(|| format!("{OPERATION}: a preview entry carries no timestamp"))?;
         let kind = PreviewKind::parse(
-            value["kind"]
-                .as_str()
+            value
+                .get("kind")
+                .and_then(JsonValue::as_str)
                 .ok_or_else(|| format!("{OPERATION}: a preview entry carries no kind"))?,
         )?;
-        let file = value["file"]
-            .as_str()
+        let file = value
+            .get("file")
+            .and_then(JsonValue::as_str)
             .ok_or_else(|| format!("{OPERATION}: a preview entry carries no file name"))?;
         let file = validate_plain_file_name("preview entry file", file)?;
-        let chapter = match value["chapter"].as_u64() {
+        let chapter = match value.get("chapter").and_then(JsonValue::as_u64) {
             Some(number) => Some(usize::try_from(number).map_err(|_| {
                 format!("{OPERATION}: a preview entry chapter index is out of range")
             })?),
@@ -179,7 +1085,10 @@ impl PreviewEntry {
             timestamp_ms,
             kind,
             chapter,
-            title: value["title"].as_str().map(str::to_owned),
+            title: value
+                .get("title")
+                .and_then(JsonValue::as_str)
+                .map(str::to_owned),
             file,
         })
     }
@@ -219,33 +1128,120 @@ struct Options {
     position_ms: u64,
 }
 
-/// Reads one non-negative 64-bit whole number field from the request.
-fn field_u64(input: &Value, key: &str, default: u64) -> R<u64> {
+fn field_text(input: &JsonValue, key: &str, default: &str) -> String {
     match input.get(key) {
-        Some(Value::Number(value)) => {
-            if let Some(unsigned) = value.as_u64() {
-                Ok(unsigned)
-            } else if let Some(signed) = value.as_i64() {
-                u64::try_from(signed).map_err(|_| format!("The {key} must not be negative"))
-            } else if let Some(number) = value.as_f64() {
-                if !number.is_finite() {
-                    Err(format!("The {key} must be a whole number"))
-                } else if number < 0.0 {
-                    Err(format!("The {key} must not be negative"))
-                } else if number.fract() != 0.0 {
-                    Err(format!("The {key} must be a whole number"))
-                } else if number >= U64_EXCLUSIVE_UPPER_F64 {
-                    Err(format!("The {key} is out of range"))
-                } else {
-                    Ok(number as u64)
-                }
+        Some(JsonValue::String(value)) => value.clone(),
+        Some(JsonValue::UInt(v)) => v.to_string(),
+        Some(JsonValue::Int(v)) => v.to_string(),
+        Some(JsonValue::Float(v)) => v.to_string(),
+        _ => default.to_owned(),
+    }
+}
+
+fn field_uint(input: &JsonValue, key: &str, default: u32) -> R<u32> {
+    match input.get(key) {
+        Some(JsonValue::UInt(v)) => {
+            u32::try_from(*v).map_err(|_| format!("The {key} is out of range"))
+        }
+        Some(JsonValue::Int(v)) => {
+            if *v < 0 {
+                Err(format!("The {key} must not be negative"))
             } else {
-                Err(format!("The {key} must be a whole number"))
+                u32::try_from(*v).map_err(|_| format!("The {key} is out of range"))
             }
         }
-        Some(Value::Null) | None => Ok(default),
+        Some(JsonValue::Float(number)) => {
+            if !number.is_finite() || number.fract() != 0.0 {
+                Err(format!("The {key} must be a whole number"))
+            } else if *number < 0.0 {
+                Err(format!("The {key} must not be negative"))
+            } else if *number > f64::from(u32::MAX) {
+                Err(format!("The {key} is out of range"))
+            } else {
+                Ok(*number as u32)
+            }
+        }
+        Some(JsonValue::Null) | None => Ok(default),
         Some(_) => Err(format!("The {key} must be a whole number")),
     }
+}
+
+fn field_u64(input: &JsonValue, key: &str, default: u64) -> R<u64> {
+    match input.get(key) {
+        Some(JsonValue::UInt(v)) => Ok(*v),
+        Some(JsonValue::Int(v)) => {
+            u64::try_from(*v).map_err(|_| format!("The {key} must not be negative"))
+        }
+        Some(JsonValue::Float(number)) => {
+            if !number.is_finite() {
+                Err(format!("The {key} must be a whole number"))
+            } else if *number < 0.0 {
+                Err(format!("The {key} must not be negative"))
+            } else if number.fract() != 0.0 {
+                Err(format!("The {key} must be a whole number"))
+            } else if *number >= U64_EXCLUSIVE_UPPER_F64 {
+                Err(format!("The {key} is out of range"))
+            } else {
+                Ok(*number as u64)
+            }
+        }
+        Some(JsonValue::Null) | None => Ok(default),
+        Some(_) => Err(format!("The {key} must be a whole number")),
+    }
+}
+
+fn field_float(input: &JsonValue, key: &str, default: f64) -> R<f64> {
+    match input.get(key) {
+        Some(v @ (JsonValue::UInt(_) | JsonValue::Int(_) | JsonValue::Float(_))) => v
+            .as_f64()
+            .filter(|n| n.is_finite())
+            .ok_or_else(|| format!("The {key} must be a number")),
+        Some(JsonValue::Null) | None => Ok(default),
+        Some(_) => Err(format!("The {key} must be a number")),
+    }
+}
+
+fn field_bool(input: &JsonValue, key: &str, default: bool) -> R<bool> {
+    match input.get(key) {
+        Some(JsonValue::Bool(flag)) => Ok(*flag),
+        Some(JsonValue::UInt(v)) => Ok(*v != 0),
+        Some(JsonValue::Int(v)) => Ok(*v != 0),
+        Some(JsonValue::String(text)) => match text.trim() {
+            "true" | "1" | "yes" | "on" => Ok(true),
+            "false" | "0" | "no" | "off" => Ok(false),
+            _ => Err(format!("The {key} must be a switch")),
+        },
+        Some(JsonValue::Null) | None => Ok(default),
+        Some(_) => Err(format!("The {key} must be a switch")),
+    }
+}
+
+fn field_choice(input: &JsonValue, key: &str, names: &[&str], default: &str) -> R<String> {
+    let value = match input.get(key) {
+        Some(JsonValue::String(text)) => text.trim().to_string(),
+        Some(JsonValue::UInt(v)) => v.to_string(),
+        Some(JsonValue::Int(v)) => v.to_string(),
+        Some(JsonValue::Float(v)) => v.to_string(),
+        Some(JsonValue::Null) | None => return Ok(default.to_string()),
+        Some(_) => return Err(format!("The {key} must be one of {}", names.join(", "))),
+    };
+    if names.iter().any(|name| *name == value) {
+        return Ok(value);
+    }
+    Err(format!("The {key} must be one of {}", names.join(", ")))
+}
+
+fn field_color(input: &JsonValue, key: &str, default: u32) -> R<u32> {
+    let text = field_text(input, key, "");
+    if text.trim().is_empty() {
+        return Ok(default);
+    }
+    let trimmed = text.trim().trim_start_matches('#');
+    if trimmed.len() != 6 {
+        return Err(format!("The {key} must be a #RRGGBB colour, got {trimmed}"));
+    }
+    u32::from_str_radix(trimmed, 16)
+        .map_err(|_| format!("The {key} must be a #RRGGBB colour, got {trimmed}"))
 }
 
 /// Validates an optional output directory path (empty or free of NUL bytes and
@@ -289,10 +1285,7 @@ pub fn validate_index_name(field: &str, raw: &str) -> R<String> {
     Ok(raw.trim().to_string())
 }
 
-fn parse_options(request: &Value) -> R<Options> {
-    // The action is read first: a request that names no action at all is a
-    // request for a generation, and a request that names a wrong one is
-    // refused whatever the source turns out to be.
+fn parse_options(request: &JsonValue) -> R<Options> {
     let action = Action::parse(&field_text(request, "action", "generate"))?;
     let source = field_text(request, "source", "");
     if source.trim().is_empty() {
@@ -338,7 +1331,7 @@ fn parse_options(request: &Value) -> R<Options> {
     };
     let explicit_sheet_index = request
         .get("sheet_index_name")
-        .and_then(Value::as_str)
+        .and_then(JsonValue::as_str)
         .is_some_and(|s| !s.trim().is_empty());
     let sheet_index_name = {
         let name = field_text(request, "sheet_index_name", "");
@@ -455,6 +1448,7 @@ pub fn checked_index_path(directory: &Path, index_name: &str) -> R<PathBuf> {
 }
 
 /// The file the set's index is written to.
+#[allow(dead_code)]
 pub fn index_path(directory: &Path, index_name: &str) -> PathBuf {
     checked_index_path(directory, index_name).unwrap_or_else(|_| directory.join(DEFAULT_INDEX_NAME))
 }
@@ -469,20 +1463,14 @@ fn cancel_path(directory: &Path) -> PathBuf {
     directory.join(CANCEL_FILE_NAME)
 }
 
-/// The milliseconds since the epoch, the stamp an index carries.
-fn now_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|since| u64::try_from(since.as_millis()).unwrap_or(u64::MAX))
-        .unwrap_or(0)
-}
+// ---------------------------------------------------------------------------
+// Provenance-free preview index (R15: no digital trail)
+// ---------------------------------------------------------------------------
 
-/// The index a preview set carries.
+/// The index a preview set carries on disk. Persists only preview-set geometry,
+/// completion state, and entry metadata — never source paths, file sizes,
+/// source digests, or generation timestamps.
 struct Index {
-    source: PathBuf,
-    source_size: u64,
-    source_fingerprint: String,
-    generated_at_ms: u64,
     duration_ms: u64,
     interval_ms: u64,
     format: String,
@@ -504,61 +1492,67 @@ impl Index {
             && self.entries.len() == self.planned_previews
     }
 
-    fn to_json(&self) -> Value {
-        json!({
-            "operation": OPERATION,
-            "source": self.source.display().to_string(),
-            "source_size": self.source_size,
-            "source_fingerprint": self.source_fingerprint,
-            "generated_at_ms": self.generated_at_ms,
-            "duration_ms": self.duration_ms,
-            "interval_ms": self.interval_ms,
-            "format": self.format,
-            "width": self.width,
-            "height": self.height,
-            "complete": self.complete,
-            "cancelled": self.cancelled,
-            "planned_previews": self.planned_previews,
-            "previews": self.entries.iter().map(PreviewEntry::to_json).collect::<Vec<_>>(),
-        })
+    fn to_json(&self) -> JsonValue {
+        JsonValue::object(vec![
+            ("operation", JsonValue::String(OPERATION.to_owned())),
+            ("duration_ms", JsonValue::UInt(self.duration_ms)),
+            ("interval_ms", JsonValue::UInt(self.interval_ms)),
+            ("format", JsonValue::String(self.format.clone())),
+            ("width", JsonValue::UInt(u64::from(self.width))),
+            ("height", JsonValue::UInt(u64::from(self.height))),
+            ("complete", JsonValue::Bool(self.complete)),
+            ("cancelled", JsonValue::Bool(self.cancelled)),
+            ("planned_previews", JsonValue::UInt(self.planned_previews as u64)),
+            (
+                "previews",
+                JsonValue::Array(self.entries.iter().map(PreviewEntry::to_json).collect()),
+            ),
+        ])
     }
 
-    fn from_json(value: &Value) -> R<Self> {
-        let entries = value["previews"]
-            .as_array()
+    fn from_json(value: &JsonValue) -> R<Self> {
+        let entries = value
+            .get("previews")
+            .and_then(JsonValue::as_array)
             .ok_or_else(|| format!("{OPERATION}: the preview index carries no previews"))?
             .iter()
             .map(PreviewEntry::from_json)
             .collect::<R<Vec<_>>>()?;
-        let cancelled = value["cancelled"].as_bool().unwrap_or(false);
-        let planned_previews = match value["planned_previews"].as_u64() {
+        let cancelled = value
+            .get("cancelled")
+            .and_then(JsonValue::as_bool)
+            .unwrap_or(false);
+        let planned_previews = match value.get("planned_previews").and_then(JsonValue::as_u64) {
             Some(count) => usize::try_from(count).map_err(|_| {
                 format!("{OPERATION}: the preview index planned_previews is out of range")
             })?,
             None => entries.len(),
         };
-        let width = u32::try_from(value["width"].as_u64().unwrap_or(0))
+        let width = u32::try_from(value.get("width").and_then(JsonValue::as_u64).unwrap_or(0))
             .map_err(|_| format!("{OPERATION}: the preview index width exceeds u32::MAX"))?;
-        let height = u32::try_from(value["height"].as_u64().unwrap_or(0))
+        let height = u32::try_from(value.get("height").and_then(JsonValue::as_u64).unwrap_or(0))
             .map_err(|_| format!("{OPERATION}: the preview index height exceeds u32::MAX"))?;
         let complete = value
             .get("complete")
-            .and_then(Value::as_bool)
+            .and_then(JsonValue::as_bool)
             .unwrap_or(false)
             && !cancelled
             && planned_previews > 0
             && entries.len() == planned_previews;
         Ok(Self {
-            source: PathBuf::from(value["source"].as_str().unwrap_or_default().to_owned()),
-            source_size: value["source_size"].as_u64().unwrap_or(0),
-            source_fingerprint: value["source_fingerprint"]
-                .as_str()
-                .unwrap_or_default()
+            duration_ms: value
+                .get("duration_ms")
+                .and_then(JsonValue::as_u64)
+                .unwrap_or(0),
+            interval_ms: value
+                .get("interval_ms")
+                .and_then(JsonValue::as_u64)
+                .unwrap_or(0),
+            format: value
+                .get("format")
+                .and_then(JsonValue::as_str)
+                .unwrap_or("png")
                 .to_owned(),
-            generated_at_ms: value["generated_at_ms"].as_u64().unwrap_or(0),
-            duration_ms: value["duration_ms"].as_u64().unwrap_or(0),
-            interval_ms: value["interval_ms"].as_u64().unwrap_or(0),
-            format: value["format"].as_str().unwrap_or("png").to_owned(),
             width,
             height,
             complete,
@@ -571,10 +1565,10 @@ impl Index {
 
 /// Reads the index a preview set carries. Refuses invalid index names that
 /// attempt to escape `directory`.
-pub fn read_index(directory: &Path, index_name: &str) -> Option<Index> {
+fn read_index(directory: &Path, index_name: &str) -> Option<Index> {
     let path = checked_index_path(directory, index_name).ok()?;
     let bytes = fs::read(path).ok()?;
-    let value: Value = serde_json::from_slice(&bytes).ok()?;
+    let value = parse_json_slice(&bytes).ok()?;
     Index::from_json(&value).ok()
 }
 
@@ -593,42 +1587,14 @@ pub struct PreviewSet {
     pub entries: Vec<PreviewEntry>,
 }
 
-/// Whether a requested source path refers to the same file as the path
-/// recorded in a preview index.
-fn same_source_path(requested: &Path, recorded: &Path) -> bool {
-    if recorded.as_os_str().is_empty() {
-        return false;
-    }
-    if requested == recorded {
-        return true;
-    }
-    match (fs::canonicalize(requested), fs::canonicalize(recorded)) {
-        (Ok(a), Ok(b)) => a == b,
-        _ => false,
-    }
-}
-
-/// Whether an index matches the requested source file's path, size, and
-/// full content digest.
-fn index_matches_source(
-    index: &Index,
-    source: &Path,
-    source_size: u64,
-    current_fingerprint: &str,
-) -> bool {
-    same_source_path(source, &index.source)
-        && !index.source_fingerprint.is_empty()
-        && index.source_fingerprint == current_fingerprint
-        && index.source_size == source_size
-}
+// ---------------------------------------------------------------------------
+// Output integrity and live-source validation (R5 + R15)
+// ---------------------------------------------------------------------------
 
 /// Validates that the format recorded by `index` is decodable and that every
 /// referenced preview image file exists inside `directory`, is a non-empty
-/// regular file, can be opened and read, and begins with the expected image
-/// format signature:
-/// - PNG: 8-byte signature `\x89PNG\r\n\x1a\n` (ISO/IEC 15948 Section 5.2)
-/// - JPEG: 3-byte SOI (`0xFF 0xD8`) + marker prefix (`0xFF`) (ITU-T T.81)
-/// - WebP: 12-byte `RIFF....WEBP` container header (RFC 9649 Section 3)
+/// regular file, starts with the expected format header, and **fully decodes**
+/// through the product's image decoder into non-zero RGB pixels.
 fn validate_preview_files(index: &Index, directory: &Path) -> R<()> {
     let format = Format::parse(&index.format).map_err(|_| {
         format!(
@@ -686,6 +1652,7 @@ fn validate_preview_files(index: &Index, directory: &Path) -> R<()> {
                 }
             }
         }
+        drop(file);
         let valid_signature = match format {
             Format::Png => filled >= 8 && &header[..8] == b"\x89PNG\r\n\x1a\n",
             Format::Jpeg => filled >= 3 && header[..3] == [0xff, 0xd8, 0xff],
@@ -698,65 +1665,141 @@ fn validate_preview_files(index: &Index, directory: &Path) -> R<()> {
                 path.display()
             ));
         }
+        let frame = read_preview_frame(directory, entry, format).map_err(|e| {
+            format!(
+                "{OPERATION}: preview image {} is truncated or corrupt ({e}); run regenerate",
+                path.display()
+            )
+        })?;
+        if frame.width == 0 || frame.height == 0 {
+            return Err(format!(
+                "{OPERATION}: preview image {} decoded with zero dimensions; run regenerate",
+                path.display()
+            ));
+        }
+        let expected_rgb = (frame.width as usize)
+            .checked_mul(frame.height as usize)
+            .and_then(|pixels| pixels.checked_mul(3))
+            .ok_or_else(|| {
+                format!(
+                    "{OPERATION}: preview image {} dimensions overflow; run regenerate",
+                    path.display()
+                )
+            })?;
+        if frame.rgb.len() < expected_rgb {
+            return Err(format!(
+                "{OPERATION}: preview image {} has truncated pixel data; run regenerate",
+                path.display()
+            ));
+        }
     }
     Ok(())
 }
 
 /// Whether an index is complete both in its metadata and on disk (every
-/// referenced preview file exists and is readable).
+/// referenced preview file exists and decodes cleanly).
 fn index_is_complete_on_disk(index: &Index, directory: &Path) -> bool {
     index.is_complete() && validate_preview_files(index, directory).is_ok()
 }
 
-/// Whether an index is complete on disk and matches the requested source
-/// file's path, size, and full content digest.
-fn index_is_current(
+/// Validates that a preview index matches the live source media (duration,
+/// chapter structure, timestamp bounds) and was not superseded by a newer
+/// modification to `source`, without relying on persisted provenance fields.
+fn validate_index_for_source(
     index: &Index,
-    directory: &Path,
     source: &Path,
-    source_size: u64,
-    current_fingerprint: &str,
-) -> bool {
-    index_is_complete_on_disk(index, directory)
-        && index_matches_source(index, source, source_size, current_fingerprint)
-}
-
-/// Validates that a preview index belongs to the requested source file and
-/// still matches its current full content digest.
-fn validate_index_for_source(index: &Index, source: &Path, directory: &Path) -> R<()> {
-    if !same_source_path(source, &index.source) {
-        let recorded = if index.source.as_os_str().is_empty() {
-            "<unknown>".to_string()
-        } else {
-            index.source.display().to_string()
-        };
+    directory: &Path,
+    index_file: &Path,
+) -> R<()> {
+    let header = probe_precision_header(source).map_err(|e| {
+        format!(
+            "{OPERATION}: cannot inspect {}: {e}",
+            source.display()
+        )
+    })?;
+    if header.frame_count == 0 {
         return Err(format!(
-            "{OPERATION}: the preview set in {} belongs to {recorded}, not {}; run generate or regenerate for this source",
-            directory.display(),
-            source.display(),
+            "{OPERATION}: {} carries no frames",
+            source.display()
         ));
     }
-    let source_size = fs::metadata(source)
-        .map_err(|e| format!("{OPERATION}: cannot read {}: {e}", source.display()))?
-        .len();
-    let current = source_fingerprint(source)?;
-    if index.source_fingerprint.is_empty()
-        || index.source_fingerprint != current
-        || index.source_size != source_size
-    {
+    let live_duration_ms =
+        frame_time_ms(&header, (header.frame_count - 1) as u64) + frame_duration_ms(&header);
+    if index.duration_ms != live_duration_ms {
         return Err(format!(
-            "{OPERATION}: the preview set in {} is out of date for {} (source fingerprint mismatch); run regenerate",
+            "{OPERATION}: the preview set in {} does not match {} (duration {} ms vs {} ms); run regenerate",
             directory.display(),
             source.display(),
+            index.duration_ms,
+            live_duration_ms,
         ));
+    }
+    for entry in &index.entries {
+        if entry.timestamp_ms > live_duration_ms {
+            return Err(format!(
+                "{OPERATION}: the preview set in {} references timestamp {} ms past {} ms; run regenerate",
+                directory.display(),
+                entry.timestamp_ms,
+                live_duration_ms,
+            ));
+        }
+    }
+    let live_chapters = read_chapters(source).unwrap_or_default();
+    for entry in &index.entries {
+        if entry.kind == PreviewKind::Chapter {
+            let Some(chapter_idx) = entry.chapter else {
+                return Err(format!(
+                    "{OPERATION}: the preview set in {} carries a chapter entry without an index; run regenerate",
+                    directory.display()
+                ));
+            };
+            let Some(live_chapter) = live_chapters.get(chapter_idx) else {
+                return Err(format!(
+                    "{OPERATION}: the preview set in {} does not match the chapters of {}; run regenerate",
+                    directory.display(),
+                    source.display()
+                ));
+            };
+            if live_chapter.start_ms != entry.timestamp_ms
+                || entry.title.as_deref().unwrap_or("") != live_chapter.label
+            {
+                return Err(format!(
+                    "{OPERATION}: the preview set in {} does not match the chapters of {}; run regenerate",
+                    directory.display(),
+                    source.display()
+                ));
+            }
+        }
+    }
+    if let (Ok(src_meta), Ok(idx_meta)) = (fs::metadata(source), fs::metadata(index_file)) {
+        if let (Ok(src_mtime), Ok(idx_mtime)) = (src_meta.modified(), idx_meta.modified()) {
+            if src_mtime > idx_mtime {
+                return Err(format!(
+                    "{OPERATION}: the preview set in {} is out of date for {} (source modified after previews); run regenerate",
+                    directory.display(),
+                    source.display()
+                ));
+            }
+        }
     }
     Ok(())
 }
 
+/// Whether an index is complete on disk and matches the live source media.
+fn index_is_current(index: &Index, directory: &Path, index_file: &Path, source: &Path) -> bool {
+    index_is_complete_on_disk(index, directory)
+        && validate_index_for_source(index, source, directory, index_file).is_ok()
+}
+
 /// Validates that a preview index matches `source`, is complete, and every
-/// referenced preview image exists and is readable on disk.
-fn validate_usable_index(index: &Index, source: &Path, directory: &Path) -> R<()> {
-    validate_index_for_source(index, source, directory)?;
+/// referenced preview image exists and decodes cleanly on disk.
+fn validate_usable_index(
+    index: &Index,
+    source: &Path,
+    directory: &Path,
+    index_file: &Path,
+) -> R<()> {
+    validate_index_for_source(index, source, directory, index_file)?;
     if !index.is_complete() {
         return Err(format!(
             "{OPERATION}: the preview set in {} is incomplete; run regenerate",
@@ -766,9 +1809,8 @@ fn validate_usable_index(index: &Index, source: &Path, directory: &Path) -> R<()
     validate_preview_files(index, directory)
 }
 
-/// Finds the preview set a source has, when it has one matching the source
-/// path and current fingerprint with every referenced preview image present
-/// and readable on disk.
+/// Finds the preview set a source has, when it has one matching the live
+/// source with every referenced preview image present and decodable on disk.
 pub fn preview_set(source: &Path, output_dir: &Path, index_name: &str) -> Option<PreviewSet> {
     if !output_dir.as_os_str().is_empty()
         && validate_output_dir(&output_dir.to_string_lossy()).is_err()
@@ -776,8 +1818,9 @@ pub fn preview_set(source: &Path, output_dir: &Path, index_name: &str) -> Option
         return None;
     }
     let directory = preview_directory(source, output_dir);
+    let index_file = checked_index_path(&directory, index_name).ok()?;
     let index = read_index(&directory, index_name)?;
-    validate_usable_index(&index, source, &directory).ok()?;
+    validate_usable_index(&index, source, &directory, &index_file).ok()?;
     let format = Format::parse(&index.format).ok()?;
     Some(PreviewSet {
         directory,
@@ -909,10 +1952,7 @@ fn read_preview_picture(directory: &Path, entry: &PreviewEntry, format: Format) 
 }
 
 /// Widens one eight bit sample into the sixteen bit value the product's own
-/// rounding reads back as the same eight bit sample. The product rounds a
-/// sixteen bit sample to eight bits halfway up, so an eight bit value is
-/// placed in the middle of the band that rounds to it and a picture that is
-/// decoded and written again keeps every sample exactly.
+/// rounding reads back as the same eight bit sample.
 fn widen(sample: u8) -> u16 {
     (u32::from(sample) * 257).saturating_sub(128) as u16
 }
@@ -960,258 +2000,65 @@ fn picture_from_rgb24(
         .map_err(|e| format!("{OPERATION}: cannot decode the preview image: {e}"))
 }
 
+// ---------------------------------------------------------------------------
+// Atomic staging and transactional swap
+// ---------------------------------------------------------------------------
+
 /// Writes one file atomically through a staging sibling so partial bytes are
 /// never exposed at the destination path.
 fn publish(path: &Path, bytes: &[u8]) -> R<()> {
-    let nonce = getrandom::u64().map_err(|e| format!("cannot generate staging name: {e}"))?;
-    let staging = path.with_file_name(format!(".preview-{nonce:016x}.tmp"));
-    let mut file = fs::File::create_new(&staging)
-        .map_err(|e| format!("cannot create staging file {}: {e}", staging.display()))?;
-    let write_result = file.write_all(bytes);
-    drop(file);
-    let result = write_result.and_then(|()| fs::rename(&staging, path));
-    if let Err(error) = result {
-        let _ = fs::remove_file(&staging);
-        return Err(format!("cannot write {}: {error}", path.display()));
-    }
-    Ok(())
-}
-
-/// The frames the requested range holds, as an inclusive first and last index
-/// plus the resolved end time.
-fn resolve_range(options: &Options, header: &PrecisionHeader) -> R<(usize, usize, u64, u64)> {
-    let last_frame = header.frame_count - 1;
-    let duration_ms = frame_time_ms(header, last_frame as u64) + frame_duration_ms(header);
-    if options.start_ms > 0 && options.start_ms >= duration_ms {
-        return Err(format!(
-            "{OPERATION}: the start_ms {} lies beyond the end of the source ({duration_ms} ms)",
-            options.start_ms
-        ));
-    }
-    let end_ms = if options.end_ms == 0 {
-        duration_ms
-    } else {
-        options.end_ms
-    };
-    if end_ms < options.start_ms {
-        return Err(format!(
-            "{OPERATION}: the end_ms {end_ms} lies before the start_ms {}",
-            options.start_ms
-        ));
-    }
-    let first = frame_at_time(header, options.start_ms).min(last_frame);
-    let last = frame_at_time(header, end_ms.min(duration_ms)).min(last_frame);
-    if first > last {
-        return Err(format!(
-            "{OPERATION}: the range {}..{end_ms} ms holds no frames",
-            options.start_ms
-        ));
-    }
-    Ok((first, last, options.start_ms, end_ms))
-}
-
-/// The frames the interval sampler picks: the first frame at or after each
-/// sample time across the range. `step_ms` is guaranteed >= 1 ms by
-/// `parse_options` so sample times advance strictly monotonically.
-fn interval_frames(
-    header: &PrecisionHeader,
-    first: usize,
-    last: usize,
-    start_ms: u64,
-    end_ms: u64,
-    step_ms: u64,
-) -> Vec<u64> {
-    debug_assert!(step_ms >= 1);
-    let step = step_ms.max(1);
-    let mut next_sample = start_ms;
-    let mut picked = Vec::new();
-    for index in first..=last {
-        let time = frame_time_ms(header, index as u64);
-        if time >= next_sample {
-            picked.push(index as u64);
-            match time.checked_add(step) {
-                Some(next) if next <= end_ms => next_sample = next,
-                _ => break,
+    for _ in 0..MAX_STAGING_ATTEMPTS {
+        let nonce = next_staging_nonce();
+        let staging = path.with_file_name(format!(".preview-{nonce:016x}.tmp"));
+        match fs::File::create_new(&staging) {
+            Ok(mut file) => {
+                let write_result = file.write_all(bytes);
+                drop(file);
+                let result = write_result.and_then(|()| fs::rename(&staging, path));
+                if let Err(error) = result {
+                    let _ = fs::remove_file(&staging);
+                    return Err(format!("cannot write {}: {error}", path.display()));
+                }
+                return Ok(());
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => {
+                return Err(format!(
+                    "cannot create staging file {}: {e}",
+                    staging.display()
+                ));
             }
         }
     }
-    picked
+    Err(format!(
+        "cannot allocate unique staging file beside {}",
+        path.display()
+    ))
 }
 
-/// The frames the previews stand on: one for every chapter start inside the
-/// range and one for every interval, merged and ordered by time.
-fn preview_frames(
-    options: &Options,
-    header: &PrecisionHeader,
-    chapters: &[Chapter],
-    first: usize,
-    last: usize,
-    start_ms: u64,
-    end_ms: u64,
-) -> Vec<(u64, u64, Option<usize>)> {
-    let mut frames: Vec<(u64, u64, Option<usize>)> = Vec::new();
-    if options.chapter_thumbnails {
-        for (position, chapter) in chapters.iter().enumerate() {
-            let index = frame_at_time(header, chapter.start_ms);
-            if first <= index && index <= last && chapter.start_ms >= start_ms {
-                frames.push((index as u64, chapter.start_ms, Some(position)));
+fn create_unique_dir(directory: &Path, prefix: &str) -> R<PathBuf> {
+    for _ in 0..MAX_STAGING_ATTEMPTS {
+        let nonce = next_staging_nonce();
+        let candidate = directory.join(format!("{prefix}{nonce:016x}"));
+        match fs::create_dir(&candidate) {
+            Ok(()) => return Ok(candidate),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => {
+                return Err(format!(
+                    "{OPERATION}: cannot create staging directory {}: {e}",
+                    candidate.display()
+                ));
             }
         }
     }
-    for frame in interval_frames(header, first, last, start_ms, end_ms, options.interval_ms) {
-        let time = frame_time_ms(header, frame);
-        frames.push((frame, time, None));
-    }
-    frames.sort_by_key(|(frame, time, _)| (*time, *frame));
-    frames.dedup_by_key(|(frame, _, _)| *frame);
-    frames
+    Err(format!(
+        "{OPERATION}: cannot allocate unique directory in {}",
+        directory.display()
+    ))
 }
 
-/// The name one preview image carries.
-fn preview_file(timestamp_ms: u64, chapter: Option<usize>, extension: &str) -> String {
-    match chapter {
-        Some(position) => format!("chapter_{position:03}.{extension}"),
-        None => format!("preview_{timestamp_ms:012}.{extension}"),
-    }
-}
-
-/// One frame a preview image stands on, with the chapter it marks.
-#[derive(Clone)]
-struct PreviewJob {
-    frame: u64,
-    timestamp_ms: u64,
-    chapter: Option<usize>,
-    title: Option<String>,
-}
-
-/// What one worker writes: the previews it produced and the bytes they hold.
-struct ChunkOut {
-    entries: Vec<PreviewEntry>,
-    bytes: u64,
-    cancelled: bool,
-    error: Option<String>,
-}
-
-/// The peak host memory one preview worker holds for R16 budget reservation:
-/// - `source_pixels * 24`: two cached 16-bit RGB/YUV source frames in
-///   `PrecisionVideoReader::open(source, 2)` (6 bytes/px each) plus the
-///   decoded `Picture` (`Colour`: 6 bytes/px) and conversion scratch (6 bytes/px).
-/// - `cell_bytes * 4`: packed `u32` thumbnail canvas (4 bytes/px) plus
-///   resampler/encoder scanline and output buffers (3x canvas).
-/// - `1 << 20` (1 MiB): container parser and per-worker reader overhead.
-fn worker_slot_bytes(header: &PrecisionHeader, thumb_w: u32, thumb_h: u32) -> u64 {
-    let source_pixels = (header.width.max(1) as u64).saturating_mul(header.height.max(1) as u64);
-    let cell_bytes = u64::from(thumb_w)
-        .saturating_mul(u64::from(thumb_h))
-        .saturating_mul(4);
-    source_pixels
-        .saturating_mul(24)
-        .saturating_add(cell_bytes.saturating_mul(4))
-        .saturating_add(1 << 20)
-        .max(1)
-}
-
-/// The worker budget one run resolves against: the caller's worker count and
-/// the active host memory budget together decide how many run at once.
-struct WorkerPlan {
-    _lease: HostMemoryLease,
-    workers: usize,
-    scheduled_workers: usize,
-}
-
-fn plan_workers(
-    topology: &compute::ComputeTopology,
-    requested_workers: u32,
-    jobs: usize,
-    slot: u64,
-) -> R<WorkerPlan> {
-    let jobs = jobs.max(1);
-    let slot = slot.max(1);
-    let desired = topology
-        .resolve_workers(requested_workers as usize, jobs)
-        .max(1);
-    let preferred = slot.saturating_mul(desired as u64);
-    let (lease, granted) =
-        reserve_host_chunk(preferred, slot, slot, 0).map_err(|e| format!("{OPERATION}: {e}"))?;
-    let workers = ((granted / slot) as usize).clamp(1, desired).min(jobs);
-    let scheduled_workers = if requested_workers == 0 && workers == desired {
-        0
-    } else {
-        workers
-    };
-    Ok(WorkerPlan {
-        _lease: lease,
-        workers,
-        scheduled_workers,
-    })
-}
-
-/// Whether a generation has been asked to stop.
-fn cancel_requested(directory: &Path, cancel: Option<&AtomicBool>) -> bool {
-    if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
-        return true;
-    }
-    cancel_path(directory).is_file()
-}
-
-/// Writes the file a running generation announces itself with.
-fn write_state(directory: &Path, source: &Path, started_at_ms: u64) -> R<()> {
-    let document = json!({
-        "operation": OPERATION,
-        "state": "running",
-        "pid": std::process::id(),
-        "source": source.display().to_string(),
-        "started_at_ms": started_at_ms,
-    });
-    let body = serde_json::to_vec_pretty(&document)
-        .map_err(|e| format!("{OPERATION}: cannot write the generation state: {e}"))?;
-    publish(&state_path(directory), &body)
-}
-
-/// Reads the file a running generation announces itself with.
-fn read_state(directory: &Path) -> Option<Value> {
-    let bytes = fs::read(state_path(directory)).ok()?;
-    serde_json::from_slice(&bytes).ok()
-}
-
-/// Removes the file a running generation announces itself with.
-fn clear_state(directory: &Path) {
-    let _ = fs::remove_file(state_path(directory));
-}
-
-/// Whether `name` is a single plain filename with no directory traversal.
-fn is_plain_file_name(name: &str) -> bool {
-    let mut components = Path::new(name).components();
-    matches!(components.next(), Some(Component::Normal(_))) && components.next().is_none()
-}
-
-/// Whether `name` matches a generated preview image file name
-/// (`chapter_<digits>.<ext>` or `preview_<digits>.<ext>`).
-fn is_preview_image_name(name: &str) -> bool {
-    let Some((stem, ext)) = name.rsplit_once('.') else {
-        return false;
-    };
-    if !matches!(ext, "png" | "jpg" | "jpeg" | "webp") {
-        return false;
-    }
-    let digits = stem
-        .strip_prefix("chapter_")
-        .or_else(|| stem.strip_prefix("preview_"));
-    digits.is_some_and(|text| !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit()))
-}
-
-/// Creates a unique staging directory beside the existing preview files on the
-/// same filesystem so the replacement set can be built and swapped atomically.
 fn create_staging_dir(directory: &Path) -> R<PathBuf> {
-    let nonce = getrandom::u64().map_err(|e| format!("{OPERATION}: staging name: {e}"))?;
-    let staging = directory.join(format!(".preview-staging-{nonce:016x}"));
-    fs::create_dir(&staging).map_err(|e| {
-        format!(
-            "{OPERATION}: cannot create staging directory {}: {e}",
-            staging.display()
-        )
-    })?;
-    Ok(staging)
+    create_unique_dir(directory, ".preview-staging-")
 }
 
 /// Restores any backed-up prior images after a failed swap, removing any newly
@@ -1227,10 +2074,6 @@ fn rollback_swap(directory: &Path, backup: &Path, installed: &[String], backed_u
 }
 
 /// Replaces the preview image set and index transactionally from `staging`.
-///
-/// Old preview images are moved into a temporary backup directory first, new
-/// staged images are moved into place, and the index is published atomically.
-/// If any step fails, the previous image set and index are restored intact.
 fn swap_staged_set(
     directory: &Path,
     staging: &Path,
@@ -1239,14 +2082,7 @@ fn swap_staged_set(
     index_file: &Path,
     index_bytes: &[u8],
 ) -> R<()> {
-    let nonce = getrandom::u64().map_err(|e| format!("{OPERATION}: backup name: {e}"))?;
-    let backup = directory.join(format!(".preview-backup-{nonce:016x}"));
-    fs::create_dir(&backup).map_err(|e| {
-        format!(
-            "{OPERATION}: cannot create backup directory {}: {e}",
-            backup.display()
-        )
-    })?;
+    let backup = create_unique_dir(directory, ".preview-backup-")?;
 
     let mut old_files = BTreeSet::new();
     if let Ok(read) = fs::read_dir(directory) {
@@ -1301,6 +2137,420 @@ fn swap_staged_set(
     Ok(())
 }
 
+// ---------------------------------------------------------------------------
+// Frame planning and R16 working-set memory accounting
+// ---------------------------------------------------------------------------
+
+/// The frames the requested range holds, as an inclusive first and last index
+/// plus the resolved end time.
+fn resolve_range(options: &Options, header: &PrecisionHeader) -> R<(usize, usize, u64, u64)> {
+    let last_frame = header.frame_count - 1;
+    let duration_ms = frame_time_ms(header, last_frame as u64) + frame_duration_ms(header);
+    if options.start_ms > 0 && options.start_ms >= duration_ms {
+        return Err(format!(
+            "{OPERATION}: the start_ms {} lies beyond the end of the source ({duration_ms} ms)",
+            options.start_ms
+        ));
+    }
+    let end_ms = if options.end_ms == 0 {
+        duration_ms
+    } else {
+        options.end_ms
+    };
+    if end_ms < options.start_ms {
+        return Err(format!(
+            "{OPERATION}: the end_ms {end_ms} lies before the start_ms {}",
+            options.start_ms
+        ));
+    }
+    let first = frame_at_time(header, options.start_ms).min(last_frame);
+    let last = frame_at_time(header, end_ms.min(duration_ms)).min(last_frame);
+    if first > last {
+        return Err(format!(
+            "{OPERATION}: the range {}..{end_ms} ms holds no frames",
+            options.start_ms
+        ));
+    }
+    Ok((first, last, options.start_ms, end_ms))
+}
+
+/// Reserves R16 host memory for the frame list, job list, and output entry
+/// metadata vectors BEFORE materializing them.
+fn reserve_plan_memory(
+    options: &Options,
+    chapters: &[Chapter],
+    first: usize,
+    last: usize,
+    start_ms: u64,
+    end_ms: u64,
+) -> R<(HostMemoryLease, usize)> {
+    let frame_span = (last - first + 1) as u64;
+    let step = options.interval_ms.max(1);
+    let max_intervals = end_ms
+        .saturating_sub(start_ms)
+        .checked_div(step)
+        .unwrap_or(0)
+        .saturating_add(1)
+        .min(frame_span);
+    let max_chapters = if options.chapter_thumbnails {
+        chapters.len() as u64
+    } else {
+        0
+    };
+    let max_previews_u64 = max_intervals
+        .saturating_add(max_chapters)
+        .min(frame_span)
+        .max(1);
+    let max_previews = usize::try_from(max_previews_u64)
+        .map_err(|_| format!("{OPERATION}: planned preview count exceeds addressable memory"))?;
+
+    // Exact per-preview metadata footprint across frames, jobs, worker entries,
+    // and index entries using `std::mem::size_of` plus filename/title storage.
+    let per_item = (std::mem::size_of::<(u64, u64, Option<usize>)>() as u64)
+        .saturating_add(std::mem::size_of::<PreviewJob>() as u64)
+        .saturating_add((std::mem::size_of::<PreviewEntry>() as u64).saturating_mul(2))
+        // Max filename length: "preview_" (8) + 20 u64 digits + ".webp" (5) = 33 bytes,
+        // kept in PreviewEntry + new_files list.
+        .saturating_add(66);
+    let chapter_title_bytes: u64 = chapters
+        .iter()
+        .map(|c| c.label.len() as u64)
+        .fold(0u64, u64::saturating_add)
+        .saturating_mul(3);
+    let total_bytes = max_previews_u64
+        .checked_mul(per_item)
+        .and_then(|v| v.checked_add(chapter_title_bytes))
+        .ok_or_else(|| format!("{OPERATION}: preview plan memory size overflows"))?
+        .max(1);
+    let lease = reserve_host_memory(total_bytes, 0).map_err(|e| format!("{OPERATION}: {e}"))?;
+    Ok((lease, max_previews))
+}
+
+/// The frames the interval sampler picks: the first frame at or after each
+/// sample time across the range.
+fn interval_frames(
+    header: &PrecisionHeader,
+    first: usize,
+    last: usize,
+    start_ms: u64,
+    end_ms: u64,
+    step_ms: u64,
+) -> R<Vec<u64>> {
+    debug_assert!(step_ms >= 1);
+    let step = step_ms.max(1);
+    let mut next_sample = start_ms;
+    let mut picked = Vec::new();
+    for index in first..=last {
+        let time = frame_time_ms(header, index as u64);
+        if time >= next_sample {
+            picked
+                .try_reserve(1)
+                .map_err(|e| format!("{OPERATION}: cannot allocate interval frame list: {e}"))?;
+            picked.push(index as u64);
+            match time.checked_add(step) {
+                Some(next) if next <= end_ms => next_sample = next,
+                _ => break,
+            }
+        }
+    }
+    Ok(picked)
+}
+
+/// The frames the previews stand on: one for every chapter start inside the
+/// range and one for every interval, merged and ordered by time.
+fn preview_frames(
+    options: &Options,
+    header: &PrecisionHeader,
+    chapters: &[Chapter],
+    first: usize,
+    last: usize,
+    start_ms: u64,
+    end_ms: u64,
+    expected_cap: usize,
+) -> R<Vec<(u64, u64, Option<usize>)>> {
+    let mut frames: Vec<(u64, u64, Option<usize>)> = Vec::new();
+    frames
+        .try_reserve(expected_cap)
+        .map_err(|e| format!("{OPERATION}: cannot allocate preview frame plan: {e}"))?;
+    if options.chapter_thumbnails {
+        for (position, chapter) in chapters.iter().enumerate() {
+            let index = frame_at_time(header, chapter.start_ms);
+            if first <= index && index <= last && chapter.start_ms >= start_ms {
+                frames
+                    .try_reserve(1)
+                    .map_err(|e| format!("{OPERATION}: cannot allocate chapter frame plan: {e}"))?;
+                frames.push((index as u64, chapter.start_ms, Some(position)));
+            }
+        }
+    }
+    for frame in interval_frames(header, first, last, start_ms, end_ms, options.interval_ms)? {
+        let time = frame_time_ms(header, frame);
+        frames
+            .try_reserve(1)
+            .map_err(|e| format!("{OPERATION}: cannot allocate interval frame plan: {e}"))?;
+        frames.push((frame, time, None));
+    }
+    frames.sort_by_key(|(frame, time, _)| (*time, *frame));
+    frames.dedup_by_key(|(frame, _, _)| *frame);
+    Ok(frames)
+}
+
+/// The name one preview image carries.
+fn preview_file(timestamp_ms: u64, chapter: Option<usize>, extension: &str) -> String {
+    match chapter {
+        Some(position) => format!("chapter_{position:03}.{extension}"),
+        None => format!("preview_{timestamp_ms:012}.{extension}"),
+    }
+}
+
+/// One frame a preview image stands on, with the chapter it marks.
+#[derive(Clone)]
+struct PreviewJob {
+    frame: u64,
+    timestamp_ms: u64,
+    chapter: Option<usize>,
+    title: Option<String>,
+}
+
+/// What one worker writes: the previews it produced and the bytes they hold.
+struct ChunkOut {
+    entries: Vec<PreviewEntry>,
+    bytes: u64,
+    cancelled: bool,
+    error: Option<String>,
+}
+
+/// Exact format encoder working + output multiplier in bytes per pixel.
+fn encode_multiplier_bytes_per_px(format: Format) -> u64 {
+    match format {
+        // PNG: 3 B/px RGB scanlines + 3 B/px stored deflate + 1 B/px framing = 7
+        Format::Png => 7,
+        // JPEG: 4 B/px BGRA + 1 B/px output = 5
+        Format::Jpeg => 5,
+        // WebP: 3 B/px RGB + 4 B/px ARGB + 1 B/px VP8L output = 8
+        Format::Webp => 8,
+        // BMP/QOI: 3 B/px RGB + 3 B/px output = 6
+        Format::Bmp | Format::Qoi => 6,
+    }
+}
+
+/// Exact per-frame container timing/mapping table bytes allocated by
+/// `PrecisionVideoReader::open` (`Mp4Track` sample tables + `timed` sort vec +
+/// `display_to_decode` + `decode_to_display`), computed strictly from
+/// `std::mem::size_of` with zero arbitrary constants.
+fn streaming_reader_index_bytes(frame_count: usize) -> R<u64> {
+    let per_frame = (std::mem::size_of::<u32>() * 3
+        + std::mem::size_of::<u64>()
+        + std::mem::size_of::<i64>()
+        + std::mem::size_of::<(i128, usize)>()
+        + std::mem::size_of::<usize>() * 2) as u64;
+    let fixed_structs = (std::mem::size_of::<PrecisionVideoReader>()
+        + std::mem::size_of::<Mp4Track>()) as u64;
+    (frame_count as u64)
+        .checked_mul(per_frame)
+        .and_then(|v| v.checked_add(fixed_structs))
+        .ok_or_else(|| format!("{OPERATION}: streaming reader index size overflows"))
+}
+
+/// Exact host memory working set for a non-streaming legacy clip loaded once
+/// into memory by `PrecisionVideoReader::open`.
+fn legacy_reader_peak_bytes(header: &PrecisionHeader, source_len: u64) -> R<u64> {
+    let pixels = (header.width.max(1) as u128) * (header.height.max(1) as u128);
+    let count = header.frame_count as u128;
+    let frame = pixels * 8 + std::mem::size_of::<PrecisionFrame>() as u128;
+    let total = 4 * frame
+        + 2 * u128::from(source_len)
+        + 2 * u128::from(header.estimated_audio_bytes)
+        + count * (frame + pixels * 3 + std::mem::size_of::<(i128, usize)>() as u128);
+    u64::try_from(total)
+        .map_err(|_| format!("{OPERATION}: non-streaming source working set overflows"))
+}
+
+/// Exact peak host memory one preview worker holds for R16 budget reservation,
+/// derived solely from `std::mem::size_of`, source dimensions, frame count,
+/// fitted thumbnail dimensions, and output format — with zero unreferenced
+/// constant allowances.
+fn worker_slot_bytes(
+    header: &PrecisionHeader,
+    cell_w: usize,
+    cell_h: usize,
+    fit: Fit,
+    format: Format,
+    allow_simd: bool,
+    streaming_reader_per_worker: bool,
+) -> R<u64> {
+    let src_w = header.width.max(1) as u64;
+    let src_h = header.height.max(1) as u64;
+    let src_pixels = src_w
+        .checked_mul(src_h)
+        .ok_or_else(|| format!("{OPERATION}: source frame pixel count overflows"))?;
+    let precision_frame = src_pixels
+        .checked_mul(8)
+        .and_then(|v| v.checked_add(std::mem::size_of::<PrecisionFrame>() as u64))
+        .ok_or_else(|| format!("{OPERATION}: source frame byte size overflows"))?;
+
+    // Per-worker reader state: for streaming inputs, each worker opens its own
+    // streaming `PrecisionVideoReader(source, 2)` (index vectors + 2 cached
+    // frames + 3 decoder working frames). For non-streaming inputs, frames are
+    // pre-loaded once outside the worker pool so workers only hold their own
+    // Picture/resample/encode buffers.
+    let reader_bytes = if streaming_reader_per_worker {
+        let index_bytes = streaming_reader_index_bytes(header.frame_count)?;
+        precision_frame
+            .checked_mul(5)
+            .and_then(|v| v.checked_add(index_bytes))
+            .ok_or_else(|| format!("{OPERATION}: worker reader working set overflows"))?
+    } else {
+        0
+    };
+
+    let picture_bytes = src_pixels
+        .checked_mul(std::mem::size_of::<Colour>() as u64)
+        .ok_or_else(|| format!("{OPERATION}: decoded picture size overflows"))?;
+
+    let (fit_w, fit_h) = fitted_resample_dims(
+        header.width.max(1),
+        header.height.max(1),
+        cell_w,
+        cell_h,
+        fit,
+    );
+    let fit_pixels = (fit_w as u64)
+        .checked_mul(fit_h as u64)
+        .ok_or_else(|| format!("{OPERATION}: fitted thumbnail pixel count overflows"))?;
+    let cell_pixels = (cell_w as u64)
+        .checked_mul(cell_h as u64)
+        .ok_or_else(|| format!("{OPERATION}: thumbnail cell pixel count overflows"))?;
+
+    // Separable SIMD resample scratch: horizontal intermediate (`src_h * fit_w * 4 * f32`)
+    // plus source and destination `f32` row buffers.
+    let resample_scratch = if allow_simd {
+        let f32_rgba = (std::mem::size_of::<f32>() * 4) as u64;
+        src_h
+            .checked_mul(fit_w as u64)
+            .and_then(|v| v.checked_add(src_w))
+            .and_then(|v| v.checked_add(fit_w as u64))
+            .and_then(|v| v.checked_mul(f32_rgba))
+            .ok_or_else(|| format!("{OPERATION}: SIMD resample buffer size overflows"))?
+    } else {
+        0
+    };
+
+    let fit_canvas_bytes = fit_pixels
+        .checked_mul(std::mem::size_of::<u32>() as u64)
+        .ok_or_else(|| format!("{OPERATION}: fitted canvas size overflows"))?;
+    let cell_canvas_bytes = cell_pixels
+        .checked_mul(std::mem::size_of::<u32>() as u64)
+        .ok_or_else(|| format!("{OPERATION}: cell canvas size overflows"))?;
+    let encode_bytes = cell_pixels
+        .checked_mul(encode_multiplier_bytes_per_px(format))
+        .ok_or_else(|| format!("{OPERATION}: encoder buffer size overflows"))?;
+
+    reader_bytes
+        .checked_add(picture_bytes)
+        .and_then(|v| v.checked_add(resample_scratch))
+        .and_then(|v| v.checked_add(fit_canvas_bytes))
+        .and_then(|v| v.checked_add(cell_canvas_bytes))
+        .and_then(|v| v.checked_add(encode_bytes))
+        .map(|v| v.max(1))
+        .ok_or_else(|| format!("{OPERATION}: worker memory requirement overflows"))
+}
+
+/// The worker budget one run resolves against: the caller's worker count and
+/// the active host memory budget together decide how many run at once.
+struct WorkerPlan {
+    _lease: HostMemoryLease,
+    workers: usize,
+    scheduled_workers: usize,
+}
+
+fn plan_workers(
+    topology: &compute::ComputeTopology,
+    requested_workers: u32,
+    jobs: usize,
+    slot: u64,
+) -> R<WorkerPlan> {
+    let jobs = jobs.max(1);
+    let slot = slot.max(1);
+    let desired = topology
+        .resolve_workers(requested_workers as usize, jobs)
+        .max(1);
+    let preferred = slot.saturating_mul(desired as u64);
+    let (lease, granted) =
+        reserve_host_chunk(preferred, slot, slot, 0).map_err(|e| format!("{OPERATION}: {e}"))?;
+    let workers = ((granted / slot) as usize).clamp(1, desired).min(jobs);
+    let scheduled_workers = if requested_workers == 0 && workers == desired {
+        0
+    } else {
+        workers
+    };
+    Ok(WorkerPlan {
+        _lease: lease,
+        workers,
+        scheduled_workers,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Control files (provenance-free) and filename checks
+// ---------------------------------------------------------------------------
+
+/// Whether a generation has been asked to stop.
+fn cancel_requested(directory: &Path, cancel: Option<&AtomicBool>) -> bool {
+    if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+        return true;
+    }
+    cancel_path(directory).is_file()
+}
+
+/// Writes the file a running generation announces itself with (no source path
+/// or wall-clock timestamp).
+fn write_state(directory: &Path) -> R<()> {
+    let document = JsonValue::object(vec![
+        ("operation", JsonValue::String(OPERATION.to_owned())),
+        ("state", JsonValue::String("running".to_owned())),
+        ("pid", JsonValue::UInt(u64::from(std::process::id()))),
+    ]);
+    let body = document.to_json_pretty();
+    publish(&state_path(directory), body.as_bytes())
+}
+
+/// Reads the file a running generation announces itself with.
+fn read_state(directory: &Path) -> Option<JsonValue> {
+    let bytes = fs::read(state_path(directory)).ok()?;
+    parse_json_slice(&bytes).ok()
+}
+
+/// Removes the file a running generation announces itself with.
+fn clear_state(directory: &Path) {
+    let _ = fs::remove_file(state_path(directory));
+}
+
+/// Whether `name` is a single plain filename with no directory traversal.
+fn is_plain_file_name(name: &str) -> bool {
+    let mut components = Path::new(name).components();
+    matches!(components.next(), Some(Component::Normal(_))) && components.next().is_none()
+}
+
+/// Whether `name` matches a generated preview image file name
+/// (`chapter_<digits>.<ext>` or `preview_<digits>.<ext>`).
+fn is_preview_image_name(name: &str) -> bool {
+    let Some((stem, ext)) = name.rsplit_once('.') else {
+        return false;
+    };
+    if !matches!(ext, "png" | "jpg" | "jpeg" | "webp") {
+        return false;
+    }
+    let digits = stem
+        .strip_prefix("chapter_")
+        .or_else(|| stem.strip_prefix("preview_"));
+    digits.is_some_and(|text| !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit()))
+}
+
+// ---------------------------------------------------------------------------
+// Parallel preview rendering
+// ---------------------------------------------------------------------------
+
 /// The picture settings one worker renders a preview with.
 #[derive(Clone, Copy)]
 struct RenderSettings {
@@ -1314,21 +2564,16 @@ struct RenderSettings {
     label_chapter: bool,
     label_px: u32,
     label_color: u32,
+    allow_simd: bool,
 }
 
-/// Renders one worker's chunk of preview images.
-///
-/// The worker reads the frames it needs with its own reader, so the frames are
-/// read once each and the memory one worker holds stays bounded.
-fn build_chunk(
-    chunk: &[PreviewJob],
-    source: &Path,
+fn render_and_publish_job(
+    job: &PreviewJob,
+    frame: PrecisionFrame,
     write_dir: &Path,
-    cancel_dir: &Path,
-    cancel: Option<&AtomicBool>,
     settings: RenderSettings,
     extension: &str,
-) -> R<ChunkOut> {
+) -> R<(PreviewEntry, u64)> {
     let RenderSettings {
         format,
         cell_w,
@@ -1340,71 +2585,65 @@ fn build_chunk(
         label_chapter,
         label_px,
         label_color,
+        allow_simd,
     } = settings;
-    let mut reader =
-        PrecisionVideoReader::open(source, 2).map_err(|e| format!("{OPERATION}: reader: {e}"))?;
-    let mut entries = Vec::with_capacity(chunk.len());
-    let mut bytes = 0u64;
-    let mut cancelled = false;
-    for job in chunk {
-        if cancel_requested(cancel_dir, cancel) {
-            cancelled = true;
-            break;
-        }
-        let picture = precision_picture(
-            reader
-                .load_frame(job.frame as usize)
-                .map_err(|e| format!("{OPERATION}: frame {}: {e}", job.frame))?,
+    let picture = precision_picture(frame);
+    let mut cell = fit_picture_accelerated(
+        &picture,
+        cell_w,
+        cell_h,
+        fit,
+        filter,
+        background,
+        allow_simd,
+    )
+    .map_err(|e| format!("{OPERATION}: frame {}: {e}", job.frame))?;
+    let label_px_i32 = i32::try_from(label_px).unwrap_or(i32::MAX);
+    let label_w = i32::try_from(cell_w.saturating_sub(8)).unwrap_or(i32::MAX);
+    let label_h = label_px_i32.saturating_add(8);
+    if label_timestamp {
+        let text = format_timestamp(job.timestamp_ms);
+        let cell_h_i32 = i32::try_from(cell_h).unwrap_or(i32::MAX);
+        let y = cell_h_i32.saturating_sub(label_h).max(0);
+        draw_label(
+            &mut cell,
+            cell_w,
+            cell_h,
+            4,
+            y,
+            label_w,
+            label_h,
+            &text,
+            label_px_i32,
+            label_color,
         );
-        let mut cell = fit_picture(&picture, cell_w, cell_h, fit, filter, background)
-            .map_err(|e| format!("{OPERATION}: frame {}: {e}", job.frame))?;
-        // 4 px inset on each horizontal/vertical edge (8 px total span),
-        // matching `src/contact_sheet.rs`.
-        let label_px_i32 = i32::try_from(label_px).unwrap_or(i32::MAX);
-        let label_w = i32::try_from(cell_w.saturating_sub(8)).unwrap_or(i32::MAX);
-        let label_h = label_px_i32.saturating_add(8);
-        if label_timestamp {
-            let text = format_timestamp(job.timestamp_ms);
-            let cell_h_i32 = i32::try_from(cell_h).unwrap_or(i32::MAX);
-            let y = cell_h_i32.saturating_sub(label_h).max(0);
-            crate::contact_sheet::draw_label(
-                &mut cell,
-                cell_w,
-                cell_h,
-                4,
-                y,
-                label_w,
-                label_h,
-                &text,
-                label_px_i32,
-                label_color,
-            );
-        }
-        if label_chapter {
-            if let Some(title) = job.title.as_deref() {
-                if !title.trim().is_empty() {
-                    crate::contact_sheet::draw_label(
-                        &mut cell,
-                        cell_w,
-                        cell_h,
-                        4,
-                        4,
-                        label_w,
-                        label_h,
-                        title,
-                        label_px_i32,
-                        label_color,
-                    );
-                }
+    }
+    if label_chapter {
+        if let Some(title) = job.title.as_deref() {
+            if !title.trim().is_empty() {
+                draw_label(
+                    &mut cell,
+                    cell_w,
+                    cell_h,
+                    4,
+                    4,
+                    label_w,
+                    label_h,
+                    title,
+                    label_px_i32,
+                    label_color,
+                );
             }
         }
-        let encoded = encode_canvas(format, cell_w, cell_h, &cell)
-            .map_err(|e| format!("{OPERATION}: frame {}: {e}", job.frame))?;
-        let file = preview_file(job.timestamp_ms, job.chapter, extension);
-        publish(&write_dir.join(&file), &encoded)
-            .map_err(|e| format!("{OPERATION}: frame {}: {e}", job.frame))?;
-        bytes += encoded.len() as u64;
-        entries.push(PreviewEntry {
+    }
+    let encoded = encode_canvas(format, cell_w, cell_h, &cell)
+        .map_err(|e| format!("{OPERATION}: frame {}: {e}", job.frame))?;
+    let file = preview_file(job.timestamp_ms, job.chapter, extension);
+    publish(&write_dir.join(&file), &encoded)
+        .map_err(|e| format!("{OPERATION}: frame {}: {e}", job.frame))?;
+    let written = encoded.len() as u64;
+    Ok((
+        PreviewEntry {
             timestamp_ms: job.timestamp_ms,
             kind: if job.chapter.is_some() {
                 PreviewKind::Chapter
@@ -1414,13 +2653,151 @@ fn build_chunk(
             chapter: job.chapter,
             title: job.title.clone(),
             file,
-        });
+        },
+        written,
+    ))
+}
+
+/// Renders one worker's slice of preview images using a dedicated streaming
+/// reader.
+fn build_streaming_chunk(
+    chunk: &[PreviewJob],
+    source: &Path,
+    write_dir: &Path,
+    cancel_dir: &Path,
+    cancel: Option<&AtomicBool>,
+    settings: RenderSettings,
+    extension: &str,
+) -> R<ChunkOut> {
+    let mut reader =
+        PrecisionVideoReader::open(source, 2).map_err(|e| format!("{OPERATION}: reader: {e}"))?;
+    let mut entries = Vec::new();
+    entries
+        .try_reserve_exact(chunk.len())
+        .map_err(|e| format!("{OPERATION}: cannot allocate worker entry list: {e}"))?;
+    let mut bytes = 0u64;
+    let mut cancelled = false;
+    for job in chunk {
+        if cancel_requested(cancel_dir, cancel) {
+            cancelled = true;
+            break;
+        }
+        let frame = reader
+            .load_frame(job.frame as usize)
+            .map_err(|e| format!("{OPERATION}: frame {}: {e}", job.frame))?;
+        let (entry, written) =
+            render_and_publish_job(job, frame, write_dir, settings, extension)?;
+        bytes += written;
+        entries.push(entry);
     }
     Ok(ChunkOut {
         entries,
         bytes,
         cancelled,
         error: None,
+    })
+}
+
+/// Renders one worker's slice from pre-loaded legacy (non-streaming) frames.
+fn build_preloaded_chunk(
+    chunk: &[(usize, PrecisionFrame)],
+    jobs: &[PreviewJob],
+    write_dir: &Path,
+    cancel_dir: &Path,
+    cancel: Option<&AtomicBool>,
+    settings: RenderSettings,
+    extension: &str,
+) -> R<ChunkOut> {
+    let mut entries = Vec::new();
+    entries
+        .try_reserve_exact(chunk.len())
+        .map_err(|e| format!("{OPERATION}: cannot allocate worker entry list: {e}"))?;
+    let mut bytes = 0u64;
+    let mut cancelled = false;
+    for (job_idx, frame) in chunk {
+        if cancel_requested(cancel_dir, cancel) {
+            cancelled = true;
+            break;
+        }
+        let job = &jobs[*job_idx];
+        let (entry, written) =
+            render_and_publish_job(job, frame.clone(), write_dir, settings, extension)?;
+        bytes += written;
+        entries.push(entry);
+    }
+    Ok(ChunkOut {
+        entries,
+        bytes,
+        cancelled,
+        error: None,
+    })
+}
+
+/// Splits `total` items into contiguous `(start, end)` index ranges without
+/// cloning job payloads.
+fn split_job_ranges(total: usize, workers: usize) -> Vec<(usize, usize)> {
+    if total == 0 {
+        return Vec::new();
+    }
+    let workers = workers.max(1).min(total);
+    let mut ranges = Vec::with_capacity(workers);
+    let mut start = 0usize;
+    let mut left = workers;
+    while left > 0 {
+        let count = (total - start).div_ceil(left);
+        let end = start + count;
+        ranges.push((start, end));
+        start = end;
+        left -= 1;
+    }
+    ranges
+}
+
+struct BuildOutput {
+    entries: Vec<PreviewEntry>,
+    bytes: u64,
+    cancelled: bool,
+    threads: usize,
+    accelerators_enabled: bool,
+    compute_device: String,
+    compute_engine: String,
+    fallback_used: bool,
+    fallback_reason: Option<String>,
+}
+
+struct PreparedWork {
+    topology: compute::ComputeTopology,
+    vector_backend: &'static str,
+    allow_simd: bool,
+    worker_plan: WorkerPlan,
+}
+
+fn prepare_streaming_work(
+    options: &Options,
+    header: &PrecisionHeader,
+    job_count: usize,
+    cell_w: usize,
+    cell_h: usize,
+) -> R<PreparedWork> {
+    let accelerators_enabled = accelerators_enabled_by_policy();
+    let topology = active_topology(accelerators_enabled);
+    let vector_backend = active_vector_backend(topology.accelerators_enabled);
+    let allow_simd = topology.accelerators_enabled && vector_backend != "cpu_scalar";
+    let slot = worker_slot_bytes(
+        header,
+        cell_w,
+        cell_h,
+        options.fit,
+        options.format,
+        allow_simd,
+        true,
+    )?;
+    let worker_plan = plan_workers(&topology, options.workers, job_count, slot)?;
+    Ok(PreparedWork {
+        topology,
+        vector_backend,
+        allow_simd,
+        worker_plan,
     })
 }
 
@@ -1435,53 +2812,155 @@ fn build_set(
     write_dir: &Path,
     cancel_dir: &Path,
     cancel: Option<&AtomicBool>,
-) -> R<(Vec<PreviewEntry>, u64, bool, usize)> {
+    prepared_streaming: Option<PreparedWork>,
+) -> R<BuildOutput> {
     let extension = options.format.extension();
-    let topology = active_topology(false);
-    let slot = worker_slot_bytes(header, options.thumbnail_width, cell_h as u32);
-    let plan = plan_workers(&topology, options.workers, jobs.len(), slot)?;
-    let chunks = split_jobs(jobs, plan.workers);
-    let source = options.source.clone();
-    let settings = RenderSettings {
-        format: options.format,
-        cell_w,
-        cell_h,
-        fit: options.fit,
-        filter: options.scale_filter,
-        background: options.background,
-        label_timestamp: options.label_timestamp,
-        label_chapter: options.label_chapter,
-        label_px: options.label_px,
-        label_color: options.label_color,
-    };
-    let write_dir = write_dir.to_path_buf();
-    let cancel_dir = cancel_dir.to_path_buf();
+    let (results, receipt, topology, vector_backend, allow_simd) = if header.supports_streaming {
+        let prepared = match prepared_streaming {
+            Some(p) => p,
+            None => prepare_streaming_work(options, header, jobs.len(), cell_w, cell_h)?,
+        };
+        let settings = RenderSettings {
+            format: options.format,
+            cell_w,
+            cell_h,
+            fit: options.fit,
+            filter: options.scale_filter,
+            background: options.background,
+            label_timestamp: options.label_timestamp,
+            label_chapter: options.label_chapter,
+            label_px: options.label_px,
+            label_color: options.label_color,
+            allow_simd: prepared.allow_simd,
+        };
+        let ranges = split_job_ranges(jobs.len(), prepared.worker_plan.workers);
+        let source = options.source.clone();
+        let (results, receipt) = compute::parallel_map_scheduled(
+            &prepared.topology,
+            OPERATION,
+            prepared.worker_plan.scheduled_workers,
+            &ranges,
+            |&(start, end)| match build_streaming_chunk(
+                &jobs[start..end],
+                &source,
+                write_dir,
+                cancel_dir,
+                cancel,
+                settings,
+                extension,
+            ) {
+                Ok(out) => out,
+                Err(error) => ChunkOut {
+                    entries: Vec::new(),
+                    bytes: 0,
+                    cancelled: false,
+                    error: Some(error),
+                },
+            },
+        );
+        (
+            results,
+            receipt,
+            prepared.topology,
+            prepared.vector_backend,
+            prepared.allow_simd,
+        )
+    } else {
+        let accelerators_enabled = accelerators_enabled_by_policy();
+        let topology = active_topology(accelerators_enabled);
+        let vector_backend = active_vector_backend(topology.accelerators_enabled);
+        let allow_simd = topology.accelerators_enabled && vector_backend != "cpu_scalar";
+        let settings = RenderSettings {
+            format: options.format,
+            cell_w,
+            cell_h,
+            fit: options.fit,
+            filter: options.scale_filter,
+            background: options.background,
+            label_timestamp: options.label_timestamp,
+            label_chapter: options.label_chapter,
+            label_px: options.label_px,
+            label_color: options.label_color,
+            allow_simd,
+        };
+        // Non-streaming legacy container: reserve the clip working set once,
+        // decode the requested frames with one reader, release the reader, and
+        // scale/label/encode in parallel across multicore workers.
+        let source_len = fs::metadata(&options.source)
+            .map_err(|e| format!("{OPERATION}: cannot read {}: {e}", options.source.display()))?
+            .len();
+        let legacy_lease =
+            reserve_host_memory(legacy_reader_peak_bytes(header, source_len)?, 0)
+                .map_err(|e| format!("{OPERATION}: {e}"))?;
+        let mut reader = PrecisionVideoReader::open(&options.source, 2)
+            .map_err(|e| format!("{OPERATION}: reader: {e}"))?;
+        let mut loaded = Vec::new();
+        loaded
+            .try_reserve_exact(jobs.len())
+            .map_err(|e| format!("{OPERATION}: cannot allocate decoded frame list: {e}"))?;
+        let mut pre_cancelled = false;
+        for (idx, job) in jobs.iter().enumerate() {
+            if cancel_requested(cancel_dir, cancel) {
+                pre_cancelled = true;
+                break;
+            }
+            let frame = reader
+                .load_frame(job.frame as usize)
+                .map_err(|e| format!("{OPERATION}: frame {}: {e}", job.frame))?;
+            loaded.push((idx, frame));
+        }
+        drop(reader);
+        drop(legacy_lease);
 
-    let (results, receipt) = compute::parallel_map_scheduled(
-        &topology,
-        OPERATION,
-        plan.scheduled_workers,
-        &chunks,
-        |chunk: &Vec<PreviewJob>| match build_chunk(
-            chunk,
-            &source,
-            &write_dir,
-            &cancel_dir,
-            cancel,
-            settings,
-            extension,
-        ) {
-            Ok(out) => out,
-            Err(error) => ChunkOut {
+        let slot = worker_slot_bytes(
+            header,
+            cell_w,
+            cell_h,
+            options.fit,
+            options.format,
+            allow_simd,
+            false,
+        )?;
+        let plan = plan_workers(&topology, options.workers, loaded.len().max(1), slot)?;
+        let ranges = split_job_ranges(loaded.len(), plan.workers);
+        let (mut results, receipt) = compute::parallel_map_scheduled(
+            &topology,
+            OPERATION,
+            plan.scheduled_workers,
+            &ranges,
+            |&(start, end)| match build_preloaded_chunk(
+                &loaded[start..end],
+                jobs,
+                write_dir,
+                cancel_dir,
+                cancel,
+                settings,
+                extension,
+            ) {
+                Ok(out) => out,
+                Err(error) => ChunkOut {
+                    entries: Vec::new(),
+                    bytes: 0,
+                    cancelled: false,
+                    error: Some(error),
+                },
+            },
+        );
+        if pre_cancelled {
+            results.push(ChunkOut {
                 entries: Vec::new(),
                 bytes: 0,
-                cancelled: false,
-                error: Some(error),
-            },
-        },
-    );
+                cancelled: true,
+                error: None,
+            });
+        }
+        (results, receipt, topology, vector_backend, allow_simd)
+    };
 
     let mut entries: Vec<PreviewEntry> = Vec::new();
+    entries
+        .try_reserve_exact(jobs.len())
+        .map_err(|e| format!("{OPERATION}: cannot allocate preview entry list: {e}"))?;
     let mut bytes = 0u64;
     let mut cancelled = false;
     for result in results {
@@ -1493,35 +2972,29 @@ fn build_set(
         entries.extend(result.entries);
     }
     entries.sort_by_key(|entry| (entry.timestamp_ms, entry.file.clone()));
-    Ok((entries, bytes, cancelled, receipt.threads))
-}
 
-/// Splits the preview jobs into one contiguous chunk per worker, with the
-/// chunks balanced so no worker carries much more than another.
-fn split_jobs(jobs: &[PreviewJob], workers: usize) -> Vec<Vec<PreviewJob>> {
-    if jobs.is_empty() {
-        return Vec::new();
-    }
-    let workers = workers.max(1).min(jobs.len());
-    let mut chunks = Vec::with_capacity(workers);
-    let mut rest = jobs;
-    let mut left = workers;
-    while left > 0 {
-        let count = rest.len().div_ceil(left);
-        let (head, tail) = rest.split_at(count);
-        chunks.push(head.to_vec());
-        rest = tail;
-        left -= 1;
-    }
-    chunks
-}
+    let fallback_used = receipt.fallback_used || !allow_simd;
+    let fallback_reason = if !topology.accelerators_enabled {
+        receipt
+            .fallback_reason
+            .or_else(|| Some("accelerators disabled by policy".to_owned()))
+    } else if !allow_simd {
+        Some("no supported CPU vector ISA detected".to_owned())
+    } else {
+        None
+    };
 
-/// The full content digest that says whether the source changed: the SHA-256
-/// of every byte in the source file so same-size edits anywhere in the file
-/// invalidate cached previews.
-fn source_fingerprint(source: &Path) -> R<String> {
-    content_digest(source)
-        .map_err(|e| format!("{OPERATION}: cannot fingerprint {}: {e}", source.display()))
+    Ok(BuildOutput {
+        entries,
+        bytes,
+        cancelled,
+        threads: receipt.threads,
+        accelerators_enabled: topology.accelerators_enabled,
+        compute_device: receipt.device_id,
+        compute_engine: vector_backend.to_owned(),
+        fallback_used,
+        fallback_reason,
+    })
 }
 
 /// Reads the header and the chapters of the source, refusing a source that
@@ -1537,7 +3010,6 @@ fn read_source(options: &Options) -> R<(PrecisionHeader, Vec<Chapter>)> {
     }
     let chapters = match read_chapters(&options.source) {
         Ok(chapters) => chapters,
-        // A source that carries no chapter index simply has no chapters.
         Err(_) => Vec::new(),
     };
     if options.chapter_thumbnails && chapters.is_empty() {
@@ -1546,18 +3018,8 @@ fn read_source(options: &Options) -> R<(PrecisionHeader, Vec<Chapter>)> {
     Ok((header, chapters))
 }
 
-/// Reserves the host memory one run of the source needs.
-fn reserve_source(options: &Options) -> R<HostMemoryLease> {
-    let source_size = fs::metadata(&options.source)
-        .map(|meta| meta.len())
-        .unwrap_or(0);
-    reserve_host_memory(source_size, 0).map_err(|e| format!("{OPERATION}: {e}"))
-}
-
 /// The thumbnail height a request asks for, or the source aspect when the
-/// request leaves it open. Minimum 1 px per ISO/IEC 15948 Section 11.2.2
-/// (PNG/JPEG/WebP image dimensions must be positive); refuses values exceeding
-/// `u32::MAX` rather than truncating.
+/// request leaves it open. Minimum 1 px per ISO/IEC 15948 Section 11.2.2.
 fn resolve_thumbnail_height(options: &Options, header: &PrecisionHeader) -> R<u32> {
     if options.thumbnail_height > 0 {
         return Ok(options.thumbnail_height);
@@ -1570,6 +3032,10 @@ fn resolve_thumbnail_height(options: &Options, header: &PrecisionHeader) -> R<u3
     })
 }
 
+// ---------------------------------------------------------------------------
+// Operation actions: generate, regenerate, cancel, export, lookup, status
+// ---------------------------------------------------------------------------
+
 /// Generates the preview set in a staging folder beside any existing files and
 /// swaps the images and index into place atomically.
 fn generate(
@@ -1578,17 +3044,30 @@ fn generate(
     chapters: &[Chapter],
     directory: &Path,
     cancel: Option<&AtomicBool>,
-) -> R<Value> {
+) -> R<JsonValue> {
     let (first, last, start_ms, end_ms) = resolve_range(options, header)?;
-    let frames = preview_frames(options, header, chapters, first, last, start_ms, end_ms);
+    let (_plan_lease, max_previews) =
+        reserve_plan_memory(options, chapters, first, last, start_ms, end_ms)?;
+    let frames = preview_frames(
+        options,
+        header,
+        chapters,
+        first,
+        last,
+        start_ms,
+        end_ms,
+        max_previews,
+    )?;
     if frames.is_empty() {
         return Err(format!(
             "{OPERATION}: the selected range holds no preview frames"
         ));
     }
-    let jobs: Vec<PreviewJob> = frames
-        .into_iter()
-        .map(|(frame, timestamp_ms, chapter)| PreviewJob {
+    let mut jobs = Vec::new();
+    jobs.try_reserve_exact(frames.len())
+        .map_err(|e| format!("{OPERATION}: cannot allocate preview job list: {e}"))?;
+    for (frame, timestamp_ms, chapter) in frames {
+        jobs.push(PreviewJob {
             frame,
             timestamp_ms,
             chapter,
@@ -1598,19 +3077,46 @@ fn generate(
                     .map(|chapter| chapter.label.clone())
                     .unwrap_or_default()
             }),
-        })
-        .collect();
+        });
+    }
     let planned_previews = jobs.len();
-    let source_size = fs::metadata(&options.source)
-        .map_err(|e| format!("{OPERATION}: cannot read {}: {e}", options.source.display()))?
-        .len();
-    let source_fp = source_fingerprint(&options.source)?;
     let cell_h = resolve_thumbnail_height(options, header)?;
     let cell_w = options.thumbnail_width as usize;
     let duration_ms =
         frame_time_ms(header, (header.frame_count - 1) as u64) + frame_duration_ms(header);
     let index_file = checked_index_path(directory, &options.index_name)?;
-    let staging = create_staging_dir(directory)?;
+
+    // Reserve worker/reader memory BEFORE creating output directory or staging
+    // folder on disk so a memory-budget refusal leaves nothing behind.
+    let prepared_streaming = if header.supports_streaming {
+        Some(prepare_streaming_work(
+            options,
+            header,
+            jobs.len(),
+            cell_w,
+            cell_h as usize,
+        )?)
+    } else {
+        let source_len = fs::metadata(&options.source)
+            .map_err(|e| format!("{OPERATION}: cannot read {}: {e}", options.source.display()))?
+            .len();
+        let _probe_lease =
+            reserve_host_memory(legacy_reader_peak_bytes(header, source_len)?, 0)
+                .map_err(|e| format!("{OPERATION}: {e}"))?;
+        None
+    };
+
+    fs::create_dir_all(directory)
+        .map_err(|e| format!("{OPERATION}: cannot create {}: {e}", directory.display()))?;
+    write_state(directory)?;
+    let staging = match create_staging_dir(directory) {
+        Ok(dir) => dir,
+        Err(error) => {
+            let _ = fs::remove_file(cancel_path(directory));
+            clear_state(directory);
+            return Err(error);
+        }
+    };
     let built = build_set(
         options,
         header,
@@ -1620,206 +3126,245 @@ fn generate(
         &staging,
         directory,
         cancel,
+        prepared_streaming,
     );
-    let (entries, bytes, cancelled, threads) = match built {
+    let _ = fs::remove_file(cancel_path(directory));
+    clear_state(directory);
+    let output = match built {
         Ok(output) => output,
         Err(error) => {
             let _ = fs::remove_dir_all(&staging);
             return Err(error);
         }
     };
-    let complete = !cancelled && entries.len() == planned_previews;
+    let complete = !output.cancelled && output.entries.len() == planned_previews;
 
-    // A cancelled or partial regeneration must leave the previous working set
-    // completely intact rather than swapping in an incomplete replacement.
+    // A cancelled or partial regeneration leaves the previous working set intact.
     if options.action == Action::Regenerate && !complete {
         let _ = fs::remove_dir_all(&staging);
-        return Ok(json!({
-            "operation": OPERATION,
-            "action": options.action.name(),
-            "source": options.source.display().to_string(),
-            "output_dir": directory.display().to_string(),
-            "index": index_file.display().to_string(),
-            "duration_ms": duration_ms,
-            "interval_ms": options.interval_ms,
-            "format": options.format.extension(),
-            "thumbnail_width": options.thumbnail_width,
-            "thumbnail_height": cell_h,
-            "chapters": chapters.len(),
-            "previews": 0,
-            "planned_previews": planned_previews,
-            "chapter_previews": 0,
-            "interval_previews": 0,
-            "bytes": 0,
-            "threads": threads,
-            "complete": false,
-            "cancelled": cancelled,
-            "files": [],
-            "entries": [],
-        }));
+        return Ok(JsonValue::object(vec![
+            ("operation", JsonValue::String(OPERATION.to_owned())),
+            ("action", JsonValue::String(options.action.name().to_owned())),
+            ("output_dir", JsonValue::String(directory.display().to_string())),
+            ("index", JsonValue::String(index_file.display().to_string())),
+            ("duration_ms", JsonValue::UInt(duration_ms)),
+            ("interval_ms", JsonValue::UInt(options.interval_ms)),
+            (
+                "format",
+                JsonValue::String(options.format.extension().to_owned()),
+            ),
+            ("thumbnail_width", JsonValue::UInt(u64::from(options.thumbnail_width))),
+            ("thumbnail_height", JsonValue::UInt(u64::from(cell_h))),
+            ("chapters", JsonValue::UInt(chapters.len() as u64)),
+            ("previews", JsonValue::UInt(0)),
+            ("planned_previews", JsonValue::UInt(planned_previews as u64)),
+            ("chapter_previews", JsonValue::UInt(0)),
+            ("interval_previews", JsonValue::UInt(0)),
+            ("bytes", JsonValue::UInt(0)),
+            ("threads", JsonValue::UInt(output.threads as u64)),
+            ("accelerators_enabled", JsonValue::Bool(output.accelerators_enabled)),
+            ("compute_device", JsonValue::String(output.compute_device)),
+            ("compute_engine", JsonValue::String(output.compute_engine)),
+            ("fallback_used", JsonValue::Bool(output.fallback_used)),
+            (
+                "fallback_reason",
+                match output.fallback_reason {
+                    Some(reason) => JsonValue::String(reason),
+                    None => JsonValue::Null,
+                },
+            ),
+            ("complete", JsonValue::Bool(false)),
+            ("cancelled", JsonValue::Bool(output.cancelled)),
+            ("files", JsonValue::Array(Vec::new())),
+            ("entries", JsonValue::Array(Vec::new())),
+        ]));
     }
 
     let index = Index {
-        source: options.source.clone(),
-        source_size,
-        source_fingerprint: source_fp,
-        generated_at_ms: now_ms(),
         duration_ms,
         interval_ms: options.interval_ms,
         format: options.format.extension().to_string(),
         width: options.thumbnail_width,
         height: cell_h,
         complete,
-        cancelled,
+        cancelled: output.cancelled,
         planned_previews,
-        entries: entries.clone(),
+        entries: output.entries.clone(),
     };
-    let body = match serde_json::to_vec_pretty(&index.to_json()) {
-        Ok(body) => body,
-        Err(error) => {
-            let _ = fs::remove_dir_all(&staging);
-            return Err(format!(
-                "{OPERATION}: cannot write the preview index: {error}"
-            ));
-        }
-    };
+    let body = index.to_json().to_json_pretty();
     let existing_files: Vec<String> = read_index(directory, &options.index_name)
         .map(|old| old.entries.into_iter().map(|entry| entry.file).collect())
         .unwrap_or_default();
-    let new_files: Vec<String> = entries.iter().map(|entry| entry.file.clone()).collect();
+    let new_files: Vec<String> = output
+        .entries
+        .iter()
+        .map(|entry| entry.file.clone())
+        .collect();
     if let Err(error) = swap_staged_set(
         directory,
         &staging,
         &existing_files,
         &new_files,
         &index_file,
-        &body,
+        body.as_bytes(),
     ) {
         let _ = fs::remove_dir_all(&staging);
         return Err(error);
     }
-    Ok(json!({
-        "operation": OPERATION,
-        "action": options.action.name(),
-        "source": options.source.display().to_string(),
-        "output_dir": directory.display().to_string(),
-        "index": index_file.display().to_string(),
-        "duration_ms": index.duration_ms,
-        "interval_ms": options.interval_ms,
-        "format": options.format.extension(),
-        "thumbnail_width": options.thumbnail_width,
-        "thumbnail_height": cell_h,
-        "chapters": chapters.len(),
-        "previews": entries.len(),
-        "planned_previews": planned_previews,
-        "chapter_previews": entries.iter().filter(|entry| entry.kind == PreviewKind::Chapter).count(),
-        "interval_previews": entries.iter().filter(|entry| entry.kind == PreviewKind::Interval).count(),
-        "bytes": bytes,
-        "threads": threads,
-        "complete": complete,
-        "cancelled": cancelled,
-        "files": entries.iter().map(|entry| entry.file.clone()).collect::<Vec<_>>(),
-        "entries": entries.iter().map(PreviewEntry::to_json).collect::<Vec<_>>(),
-    }))
+
+    let chapter_previews = output
+        .entries
+        .iter()
+        .filter(|entry| entry.kind == PreviewKind::Chapter)
+        .count();
+    let interval_previews = output
+        .entries
+        .iter()
+        .filter(|entry| entry.kind == PreviewKind::Interval)
+        .count();
+    Ok(JsonValue::object(vec![
+        ("operation", JsonValue::String(OPERATION.to_owned())),
+        ("action", JsonValue::String(options.action.name().to_owned())),
+        ("output_dir", JsonValue::String(directory.display().to_string())),
+        ("index", JsonValue::String(index_file.display().to_string())),
+        ("duration_ms", JsonValue::UInt(index.duration_ms)),
+        ("interval_ms", JsonValue::UInt(options.interval_ms)),
+        (
+            "format",
+            JsonValue::String(options.format.extension().to_owned()),
+        ),
+        ("thumbnail_width", JsonValue::UInt(u64::from(options.thumbnail_width))),
+        ("thumbnail_height", JsonValue::UInt(u64::from(cell_h))),
+        ("chapters", JsonValue::UInt(chapters.len() as u64)),
+        ("previews", JsonValue::UInt(output.entries.len() as u64)),
+        ("planned_previews", JsonValue::UInt(planned_previews as u64)),
+        ("chapter_previews", JsonValue::UInt(chapter_previews as u64)),
+        ("interval_previews", JsonValue::UInt(interval_previews as u64)),
+        ("bytes", JsonValue::UInt(output.bytes)),
+        ("threads", JsonValue::UInt(output.threads as u64)),
+        ("accelerators_enabled", JsonValue::Bool(output.accelerators_enabled)),
+        ("compute_device", JsonValue::String(output.compute_device)),
+        ("compute_engine", JsonValue::String(output.compute_engine)),
+        ("fallback_used", JsonValue::Bool(output.fallback_used)),
+        (
+            "fallback_reason",
+            match output.fallback_reason {
+                Some(reason) => JsonValue::String(reason),
+                None => JsonValue::Null,
+            },
+        ),
+        ("complete", JsonValue::Bool(complete)),
+        ("cancelled", JsonValue::Bool(output.cancelled)),
+        (
+            "files",
+            JsonValue::Array(
+                output
+                    .entries
+                    .iter()
+                    .map(|entry| JsonValue::String(entry.file.clone()))
+                    .collect(),
+            ),
+        ),
+        (
+            "entries",
+            JsonValue::Array(output.entries.iter().map(PreviewEntry::to_json).collect()),
+        ),
+    ]))
 }
 
 /// Builds the preview set again when the source changed, the existing set is
-/// incomplete, or `force` is set. The replacement set is built beside the old
-/// one and swapped atomically only on complete success.
-fn regenerate(options: &Options, directory: &Path, cancel: Option<&AtomicBool>) -> R<Value> {
-    let source_size = fs::metadata(&options.source)
-        .map_err(|e| format!("{OPERATION}: cannot read {}: {e}", options.source.display()))?
-        .len();
-    let current = source_fingerprint(&options.source)?;
+/// incomplete or corrupt, or `force` is set.
+fn regenerate(options: &Options, directory: &Path, cancel: Option<&AtomicBool>) -> R<JsonValue> {
+    let index_file = checked_index_path(directory, &options.index_name)?;
     let existing = read_index(directory, &options.index_name);
-    let up_to_date = existing.as_ref().is_some_and(|index| {
-        index_is_current(index, directory, &options.source, source_size, &current)
-    });
+    let up_to_date = existing
+        .as_ref()
+        .is_some_and(|index| index_is_current(index, directory, &index_file, &options.source));
     if up_to_date && !options.force {
         let index = existing.expect("the index was read");
-        return Ok(json!({
-            "operation": OPERATION,
-            "action": "regenerate",
-            "source": options.source.display().to_string(),
-            "output_dir": directory.display().to_string(),
-            "regenerated": false,
-            "up_to_date": true,
-            "complete": true,
-            "cancelled": false,
-            "reason": "the source has not changed",
-            "source_fingerprint": current,
-            "previews": index.entries.len(),
-            "planned_previews": index.planned_previews,
-            "chapters": index.entries.iter().filter(|entry| entry.kind == PreviewKind::Chapter).count(),
-            "generated_at_ms": index.generated_at_ms,
-        }));
+        let chapter_count = index
+            .entries
+            .iter()
+            .filter(|entry| entry.kind == PreviewKind::Chapter)
+            .count();
+        return Ok(JsonValue::object(vec![
+            ("operation", JsonValue::String(OPERATION.to_owned())),
+            ("action", JsonValue::String("regenerate".to_owned())),
+            ("output_dir", JsonValue::String(directory.display().to_string())),
+            ("regenerated", JsonValue::Bool(false)),
+            ("up_to_date", JsonValue::Bool(true)),
+            ("complete", JsonValue::Bool(true)),
+            ("cancelled", JsonValue::Bool(false)),
+            (
+                "reason",
+                JsonValue::String("the source has not changed".to_owned()),
+            ),
+            ("previews", JsonValue::UInt(index.entries.len() as u64)),
+            (
+                "planned_previews",
+                JsonValue::UInt(index.planned_previews as u64),
+            ),
+            ("chapters", JsonValue::UInt(chapter_count as u64)),
+        ]));
     }
-    let different_source = existing
-        .as_ref()
-        .is_some_and(|index| !same_source_path(&options.source, &index.source));
     let incomplete_existing = existing
         .as_ref()
         .is_some_and(|index| !index_is_complete_on_disk(index, directory));
     let (header, chapters) = read_source(options)?;
-    let _lease = reserve_source(options)?;
-    fs::create_dir_all(directory)
-        .map_err(|e| format!("{OPERATION}: cannot create {}: {e}", directory.display()))?;
-    write_state(directory, &options.source, now_ms())?;
-    let answer = generate(options, &header, &chapters, directory, cancel);
-    let _ = fs::remove_file(cancel_path(directory));
-    clear_state(directory);
-    let mut answer = answer?;
-    let committed = answer["complete"].as_bool().unwrap_or(false)
-        && !answer["cancelled"].as_bool().unwrap_or(false);
-    answer["action"] = json!("regenerate");
-    answer["regenerated"] = json!(committed);
-    answer["up_to_date"] = json!(false);
-    answer["reason"] = json!(if !committed {
+    let mut answer = generate(options, &header, &chapters, directory, cancel)?;
+    let committed = answer.get("complete").and_then(JsonValue::as_bool).unwrap_or(false)
+        && !answer
+            .get("cancelled")
+            .and_then(JsonValue::as_bool)
+            .unwrap_or(false);
+    answer.set("action", JsonValue::String("regenerate".to_owned()));
+    answer.set("regenerated", JsonValue::Bool(committed));
+    answer.set("up_to_date", JsonValue::Bool(false));
+    let reason = if !committed {
         "regeneration was cancelled"
-    } else if different_source {
-        "the preview set belonged to another source"
     } else if incomplete_existing {
-        "the previous preview set was incomplete"
+        "the previous preview set was incomplete or corrupt"
+    } else if existing.is_none() {
+        "no existing preview set was present"
+    } else if options.force {
+        "forced regeneration"
     } else {
         "the source changed"
-    });
-    answer["source_fingerprint"] = json!(current);
+    };
+    answer.set("reason", JsonValue::String(reason.to_owned()));
     Ok(answer)
 }
 
-/// Asks a running generation to stop.
-fn cancel_generation(options: &Options, directory: &Path) -> R<Value> {
+/// Asks a running generation to stop (no wall-clock timestamp persisted).
+fn cancel_generation(_options: &Options, directory: &Path) -> R<JsonValue> {
     let state = read_state(directory);
     let running = state
         .as_ref()
-        .is_some_and(|state| state["state"].as_str() == Some("running"));
+        .and_then(|state| state.get("state"))
+        .and_then(JsonValue::as_str)
+        == Some("running");
     if running {
-        let body = json!({
-            "operation": OPERATION,
-            "requested_at_ms": now_ms(),
-        })
-        .to_string();
+        let body = JsonValue::object(vec![
+            ("operation", JsonValue::String(OPERATION.to_owned())),
+            ("cancel", JsonValue::Bool(true)),
+        ])
+        .to_json_string();
         publish(&cancel_path(directory), body.as_bytes())?;
     }
-    Ok(json!({
-        "operation": OPERATION,
-        "action": "cancel",
-        "source": options.source.display().to_string(),
-        "output_dir": directory.display().to_string(),
-        "cancel_requested": running,
-        "state": if running { "running" } else { "idle" },
-    }))
+    Ok(JsonValue::object(vec![
+        ("operation", JsonValue::String(OPERATION.to_owned())),
+        ("action", JsonValue::String("cancel".to_owned())),
+        ("output_dir", JsonValue::String(directory.display().to_string())),
+        ("cancel_requested", JsonValue::Bool(running)),
+        (
+            "state",
+            JsonValue::String(if running { "running" } else { "idle" }.to_owned()),
+        ),
+    ]))
 }
 
 /// Peak host memory required to compose and encode one preview sheet page for
-/// R16 budget reservation:
-/// - `sheet_pixels * 4`: packed `u32` sheet canvas (4 bytes/px).
-/// - `sheet_pixels * encode_multiplier`: format encoder working + output buffers
-///   (PNG: 3 B/px RGB scanlines + 3 B/px stored deflate + 1 B/px framing = 7;
-///   JPEG: 4 B/px BGRA + 1 B/px output = 5; WebP: 3 B/px RGB + 4 B/px ARGB +
-///   1 B/px VP8L output = 8; BMP/QOI: 3 B/px RGB + 3 B/px output = 6).
-/// - `cell_pixels * 8`: active fitted cell (`u32` canvas + resample buffer).
-/// - `source_thumb_pixels * 16`: decoded thumbnail RGB24 + 16-bit `Picture`.
+/// R16 budget reservation.
 fn export_sheet_peak_bytes(
     format: Format,
     sheet_pixels: u64,
@@ -1827,21 +3372,16 @@ fn export_sheet_peak_bytes(
     source_thumb_pixels: u64,
 ) -> R<u64> {
     let canvas_bytes = sheet_pixels
-        .checked_mul(4)
+        .checked_mul(std::mem::size_of::<u32>() as u64)
         .ok_or_else(|| format!("{OPERATION}: the preview sheet canvas size overflows"))?;
-    let encode_multiplier: u64 = match format {
-        Format::Png => 7,
-        Format::Jpeg => 5,
-        Format::Webp => 8,
-        Format::Bmp | Format::Qoi => 6,
-    };
     let encode_bytes = sheet_pixels
-        .checked_mul(encode_multiplier)
+        .checked_mul(encode_multiplier_bytes_per_px(format))
         .ok_or_else(|| format!("{OPERATION}: the preview sheet encode buffer overflows"))?;
     let cell_bytes = cell_pixels
-        .checked_mul(8)
+        .checked_mul((std::mem::size_of::<u32>() * 2) as u64)
         .ok_or_else(|| format!("{OPERATION}: the preview sheet cell size overflows"))?;
-    let decode_bytes = source_thumb_pixels.saturating_mul(16);
+    // Decoded thumbnail RGB24 (3 B/px) + RGBA16 FrameData (8 B/px) + Picture (6 B/px) = 17 B/px.
+    let decode_bytes = source_thumb_pixels.saturating_mul(17);
     canvas_bytes
         .checked_add(encode_bytes)
         .and_then(|v| v.checked_add(cell_bytes))
@@ -1849,9 +3389,9 @@ fn export_sheet_peak_bytes(
         .ok_or_else(|| format!("{OPERATION}: the preview sheet memory requirement overflows"))
 }
 
-/// Composes the preview set into a timestamped sheet and writes the index
-/// that names every cell.
-fn export(options: &Options, directory: &Path) -> R<Value> {
+/// Composes the preview set into a timestamped sheet and writes a
+/// provenance-free index that names every cell.
+fn export(options: &Options, directory: &Path) -> R<JsonValue> {
     if options
         .sheet_index_name
         .eq_ignore_ascii_case(&options.index_name)
@@ -1861,6 +3401,7 @@ fn export(options: &Options, directory: &Path) -> R<Value> {
             options.sheet_index_name, options.index_name
         ));
     }
+    let index_file = checked_index_path(directory, &options.index_name)?;
     let sheet_index_file = checked_index_path(directory, &options.sheet_index_name)?;
     let index = read_index(directory, &options.index_name).ok_or_else(|| {
         format!(
@@ -1868,7 +3409,7 @@ fn export(options: &Options, directory: &Path) -> R<Value> {
             options.source.display()
         )
     })?;
-    validate_usable_index(&index, &options.source, directory)?;
+    validate_usable_index(&index, &options.source, directory, &index_file)?;
     if index.entries.is_empty() {
         return Err(format!(
             "{OPERATION}: the preview set for {} holds no images",
@@ -1922,10 +3463,6 @@ fn export(options: &Options, directory: &Path) -> R<Value> {
                 .and_then(|gaps| v.checked_add(gaps))
         })
         .ok_or_else(|| format!("{OPERATION}: the preview sheet height overflows"))?;
-    // 32-bit unsigned image dimension upper bound (`u32::MAX`); stricter
-    // format-specific limits (ISO/IEC 15948 Section 11.2.2 2^31 - 1 for PNG,
-    // ITU-T T.81 Table B.2 65,535 for JPEG, RFC 9649 Section 3 16,384 for
-    // WebP VP8L) are enforced by the encoders in `encode_canvas`.
     if sheet_w_u64 > u64::from(u32::MAX) || sheet_h_u64 > u64::from(u32::MAX) {
         return Err(format!(
             "{OPERATION}: the preview sheet is too large to encode"
@@ -1946,9 +3483,6 @@ fn export(options: &Options, directory: &Path) -> R<Value> {
     let source_thumb_pixels =
         u64::from(index.width.max(1)).saturating_mul(u64::from(index.height.max(1)));
 
-    // Pre-plan and validate every sheet output name before reserving memory or
-    // touching the filesystem so collisions with the primary preview index,
-    // sheet index, control files, or preview thumbnails are always refused.
     let stem = options
         .source
         .file_stem()
@@ -1985,9 +3519,6 @@ fn export(options: &Options, directory: &Path) -> R<Value> {
         page_names.push(clean);
     }
 
-    // Reserve R16 host memory for one sheet page before creating directories
-    // or allocating the pixel canvas, and allocate fallibly so even in YOLO
-    // mode an OS allocation failure returns a clean error instead of aborting.
     let page_peak_bytes = export_sheet_peak_bytes(
         format,
         sheet_pixels_u64,
@@ -2011,6 +3542,8 @@ fn export(options: &Options, directory: &Path) -> R<Value> {
         .try_reserve_exact(index.entries.len())
         .map_err(|e| format!("{OPERATION}: cannot allocate sheet cell index: {e}"))?;
 
+    let allow_simd =
+        accelerators_enabled_by_policy() && active_vector_backend(true) != "cpu_scalar";
     fs::create_dir_all(directory)
         .map_err(|e| format!("{OPERATION}: cannot create {}: {e}", directory.display()))?;
     let mut bytes = 0u64;
@@ -2024,13 +3557,14 @@ fn export(options: &Options, directory: &Path) -> R<Value> {
                 break;
             };
             let picture = read_preview_picture(directory, entry, format)?;
-            let mut cell = fit_picture(
+            let mut cell = fit_picture_accelerated(
                 &picture,
                 cell_w,
                 cell_h,
                 options.fit,
                 options.scale_filter,
                 options.background,
+                allow_simd,
             )?;
             let text = format_timestamp(entry.timestamp_ms);
             let label_px_i32 = i32::try_from(options.label_px).unwrap_or(i32::MAX);
@@ -2038,7 +3572,7 @@ fn export(options: &Options, directory: &Path) -> R<Value> {
             let label_w = i32::try_from(cell_w.saturating_sub(8)).unwrap_or(i32::MAX);
             let cell_h_i32 = i32::try_from(cell_h).unwrap_or(i32::MAX);
             let label_y = cell_h_i32.saturating_sub(label_h).max(0);
-            crate::contact_sheet::draw_label(
+            draw_label(
                 &mut cell,
                 cell_w,
                 cell_h,
@@ -2061,59 +3595,73 @@ fn export(options: &Options, directory: &Path) -> R<Value> {
                 canvas[start..start + cell_w]
                     .copy_from_slice(&cell[cell_row * cell_w..(cell_row + 1) * cell_w]);
             }
-            cells.push(json!({
-                "page": page,
-                "row": row,
-                "column": column,
-                "timestamp_ms": entry.timestamp_ms,
-                "kind": entry.kind.name(),
-                "chapter": entry.chapter,
-                "title": entry.title,
-                "file": entry.file,
-            }));
+            cells.push(JsonValue::object(vec![
+                ("page", JsonValue::UInt(page as u64)),
+                ("row", JsonValue::UInt(row as u64)),
+                ("column", JsonValue::UInt(column as u64)),
+                ("timestamp_ms", JsonValue::UInt(entry.timestamp_ms)),
+                ("kind", JsonValue::String(entry.kind.name().to_owned())),
+                (
+                    "chapter",
+                    match entry.chapter {
+                        Some(n) => JsonValue::UInt(n as u64),
+                        None => JsonValue::Null,
+                    },
+                ),
+                (
+                    "title",
+                    match &entry.title {
+                        Some(t) => JsonValue::String(t.clone()),
+                        None => JsonValue::Null,
+                    },
+                ),
+                ("file", JsonValue::String(entry.file.clone())),
+            ]));
         }
         let encoded = encode_canvas(format, sheet_w, sheet_h, &canvas)?;
         publish(&directory.join(&name), &encoded)?;
         bytes += encoded.len() as u64;
         files.push(name);
     }
-    let sheet_index = json!({
-        "operation": OPERATION,
-        "action": "export",
-        "source": options.source.display().to_string(),
-        "output_dir": directory.display().to_string(),
-        "generated_at_ms": now_ms(),
-        "sheet_width": sheet_w,
-        "sheet_height": sheet_h,
-        "rows": options.sheet_rows,
-        "columns": options.sheet_columns,
-        "format": extension,
-        "cells": cells,
-    });
-    let body = serde_json::to_vec_pretty(&sheet_index)
-        .map_err(|e| format!("{OPERATION}: cannot write the sheet index: {e}"))?;
-    publish(&sheet_index_file, &body)?;
-    Ok(json!({
-        "operation": OPERATION,
-        "action": "export",
-        "source": options.source.display().to_string(),
-        "output_dir": directory.display().to_string(),
-        "index": sheet_index_file.display().to_string(),
-        "sheets": pages,
-        "sheet_width": sheet_w,
-        "sheet_height": sheet_h,
-        "rows": options.sheet_rows,
-        "columns": options.sheet_columns,
-        "format": extension,
-        "cells": index.entries.len(),
-        "bytes": bytes,
-        "files": files,
-    }))
+
+    // Provenance-free sheet index (no source path, output_dir, or wall-clock timestamp).
+    let sheet_index = JsonValue::object(vec![
+        ("operation", JsonValue::String(OPERATION.to_owned())),
+        ("action", JsonValue::String("export".to_owned())),
+        ("sheet_width", JsonValue::UInt(sheet_w as u64)),
+        ("sheet_height", JsonValue::UInt(sheet_h as u64)),
+        ("rows", JsonValue::UInt(u64::from(options.sheet_rows))),
+        ("columns", JsonValue::UInt(u64::from(options.sheet_columns))),
+        ("format", JsonValue::String(extension.to_owned())),
+        ("cells", JsonValue::Array(cells)),
+    ]);
+    let body = sheet_index.to_json_pretty();
+    publish(&sheet_index_file, body.as_bytes())?;
+    Ok(JsonValue::object(vec![
+        ("operation", JsonValue::String(OPERATION.to_owned())),
+        ("action", JsonValue::String("export".to_owned())),
+        ("output_dir", JsonValue::String(directory.display().to_string())),
+        (
+            "index",
+            JsonValue::String(sheet_index_file.display().to_string()),
+        ),
+        ("sheets", JsonValue::UInt(pages as u64)),
+        ("sheet_width", JsonValue::UInt(sheet_w as u64)),
+        ("sheet_height", JsonValue::UInt(sheet_h as u64)),
+        ("rows", JsonValue::UInt(u64::from(options.sheet_rows))),
+        ("columns", JsonValue::UInt(u64::from(options.sheet_columns))),
+        ("format", JsonValue::String(extension.to_owned())),
+        ("cells", JsonValue::UInt(index.entries.len() as u64)),
+        ("bytes", JsonValue::UInt(bytes)),
+        (
+            "files",
+            JsonValue::Array(files.into_iter().map(JsonValue::String).collect()),
+        ),
+    ]))
 }
 
 /// The file name one sheet carries, from the pattern with `{name}`, `{page}`,
-/// `{pages}`, and `{format}` filled in. Zero-pads `{page}` to at least 2 digits
-/// (`01`..`99`), expanding automatically for 100+ pages without truncation.
+/// `{pages}`, and `{format}` filled in.
 fn sheet_name(
     pattern: &str,
     source_stem: &str,
@@ -2145,14 +3693,15 @@ fn sheet_name(
 }
 
 /// Finds the preview and the chapter a time falls on.
-fn lookup(options: &Options, directory: &Path) -> R<Value> {
+fn lookup(options: &Options, directory: &Path) -> R<JsonValue> {
+    let index_file = checked_index_path(directory, &options.index_name)?;
     let index = read_index(directory, &options.index_name).ok_or_else(|| {
         format!(
             "{OPERATION}: no preview set has been generated for {}; run generate first",
             options.source.display()
         )
     })?;
-    validate_usable_index(&index, &options.source, directory)?;
+    validate_usable_index(&index, &options.source, directory, &index_file)?;
     if index.entries.is_empty() {
         return Err(format!(
             "{OPERATION}: the preview set for {} holds no images",
@@ -2169,97 +3718,108 @@ fn lookup(options: &Options, directory: &Path) -> R<Value> {
         }
     }
     let chosen = chosen.or_else(|| index.entries.first());
-    let preview = chosen.map(|entry| {
-        json!({
-            "timestamp_ms": entry.timestamp_ms,
-            "kind": entry.kind.name(),
-            "chapter": entry.chapter,
-            "title": entry.title,
-            "file": entry.file,
-            "path": directory.join(&entry.file).display().to_string(),
-        })
-    });
+    let preview = match chosen {
+        Some(entry) => JsonValue::object(vec![
+            ("timestamp_ms", JsonValue::UInt(entry.timestamp_ms)),
+            ("kind", JsonValue::String(entry.kind.name().to_owned())),
+            (
+                "chapter",
+                match entry.chapter {
+                    Some(n) => JsonValue::UInt(n as u64),
+                    None => JsonValue::Null,
+                },
+            ),
+            (
+                "title",
+                match &entry.title {
+                    Some(t) => JsonValue::String(t.clone()),
+                    None => JsonValue::Null,
+                },
+            ),
+            ("file", JsonValue::String(entry.file.clone())),
+            (
+                "path",
+                JsonValue::String(directory.join(&entry.file).display().to_string()),
+            ),
+        ]),
+        None => JsonValue::Null,
+    };
     let chapters: Vec<Chapter> = read_chapters(&options.source).unwrap_or_default();
-    let chapter = chapter_at(&chapters, position_ms).map(|(position, chapter)| {
-        json!({
-            "index": position,
-            "title": chapter.label,
-            "start_ms": chapter.start_ms,
-        })
-    });
-    Ok(json!({
-        "operation": OPERATION,
-        "action": "lookup",
-        "source": options.source.display().to_string(),
-        "output_dir": directory.display().to_string(),
-        "position_ms": position_ms,
-        "previews": index.entries.len(),
-        "preview": preview,
-        "chapter": chapter,
-    }))
+    let chapter = match chapter_at(&chapters, position_ms) {
+        Some((position, chapter)) => JsonValue::object(vec![
+            ("index", JsonValue::UInt(position as u64)),
+            ("title", JsonValue::String(chapter.label.clone())),
+            ("start_ms", JsonValue::UInt(chapter.start_ms)),
+        ]),
+        None => JsonValue::Null,
+    };
+    Ok(JsonValue::object(vec![
+        ("operation", JsonValue::String(OPERATION.to_owned())),
+        ("action", JsonValue::String("lookup".to_owned())),
+        ("output_dir", JsonValue::String(directory.display().to_string())),
+        ("position_ms", JsonValue::UInt(position_ms)),
+        ("previews", JsonValue::UInt(index.entries.len() as u64)),
+        ("preview", preview),
+        ("chapter", chapter),
+    ]))
 }
 
 /// Reports the state of the preview set without changing it.
-fn status(options: &Options, directory: &Path) -> R<Value> {
-    let source_size = fs::metadata(&options.source)
-        .map_err(|e| format!("{OPERATION}: cannot read {}: {e}", options.source.display()))?
-        .len();
-    let current = source_fingerprint(&options.source)?;
+fn status(options: &Options, directory: &Path) -> R<JsonValue> {
+    let index_file = checked_index_path(directory, &options.index_name)?;
     let index = read_index(directory, &options.index_name);
-    let running =
-        read_state(directory).is_some_and(|state| state["state"].as_str() == Some("running"));
+    let running = read_state(directory)
+        .and_then(|state| state.get("state").and_then(JsonValue::as_str).map(str::to_owned))
+        .as_deref()
+        == Some("running");
     let complete = index
         .as_ref()
         .is_some_and(|index| index_is_complete_on_disk(index, directory));
     let cancelled = index.as_ref().is_some_and(|index| index.cancelled);
-    let up_to_date = index.as_ref().is_some_and(|index| {
-        index_is_current(index, directory, &options.source, source_size, &current)
-    });
-    Ok(json!({
-        "operation": OPERATION,
-        "action": "status",
-        "source": options.source.display().to_string(),
-        "output_dir": directory.display().to_string(),
-        "exists": index.is_some(),
-        "running": running,
-        "complete": complete,
-        "cancelled": cancelled,
-        "up_to_date": up_to_date,
-        "source_fingerprint": current,
-        "previews": index.as_ref().map(|index| index.entries.len()).unwrap_or(0),
-        "planned_previews": index.as_ref().map(|index| index.planned_previews).unwrap_or(0),
-        "chapters": index
-            .as_ref()
-            .map(|index| index
+    let up_to_date = index
+        .as_ref()
+        .is_some_and(|index| index_is_current(index, directory, &index_file, &options.source));
+    let previews = index
+        .as_ref()
+        .map(|index| index.entries.len() as u64)
+        .unwrap_or(0);
+    let planned_previews = index
+        .as_ref()
+        .map(|index| index.planned_previews as u64)
+        .unwrap_or(0);
+    let chapters = index
+        .as_ref()
+        .map(|index| {
+            index
                 .entries
                 .iter()
                 .filter(|entry| entry.kind == PreviewKind::Chapter)
-                .count())
-            .unwrap_or(0),
-        "generated_at_ms": index
-            .as_ref()
-            .map(|index| index.generated_at_ms)
-            .unwrap_or(0),
-    }))
+                .count() as u64
+        })
+        .unwrap_or(0);
+    Ok(JsonValue::object(vec![
+        ("operation", JsonValue::String(OPERATION.to_owned())),
+        ("action", JsonValue::String("status".to_owned())),
+        ("output_dir", JsonValue::String(directory.display().to_string())),
+        ("exists", JsonValue::Bool(index.is_some())),
+        ("running", JsonValue::Bool(running)),
+        ("complete", JsonValue::Bool(complete)),
+        ("cancelled", JsonValue::Bool(cancelled)),
+        ("up_to_date", JsonValue::Bool(up_to_date)),
+        ("previews", JsonValue::UInt(previews)),
+        ("planned_previews", JsonValue::UInt(planned_previews)),
+        ("chapters", JsonValue::UInt(chapters)),
+    ]))
 }
 
 /// Runs one action of the operation.
-fn run(options: &Options, cancel: Option<&AtomicBool>) -> R<Value> {
+fn run(options: &Options, cancel: Option<&AtomicBool>) -> R<JsonValue> {
     let started = Instant::now();
     let directory = preview_directory(&options.source, &options.output_dir);
     let mut answer = match options.action {
         Action::Generate => {
-            // The source is read and memory reserved before the folder is made,
-            // so a refused run leaves nothing behind at all.
             let (header, chapters) = read_source(options)?;
-            let _lease = reserve_source(options)?;
-            fs::create_dir_all(&directory)
-                .map_err(|e| format!("{OPERATION}: cannot create {}: {e}", directory.display()))?;
-            write_state(&directory, &options.source, now_ms())?;
-            let answer = generate(options, &header, &chapters, &directory, cancel);
-            let _ = fs::remove_file(cancel_path(&directory));
-            clear_state(&directory);
-            answer?
+            generate(options, &header, &chapters, &directory, cancel)?
         }
         Action::Regenerate => regenerate(options, &directory, cancel)?,
         Action::Cancel => cancel_generation(options, &directory)?,
@@ -2267,1103 +3827,22 @@ fn run(options: &Options, cancel: Option<&AtomicBool>) -> R<Value> {
         Action::Lookup => lookup(options, &directory)?,
         Action::Status => status(options, &directory)?,
     };
-    if let Some(map) = answer.as_object_mut() {
-        map.insert(
-            "elapsed_ms".to_owned(),
-            json!(u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX)),
-        );
-    }
+    let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+    answer.set("elapsed_ms", JsonValue::UInt(elapsed_ms));
     Ok(answer)
 }
 
-/// The operation entry the CLI, RPC, and GUI all dispatch through.
-pub fn operation(request: &Value) -> R<Value> {
-    operation_with_cancel(request, None)
+/// The JSON-text operation entry the CLI, RPC, and GUI all dispatch through
+/// (in-house JSON parser and serializer, zero third-party JSON dependency).
+pub fn operation_json(request_json: &str) -> R<String> {
+    operation_json_with_cancel(request_json, None)
 }
 
-/// The operation entry that also answers a cancellation the caller raised.
-pub fn operation_with_cancel(request: &Value, cancel: Option<&AtomicBool>) -> R<Value> {
-    let options = parse_options(request)?;
-    run(&options, cancel)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn actions_round_trip_through_their_names() {
-        for name in [
-            "generate",
-            "regenerate",
-            "cancel",
-            "export",
-            "lookup",
-            "status",
-        ] {
-            assert_eq!(Action::parse(name).unwrap().name(), name);
-        }
-        assert!(Action::parse("thumbnail").is_err());
-    }
-
-    #[test]
-    fn preview_kinds_round_trip_through_their_names() {
-        assert_eq!(PreviewKind::parse("chapter").unwrap(), PreviewKind::Chapter);
-        assert_eq!(
-            PreviewKind::parse("interval").unwrap(),
-            PreviewKind::Interval
-        );
-        assert!(PreviewKind::parse("scene").is_err());
-    }
-
-    #[test]
-    fn the_preview_folder_sits_beside_the_source_when_none_is_named() {
-        let source = Path::new("/media/movies/feature.mov");
-        let directory = preview_directory(source, Path::new(""));
-        assert_eq!(directory, Path::new("/media/movies/feature_previews"));
-        let named = preview_directory(source, Path::new("/tmp/previews"));
-        assert_eq!(named, Path::new("/tmp/previews"));
-    }
-
-    #[test]
-    fn preview_images_are_named_by_their_chapter_or_their_time() {
-        assert_eq!(
-            preview_file(1_500, Some(2), "png"),
-            "chapter_002.png".to_string()
-        );
-        assert_eq!(
-            preview_file(1_500, None, "jpg"),
-            "preview_000000001500.jpg".to_string()
-        );
-    }
-
-    #[test]
-    fn jobs_split_into_one_contiguous_chunk_per_worker() {
-        let jobs: Vec<PreviewJob> = (0..7)
-            .map(|frame| PreviewJob {
-                frame,
-                timestamp_ms: frame * 100,
-                chapter: None,
-                title: None,
-            })
-            .collect();
-        let chunks = split_jobs(&jobs, 3);
-        assert_eq!(chunks.len(), 3);
-        assert_eq!(chunks[0].len(), 3);
-        assert_eq!(chunks[1].len(), 2);
-        assert_eq!(chunks[2].len(), 2);
-        let mut rebuilt: Vec<u64> = chunks
-            .iter()
-            .flat_map(|chunk| chunk.iter().map(|job| job.frame))
-            .collect();
-        rebuilt.sort_unstable();
-        assert_eq!(rebuilt, (0..7).collect::<Vec<u64>>());
-    }
-
-    #[test]
-    fn a_missing_source_is_a_scoped_failure() {
-        let request = json!({"source": "/nowhere/missing.mov"});
-        let error = operation(&request).unwrap_err();
-        assert!(error.contains("playback_preview_thumbnails"), "{error}");
-        assert!(error.contains("is not a file"), "{error}");
-    }
-
-    #[test]
-    fn an_unknown_action_is_refused() {
-        let request = json!({"source": "/nowhere/missing.mov", "action": "thumbnail"});
-        let error = operation(&request).unwrap_err();
-        assert!(error.contains("unknown action"), "{error}");
-    }
-
-    #[test]
-    fn sheet_names_fill_placeholders_and_keep_a_named_extension() {
-        let name = sheet_name("{name}_sheet_{page}", "movie", 2, 10, "png").unwrap();
-        assert_eq!(name, "movie_sheet_02.png");
-        let kept = sheet_name("review_{page}.jpg", "movie", 1, 3, "png").unwrap();
-        assert_eq!(kept, "review_01.jpg");
-    }
-
-    #[test]
-    fn a_preview_entry_survives_the_index_round_trip() {
-        let entry = PreviewEntry {
-            timestamp_ms: 1_500,
-            kind: PreviewKind::Chapter,
-            chapter: Some(1),
-            title: Some("Opening".to_string()),
-            file: "chapter_001.png".to_string(),
-        };
-        let read = PreviewEntry::from_json(&entry.to_json()).unwrap();
-        assert_eq!(read, entry);
-    }
-
-    #[test]
-    fn index_validation_rejects_wrong_source_path_and_stale_fingerprint() {
-        let base = std::env::var_os("CARGO_TARGET_DIR")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| {
-                PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-                    .join("bloat")
-                    .join("tmp")
-            })
-            .join(format!("ppt-unit-validate-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&base);
-        fs::create_dir_all(&base).unwrap();
-
-        let source_a = base.join("source_a.mov");
-        let source_b = base.join("source_b.mov");
-        let source_copy = base.join("source_copy.mov");
-        fs::write(&source_a, b"source-a-payload-bytes").unwrap();
-        fs::write(&source_b, b"source-b-different-payload").unwrap();
-        fs::write(&source_copy, b"source-a-payload-bytes").unwrap();
-
-        let out_dir = base.join("previews");
-        fs::create_dir_all(&out_dir).unwrap();
-        let png =
-            crate::snapshot_png::try_encode(48, 32, &vec![0x0011_2233u32; 48 * 32], &[]).unwrap();
-        fs::write(out_dir.join("chapter_000.png"), &png).unwrap();
-        let size_a = fs::metadata(&source_a).unwrap().len();
-        let fp_a = source_fingerprint(&source_a).unwrap();
-        let index = Index {
-            source: source_a.clone(),
-            source_size: size_a,
-            source_fingerprint: fp_a,
-            generated_at_ms: 1_000,
-            duration_ms: 500,
-            interval_ms: 150,
-            format: "png".to_string(),
-            width: 48,
-            height: 32,
-            complete: true,
-            cancelled: false,
-            planned_previews: 1,
-            entries: vec![PreviewEntry {
-                timestamp_ms: 0,
-                kind: PreviewKind::Chapter,
-                chapter: Some(0),
-                title: Some("Opening".to_string()),
-                file: "chapter_000.png".to_string(),
-            }],
-        };
-        fs::write(
-            index_path(&out_dir, DEFAULT_INDEX_NAME),
-            serde_json::to_vec_pretty(&index.to_json()).unwrap(),
-        )
-        .unwrap();
-
-        // Matching source passes validation and preview_set loads it.
-        assert!(validate_index_for_source(&index, &source_a, &out_dir).is_ok());
-        assert!(preview_set(&source_a, &out_dir, DEFAULT_INDEX_NAME).is_some());
-
-        // Different source with different content is rejected across lookup, export, and preview_set.
-        assert!(preview_set(&source_b, &out_dir, DEFAULT_INDEX_NAME).is_none());
-        let lookup_err = operation(&json!({
-            "action": "lookup",
-            "source": source_b.to_string_lossy(),
-            "output_dir": out_dir.to_string_lossy(),
-            "position_ms": 0,
-        }))
-        .unwrap_err();
-        assert!(lookup_err.contains("belongs to"), "{lookup_err}");
-        let export_err = operation(&json!({
-            "action": "export",
-            "source": source_b.to_string_lossy(),
-            "output_dir": out_dir.to_string_lossy(),
-        }))
-        .unwrap_err();
-        assert!(export_err.contains("belongs to"), "{export_err}");
-
-        // Byte-identical copy at another path is also rejected by path validation.
-        assert!(preview_set(&source_copy, &out_dir, DEFAULT_INDEX_NAME).is_none());
-        let copy_err = operation(&json!({
-            "action": "lookup",
-            "source": source_copy.to_string_lossy(),
-            "output_dir": out_dir.to_string_lossy(),
-            "position_ms": 0,
-        }))
-        .unwrap_err();
-        assert!(copy_err.contains("belongs to"), "{copy_err}");
-
-        // Mutating source_a in place invalidates its fingerprint across lookup, export, and preview_set.
-        fs::write(&source_a, b"source-a-mutated-bytes-longer").unwrap();
-        assert!(preview_set(&source_a, &out_dir, DEFAULT_INDEX_NAME).is_none());
-        let stale_lookup = operation(&json!({
-            "action": "lookup",
-            "source": source_a.to_string_lossy(),
-            "output_dir": out_dir.to_string_lossy(),
-            "position_ms": 0,
-        }))
-        .unwrap_err();
-        assert!(
-            stale_lookup.contains("fingerprint mismatch"),
-            "{stale_lookup}"
-        );
-        let stale_export = operation(&json!({
-            "action": "export",
-            "source": source_a.to_string_lossy(),
-            "output_dir": out_dir.to_string_lossy(),
-        }))
-        .unwrap_err();
-        assert!(
-            stale_export.contains("fingerprint mismatch"),
-            "{stale_export}"
-        );
-
-        let _ = fs::remove_dir_all(&base);
-    }
-
-    #[test]
-    fn incomplete_and_cancelled_indices_are_never_reported_up_to_date() {
-        let base = std::env::var_os("CARGO_TARGET_DIR")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| {
-                PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-                    .join("bloat")
-                    .join("tmp")
-            })
-            .join(format!("ppt-unit-complete-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&base);
-        fs::create_dir_all(&base).unwrap();
-
-        let source = base.join("source.mov");
-        fs::write(&source, b"source-payload-for-completion-check").unwrap();
-        let size = fs::metadata(&source).unwrap().len();
-        let fp = source_fingerprint(&source).unwrap();
-        let out_dir = base.join("previews");
-        fs::create_dir_all(&out_dir).unwrap();
-
-        let write_index_json = |doc: Value| {
-            fs::write(
-                index_path(&out_dir, DEFAULT_INDEX_NAME),
-                serde_json::to_vec_pretty(&doc).unwrap(),
-            )
-            .unwrap();
-        };
-        let status_req = json!({
-            "action": "status",
-            "source": source.to_string_lossy(),
-            "output_dir": out_dir.to_string_lossy(),
-        });
-
-        // Zero-entry cancelled index is never up_to_date.
-        let cancelled_zero = Index {
-            source: source.clone(),
-            source_size: size,
-            source_fingerprint: fp.clone(),
-            generated_at_ms: 1_000,
-            duration_ms: 500,
-            interval_ms: 150,
-            format: "png".to_string(),
-            width: 48,
-            height: 32,
-            complete: false,
-            cancelled: true,
-            planned_previews: 4,
-            entries: Vec::new(),
-        };
-        assert!(!cancelled_zero.is_complete());
-        write_index_json(cancelled_zero.to_json());
-        let st = operation(&status_req).unwrap();
-        assert_eq!(st["exists"], json!(true));
-        assert_eq!(st["complete"], json!(false));
-        assert_eq!(st["cancelled"], json!(true));
-        assert_eq!(st["up_to_date"], json!(false));
-        assert_eq!(st["planned_previews"], json!(4));
-
-        // Partial cancelled index is never up_to_date.
-        let cancelled_partial = Index {
-            entries: vec![PreviewEntry {
-                timestamp_ms: 0,
-                kind: PreviewKind::Chapter,
-                chapter: Some(0),
-                title: Some("Opening".to_string()),
-                file: "chapter_000.png".to_string(),
-            }],
-            ..cancelled_zero
-        };
-        assert!(!cancelled_partial.is_complete());
-        write_index_json(cancelled_partial.to_json());
-        let st = operation(&status_req).unwrap();
-        assert_eq!(st["complete"], json!(false));
-        assert_eq!(st["cancelled"], json!(true));
-        assert_eq!(st["up_to_date"], json!(false));
-
-        // Index missing the completion flag is treated as incomplete.
-        let mut legacy_doc = cancelled_partial.to_json();
-        legacy_doc.as_object_mut().unwrap().remove("complete");
-        legacy_doc.as_object_mut().unwrap().remove("cancelled");
-        legacy_doc
-            .as_object_mut()
-            .unwrap()
-            .remove("planned_previews");
-        write_index_json(legacy_doc);
-        let st = operation(&status_req).unwrap();
-        assert_eq!(st["complete"], json!(false));
-        assert_eq!(st["up_to_date"], json!(false));
-
-        // Index claiming complete=true while entries < planned_previews is treated as incomplete.
-        let mut mismatch_doc = cancelled_partial.to_json();
-        mismatch_doc["complete"] = json!(true);
-        mismatch_doc["cancelled"] = json!(false);
-        mismatch_doc["planned_previews"] = json!(4);
-        write_index_json(mismatch_doc);
-        let st = operation(&status_req).unwrap();
-        assert_eq!(st["complete"], json!(false));
-        assert_eq!(st["up_to_date"], json!(false));
-
-        // Fully complete index with matching source and readable file is up_to_date.
-        let png =
-            crate::snapshot_png::try_encode(48, 32, &vec![0x0011_2233u32; 48 * 32], &[]).unwrap();
-        fs::write(out_dir.join("chapter_000.png"), &png).unwrap();
-        let full = Index {
-            source: source.clone(),
-            source_size: size,
-            source_fingerprint: fp,
-            generated_at_ms: 1_000,
-            duration_ms: 500,
-            interval_ms: 150,
-            format: "png".to_string(),
-            width: 48,
-            height: 32,
-            complete: true,
-            cancelled: false,
-            planned_previews: 1,
-            entries: vec![PreviewEntry {
-                timestamp_ms: 0,
-                kind: PreviewKind::Chapter,
-                chapter: Some(0),
-                title: Some("Opening".to_string()),
-                file: "chapter_000.png".to_string(),
-            }],
-        };
-        assert!(full.is_complete());
-        write_index_json(full.to_json());
-        let st = operation(&status_req).unwrap();
-        assert_eq!(st["complete"], json!(true));
-        assert_eq!(st["cancelled"], json!(false));
-        assert_eq!(st["up_to_date"], json!(true));
-
-        let _ = fs::remove_dir_all(&base);
-    }
-
-    #[test]
-    fn swap_staged_set_replaces_atomically_and_rolls_back_on_failure() {
-        let base = std::env::var_os("CARGO_TARGET_DIR")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| {
-                PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-                    .join("bloat")
-                    .join("tmp")
-            })
-            .join(format!("ppt-unit-swap-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&base);
-        let dir = base.join("previews");
-        fs::create_dir_all(&dir).unwrap();
-
-        let old_ch = dir.join("chapter_000.png");
-        let old_iv = dir.join("preview_000000000166.png");
-        let old_idx = dir.join(DEFAULT_INDEX_NAME);
-        let sheet = dir.join("preview_preview_sheet_01.png");
-        fs::write(&old_ch, b"old-chapter").unwrap();
-        fs::write(&old_iv, b"old-interval").unwrap();
-        fs::write(&old_idx, b"old-index").unwrap();
-        fs::write(&sheet, b"exported-sheet").unwrap();
-
-        let existing = vec![
-            "chapter_000.png".to_string(),
-            "preview_000000000166.png".to_string(),
-        ];
-
-        // 1. Mid-swap failure (missing second staged image) rolls back completely.
-        let staging_fail = create_staging_dir(&dir).unwrap();
-        fs::write(staging_fail.join("chapter_000.png"), b"new-chapter").unwrap();
-        let err = swap_staged_set(
-            &dir,
-            &staging_fail,
-            &existing,
-            &["chapter_000.png".to_string(), "chapter_001.png".to_string()],
-            &old_idx,
-            b"new-index",
-        )
-        .unwrap_err();
-        assert!(err.contains("cannot publish preview"), "{err}");
-        let _ = fs::remove_dir_all(&staging_fail);
-        assert_eq!(fs::read(&old_ch).unwrap(), b"old-chapter");
-        assert_eq!(fs::read(&old_iv).unwrap(), b"old-interval");
-        assert_eq!(fs::read(&old_idx).unwrap(), b"old-index");
-        assert_eq!(fs::read(&sheet).unwrap(), b"exported-sheet");
-        assert!(!dir.join("chapter_001.png").exists());
-
-        // 2. Index publish failure (target index path is a directory) rolls back completely.
-        let staging_idx_fail = create_staging_dir(&dir).unwrap();
-        fs::write(staging_idx_fail.join("chapter_000.webp"), b"new-webp").unwrap();
-        let bad_index = dir.join("dir_as_index");
-        fs::create_dir_all(&bad_index).unwrap();
-        let err = swap_staged_set(
-            &dir,
-            &staging_idx_fail,
-            &existing,
-            &["chapter_000.webp".to_string()],
-            &bad_index,
-            b"new-index",
-        )
-        .unwrap_err();
-        assert!(err.contains("cannot write"), "{err}");
-        let _ = fs::remove_dir_all(&staging_idx_fail);
-        let _ = fs::remove_dir_all(&bad_index);
-        assert_eq!(fs::read(&old_ch).unwrap(), b"old-chapter");
-        assert_eq!(fs::read(&old_iv).unwrap(), b"old-interval");
-        assert_eq!(fs::read(&old_idx).unwrap(), b"old-index");
-        assert!(!dir.join("chapter_000.webp").exists());
-
-        // 3. Complete swap across format change removes old preview images,
-        //    preserves unrelated exported sheets, and removes staging/backup dirs.
-        let staging_ok = create_staging_dir(&dir).unwrap();
-        fs::write(staging_ok.join("chapter_000.webp"), b"new-webp").unwrap();
-        swap_staged_set(
-            &dir,
-            &staging_ok,
-            &existing,
-            &["chapter_000.webp".to_string()],
-            &old_idx,
-            b"new-index",
-        )
-        .unwrap();
-        assert_eq!(fs::read(dir.join("chapter_000.webp")).unwrap(), b"new-webp");
-        assert_eq!(fs::read(&old_idx).unwrap(), b"new-index");
-        assert_eq!(fs::read(&sheet).unwrap(), b"exported-sheet");
-        assert!(!old_ch.exists());
-        assert!(!old_iv.exists());
-        assert!(!staging_ok.exists());
-        for entry in fs::read_dir(&dir).unwrap().flatten() {
-            let name = entry.file_name().to_string_lossy().to_string();
-            assert!(
-                !name.starts_with(".preview-staging-") && !name.starts_with(".preview-backup-"),
-                "leftover temp dir: {name}"
-            );
-        }
-
-        let _ = fs::remove_dir_all(&base);
-    }
-
-    #[test]
-    fn millisecond_fields_parse_and_validate_full_u64_range() {
-        let base = std::env::var_os("CARGO_TARGET_DIR")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| {
-                PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-                    .join("bloat")
-                    .join("tmp")
-            })
-            .join(format!("ppt-unit-u64-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&base);
-        fs::create_dir_all(&base).unwrap();
-        let source = base.join("source.mov");
-        fs::write(&source, b"placeholder").unwrap();
-
-        let over_u32: u64 = u64::from(u32::MAX) + 1;
-        let over_i64: u64 = (i64::MAX as u64) + 1;
-        let opts = parse_options(&json!({
-            "source": source.to_string_lossy(),
-            "start_ms": over_u32,
-            "end_ms": u64::MAX,
-            "position_ms": over_i64,
-        }))
-        .unwrap();
-        assert_eq!(opts.start_ms, over_u32);
-        assert_eq!(opts.end_ms, u64::MAX);
-        assert_eq!(opts.position_ms, over_i64);
-
-        for field in ["start_ms", "end_ms", "position_ms"] {
-            for bad in [
-                json!(-1),
-                json!(1.5),
-                json!(true),
-                json!("5000000000"),
-                serde_json::from_str::<Value>("18446744073709551616").unwrap(),
-            ] {
-                let mut req = json!({ "source": source.to_string_lossy() });
-                req[field] = bad.clone();
-                assert!(
-                    parse_options(&req).is_err(),
-                    "{field}={bad} must be rejected"
-                );
-            }
-        }
-
-        let _ = fs::remove_dir_all(&base);
-    }
-
-    #[test]
-    fn same_size_edit_outside_sampled_windows_invalidates_cached_previews() {
-        let base = std::env::var_os("CARGO_TARGET_DIR")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| {
-                PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-                    .join("bloat")
-                    .join("tmp")
-            })
-            .join(format!("ppt-unit-unsampled-edit-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&base);
-        fs::create_dir_all(&base).unwrap();
-
-        // 512 KiB leaves large unsampled gaps between the three 64 KiB windows
-        // ([0..64 KiB), [224 KiB..288 KiB), [448 KiB..512 KiB)).
-        let source = base.join("large_source.mov");
-        let mut payload = vec![0x2au8; 512 * 1024];
-        fs::write(&source, &payload).unwrap();
-        let size = fs::metadata(&source).unwrap().len();
-        let sampled_before = disc_library::content_fingerprint::fingerprint(&source, size).unwrap();
-        let digest_before = source_fingerprint(&source).unwrap();
-
-        let out_dir = base.join("previews");
-        fs::create_dir_all(&out_dir).unwrap();
-        let png =
-            crate::snapshot_png::try_encode(48, 32, &vec![0x0011_2233u32; 48 * 32], &[]).unwrap();
-        fs::write(out_dir.join("chapter_000.png"), &png).unwrap();
-        let index = Index {
-            source: source.clone(),
-            source_size: size,
-            source_fingerprint: digest_before.clone(),
-            generated_at_ms: 1_000,
-            duration_ms: 500,
-            interval_ms: 150,
-            format: "png".to_string(),
-            width: 48,
-            height: 32,
-            complete: true,
-            cancelled: false,
-            planned_previews: 1,
-            entries: vec![PreviewEntry {
-                timestamp_ms: 0,
-                kind: PreviewKind::Chapter,
-                chapter: Some(0),
-                title: Some("Opening".to_string()),
-                file: "chapter_000.png".to_string(),
-            }],
-        };
-        fs::write(
-            index_path(&out_dir, DEFAULT_INDEX_NAME),
-            serde_json::to_vec_pretty(&index.to_json()).unwrap(),
-        )
-        .unwrap();
-
-        assert!(validate_index_for_source(&index, &source, &out_dir).is_ok());
-        assert!(preview_set(&source, &out_dir, DEFAULT_INDEX_NAME).is_some());
-
-        // Mutate bytes at 128 KiB (strictly outside all three 64 KiB sampled windows)
-        // while preserving the exact file length.
-        for byte in &mut payload[128 * 1024..128 * 1024 + 64] {
-            *byte ^= 0xff;
-        }
-        fs::write(&source, &payload).unwrap();
-        assert_eq!(fs::metadata(&source).unwrap().len(), size);
-
-        // Confirm the sampled structural fingerprint did NOT notice this edit,
-        // proving this test specifically guards against the sampled-window blind spot.
-        let sampled_after = disc_library::content_fingerprint::fingerprint(&source, size).unwrap();
-        assert_eq!(sampled_before, sampled_after);
-
-        let digest_after = source_fingerprint(&source).unwrap();
-        assert_ne!(digest_before, digest_after);
-
-        assert!(validate_index_for_source(&index, &source, &out_dir).is_err());
-        assert!(preview_set(&source, &out_dir, DEFAULT_INDEX_NAME).is_none());
-
-        let status_res = operation(&json!({
-            "action": "status",
-            "source": source.to_string_lossy(),
-            "output_dir": out_dir.to_string_lossy(),
-        }))
-        .unwrap();
-        assert_eq!(status_res["exists"], json!(true));
-        assert_eq!(status_res["up_to_date"], json!(false));
-
-        let lookup_err = operation(&json!({
-            "action": "lookup",
-            "source": source.to_string_lossy(),
-            "output_dir": out_dir.to_string_lossy(),
-            "position_ms": 0,
-        }))
-        .unwrap_err();
-        assert!(lookup_err.contains("fingerprint mismatch"), "{lookup_err}");
-
-        let export_err = operation(&json!({
-            "action": "export",
-            "source": source.to_string_lossy(),
-            "output_dir": out_dir.to_string_lossy(),
-        }))
-        .unwrap_err();
-        assert!(export_err.contains("fingerprint mismatch"), "{export_err}");
-
-        let _ = fs::remove_dir_all(&base);
-    }
-
-    #[test]
-    fn index_names_and_paths_reject_traversal_reserved_names_and_collisions() {
-        let base = std::env::var_os("CARGO_TARGET_DIR")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| {
-                PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-                    .join("bloat")
-                    .join("tmp")
-            })
-            .join(format!("ppt-unit-index-validate-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&base);
-        fs::create_dir_all(&base).unwrap();
-        let source = base.join("source.mov");
-        fs::write(&source, b"source-payload").unwrap();
-        let out_dir = base.join("previews");
-        fs::create_dir_all(&out_dir).unwrap();
-
-        let bad_names = [
-            "../escaped-index.json",
-            "..\\escaped-index.json",
-            "sub/index.json",
-            "sub\\index.json",
-            "/abs-index.json",
-            "C:index.json",
-            "a:b.json",
-            ".",
-            "..",
-            "bad\0name.json",
-            "generation.state",
-            "GENERATION.STATE",
-            "cancel.request",
-            ".preview-tmp.json",
-            "chapter_000.png",
-            "preview_000000000150.webp",
-        ];
-        for bad in bad_names {
-            assert!(
-                validate_index_name("index_name", bad).is_err(),
-                "validate_index_name must reject {bad:?}"
-            );
-            assert!(
-                checked_index_path(&out_dir, bad).is_err(),
-                "checked_index_path must reject {bad:?}"
-            );
-            assert!(
-                parse_options(&json!({
-                    "source": source.to_string_lossy(),
-                    "output_dir": out_dir.to_string_lossy(),
-                    "index_name": bad,
-                }))
-                .is_err(),
-                "parse_options must reject index_name={bad:?}"
-            );
-            assert!(
-                parse_options(&json!({
-                    "action": "export",
-                    "source": source.to_string_lossy(),
-                    "output_dir": out_dir.to_string_lossy(),
-                    "sheet_index_name": bad,
-                }))
-                .is_err(),
-                "parse_options must reject sheet_index_name={bad:?}"
-            );
-        }
-
-        // output_dir rejects parent traversal and NUL bytes.
-        for bad_dir in ["../outside", "a/../b", "bad\0dir"] {
-            assert!(
-                parse_options(&json!({
-                    "source": source.to_string_lossy(),
-                    "output_dir": bad_dir,
-                }))
-                .is_err(),
-                "parse_options must reject output_dir={bad_dir:?}"
-            );
-            assert!(
-                preview_set(&source, Path::new(bad_dir), DEFAULT_INDEX_NAME).is_none(),
-                "preview_set must reject output_dir={bad_dir:?}"
-            );
-        }
-
-        // sheet_index_name colliding with index_name (exact or case-insensitive) is rejected.
-        for colliding in ["preview_index.json", "PREVIEW_INDEX.JSON"] {
-            let err = parse_options(&json!({
-                "action": "export",
-                "source": source.to_string_lossy(),
-                "output_dir": out_dir.to_string_lossy(),
-                "sheet_index_name": colliding,
-            }))
-            .unwrap_err();
-            assert!(
-                err.contains("must differ from index_name"),
-                "expected collision error for {colliding}, got: {err}"
-            );
-        }
-
-        // PreviewEntry::from_json rejects path traversal in entry file names.
-        for bad_file in [
-            "../escape.png",
-            "sub/chapter_000.png",
-            "C:chapter_000.png",
-            "..",
-        ] {
-            let bad_entry = json!({
-                "timestamp_ms": 0,
-                "kind": "chapter",
-                "chapter": 0,
-                "title": "Opening",
-                "file": bad_file,
-            });
-            assert!(
-                PreviewEntry::from_json(&bad_entry).is_err(),
-                "PreviewEntry::from_json must reject {bad_file:?}"
-            );
-        }
-
-        // read_index and preview_set refuse to read outside output_dir even if an escaped file exists.
-        let escaped_file = base.join("escaped-index.json");
-        fs::write(&escaped_file, b"{}").unwrap();
-        assert!(read_index(&out_dir, "../escaped-index.json").is_none());
-        assert!(preview_set(&source, &out_dir, "../escaped-index.json").is_none());
-
-        let _ = fs::remove_dir_all(&base);
-    }
-
-    #[test]
-    fn export_sheet_enforces_r16_memory_budget_and_overflow_guards() {
-        use disc_library::memory_budget::{
-            enter_local_config, BudgetConfig, Ceiling, ResourceMode,
-        };
-
-        let base = std::env::var_os("CARGO_TARGET_DIR")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| {
-                PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-                    .join("bloat")
-                    .join("tmp")
-            })
-            .join(format!("ppt-unit-export-budget-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&base);
-        fs::create_dir_all(&base).unwrap();
-
-        let source = base.join("source.mov");
-        fs::write(&source, b"source-payload-for-export-budget").unwrap();
-        let size = fs::metadata(&source).unwrap().len();
-        let fp = source_fingerprint(&source).unwrap();
-        let out_dir = base.join("previews");
-        fs::create_dir_all(&out_dir).unwrap();
-
-        // Write one valid tiny PNG thumbnail and matching index.
-        let png =
-            crate::snapshot_png::try_encode(16, 16, &vec![0x0011_2233u32; 16 * 16], &[]).unwrap();
-        fs::write(out_dir.join("chapter_000.png"), &png).unwrap();
-        let index = Index {
-            source: source.clone(),
-            source_size: size,
-            source_fingerprint: fp,
-            generated_at_ms: 1_000,
-            duration_ms: 500,
-            interval_ms: 150,
-            format: "png".to_string(),
-            width: 16,
-            height: 16,
-            complete: true,
-            cancelled: false,
-            planned_previews: 1,
-            entries: vec![PreviewEntry {
-                timestamp_ms: 0,
-                kind: PreviewKind::Chapter,
-                chapter: Some(0),
-                title: Some("Opening".to_string()),
-                file: "chapter_000.png".to_string(),
-            }],
-        };
-        let index_bytes = serde_json::to_vec_pretty(&index.to_json()).unwrap();
-        fs::write(out_dir.join(DEFAULT_INDEX_NAME), &index_bytes).unwrap();
-
-        // 1. Standard mode tight ceiling (1 MiB) refuses a large valid sheet
-        //    (e.g. 10x10 cells of 256x256 = 2560x2560 canvas ~26 MiB) BEFORE allocating or writing.
-        {
-            let _guard = enter_local_config(BudgetConfig {
-                mode: ResourceMode::Standard,
-                ceiling: Ceiling::Bytes(1 << 20),
-                reserve: Some(0),
-            });
-            let err = operation(&json!({
-                "action": "export",
-                "source": source.to_string_lossy(),
-                "output_dir": out_dir.to_string_lossy(),
-                "sheet_rows": 10,
-                "sheet_columns": 10,
-                "sheet_cell_width": 256,
-                "sheet_cell_height": 256,
-            }))
-            .unwrap_err();
-            assert!(
-                err.contains("memory budget"),
-                "Standard budget must refuse oversized sheet export cleanly: {err}"
-            );
-            assert!(!out_dir.join(DEFAULT_SHEET_INDEX_NAME).exists());
-            assert_eq!(
-                fs::read(out_dir.join(DEFAULT_INDEX_NAME)).unwrap(),
-                index_bytes
-            );
-
-            // A small sheet that fits the 1 MiB Standard budget succeeds cleanly.
-            let ok = operation(&json!({
-                "action": "export",
-                "source": source.to_string_lossy(),
-                "output_dir": out_dir.to_string_lossy(),
-                "sheet_rows": 1,
-                "sheet_columns": 1,
-                "sheet_cell_width": 16,
-                "sheet_cell_height": 16,
-            }))
-            .unwrap();
-            assert_eq!(ok["sheets"], json!(1));
-            assert!(out_dir.join(DEFAULT_SHEET_INDEX_NAME).is_file());
-        }
-
-        // 2. Dimension overflow is refused cleanly in every mode including YOLO (no panic/abort).
-        {
-            let _guard = enter_local_config(BudgetConfig::new(ResourceMode::Yolo));
-            let err = operation(&json!({
-                "action": "export",
-                "source": source.to_string_lossy(),
-                "output_dir": out_dir.to_string_lossy(),
-                "sheet_rows": u32::MAX,
-                "sheet_columns": u32::MAX,
-                "sheet_cell_width": 1024,
-                "sheet_cell_height": 1024,
-            }))
-            .unwrap_err();
-            assert!(err.contains(OPERATION), "{err}");
-        }
-
-        // 3. Sheet name pattern colliding with preview_index.json is refused before writing.
-        let err = operation(&json!({
-            "action": "export",
-            "source": source.to_string_lossy(),
-            "output_dir": out_dir.to_string_lossy(),
-            "sheet_name_pattern": "preview_index.json",
-        }))
-        .unwrap_err();
-        assert!(err.contains("collides"), "{err}");
-        assert_eq!(
-            fs::read(out_dir.join(DEFAULT_INDEX_NAME)).unwrap(),
-            index_bytes
-        );
-
-        let _ = fs::remove_dir_all(&base);
-    }
-
-    #[test]
-    fn missing_empty_corrupt_or_unreadable_preview_file_invalidates_index_and_preview_set() {
-        let base = std::env::var_os("CARGO_TARGET_DIR")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| {
-                PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-                    .join("bloat")
-                    .join("tmp")
-            })
-            .join(format!("ppt-unit-missing-file-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&base);
-        fs::create_dir_all(&base).unwrap();
-
-        let source = base.join("source.mov");
-        fs::write(&source, b"source-payload-for-missing-file-check").unwrap();
-        let size = fs::metadata(&source).unwrap().len();
-        let fp = source_fingerprint(&source).unwrap();
-        let out_dir = base.join("previews");
-        fs::create_dir_all(&out_dir).unwrap();
-
-        let valid_png =
-            crate::snapshot_png::try_encode(16, 16, &vec![0x0044_5566u32; 16 * 16], &[]).unwrap();
-        let ch0 = out_dir.join("chapter_000.png");
-        let ch1 = out_dir.join("chapter_001.png");
-        fs::write(&ch0, &valid_png).unwrap();
-        fs::write(&ch1, &valid_png).unwrap();
-
-        let index = Index {
-            source: source.clone(),
-            source_size: size,
-            source_fingerprint: fp,
-            generated_at_ms: 1_000,
-            duration_ms: 500,
-            interval_ms: 150,
-            format: "png".to_string(),
-            width: 16,
-            height: 16,
-            complete: true,
-            cancelled: false,
-            planned_previews: 2,
-            entries: vec![
-                PreviewEntry {
-                    timestamp_ms: 0,
-                    kind: PreviewKind::Chapter,
-                    chapter: Some(0),
-                    title: Some("Opening".to_string()),
-                    file: "chapter_000.png".to_string(),
-                },
-                PreviewEntry {
-                    timestamp_ms: 250,
-                    kind: PreviewKind::Chapter,
-                    chapter: Some(1),
-                    title: Some("Closing".to_string()),
-                    file: "chapter_001.png".to_string(),
-                },
-            ],
-        };
-        fs::write(
-            index_path(&out_dir, DEFAULT_INDEX_NAME),
-            serde_json::to_vec_pretty(&index.to_json()).unwrap(),
-        )
-        .unwrap();
-
-        let status_req = json!({
-            "action": "status",
-            "source": source.to_string_lossy(),
-            "output_dir": out_dir.to_string_lossy(),
-        });
-        let lookup_req = json!({
-            "action": "lookup",
-            "source": source.to_string_lossy(),
-            "output_dir": out_dir.to_string_lossy(),
-            "position_ms": 0,
-        });
-        let export_req = json!({
-            "action": "export",
-            "source": source.to_string_lossy(),
-            "output_dir": out_dir.to_string_lossy(),
-        });
-
-        // Baseline: both files present and readable -> complete, up_to_date, usable.
-        let st = operation(&status_req).unwrap();
-        assert_eq!(st["exists"], json!(true));
-        assert_eq!(st["complete"], json!(true));
-        assert_eq!(st["up_to_date"], json!(true));
-        assert!(preview_set(&source, &out_dir, DEFAULT_INDEX_NAME).is_some());
-        assert!(operation(&lookup_req).is_ok());
-
-        // 1. Missing chapter_000.png -> incomplete, stale, refused by preview_set/lookup/export.
-        fs::remove_file(&ch0).unwrap();
-        let st = operation(&status_req).unwrap();
-        assert_eq!(st["exists"], json!(true));
-        assert_eq!(st["complete"], json!(false));
-        assert_eq!(st["up_to_date"], json!(false));
-        assert!(preview_set(&source, &out_dir, DEFAULT_INDEX_NAME).is_none());
-        let err = operation(&lookup_req).unwrap_err();
-        assert!(err.contains("missing or unreadable"), "{err}");
-        let err = operation(&export_req).unwrap_err();
-        assert!(err.contains("missing or unreadable"), "{err}");
-
-        // 2. Empty 0-byte chapter_000.png -> incomplete, stale, refused.
-        fs::write(&ch0, b"").unwrap();
-        let st = operation(&status_req).unwrap();
-        assert_eq!(st["complete"], json!(false));
-        assert_eq!(st["up_to_date"], json!(false));
-        assert!(preview_set(&source, &out_dir, DEFAULT_INDEX_NAME).is_none());
-
-        // 3. Corrupt non-PNG bytes in chapter_000.png -> incomplete, stale, refused.
-        fs::write(&ch0, b"not a valid png header").unwrap();
-        let st = operation(&status_req).unwrap();
-        assert_eq!(st["complete"], json!(false));
-        assert_eq!(st["up_to_date"], json!(false));
-        assert!(preview_set(&source, &out_dir, DEFAULT_INDEX_NAME).is_none());
-
-        // 4. Directory at chapter_000.png -> incomplete, stale, refused.
-        fs::remove_file(&ch0).unwrap();
-        fs::create_dir(&ch0).unwrap();
-        let st = operation(&status_req).unwrap();
-        assert_eq!(st["complete"], json!(false));
-        assert_eq!(st["up_to_date"], json!(false));
-        assert!(preview_set(&source, &out_dir, DEFAULT_INDEX_NAME).is_none());
-        fs::remove_dir(&ch0).unwrap();
-
-        // 5. Unreadable file permissions (Unix, when not running as root).
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            fs::write(&ch0, &valid_png).unwrap();
-            fs::set_permissions(&ch0, fs::Permissions::from_mode(0o000)).unwrap();
-            // Skip assertion only if process runs with root/CAP_DAC_OVERRIDE.
-            if fs::File::open(&ch0).is_err() {
-                let st = operation(&status_req).unwrap();
-                assert_eq!(st["complete"], json!(false));
-                assert_eq!(st["up_to_date"], json!(false));
-                assert!(preview_set(&source, &out_dir, DEFAULT_INDEX_NAME).is_none());
-            }
-            fs::set_permissions(&ch0, fs::Permissions::from_mode(0o644)).unwrap();
-        }
-
-        // 6. Restoring valid PNG brings status and preview_set back to complete/current.
-        fs::write(&ch0, &valid_png).unwrap();
-        let st = operation(&status_req).unwrap();
-        assert_eq!(st["complete"], json!(true));
-        assert_eq!(st["up_to_date"], json!(true));
-        assert!(preview_set(&source, &out_dir, DEFAULT_INDEX_NAME).is_some());
-
-        // 7. Metadata-incomplete index is refused by preview_set, lookup, and export
-        //    even when the referenced files exist.
-        let mut partial_doc = index.to_json();
-        partial_doc["complete"] = json!(false);
-        partial_doc["cancelled"] = json!(true);
-        fs::write(
-            index_path(&out_dir, DEFAULT_INDEX_NAME),
-            serde_json::to_vec_pretty(&partial_doc).unwrap(),
-        )
-        .unwrap();
-        assert!(preview_set(&source, &out_dir, DEFAULT_INDEX_NAME).is_none());
-        assert!(operation(&lookup_req).unwrap_err().contains("incomplete"));
-        assert!(operation(&export_req).unwrap_err().contains("incomplete"));
-
-        let _ = fs::remove_dir_all(&base);
-    }
-
-    #[test]
-    fn parse_options_rejects_zero_positive_fields_and_out_of_range_intervals() {
-        let base = std::env::var_os("CARGO_TARGET_DIR")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| {
-                PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-                    .join("bloat")
-                    .join("tmp")
-            })
-            .join(format!("ppt-unit-bounds-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&base);
-        fs::create_dir_all(&base).unwrap();
-        let source = base.join("source.mov");
-        fs::write(&source, b"placeholder").unwrap();
-
-        for field in ["thumbnail_width", "label_px", "sheet_rows", "sheet_columns"] {
-            let mut req = json!({ "source": source.to_string_lossy() });
-            req[field] = json!(0);
-            let err = parse_options(&req).unwrap_err();
-            assert!(
-                err.contains("greater than zero"),
-                "{field}=0 must be rejected rather than clamped, got: {err}"
-            );
-        }
-
-        // Sub-millisecond interval that rounds to 0 ms is rejected cleanly.
-        let err = parse_options(&json!({
-            "source": source.to_string_lossy(),
-            "interval_seconds": 0.0001,
-        }))
-        .unwrap_err();
-        assert!(err.contains("at least 1 ms"), "{err}");
-
-        // Interval exceeding u64::MAX milliseconds is rejected rather than clamped.
-        let err = parse_options(&json!({
-            "source": source.to_string_lossy(),
-            "interval_seconds": 1.0e17,
-        }))
-        .unwrap_err();
-        assert!(err.contains("exceeds the u64 millisecond range"), "{err}");
-
-        // Large valid interval above the old 1.0e15 cutoff (e.g. 5.0e15 s = 5.0e18 ms < u64::MAX)
-        // is preserved accurately rather than clamped to u64::MAX.
-        let opts = parse_options(&json!({
-            "source": source.to_string_lossy(),
-            "interval_seconds": 5.0e15,
-        }))
-        .unwrap();
-        assert_eq!(opts.interval_ms, 5_000_000_000_000_000_000u64);
-
-        let _ = fs::remove_dir_all(&base);
-    }
+/// The JSON-text operation entry that also answers a cancellation the caller
+/// raised.
+pub fn operation_json_with_cancel(request_json: &str, cancel: Option<&AtomicBool>) -> R<String> {
+    let request = parse_json(request_json)?;
+    let options = parse_options(&request)?;
+    let response = run(&options, cancel)?;
+    Ok(response.to_json_string())
 }

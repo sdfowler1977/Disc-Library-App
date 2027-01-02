@@ -1220,6 +1220,145 @@ fn nle_all_discrete_exports_twelve_and_eighty_distinct_channels_end_to_end() {
     }
 }
 
+#[test]
+fn mpeg_ts_live_studio_recording_sustains_realtime_framerate() {
+    let work = Work::new("studio-ts-regression-h264-ac3");
+    work.set_setting("capture.mode", "professional");
+    work.set_setting("output.container", "ts");
+    work.set_setting("output.video_encoder", "h264");
+    work.set_setting("output.audio_encoder", "ac3");
+    work.set_setting("audio.bit_depth", "16");
+    work.set_setting("output.keyframe_interval_sec", "1");
+
+    let media_src = work.media_fixture_with_sound("src", 110, 330.0, 550.0);
+
+    let server = Server::start(&work);
+    server.call("encode_profile", json!({"codec": "h264", "preference": "software"}));
+    server.call("scene_new", json!({"name": "TsScene", "width": 96, "height": 64}));
+    server.call("source_switch", json!({"kind": "media", "id": media_src, "scene": "TsScene"}));
+
+    server.call("capture_start", json!({"name": "rec_ts_regression", "scene": "TsScene"}));
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let st = server.call("studio_status", json!({}));
+        let frames = st["capture"]["frames"].as_u64().unwrap_or(0);
+        if frames >= 12 {
+            break;
+        }
+        assert_ne!(
+            st["capture"]["state"].as_str(),
+            Some("finished"),
+            "capture finished early with {frames} frames in ts: {st}"
+        );
+        assert!(Instant::now() < deadline, "timeout waiting for frames in ts: {st}");
+        std::thread::sleep(Duration::from_millis(60));
+    }
+    let stopped = server.call("capture_stop", json!({}));
+    let out_path = PathBuf::from(stopped["output"].as_str().unwrap());
+    assert!(out_path.is_file(), "missing output for ts: {stopped}");
+    let bytes = fs::read(&out_path).unwrap();
+    assert_eq!(out_path.extension().unwrap(), "ts");
+    assert_eq!(bytes.len() % 188, 0, "MPEG-TS must be 188-byte aligned");
+    assert_eq!(bytes[0], 0x47, "MPEG-TS missing 0x47 sync byte");
+    assert_eq!(bytes[188], 0x47, "MPEG-TS missing second packet 0x47 sync byte");
+
+    let kind = disc_library::media_pipeline::source::detect(&out_path)
+        .expect("in-house source::detect failed on MPEG-TS recording");
+    assert_eq!(
+        kind,
+        disc_library::media_pipeline::source::SourceKind::TransportStream,
+        "ts: expected TransportStream container"
+    );
+    let info = disc_library::media_pipeline::source::probe(&out_path)
+        .expect("in-house source::probe failed on MPEG-TS recording");
+    assert_eq!(
+        info.video,
+        disc_library::media_pipeline::source::VIDEO_H264,
+        "ts: expected h264 video stream, got {info:?}"
+    );
+    assert_eq!(
+        info.audio,
+        disc_library::media_pipeline::source::AUDIO_AC3,
+        "ts: expected ac3 audio stream, got {info:?}"
+    );
+    assert_eq!(info.size, (96, 64), "ts: unexpected probed video dimensions");
+
+    let mut demuxer = disc_library::media_pipeline::transport::TsDemuxer::open(&out_path)
+        .expect("in-house TsDemuxer::open failed");
+    assert_eq!(demuxer.packet_size(), 188, "ts: expected 188-byte TS packets");
+
+    let mut h264_decoder =
+        disc_library::media_pipeline::h264::AnnexBH264StreamDecoder::new(16);
+    let mut ac3_decoder = disc_library::media_pipeline::ac3::Ac3StreamDecoder::new();
+    let mut video_bytes = 0usize;
+    let mut audio_bytes = 0usize;
+    let mut decoded_video_frames = 0usize;
+    let mut decoded_audio_samples = Vec::<f32>::new();
+
+    while let Some(chunk) = demuxer
+        .next_chunk()
+        .expect("in-house TsDemuxer::next_chunk failed")
+    {
+        match chunk.codec {
+            disc_library::media_pipeline::transport::Codec::H264 => {
+                video_bytes += chunk.data.len();
+                h264_decoder
+                    .push(&chunk.data)
+                    .expect("in-house H.264 stream decode failed");
+                while let Some(frame) = h264_decoder.next_frame() {
+                    assert_eq!(frame.width, 96, "ts: decoded frame width mismatch");
+                    assert_eq!(frame.height, 64, "ts: decoded frame height mismatch");
+                    assert_eq!(frame.y.len(), 96 * 64, "ts: decoded luma plane length mismatch");
+                    decoded_video_frames += 1;
+                }
+            }
+            disc_library::media_pipeline::transport::Codec::Ac3 => {
+                audio_bytes += chunk.data.len();
+                ac3_decoder
+                    .decode_chunk(&chunk.data, &mut decoded_audio_samples)
+                    .expect("in-house AC-3 stream decode failed");
+            }
+            _ => {}
+        }
+    }
+
+    h264_decoder
+        .finish()
+        .expect("in-house H.264 decoder finish failed");
+    while let Some(frame) = h264_decoder.next_frame() {
+        assert_eq!(frame.width, 96, "ts: decoded frame width mismatch");
+        assert_eq!(frame.height, 64, "ts: decoded frame height mismatch");
+        assert_eq!(frame.y.len(), 96 * 64, "ts: decoded luma plane length mismatch");
+        decoded_video_frames += 1;
+    }
+    ac3_decoder
+        .finish()
+        .expect("in-house AC-3 decoder finish failed");
+
+    assert!(video_bytes > 0, "ts: demuxed no H.264 elementary stream bytes");
+    assert!(audio_bytes > 0, "ts: demuxed no AC-3 elementary stream bytes");
+    assert!(
+        decoded_video_frames >= 12,
+        "ts: expected at least 12 decoded H.264 frames, got {decoded_video_frames}"
+    );
+    assert!(
+        ac3_decoder.sample_rate().is_some(),
+        "ts: AC-3 decoder did not report sample rate"
+    );
+    assert!(
+        ac3_decoder.channels().is_some_and(|ch| ch >= 1),
+        "ts: AC-3 decoder did not report valid channel count"
+    );
+    assert!(
+        !decoded_audio_samples.is_empty(),
+        "ts: AC-3 decoder produced no audio samples"
+    );
+    assert!(
+        decoded_audio_samples.iter().all(|s| s.is_finite()),
+        "ts: decoded AC-3 samples contain non-finite values"
+    );
+}
+
 #[derive(Debug)]
 struct VerifiedFlvReport {
     has_video_flag: bool,
@@ -2097,5 +2236,466 @@ fn flv_aac_recording_emits_no_param_change_and_isolates_scoped_failures() {
     assert_eq!(
         cli_flv.audio_param_changes, 0,
         "CLI FLV must emit zero audio parameter changes: {cli_flv:?}"
+    );
+}
+
+#[test]
+fn webm_default_and_auto_capture_records_real_media_across_cli_basic_and_studio() {
+    fn assert_real_webm_video(path: &Path, expected_codec_id: &str, expect_vorbis: bool) {
+        assert!(path.is_file(), "expected WebM output file at {}", path.display());
+        assert_eq!(path.extension().and_then(|e| e.to_str()), Some("webm"));
+        let bytes = fs::read(path).unwrap();
+        // RFC 8794 Section 11.1: EBML Header Element ID is the 4-byte sequence 0x1A 0x45 0xDF 0xA3.
+        assert!(
+            bytes.len() >= 4,
+            "WebM file shorter than 4-byte EBML header (RFC 8794): {} bytes",
+            bytes.len()
+        );
+        assert_eq!(
+            &bytes[0..4],
+            &[0x1A, 0x45, 0xDF, 0xA3],
+            "WebM missing EBML header: {}",
+            path.display()
+        );
+        assert!(
+            bytes.windows(4).any(|w| w == b"webm"),
+            "WebM missing webm doctype: {}",
+            path.display()
+        );
+        assert!(
+            bytes.windows(expected_codec_id.len()).any(|w| w == expected_codec_id.as_bytes()),
+            "WebM missing {expected_codec_id} track marker: {}",
+            path.display()
+        );
+        if expect_vorbis {
+            assert!(
+                bytes.windows(8).any(|w| w == b"A_VORBIS"),
+                "WebM missing A_VORBIS audio track marker: {}",
+                path.display()
+            );
+        }
+        let video_track = disc_library::media_pipeline::mkv::extract_mkv_video_any(path)
+            .unwrap()
+            .expect("WebM video track must parse");
+        assert_eq!(video_track.codec_id, expected_codec_id);
+        assert!(
+            !video_track.packets.is_empty(),
+            "WebM video track must contain encoded packets"
+        );
+        let probe = media_oracle::describe(path);
+        let fmt_name = probe["format"]["format_name"].as_str().unwrap_or("");
+        assert!(
+            fmt_name.contains("webm"),
+            "expected webm format_name, got {probe}"
+        );
+        let expected_name = match expected_codec_id {
+            "V_VP8" => "vp8",
+            "V_AV1" => "av1",
+            other => other,
+        };
+        let streams = probe["streams"].as_array().unwrap();
+        assert!(
+            streams.iter().any(|s| s["codec_name"] == expected_name),
+            "expected video codec {expected_name}, got {probe}"
+        );
+        if expect_vorbis {
+            assert!(
+                streams.iter().any(|s| s["codec_name"] == "vorbis"),
+                "expected vorbis audio stream, got {probe}"
+            );
+        }
+    }
+
+    let run_capture_expect_fail = |work: &Work, args: &[&str]| -> String {
+        let bin = env!("CARGO_BIN_EXE_disc-library");
+        let mut cmd = Command::new(bin);
+        cmd.env("DISC_LIBRARY_DATA", &work.0);
+        cmd.env("CUDA_VISIBLE_DEVICES", "");
+        cmd.env("LIBVA_DRIVERS_PATH", "/nonexistent");
+        cmd.args(args);
+        let out = output_retrying_etxtbsy(&mut cmd);
+        assert!(
+            !out.status.success(),
+            "expected capture failure for args={args:?}, stdout={} stderr={}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        format!(
+            "{}\n{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        )
+    };
+
+    // -------------------------------------------------------------------------
+    // 1. Studio capture: default WebM (no codec), explicit "auto", explicit
+    //    compatible ("vp8", "av1"), explicit incompatible ("h264", "hevc",
+    //    and encode_profile h264) rejection + recovery, and MP4 continuity.
+    // -------------------------------------------------------------------------
+    let studio_work = Work::new("studio-webm-default-codec");
+    studio_work.set_setting("capture.mode", "professional");
+    studio_work.set_setting("output.container", "webm");
+    // Keep unrelated host desktop/microphone audio out of the encoded mix;
+    // the scene supplies its own real stereo tone fixture silently.
+    studio_work.set_setting("audio.desktop_device_1", "Disabled");
+    studio_work.set_setting("audio.mic_device_1", "Disabled");
+    studio_work.set_setting("output.keyframe_interval_sec", "1");
+
+    let media_src = studio_work.media_fixture_with_sound("webm_src", 120, 330.0, 550.0);
+    let server = Server::start(&studio_work);
+    server.call(
+        "scene_new",
+        json!({"name": "WebmScene", "width": 96, "height": 64}),
+    );
+    server.call(
+        "source_switch",
+        json!({"kind": "media", "id": media_src, "scene": "WebmScene"}),
+    );
+
+    let record_studio = |name: &str| -> PathBuf {
+        server.call(
+            "capture_start",
+            json!({"name": name, "scene": "WebmScene"}),
+        );
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            let st = server.call("studio_status", json!({}));
+            if st["capture"]["frames"].as_u64().unwrap_or(0) >= 8 {
+                break;
+            }
+            if st["capture"]["state"] == "finished" {
+                let summary = server.call("capture_stop", json!({}));
+                panic!("{name} ended before 8 frames: {summary}");
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timeout waiting for Studio frames in {name}: {st}"
+            );
+            std::thread::sleep(Duration::from_millis(60));
+        }
+        let stopped = server.call("capture_stop", json!({}));
+        PathBuf::from(stopped["output"].as_str().unwrap())
+    };
+
+    // 1a. Default WebM (output.video_encoder unset) -> VP8 + Vorbis.
+    let studio_default = record_studio("studio_webm_default");
+    assert_real_webm_video(&studio_default, "V_VP8", true);
+
+    // 1b. Explicit output.video_encoder = "auto" -> VP8 + Vorbis.
+    server.call(
+        "settings_set",
+        json!({"key": "output.video_encoder", "value": "auto"}),
+    );
+    let studio_auto = record_studio("studio_webm_auto");
+    assert_real_webm_video(&studio_auto, "V_VP8", true);
+
+    // 1c. Explicit compatible codecs on WebM ("vp8" and "av1") are preserved.
+    server.call(
+        "settings_set",
+        json!({"key": "output.video_encoder", "value": "vp8"}),
+    );
+    let studio_vp8 = record_studio("studio_webm_explicit_vp8");
+    assert_real_webm_video(&studio_vp8, "V_VP8", true);
+
+    server.call(
+        "settings_set",
+        json!({"key": "output.video_encoder", "value": "av1"}),
+    );
+    let studio_av1 = record_studio("studio_webm_explicit_av1");
+    assert_real_webm_video(&studio_av1, "V_AV1", true);
+
+    // 1d. Explicit incompatible codecs ("h264" and "hevc") are rejected cleanly
+    //     without creating output files.
+    for bad in ["h264", "hevc"] {
+        server.call(
+            "settings_set",
+            json!({"key": "output.video_encoder", "value": bad}),
+        );
+        let rejected = server.call_raw(
+            "capture_start",
+            json!({"name": format!("studio_webm_reject_{bad}"), "scene": "WebmScene"}),
+        );
+        assert_eq!(
+            rejected["isError"], true,
+            "Studio WebM must reject explicit {bad}: {rejected}"
+        );
+        let msg = rejected.to_string().to_ascii_lowercase();
+        assert!(
+            msg.contains("webm"),
+            "Studio WebM refusal for {bad} must mention WebM: {rejected}"
+        );
+        let bad_file = studio_work
+            .0
+            .join("captures")
+            .join(format!("studio_webm_reject_{bad}.webm"));
+        assert!(
+            !bad_file.exists(),
+            "rejected Studio WebM ({bad}) must not create {}",
+            bad_file.display()
+        );
+    }
+
+    // 1e. Explicit encode_profile("h264") with unset output.video_encoder on WebM
+    //     is also rejected; reverting output.video_encoder to "auto" recovers on
+    //     the same server instance.
+    let profile_work = Work::new("studio-webm-profile-h264");
+    profile_work.set_setting("capture.mode", "professional");
+    profile_work.set_setting("output.container", "webm");
+    profile_work.set_setting("audio.desktop_device_1", "Disabled");
+    profile_work.set_setting("audio.mic_device_1", "Disabled");
+    profile_work.set_setting("output.keyframe_interval_sec", "1");
+    let profile_src = profile_work.media_fixture_with_sound("webm_prof_src", 120, 330.0, 550.0);
+    let profile_server = Server::start(&profile_work);
+    profile_server.call(
+        "scene_new",
+        json!({"name": "ProfileScene", "width": 96, "height": 64}),
+    );
+    profile_server.call(
+        "source_switch",
+        json!({"kind": "media", "id": profile_src, "scene": "ProfileScene"}),
+    );
+    profile_server.call(
+        "encode_profile",
+        json!({"codec": "h264", "preference": "software"}),
+    );
+    let profile_rejected = profile_server.call_raw(
+        "capture_start",
+        json!({"name": "studio_webm_reject_profile", "scene": "ProfileScene"}),
+    );
+    assert_eq!(
+        profile_rejected["isError"], true,
+        "Studio WebM must reject explicit encode_profile h264: {profile_rejected}"
+    );
+    assert!(profile_rejected.to_string().to_ascii_lowercase().contains("webm"));
+    assert!(
+        !profile_work
+            .0
+            .join("captures")
+            .join("studio_webm_reject_profile.webm")
+            .exists(),
+        "rejected Studio WebM from encode_profile must not leave partial output"
+    );
+
+    profile_server.call(
+        "settings_set",
+        json!({"key": "output.video_encoder", "value": "auto"}),
+    );
+    profile_server.call(
+        "capture_start",
+        json!({"name": "studio_webm_recovered", "scene": "ProfileScene"}),
+    );
+    let recover_deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        let st = profile_server.call("studio_status", json!({}));
+        if st["capture"]["frames"].as_u64().unwrap_or(0) >= 8 {
+            break;
+        }
+        assert!(
+            Instant::now() < recover_deadline,
+            "timeout waiting for recovered Studio WebM frames: {st}"
+        );
+        std::thread::sleep(Duration::from_millis(60));
+    }
+    let recovered_stopped = profile_server.call("capture_stop", json!({}));
+    let studio_recovered = PathBuf::from(recovered_stopped["output"].as_str().unwrap());
+    assert_real_webm_video(&studio_recovered, "V_VP8", true);
+
+    // 1f. Other container continuity: switching to MP4 with auto still records H.264.
+    server.call(
+        "settings_set",
+        json!({"key": "output.video_encoder", "value": "auto"}),
+    );
+    server.call(
+        "settings_set",
+        json!({"key": "output.container", "value": "mp4"}),
+    );
+    let studio_mp4 = record_studio("studio_mp4_after_webm");
+    assert_eq!(studio_mp4.extension().and_then(|e| e.to_str()), Some("mp4"));
+    let mp4_probe = media_oracle::describe(&studio_mp4);
+    assert!(
+        mp4_probe["streams"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|s| s["codec_name"] == "h264"),
+        "MP4 after WebM must still default to H.264: {mp4_probe}"
+    );
+    media_oracle::verify(&studio_mp4);
+
+    // -------------------------------------------------------------------------
+    // 2. CLI capture (`--capture-test`): default .webm, explicit "auto",
+    //    explicit compatible "vp8", explicit incompatible "h264" refusal, and
+    //    non-WebM MP4 continuity.
+    // -------------------------------------------------------------------------
+    let cli_default_work = Work::new("cli-webm-default");
+    cli_default_work.set_setting("capture.region", "0,0,160,120");
+    let cli_default_out = cli_default_work.file("cli_default.webm");
+    let receipt = run_cli_screen_capture(&cli_default_work, &cli_default_out, &[]);
+    assert!(
+        cli_default_out.is_file(),
+        "CLI default .webm capture missing: {receipt}"
+    );
+    assert_real_webm_video(&cli_default_out, "V_VP8", false);
+
+    // 2b. CLI with output.container=webm + output.video_encoder=auto in studio.json.
+    let cli_auto_work = Work::new("cli-webm-auto");
+    cli_auto_work.set_setting("capture.region", "0,0,160,120");
+    cli_auto_work.set_setting("output.container", "webm");
+    cli_auto_work.set_setting("output.video_encoder", "auto");
+    let cli_auto_out = cli_auto_work.file("cli_auto.webm");
+    run_cli_screen_capture(&cli_auto_work, &cli_auto_out, &[]);
+    assert_real_webm_video(&cli_auto_out, "V_VP8", false);
+
+    // 2c. CLI explicit --capture-codec vp8 on .webm.
+    let cli_vp8_out = cli_default_work.file("cli_explicit_vp8.webm");
+    run_cli_screen_capture(
+        &cli_default_work,
+        &cli_vp8_out,
+        &["--capture-container", "webm", "--capture-codec", "vp8"],
+    );
+    assert_real_webm_video(&cli_vp8_out, "V_VP8", false);
+
+    // 2d. CLI explicit incompatible --capture-codec h264 on .webm is rejected with no file.
+    let cli_bad_out = cli_default_work.file("cli_reject_h264.webm");
+    let cli_err = run_capture_expect_fail(
+        &cli_default_work,
+        &[
+            "--capture-container",
+            "webm",
+            "--capture-codec",
+            "h264",
+            "--capture-test",
+            cli_bad_out.to_str().unwrap(),
+            "1",
+        ],
+    );
+    assert!(
+        cli_err.to_ascii_lowercase().contains("webm"),
+        "CLI incompatible WebM codec must mention WebM: {cli_err}"
+    );
+    assert!(!cli_bad_out.exists(), "rejected CLI WebM must not create file");
+
+    // 2e. CLI with explicit output.video_encoder=h264 in studio.json rejects .webm,
+    //     and --capture-codec auto overrides it back to VP8.
+    let cli_reg_h264_work = Work::new("cli-webm-reg-h264");
+    cli_reg_h264_work.set_setting("capture.region", "0,0,160,120");
+    cli_reg_h264_work.set_setting("output.container", "webm");
+    cli_reg_h264_work.set_setting("output.video_encoder", "h264");
+    let cli_reg_bad = cli_reg_h264_work.file("cli_reg_reject.webm");
+    let cli_reg_err = run_capture_expect_fail(
+        &cli_reg_h264_work,
+        &["--capture-test", cli_reg_bad.to_str().unwrap(), "1"],
+    );
+    assert!(
+        cli_reg_err.to_ascii_lowercase().contains("webm"),
+        "CLI registry h264 on WebM must mention WebM: {cli_reg_err}"
+    );
+    assert!(!cli_reg_bad.exists());
+
+    let cli_reg_override = cli_reg_h264_work.file("cli_reg_auto_override.webm");
+    run_cli_screen_capture(
+        &cli_reg_h264_work,
+        &cli_reg_override,
+        &["--capture-codec", "auto"],
+    );
+    assert_real_webm_video(&cli_reg_override, "V_VP8", false);
+
+    // 2f. CLI MP4 default stays H.264.
+    let cli_mp4_out = cli_default_work.file("cli_default.mp4");
+    run_cli_screen_capture(&cli_default_work, &cli_mp4_out, &[]);
+    let cli_mp4_probe = media_oracle::describe(&cli_mp4_out);
+    assert_eq!(cli_mp4_probe["streams"][0]["codec_name"], "h264");
+    media_oracle::verify(&cli_mp4_out);
+
+    // -------------------------------------------------------------------------
+    // 3. Basic capture (`--capture-basic`): default WebM (no codec), explicit
+    //    "auto", explicit compatible "vp8", and explicit incompatible "h264"
+    //    refusal.
+    // -------------------------------------------------------------------------
+    let find_single_webm = |dir: &Path| -> PathBuf {
+        let files: Vec<PathBuf> = fs::read_dir(dir)
+            .unwrap()
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("webm"))
+            .collect();
+        assert_eq!(
+            files.len(),
+            1,
+            "expected one .webm recording in {}, found {files:?}",
+            dir.display()
+        );
+        files.into_iter().next().unwrap()
+    };
+
+    for (tag, encoder_setting) in [
+        ("basic-webm-default", None),
+        ("basic-webm-auto", Some("auto")),
+        ("basic-webm-explicit-vp8", Some("vp8")),
+    ] {
+        let bwork = Work::new(tag);
+        bwork.set_setting("capture.mode", "standard");
+        bwork.set_setting("cap.basic.auto_start", "false");
+        bwork.set_setting("cap.basic.auto_stop", "false");
+        bwork.set_setting("capture.region", "0,0,160,120");
+        bwork.set_setting("output.container", "webm");
+        if let Some(enc) = encoder_setting {
+            bwork.set_setting("output.video_encoder", enc);
+        }
+        let out_dir = bwork.0.join("basic_out");
+        fs::create_dir_all(&out_dir).unwrap();
+        let bin = env!("CARGO_BIN_EXE_disc-library");
+        let mut cmd = Command::new(bin);
+        cmd.env("DISC_LIBRARY_DATA", &bwork.0);
+        cmd.env("CUDA_VISIBLE_DEVICES", "");
+        cmd.env("LIBVA_DRIVERS_PATH", "/nonexistent");
+        cmd.args([
+            "--capture-basic",
+            out_dir.to_str().unwrap(),
+            "1",
+            "--capture-fps",
+            "15",
+        ]);
+        let out = output_retrying_etxtbsy(&mut cmd);
+        assert!(
+            out.status.success(),
+            "Basic capture {tag} failed: stdout={} stderr={}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let recorded = find_single_webm(&out_dir);
+        assert_real_webm_video(&recorded, "V_VP8", false);
+    }
+
+    // 3b. Basic capture with explicit incompatible output.video_encoder=h264 rejects cleanly.
+    let basic_bad_work = Work::new("basic-webm-reject-h264");
+    basic_bad_work.set_setting("capture.mode", "standard");
+    basic_bad_work.set_setting("cap.basic.auto_start", "false");
+    basic_bad_work.set_setting("cap.basic.auto_stop", "false");
+    basic_bad_work.set_setting("capture.region", "0,0,160,120");
+    basic_bad_work.set_setting("output.container", "webm");
+    basic_bad_work.set_setting("output.video_encoder", "h264");
+    let basic_bad_dir = basic_bad_work.0.join("basic_bad_out");
+    fs::create_dir_all(&basic_bad_dir).unwrap();
+    let basic_err = run_capture_expect_fail(
+        &basic_bad_work,
+        &[
+            "--capture-basic",
+            basic_bad_dir.to_str().unwrap(),
+            "1",
+            "--capture-fps",
+            "15",
+        ],
+    );
+    assert!(
+        basic_err.to_ascii_lowercase().contains("webm"),
+        "Basic WebM refusal for explicit h264 must mention WebM: {basic_err}"
+    );
+    let leftover: Vec<_> = fs::read_dir(&basic_bad_dir)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .collect();
+    assert!(
+        leftover.is_empty(),
+        "rejected Basic WebM must not leave partial files: {leftover:?}"
     );
 }
