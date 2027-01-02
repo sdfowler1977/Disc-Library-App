@@ -2909,80 +2909,371 @@ fn survey(
 // FLV
 // ---------------------------------------------------------------------------
 
-/// Reads one FLV file's tag stream for its codecs and duration.
+/// Reads one FLV file's tag stream for its codecs, dimensions, per-track
+/// metadata, and duration, supporting both legacy FLV v10.1 and Enhanced RTMP
+/// v2 (`SoundFormat == 9` and `IsExHeader`) tags.
 fn read_flv(bytes: &[u8], technical: &mut Technical, streams: &mut Vec<Stream>) -> R<()> {
-    if bytes.len() < 9 || &bytes[0..3] != b"FLV" {
+    use crate::media_pipeline::flv_audio::{
+        format_fourcc, parse_enhanced_audio_tag_scoped, parse_on_metadata, EnhancedAudioTagOutcome,
+        FlvAudioTrackMeta, AUDIO_PACKET_SEQUENCE_START, LEGACY_SOUND_RATES_HZ,
+        SOUND_FORMAT_EX_HEADER,
+    };
+
+    struct FlvVideoInfo {
+        codec: String,
+        width: Option<u32>,
+        height: Option<u32>,
+    }
+
+    struct FlvAudioInfo {
+        codec: String,
+        sample_rate_hz: Option<u32>,
+        channels: Option<u32>,
+        bit_depth: Option<u32>,
+    }
+
+    if bytes.len() < 13 || &bytes[0..3] != b"FLV" {
         return Err("not an FLV file".to_owned());
     }
-    let mut pos = 9usize; // the header plus its data offset
+    let data_offset = u32::from_be_bytes([bytes[5], bytes[6], bytes[7], bytes[8]]) as usize;
+    if data_offset < 9 || data_offset.checked_add(4).is_none_or(|end| end > bytes.len()) {
+        return Err("truncated FLV header".to_owned());
+    }
+    // Start after the FLV header (`DataOffset`) and `PreviousTagSize0` (4 bytes).
+    let mut pos = data_offset + 4;
     let mut last_timestamp: u32 = 0;
-    while pos + 11 <= bytes.len() {
-        let tag_type = bytes[pos];
+    let mut meta_duration: Option<f64> = None;
+    let mut meta_width: Option<u32> = None;
+    let mut meta_height: Option<u32> = None;
+    let mut track_meta: BTreeMap<u8, FlvAudioTrackMeta> = BTreeMap::new();
+    let mut video: Option<FlvVideoInfo> = None;
+    let mut legacy_audio: Option<FlvAudioInfo> = None;
+    let mut enhanced_audio: BTreeMap<u8, FlvAudioInfo> = BTreeMap::new();
+
+    while pos < bytes.len() {
+        if pos + 11 > bytes.len() {
+            return Err("truncated FLV tag header".to_owned());
+        }
+        let tag_type = bytes[pos] & 0x1F;
         let data_size = ((bytes[pos + 1] as usize) << 16)
             | ((bytes[pos + 2] as usize) << 8)
             | usize::from(bytes[pos + 3]);
-        let timestamp = (u32::from(bytes[pos + 4]) << 16)
+        let timestamp = (u32::from(bytes[pos + 7]) << 24)
+            | (u32::from(bytes[pos + 4]) << 16)
             | (u32::from(bytes[pos + 5]) << 8)
             | u32::from(bytes[pos + 6]);
-        pos += 11;
-        if pos + data_size > bytes.len() {
+        let body_start = pos + 11;
+        let Some(body_end) = body_start.checked_add(data_size) else {
+            return Err("FLV tag size overflow".to_owned());
+        };
+        if body_end > bytes.len() {
+            return Err("truncated FLV tag payload".to_owned());
+        }
+        let payload = &bytes[body_start..body_end];
+
+        match tag_type {
+            9 if !payload.is_empty() => {
+                last_timestamp = last_timestamp.max(timestamp);
+                let header = payload[0];
+                if (header & 0x80) != 0 {
+                    // Enhanced RTMP v2 ExVideoTagHeader.
+                    let mut v_pkt_type = header & 0x0F;
+                    let mut v_pos = 1usize;
+                    let mut mod_ex_ok = true;
+                    while v_pkt_type == 7 {
+                        let Some(&sz_b) = payload.get(v_pos) else {
+                            mod_ex_ok = false;
+                            break;
+                        };
+                        v_pos += 1;
+                        let mod_len = if sz_b == 0xFF {
+                            let Some(ext) = payload.get(v_pos..v_pos + 2) else {
+                                mod_ex_ok = false;
+                                break;
+                            };
+                            v_pos += 2;
+                            usize::from(u16::from_be_bytes([ext[0], ext[1]])) + 1
+                        } else {
+                            usize::from(sz_b) + 1
+                        };
+                        let Some(next) = v_pos.checked_add(mod_len) else {
+                            mod_ex_ok = false;
+                            break;
+                        };
+                        let Some(&next_b) = payload.get(next) else {
+                            mod_ex_ok = false;
+                            break;
+                        };
+                        v_pos = next + 1;
+                        v_pkt_type = next_b & 0x0F;
+                    }
+                    if mod_ex_ok && v_pkt_type != 6 && v_pos + 4 <= payload.len() {
+                        let fourcc = [
+                            payload[v_pos],
+                            payload[v_pos + 1],
+                            payload[v_pos + 2],
+                            payload[v_pos + 3],
+                        ];
+                        let codec = match &fourcc {
+                            b"hvc1" => "hevc".to_owned(),
+                            b"av01" => "av1".to_owned(),
+                            b"vp09" => "vp9".to_owned(),
+                            b"avc1" => "h264".to_owned(),
+                            _ => format_fourcc(fourcc),
+                        };
+                        video.get_or_insert_with(|| FlvVideoInfo {
+                            codec,
+                            width: None,
+                            height: None,
+                        });
+                    }
+                } else {
+                    let codec_id = header & 0x0F;
+                    let codec = match codec_id {
+                        2 => "flv1",
+                        3 => "screen_video",
+                        4 => "vp6",
+                        5 => "vp6_alpha",
+                        6 => "screen_video_2",
+                        7 => "h264",
+                        12 => "hevc",
+                        _ => "unknown",
+                    };
+                    let info = video.get_or_insert_with(|| FlvVideoInfo {
+                        codec: codec.to_owned(),
+                        width: None,
+                        height: None,
+                    });
+                    if info.width.is_none() {
+                        if codec_id == 7 && payload.len() >= 5 && payload[1] == 0 {
+                            if let Some((w, h)) = crate::legacy_intake::avc_config_size(payload) {
+                                info.width = Some(w);
+                                info.height = Some(h);
+                            }
+                        } else if codec_id == 2 && payload.len() > 1 {
+                            if let Ok(hdr) =
+                                crate::media_pipeline::flv1::parse_flv1_header(&payload[1..])
+                            {
+                                info.width = Some(hdr.width);
+                                info.height = Some(hdr.height);
+                            }
+                        }
+                    }
+                }
+            }
+            8 if !payload.is_empty() => {
+                last_timestamp = last_timestamp.max(timestamp);
+                let sound = payload[0];
+                let sound_format = sound >> 4;
+                if sound_format == SOUND_FORMAT_EX_HEADER {
+                    match parse_enhanced_audio_tag_scoped(payload)? {
+                        EnhancedAudioTagOutcome::Segments(segments) => {
+                            for seg in segments {
+                                let codec = match &seg.fourcc {
+                                    b"mp4a" => "aac".to_owned(),
+                                    b"Opus" => "opus".to_owned(),
+                                    b"fLaC" => "flac".to_owned(),
+                                    b".mp3" => "mp3".to_owned(),
+                                    b"ac-3" => "ac3".to_owned(),
+                                    b"ec-3" => "eac3".to_owned(),
+                                    _ => format_fourcc(seg.fourcc),
+                                };
+                                let entry =
+                                    enhanced_audio.entry(seg.track_id).or_insert_with(|| {
+                                        FlvAudioInfo {
+                                            codec,
+                                            sample_rate_hz: None,
+                                            channels: None,
+                                            bit_depth: Some(16),
+                                        }
+                                    });
+                                if seg.packet_type == AUDIO_PACKET_SEQUENCE_START {
+                                    let cfg =
+                                        &payload[seg.body_offset..seg.body_offset + seg.body_len];
+                                    if &seg.fourcc == b"mp4a" {
+                                        if let Some((sr, ch)) =
+                                            crate::legacy_intake::aac_specific_config_info(cfg)
+                                        {
+                                            entry.sample_rate_hz = Some(sr);
+                                            entry.channels = Some(ch);
+                                        }
+                                    } else if &seg.fourcc == b"Opus"
+                                        && cfg.len() >= 10
+                                        && &cfg[..8] == b"OpusHead"
+                                    {
+                                        entry.sample_rate_hz = Some(48_000);
+                                        entry.channels = Some(u32::from(cfg[9]));
+                                    } else if &seg.fourcc == b"fLaC" {
+                                        let streaminfo = if cfg.len() >= 42
+                                            && &cfg[..4] == b"fLaC"
+                                        {
+                                            Some(&cfg[8..42])
+                                        } else if cfg.len() >= 34 {
+                                            Some(&cfg[..34])
+                                        } else {
+                                            None
+                                        };
+                                        if let Some(si) = streaminfo {
+                                            let sr = (u32::from(si[10]) << 12)
+                                                | (u32::from(si[11]) << 4)
+                                                | (u32::from(si[12]) >> 4);
+                                            let ch = u32::from((si[12] >> 1) & 0x07) + 1;
+                                            let bps = (((u32::from(si[12] & 0x01)) << 4)
+                                                | (u32::from(si[13]) >> 4))
+                                                + 1;
+                                            if sr > 0 {
+                                                entry.sample_rate_hz = Some(sr);
+                                            }
+                                            entry.channels = Some(ch);
+                                            entry.bit_depth = Some(bps);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        EnhancedAudioTagOutcome::MalformedSequenceEnd(_) => {}
+                    }
+                } else {
+                    let codec = match sound_format {
+                        0 => "pcm",
+                        1 => "adpcm",
+                        2 | 14 => "mp3",
+                        3 => "pcm_le",
+                        4..=6 => "nellymoser",
+                        7 => "alaw",
+                        8 => "mulaw",
+                        10 => "aac",
+                        11 => "speex",
+                        _ => "unknown",
+                    };
+                    let rate = LEGACY_SOUND_RATES_HZ[usize::from((sound >> 2) & 0x03)];
+                    let bits = if (sound & 0x02) != 0 { 16 } else { 8 };
+                    let channels = if (sound & 0x01) != 0 { 2 } else { 1 };
+                    let entry = legacy_audio.get_or_insert_with(|| FlvAudioInfo {
+                        codec: codec.to_owned(),
+                        sample_rate_hz: Some(rate),
+                        channels: Some(channels),
+                        bit_depth: Some(bits),
+                    });
+                    if sound_format == 10 && payload.len() >= 4 && payload[1] == 0 {
+                        if let Some((sr, ch)) =
+                            crate::legacy_intake::aac_specific_config_info(&payload[2..])
+                        {
+                            entry.sample_rate_hz = Some(sr);
+                            entry.channels = Some(ch);
+                        }
+                    }
+                }
+            }
+            18 if !payload.is_empty() => {
+                let parsed = parse_on_metadata(payload);
+                if meta_duration.is_none() {
+                    meta_duration = parsed.duration_seconds;
+                }
+                if meta_width.is_none() {
+                    meta_width = parsed.width;
+                }
+                if meta_height.is_none() {
+                    meta_height = parsed.height;
+                }
+                for (tid, info) in parsed.audio_tracks {
+                    track_meta.insert(tid, info);
+                }
+            }
+            _ => {}
+        }
+
+        if body_end == bytes.len() {
             break;
         }
-        if tag_type == 9 && data_size >= 2 && timestamp > last_timestamp {
-            last_timestamp = timestamp;
-            let header = bytes[pos];
-            let video = header >> 4;
-            let codec_id = header & 0x0f;
-            let audio = (header >> 1) & 0x03;
-            if video == 1 {
-                let codec = match codec_id {
-                    2 => "sorenson_h263",
-                    3 => "screen_video",
-                    4 => "vp6",
-                    5 => "vp7",
-                    6 => "vp8",
-                    7 => "h264",
-                    _ => "unknown",
-                };
-                technical
-                    .video_codec
-                    .get_or_insert_with(|| codec.to_owned());
-                streams.push(Stream {
-                    index: streams.len(),
-                    kind: "video".to_owned(),
-                    codec: codec.to_owned(),
-                    language: None,
-                    name: None,
-                    width: None,
-                    height: None,
-                    sample_rate_hz: None,
-                    channels: None,
-                    bit_depth: None,
-                    duration_seconds: None,
-                });
-            }
-            if audio != 0 {
-                let codec = match audio {
-                    0 => "pcm",
-                    1 => "adpcm",
-                    2 => "mp3",
-                    3 => "pcm_le",
-                    4 => "nellymoser",
-                    5 => "nellymoser",
-                    10 => "aac",
-                    11 => "speex",
-                    14 => "mp3",
-                    _ => "unknown",
-                };
-                technical
-                    .audio_codec
-                    .get_or_insert_with(|| codec.to_owned());
-            }
+        if body_end + 4 > bytes.len() {
+            return Err("truncated FLV previous-tag size".to_owned());
         }
-        pos += data_size + 4; // the next tag's previous-tag size
+        pos = body_end + 4;
     }
-    if last_timestamp > 0 {
-        technical.duration_seconds = Some(f64::from(last_timestamp) / 1000.0);
+
+    let duration_seconds = meta_duration.or_else(|| {
+        (last_timestamp > 0).then(|| f64::from(last_timestamp) / 1000.0)
+    });
+    if let Some(secs) = duration_seconds {
+        technical.duration_seconds = Some(secs);
+    }
+
+    if let Some(v) = video {
+        let width = v.width.or(meta_width);
+        let height = v.height.or(meta_height);
+        technical.video_codec = Some(v.codec.clone());
+        technical.width = width;
+        technical.height = height;
+        streams.push(Stream {
+            index: streams.len(),
+            kind: "video".to_owned(),
+            codec: v.codec,
+            language: None,
+            name: None,
+            width,
+            height,
+            sample_rate_hz: None,
+            channels: None,
+            bit_depth: None,
+            duration_seconds,
+        });
+    }
+
+    let format_lang = |meta: Option<&FlvAudioTrackMeta>| -> Option<String> {
+        let bytes = meta?.language?;
+        let text = String::from_utf8_lossy(&bytes).trim().to_ascii_lowercase();
+        (text.len() == 3 && text.chars().all(|c| c.is_ascii_lowercase())).then_some(text)
+    };
+
+    if let Some(a) = legacy_audio {
+        let meta = track_meta.get(&0);
+        if technical.audio_codec.is_none() {
+            technical.audio_codec = Some(a.codec.clone());
+            technical.sample_rate_hz = a.sample_rate_hz;
+            technical.channels = a.channels;
+            technical.bit_depth = a.bit_depth;
+        }
+        streams.push(Stream {
+            index: streams.len(),
+            kind: "audio".to_owned(),
+            codec: a.codec,
+            language: format_lang(meta),
+            name: meta.and_then(|m| m.name.clone()),
+            width: None,
+            height: None,
+            sample_rate_hz: a.sample_rate_hz,
+            channels: a.channels,
+            bit_depth: a.bit_depth,
+            duration_seconds,
+        });
+    }
+
+    for (track_id, a) in enhanced_audio {
+        let meta = track_meta.get(&track_id);
+        if technical.audio_codec.is_none() {
+            technical.audio_codec = Some(a.codec.clone());
+            technical.sample_rate_hz = a.sample_rate_hz;
+            technical.channels = a.channels;
+            technical.bit_depth = a.bit_depth;
+        }
+        streams.push(Stream {
+            index: streams.len(),
+            kind: "audio".to_owned(),
+            codec: a.codec,
+            language: format_lang(meta),
+            name: meta.and_then(|m| m.name.clone()),
+            width: None,
+            height: None,
+            sample_rate_hz: a.sample_rate_hz,
+            channels: a.channels,
+            bit_depth: a.bit_depth,
+            duration_seconds,
+        });
+    }
+
+    if streams.is_empty() {
+        return Err("FLV contains no audio or video streams".to_owned());
     }
     Ok(())
 }
