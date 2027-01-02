@@ -288,6 +288,8 @@ disc-client --discover
 
 JSON-RPC / MCP clients initialize with `initialize` + `notifications/initialized`, carry the returned `Mcp-Session-Id` header, discover operations via `tools/list`, invoke operations via `tools/call`, and optionally subscribe to `movie://queue` or `studio://events` via `resources/subscribe`.
 
+The shared CLI, desktop bridge, settings store, and served JSON-RPC/MCP/ACP/A2A/WebSocket adapters parse and serialize RFC 8259 JSON through the in-house Rust JSON module (`src/json.rs`), preserving deterministic sorted object keys, arbitrary integer and decimal precision, Unicode and UTF-16 surrogate pair decoding, nesting-depth bounds, and duplicate-key rejection across both CLI invocations and served endpoints.
+
 ## Verification
 
 Run the repository quality gates:

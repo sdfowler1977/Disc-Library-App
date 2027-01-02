@@ -423,7 +423,7 @@ fn main() {
     if a.get(1).is_some_and(|s| s == "--hw-verify") {
         let quick = a.iter().any(|s| s == "--quick");
         match hw_matrix::run_hw_verify(quick) {
-            Ok(v) => println!("{}", serde_json::to_string_pretty(&v).unwrap_or_default()),
+            Ok(v) => println!("{}", disc_library::json::to_string_pretty_from_serde(&v)),
             Err(e) => {
                 eprintln!("{e}");
                 std::process::exit(1);
@@ -442,7 +442,7 @@ fn main() {
             "service_registration": caps.shared_mapping_name == disc_os_ffi::vcam_win::VCAM_SERVICE_MAPPING,
             "shared_mapping_name": caps.shared_mapping_name,
         });
-        println!("{}", serde_json::to_string_pretty(&json).unwrap_or_default());
+        println!("{}", disc_library::json::to_string_pretty_from_serde(&json));
         return;
     }
     #[cfg(windows)]
@@ -511,7 +511,7 @@ fn main() {
             "processing_keys": st.processing_keys,
             "bdplus_tables": st.bdplus_tables,
         });
-        println!("{}", serde_json::to_string_pretty(&json).unwrap_or_default());
+        println!("{}", disc_library::json::to_string_pretty_from_serde(&json));
         return;
     }
     if a.get(1).is_some_and(|s| s == "--aacs-import") {
@@ -533,7 +533,7 @@ fn main() {
                     "processing_keys": st.processing_keys,
                     "bdplus_tables": st.bdplus_tables,
                 });
-                println!("{}", serde_json::to_string_pretty(&json).unwrap_or_default());
+                println!("{}", disc_library::json::to_string_pretty_from_serde(&json));
             }
             Err(e) => {
                 eprintln!("{e}");
@@ -559,7 +559,7 @@ fn main() {
                 std::process::exit(1);
             });
         let text = legacy_intake::positional_survey(&a, &defaults).unwrap_or_default();
-        if let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) {
+        if let Ok(v) = disc_library::json::parse_str(&text) {
             if let Some(err) = v.get("error").and_then(|e| e.as_str()) {
                 eprintln!("{err}");
                 std::process::exit(1);
@@ -655,7 +655,7 @@ fn main() {
                 crate::engine_cli::operation_arguments("vhs_calibration", &a[2..]).and_then(
                     |input| {
                         crate::engine_cli::operation("vhs_calibration", &input)
-                            .map(|report| report.to_string())
+                            .map(|report| disc_library::json::to_string_from_serde(&report))
                     },
                 )
             }

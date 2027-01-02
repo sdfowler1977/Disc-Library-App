@@ -7109,7 +7109,7 @@ pub fn operation_arguments(name: &str, args: &[String]) -> R<String> {
         [action, body] => (action, body.as_str()),
         _ => return Err("Expected an operation and a JSON object".into()),
     };
-    if name == "library_export" && args.len() == 1 && serde_json::from_str::<Value>(action).is_ok()
+    if name == "library_export" && args.len() == 1 && disc_library::json::parse_str(action).is_ok()
     {
         return Err("The library export request must be an object".into());
     }
@@ -7206,7 +7206,7 @@ pub fn operation_arguments(name: &str, args: &[String]) -> R<String> {
     }
     reject_duplicate_json_keys(body)?;
     let mut values: serde_json::Map<String, Value> =
-        serde_json::from_str(body).map_err(|e| e.to_string())?;
+        disc_library::json::parse_str_to_serde_map(body)?;
     match values.remove("action") {
         // The action may stand in the body as well as in the argument; the two
         // must name the same action, and one of them is enough.
@@ -7222,7 +7222,7 @@ pub fn operation_arguments(name: &str, args: &[String]) -> R<String> {
             values.insert("action".into(), json!(action));
         }
     }
-    Ok(Value::Object(values).to_string())
+    Ok(disc_library::json::to_string_from_serde(&Value::Object(values)))
 }
 
 pub(crate) fn studio_compositor_input_schema() -> Value {
@@ -7715,7 +7715,7 @@ pub fn runtime_settings() -> R<crate::settings_registry::SettingsRegistry> {
     let mut reg = match std::fs::read_to_string(&path) {
         Ok(text) => {
             let mut document: Value =
-                serde_json::from_str(&text).map_err(|e| format!("{}: {e}", path.display()))?;
+                disc_library::json::parse_str_to_serde(&text).map_err(|e| format!("{}: {e}", path.display()))?;
             remove_unified_overrides(&mut document);
             migrate_metadata_credentials_in_studio_document(&crate::queue::home(), &path, &mut document);
             let persisted = persisted_encode_devices(&document);
@@ -7872,7 +7872,7 @@ fn migrate_metadata_credentials_in_studio_document(
         }
     }
     if migrated_any && !migration_failed {
-        let _ = crate::queue::save(studio_path, &document.to_string());
+        let _ = crate::queue::save(studio_path, &disc_library::json::to_string_from_serde(document));
     }
 }
 
@@ -7992,7 +7992,7 @@ fn operation_defaults_inner(
 ) -> R<serde_json::Map<String, Value>> {
     reject_duplicate_json_keys(text)?;
     let values =
-        serde_json::from_str::<serde_json::Map<String, Value>>(text).map_err(|e| e.to_string())?;
+        disc_library::json::parse_str_to_serde_map(text)?;
     if name == "job_notifications" {
         disc_library::job_notifications::Preferences::parse(Value::Object(values.clone()))?;
         return Ok(values);
@@ -9057,8 +9057,7 @@ pub fn operation_cancellable(
         "portable_device_transfer" => {
             sync_memory_budget_settings()?;
             let x = operation_input(name, input, false)?;
-            let raw = crate::portable_device_transfer::operation_json(&x.to_string(), Some(cancel))?;
-            serde_json::from_str(&raw).map_err(|e| format!("portable_device_transfer response: {e}"))
+            portable_device_transfer_operation(&x, Some(cancel))
         }
         "teletext_subtitles" => {
             let x = operation_input(name, input, false)?;
@@ -9144,63 +9143,22 @@ pub fn gui_operation(name: &str, input: &str) -> R<Value> {
     execute_operation(name, input, true, None)
 }
 
-fn host_value_to_preview_json(value: &Value) -> crate::playback_preview_thumbnails::JsonValue {
-    use crate::playback_preview_thumbnails::JsonValue;
-    match value {
-        Value::Null => JsonValue::Null,
-        Value::Bool(flag) => JsonValue::Bool(*flag),
-        Value::Number(number) => {
-            if let Some(u) = number.as_u64() {
-                JsonValue::UInt(u)
-            } else if let Some(i) = number.as_i64() {
-                JsonValue::Int(i)
-            } else if let Some(f) = number.as_f64().filter(|n| n.is_finite()) {
-                JsonValue::Float(f)
-            } else {
-                JsonValue::Null
-            }
-        }
-        Value::String(text) => JsonValue::String(text.clone()),
-        Value::Array(items) => {
-            JsonValue::Array(items.iter().map(host_value_to_preview_json).collect())
-        }
-        Value::Object(entries) => JsonValue::Object(
-            entries
-                .iter()
-                .map(|(k, v)| (k.clone(), host_value_to_preview_json(v)))
-                .collect(),
-        ),
-    }
-}
-
-fn preview_json_to_host_value(value: crate::playback_preview_thumbnails::JsonValue) -> Value {
-    use crate::playback_preview_thumbnails::JsonValue;
-    match value {
-        JsonValue::Null => Value::Null,
-        JsonValue::Bool(flag) => Value::Bool(flag),
-        JsonValue::UInt(u) => Value::from(u),
-        JsonValue::Int(i) => Value::from(i),
-        JsonValue::Float(f) => Value::from(f),
-        JsonValue::String(text) => Value::String(text),
-        JsonValue::Array(items) => {
-            Value::Array(items.into_iter().map(preview_json_to_host_value).collect())
-        }
-        JsonValue::Object(entries) => Value::Object(
-            entries
-                .into_iter()
-                .map(|(k, v)| (k, preview_json_to_host_value(v)))
-                .collect(),
-        ),
-    }
-}
-
 pub(crate) fn playback_preview_thumbnails_operation(
     fields: &Value,
     cancel: Option<&std::sync::atomic::AtomicBool>,
 ) -> R<Value> {
-    let request = host_value_to_preview_json(fields);
+    let request = disc_library::json::JsonValue::from_serde_value(fields);
     let response = crate::playback_preview_thumbnails::operation_value(&request, cancel)?;
-    Ok(preview_json_to_host_value(response))
+    response.to_serde_value()
+}
+
+pub(crate) fn portable_device_transfer_operation(
+    fields: &Value,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
+) -> R<Value> {
+    let request = disc_library::json::JsonValue::from_serde_value(fields);
+    let response = crate::portable_device_transfer::operation_value(&request, cancel)?;
+    response.to_serde_value()
 }
 
 pub(crate) fn teleprompter_operation(
@@ -9329,7 +9287,7 @@ pub fn gui_iso_archive(
 
 fn request_value(name: &str, input: &str) -> R<Value> {
     reject_duplicate_json_keys(input)?;
-    let request = serde_json::from_str(input).map_err(|e| e.to_string())?;
+    let request = disc_library::json::parse_str_to_serde(input)?;
     crate::net::normalize_operation(name, &request)
 }
 
@@ -9584,8 +9542,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
         .iter()
         .find(|op| op.0 == name)
         .ok_or("Unknown operation")?;
-    let mut fields = serde_json::from_str::<serde_json::Map<String, Value>>(built_in.2)
-        .map_err(|e| e.to_string())?;
+    let mut fields = disc_library::json::parse_str_to_serde_map(built_in.2)?;
     let mut explicit = request
         .as_object()
         .ok_or("Expected an argument object")?
@@ -11019,7 +10976,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
                 if let Some(raw) = value.as_str() {
                     if !raw.trim().is_empty() {
                         let positions =
-                            serde_json::from_str(raw).map_err(|e| format!("audio.{field}: {e}"))?;
+                            disc_library::json::parse_str_to_serde(raw).map_err(|e| format!("audio.{field}: {e}"))?;
                         fields.insert(field.into(), positions);
                     }
                     continue;
@@ -11077,7 +11034,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
                     if trimmed.is_empty() {
                         continue;
                     }
-                    let parsed: Value = serde_json::from_str(trimmed)
+                    let parsed: Value = disc_library::json::parse_str_to_serde(trimmed)
                         .map_err(|e| format!("cineon_sequence_export.sources: {e}"))?;
                     fields.insert(field.into(), parsed);
                     continue;
@@ -11704,10 +11661,7 @@ fn run_operation_inner(
         "library_catalog" => library_catalog::operation(&x, &library_catalog_config()),
         "media_version_grouping" => crate::media_version_grouping::operation(&x, None),
         "library_tag_naming" => crate::library_tag_naming::operation(&x, None),
-        "portable_device_transfer" => {
-            let raw = crate::portable_device_transfer::operation_json(&x.to_string(), None)?;
-            serde_json::from_str(&raw).map_err(|e| format!("portable_device_transfer response: {e}"))
-        }
+        "portable_device_transfer" => portable_device_transfer_operation(&x, None),
         "library_search" => crate::library_search::operation(&x, &library_catalog_config()),
         "actor_director_tag_search" => {
             crate::actor_director_tag_search::operation(&x, &library_catalog_config())
@@ -13631,8 +13585,9 @@ fn load_streaming_outputs_secrets() -> R<std::collections::BTreeMap<String, Stri
     let plain_bytes = disc_os_ffi::platform_win::dpapi_unprotect(&raw_bytes)?;
     #[cfg(not(windows))]
     let plain_bytes = raw_bytes;
-    let map: std::collections::BTreeMap<String, String> = serde_json::from_slice(&plain_bytes)
-        .map_err(|e| format!("parse streaming_outputs secret store: {e}"))?;
+    let map: std::collections::BTreeMap<String, String> =
+        disc_library::json::parse_string_map_slice(&plain_bytes)
+            .map_err(|e| format!("parse streaming_outputs secret store: {e}"))?;
     Ok(map)
 }
 
@@ -13652,8 +13607,7 @@ fn save_streaming_outputs_secrets(secrets: &std::collections::BTreeMap<String, S
     if std::fs::symlink_metadata(&path).is_ok_and(|meta| meta.file_type().is_symlink()) {
         return Err(format!("{} must not be a symbolic link", path.display()));
     }
-    let plain = serde_json::to_vec(secrets)
-        .map_err(|e| format!("serialize streaming_outputs secret store: {e}"))?;
+    let plain = disc_library::json::serialize_string_map_vec(secrets);
     #[cfg(windows)]
     let payload = disc_os_ffi::platform_win::dpapi_protect(&plain)?;
     #[cfg(not(windows))]
@@ -14632,7 +14586,7 @@ pub(crate) fn load_capture_studio_widgets() -> R<(
     let raw = value
         .as_text()
         .ok_or_else(|| "studio.json: capture_studio_widgets: expected text".to_owned())?;
-    let document: Value = serde_json::from_str(raw)
+    let document: Value = disc_library::json::parse_str_to_serde(raw)
         .map_err(|e| format!("studio.json: capture_studio_widgets: {e}"))?;
     let (mut studio, pad) = if origin == Origin::BuiltInDefault {
         crate::capture_studio_widgets::states_from_document(&document)?
@@ -14708,7 +14662,7 @@ pub(crate) fn save_audio_mastering_target(
             let raw = val
                 .as_text()
                 .ok_or("studio.json: audio_mastering: expected text")?;
-            serde_json::from_str::<serde_json::Map<String, Value>>(raw)
+            disc_library::json::parse_str_to_serde_map(raw)
                 .map_err(|e| format!("studio.json: audio_mastering: {e}"))?
         }
     };
@@ -14716,7 +14670,7 @@ pub(crate) fn save_audio_mastering_target(
     merged.insert("arrangement".into(), serde_json::json!(arrangement));
     merged.insert("low_frequency".into(), serde_json::json!(low_frequency));
     merged.insert("format".into(), serde_json::json!(format));
-    let serialized = Value::Object(merged).to_string();
+    let serialized = disc_library::json::to_string_from_serde(&Value::Object(merged));
     operation_defaults("audio_mastering", &serialized)?;
     settings
         .set_user(
@@ -14747,7 +14701,7 @@ pub(crate) fn load_audio_mastering_target() -> R<(f64, String, String, String)> 
         .as_text()
         .ok_or_else(|| "studio.json: audio_mastering: expected text".to_owned())?;
     let document: Value =
-        serde_json::from_str(text).map_err(|e| format!("studio.json: audio_mastering: {e}"))?;
+        disc_library::json::parse_str_to_serde(text).map_err(|e| format!("studio.json: audio_mastering: {e}"))?;
     let number_field = |name: &str, fallback: f64| match document.get(name) {
         None => Ok(fallback),
         Some(v) => v
@@ -14879,7 +14833,7 @@ fn save_settings_store(
     let mut document = settings.to_json();
     remove_unified_overrides(&mut document);
     if let Ok(text) = std::fs::read_to_string(dir.join("studio.json")) {
-        if let Ok(previous) = serde_json::from_str::<Value>(&text) {
+        if let Ok(previous) = disc_library::json::parse_str_to_serde(&text) {
             for key in UNIFIED_KEYS {
                 if let Some(value) = previous.get("overrides").and_then(|v| v.get(key)).cloned() {
                     if let Some(saved) =
@@ -14891,7 +14845,7 @@ fn save_settings_store(
             }
         }
     }
-    crate::queue::save(&dir.join("studio.json"), &document.to_string())
+    crate::queue::save(&dir.join("studio.json"), &disc_library::json::to_string_from_serde(&document))
 }
 
 /// Validate virtual camera settings (`output.virtual_camera_*`) against a
@@ -15211,7 +15165,7 @@ pub fn settings_command(args: &[String]) -> R<String> {
             out
         }
     };
-    Ok(value.to_string())
+    Ok(disc_library::json::to_string_from_serde(&value))
 }
 
 /// Handle `--serve` JSON-RPC `settings.describe`, `settings.get`, and
@@ -15251,7 +15205,7 @@ pub(crate) fn settings_rpc(method: &str, params: &Value) -> R<Value> {
                 .any(|op| op.0 == key)
                 && json_value.is_object()
             {
-                json_value.to_string()
+                disc_library::json::to_string_from_serde(json_value)
             } else {
                 let typed = match SettingValue::from_json(json_value, descriptor.kind) {
                     Ok(value) => value,
@@ -15306,7 +15260,7 @@ pub(crate) fn settings_rpc(method: &str, params: &Value) -> R<Value> {
         }
         other => return Err(format!("Unknown settings method: {other}")),
     };
-    serde_json::from_str(&raw).map_err(|e| e.to_string())
+    disc_library::json::parse_str_to_serde(&raw)
 }
 
 pub fn picture_option(

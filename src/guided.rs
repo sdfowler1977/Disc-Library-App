@@ -39,6 +39,47 @@ pub struct Request {
     pub directory: Option<PathBuf>,
 }
 
+impl Request {
+    /// Parse a guided workflow request directly from a validated JSON object.
+    pub fn from_value(value: &Value) -> R<Self> {
+        let map = value
+            .as_object()
+            .ok_or_else(|| "expected a JSON object".to_owned())?;
+        for key in map.keys() {
+            if !matches!(key.as_str(), "workflow" | "source" | "directory") {
+                return Err(format!(
+                    "unknown field `{key}`, expected one of `workflow`, `source`, `directory`"
+                ));
+            }
+        }
+        let workflow_str = map
+            .get("workflow")
+            .and_then(Value::as_str)
+            .ok_or_else(|| "missing field `workflow`".to_owned())?;
+        let workflow = match workflow_str {
+            "digitize" => Workflow::Digitize,
+            "record" => Workflow::Record,
+            other => {
+                return Err(format!(
+                    "unknown variant `{other}`, expected `digitize` or `record`"
+                ));
+            }
+        };
+        let opt_path = |key: &str| -> R<Option<PathBuf>> {
+            match map.get(key) {
+                None | Some(Value::Null) => Ok(None),
+                Some(Value::String(text)) => Ok(Some(PathBuf::from(text))),
+                Some(_) => Err(format!("invalid type for `{key}`, expected a string")),
+            }
+        };
+        Ok(Self {
+            workflow,
+            source: opt_path("source")?,
+            directory: opt_path("directory")?,
+        })
+    }
+}
+
 pub enum Input {
     Disc(PathBuf, Option<Drive>),
     Tape(PathBuf),

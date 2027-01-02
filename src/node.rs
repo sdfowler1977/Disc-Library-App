@@ -314,7 +314,7 @@ impl Node {
         {
             return Err("Queue full".into());
         }
-        fs::write(dir.join("status"), initial.to_string()).s()?;
+        fs::write(dir.join("status"), disc_library::json::to_string_from_serde(&initial)).s()?;
         tasks.insert(id.clone(), job.clone());
         drop(tasks);
         let weights = self.weights.clone();
@@ -332,7 +332,7 @@ impl Node {
                     &e,
                 ),
             }
-            let _ = fs::write(dir.join("status"), job.state.lock().unwrap().to_string());
+            let _ = fs::write(dir.join("status"), disc_library::json::to_string_from_serde(&job.state.lock().unwrap()));
             use disc_library::job_notifications::{finished, Kind, Event};
             let phase = job.state.lock().unwrap()["phase"].clone();
             if let Some(state @ ("Saved" | "Attention")) = phase.as_str() {
@@ -442,7 +442,7 @@ fn main() -> R<()> {
     let mut tasks = BTreeMap::new();
     for dir in fs::read_dir(root.join("jobs")).s()?.flatten() {
         if let Ok(mut x) =
-            serde_json::from_slice::<V>(&fs::read(dir.path().join("status")).unwrap_or_default())
+            disc_library::json::parse_slice_to_serde(&fs::read(dir.path().join("status")).unwrap_or_default())
         {
             if !matches!(x["phase"].as_str(), Some("Saved" | "Stopped" | "Attention")) {
                 x["phase"] = json!("Stopped");

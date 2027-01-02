@@ -255,366 +255,82 @@ impl Json {
         self.as_object()?.get(key)
     }
 
+    #[allow(dead_code)]
     fn to_compact_string(&self) -> String {
-        let mut out = String::new();
-        write_json(self, &mut out, None, 0);
-        out
+        self.to_shared().to_json_string()
     }
 
     fn to_pretty_string(&self) -> String {
-        let mut out = String::new();
-        write_json(self, &mut out, Some(2), 0);
-        out
-    }
-}
-
-fn write_json_str(text: &str, out: &mut String) {
-    out.push('"');
-    for ch in text.chars() {
-        match ch {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\u{08}' => out.push_str("\\b"),
-            '\u{0C}' => out.push_str("\\f"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 => {
-                out.push_str(&format!("\\u{:04x}", c as u32));
-            }
-            c => out.push(c),
-        }
-    }
-    out.push('"');
-}
-
-fn write_json(value: &Json, out: &mut String, indent: Option<usize>, depth: usize) {
-    match value {
-        Json::Null => out.push_str("null"),
-        Json::Bool(true) => out.push_str("true"),
-        Json::Bool(false) => out.push_str("false"),
-        Json::UInt(n) => out.push_str(&n.to_string()),
-        Json::Int(n) => out.push_str(&n.to_string()),
-        Json::Float(n) => {
-            if n.is_finite() {
-                let text = n.to_string();
-                out.push_str(&text);
-                if !text.contains('.') && !text.contains('e') && !text.contains('E') {
-                    out.push_str(".0");
-                }
-            } else {
-                out.push_str("null");
-            }
-        }
-        Json::Str(text) => write_json_str(text, out),
-        Json::Array(items) => {
-            out.push('[');
-            if !items.is_empty() {
-                for (idx, item) in items.iter().enumerate() {
-                    if idx > 0 {
-                        out.push(',');
-                    }
-                    if let Some(step) = indent {
-                        out.push('\n');
-                        for _ in 0..((depth + 1) * step) {
-                            out.push(' ');
-                        }
-                    }
-                    write_json(item, out, indent, depth + 1);
-                }
-                if let Some(step) = indent {
-                    out.push('\n');
-                    for _ in 0..(depth * step) {
-                        out.push(' ');
-                    }
-                }
-            }
-            out.push(']');
-        }
-        Json::Object(map) => {
-            out.push('{');
-            if !map.is_empty() {
-                for (idx, (key, item)) in map.iter().enumerate() {
-                    if idx > 0 {
-                        out.push(',');
-                    }
-                    if let Some(step) = indent {
-                        out.push('\n');
-                        for _ in 0..((depth + 1) * step) {
-                            out.push(' ');
-                        }
-                    }
-                    write_json_str(key, out);
-                    out.push(':');
-                    if indent.is_some() {
-                        out.push(' ');
-                    }
-                    write_json(item, out, indent, depth + 1);
-                }
-                if let Some(step) = indent {
-                    out.push('\n');
-                    for _ in 0..(depth * step) {
-                        out.push(' ');
-                    }
-                }
-            }
-            out.push('}');
-        }
-    }
-}
-
-struct JsonParser<'a> {
-    bytes: &'a [u8],
-    pos: usize,
-}
-
-impl<'a> JsonParser<'a> {
-    fn parse(text: &'a str) -> R<Json> {
-        let mut parser = Self {
-            bytes: text.as_bytes(),
-            pos: 0,
-        };
-        parser.skip_ws();
-        let value = parser.parse_value()?;
-        parser.skip_ws();
-        if parser.pos != parser.bytes.len() {
-            return Err("JSON document has trailing characters".into());
-        }
-        Ok(value)
+        self.to_shared().to_json_pretty()
     }
 
-    fn peek(&self) -> Option<u8> {
-        self.bytes.get(self.pos).copied()
-    }
-
-    fn next(&mut self) -> Option<u8> {
-        let b = self.peek()?;
-        self.pos += 1;
-        Some(b)
-    }
-
-    fn skip_ws(&mut self) {
-        while matches!(self.peek(), Some(b' ' | b'\t' | b'\n' | b'\r')) {
-            self.pos += 1;
+    fn to_shared(&self) -> disc_library::json::JsonValue {
+        use disc_library::json::JsonValue;
+        match self {
+            Self::Null => JsonValue::Null,
+            Self::Bool(v) => JsonValue::Bool(*v),
+            Self::UInt(v) => JsonValue::uint(*v),
+            Self::Int(v) => JsonValue::int(*v),
+            Self::Float(v) => JsonValue::float(*v),
+            Self::Str(s) => JsonValue::String(s.clone()),
+            Self::Array(items) => JsonValue::Array(items.iter().map(Self::to_shared).collect()),
+            Self::Object(map) => JsonValue::Object(
+                map.iter()
+                    .map(|(k, v)| (k.clone(), v.to_shared()))
+                    .collect(),
+            ),
         }
     }
 
-    fn parse_value(&mut self) -> R<Json> {
-        match self.peek() {
-            Some(b'{') => self.parse_object(),
-            Some(b'[') => self.parse_array(),
-            Some(b'"') => Ok(Json::Str(self.parse_string()?)),
-            Some(b't') => self.parse_literal(b"true", Json::Bool(true)),
-            Some(b'f') => self.parse_literal(b"false", Json::Bool(false)),
-            Some(b'n') => self.parse_literal(b"null", Json::Null),
-            Some(b'-' | b'0'..=b'9') => self.parse_number(),
-            Some(other) => Err(format!("Unexpected JSON byte 0x{other:02x}")),
-            None => Err("Unexpected end of JSON input".into()),
-        }
-    }
-
-    fn parse_literal(&mut self, expected: &[u8], value: Json) -> R<Json> {
-        if self.bytes.get(self.pos..self.pos + expected.len()) == Some(expected) {
-            self.pos += expected.len();
-            Ok(value)
-        } else {
-            Err("Invalid JSON literal".into())
-        }
-    }
-
-    fn parse_object(&mut self) -> R<Json> {
-        self.pos += 1; // '{'
-        let mut map = BTreeMap::new();
-        self.skip_ws();
-        if self.peek() == Some(b'}') {
-            self.pos += 1;
-            return Ok(Json::Object(map));
-        }
-        loop {
-            self.skip_ws();
-            if self.peek() != Some(b'"') {
-                return Err("JSON object key must be a string".into());
-            }
-            let key = self.parse_string()?;
-            self.skip_ws();
-            if self.next() != Some(b':') {
-                return Err("JSON object expected ':'".into());
-            }
-            self.skip_ws();
-            let value = self.parse_value()?;
-            map.insert(key, value);
-            self.skip_ws();
-            match self.next() {
-                Some(b',') => continue,
-                Some(b'}') => break,
-                _ => return Err("JSON object expected ',' or '}'".into()),
-            }
-        }
-        Ok(Json::Object(map))
-    }
-
-    fn parse_array(&mut self) -> R<Json> {
-        self.pos += 1; // '['
-        let mut items = Vec::new();
-        self.skip_ws();
-        if self.peek() == Some(b']') {
-            self.pos += 1;
-            return Ok(Json::Array(items));
-        }
-        loop {
-            self.skip_ws();
-            items.push(self.parse_value()?);
-            self.skip_ws();
-            match self.next() {
-                Some(b',') => continue,
-                Some(b']') => break,
-                _ => return Err("JSON array expected ',' or ']'".into()),
-            }
-        }
-        Ok(Json::Array(items))
-    }
-
-    fn parse_hex4(&mut self) -> R<u16> {
-        let mut val = 0u16;
-        for _ in 0..4 {
-            let digit = match self.next() {
-                Some(b @ b'0'..=b'9') => u16::from(b - b'0'),
-                Some(b @ b'a'..=b'f') => u16::from(b - b'a' + 10),
-                Some(b @ b'A'..=b'F') => u16::from(b - b'A' + 10),
-                _ => return Err("Invalid \\uXXXX escape in JSON string".into()),
-            };
-            val = (val << 4) | digit;
-        }
-        Ok(val)
-    }
-
-    fn parse_string(&mut self) -> R<String> {
-        if self.next() != Some(b'"') {
-            return Err("Expected '\"' to start JSON string".into());
-        }
-        let mut out = String::new();
-        while let Some(byte) = self.next() {
-            match byte {
-                b'"' => return Ok(out),
-                b'\\' => match self.next() {
-                    Some(b'"') => out.push('"'),
-                    Some(b'\\') => out.push('\\'),
-                    Some(b'/') => out.push('/'),
-                    Some(b'b') => out.push('\u{08}'),
-                    Some(b'f') => out.push('\u{0C}'),
-                    Some(b'n') => out.push('\n'),
-                    Some(b'r') => out.push('\r'),
-                    Some(b't') => out.push('\t'),
-                    Some(b'u') => {
-                        let first = self.parse_hex4()?;
-                        // RFC 8259 section 7: decode UTF-16 surrogate pairs (0xD800..=0xDBFF + 0xDC00..=0xDFFF).
-                        if (0xD800..=0xDBFF).contains(&first) {
-                            if self.next() != Some(b'\\') || self.next() != Some(b'u') {
-                                return Err("Unpaired UTF-16 high surrogate in JSON string".into());
-                            }
-                            let second = self.parse_hex4()?;
-                            if !(0xDC00..=0xDFFF).contains(&second) {
-                                return Err("Invalid UTF-16 low surrogate in JSON string".into());
-                            }
-                            let scalar = 0x10000
-                                + (((u32::from(first) - 0xD800) << 10)
-                                    | (u32::from(second) - 0xDC00));
-                            let ch = char::from_u32(scalar)
-                                .ok_or("Invalid Unicode scalar from surrogate pair")?;
-                            out.push(ch);
-                        } else {
-                            let ch = char::from_u32(u32::from(first))
-                                .ok_or("Invalid Unicode scalar in JSON escape")?;
-                            out.push(ch);
-                        }
-                    }
-                    _ => return Err("Invalid escape in JSON string".into()),
-                },
-                b if b < 0x20 => return Err("Unescaped control character in JSON string".into()),
-                b if b < 0x80 => out.push(b as char),
-                first => {
-                    // Valid UTF-8 multi-byte sequence from `&str` input.
-                    let start = self.pos - 1;
-                    let width = if first & 0xE0 == 0xC0 {
-                        2
-                    } else if first & 0xF0 == 0xE0 {
-                        3
-                    } else if first & 0xF8 == 0xF0 {
-                        4
+    fn from_shared(value: &disc_library::json::JsonValue) -> R<Self> {
+        use disc_library::json::JsonValue;
+        Ok(match value {
+            JsonValue::Null => Self::Null,
+            JsonValue::Bool(v) => Self::Bool(*v),
+            JsonValue::Number(num) => {
+                if num.is_integer() && num.as_str() != "-0" {
+                    if let Some(u) = num.as_u64() {
+                        Self::UInt(u)
+                    } else if let Some(i) = num.as_i64() {
+                        Self::Int(i)
                     } else {
-                        return Err("Invalid UTF-8 byte in JSON string".into());
-                    };
-                    let end = start + width;
-                    let slice = self
-                        .bytes
-                        .get(start..end)
-                        .ok_or("Truncated UTF-8 sequence in JSON string")?;
-                    let text = std::str::from_utf8(slice)
-                        .map_err(|_| "Invalid UTF-8 sequence in JSON string")?;
-                    out.push_str(text);
-                    self.pos = end;
+                        let f = num
+                            .as_f64()
+                            .ok_or_else(|| format!("Non-finite JSON number {:?}", num.as_str()))?;
+                        Self::Float(f)
+                    }
+                } else {
+                    let f = num
+                        .as_f64()
+                        .ok_or_else(|| format!("Non-finite JSON number {:?}", num.as_str()))?;
+                    Self::Float(f)
                 }
             }
-        }
-        Err("Unterminated JSON string".into())
+            JsonValue::String(s) => Self::Str(s.clone()),
+            JsonValue::Array(items) => {
+                let mut out = Vec::with_capacity(items.len());
+                for item in items {
+                    out.push(Self::from_shared(item)?);
+                }
+                Self::Array(out)
+            }
+            JsonValue::Object(map) => {
+                let mut out = BTreeMap::new();
+                for (k, v) in map {
+                    out.insert(k.clone(), Self::from_shared(v)?);
+                }
+                Self::Object(out)
+            }
+        })
     }
+}
 
-    fn parse_number(&mut self) -> R<Json> {
-        let start = self.pos;
-        if self.peek() == Some(b'-') {
-            self.pos += 1;
-        }
-        match self.peek() {
-            Some(b'0') => self.pos += 1,
-            Some(b'1'..=b'9') => {
-                while matches!(self.peek(), Some(b'0'..=b'9')) {
-                    self.pos += 1;
-                }
-            }
-            _ => return Err("Invalid JSON number".into()),
-        }
-        let mut is_float = false;
-        if self.peek() == Some(b'.') {
-            is_float = true;
-            self.pos += 1;
-            if !matches!(self.peek(), Some(b'0'..=b'9')) {
-                return Err("Invalid fractional part in JSON number".into());
-            }
-            while matches!(self.peek(), Some(b'0'..=b'9')) {
-                self.pos += 1;
-            }
-        }
-        if matches!(self.peek(), Some(b'e' | b'E')) {
-            is_float = true;
-            self.pos += 1;
-            if matches!(self.peek(), Some(b'+' | b'-')) {
-                self.pos += 1;
-            }
-            if !matches!(self.peek(), Some(b'0'..=b'9')) {
-                return Err("Invalid exponent in JSON number".into());
-            }
-            while matches!(self.peek(), Some(b'0'..=b'9')) {
-                self.pos += 1;
-            }
-        }
-        let raw = std::str::from_utf8(&self.bytes[start..self.pos])
-            .map_err(|_| "Invalid UTF-8 in JSON number")?;
-        if !is_float {
-            if !raw.starts_with('-') {
-                if let Ok(u) = raw.parse::<u64>() {
-                    return Ok(Json::UInt(u));
-                }
-            } else if let Ok(i) = raw.parse::<i64>() {
-                return Ok(Json::Int(i));
-            }
-        }
-        let f = raw
-            .parse::<f64>()
-            .map_err(|_| format!("Invalid JSON number {raw:?}"))?;
-        if !f.is_finite() {
-            return Err(format!("Non-finite JSON number {raw:?}"));
-        }
-        Ok(Json::Float(f))
+struct JsonParser;
+
+impl JsonParser {
+    fn parse(text: &str) -> R<Json> {
+        let parsed = disc_library::json::parse_str(text)?;
+        Json::from_shared(&parsed)
     }
 }
 
@@ -3813,6 +3529,17 @@ fn operation_inner(input: &Json, cancel: Option<&AtomicBool>) -> R<Json> {
             ACTIONS.join(", ")
         )),
     }
+}
+
+/// Runs one portable device transfer action directly from the shared in-house
+/// `JsonValue` representation without string round-tripping.
+pub(crate) fn operation_value(
+    input: &disc_library::json::JsonValue,
+    cancel: Option<&AtomicBool>,
+) -> R<disc_library::json::JsonValue> {
+    let local = Json::from_shared(input)?;
+    let output = operation_inner(&local, cancel)?;
+    Ok(output.to_shared())
 }
 
 /// Runs one portable device transfer action from a JSON request string and

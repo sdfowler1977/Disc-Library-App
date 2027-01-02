@@ -6713,13 +6713,13 @@ impl SettingsRegistry {
 
     /// The document the registry saves, as text.
     pub fn to_json_string(&self) -> String {
-        self.to_json().to_string()
+        crate::json::to_string_from_serde(&self.to_json())
     }
 
     /// Read a registry from a document.
     pub fn from_json(text: &str) -> Result<Self, RegistryError> {
-        let document: Value = serde_json::from_str(text).map_err(|e| RegistryError::Malformed {
-            reason: e.to_string(),
+        let document: Value = crate::json::parse_str_to_serde(text).map_err(|reason| {
+            RegistryError::Malformed { reason }
         })?;
         Self::from_json_value(&document)
     }

@@ -3,7 +3,7 @@ use std::{env, path::Path, sync::atomic::AtomicBool};
 fn main() -> Result<(), String> {
     let a = env::args().collect::<Vec<_>>();
     if a.len() == 2 && a[1] == "--discover" {
-        println!("{}", net::discover()?);
+        println!("{}", disc_library::json::to_string_from_serde(&net::discover()?));
         return Ok(());
     }
     if a.len() < 3 {
@@ -13,16 +13,16 @@ fn main() -> Result<(), String> {
     let f = AtomicBool::new(false);
     match a[2].as_str() {
         "list" => {
-            println!("{}",c.rpc("initialize",serde_json::json!({"protocolVersion":"2025-11-25","clientInfo":{"name":"disc-client","version":net::VERSION},"capabilities":{}}))?);
+            println!("{}", disc_library::json::to_string_from_serde(&c.rpc("initialize",serde_json::json!({"protocolVersion":"2025-11-25","clientInfo":{"name":"disc-client","version":net::VERSION},"capabilities":{}}))?));
             c.rpc("notifications/initialized", serde_json::json!({}))?;
-            println!("{}", c.rpc("tools/list", serde_json::json!({}))?)
+            println!("{}", disc_library::json::to_string_from_serde(&c.rpc("tools/list", serde_json::json!({}))?))
         }
         "call" if a.len() == 5 => println!(
             "{}",
-            c.call(
+            disc_library::json::to_string_from_serde(&c.call(
                 &a[3],
-                serde_json::from_str(&a[4]).map_err(|e| e.to_string())?
-            )?
+                disc_library::json::parse_str_to_serde(&a[4])?
+            )?)
         ),
         "render" if a.len() == 9 || a.len()==11 => c.render(
             Path::new(&a[3]),

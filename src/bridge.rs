@@ -658,7 +658,7 @@ impl StudioState {
             let raw = widget_val
                 .as_text()
                 .ok_or_else(|| "studio.json: capture_studio_widgets: expected text".to_owned())?;
-            let doc: V = serde_json::from_str(raw)
+            let doc: V = disc_library::json::parse_str_to_serde(raw)
                 .map_err(|e| format!("studio.json: capture_studio_widgets: {e}"))?;
             let (studio_widget, pad_widget) =
                 crate::capture_studio_widgets::validate_persisted_document(&doc)
@@ -3312,7 +3312,7 @@ impl Studio {
                 .limits
                 .get_text("capture_playbooks")
                 .ok()
-                .and_then(|raw| serde_json::from_str::<V>(&raw).ok())
+                .and_then(|raw| disc_library::json::parse_str_to_serde(&raw).ok())
                 .and_then(|opts| crate::engine_cli::playbook_limits(&opts).ok())
                 .unwrap_or_default();
             (enabled, dir, listing_limit, limits)
@@ -3607,7 +3607,7 @@ impl Studio {
     }
 
     fn guided_start(&self, args: &V) -> R<V> {
-        let request: crate::guided::Request = serde_json::from_value(args.clone()).map_err(|e| e.to_string())?;
+        let request = crate::guided::Request::from_value(args)?;
         let plan = request.resolve(crate::engine_cli::runtime_settings()?)?;
         if !plan.live() {
             return plan.archive();
@@ -5002,7 +5002,7 @@ impl Studio {
         let (result, event) = {
             let mut st = self.lock();
             let defaults = st.limits.get_text("studio_audio_mixer").map_err(|e| e.to_string())?;
-            let options = serde_json::from_str(&defaults).map_err(|e| format!("studio.json: studio_audio_mixer: {e}"))?;
+            let options = disc_library::json::parse_str_to_serde(&defaults).map_err(|e| format!("studio.json: studio_audio_mixer: {e}"))?;
             crate::sound::check_gain(&options, gain_db)?;
             let state = audio_track(&mut st, track)?;
             state.gain_db = gain_db;
@@ -5266,7 +5266,7 @@ impl Studio {
             let mut st = self.lock();
             if let Some(g) = gain_db {
                 let defaults = st.limits.get_text("studio_audio_mixer").map_err(|e| e.to_string())?;
-                let options = serde_json::from_str(&defaults)
+                let options = disc_library::json::parse_str_to_serde(&defaults)
                     .map_err(|e| format!("studio.json: studio_audio_mixer: {e}"))?;
                 crate::sound::check_gain(&options, g)?;
             }
@@ -5928,7 +5928,7 @@ impl Studio {
                 "playbooks": playbooks_json(&dir, st.limits.get_int("studio.playbook_listing").unwrap() as usize),
             })
         };
-        let text = serde_json::to_string_pretty(&bundle).map_err(|e| e.to_string())?;
+        let text = disc_library::json::to_string_pretty_from_serde(&bundle);
         let dir = home().join("studio-exports");
         fs::create_dir_all(&dir).s()?;
         let path = dir.join(format!("studio-export-{}.json", now_ms()));
@@ -5953,7 +5953,7 @@ impl Studio {
                 .limits
                 .get_text("capture_playbooks")
                 .map_err(|e| e.to_string())?;
-            let options = serde_json::from_str(&settings)
+            let options = disc_library::json::parse_str_to_serde(&settings)
                 .map_err(|e| format!("studio.json: capture_playbooks: {e}"))?;
             let limits = crate::engine_cli::playbook_limits(&options)?;
             (
@@ -5985,7 +5985,7 @@ impl Studio {
             .limits
             .get_text("capture_playbooks")
             .map_err(|e| e.to_string())?;
-        let options = serde_json::from_str(&settings)
+        let options = disc_library::json::parse_str_to_serde(&settings)
             .map_err(|e| format!("studio.json: capture_playbooks: {e}"))?;
         let limits = crate::engine_cli::playbook_limits(&options)?;
         capture_playbooks::with_limits(&limits, || {
@@ -6876,7 +6876,7 @@ impl Studio {
             if let Ok((w_val, origin)) = st.limits.get_with_origin("capture_studio_widgets") {
                 if origin != crate::settings_registry::Origin::BuiltInDefault {
                     if let Some(raw) = w_val.as_text() {
-                        if let Ok(mut doc) = serde_json::from_str::<V>(raw) {
+                        if let Ok(mut doc) = disc_library::json::parse_str_to_serde(raw) {
                             if let Some(state) = doc.get_mut("state").and_then(V::as_object_mut) {
                                 use crate::capture_studio_widgets::{
                                     legacy_compat::LEGACY_MACRO_PAD_WIDGET,
@@ -6889,7 +6889,7 @@ impl Studio {
                                 }
                                 st.limits.set_user(
                                     "capture_studio_widgets",
-                                    crate::settings_registry::SettingValue::Text(doc.to_string()),
+                                    crate::settings_registry::SettingValue::Text(disc_library::json::to_string_from_serde(&doc)),
                                 ).map_err(|e| e.to_string())?;
                             }
                         }
@@ -8370,7 +8370,7 @@ impl State {
         self.shared.studio.refresh_settings()?;
         let request = crate::engine_cli::operation_input(
             "midi_control",
-            &serde_json::to_string(args).unwrap_or_else(|_| "{}".to_owned()),
+            &disc_library::json::to_string_from_serde(args),
             true,
         )?;
         let result = crate::engine_cli::midi_control_operation_with_studio(
@@ -13597,10 +13597,7 @@ impl App for Desktop {
                 &merged,
                 &crate::engine_cli::library_catalog_config(),
                 Some(cancel),
-                &mut |event| {
-                    let value = serde_json::to_value(event).map_err(|e| e.to_string())?;
-                    on_event(&value)
-                },
+                &mut |event| on_event(&event.to_json_value()),
             );
         }
         let result = self.dispatch_cancellable(k, x, cancel)?;
@@ -13619,7 +13616,11 @@ impl App for Desktop {
             return crate::faded_color_media::operation(&merged, Some(cancel));
         }
         if k == "keyframe_restoration" {
-            return crate::engine_cli::operation_cancellable(k, &x.to_string(), cancel);
+            return crate::engine_cli::operation_cancellable(
+                k,
+                &disc_library::json::to_string_from_serde(x),
+                cancel,
+            );
         }
         if k == "teleprompter_overlay" {
             let merged = crate::engine_cli::operation_fields(k, x, false)?;
@@ -13666,12 +13667,7 @@ impl App for Desktop {
         if k == crate::portable_device_transfer::NAME {
             crate::engine_cli::sync_memory_budget_settings()?;
             let merged = crate::engine_cli::operation_fields(k, x, false)?;
-            let raw = crate::portable_device_transfer::operation_json(
-                &merged.to_string(),
-                Some(cancel),
-            )?;
-            return serde_json::from_str(&raw)
-                .map_err(|e| format!("portable_device_transfer response: {e}"));
+            return crate::engine_cli::portable_device_transfer_operation(&merged, Some(cancel));
         }
         if k == "teletext_subtitles" {
             let merged = crate::engine_cli::operation_fields(k, x, false)?;

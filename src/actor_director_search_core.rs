@@ -372,6 +372,20 @@ pub enum SearchStreamEvent {
     Summary { payload: Value },
 }
 
+impl SearchStreamEvent {
+    /// Convert this stream event to its wire JSON object without serde reflection.
+    pub fn to_json_value(&self) -> Value {
+        match self {
+            Self::LocalMatch { item } => json!({"event": "local_match", "item": item}),
+            Self::OnlineMatch { item } => json!({"event": "online_match", "item": item}),
+            Self::SourceError { source, error } => {
+                json!({"event": "source_error", "source": source, "error": error})
+            }
+            Self::Summary { payload } => json!({"event": "summary", "payload": payload}),
+        }
+    }
+}
+
 /// Durable per-catalog store of user credit edits and applied online credits.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct CreditsStore {

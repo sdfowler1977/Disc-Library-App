@@ -38,9 +38,6 @@ type R<T> = Result<T, String>;
 /// check whether a floating-point value lies strictly within `0..=u64::MAX`.
 const U64_EXCLUSIVE_UPPER_F64: f64 = 18_446_744_073_709_551_616.0;
 
-/// Maximum JSON nesting depth accepted by the in-house parser.
-const MAX_JSON_DEPTH: usize = 128;
-
 /// Maximum retries when allocating a collision-free staging file or folder.
 const MAX_STAGING_ATTEMPTS: usize = 64;
 
@@ -63,507 +60,17 @@ pub const STATE_FILE_NAME: &str = "generation.state";
 pub const CANCEL_FILE_NAME: &str = "cancel.request";
 
 // ---------------------------------------------------------------------------
-// In-house RFC 8259 JSON parser and serializer (R1: zero third-party JSON crate)
+// Shared in-house RFC 8259 JSON parser and serializer (`disc_library::json`)
 // ---------------------------------------------------------------------------
 
-#[derive(Clone, Debug, PartialEq)]
-pub(crate) enum JsonValue {
-    Null,
-    Bool(bool),
-    UInt(u64),
-    Int(i64),
-    Float(f64),
-    String(String),
-    Array(Vec<JsonValue>),
-    Object(Vec<(String, JsonValue)>),
-}
-
-impl JsonValue {
-    pub(crate) fn object(entries: Vec<(&str, JsonValue)>) -> Self {
-        JsonValue::Object(
-            entries
-                .into_iter()
-                .map(|(k, v)| (k.to_owned(), v))
-                .collect(),
-        )
-    }
-
-    pub(crate) fn get(&self, key: &str) -> Option<&JsonValue> {
-        match self {
-            JsonValue::Object(entries) => entries
-                .iter()
-                .rev()
-                .find(|(k, _)| k == key)
-                .map(|(_, v)| v),
-            _ => None,
-        }
-    }
-
-    pub(crate) fn set(&mut self, key: &str, value: JsonValue) {
-        if let JsonValue::Object(entries) = self {
-            if let Some((_, slot)) = entries.iter_mut().rev().find(|(k, _)| k == key) {
-                *slot = value;
-            } else {
-                entries.push((key.to_owned(), value));
-            }
-        }
-    }
-
-    pub(crate) fn as_str(&self) -> Option<&str> {
-        match self {
-            JsonValue::String(s) => Some(s.as_str()),
-            _ => None,
-        }
-    }
-
-    pub(crate) fn as_bool(&self) -> Option<bool> {
-        match self {
-            JsonValue::Bool(b) => Some(*b),
-            _ => None,
-        }
-    }
-
-    pub(crate) fn as_u64(&self) -> Option<u64> {
-        match self {
-            JsonValue::UInt(v) => Some(*v),
-            JsonValue::Int(v) => u64::try_from(*v).ok(),
-            _ => None,
-        }
-    }
-
-    pub(crate) fn as_f64(&self) -> Option<f64> {
-        match self {
-            JsonValue::UInt(v) => Some(*v as f64),
-            JsonValue::Int(v) => Some(*v as f64),
-            JsonValue::Float(v) => Some(*v),
-            _ => None,
-        }
-    }
-
-    pub(crate) fn as_array(&self) -> Option<&[JsonValue]> {
-        match self {
-            JsonValue::Array(items) => Some(items.as_slice()),
-            _ => None,
-        }
-    }
-
-    pub(crate) fn to_json_string(&self) -> String {
-        let mut out = String::new();
-        self.write_json(&mut out, None, 0);
-        out
-    }
-
-    pub(crate) fn to_json_pretty(&self) -> String {
-        let mut out = String::new();
-        self.write_json(&mut out, Some(2), 0);
-        out
-    }
-
-    fn write_json(&self, out: &mut String, indent: Option<usize>, depth: usize) {
-        match self {
-            JsonValue::Null => out.push_str("null"),
-            JsonValue::Bool(true) => out.push_str("true"),
-            JsonValue::Bool(false) => out.push_str("false"),
-            JsonValue::UInt(v) => out.push_str(&v.to_string()),
-            JsonValue::Int(v) => out.push_str(&v.to_string()),
-            JsonValue::Float(v) => {
-                if v.is_finite() {
-                    let s = v.to_string();
-                    out.push_str(&s);
-                    if !s.contains('.') && !s.contains('e') && !s.contains('E') {
-                        out.push_str(".0");
-                    }
-                } else {
-                    out.push_str("null");
-                }
-            }
-            JsonValue::String(s) => write_json_string(out, s),
-            JsonValue::Array(items) => {
-                if items.is_empty() {
-                    out.push_str("[]");
-                    return;
-                }
-                out.push('[');
-                for (idx, item) in items.iter().enumerate() {
-                    if idx > 0 {
-                        out.push(',');
-                    }
-                    if let Some(step) = indent {
-                        out.push('\n');
-                        push_spaces(out, (depth + 1) * step);
-                    }
-                    item.write_json(out, indent, depth + 1);
-                }
-                if let Some(step) = indent {
-                    out.push('\n');
-                    push_spaces(out, depth * step);
-                }
-                out.push(']');
-            }
-            JsonValue::Object(entries) => {
-                if entries.is_empty() {
-                    out.push_str("{}");
-                    return;
-                }
-                out.push('{');
-                for (idx, (key, value)) in entries.iter().enumerate() {
-                    if idx > 0 {
-                        out.push(',');
-                    }
-                    if let Some(step) = indent {
-                        out.push('\n');
-                        push_spaces(out, (depth + 1) * step);
-                    }
-                    write_json_string(out, key);
-                    out.push(':');
-                    if indent.is_some() {
-                        out.push(' ');
-                    }
-                    value.write_json(out, indent, depth + 1);
-                }
-                if let Some(step) = indent {
-                    out.push('\n');
-                    push_spaces(out, depth * step);
-                }
-                out.push('}');
-            }
-        }
-    }
-}
-
-fn push_spaces(out: &mut String, count: usize) {
-    for _ in 0..count {
-        out.push(' ');
-    }
-}
-
-fn write_json_string(out: &mut String, s: &str) {
-    out.push('"');
-    for ch in s.chars() {
-        match ch {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\u{08}' => out.push_str("\\b"),
-            '\u{0c}' => out.push_str("\\f"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 => {
-                use std::fmt::Write as _;
-                let _ = write!(out, "\\u{:04x}", c as u32);
-            }
-            c => out.push(c),
-        }
-    }
-    out.push('"');
-}
-
-struct JsonParser<'a> {
-    bytes: &'a [u8],
-    pos: usize,
-    depth: usize,
-}
-
-impl<'a> JsonParser<'a> {
-    fn new(text: &'a str) -> Self {
-        Self {
-            bytes: text.as_bytes(),
-            pos: 0,
-            depth: 0,
-        }
-    }
-
-    fn skip_ws(&mut self) {
-        while self.pos < self.bytes.len()
-            && matches!(self.bytes[self.pos], b' ' | b'\t' | b'\n' | b'\r')
-        {
-            self.pos += 1;
-        }
-    }
-
-    fn peek(&self) -> Option<u8> {
-        self.bytes.get(self.pos).copied()
-    }
-
-    fn parse_value(&mut self) -> R<JsonValue> {
-        self.skip_ws();
-        let b = self
-            .peek()
-            .ok_or_else(|| format!("{OPERATION}: unexpected end of JSON input"))?;
-        match b {
-            b'n' => self.parse_literal(b"null", JsonValue::Null),
-            b't' => self.parse_literal(b"true", JsonValue::Bool(true)),
-            b'f' => self.parse_literal(b"false", JsonValue::Bool(false)),
-            b'"' => self.parse_string().map(JsonValue::String),
-            b'[' => self.parse_array(),
-            b'{' => self.parse_object(),
-            b'-' | b'0'..=b'9' => self.parse_number(),
-            other => Err(format!(
-                "{OPERATION}: unexpected JSON byte 0x{other:02x} at offset {}",
-                self.pos
-            )),
-        }
-    }
-
-    fn parse_literal(&mut self, expected: &[u8], value: JsonValue) -> R<JsonValue> {
-        if self.bytes[self.pos..].starts_with(expected) {
-            self.pos += expected.len();
-            Ok(value)
-        } else {
-            Err(format!(
-                "{OPERATION}: invalid JSON literal at offset {}",
-                self.pos
-            ))
-        }
-    }
-
-    fn parse_string(&mut self) -> R<String> {
-        if self.peek() != Some(b'"') {
-            return Err(format!("{OPERATION}: expected JSON string"));
-        }
-        self.pos += 1;
-        let mut out = String::new();
-        while self.pos < self.bytes.len() {
-            let b = self.bytes[self.pos];
-            if b == b'"' {
-                self.pos += 1;
-                return Ok(out);
-            }
-            if b == b'\\' {
-                self.pos += 1;
-                let esc = *self
-                    .bytes
-                    .get(self.pos)
-                    .ok_or_else(|| format!("{OPERATION}: truncated JSON escape"))?;
-                self.pos += 1;
-                match esc {
-                    b'"' => out.push('"'),
-                    b'\\' => out.push('\\'),
-                    b'/' => out.push('/'),
-                    b'b' => out.push('\u{08}'),
-                    b'f' => out.push('\u{0c}'),
-                    b'n' => out.push('\n'),
-                    b'r' => out.push('\r'),
-                    b't' => out.push('\t'),
-                    b'u' => {
-                        let code = self.parse_hex4()?;
-                        if (0xD800..=0xDBFF).contains(&code) {
-                            if !self.bytes[self.pos..].starts_with(b"\\u") {
-                                return Err(format!(
-                                    "{OPERATION}: unpaired high UTF-16 surrogate in JSON string"
-                                ));
-                            }
-                            self.pos += 2;
-                            let low = self.parse_hex4()?;
-                            if !(0xDC00..=0xDFFF).contains(&low) {
-                                return Err(format!(
-                                    "{OPERATION}: invalid low UTF-16 surrogate in JSON string"
-                                ));
-                            }
-                            let combined =
-                                0x10000 + (((u32::from(code) - 0xD800) << 10) | (u32::from(low) - 0xDC00));
-                            let ch = char::from_u32(combined).ok_or_else(|| {
-                                format!("{OPERATION}: invalid Unicode scalar in JSON string")
-                            })?;
-                            out.push(ch);
-                        } else if (0xDC00..=0xDFFF).contains(&code) {
-                            return Err(format!(
-                                "{OPERATION}: unpaired low UTF-16 surrogate in JSON string"
-                            ));
-                        } else {
-                            let ch = char::from_u32(u32::from(code)).ok_or_else(|| {
-                                format!("{OPERATION}: invalid Unicode scalar in JSON string")
-                            })?;
-                            out.push(ch);
-                        }
-                    }
-                    other => {
-                        return Err(format!(
-                            "{OPERATION}: invalid JSON escape '\\{}'",
-                            other as char
-                        ));
-                    }
-                }
-            } else if b < 0x20 {
-                return Err(format!(
-                    "{OPERATION}: unescaped control character in JSON string"
-                ));
-            } else {
-                let slice = std::str::from_utf8(&self.bytes[self.pos..])
-                    .map_err(|e| format!("{OPERATION}: invalid UTF-8 in JSON string: {e}"))?;
-                let ch = slice.chars().next().ok_or_else(|| {
-                    format!("{OPERATION}: unexpected end of JSON string")
-                })?;
-                out.push(ch);
-                self.pos += ch.len_utf8();
-            }
-        }
-        Err(format!("{OPERATION}: unterminated JSON string"))
-    }
-
-    fn parse_hex4(&mut self) -> R<u16> {
-        if self.pos + 4 > self.bytes.len() {
-            return Err(format!("{OPERATION}: truncated \\u escape in JSON string"));
-        }
-        let hex = std::str::from_utf8(&self.bytes[self.pos..self.pos + 4])
-            .map_err(|_| format!("{OPERATION}: invalid hex in JSON \\u escape"))?;
-        let value = u16::from_str_radix(hex, 16)
-            .map_err(|_| format!("{OPERATION}: invalid hex in JSON \\u escape"))?;
-        self.pos += 4;
-        Ok(value)
-    }
-
-    fn parse_number(&mut self) -> R<JsonValue> {
-        let start = self.pos;
-        let negative = self.peek() == Some(b'-');
-        if negative {
-            self.pos += 1;
-        }
-        match self.peek() {
-            Some(b'0') => {
-                self.pos += 1;
-                if matches!(self.peek(), Some(b'0'..=b'9')) {
-                    return Err(format!("{OPERATION}: leading zero in JSON number"));
-                }
-            }
-            Some(b'1'..=b'9') => {
-                self.pos += 1;
-                while matches!(self.peek(), Some(b'0'..=b'9')) {
-                    self.pos += 1;
-                }
-            }
-            _ => return Err(format!("{OPERATION}: invalid JSON number at offset {start}")),
-        }
-        let mut is_float = false;
-        if self.peek() == Some(b'.') {
-            is_float = true;
-            self.pos += 1;
-            if !matches!(self.peek(), Some(b'0'..=b'9')) {
-                return Err(format!("{OPERATION}: invalid JSON fractional number"));
-            }
-            while matches!(self.peek(), Some(b'0'..=b'9')) {
-                self.pos += 1;
-            }
-        }
-        if matches!(self.peek(), Some(b'e' | b'E')) {
-            is_float = true;
-            self.pos += 1;
-            if matches!(self.peek(), Some(b'+' | b'-')) {
-                self.pos += 1;
-            }
-            if !matches!(self.peek(), Some(b'0'..=b'9')) {
-                return Err(format!("{OPERATION}: invalid JSON exponent"));
-            }
-            while matches!(self.peek(), Some(b'0'..=b'9')) {
-                self.pos += 1;
-            }
-        }
-        let token = std::str::from_utf8(&self.bytes[start..self.pos])
-            .map_err(|_| format!("{OPERATION}: invalid JSON number"))?;
-        if !is_float {
-            if negative {
-                if let Ok(signed) = token.parse::<i64>() {
-                    return Ok(JsonValue::Int(signed));
-                }
-            } else if let Ok(unsigned) = token.parse::<u64>() {
-                return Ok(JsonValue::UInt(unsigned));
-            }
-        }
-        let float = token
-            .parse::<f64>()
-            .map_err(|_| format!("{OPERATION}: invalid JSON number '{token}'"))?;
-        if !float.is_finite() {
-            return Err(format!("{OPERATION}: non-finite JSON number '{token}'"));
-        }
-        Ok(JsonValue::Float(float))
-    }
-
-    fn parse_array(&mut self) -> R<JsonValue> {
-        self.depth += 1;
-        if self.depth > MAX_JSON_DEPTH {
-            return Err(format!("{OPERATION}: JSON nesting exceeds {MAX_JSON_DEPTH}"));
-        }
-        self.pos += 1;
-        let mut items = Vec::new();
-        self.skip_ws();
-        if self.peek() == Some(b']') {
-            self.pos += 1;
-            self.depth -= 1;
-            return Ok(JsonValue::Array(items));
-        }
-        loop {
-            items.push(self.parse_value()?);
-            self.skip_ws();
-            match self.peek() {
-                Some(b',') => {
-                    self.pos += 1;
-                }
-                Some(b']') => {
-                    self.pos += 1;
-                    self.depth -= 1;
-                    return Ok(JsonValue::Array(items));
-                }
-                _ => return Err(format!("{OPERATION}: expected ',' or ']' in JSON array")),
-            }
-        }
-    }
-
-    fn parse_object(&mut self) -> R<JsonValue> {
-        self.depth += 1;
-        if self.depth > MAX_JSON_DEPTH {
-            return Err(format!("{OPERATION}: JSON nesting exceeds {MAX_JSON_DEPTH}"));
-        }
-        self.pos += 1;
-        let mut entries = Vec::new();
-        self.skip_ws();
-        if self.peek() == Some(b'}') {
-            self.pos += 1;
-            self.depth -= 1;
-            return Ok(JsonValue::Object(entries));
-        }
-        loop {
-            self.skip_ws();
-            let key = self.parse_string()?;
-            self.skip_ws();
-            if self.peek() != Some(b':') {
-                return Err(format!("{OPERATION}: expected ':' in JSON object"));
-            }
-            self.pos += 1;
-            let value = self.parse_value()?;
-            entries.push((key, value));
-            self.skip_ws();
-            match self.peek() {
-                Some(b',') => {
-                    self.pos += 1;
-                }
-                Some(b'}') => {
-                    self.pos += 1;
-                    self.depth -= 1;
-                    return Ok(JsonValue::Object(entries));
-                }
-                _ => return Err(format!("{OPERATION}: expected ',' or '}}' in JSON object")),
-            }
-        }
-    }
-}
+pub(crate) use disc_library::json::JsonValue;
 
 pub(crate) fn parse_json(text: &str) -> R<JsonValue> {
-    let mut parser = JsonParser::new(text);
-    let value = parser.parse_value()?;
-    parser.skip_ws();
-    if parser.pos != parser.bytes.len() {
-        return Err(format!(
-            "{OPERATION}: trailing characters after JSON value at offset {}",
-            parser.pos
-        ));
-    }
-    Ok(value)
+    disc_library::json::parse_str(text).map_err(|e| format!("{OPERATION}: {e}"))
 }
 
 fn parse_json_slice(bytes: &[u8]) -> R<JsonValue> {
-    let text = std::str::from_utf8(bytes)
-        .map_err(|e| format!("{OPERATION}: invalid UTF-8 JSON document: {e}"))?;
-    parse_json(text)
+    disc_library::json::parse_slice(bytes).map_err(|e| format!("{OPERATION}: {e}"))
 }
 
 // ---------------------------------------------------------------------------
@@ -1207,12 +714,12 @@ pub struct PreviewEntry {
 impl PreviewEntry {
     fn to_json(&self) -> JsonValue {
         JsonValue::object(vec![
-            ("timestamp_ms", JsonValue::UInt(self.timestamp_ms)),
+            ("timestamp_ms", JsonValue::uint(self.timestamp_ms)),
             ("kind", JsonValue::String(self.kind.name().to_owned())),
             (
                 "chapter",
                 match self.chapter {
-                    Some(n) => JsonValue::UInt(n as u64),
+                    Some(n) => JsonValue::uint(n as u64),
                     None => JsonValue::Null,
                 },
             ),
@@ -1299,34 +806,34 @@ struct Options {
 fn field_text(input: &JsonValue, key: &str, default: &str) -> String {
     match input.get(key) {
         Some(JsonValue::String(value)) => value.clone(),
-        Some(JsonValue::UInt(v)) => v.to_string(),
-        Some(JsonValue::Int(v)) => v.to_string(),
-        Some(JsonValue::Float(v)) => v.to_string(),
+        Some(JsonValue::Number(num)) => num.as_str().to_owned(),
         _ => default.to_owned(),
     }
 }
 
 fn field_uint(input: &JsonValue, key: &str, default: u32) -> R<u32> {
     match input.get(key) {
-        Some(JsonValue::UInt(v)) => {
-            u32::try_from(*v).map_err(|_| format!("The {key} is out of range"))
-        }
-        Some(JsonValue::Int(v)) => {
-            if *v < 0 {
-                Err(format!("The {key} must not be negative"))
+        Some(JsonValue::Number(num)) => {
+            if let Some(v) = num.as_u64() {
+                u32::try_from(v).map_err(|_| format!("The {key} is out of range"))
+            } else if let Some(v) = num.as_i64() {
+                if v < 0 {
+                    Err(format!("The {key} must not be negative"))
+                } else {
+                    u32::try_from(v).map_err(|_| format!("The {key} is out of range"))
+                }
+            } else if let Some(number) = num.as_f64() {
+                if !number.is_finite() || number.fract() != 0.0 {
+                    Err(format!("The {key} must be a whole number"))
+                } else if number < 0.0 {
+                    Err(format!("The {key} must not be negative"))
+                } else if number > f64::from(u32::MAX) {
+                    Err(format!("The {key} is out of range"))
+                } else {
+                    Ok(number as u32)
+                }
             } else {
-                u32::try_from(*v).map_err(|_| format!("The {key} is out of range"))
-            }
-        }
-        Some(JsonValue::Float(number)) => {
-            if !number.is_finite() || number.fract() != 0.0 {
-                Err(format!("The {key} must be a whole number"))
-            } else if *number < 0.0 {
-                Err(format!("The {key} must not be negative"))
-            } else if *number > f64::from(u32::MAX) {
                 Err(format!("The {key} is out of range"))
-            } else {
-                Ok(*number as u32)
             }
         }
         Some(JsonValue::Null) | None => Ok(default),
@@ -1336,21 +843,25 @@ fn field_uint(input: &JsonValue, key: &str, default: u32) -> R<u32> {
 
 fn field_u64(input: &JsonValue, key: &str, default: u64) -> R<u64> {
     match input.get(key) {
-        Some(JsonValue::UInt(v)) => Ok(*v),
-        Some(JsonValue::Int(v)) => {
-            u64::try_from(*v).map_err(|_| format!("The {key} must not be negative"))
-        }
-        Some(JsonValue::Float(number)) => {
-            if !number.is_finite() {
-                Err(format!("The {key} must be a whole number"))
-            } else if *number < 0.0 {
-                Err(format!("The {key} must not be negative"))
-            } else if number.fract() != 0.0 {
-                Err(format!("The {key} must be a whole number"))
-            } else if *number >= U64_EXCLUSIVE_UPPER_F64 {
-                Err(format!("The {key} is out of range"))
+        Some(JsonValue::Number(num)) => {
+            if let Some(v) = num.as_u64() {
+                Ok(v)
+            } else if let Some(v) = num.as_i64() {
+                u64::try_from(v).map_err(|_| format!("The {key} must not be negative"))
+            } else if let Some(number) = num.as_f64() {
+                if !number.is_finite() {
+                    Err(format!("The {key} must be a whole number"))
+                } else if number < 0.0 {
+                    Err(format!("The {key} must not be negative"))
+                } else if number.fract() != 0.0 {
+                    Err(format!("The {key} must be a whole number"))
+                } else if number >= U64_EXCLUSIVE_UPPER_F64 {
+                    Err(format!("The {key} is out of range"))
+                } else {
+                    Ok(number as u64)
+                }
             } else {
-                Ok(*number as u64)
+                Err(format!("The {key} is out of range"))
             }
         }
         Some(JsonValue::Null) | None => Ok(default),
@@ -1360,7 +871,7 @@ fn field_u64(input: &JsonValue, key: &str, default: u64) -> R<u64> {
 
 fn field_float(input: &JsonValue, key: &str, default: f64) -> R<f64> {
     match input.get(key) {
-        Some(v @ (JsonValue::UInt(_) | JsonValue::Int(_) | JsonValue::Float(_))) => v
+        Some(JsonValue::Number(num)) => num
             .as_f64()
             .filter(|n| n.is_finite())
             .ok_or_else(|| format!("The {key} must be a number")),
@@ -1372,8 +883,15 @@ fn field_float(input: &JsonValue, key: &str, default: f64) -> R<f64> {
 fn field_bool(input: &JsonValue, key: &str, default: bool) -> R<bool> {
     match input.get(key) {
         Some(JsonValue::Bool(flag)) => Ok(*flag),
-        Some(JsonValue::UInt(v)) => Ok(*v != 0),
-        Some(JsonValue::Int(v)) => Ok(*v != 0),
+        Some(JsonValue::Number(num)) => {
+            if let Some(v) = num.as_u64() {
+                Ok(v != 0)
+            } else if let Some(v) = num.as_i64() {
+                Ok(v != 0)
+            } else {
+                Err(format!("The {key} must be a switch"))
+            }
+        }
         Some(JsonValue::String(text)) => match text.trim() {
             "true" | "1" | "yes" | "on" => Ok(true),
             "false" | "0" | "no" | "off" => Ok(false),
@@ -1387,9 +905,7 @@ fn field_bool(input: &JsonValue, key: &str, default: bool) -> R<bool> {
 fn field_choice(input: &JsonValue, key: &str, names: &[&str], default: &str) -> R<String> {
     let value = match input.get(key) {
         Some(JsonValue::String(text)) => text.trim().to_string(),
-        Some(JsonValue::UInt(v)) => v.to_string(),
-        Some(JsonValue::Int(v)) => v.to_string(),
-        Some(JsonValue::Float(v)) => v.to_string(),
+        Some(JsonValue::Number(num)) => num.as_str().to_owned(),
         Some(JsonValue::Null) | None => return Ok(default.to_string()),
         Some(_) => return Err(format!("The {key} must be one of {}", names.join(", "))),
     };
@@ -1667,14 +1183,14 @@ impl Index {
         JsonValue::object(vec![
             ("operation", JsonValue::String(OPERATION.to_owned())),
             ("media_hash", JsonValue::String(self.media_hash.clone())),
-            ("duration_ms", JsonValue::UInt(self.duration_ms)),
-            ("interval_ms", JsonValue::UInt(self.interval_ms)),
+            ("duration_ms", JsonValue::uint(self.duration_ms)),
+            ("interval_ms", JsonValue::uint(self.interval_ms)),
             ("format", JsonValue::String(self.format.clone())),
-            ("width", JsonValue::UInt(u64::from(self.width))),
-            ("height", JsonValue::UInt(u64::from(self.height))),
+            ("width", JsonValue::uint(u64::from(self.width))),
+            ("height", JsonValue::uint(u64::from(self.height))),
             ("complete", JsonValue::Bool(self.complete)),
             ("cancelled", JsonValue::Bool(self.cancelled)),
-            ("planned_previews", JsonValue::UInt(self.planned_previews as u64)),
+            ("planned_previews", JsonValue::uint(self.planned_previews as u64)),
             (
                 "previews",
                 JsonValue::Array(self.entries.iter().map(PreviewEntry::to_json).collect()),
@@ -2730,7 +2246,7 @@ fn write_state(directory: &Path) -> R<()> {
     let document = JsonValue::object(vec![
         ("operation", JsonValue::String(OPERATION.to_owned())),
         ("state", JsonValue::String("running".to_owned())),
-        ("pid", JsonValue::UInt(u64::from(std::process::id()))),
+        ("pid", JsonValue::uint(u64::from(std::process::id()))),
     ]);
     let body = document.to_json_pretty();
     publish(&state_path(directory), body.as_bytes())
@@ -3434,21 +2950,21 @@ fn generate(
             ("action", JsonValue::String(options.action.name().to_owned())),
             ("output_dir", JsonValue::String(directory.display().to_string())),
             ("index", JsonValue::String(index_file.display().to_string())),
-            ("duration_ms", JsonValue::UInt(duration_ms)),
-            ("interval_ms", JsonValue::UInt(options.interval_ms)),
+            ("duration_ms", JsonValue::uint(duration_ms)),
+            ("interval_ms", JsonValue::uint(options.interval_ms)),
             (
                 "format",
                 JsonValue::String(options.format.extension().to_owned()),
             ),
-            ("thumbnail_width", JsonValue::UInt(u64::from(options.thumbnail_width))),
-            ("thumbnail_height", JsonValue::UInt(u64::from(cell_h))),
-            ("chapters", JsonValue::UInt(chapters.len() as u64)),
-            ("previews", JsonValue::UInt(0)),
-            ("planned_previews", JsonValue::UInt(planned_previews as u64)),
-            ("chapter_previews", JsonValue::UInt(0)),
-            ("interval_previews", JsonValue::UInt(0)),
-            ("bytes", JsonValue::UInt(0)),
-            ("threads", JsonValue::UInt(output.threads as u64)),
+            ("thumbnail_width", JsonValue::uint(u64::from(options.thumbnail_width))),
+            ("thumbnail_height", JsonValue::uint(u64::from(cell_h))),
+            ("chapters", JsonValue::uint(chapters.len() as u64)),
+            ("previews", JsonValue::uint(0)),
+            ("planned_previews", JsonValue::uint(planned_previews as u64)),
+            ("chapter_previews", JsonValue::uint(0)),
+            ("interval_previews", JsonValue::uint(0)),
+            ("bytes", JsonValue::uint(0)),
+            ("threads", JsonValue::uint(output.threads as u64)),
             ("accelerators_enabled", JsonValue::Bool(output.accelerators_enabled)),
             ("compute_device", JsonValue::String(output.compute_device)),
             ("compute_engine", JsonValue::String(output.compute_engine)),
@@ -3515,21 +3031,21 @@ fn generate(
         ("action", JsonValue::String(options.action.name().to_owned())),
         ("output_dir", JsonValue::String(directory.display().to_string())),
         ("index", JsonValue::String(index_file.display().to_string())),
-        ("duration_ms", JsonValue::UInt(index.duration_ms)),
-        ("interval_ms", JsonValue::UInt(options.interval_ms)),
+        ("duration_ms", JsonValue::uint(index.duration_ms)),
+        ("interval_ms", JsonValue::uint(options.interval_ms)),
         (
             "format",
             JsonValue::String(options.format.extension().to_owned()),
         ),
-        ("thumbnail_width", JsonValue::UInt(u64::from(options.thumbnail_width))),
-        ("thumbnail_height", JsonValue::UInt(u64::from(cell_h))),
-        ("chapters", JsonValue::UInt(chapters.len() as u64)),
-        ("previews", JsonValue::UInt(output.entries.len() as u64)),
-        ("planned_previews", JsonValue::UInt(planned_previews as u64)),
-        ("chapter_previews", JsonValue::UInt(chapter_previews as u64)),
-        ("interval_previews", JsonValue::UInt(interval_previews as u64)),
-        ("bytes", JsonValue::UInt(output.bytes)),
-        ("threads", JsonValue::UInt(output.threads as u64)),
+        ("thumbnail_width", JsonValue::uint(u64::from(options.thumbnail_width))),
+        ("thumbnail_height", JsonValue::uint(u64::from(cell_h))),
+        ("chapters", JsonValue::uint(chapters.len() as u64)),
+        ("previews", JsonValue::uint(output.entries.len() as u64)),
+        ("planned_previews", JsonValue::uint(planned_previews as u64)),
+        ("chapter_previews", JsonValue::uint(chapter_previews as u64)),
+        ("interval_previews", JsonValue::uint(interval_previews as u64)),
+        ("bytes", JsonValue::uint(output.bytes)),
+        ("threads", JsonValue::uint(output.threads as u64)),
         ("accelerators_enabled", JsonValue::Bool(output.accelerators_enabled)),
         ("compute_device", JsonValue::String(output.compute_device)),
         ("compute_engine", JsonValue::String(output.compute_engine)),
@@ -3587,12 +3103,12 @@ fn regenerate(options: &Options, directory: &Path, cancel: Option<&AtomicBool>) 
                 "reason",
                 JsonValue::String("the source has not changed".to_owned()),
             ),
-            ("previews", JsonValue::UInt(index.entries.len() as u64)),
+            ("previews", JsonValue::uint(index.entries.len() as u64)),
             (
                 "planned_previews",
-                JsonValue::UInt(index.planned_previews as u64),
+                JsonValue::uint(index.planned_previews as u64),
             ),
-            ("chapters", JsonValue::UInt(chapter_count as u64)),
+            ("chapters", JsonValue::uint(chapter_count as u64)),
         ]));
     }
     let incomplete_existing = existing
@@ -3884,15 +3400,15 @@ fn export(options: &Options, directory: &Path) -> R<JsonValue> {
                     .copy_from_slice(&cell[cell_row * cell_w..(cell_row + 1) * cell_w]);
             }
             cells.push(JsonValue::object(vec![
-                ("page", JsonValue::UInt(page as u64)),
-                ("row", JsonValue::UInt(row as u64)),
-                ("column", JsonValue::UInt(column as u64)),
-                ("timestamp_ms", JsonValue::UInt(entry.timestamp_ms)),
+                ("page", JsonValue::uint(page as u64)),
+                ("row", JsonValue::uint(row as u64)),
+                ("column", JsonValue::uint(column as u64)),
+                ("timestamp_ms", JsonValue::uint(entry.timestamp_ms)),
                 ("kind", JsonValue::String(entry.kind.name().to_owned())),
                 (
                     "chapter",
                     match entry.chapter {
-                        Some(n) => JsonValue::UInt(n as u64),
+                        Some(n) => JsonValue::uint(n as u64),
                         None => JsonValue::Null,
                     },
                 ),
@@ -3916,10 +3432,10 @@ fn export(options: &Options, directory: &Path) -> R<JsonValue> {
     let sheet_index = JsonValue::object(vec![
         ("operation", JsonValue::String(OPERATION.to_owned())),
         ("action", JsonValue::String("export".to_owned())),
-        ("sheet_width", JsonValue::UInt(sheet_w as u64)),
-        ("sheet_height", JsonValue::UInt(sheet_h as u64)),
-        ("rows", JsonValue::UInt(u64::from(options.sheet_rows))),
-        ("columns", JsonValue::UInt(u64::from(options.sheet_columns))),
+        ("sheet_width", JsonValue::uint(sheet_w as u64)),
+        ("sheet_height", JsonValue::uint(sheet_h as u64)),
+        ("rows", JsonValue::uint(u64::from(options.sheet_rows))),
+        ("columns", JsonValue::uint(u64::from(options.sheet_columns))),
         ("format", JsonValue::String(extension.to_owned())),
         ("cells", JsonValue::Array(cells)),
     ]);
@@ -3933,14 +3449,14 @@ fn export(options: &Options, directory: &Path) -> R<JsonValue> {
             "index",
             JsonValue::String(sheet_index_file.display().to_string()),
         ),
-        ("sheets", JsonValue::UInt(pages as u64)),
-        ("sheet_width", JsonValue::UInt(sheet_w as u64)),
-        ("sheet_height", JsonValue::UInt(sheet_h as u64)),
-        ("rows", JsonValue::UInt(u64::from(options.sheet_rows))),
-        ("columns", JsonValue::UInt(u64::from(options.sheet_columns))),
+        ("sheets", JsonValue::uint(pages as u64)),
+        ("sheet_width", JsonValue::uint(sheet_w as u64)),
+        ("sheet_height", JsonValue::uint(sheet_h as u64)),
+        ("rows", JsonValue::uint(u64::from(options.sheet_rows))),
+        ("columns", JsonValue::uint(u64::from(options.sheet_columns))),
         ("format", JsonValue::String(extension.to_owned())),
-        ("cells", JsonValue::UInt(index.entries.len() as u64)),
-        ("bytes", JsonValue::UInt(bytes)),
+        ("cells", JsonValue::uint(index.entries.len() as u64)),
+        ("bytes", JsonValue::uint(bytes)),
         (
             "files",
             JsonValue::Array(files.into_iter().map(JsonValue::String).collect()),
@@ -4008,12 +3524,12 @@ fn lookup(options: &Options, directory: &Path) -> R<JsonValue> {
     let chosen = chosen.or_else(|| index.entries.first());
     let preview = match chosen {
         Some(entry) => JsonValue::object(vec![
-            ("timestamp_ms", JsonValue::UInt(entry.timestamp_ms)),
+            ("timestamp_ms", JsonValue::uint(entry.timestamp_ms)),
             ("kind", JsonValue::String(entry.kind.name().to_owned())),
             (
                 "chapter",
                 match entry.chapter {
-                    Some(n) => JsonValue::UInt(n as u64),
+                    Some(n) => JsonValue::uint(n as u64),
                     None => JsonValue::Null,
                 },
             ),
@@ -4035,9 +3551,9 @@ fn lookup(options: &Options, directory: &Path) -> R<JsonValue> {
     let chapters: Vec<Chapter> = read_chapters(&options.source).unwrap_or_default();
     let chapter = match chapter_at(&chapters, position_ms) {
         Some((position, chapter)) => JsonValue::object(vec![
-            ("index", JsonValue::UInt(position as u64)),
+            ("index", JsonValue::uint(position as u64)),
             ("title", JsonValue::String(chapter.label.clone())),
-            ("start_ms", JsonValue::UInt(chapter.start_ms)),
+            ("start_ms", JsonValue::uint(chapter.start_ms)),
         ]),
         None => JsonValue::Null,
     };
@@ -4045,8 +3561,8 @@ fn lookup(options: &Options, directory: &Path) -> R<JsonValue> {
         ("operation", JsonValue::String(OPERATION.to_owned())),
         ("action", JsonValue::String("lookup".to_owned())),
         ("output_dir", JsonValue::String(directory.display().to_string())),
-        ("position_ms", JsonValue::UInt(position_ms)),
-        ("previews", JsonValue::UInt(index.entries.len() as u64)),
+        ("position_ms", JsonValue::uint(position_ms)),
+        ("previews", JsonValue::uint(index.entries.len() as u64)),
         ("preview", preview),
         ("chapter", chapter),
     ]))
@@ -4094,9 +3610,9 @@ fn status(options: &Options, directory: &Path) -> R<JsonValue> {
         ("complete", JsonValue::Bool(complete)),
         ("cancelled", JsonValue::Bool(cancelled)),
         ("up_to_date", JsonValue::Bool(up_to_date)),
-        ("previews", JsonValue::UInt(previews)),
-        ("planned_previews", JsonValue::UInt(planned_previews)),
-        ("chapters", JsonValue::UInt(chapters)),
+        ("previews", JsonValue::uint(previews)),
+        ("planned_previews", JsonValue::uint(planned_previews)),
+        ("chapters", JsonValue::uint(chapters)),
     ]))
 }
 
@@ -4116,7 +3632,7 @@ fn run(options: &Options, cancel: Option<&AtomicBool>) -> R<JsonValue> {
         Action::Status => status(options, &directory)?,
     };
     let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
-    answer.set("elapsed_ms", JsonValue::UInt(elapsed_ms));
+    answer.set("elapsed_ms", JsonValue::uint(elapsed_ms));
     Ok(answer)
 }
 

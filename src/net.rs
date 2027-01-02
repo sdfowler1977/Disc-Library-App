@@ -979,7 +979,7 @@ pub(crate) fn enrich_tool(entry: &mut V) {
     // Direct RPC fields and the local form share one declaration. File pickers
     // resolve documents locally, so their wire fields carry the contents.
     static FORM: std::sync::OnceLock<V> = std::sync::OnceLock::new();
-    let form = FORM.get_or_init(|| serde_json::from_str(
+    let form = FORM.get_or_init(|| disc_library::json::parse_str_to_serde(
         include_str!("ui_assets/widgets/widget.disc-library.operations.dzv3")
     ).expect("Operations form"));
     {
@@ -1140,7 +1140,7 @@ pub(crate) fn enrich_tool(entry: &mut V) {
 }
 pub fn input(root: &Path, id: &str) -> R<PathBuf> {
     let dir = root.join("uploads").join(uid(id)?);
-    let m: V = serde_json::from_slice(&fs::read(dir.join("meta")).s()?).s()?;
+    let m: V = disc_library::json::parse_slice_to_serde(&fs::read(dir.join("meta")).s()?)?;
     let p = dir.join(format!("video.{}", uid(field(&m, "extension")?)?));
     if !p.symlink_metadata().s()?.is_file() {
         return Err("Upload is not finalized".into());
@@ -1166,14 +1166,14 @@ fn reserve(root: &Path, x: &V) -> R<V> {
     let meta = json!({"size":n,"sha256":sha,"extension":ext});
     let _guard = IO.lock().unwrap();
     if !x["upload_id"].is_null() {
-        let old: V = serde_json::from_slice(&fs::read(dir.join("meta")).s()?).s()?;
+        let old: V = disc_library::json::parse_slice_to_serde(&fs::read(dir.join("meta")).s()?)?;
         if old != meta {
             return Err("The content identity changed".into());
         }
     } else {
         fs::create_dir_all(root.join("uploads")).s()?;
         fs::create_dir(&dir).s()?;
-        fs::write(dir.join("meta"), meta.to_string()).s()?;
+        fs::write(dir.join("meta"), disc_library::json::to_string_from_serde(&meta)).s()?;
         File::create_new(dir.join("part")).s()?;
     }
     let ready = input(root, &key).is_ok();
@@ -1192,7 +1192,7 @@ fn write_part(root: &Path, id: &str, off: u64, b: &[u8]) -> R<V> {
     }
     let _guard = IO.lock().unwrap();
     let d = root.join("uploads").join(uid(id)?);
-    let m: V = serde_json::from_slice(&fs::read(d.join("meta")).s()?).s()?;
+    let m: V = disc_library::json::parse_slice_to_serde(&fs::read(d.join("meta")).s()?)?;
     let mut f = File::options().append(true).open(d.join("part")).s()?;
     let n = f.metadata().s()?.len();
     if off != n || n + b.len() as u64 > number(&m, "size")? {
@@ -1203,7 +1203,7 @@ fn write_part(root: &Path, id: &str, off: u64, b: &[u8]) -> R<V> {
 }
 fn finish(root: &Path, key: &str) -> R<V> {
     let d = root.join("uploads").join(uid(key)?);
-    let m: V = serde_json::from_slice(&fs::read(d.join("meta")).s()?).s()?;
+    let m: V = disc_library::json::parse_slice_to_serde(&fs::read(d.join("meta")).s()?)?;
     if input(root, key).is_err() {
         let p = d.join("part");
         let f = File::options().append(true).open(&p).s()?;
@@ -1351,71 +1351,7 @@ fn matches_schema_prop(d: &V, v: &V) -> bool {
 /// module compiled into every crate root (main, node, client); the CLI reaches
 /// it through `engine_cli::reject_duplicate_json_keys`.
 pub(crate) fn check_no_duplicate_keys(raw: &[u8]) -> Result<(), String> {
-    let Ok(text) = std::str::from_utf8(raw) else {
-        return Ok(());
-    };
-    let bytes = text.as_bytes();
-    let mut stack: Vec<Option<(std::collections::BTreeSet<String>, bool)>> = Vec::new();
-    let mut i = 0usize;
-    while i < bytes.len() {
-        match bytes[i] {
-            b' ' | b'\t' | b'\r' | b'\n' => i += 1,
-            b'{' => {
-                if let Some(Some((_, exp))) = stack.last_mut() {
-                    *exp = false;
-                }
-                stack.push(Some((std::collections::BTreeSet::new(), true)));
-                i += 1;
-            }
-            b'}' => {
-                let _ = stack.pop();
-                i += 1;
-            }
-            b'[' => {
-                if let Some(Some((_, exp))) = stack.last_mut() {
-                    *exp = false;
-                }
-                stack.push(None);
-                i += 1;
-            }
-            b']' => {
-                let _ = stack.pop();
-                i += 1;
-            }
-            b',' => {
-                if let Some(Some((_, exp))) = stack.last_mut() {
-                    *exp = true;
-                }
-                i += 1;
-            }
-            b'"' => {
-                let start = i;
-                i += 1;
-                while i < bytes.len() {
-                    match bytes[i] {
-                        b'\\' => i = (i + 2).min(bytes.len()),
-                        b'"' => {
-                            i += 1;
-                            break;
-                        }
-                        _ => i += 1,
-                    }
-                }
-                if let Some(Some((seen, exp))) = stack.last_mut() {
-                    if *exp {
-                        *exp = false;
-                        if let Ok(decoded) = serde_json::from_str::<String>(&text[start..i]) {
-                            if !seen.insert(decoded.clone()) {
-                                return Err(format!("Duplicate JSON key {decoded:?}"));
-                            }
-                        }
-                    }
-                }
-            }
-            _ => i += 1,
-        }
-    }
-    Ok(())
+    disc_library::json::check_no_duplicate_keys(raw)
 }
 
 #[path = "operation_contract/validation.rs"]
@@ -1465,7 +1401,7 @@ pub(crate) fn normalize_operation(name: &str, args: &V) -> R<V> {
     if name == "hotkey_macros" {
         if let Some(encoded) = request["bindings"].as_str() {
             check_no_duplicate_keys(encoded.as_bytes())?;
-            let bindings: V = serde_json::from_str(encoded)
+            let bindings: V = disc_library::json::parse_str_to_serde(encoded)
                 .map_err(|e| format!("Invalid hotkey_macros.bindings: {e}"))?;
             if !(bindings.is_object() || bindings.is_array()) {
                 return Err("Expected an object or array in hotkey_macros.bindings".into());
@@ -1487,7 +1423,7 @@ fn operation_payload(name: &str, args: &V) -> R<V> {
                 V::Object(_) => req.clone(),
                 V::String(text) => {
                     check_no_duplicate_keys(text.as_bytes())?;
-                    serde_json::from_str::<serde_json::Map<String, V>>(text)
+                    disc_library::json::parse_str_to_serde_map(text)
                         .map(V::Object)
                         .map_err(|e| format!("Invalid {name} request: {e}"))?
                 }
@@ -1529,7 +1465,7 @@ fn operation_payload(name: &str, args: &V) -> R<V> {
                 return Err("Invalid input".into());
             }
             check_no_duplicate_keys(text.as_bytes())?;
-            serde_json::from_str::<serde_json::Map<String,V>>(text)
+            disc_library::json::parse_str_to_serde_map(text)
                 .map(V::Object).map_err(|e| format!("Invalid {name} input: {e}"))
         }
         _ => Err("Operation input must be a JSON object or JSON text".into()),
@@ -1656,7 +1592,7 @@ fn command_checked_with_cancel(
         });
         if !ok || !enum_ok {
             if d["enum"].is_array() {
-                let shown: String = v.to_string().chars().take(80).collect();
+                let shown: String = disc_library::json::to_string_from_serde(v).chars().take(80).collect();
                 return Err((-32602, format!("Invalid {key}: {shown}")));
             }
             return Err((-32602, format!("Invalid {key}")));
@@ -1798,10 +1734,10 @@ fn rpc_with_state(a: &dyn App, state: Option<&ServerState>, b: &V) -> Option<V> 
         }
         "resources/templates/list" => json!({"resourceTemplates":[]}),
         "resources/read" if p["uri"] == QUEUE => {
-            json!({"contents":[{"uri":QUEUE,"mimeType":"application/json","text":a.queue().to_string()}]})
+            json!({"contents":[{"uri":QUEUE,"mimeType":"application/json","text":disc_library::json::to_string_from_serde(&a.queue())}]})
         }
         "resources/read" if p["uri"] == EVENTS => {
-            json!({"contents":[{"uri":EVENTS,"mimeType":"application/json","text":a.events().to_string()}]})
+            json!({"contents":[{"uri":EVENTS,"mimeType":"application/json","text":disc_library::json::to_string_from_serde(&a.events())}]})
         }
         "resources/subscribe" | "resources/unsubscribe"
             if p["uri"] == QUEUE || p["uri"] == EVENTS =>
@@ -1819,7 +1755,7 @@ fn rpc_with_state(a: &dyn App, state: Option<&ServerState>, b: &V) -> Option<V> 
                     // Preserve per-item results when a library batch has scoped I/O failures.
                     let failed = p["name"] == "library_export"
                         && result["errors"].as_array().is_some_and(|errors| !errors.is_empty());
-                    json!({"content":[{"type":"text","text":result.to_string()}],"structuredContent":result,"isError":failed})
+                    json!({"content":[{"type":"text","text":disc_library::json::to_string_from_serde(&result)}],"structuredContent":result,"isError":failed})
                 }
                 Err(e) => json!({"content":[{"type":"text","text":e}],"isError":true}),
             }
@@ -2888,7 +2824,7 @@ fn parse_a2a_send_params(state: &ServerState, p: &V) -> Result<ParsedA2aSend, (i
                     .get("data")
                     .and_then(V::as_object)
                     .ok_or((-32602, "A data part needs a data object".to_string()))?;
-                context.push(format!("data {}", V::Object(data.clone())));
+                context.push(format!("data {}", disc_library::json::to_string_from_serde(&V::Object(data.clone()))));
             }
             other => return Err((-32602, format!("Unknown message part kind {other:?}"))),
         }
@@ -3057,7 +2993,7 @@ fn interop_run(
     if goal.starts_with('{') {
         check_no_duplicate_keys(goal.as_bytes()).map_err(|e| (-32602, e))?;
     }
-    if let Ok(value) = serde_json::from_str::<V>(goal) {
+    if let Ok(value) = disc_library::json::parse_str_to_serde(goal) {
         if let Some(map) = value.as_object() {
             if let Some(op_val) = map.get("operation") {
                 let Some(operation) = op_val.as_str().filter(|s| !s.is_empty()) else {
@@ -3089,7 +3025,7 @@ fn interop_run(
                     ));
                 }
                 return with_operation_token(cancel, || command_checked(a, operation, &arguments))
-                    .map(|result| result.to_string());
+                    .map(|result| disc_library::json::to_string_from_serde(&result));
             }
             if goal.starts_with('{') {
                 return Err((
@@ -3288,22 +3224,22 @@ fn serve(
             Ok(v) => v,
             Err(msg) => {
                 let body = json!({"error": msg});
-                return reply(&mut s, "400 Bad Request", json, body.to_string().as_bytes());
+                return reply(&mut s, "400 Bad Request", json, disc_library::json::to_string_from_serde(&body).as_bytes());
             }
         };
         let host_hdr = get("host");
         let card = a2a_agent_card(a, Some(host_hdr), negotiated);
         let extra = format!("{json}A2A-Version: {negotiated}\r\n");
-        return reply(&mut s, "200 OK", &extra, card.to_string().as_bytes());
+        return reply(&mut s, "200 OK", &extra, disc_library::json::to_string_from_serde(&card).as_bytes());
     }
     if path == "/mcp" {
         if !endpoint_served(a, endpoints, 0) {
-            let id = serde_json::from_slice::<V>(&b)
+            let id = disc_library::json::parse_slice_to_serde(&b)
                 .ok()
                 .and_then(|call| call.get("id").cloned())
                 .unwrap_or(V::Null);
             let body = json!({"jsonrpc":"2.0","id":id,"error":{"code":-32601,"message":"The MCP endpoint is switched off"}});
-            return reply(&mut s, "200 OK", json, body.to_string().as_bytes());
+            return reply(&mut s, "200 OK", json, disc_library::json::to_string_from_serde(&body).as_bytes());
         }
         if !matches!(
             get("MCP-Protocol-Version"),
@@ -3344,13 +3280,13 @@ fn serve(
                 let mut sent = false;
                 if sub_queue && now_queue != prev_queue {
                     let msg = json!({"jsonrpc":"2.0","method":"notifications/resources/updated","params":{"uri":QUEUE}});
-                    write!(s, "event: message\ndata: {msg}\n\n").s()?;
+                    write!(s, "event: message\ndata: {}\n\n", disc_library::json::to_string_from_serde(&msg)).s()?;
                     prev_queue = now_queue;
                     sent = true;
                 }
                 if sub_events && now_events != prev_events {
                     let msg = json!({"jsonrpc":"2.0","method":"notifications/resources/updated","params":{"uri":EVENTS}});
-                    write!(s, "event: message\ndata: {msg}\n\n").s()?;
+                    write!(s, "event: message\ndata: {}\n\n", disc_library::json::to_string_from_serde(&msg)).s()?;
                     prev_events = now_events;
                     sent = true;
                 }
@@ -3370,7 +3306,7 @@ fn serve(
                 b"",
             );
         }
-        let call = match serde_json::from_slice::<V>(&b) {
+        let call = match disc_library::json::parse_slice_to_serde(&b) {
             Ok(x) => x,
             Err(_) => return reply(
                 &mut s,
@@ -3386,7 +3322,7 @@ fn serve(
             } else {
                 json!({"jsonrpc":"2.0","id":id,"error":{"code":-32602,"message":dup_err}})
             };
-            return reply(&mut s, "200 OK", json, err_payload.to_string().as_bytes());
+            return reply(&mut s, "200 OK", json, disc_library::json::to_string_from_serde(&err_payload).as_bytes());
         }
         let mut reply_headers = json.to_string();
         if call["method"] == "initialize" {
@@ -3452,7 +3388,7 @@ fn serve(
                             "method": "notifications/progress",
                             "params": event,
                         });
-                        write!(s, "event: message\ndata: {note}\n\n").s()?;
+                        write!(s, "event: message\ndata: {}\n\n", disc_library::json::to_string_from_serde(&note)).s()?;
                         s.flush().s()?;
                         Ok(())
                     },
@@ -3462,7 +3398,7 @@ fn serve(
                         "jsonrpc": "2.0",
                         "id": id,
                         "result": {
-                            "content": [{"type": "text", "text": result.to_string()}],
+                            "content": [{"type": "text", "text": disc_library::json::to_string_from_serde(&result)}],
                             "structuredContent": result,
                             "isError": false
                         }
@@ -3482,14 +3418,14 @@ fn serve(
                         "error": {"code": code, "message": message}
                     }),
                 };
-                write!(s, "event: message\ndata: {final_msg}\n\n").s()?;
+                write!(s, "event: message\ndata: {}\n\n", disc_library::json::to_string_from_serde(&final_msg)).s()?;
                 s.flush().s()?;
                 return Ok(());
             }
         }
         return match rpc_with_state(a, Some(state), &call) {
             None => reply(&mut s, "202 Accepted", "", b""),
-            Some(x) => reply(&mut s, "200 OK", &reply_headers, x.to_string().as_bytes()),
+            Some(x) => reply(&mut s, "200 OK", &reply_headers, disc_library::json::to_string_from_serde(&x).as_bytes()),
         };
     }
     if path == "/stream/actor_director_tag_search" {
@@ -3504,7 +3440,7 @@ fn serve(
         if method != "POST" {
             return reply(&mut s, "405 Method Not Allowed", "Allow: POST\r\n", b"");
         }
-        let params = match serde_json::from_slice::<V>(&b) {
+        let params = match disc_library::json::parse_slice_to_serde(&b) {
             Ok(x) => x,
             Err(_) => {
                 return reply(
@@ -3520,7 +3456,7 @@ fn serve(
                 &mut s,
                 "400 Bad Request",
                 json,
-                json!({"error": dup_err}).to_string().as_bytes(),
+                disc_library::json::to_string_from_serde(&json!({"error": dup_err})).as_bytes(),
             );
         }
         let sse = get("accept").contains("text/event-stream");
@@ -3545,11 +3481,12 @@ fn serve(
                     .s()?;
                     started = true;
                 }
+                let encoded = disc_library::json::to_string_from_serde(event);
                 if sse {
                     let ev_name = event["event"].as_str().unwrap_or("message");
-                    write!(s, "event: {ev_name}\ndata: {event}\n\n").s()?;
+                    write!(s, "event: {ev_name}\ndata: {encoded}\n\n").s()?;
                 } else {
-                    writeln!(s, "{event}").s()?;
+                    writeln!(s, "{encoded}").s()?;
                 }
                 s.flush().s()?;
                 Ok(())
@@ -3561,10 +3498,10 @@ fn serve(
                     &mut s,
                     "400 Bad Request",
                     json,
-                    json!({"error": message}).to_string().as_bytes(),
+                    disc_library::json::to_string_from_serde(&json!({"error": message})).as_bytes(),
                 );
             }
-            let err_event = json!({"event": "error", "error": message});
+            let err_event = disc_library::json::to_string_from_serde(&json!({"event": "error", "error": message}));
             if sse {
                 let _ = write!(s, "event: error\ndata: {err_event}\n\n");
             } else {
@@ -3581,7 +3518,7 @@ fn serve(
         if method != "POST" {
             return reply(&mut s, "405 Method Not Allowed", "Allow: POST\r\n", b"");
         }
-        let call = match serde_json::from_slice::<V>(&b) {
+        let call = match disc_library::json::parse_slice_to_serde(&b) {
             Ok(x) => x,
             Err(_) => return reply(
                 &mut s,
@@ -3593,12 +3530,12 @@ fn serve(
         if !endpoint_served(a, endpoints, slot) {
             let id = call.get("id").cloned().unwrap_or(V::Null);
             let body = json!({"jsonrpc":"2.0","id":id,"error":{"code":-32601,"message":format!("The {name} endpoint is switched off")}});
-            return reply(&mut s, "200 OK", json, body.to_string().as_bytes());
+            return reply(&mut s, "200 OK", json, disc_library::json::to_string_from_serde(&body).as_bytes());
         }
         if let Err(dup_err) = check_no_duplicate_keys(&b) {
             let id = call.get("id").cloned().unwrap_or(V::Null);
             let body = json!({"jsonrpc":"2.0","id":id,"error":{"code":-32602,"message":dup_err}});
-            return reply(&mut s, "200 OK", json, body.to_string().as_bytes());
+            return reply(&mut s, "200 OK", json, disc_library::json::to_string_from_serde(&body).as_bytes());
         }
         let mut resp_headers = json.to_string();
         if !acp {
@@ -3611,7 +3548,7 @@ fn serve(
                 Err(msg) => {
                     let id = call.get("id").cloned().unwrap_or(V::Null);
                     let body = json!({"jsonrpc":"2.0","id":id,"error":{"code":-32602,"message":msg}});
-                    return reply(&mut s, "400 Bad Request", json, body.to_string().as_bytes());
+                    return reply(&mut s, "400 Bad Request", json, disc_library::json::to_string_from_serde(&body).as_bytes());
                 }
             };
             resp_headers.push_str(&format!("A2A-Version: {negotiated}\r\n"));
@@ -3623,14 +3560,14 @@ fn serve(
                     Some(p) if p.is_object() => p,
                     Some(_) => {
                         let body = json!({"jsonrpc":"2.0","id":id,"error":{"code":-32602,"message":"Invalid params: the params field must be a JSON object"}});
-                        return reply(&mut s, "200 OK", &resp_headers, body.to_string().as_bytes());
+                        return reply(&mut s, "200 OK", &resp_headers, disc_library::json::to_string_from_serde(&body).as_bytes());
                     }
                 };
                 let parsed = match parse_a2a_send_params(state, params) {
                     Ok(parsed) => parsed,
                     Err((code, message)) => {
                         let body = json!({"jsonrpc":"2.0","id":id,"error":{"code":code,"message":message}});
-                        return reply(&mut s, "200 OK", &resp_headers, body.to_string().as_bytes());
+                        return reply(&mut s, "200 OK", &resp_headers, disc_library::json::to_string_from_serde(&body).as_bytes());
                     }
                 };
                 let task_id = random();
@@ -3655,7 +3592,7 @@ fn serve(
                         "final": false,
                     }
                 });
-                write!(s, "data: {working_evt}\n\n").s()?;
+                write!(s, "data: {}\n\n", disc_library::json::to_string_from_serde(&working_evt)).s()?;
                 let _ = s.flush();
                 match interop_run(a, &parsed.goal, &parsed.context, parsed.image.as_deref(), &cancel) {
                     Ok(answer) => {
@@ -3685,7 +3622,7 @@ fn serve(
                                     "final": true,
                                 }
                             });
-                            write!(s, "data: {cancel_evt}\n\n").s()?;
+                            write!(s, "data: {}\n\n", disc_library::json::to_string_from_serde(&cancel_evt)).s()?;
                         } else {
                             let art_evt = json!({
                                 "jsonrpc": "2.0",
@@ -3697,7 +3634,7 @@ fn serve(
                                     "artifact": artifact,
                                 }
                             });
-                            write!(s, "data: {art_evt}\n\n").s()?;
+                            write!(s, "data: {}\n\n", disc_library::json::to_string_from_serde(&art_evt)).s()?;
                             let done_evt = json!({
                                 "jsonrpc": "2.0",
                                 "id": id,
@@ -3719,7 +3656,7 @@ fn serve(
                                     "final": true,
                                 }
                             });
-                            write!(s, "data: {done_evt}\n\n").s()?;
+                            write!(s, "data: {}\n\n", disc_library::json::to_string_from_serde(&done_evt)).s()?;
                         }
                     }
                     Err((code, message)) => {
@@ -3740,14 +3677,14 @@ fn serve(
                                     "final": true,
                                 }
                             });
-                            write!(s, "data: {cancel_evt}\n\n").s()?;
+                            write!(s, "data: {}\n\n", disc_library::json::to_string_from_serde(&cancel_evt)).s()?;
                         } else {
                             let err_evt = json!({
                                 "jsonrpc": "2.0",
                                 "id": id,
                                 "error": {"code": code, "message": message},
                             });
-                            write!(s, "data: {err_evt}\n\n").s()?;
+                            write!(s, "data: {}\n\n", disc_library::json::to_string_from_serde(&err_evt)).s()?;
                         }
                     }
                 }
@@ -3756,7 +3693,7 @@ fn serve(
         }
         return match agent_envelope(a, state, &call, acp) {
             None => reply(&mut s, "202 Accepted", "", b""),
-            Some(x) => reply(&mut s, "200 OK", &resp_headers, x.to_string().as_bytes()),
+            Some(x) => reply(&mut s, "200 OK", &resp_headers, disc_library::json::to_string_from_serde(&x).as_bytes()),
         };
     }
     let action = (|| -> R<()> {
@@ -3765,7 +3702,7 @@ fn serve(
             .filter(|_| method == "PUT")
         {
             let v = write_part(&a.root(), id, get("Upload-Offset").parse().s()?, &b)?;
-            return reply(&mut s, "200 OK", json, v.to_string().as_bytes());
+            return reply(&mut s, "200 OK", json, disc_library::json::to_string_from_serde(&v).as_bytes());
         }
         if let Some(id) = path
             .strip_prefix("/video/output/")
@@ -4151,14 +4088,14 @@ impl Client {
             "POST",
             "/mcp",
             "Content-Type: application/json\r\n",
-            m.to_string().as_bytes(),
+            disc_library::json::to_string_from_serde(&m).as_bytes(),
         )?;
         if b.is_empty() {
             return Ok(V::Null);
         }
-        let v: V = serde_json::from_slice(&b).s()?;
+        let v: V = disc_library::json::parse_slice_to_serde(&b)?;
         if !v["error"].is_null() {
-            return Err(v["error"].to_string());
+            return Err(disc_library::json::to_string_from_serde(&v["error"]));
         }
         Ok(v["result"].clone())
     }
@@ -4173,12 +4110,11 @@ impl Client {
         if !r["structuredContent"].is_null() {
             return Ok(r["structuredContent"].clone());
         }
-        serde_json::from_str(
+        disc_library::json::parse_str_to_serde(
             r["content"][0]["text"]
                 .as_str()
                 .ok_or("Missing structured result")?,
         )
-        .s()
     }
     pub fn negotiate(&self) -> R<V> {
         let hello=self.rpc("initialize",json!({"protocolVersion":VERSION,"capabilities":{},"clientInfo":{"name":"disc-library","version":VERSION}}))?;
@@ -4324,7 +4260,7 @@ impl Client {
             .to_lowercase();
         let stamp = out.with_extension("transfer");
         let mut rec: V =
-            serde_json::from_slice(&fs::read(&stamp).unwrap_or_default()).unwrap_or(json!({}));
+            disc_library::json::parse_slice_to_serde(&fs::read(&stamp).unwrap_or_default()).unwrap_or(json!({}));
         let identity = format!(
             "{}-{sha}-{}-{}-{engine}-{device}-{quality:?}",
             self.addr, geometry.0, geometry.1
@@ -4340,7 +4276,7 @@ impl Client {
         let id = field(&up, "upload_id")?.to_string();
         rec["upload_id"] = json!(id);
         params["upload_id"] = json!(id);
-        fs::write(&stamp, rec.to_string()).s()?;
+        fs::write(&stamp, disc_library::json::to_string_from_serde(&rec)).s()?;
         let mut f = File::open(video).s()?;
         let mut b = vec![0; CHUNK];
         let mut failed = 0;
@@ -4368,7 +4304,7 @@ impl Client {
                 &b[..size],
             ) {
                 Ok(data) => {
-                    up = serde_json::from_slice(&data).s()?;
+                    up = disc_library::json::parse_slice_to_serde(&data)?;
                     failed = 0
                 }
                 Err(e) => {
@@ -4389,7 +4325,7 @@ impl Client {
             let result=self.call("request_upscale",req)?;
             job = field(&result, "job_id")?.into();
             rec["job_id"] = json!(job);
-            fs::write(&stamp, rec.to_string()).s()?;
+            fs::write(&stamp, disc_library::json::to_string_from_serde(&rec)).s()?;
         }
         let q = json!({"job_id":job});
         loop {
@@ -4402,7 +4338,7 @@ impl Client {
                 Some("Saved") => break,
                 Some("Attention" | "Needs selection" | "Stopped") => {
                     rec["job_id"] = V::Null;
-                    fs::write(&stamp, rec.to_string()).s()?;
+                    fs::write(&stamp, disc_library::json::to_string_from_serde(&rec)).s()?;
                     return Err(s["message"].as_str().unwrap_or("Worker failed").into());
                 }
                 _ => {}

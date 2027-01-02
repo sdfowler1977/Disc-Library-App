@@ -159,9 +159,11 @@ fn capture_test_duration(value: Option<&str>) -> R<u64> {
 #[inline(never)]
 fn cli_widget_diagnostics() -> R<String> {
     let operations = include_str!("ui_assets/widgets/widget.disc-library.operations.dzv3");
-    let document: serde_json::Value = serde_json::from_str(operations)
+    let document = disc_library::json::parse_str(operations)
         .map_err(|e| format!("Operations declaration: {e}"))?;
-    if document["content_digest"] != crate::capture_studio_widgets::canonical_digest(operations) {
+    if document.get("content_digest").and_then(|v| v.as_str())
+        != Some(crate::capture_studio_widgets::canonical_digest(operations).as_str())
+    {
         return Err("Operations declaration digest mismatch".into());
     }
     crate::capture_studio_widgets::diagnose_shipped_declarations()
@@ -191,20 +193,28 @@ fn cli_operation(name: &str, args: &[String]) -> R<String> {
         return Ok(crate::library_search::cli_help());
     }
     let input = crate::engine_cli::operation_arguments(name, args)?;
+    let parsed_input = disc_library::json::parse_str(&input).ok();
     let watch_start = name == "render_queue"
-        && serde_json::from_str::<serde_json::Value>(&input)
-            .is_ok_and(|value| value["action"] == "watch_start");
+        && parsed_input
+            .as_ref()
+            .and_then(|value| value.get("action"))
+            .and_then(|v| v.as_str())
+            == Some("watch_start");
     let dlna_start = name == "dlna"
-        && serde_json::from_str::<serde_json::Value>(&input)
-            .is_ok_and(|value| value["action"] == "start");
+        && parsed_input
+            .as_ref()
+            .and_then(|value| value.get("action"))
+            .and_then(|v| v.as_str())
+            == Some("start");
     let watch_folder_stream = name == "watch_folder_auto_convert"
-        && serde_json::from_str::<serde_json::Value>(&input).is_ok_and(|value| {
-            value["action"] == "watch" && value.get("duration_ms").and_then(|v| v.as_u64()).is_none()
+        && parsed_input.as_ref().is_some_and(|value| {
+            value.get("action").and_then(|v| v.as_str()) == Some("watch")
+                && value.get("duration_ms").and_then(|v| v.as_u64()).is_none()
         });
     if watch_folder_stream {
         let resolved = crate::engine_cli::operation_input(name, &input, false)?;
         let summary = crate::watch_folder_convert_live::watch_cli_stream(&resolved)?;
-        return Ok(summary.to_string());
+        return Ok(disc_library::json::to_string_from_serde(&summary));
     }
     if name == crate::actor_director_tag_search::NAME {
         disc_os_ffi::fs::install_shutdown_handler();
@@ -221,7 +231,7 @@ fn cli_operation(name: &str, args: &[String]) -> R<String> {
                 &crate::engine_cli::library_catalog_config(),
                 None,
                 &mut |event| {
-                    let line = serde_json::to_string(event).map_err(|e| e.to_string())?;
+                    let line = disc_library::json::to_string_from_serde(&event.to_json_value());
                     writeln!(stdout, "{line}").map_err(|e| e.to_string())?;
                     stdout.flush().map_err(|e| e.to_string())?;
                     Ok(())
@@ -252,7 +262,7 @@ fn cli_operation(name: &str, args: &[String]) -> R<String> {
     };
     if name == "per_app_audio" && result["recording"] == true {
         // A one-shot process must retain the endpoint and writer until interruption.
-        return crate::per_app_audio::wait_for_console(result["label"].as_str().ok_or("Missing track label")?).map(|r| r.to_string());
+        return crate::per_app_audio::wait_for_console(result["label"].as_str().ok_or("Missing track label")?).map(|r| disc_library::json::to_string_from_serde(&r));
     }
     if name == "desktop_audio_loopback" && result["running"] == true {
         // A one-shot CLI process cannot leave a process-local worker alive after exit:
@@ -262,10 +272,10 @@ fn cli_operation(name: &str, args: &[String]) -> R<String> {
             .as_str()
             .ok_or("Missing desktop audio session label")?;
         return disc_library::desktop_audio_loopback::wait_for_console(label)
-            .map(|r| r.to_string());
+            .map(|r| disc_library::json::to_string_from_serde(&r));
     }
     if watch_start {
-        println!("{result}");
+        println!("{}", disc_library::json::to_string_from_serde(&result));
         std::io::Write::flush(&mut std::io::stdout()).map_err(|e| e.to_string())?;
         return crate::render::watch_console();
     }
@@ -274,7 +284,7 @@ fn cli_operation(name: &str, args: &[String]) -> R<String> {
         // reaches it, without blocking GUI or MCP in-process operations.
         // Emit the start report immediately so callers observe readiness
         // and any scoped SSDP failure while the server is running.
-        println!("{result}");
+        println!("{}", disc_library::json::to_string_from_serde(&result));
         std::io::Write::flush(&mut std::io::stdout()).map_err(|e| e.to_string())?;
         if let Some(error) = result["ssdp_error"].as_str() {
             eprintln!("{error}");
@@ -283,7 +293,7 @@ fn cli_operation(name: &str, args: &[String]) -> R<String> {
         crate::dlna::wait_for_stop();
         return Ok(String::new());
     }
-    Ok(result.to_string())
+    Ok(disc_library::json::to_string_from_serde(&result))
 }
 
 #[inline(never)]
@@ -309,12 +319,12 @@ fn cli_studio(a: &[String]) -> R<String> {
         | "composition_outputs") {
         return Err("Unknown studio action".into());
     }
-    let arguments: serde_json::Value = serde_json::from_str(a.get(4).map_or("{}",String::as_str)).map_err(|e|e.to_string())?;
+    let arguments: serde_json::Value = disc_library::json::parse_str_to_serde(a.get(4).map_or("{}",String::as_str))?;
     if !arguments.is_object() { return Err("Studio arguments must be an object".into()); }
     let client = crate::net::Client::load(Path::new(arg(2)?))?;
     client.rpc("initialize", serde_json::json!({"protocolVersion":crate::net::VERSION,"capabilities":{},"clientInfo":{"name":"Studio","version":crate::net::VERSION}}))?;
     client.rpc("notifications/initialized", serde_json::json!({}))?;
-    client.call(method, arguments).map(|v|v.to_string())
+    client.call(method, arguments).map(|v| disc_library::json::to_string_from_serde(&v))
 }
 
 #[inline(never)]
@@ -343,7 +353,7 @@ fn cli_vsr_status() -> R<String> {
         detected,
         true,
     );
-    serde_json::to_string_pretty(&serde_json::json!({
+    Ok(disc_library::json::to_string_pretty_from_serde(&serde_json::json!({
         "hardware": profile.summary(),
         "has_npu": profile.has_npu,
         "gpu_count": profile.gpu_count,
@@ -363,8 +373,7 @@ fn cli_vsr_status() -> R<String> {
         "detected_weights_path": weights.as_ref().map(|p| p.display().to_string()),
         "detected_weights_architecture": detected.map(|a| a.key()),
         "supported_architectures": ["srvgg", "recurrent_npu", "deformable_mamba", "streaming_diffusion"]
-    }))
-    .map_err(|e| e.to_string())
+    })))
 }
 
 #[inline(never)]
@@ -570,12 +579,12 @@ fn cli_convert(a: &[String]) -> R<String> {
                 "markers"=>{
                     if request.get("markers").is_some() {return Err("Duplicate --markers".into());}
                     crate::engine_cli::reject_duplicate_json_keys(value)?;
-                    request["markers"]=serde_json::from_str(value).map_err(|e|format!("--markers: {e}"))?;
+                    request["markers"]=disc_library::json::parse_str_to_serde(value).map_err(|e|format!("--markers: {e}"))?;
                 }
                 "overrides"=>{
                     if request.get("overrides").is_some() {return Err("Duplicate --overrides".into());}
                     crate::engine_cli::reject_duplicate_json_keys(value)?;
-                    request["overrides"]=serde_json::from_str(value).map_err(|e|format!("--overrides: {e}"))?;
+                    request["overrides"]=disc_library::json::parse_str_to_serde(value).map_err(|e|format!("--overrides: {e}"))?;
                 }
                 "codec"|"container"|"rate_control"|"multipass"|"audio_codec"=>{
                     if cli_overrides.contains_key(&norm) {return Err(format!("Duplicate --{key}"));}
@@ -638,7 +647,7 @@ fn cli_convert(a: &[String]) -> R<String> {
                 "stems"=>{
                     if cli_overrides.contains_key("stems") {return Err("Duplicate --stems".into());}
                     crate::engine_cli::reject_duplicate_json_keys(value)?;
-                    let parsed: serde_json::Value = serde_json::from_str(value).map_err(|e|format!("--stems: {e}"))?;
+                    let parsed: serde_json::Value = disc_library::json::parse_str_to_serde(value).map_err(|e|format!("--stems: {e}"))?;
                     cli_overrides.insert("stems".into(), parsed);
                 }
                 _=>return Err(format!("Unknown profile option --{key}")),
@@ -659,7 +668,7 @@ fn cli_convert(a: &[String]) -> R<String> {
                 map.insert(k, v);
             }
         }
-        return crate::engine_cli::operation("conversion_profiles",&request.to_string()).map(|v|v.to_string());
+        return crate::engine_cli::operation("conversion_profiles",&disc_library::json::to_string_from_serde(&request)).map(|v|disc_library::json::to_string_from_serde(&v));
     }
     let mut req=crate::file_convert::ConvertRequest::new(src.clone(),dst.clone());
     req.lossless=a.iter().any(|s|s=="--lossless");
@@ -1097,8 +1106,8 @@ pub fn cli(a: &[String]) -> R<String> {
             "--studio-transition-override" => "studio_transition_override",
             _ => "studio_transition",
         };
-        let request = serde_json::from_str(arg(2)?).map_err(|e| format!("Transition JSON: {e}"))?;
-        crate::bridge::State::default().transition_command(method, &request).map(|v| v.to_string())
+        let request = disc_library::json::parse_str_to_serde(arg(2)?).map_err(|e| format!("Transition JSON: {e}"))?;
+        crate::bridge::State::default().transition_command(method, &request).map(|v| disc_library::json::to_string_from_serde(&v))
     },
     "--studio" => cli_studio(a),
     "--help" | "-h" => Ok(crate::engine_cli::help()),
@@ -1134,7 +1143,7 @@ pub fn cli(a: &[String]) -> R<String> {
                 input[*key] = value.parse::<u64>().map_err(|_|format!("Invalid {key}"))?.into();
             }
         }
-        crate::engine_cli::operation("dvd_nav", &input.to_string()).map(|value| value.to_string())
+        crate::engine_cli::operation("dvd_nav", &disc_library::json::to_string_from_serde(&input)).map(|value| disc_library::json::to_string_from_serde(&value))
     },
     "--dvd-nav"=>crate::dvd_nav::Navigator::open(Path::new(arg(2)?)).map(|nav|nav.summary().to_string()),
     "--queen-plan"=>crate::planner::plan(Path::new(arg(2)?)),
@@ -1203,7 +1212,7 @@ pub fn cli(a: &[String]) -> R<String> {
  "--presets"=>{
      let text = crate::restore_presets::cli(&a, &crate::ai_providers::config_path(&crate::queue::home()))
          .unwrap_or_else(|| "The restore presets reported nothing".into());
-     if let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) {
+     if let Ok(v) = disc_library::json::parse_str(&text) {
          if let Some(err) = v.get("error").and_then(|e| e.as_str()) {
              return Err(err.to_owned());
          }

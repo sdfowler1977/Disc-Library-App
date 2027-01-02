@@ -27,7 +27,7 @@ fn response(app: &dyn App, bytes: &[u8]) -> Value {
     let mut id = Value::Null;
     let result = (|| -> Result<Value, (i32, String)> {
         net::check_no_duplicate_keys(bytes).map_err(|e| (-32600, e))?;
-        let request: Value = serde_json::from_slice(bytes).map_err(|e| (-32700, e.to_string()))?;
+        let request: Value = disc_library::json::parse_slice_to_serde(bytes).map_err(|e| (-32700, e))?;
         if request["jsonrpc"] != "2.0" || !(request["id"].is_string() || request["id"].is_number())
         {
             return Err((-32600, "Expected a JSON-RPC request with an id".into()));
@@ -254,7 +254,7 @@ pub fn serve(
                         break 1007;
                     }
                     let reply = response(app, &message);
-                    send(&mut input.socket, 1, reply.to_string().as_bytes())?;
+                    send(&mut input.socket, 1, disc_library::json::to_string_from_serde(&reply).as_bytes())?;
                     message = Vec::new();
                 }
             }

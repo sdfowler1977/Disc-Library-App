@@ -10,6 +10,7 @@ pub mod stream;
 pub mod hotkey_macros;
 pub mod layout_scaling;
 pub mod memory_budget;
+pub mod json;
 pub mod parse_budget;
 pub mod settings_registry;
 pub mod job_notifications;
