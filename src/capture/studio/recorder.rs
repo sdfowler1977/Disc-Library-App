@@ -5943,6 +5943,17 @@ fn mix_scene_audio(
     )
 }
 
+/// Solo gating rule shared across all live mixer tracks and status/UI surfaces:
+/// - With no solo active, every track is allowed.
+/// - Track 1 (`Program Mix`) is the master bus and is never gated by solo.
+/// - When any solo is active, an input track (`track >= 2`) passes only if it is soloed.
+pub(crate) fn solo_allows_track(
+    track: u64,
+    solo_tracks: &std::collections::BTreeSet<u64>,
+) -> bool {
+    solo_tracks.is_empty() || track == 1 || solo_tracks.contains(&track)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn mix_scene_audio_with_balance(
     session: &mut StudioSession,
@@ -6033,8 +6044,6 @@ fn mix_scene_audio_with_balance(
         (desktop_balance_cfg.sync_offset_ms - base_negative_anchor_ms).max(0.0);
     let mic_causal_delay_ms =
         (mic_balance_cfg.sync_offset_ms - base_negative_anchor_ms).max(0.0);
-    let any_solo = !solo_tracks.is_empty();
-    let any_input_solo = solo_tracks.iter().any(|&t| t >= 2);
     let track_allowed = |track: u64| -> bool {
         if (track == 2 && dsp.mic_1_disabled) || (track == 3 && dsp.mic_2_disabled) {
             return false;
@@ -6046,16 +6055,7 @@ fn mix_scene_audio_with_balance(
                 }
             }
         }
-        if !any_solo {
-            return true;
-        }
-        if track == 1 {
-            true
-        } else if any_input_solo {
-            solo_tracks.contains(&track)
-        } else {
-            false
-        }
+        solo_allows_track(track, solo_tracks)
     };
     let gain = |track: u64| -> f64 {
         if !track_allowed(track) {
@@ -6234,9 +6234,7 @@ fn mix_scene_audio_with_balance(
             Some((false, db)) => 10.0_f64.powf(db / 20.0),
             None => 1.0,
         };
-        let loop_gain = if !dsp.desktop_capture_enabled
-            || (any_input_solo && !solo_tracks.contains(&1) && !solo_tracks.contains(&3))
-        {
+        let loop_gain = if !dsp.desktop_capture_enabled || !solo_allows_track(3, solo_tracks) {
             0.0
         } else {
             track3_gain

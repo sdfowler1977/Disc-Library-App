@@ -1634,7 +1634,11 @@ fn audio_json(st: &StudioState, offset: u64) -> Vec<V> {
     let (levels, loudness) = st.control.lock()
         .map(|c| (c.track_levels.clone(), c.loudness_meters.clone()))
         .unwrap_or_default();
-    let any_solo = st.audio.values().any(|s| s.solo);
+    let solo_tracks: std::collections::BTreeSet<u64> = st
+        .audio
+        .iter()
+        .filter_map(|(&id, s)| s.solo.then_some(id))
+        .collect();
     let sources = st.mixer_sources();
     (offset..end)
         .map(|index| {
@@ -1650,7 +1654,9 @@ fn audio_json(st: &StudioState, offset: u64) -> Vec<V> {
             let mono_downmix = state.is_some_and(|s| s.mono_downmix);
             let sync_offset_ms = state.map_or(0.0, |s| s.sync_offset_ms);
             let smoothing_ms = state.map_or(10.0, |s| s.smoothing_ms);
-            let (lvl, pk) = if muted || (any_solo && !solo && track >= 2) {
+            let (lvl, pk) = if muted
+                || !crate::screen_capture::studio::recorder::solo_allows_track(track, &solo_tracks)
+            {
                 (0.0f32, 0.0f32)
             } else {
                 levels.get(&track).copied().unwrap_or((0.0, 0.0))
@@ -3884,6 +3890,12 @@ impl Studio {
                 scenes.active = index;
                 scenes.save()?;
             }
+            if scene.is_some() {
+                let configured_tracks = st.limits.get_int("studio.audio_tracks").unwrap_or(0);
+                if configured_tracks == 0 || st.source_count() > 0 {
+                    st.track_count = st.track_count.max(1 + st.mixer_sources().len() as u64);
+                }
+            }
             let name = match name {
                 Some(name) if desktop.is_some() => name.to_owned(),
                 Some(name) => sanitize_name(name)?,
@@ -4368,6 +4380,24 @@ impl Studio {
             let name = format!("stream-{}", now_ms());
             let cancel = Arc::new(AtomicBool::new(false));
             st.pending_stream = Some(cancel.clone());
+            {
+                let mut ctrl = st.control.lock().unwrap_or_else(|p| p.into_inner());
+                ctrl.tracks = st
+                    .audio
+                    .iter()
+                    .map(|(&tid, s)| (tid, (s.muted, s.gain_db)))
+                    .collect();
+                ctrl.solo_tracks = st
+                    .audio
+                    .iter()
+                    .filter_map(|(&tid, s)| s.solo.then_some(tid))
+                    .collect();
+                ctrl.track_balance = st
+                    .audio
+                    .iter()
+                    .map(|(&tid, s)| (tid, s.to_balance_sync()))
+                    .collect();
+            }
             let control = st.control.clone();
             // Network setup and a source waiting for its first picture must
             // leave the status, scene and recording controls responsive.
@@ -4494,6 +4524,10 @@ impl Studio {
             next.save()?;
             st.scenes = Ok(next);
             let switched_sources = st.source_count();
+            let configured_tracks = st.limits.get_int("studio.audio_tracks").unwrap_or(0);
+            if configured_tracks == 0 || switched_sources > 0 {
+                st.track_count = st.track_count.max(1 + st.mixer_sources().len() as u64);
+            }
             if let Some(cap) = st.capture.as_mut() {
                 cap.audio_source_count = switched_sources;
             }
@@ -5887,8 +5921,8 @@ impl Studio {
                 "scenes": scenes_json(st.scene_set()?),
                 "audio_tracks": audio_json(&st, 0),
                 "track_count": st.track_count,
-                "track_defaults": {"muted":false,"gain_db":0.0},
-                "track_overrides": st.audio.iter().map(|(track,s)|json!({"track":track,"muted":s.muted,"gain_db":s.gain_db})).collect::<Vec<_>>(),
+                "track_defaults": {"muted":false,"solo":false,"gain_db":0.0},
+                "track_overrides": st.audio.iter().map(|(track,s)|json!({"track":track,"muted":s.muted,"solo":s.solo,"gain_db":s.gain_db})).collect::<Vec<_>>(),
                 "encoder": {"codec": st.profile.codec, "preference": st.profile.preference},
                 "replay": replay_json(&st),
                 "playbooks": playbooks_json(&dir, st.limits.get_int("studio.playbook_listing").unwrap() as usize),
@@ -6053,6 +6087,7 @@ impl Studio {
             was_capturing: bool,
             was_streaming: bool,
             ctrl_tracks: std::collections::BTreeMap<u64, (bool, f64)>,
+            ctrl_solo_tracks: std::collections::BTreeSet<u64>,
             ctrl_track_balance: std::collections::BTreeMap<
                 u64,
                 disc_library::studio_audio_mixer::SourceBalanceSyncConfig,
@@ -6083,6 +6118,7 @@ impl Studio {
                 was_capturing: st.capture_running(),
                 was_streaming: st.stream_running(),
                 ctrl_tracks: ctrl.tracks.clone(),
+                ctrl_solo_tracks: ctrl.solo_tracks.clone(),
                 ctrl_track_balance: ctrl.track_balance.clone(),
             }
         };
@@ -6167,6 +6203,7 @@ impl Studio {
                     }
                     ctrl.selected_transition = st.transition.clone();
                     ctrl.tracks = snapshot.ctrl_tracks;
+                    ctrl.solo_tracks = snapshot.ctrl_solo_tracks;
                     ctrl.track_balance = snapshot.ctrl_track_balance;
                 }
                 Err(error)
@@ -14664,8 +14701,26 @@ impl App for Desktop {
                 x["width"].as_u64().map(|n| n as u32),
                 x["height"].as_u64().map(|n| n as u32),
             ),
-            "audio_mute" => self.studio.audio_mute(number(x, "track")?, x["mute"].as_bool()),
-            "audio_solo" => self.studio.audio_solo(number(x, "track")?, x["solo"].as_bool()),
+            "audio_mute" => {
+                let mute = match x.get("mute") {
+                    None | Some(V::Null) => None,
+                    Some(v) => Some(
+                        v.as_bool()
+                            .ok_or("The mute flag must be true or false")?,
+                    ),
+                };
+                self.studio.audio_mute(number(x, "track")?, mute)
+            }
+            "audio_solo" => {
+                let solo = match x.get("solo") {
+                    None | Some(V::Null) => None,
+                    Some(v) => Some(
+                        v.as_bool()
+                            .ok_or("The solo flag must be true or false")?,
+                    ),
+                };
+                self.studio.audio_solo(number(x, "track")?, solo)
+            }
             "recover_recording" => {
                 let path = Path::new(field(x, "path")?);
                 let recover = x["recover"].as_bool().unwrap_or(true);
@@ -14762,14 +14817,23 @@ impl App for Desktop {
                             .ok_or_else(|| format!("Invalid {key}")),
                     }
                 };
+                let opt_bool = |key: &str| -> R<Option<bool>> {
+                    match x.get(key) {
+                        None | Some(V::Null) => Ok(None),
+                        Some(v) => v
+                            .as_bool()
+                            .map(Some)
+                            .ok_or_else(|| format!("The {key} flag must be true or false")),
+                    }
+                };
                 self.studio.audio_source_mix(
                     number(x, "track")?,
                     opt_f64("gain_db")?,
-                    x["mute"].as_bool(),
-                    x["solo"].as_bool(),
+                    opt_bool("mute")?,
+                    opt_bool("solo")?,
                     opt_f64("balance")?.or(opt_f64("pan")?),
                     x["pan_law"].as_str(),
-                    x["mono_downmix"].as_bool(),
+                    opt_bool("mono_downmix")?,
                     opt_f64("sync_offset_ms")?,
                     opt_f64("smoothing_ms")?,
                 )

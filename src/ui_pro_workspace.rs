@@ -1065,7 +1065,6 @@ impl App {
             self.preview_audio.recent_peak as f32 / 32768.0
         };
         let any_solo = !self.pro_solo_tracks.is_empty();
-        let any_input_solo = self.pro_solo_tracks.iter().any(|&t| t >= 2);
         let labels = self.mcp.studio_audio_labels();
         let balance_map = self.mcp.studio_audio_balance_snapshot();
 
@@ -1077,20 +1076,12 @@ impl App {
         {
             let ry = body + 4 + slot as i32 * row_h;
             let solo = self.pro_solo_tracks.contains(&track_id);
-            let solo_gated = any_solo
-                && if track_id == 1 {
-                    false
-                } else if any_input_solo {
-                    !solo
-                } else {
-                    true
-                };
+            let solo_gated = any_solo && track_id >= 2 && !solo;
             let eff_muted = muted || solo_gated;
             let track_name = labels.get((track_id - 1) as usize).map(String::as_str).unwrap_or(match track_id {
-                1 => "Master / Desktop",
-                2 => "Mic / Aux 1",
-                3 => "Media / Capture",
-                4 => "Monitoring Bus",
+                1 => "Program Mix",
+                2 => "Microphone",
+                3 => "Desktop",
                 _ => "Aux Channel",
             });
             let bal_cfg = balance_map.get(&track_id).copied().unwrap_or_default();
