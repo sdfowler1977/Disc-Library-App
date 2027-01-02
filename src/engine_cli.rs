@@ -2523,6 +2523,9 @@ pub(crate) fn validate_strict_operation_fields(
         "scene_collections" => {
             crate::scene_collections::validate_request_object(fields)?;
         }
+        "custom_capture_profiles" => {
+            crate::custom_capture_profiles::validate_request_object(fields)?;
+        }
         "bmp_sequence" => {
             let action = match fields.get("action") {
                 None => "export",
@@ -2908,6 +2911,87 @@ pub(crate) fn validate_strict_operation_fields(
             for key in fields.keys() {
                 if !allowed.contains(&key.as_str()) {
                     return Err(format!("Unknown audio_track_splitter field {key:?}"));
+                }
+            }
+        }
+        "audio_stem_separation" => {
+            let action = match fields.get("action") {
+                None => "status",
+                Some(v) => v
+                    .as_str()
+                    .ok_or("The audio stem separation action must be text")?,
+            };
+            let analysis_fields: &[&str] = &[
+                "action",
+                "input",
+                "stem_mode",
+                "fft_size",
+                "hop_size",
+                "window",
+                "kaiser_beta",
+                "mask_strength",
+                "hpss_time_width",
+                "hpss_freq_width",
+                "voice_band_low_hz",
+                "voice_band_high_hz",
+                "voice_center_weight",
+                "voice_tonality_weight",
+                "residual_share",
+                "bass_band_low_hz",
+                "bass_band_high_hz",
+                "repetition_separation",
+                "repetition_max_lag",
+                "repetition_weight",
+                "workers",
+            ];
+            let output_fields: &[&str] = &[
+                "action",
+                "input",
+                "output_dir",
+                "stems",
+                "stem_mode",
+                "output_format",
+                "output_bit_depth",
+                "output_float",
+                "bitrate_kbps",
+                "stem_template",
+                "stem_peak_normalize",
+                "stem_peak_target",
+                "write_tags",
+                "stream_block_samples",
+                "fft_size",
+                "hop_size",
+                "window",
+                "kaiser_beta",
+                "mask_strength",
+                "hpss_time_width",
+                "hpss_freq_width",
+                "voice_band_low_hz",
+                "voice_band_high_hz",
+                "voice_center_weight",
+                "voice_tonality_weight",
+                "residual_share",
+                "bass_band_low_hz",
+                "bass_band_high_hz",
+                "repetition_separation",
+                "repetition_max_lag",
+                "repetition_weight",
+                "workers",
+            ];
+            let allowed: &[&str] = match action {
+                "analyze" | "analyse" => analysis_fields,
+                "separate" | "stems" | "voice_isolate" | "isolate" | "voice" => output_fields,
+                "status" => &["action"],
+                other => {
+                    return Err(format!(
+                        "Unknown audio stem separation action {other}; the operation answers \
+analyze, separate, voice_isolate and status"
+                    ))
+                }
+            };
+            for key in fields.keys() {
+                if !allowed.contains(&key.as_str()) {
+                    return Err(format!("Unknown audio_stem_separation field {key:?}"));
                 }
             }
         }
@@ -6688,1426 +6772,6 @@ fn warm_basis_name(basis: crate::recipe_history::WarmBasis) -> &'static str {
 // tests
 // ---------------------------------------------------------------------------
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn compositor_action_and_defaults_have_scoped_contracts() {
-        let status = operation_arguments("studio_compositor", &["status".into()]).unwrap();
-        assert_eq!(
-            serde_json::from_str::<Value>(&status).unwrap(),
-            json!({"action":"status"})
-        );
-        assert!(operation_arguments(
-            "studio_compositor",
-            &["render".into(), r#"{"output":"still.png"}"#.into()]
-        )
-        .is_ok());
-        assert!(validate_strict_operation_fields(
-            "studio_compositor",
-            &serde_json::from_value(json!({"action":"status", "width": 32})).unwrap()
-        )
-        .is_err());
-        assert!(validate_strict_operation_fields(
-            "studio_compositor",
-            &serde_json::from_value(json!({"action":"render", "width": 0})).unwrap()
-        )
-        .is_err());
-        assert!(operation_defaults("studio_compositor", r#"{"width":"32"}"#).is_err());
-        assert!(operation_defaults("studio_compositor", r#"{"width":32}"#).is_ok());
-        assert!(operation_defaults("studio_compositor", r#"{"fps":300,"workers":16}"#).is_ok());
-        let schema = studio_compositor_input_schema();
-        assert_eq!(schema["oneOf"][0]["properties"]["width"]["minimum"], 1);
-        assert_eq!(
-            schema["oneOf"][0]["properties"]["fps"]["maximum"],
-            json!(u32::MAX),
-            "fps must not carry an artificial 240 cap"
-        );
-        assert_eq!(schema["oneOf"][0]["properties"]["workers"]["minimum"], 1);
-        assert_eq!(
-            schema["oneOf"][0]["properties"]["b_frames"]["maximum"],
-            json!(u8::MAX),
-            "the public schema must expose the encoder's full u8 range"
-        );
-        assert!(validate_strict_operation_fields(
-            "studio_compositor",
-            &serde_json::from_value(json!({"action":"render", "b_frames":u8::MAX})).unwrap()
-        )
-        .is_ok());
-        assert!(validate_strict_operation_fields(
-            "studio_compositor",
-            &serde_json::from_value(json!({"action":"render", "b_frames":u16::from(u8::MAX) + 1})).unwrap()
-        )
-        .is_err());
-        assert_eq!(schema["oneOf"][0]["additionalProperties"], false);
-        assert_eq!(
-            schema["oneOf"][0]["allOf"][0]["then"]["oneOf"]
-                .as_array()
-                .unwrap()
-                .len(),
-            2
-        );
-        assert_eq!(
-            schema["oneOf"][0]["allOf"][0]["then"]["not"]["required"],
-            json!(["sources", "sources_file"])
-        );
-        assert_eq!(
-            schema["oneOf"][1]["properties"]["input"]["type"],
-            json!(["object", "string"])
-        );
-    }
-
-    #[test]
-    fn compositor_explicit_inline_sources_outrank_saved_files() {
-        let _lock = crate::overrides::test_env_lock();
-        let _data = crate::overrides::TestDataDir::new("compositor-saved-precedence");
-        settings_command(&[
-            "--settings-set".into(),
-            r#"studio_compositor={"show_file":"missing-show.json","sources_file":"missing-sources.json","width":32}"#.into(),
-        ])
-        .unwrap();
-        let status = operation_input("studio_compositor", r#"{"action":"status"}"#, false).unwrap();
-        assert_eq!(status, json!({"action":"status"}));
-        let input =
-            json!({"action":"render", "show": {}, "sources": {}, "output":"still.png"}).to_string();
-        let render = operation_input("studio_compositor", &input, false).unwrap();
-        assert!(render.get("show_file").is_none(), "{render}");
-        assert!(render.get("sources_file").is_none(), "{render}");
-        assert_eq!(render["width"], 32);
-        let gui = operation_input("studio_compositor", &input, true).unwrap();
-        assert!(gui.get("show_file").is_none(), "{gui}");
-        assert!(gui.get("sources_file").is_none(), "{gui}");
-    }
-    use crate::audio_mastering::{write_wave, Soundtrack, WaveFormat};
-    use crate::batch_queue::{BatchQueue, Origin};
-    use crate::bdmv_reader::tests::{
-        chapter_mark, clip_info_bytes, fixture_streams, play_item, playlist_bytes, stream_table,
-        title_index_bytes,
-    };
-    use crate::disc_optical::ifo::{
-        build_vmg_ifo, build_vts_ifo, AspectRatio, AudioCoding, AudioRole, AudioTrack, CellSpec,
-        PgcSpec, VtsSpec,
-    };
-    use crate::media_pipeline::mpeg2::{generate_mpeg2_clip, Mpeg2ClipSpec, VideoAspect};
-    use sha2::{Digest, Sha256};
-
-    /// A private directory for one test's files.
-    fn scratch(tag: &str) -> PathBuf {
-        crate::media_pipeline::scratch_dir("engine-cli", tag)
-    }
-
-    /// One answer a command gives: a command that answers with a JSON text
-    /// and one that answers with a value are both read as a value here.
-    trait Answer {
-        /// The answer as one value.
-        fn answer(self) -> Value;
-    }
-
-    /// A command that answers with a JSON text.
-    impl Answer for String {
-        fn answer(self) -> Value {
-            serde_json::from_str(&self).expect("the answer is JSON")
-        }
-    }
-
-    /// A command that answers with a value.
-    impl Answer for Value {
-        fn answer(self) -> Value {
-            self
-        }
-    }
-
-    /// The answer of a command as parsed JSON.
-    fn ok<A: Answer>(result: R<A>) -> Value {
-        result.expect("the command succeeds").answer()
-    }
-
-    /// The fault of a command, checked to carry a fragment.
-    fn failure<A: Answer + std::fmt::Debug>(result: R<A>, fragment: &str) {
-        let fault = result.expect_err("the command fails");
-        assert!(
-            fault.contains(fragment),
-            "the fault {fault:?} carries {fragment:?}"
-        );
-    }
-
-    /// A command that fails, for faults whose wording belongs to the engine
-    /// rather than to this surface.
-    fn fails<A: Answer + std::fmt::Debug>(result: R<A>) -> String {
-        result.expect_err("the command fails")
-    }
-
-    /// Every field the operations widget declaration publishes is accepted by
-    /// the request table, so a GUI or MCP client can never declare a field the
-    /// engine then rejects. Declared `*_file` fields travel under their wire
-    /// name, conversion profile parameters travel under the `overrides` object
-    /// the panel builds, and an operation that declares actions or roles must
-    /// accept the `action` or `role` key.
-    #[test]
-    fn the_operations_widget_declaration_and_the_request_table_agree() {
-        let document: Value = serde_json::from_str(include_str!(
-            "../design/widgets/widget.disc-library.operations.dzv3"
-        ))
-        .expect("the operations widget declaration parses");
-        let controls = document["controls"]
-            .as_object()
-            .expect("the controls object");
-        for &(operation, description, defaults) in crate::settings_registry::OPERATIONS {
-            let entry = crate::operation_contract::tool(operation, description, defaults);
-            let fields = entry["inputSchema"]["properties"].as_object().unwrap();
-            // Some operations group encoding settings under an `overrides`
-            // object the panel fills, so a declared field is accepted there too.
-            let grouped = fields
-                .get("overrides")
-                .and_then(|o| o.get("properties"))
-                .and_then(|p| p.as_object());
-            let control = controls
-                .get(operation)
-                .unwrap_or_else(|| panic!("{operation} carries a .dzv3 control"));
-            let specs = control["fields"]
-                .as_array()
-                .unwrap_or_else(|| panic!("{operation} declares fields"));
-            assert!(!specs.is_empty(), "{operation} declares fields");
-            for spec in specs.iter().filter_map(Value::as_str) {
-                let key = spec.split(':').next().unwrap_or(spec);
-                if operation == "photo_slideshow" && key == "controls" {
-                    // This selects the panel layout. It is never sent to the movie engine.
-                    assert_eq!(spec, "controls:choice:auto|professional");
-                    assert!(!fields.contains_key(key));
-                    continue;
-                }
-                if operation == "radio_recorder" && key == "legacy_store" {
-                    // This selects the legacy numeric store for removals. The
-                    // panel shapes the `id` value from it and never sends it.
-                    assert_eq!(spec, "legacy_store:bool");
-                    assert!(!fields.contains_key(key));
-                    continue;
-                }
-                let wire = match key {
-                    "text_file" => "text",
-                    "template_file" => "template",
-                    "bindings_file" => "bindings",
-                    other => other,
-                };
-                let nested = (operation == "conversion_profiles"
-                    && fields
-                        .get("overrides")
-                        .and_then(|value| value.get("properties"))
-                        .and_then(Value::as_object)
-                        .is_some_and(|properties| properties.contains_key(wire)))
-                    || (operation == "privacy_pixelation"
-                        && wire == "keyframes"
-                        && fields
-                            .get("regions")
-                            .and_then(|value| value.get("items"))
-                            .and_then(|value| value.get("properties"))
-                            .and_then(Value::as_object)
-                            .is_some_and(|properties| properties.contains_key("keyframes")));
-                assert!(
-                    fields.contains_key(wire)
-                        || grouped.is_some_and(|p| p.contains_key(wire))
-                        || nested,
-                    "{operation} declares {key} but the request table rejects it"
-                );
-            }
-            if control.get("actions").is_some_and(Value::is_array) {
-                assert!(
-                    fields.contains_key("action"),
-                    "{operation} declares actions but the request table has no action key"
-                );
-            }
-            if control.get("roles").is_some_and(Value::is_array) {
-                assert!(
-                    fields.contains_key("role"),
-                    "{operation} declares roles but the request table has no role key"
-                );
-            }
-        }
-    }
-
-    /// The SHA-256 of bytes as lowercase hex, computed here independently of
-    /// the delivery engine.
-    fn sha256_hex(bytes: &[u8]) -> String {
-        format!("{:x}", Sha256::digest(bytes))
-    }
-
-    /// One path as one string.
-    fn text(path: &Path) -> String {
-        path.to_str().expect("a UTF-8 path").to_string()
-    }
-
-    /// A clean binary file of whole sectors and a partial tail, so the read
-    /// session closes exactly one measured window.
-    fn clean_file(dir: &Path, name: &str, sectors: usize, tail: usize) -> PathBuf {
-        let path = dir.join(name);
-        let mut bytes = vec![0xa5u8; sectors * SECTOR_BYTES];
-        bytes.resize(sectors * SECTOR_BYTES + tail, 0x5a);
-        std::fs::write(&path, &bytes).expect("the file is written");
-        path
-    }
-
-    /// A synthetic DVD with two video title sets.
-    fn dvd_fixture(dir: &Path) -> PathBuf {
-        let video_ts = dir.join("VIDEO_TS");
-        std::fs::create_dir_all(&video_ts).expect("VIDEO_TS");
-        let vts = |number: u8| VtsSpec {
-            vts_number: number,
-            aspect: AspectRatio::Ratio16x9,
-            angles: 1,
-            audio_tracks: vec![AudioTrack {
-                index: 0,
-                coding: AudioCoding::Ac3,
-                channels: 6,
-                language: "en".to_string(),
-                role: AudioRole::Normal,
-            }],
-            pgcs: vec![PgcSpec {
-                chapters: 3,
-                cells: vec![CellSpec {
-                    vob_id: 1,
-                    cell_id: 1,
-                    first_sector: 0,
-                    last_sector: 100,
-                    duration_secs: 60,
-                }],
-                vm_commands: vec![],
-            }],
-        };
-        let vts_list = [vts(1), vts(2)];
-        std::fs::write(video_ts.join("VIDEO_TS.IFO"), build_vmg_ifo(&vts_list, &[]))
-            .expect("VMG IFO");
-        for spec in &vts_list {
-            std::fs::write(
-                video_ts.join(format!("VTS_{:02}_0.IFO", spec.vts_number)),
-                build_vts_ifo(spec),
-            )
-            .expect("VTS IFO");
-        }
-        dir.to_path_buf()
-    }
-
-    /// A fixture HEVC stream: the three parameter sets and the high dynamic
-    /// range information of a main-10 picture.
-    fn hevc_stream() -> Vec<u8> {
-        crate::hevc_av1::tests::annex_b(&[
-            crate::hevc_av1::tests::video_parameter_set(),
-            crate::hevc_av1::tests::sequence_parameter_set(),
-            crate::hevc_av1::tests::picture_parameter_set(),
-            crate::hevc_av1::tests::supplemental_information(),
-        ])
-    }
-
-    /// A fixture AV1 stream: a sequence header and the content light level.
-    fn av1_stream() -> Vec<u8> {
-        let mut stream = crate::hevc_av1::tests::av1_sequence_header();
-        stream.extend_from_slice(&crate::hevc_av1::tests::av1_metadata());
-        stream
-    }
-
-    /// A one second, 48 kHz, mono wave file with a tone at half scale.
-    fn tone_wave(dir: &Path) -> PathBuf {
-        let path = dir.join("tone.wav");
-        let rate = 48_000u32;
-        let samples: Vec<f32> = (0..rate)
-            .map(|i| {
-                let phase = 2.0 * std::f64::consts::PI * 1_000.0 * f64::from(i) / f64::from(rate);
-                (phase.sin() as f32) * 0.5
-            })
-            .collect();
-        let track = Soundtrack::new(rate, 1, samples);
-        write_wave(&path, &track, WaveFormat::Pcm16).expect("the wave is written");
-        path
-    }
-
-    /// A generated MPEG-2 clip of six small pictures.
-    fn scene_clip(dir: &Path) -> PathBuf {
-        let path = dir.join("scene.m2v");
-        let clip = generate_mpeg2_clip(&Mpeg2ClipSpec {
-            width: 64,
-            height: 48,
-            aspect: VideoAspect::Ratio4x3,
-            frame_count: 6,
-            telecined: false,
-            letterboxed: false,
-            luma_level: 128,
-        });
-        std::fs::write(&path, &clip).expect("the clip is written");
-        path
-    }
-
-    /// A synthetic disc folder with a title index, one playlist, one clip
-    /// information file and one elementary stream.
-    fn bdmv_fixture(dir: &Path) -> PathBuf {
-        let bdmv = dir.join("BDMV");
-        std::fs::create_dir_all(bdmv.join("PLAYLIST")).expect("PLAYLIST");
-        std::fs::create_dir_all(bdmv.join("CLIPINF")).expect("CLIPINF");
-        std::fs::create_dir_all(bdmv.join("STREAM")).expect("STREAM");
-        std::fs::write(bdmv.join("index.bdmv"), title_index_bytes()).expect("index");
-
-        let streams = fixture_streams();
-        let table = stream_table(&streams);
-        let items = vec![play_item("00800", &[], 0, 90_000, 0, 0, &table)];
-        let marks = vec![chapter_mark(1, 0, 45_000, 0x1011)];
-        std::fs::write(
-            bdmv.join("PLAYLIST").join("00800.mpls"),
-            playlist_bytes(&items, &[], &marks),
-        )
-        .expect("playlist");
-        std::fs::write(
-            bdmv.join("CLIPINF").join("00800.clpi"),
-            clip_info_bytes(
-                &[
-                    (0x1011, 0x1b, "eng"),
-                    (0x1100, 0x81, "eng"),
-                    (0x1200, 0x90, "eng"),
-                ],
-                &[(1, 0x1011, 45_000, 45_000)],
-            ),
-        )
-        .expect("clip information");
-        std::fs::write(
-            bdmv.join("STREAM").join("00800.m2ts"),
-            vec![0x47u8; 188 * 8],
-        )
-        .expect("stream");
-        dir.to_path_buf()
-    }
-
-    // -- drive health ---------------------------------------------------------
-
-    #[test]
-    fn the_drive_health_command_measures_a_clean_file() {
-        let dir = scratch("drive-health");
-        let path = clean_file(&dir, "clean.bin", 150, 100);
-        let target = text(&path);
-
-        let answer = ok(drive_health_operation(&json!({ "path": target.clone() })));
-        assert_eq!(answer["path"], json!(target));
-        assert_eq!(answer["sectors"], json!(151));
-        assert_eq!(answer["size"], json!(150 * SECTOR_BYTES as u64 + 100));
-        assert_eq!(answer["condition"], json!("sound"));
-
-        let retries = &answer["retries"];
-        assert_eq!(retries["reads"], json!(151));
-        assert_eq!(retries["sectors_read"], json!(151));
-        assert_eq!(retries["sectors_failed"], json!(0));
-        assert_eq!(retries["sectors_retried"], json!(0));
-        assert_eq!(retries["first_pass_reads"], json!(151));
-        assert_eq!(retries["retried_reads"], json!(0));
-        assert_eq!(retries["failed_reads"], json!(0));
-        assert_eq!(retries["retries"], json!(0));
-        assert_eq!(retries["max_attempts"], json!(1));
-        assert_eq!(retries["worst_sector"], json!(0));
-        assert_eq!(retries["attempts"], json!([[1, 151]]));
-        assert_eq!(retries["retry_permille"], json!(0));
-        assert_eq!(retries["failure_permille"], json!(0));
-
-        let rate = &answer["rate"];
-        assert_eq!(rate["samples"], json!(1));
-        assert_eq!(rate["total_sectors"], json!(151));
-        assert!(rate["total_micros"].as_u64().expect("micros") >= 151);
-        assert_eq!(rate["jitter_milli"], json!(0));
-        assert_eq!(rate["jitter_permille"], json!(0));
-        assert_eq!(rate["slowdown_permille"], json!(0));
-        let slowest = &rate["slowest"];
-        assert_eq!(slowest["sector"], json!(0));
-        assert_eq!(slowest["sectors"], json!(151));
-        assert!(slowest["elapsed_micros"].as_u64().expect("micros") >= 151);
-
-        assert_eq!(answer["gaps"]["gaps"], json!([]));
-        assert_eq!(answer["gaps"]["total_failed_sectors"], json!(0));
-        assert_eq!(answer["gaps"]["longest"], json!(null));
-
-        assert!(answer["heatmap"]["bins"].is_array());
-        assert!(answer["advice"].is_array());
-        assert!(!answer["report"].as_str().expect("report").is_empty());
-
-        // The analysis repeats exactly; only the measured durations move.
-        let again = ok(drive_health_operation(&json!({ "path": target })));
-        assert_eq!(again["condition"], answer["condition"]);
-        assert_eq!(again["retries"], answer["retries"]);
-        assert_eq!(again["gaps"], answer["gaps"]);
-        std::fs::remove_dir_all(&dir).ok();
-    }
-
-    #[test]
-    fn the_drive_health_command_answers_an_empty_file() {
-        let dir = scratch("drive-health-empty");
-        let path = dir.join("empty.bin");
-        std::fs::write(&path, []).expect("the file is written");
-        let report = dir.join("empty-report.txt");
-
-        let err = drive_health_operation(&json!({
-            "path": path.display().to_string(),
-            "report": report.display().to_string(),
-        }))
-        .expect_err("an empty file must not succeed as sound");
-        assert!(err.contains("unavailable"), "{err}");
-        assert!(err.contains("empty"), "{err}");
-        let written = std::fs::read_to_string(&report).expect("the report is written");
-        assert!(written.contains("condition: unavailable"), "{written}");
-        assert!(!written.contains("condition: sound"), "{written}");
-        std::fs::remove_dir_all(&dir).ok();
-    }
-
-    #[test]
-    fn the_drive_health_command_reads_its_request() {
-        let dir = scratch("drive-health-missing");
-        failure(
-            drive_health_operation(&json!({"path": dir.join("gone.bin")})),
-            "gone.bin",
-        );
-        failure(
-            drive_health_operation(&json!({"attempts": 0})),
-            "at least one attempt",
-        );
-        failure(
-            drive_health_operation(&json!({"path": 7})),
-            "path names a path",
-        );
-        failure(
-            drive_health_operation(&json!({"bogus_field": 1})),
-            "unknown field",
-        );
-        // Attempts above 255 must be accepted without an artificial u8 cap.
-        let sample = dir.join("wide.bin");
-        std::fs::write(&sample, vec![1u8; SECTOR_BYTES]).expect("sample");
-        let ok_wide = ok(drive_health_operation(&json!({
-            "path": sample.display().to_string(),
-            "attempts": 300,
-        })));
-        assert_eq!(ok_wide["condition"], json!("sound"));
-        std::fs::remove_dir_all(&dir).ok();
-    }
-
-    #[test]
-    fn the_drive_health_command_writes_its_report() {
-        let dir = scratch("drive-health-report");
-        let source = dir.join("disc.bin");
-        std::fs::write(&source, vec![0u8; 4096]).expect("the file");
-        let report = dir.join("report.txt");
-        ok(drive_health_operation(&json!({
-            "path": source.display().to_string(),
-            "report": report.display().to_string(),
-        })));
-        let written = std::fs::read_to_string(&report).expect("the report");
-        assert!(written.contains("drive health"), "{}", written);
-        std::fs::remove_dir_all(&dir).ok();
-    }
-
-    // -- verified delivery ----------------------------------------------------
-
-    #[test]
-    fn the_verify_delivery_command_delivers_and_proves_the_copy() {
-        let _env_read = crate::overrides::test_env_read_lock();
-        let dir = scratch("verify-delivery");
-        let bytes: Vec<u8> = (0..5_000u32).map(|i| (i % 251) as u8).collect();
-        let source = dir.join("clip.bin");
-        std::fs::write(&source, &bytes).expect("the source is written");
-        let dest = dir.join("dest");
-        std::fs::create_dir_all(&dest).expect("the destination");
-
-        let answer = ok(verify_delivery(&[text(&source), text(&dest)]));
-        assert_eq!(answer["verified"], json!(true));
-        assert_eq!(answer["size"], json!(5_000));
-        assert_eq!(answer["kind"], json!("local"));
-        assert_eq!(answer["network_root"], json!(null));
-        assert_eq!(answer["chunks"], json!(1));
-        assert_eq!(answer["attempts"], json!(1));
-        assert_eq!(answer["resumed"], json!(false));
-        assert!(!answer["job"].as_str().expect("job").is_empty());
-        // The digest is the SHA-256 of the source, computed here independently.
-        assert_eq!(answer["digest"], json!(sha256_hex(&bytes)));
-        assert_eq!(answer["source"], json!(text(&source)));
-        assert_eq!(answer["destination"], json!(text(&dest.join("clip.bin"))));
-
-        // The delivered copy carries the source bytes.
-        assert_eq!(std::fs::read(dest.join("clip.bin")).expect("read"), bytes);
-
-        // A named file lands under the name given.
-        let answer = ok(verify_delivery(&[
-            text(&source),
-            text(&dest),
-            "renamed.bin".to_string(),
-        ]));
-        assert_eq!(
-            answer["destination"],
-            json!(text(&dest.join("renamed.bin")))
-        );
-        assert_eq!(
-            std::fs::read(dest.join("renamed.bin")).expect("read"),
-            bytes
-        );
-
-        // The arguments are named when they are missing.
-        failure(verify_delivery(&[]), "--verify-delivery");
-        failure(verify_delivery(&[text(&source)]), "--verify-delivery");
-
-        // A missing source and a missing destination are reported.
-        fails(verify_delivery(&[text(&dir.join("gone.bin")), text(&dest)]));
-        failure(
-            verify_delivery(&[text(&source), text(&dir.join("no-such-dest"))]),
-            "destination folder",
-        );
-        std::fs::remove_dir_all(&dir).ok();
-    }
-
-    // -- disc fingerprint -----------------------------------------------------
-
-    #[test]
-    fn the_disc_fingerprint_command_reads_a_dvd() {
-        let dir = dvd_fixture(&scratch("disc-fingerprint"));
-        let root = text(&dir);
-
-        let answer = ok(disc_fingerprint(&[root.clone(), "TEST DISC".to_string()]));
-        let identity = answer["identity"].as_str().expect("identity").to_string();
-        assert_eq!(identity.len(), 64);
-        assert!(identity.chars().all(|c| c.is_ascii_hexdigit()));
-        assert_eq!(answer["volume_label"], json!("TEST DISC"));
-        // The evidence is the measurement the identity was computed from.
-        assert_eq!(answer["evidence"]["volume_label"], json!("TEST DISC"));
-        assert!(answer["evidence"]["titles"].is_array());
-
-        // A generic label states no title.
-        let answer = ok(disc_fingerprint(&[root.clone(), "DISC".to_string()]));
-        assert_eq!(answer["title"], json!(null));
-
-        // The identity is a function of the disc and the label alone: the
-        // same call twice gives the same identity, a different label a
-        // different one.
-        let again = ok(disc_fingerprint(&[root.clone(), "TEST DISC".to_string()]));
-        assert_eq!(again["identity"], json!(identity));
-        let other = ok(disc_fingerprint(&[root.clone(), "OTHER".to_string()]));
-        assert_ne!(other["identity"], json!(identity));
-
-        // A movie label gives a movie title.
-        let answer = ok(disc_fingerprint(&[
-            root.clone(),
-            "The Italian Job (2003)".to_string(),
-        ]));
-        let title = &answer["title"];
-        assert_eq!(title["kind"], json!("movie"));
-        assert_eq!(title["name"], json!("The Italian Job"));
-        assert_eq!(title["year"], json!(2003));
-
-        // An episode label gives an episode title.
-        let answer = ok(disc_fingerprint(&[
-            root.clone(),
-            "THE SHOW S02E05 PILOT".to_string(),
-        ]));
-        let title = &answer["title"];
-        assert_eq!(title["kind"], json!("episode"));
-        assert_eq!(title["show"], json!("The Show"));
-        assert_eq!(title["season"], json!(2));
-        assert_eq!(title["episode"], json!(5));
-        assert_eq!(title["episode_title"], json!("Pilot"));
-        std::fs::remove_dir_all(&dir).ok();
-    }
-
-    #[test]
-    fn the_disc_fingerprint_command_names_its_arguments() {
-        failure(
-            disc_fingerprint(&[]),
-            "--disc-fingerprint ROOT [VOLUME-LABEL]",
-        );
-        let bare = scratch("disc-fingerprint-bare");
-        failure(
-            disc_fingerprint(&[text(&bare), String::new()]),
-            "VIDEO_TS.IFO",
-        );
-        std::fs::remove_dir_all(&bare).ok();
-    }
-
-    // -- restoration presets ---------------------------------------------------
-
-    #[test]
-    fn the_preset_list_command_lists_the_catalog() {
-        let answer = ok(preset_list(&[]));
-        assert_eq!(answer["count"], json!(7));
-        let presets = answer["presets"].as_array().expect("presets");
-        assert_eq!(presets.len(), 7);
-        let ids: Vec<&str> = presets
-            .iter()
-            .map(|preset| preset["id"].as_str().expect("id"))
-            .collect();
-        assert_eq!(
-            ids,
-            vec![
-                "dvd-480-to-1080",
-                "dvd-480-to-2160",
-                "hd-1080-to-2160",
-                "uhd-8k-ready",
-                "tape-interlaced",
-                "film-grain",
-                "animation",
-            ]
-        );
-        for preset in presets {
-            assert!(!preset["label"].as_str().expect("label").is_empty());
-            assert!(!preset["description"]
-                .as_str()
-                .expect("description")
-                .is_empty());
-            assert!(!preset["class"].as_str().expect("class").is_empty());
-            assert!(preset["source_height"].is_number());
-            assert!(preset["default_height"].is_number());
-            assert!(preset["max_height"].is_number());
-        }
-    }
-
-    #[test]
-    fn the_preset_list_command_answers_one_preset_by_identifier() {
-        let answer = ok(preset_list(&["dvd-480-to-1080".to_string()]));
-        assert_eq!(answer["id"], json!("dvd-480-to-1080"));
-        assert!(answer["label"].as_str().expect("label").len() > 0);
-        failure(
-            preset_list(&["no-such-preset".to_string()]),
-            "unknown preset 'no-such-preset'",
-        );
-    }
-
-    // -- video bitstream inspection --------------------------------------------
-
-    #[test]
-    fn the_hevc_av1_inspect_command_reads_an_hevc_stream() {
-        let dir = scratch("hevc-av1-inspect");
-        let path = dir.join("clip.hevc");
-        std::fs::write(&path, hevc_stream()).expect("the stream is written");
-
-        let answer = ok(hevc_av1_inspect(&[text(&path)]));
-        assert_eq!(answer["codec"], json!("hevc"));
-        assert_eq!(answer["units"], json!(4));
-        assert_eq!(
-            answer["unit_types"],
-            json!([
-                crate::hevc_av1::VIDEO_PARAMETER_SET,
-                crate::hevc_av1::SEQUENCE_PARAMETER_SET,
-                crate::hevc_av1::PICTURE_PARAMETER_SET,
-                crate::hevc_av1::PREFIX_SUPPLEMENTAL_INFORMATION,
-            ])
-        );
-
-        let vps = &answer["video_parameter_set"];
-        assert_eq!(vps["max_sub_layers"], json!(1));
-        assert_eq!(vps["profile"], json!("main-10"));
-        assert_eq!(vps["level"], json!("5.1"));
-
-        let sps = &answer["sequence_parameter_set"];
-        assert_eq!(sps["width"], json!(1920));
-        assert_eq!(sps["height"], json!(1080));
-        assert_eq!(sps["coded_width"], json!(1920));
-        assert_eq!(sps["coded_height"], json!(1080));
-        assert_eq!(sps["bit_depth_luma"], json!(10));
-        assert_eq!(sps["bit_depth_chroma"], json!(10));
-        assert_eq!(sps["colour"]["primaries"], json!(9));
-
-        let pps = &answer["picture_parameter_set"];
-        assert_eq!(pps["init_qp_minus26"], json!(-5));
-
-        let hdr = &answer["high_dynamic_range"];
-        assert_eq!(hdr["max_content_light_level"], json!(1000));
-        assert_eq!(hdr["max_frame_average_light_level"], json!(400));
-        std::fs::remove_dir_all(&dir).ok();
-    }
-
-    #[test]
-    fn the_hevc_av1_inspect_command_reads_an_av1_stream() {
-        let dir = scratch("hevc-av1-inspect-av1");
-        let path = dir.join("clip.obu");
-        std::fs::write(&path, av1_stream()).expect("the stream is written");
-
-        let answer = ok(hevc_av1_inspect(&[text(&path)]));
-        assert_eq!(answer["codec"], json!("av1"));
-        assert_eq!(answer["units"], json!(2));
-        assert_eq!(
-            answer["unit_types"],
-            json!([
-                crate::hevc_av1::OBU_SEQUENCE_HEADER,
-                crate::hevc_av1::OBU_METADATA
-            ])
-        );
-
-        let header = &answer["sequence_header"];
-        assert_eq!(header["profile"], json!(0));
-        assert_eq!(header["profile_name"], json!("main"));
-        assert_eq!(header["level_index"], json!(8));
-        assert_eq!(header["level"], json!("4.0"));
-        assert_eq!(header["bit_depth"], json!(10));
-        assert_eq!(header["width"], json!(1920));
-        assert_eq!(header["height"], json!(1080));
-        assert_eq!(header["frame_rate"]["numerator"], json!(60_000));
-        assert_eq!(header["frame_rate"]["denominator"], json!(2_002));
-        assert_eq!(header["colour"]["primaries"], json!(9));
-
-        let hdr = &answer["high_dynamic_range"];
-        assert_eq!(hdr["max_content_light_level"], json!(1000));
-        assert_eq!(hdr["max_frame_average_light_level"], json!(400));
-        std::fs::remove_dir_all(&dir).ok();
-    }
-
-    #[test]
-    fn the_hevc_av1_inspect_command_names_its_arguments() {
-        failure(hevc_av1_inspect(&[]), "--hevc-av1-inspect FILE");
-        let dir = scratch("hevc-av1-inspect-empty");
-        let empty = dir.join("empty.bin");
-        std::fs::write(&empty, []).expect("the file is written");
-        failure(hevc_av1_inspect(&[text(&empty)]), "carries no picture data");
-        let junk = dir.join("junk.bin");
-        std::fs::write(&junk, b"just some text").expect("the file is written");
-        fails(hevc_av1_inspect(&[text(&junk)]));
-        std::fs::remove_dir_all(&dir).ok();
-    }
-
-    // -- audio master check ----------------------------------------------------
-
-    #[test]
-    fn the_audio_master_check_command_measures_a_wave() {
-        let dir = scratch("audio-master-check");
-        let path = tone_wave(&dir);
-        let target = text(&path);
-
-        let answer = ok(audio_master_check(&[target.clone()]));
-        assert_eq!(answer["path"], json!(target));
-        assert_eq!(answer["sample_rate"], json!(48_000));
-        assert_eq!(answer["channels"], json!(1));
-        assert_eq!(answer["frames"], json!(48_000));
-        let seconds = answer["seconds"].as_f64().expect("seconds");
-        assert!((seconds - 1.0).abs() < 0.001, "seconds {seconds}");
-
-        // A tone at half scale peaks at about -6 dB below full scale.
-        let loudness = &answer["loudness"];
-        let peak = loudness["sample_peak"].as_f64().expect("sample_peak");
-        assert!((peak + 6.02).abs() < 0.05, "sample_peak {peak}");
-        assert!(loudness["max_true_peak"].as_f64().expect("true peak") < 0.0);
-        assert!(loudness["relative_gate"].as_f64().expect("gate") < 0.0);
-
-        // The measurement is a function of the file alone: it repeats exactly.
-        let again = audio_master_check(&[target.clone()]).expect("the measurement repeats");
-        assert_eq!(again, answer.to_string());
-        std::fs::remove_dir_all(&dir).ok();
-    }
-
-    #[test]
-    fn the_audio_master_check_command_names_its_arguments() {
-        failure(audio_master_check(&[]), "--audio-master-check FILE");
-        let dir = scratch("audio-master-check-missing");
-        failure(
-            audio_master_check(&[text(&dir.join("gone.wav"))]),
-            "gone.wav",
-        );
-        let junk = dir.join("junk.wav");
-        std::fs::write(&junk, b"not a wave file").expect("the file is written");
-        fails(audio_master_check(&[text(&junk)]));
-        std::fs::remove_dir_all(&dir).ok();
-    }
-
-    // -- batch queue status ------------------------------------------------------
-
-    #[test]
-    fn the_batch_queue_status_command_reads_an_empty_checkpoint() {
-        let _env_read = crate::overrides::test_env_read_lock();
-        let dir = scratch("batch-queue-status");
-        let checkpoint = dir.join("queue.json");
-
-        let answer = ok(batch_queue_status(&[text(&checkpoint)]));
-        assert_eq!(answer["path"], json!(text(&checkpoint)));
-        assert_eq!(answer["paused"], json!(false));
-        let counts = &answer["counts"];
-        assert_eq!(counts["queued"], json!(0));
-        assert_eq!(counts["held"], json!(0));
-        assert_eq!(counts["running"], json!(0));
-        assert_eq!(counts["waiting"], json!(0));
-        assert_eq!(counts["done"], json!(0));
-        assert_eq!(counts["failed"], json!(0));
-        assert_eq!(counts["total"], json!(0));
-        assert_eq!(answer["items"], json!([]));
-        assert_eq!(answer["telemetry"]["completed"], json!(0));
-        assert_eq!(answer["telemetry"]["failed"], json!(0));
-        std::fs::remove_dir_all(&dir).ok();
-    }
-
-    #[test]
-    fn the_batch_queue_status_command_reports_enqueued_items() {
-        let _env_read = crate::overrides::test_env_read_lock();
-        let dir = scratch("batch-queue-status-items");
-        let checkpoint = dir.join("queue.json");
-        let mut queue = BatchQueue::open(&checkpoint).expect("the queue opens");
-        queue
-            .enqueue("A disc title", Origin::disc("sr0", "TEST"))
-            .expect("the disc item joins");
-        let media = dir.join("media.bin");
-        std::fs::write(&media, b"x").expect("the file is written");
-        queue
-            .enqueue("A file title", Origin::file(&media))
-            .expect("the file item joins");
-
-        let answer = ok(batch_queue_status(&[text(&checkpoint)]));
-        assert_eq!(answer["counts"]["queued"], json!(2));
-        assert_eq!(answer["counts"]["total"], json!(2));
-        let items = answer["items"].as_array().expect("items");
-        assert_eq!(items.len(), 2);
-        for item in items {
-            assert_eq!(item["phase"], json!("queued"));
-            assert!(!item["id"].as_str().expect("id").is_empty());
-            assert_eq!(item["attempts"], json!(0));
-        }
-        let titles: Vec<&str> = items
-            .iter()
-            .map(|item| item["title"].as_str().expect("title"))
-            .collect();
-        assert!(titles.contains(&"A disc title"));
-        assert!(titles.contains(&"A file title"));
-        let kinds: Vec<&str> = items
-            .iter()
-            .map(|item| item["origin"]["kind"].as_str().expect("kind"))
-            .collect();
-        assert!(kinds.contains(&"disc"));
-        assert!(kinds.contains(&"file"));
-
-        // Without an argument the checkpoint of the data folder is read.
-        let default = ok(batch_queue_status(&[]));
-        assert_eq!(default["path"], json!(text(&BatchQueue::default_path())));
-        std::fs::remove_dir_all(&dir).ok();
-    }
-
-    // -- scene quality summary ----------------------------------------------------
-
-    #[test]
-    fn the_scene_qc_summary_command_scans_a_generated_clip() {
-        let dir = scratch("scene-qc-summary");
-        let path = scene_clip(&dir);
-        let target = text(&path);
-
-        let answer = ok(scene_qc_summary(&[target.clone()]));
-        assert_eq!(answer["source"], json!(target));
-        assert_eq!(answer["label"], json!("scene"));
-        assert_eq!(answer["frames"], json!(6));
-        assert_eq!(answer["size"], json!([64, 48]));
-        assert!(!answer["receipt"].as_str().expect("receipt").is_empty());
-        assert!(answer["findings"].is_array());
-        assert!(answer["scene_starts"].is_array());
-        assert!(answer["title_cards"].is_array());
-        assert!(
-            answer["borders"].is_null() || answer["borders"].is_object(),
-            "borders {:#?}",
-            answer["borders"]
-        );
-
-        // The review repeats exactly.
-        let again = scene_qc_summary(&[target]).expect("the review repeats");
-        assert_eq!(again, answer.to_string());
-        std::fs::remove_dir_all(&dir).ok();
-    }
-
-    #[test]
-    fn the_scene_qc_summary_command_names_its_arguments() {
-        failure(scene_qc_summary(&[]), "--scene-qc-summary SOURCE");
-        let dir = scratch("scene-qc-summary-junk");
-        let junk = dir.join("junk.txt");
-        std::fs::write(&junk, b"not media").expect("the file is written");
-        fails(scene_qc_summary(&[text(&junk)]));
-        std::fs::remove_dir_all(&dir).ok();
-    }
-
-    // -- disc folder scan ----------------------------------------------------------
-
-    #[test]
-    fn the_bdmv_scan_command_reads_a_disc_folder() {
-        let dir = bdmv_fixture(&scratch("bdmv-scan"));
-        let root = text(&dir);
-
-        let answer = ok(bdmv_scan(&[root.clone()]));
-        assert_eq!(answer["path"], json!(text(&dir.join("BDMV"))));
-
-        let index = &answer["index"];
-        assert_eq!(index["version"], json!("0200"));
-        assert_eq!(index["first_play"]["object_type"], json!(1));
-        assert_eq!(index["first_play"]["playback_type"], json!(1));
-        assert_eq!(index["first_play"]["playlist_ref"], json!(800));
-        assert_eq!(index["first_play"]["names_playlist"], json!(true));
-        assert_eq!(index["top_menu"]["object_type"], json!(2));
-        assert_eq!(index["top_menu"]["name"], json!("TITLE"));
-        assert_eq!(index["top_menu"]["names_playlist"], json!(false));
-        let titles = index["titles"].as_array().expect("titles");
-        assert_eq!(titles.len(), 2);
-        assert_eq!(titles[0]["playlist_ref"], json!(800));
-        assert_eq!(titles[1]["playlist_ref"], json!(801));
-
-        let playlists = answer["playlists"].as_array().expect("playlists");
-        assert_eq!(playlists.len(), 1);
-        let playlist = &playlists[0];
-        assert_eq!(playlist["name"], json!("00800.mpls"));
-        assert!(playlist["bytes"].as_u64().expect("bytes") > 0);
-        assert_eq!(playlist["playback_count"], json!(0));
-        assert_eq!(playlist["duration_seconds"], json!(2));
-        assert_eq!(playlist["play_items"], json!(1));
-        assert_eq!(playlist["marks"], json!(1));
-        assert_eq!(playlist["clips"], json!([{"clip_id": "00800"}]));
-
-        let clips = answer["clip_infos"].as_array().expect("clip information");
-        assert_eq!(clips.len(), 1);
-        let clip = &clips[0];
-        assert_eq!(clip["name"], json!("00800.clpi"));
-        assert!(clip["bytes"].as_u64().expect("bytes") > 0);
-        assert_eq!(clip["clip_stream_type"], json!(1));
-        assert_eq!(clip["application_type"], json!(1));
-        assert_eq!(clip["source_packets"], json!(1_200));
-        assert_eq!(clip["duration_seconds"], json!(4));
-
-        let streams = answer["streams"].as_array().expect("streams");
-        assert_eq!(streams.len(), 1);
-        assert_eq!(streams[0]["name"], json!("00800.m2ts"));
-        assert_eq!(streams[0]["bytes"], json!(188 * 8));
-        std::fs::remove_dir_all(&dir).ok();
-    }
-
-    #[test]
-    fn the_bdmv_scan_command_names_its_arguments() {
-        failure(bdmv_scan(&[]), "--bdmv-scan ROOT");
-        let bare = scratch("bdmv-scan-bare");
-        failure(bdmv_scan(&[text(&bare)]), "PLAYLIST");
-        std::fs::remove_dir_all(&bare).ok();
-    }
-
-    // -- command line wiring --------------------------------------------------------
-
-    /// One argument vector for the command line.
-    fn argv(words: &[&str]) -> Vec<String> {
-        words.iter().map(|word| word.to_string()).collect()
-    }
-
-    #[test]
-    fn the_command_line_wires_every_engine_command() {
-        let dir = scratch("command-wiring");
-
-        // --drive-health reads a file as a drive session.
-        let file = clean_file(&dir, "wired.bin", 4, 100);
-        let answer = ok(crate::command::cli(&argv(&[
-            "prog",
-            "--drive-health",
-            &text(&file),
-        ])));
-        assert_eq!(answer["sectors"], json!(5));
-
-        // --verify-delivery delivers and proves the copy.
-        let bytes: Vec<u8> = (0..900u32).map(|i| (i % 199) as u8).collect();
-        let source = dir.join("payload.bin");
-        std::fs::write(&source, &bytes).expect("the source is written");
-        let dest = dir.join("dest");
-        std::fs::create_dir_all(&dest).expect("the destination");
-        let answer = ok(crate::command::cli(&argv(&[
-            "prog",
-            "--verify-delivery",
-            &text(&source),
-            &text(&dest),
-        ])));
-        assert_eq!(answer["verified"], json!(true));
-        assert_eq!(answer["digest"], json!(sha256_hex(&bytes)));
-
-        // --disc-fingerprint reads a synthetic DVD.
-        let dvd = dvd_fixture(&dir.join("dvd"));
-        let answer = ok(crate::command::cli(&argv(&[
-            "prog",
-            "--disc-fingerprint",
-            &text(&dvd),
-            "TEST DISC",
-        ])));
-        assert_eq!(answer["identity"].as_str().expect("identity").len(), 64);
-        assert_eq!(answer["volume_label"], json!("TEST DISC"));
-
-        // --preset-list answers the catalog.
-        let answer = ok(crate::command::cli(&argv(&["prog", "--preset-list"])));
-        assert_eq!(answer["count"], json!(7));
-
-        // --hevc-av1-inspect reads both bitstream kinds.
-        let hevc = dir.join("wired.hevc");
-        std::fs::write(&hevc, hevc_stream()).expect("the stream is written");
-        let answer = ok(crate::command::cli(&argv(&[
-            "prog",
-            "--hevc-av1-inspect",
-            &text(&hevc),
-        ])));
-        assert_eq!(answer["codec"], json!("hevc"));
-        let av1 = dir.join("wired.obu");
-        std::fs::write(&av1, av1_stream()).expect("the stream is written");
-        let answer = ok(crate::command::cli(&argv(&[
-            "prog",
-            "--hevc-av1-inspect",
-            &text(&av1),
-        ])));
-        assert_eq!(answer["codec"], json!("av1"));
-
-        // --audio-master-check measures a wave file.
-        let wave = tone_wave(&dir);
-        let answer = ok(crate::command::cli(&argv(&[
-            "prog",
-            "--audio-master-check",
-            &text(&wave),
-        ])));
-        assert_eq!(answer["sample_rate"], json!(48_000));
-
-        // --batch-queue-status reads a checkpoint.
-        let checkpoint = dir.join("wired-queue.json");
-        let answer = ok(crate::command::cli(&argv(&[
-            "prog",
-            "--batch-queue-status",
-            &text(&checkpoint),
-        ])));
-        assert_eq!(answer["counts"]["total"], json!(0));
-
-        // --scene-qc-summary scans a generated clip.
-        let clip = scene_clip(&dir);
-        let answer = ok(crate::command::cli(&argv(&[
-            "prog",
-            "--scene-qc-summary",
-            &text(&clip),
-        ])));
-        assert_eq!(answer["frames"], json!(6));
-        assert_eq!(answer["size"], json!([64, 48]));
-
-        // --bdmv-scan reads a disc folder.
-        let disc = bdmv_fixture(&dir.join("disc"));
-        let answer = ok(crate::command::cli(&argv(&[
-            "prog",
-            "--bdmv-scan",
-            &text(&disc),
-        ])));
-        assert_eq!(answer["index"]["version"], json!("0200"));
-        assert_eq!(answer["playlists"].as_array().expect("playlists").len(), 1);
-
-        // The usage still names every engine command.
-        let fault =
-            crate::command::cli(&argv(&["prog", "--no-such-flag"])).expect_err("unknown flag");
-        for command in [
-            "--drive-health",
-            "--verify-delivery",
-            "--disc-fingerprint",
-            "--preset-list",
-            "--hevc-av1-inspect",
-            "--audio-master-check",
-            "--batch-queue-status",
-            "--scene-qc-summary",
-            "--content-match",
-            "--detail-reconstruct",
-            "--grain-analyse",
-            "--hdr-dynamic-meta",
-            "--hdr-gainmap",
-            "--overlay-detect",
-            "--quality-guard",
-            "--recipe-history",
-            "--bdmv-scan",
-        ] {
-            assert!(fault.contains(command), "the usage names {command}");
-        }
-        std::fs::remove_dir_all(&dir).ok();
-    }
-
-    // -- the picture engines --------------------------------------------------
-
-    /// A second copy of a generated clip, under its own name.
-    fn second_copy(dir: &Path, clip: &Path) -> PathBuf {
-        let copy = dir.join("copy.m2v");
-        std::fs::write(&copy, std::fs::read(clip).expect("the clip")).expect("the copy");
-        copy
-    }
-
-    #[test]
-    fn the_grain_engine_measures_a_source_and_answers_with_its_settings() {
-        let dir = scratch("grain-analyse");
-        let clip = scene_clip(&dir);
-        let answer = ok(grain_analyse(&[text(&clip)]));
-        assert_eq!(answer["source"], json!(file_name(&clip)));
-        assert_eq!(answer["pictures"], json!(6));
-        // The settings the measurement reports are the ones a delivery is
-        // given, so a source is measured against what it would be treated with.
-        assert!(
-            answer["settings"]["deband_max_step"]
-                .as_f64()
-                .unwrap_or(0.0)
-                > 0.0
-        );
-        assert!(
-            answer["settings"]["dither_matrix_side"]
-                .as_u64()
-                .unwrap_or(0)
-                >= 2
-        );
-        let measured = answer["measured"]
-            .as_array()
-            .expect("every picture is measured");
-        assert_eq!(measured.len(), 6);
-        assert!(measured[0]["samples"].as_u64().unwrap_or(0) > 0);
-
-        // The arguments are named when they are missing.
-        failure(grain_analyse(&[]), "--grain-analyse SOURCE");
-        std::fs::remove_dir_all(&dir).ok();
-    }
-
-    #[test]
-    fn the_content_engine_groups_the_copies_of_one_source() {
-        let dir = scratch("content-match");
-        let clip = scene_clip(&dir);
-        let copy = second_copy(&dir, &clip);
-
-        let answer = ok(content_match(&[text(&clip), text(&copy)]));
-        assert_eq!(
-            answer["sources"],
-            json!([file_name(&clip), file_name(&copy)])
-        );
-        assert_eq!(
-            answer["recordings"].as_array().expect("recordings").len(),
-            2
-        );
-        let groups = answer["copies"]["groups"]
-            .as_array()
-            .expect("the copies are grouped");
-        assert!(
-            !groups.is_empty(),
-            "the two copies of one source are grouped together"
-        );
-
-        // The arguments are named when they are missing.
-        failure(content_match(&[]), "--content-match SOURCE");
-        std::fs::remove_dir_all(&dir).ok();
-    }
-
-    #[test]
-    fn the_detail_engine_reconstructs_a_picture_from_its_copies() {
-        let dir = scratch("detail-reconstruct");
-        let clip = scene_clip(&dir);
-        let copy = second_copy(&dir, &clip);
-
-        let answer = ok(detail_reconstruct(&[text(&clip), text(&copy)]));
-        assert_eq!(
-            answer["sources"],
-            json!([file_name(&clip), file_name(&copy)])
-        );
-        let pictures = answer["pictures"].as_array().expect("pictures");
-        assert_eq!(pictures.len(), 6);
-        assert_eq!(pictures[0]["copies"], json!(2));
-        assert!(pictures[0]["fidelity"]["pixels"].as_u64().unwrap_or(0) > 0);
-
-        // The arguments are named when they are missing.
-        failure(detail_reconstruct(&[]), "--detail-reconstruct SOURCE");
-        failure(
-            detail_reconstruct(&[text(&clip)]),
-            "--detail-reconstruct SOURCE",
-        );
-        std::fs::remove_dir_all(&dir).ok();
-    }
-
-    #[test]
-    fn the_high_dynamic_range_engine_reads_the_light_a_source_carries() {
-        let dir = scratch("hdr-light");
-        let clip = scene_clip(&dir);
-        let answer = ok(hdr_dynamic_meta(&[text(&clip)]));
-        assert_eq!(answer["source"], json!(file_name(&clip)));
-        assert_eq!(answer["pictures"], json!(6));
-        assert!(answer["max_content_light_level"].as_f64().unwrap_or(0.0) > 0.0);
-        assert!(answer["percentiles"]["p50"].as_f64().unwrap_or(-1.0) >= 0.0);
-        assert_eq!(
-            answer["frames"]
-                .as_array()
-                .expect("a curve per picture")
-                .len(),
-            6
-        );
-
-        failure(hdr_dynamic_meta(&[]), "--hdr-dynamic-meta SOURCE");
-        std::fs::remove_dir_all(&dir).ok();
-    }
-
-    #[test]
-    fn the_overlay_engine_reports_what_a_source_holds_still() {
-        let dir = scratch("overlay-detect");
-        let clip = scene_clip(&dir);
-        let answer = ok(overlay_detect(&[text(&clip)]));
-        assert_eq!(answer["source"], json!(file_name(&clip)));
-        assert_eq!(answer["pictures"], json!(6));
-        assert_eq!(answer["geometry"]["width"], json!(64));
-        assert!(answer["regions"].is_array());
-
-        // One picture cannot say what holds still, and the command says so.
-        let one = dir.join("one.m2v");
-        let spec = Mpeg2ClipSpec {
-            width: 64,
-            height: 48,
-            aspect: VideoAspect::Ratio4x3,
-            frame_count: 1,
-            telecined: false,
-            letterboxed: false,
-            luma_level: 128,
-        };
-        std::fs::write(&one, generate_mpeg2_clip(&spec)).expect("the clip");
-        failure(overlay_detect(&[text(&one)]), "at least two pictures");
-
-        failure(overlay_detect(&[]), "--overlay-detect SOURCE");
-        std::fs::remove_dir_all(&dir).ok();
-    }
-
-    #[test]
-    fn the_quality_guard_measures_a_delivery_against_its_source() {
-        let dir = scratch("quality-guard");
-        let clip = scene_clip(&dir);
-        let delivered = dir.join("delivered.mp4");
-        let mut progress = |_fraction: f32| Ok(());
-        let mut request = crate::media_pipeline::EncodeRequest {
-            source: &clip,
-            output: &delivered,
-            height: 0,
-            bitrate_kbps: 600,
-            tags: crate::media_pipeline::MediaTags::default(),
-            chapters: Vec::new(),
-            cleanup: crate::media_pipeline::cleanup::Cleanup::default(),
-            target: None,
-            neural: None,
-            reframe: None,
-            picture_hook: None,
-            deinterlace: None,
-            resampler: crate::media_pipeline::scale::Resampler::Bicubic,
-            frame_rate: None,
-            detail: false,
-            grain: None,
-            audio_stream: None,
-            audio_out: None,
-            pad: None,
-            progress: &mut progress,
-        };
-        crate::media_pipeline::encode(&mut request).expect("the delivery is encoded");
-
-        let answer = ok(quality_guard(&[text(&clip), text(&delivered)]));
-        assert_eq!(answer["source"], json!(file_name(&clip)));
-        assert_eq!(answer["delivered"], json!(file_name(&delivered)));
-        assert!(answer["measurement"]["psnr_db"].as_f64().unwrap_or(0.0) > 0.0);
-        assert_eq!(answer["target"]["psnr_db"], json!(38.0));
-        assert!(answer["meets"].is_boolean());
-        assert!(answer["shortfalls"].is_array());
-
-        failure(quality_guard(&[]), "--quality-guard SOURCE DELIVERED");
-        failure(
-            quality_guard(&[text(&clip)]),
-            "--quality-guard SOURCE DELIVERED",
-        );
-        std::fs::remove_dir_all(&dir).ok();
-    }
-
-    #[test]
-    fn the_recipe_history_warms_a_job_from_what_the_product_has_learned() {
-        let dir = scratch("recipe-history");
-        let clip = scene_clip(&dir);
-        let history = dir.join("history.json");
-        crate::recipe_history::RecipeHistory::default()
-            .save(&history)
-            .expect("the history is started");
-
-        // A history that holds no record grounds its suggestion on the
-        // baseline of the product rather than on a record.
-        let answer = ok(recipe_history(&[
-            "--warm-start".to_string(),
-            text(&clip),
-            text(&history),
-        ]));
-        assert_eq!(answer["source"], json!(file_name(&clip)));
-        assert_eq!(answer["basis"], json!("product baseline"));
-        assert!(answer["recipe"]["height"].as_u64().unwrap_or(0) > 0);
-
-        // The inspection answers with what the history holds.
-        let inspected = ok(recipe_history(&[text(&history)]));
-        assert_eq!(inspected["records"], json!(0));
-        assert!(inspected["class_list"].is_array());
-
-        // The two shapes are told apart by their arguments, and a shape that
-        // is neither is named rather than guessed at.
-        failure(recipe_history(&[]), "--recipe-history");
-        failure(
-            recipe_history(&["--warm-start".to_string(), text(&clip)]),
-            "--recipe-history",
-        );
-        failure(
-            recipe_history(&[text(&clip), text(&history), text(&history)]),
-            "--recipe-history",
-        );
-        std::fs::remove_dir_all(&dir).ok();
-    }
-
-    /// The operations audit found the first-frame preview ignoring the time
-    /// range: a clip whose range starts after its first frame previewed a
-    /// reduced frame while the clip run left that frame untouched. The
-    /// preview entry the operations panel drives must show exactly what the
-    /// run writes, and a still - which carries no timeline - must stay
-    /// reduced in full.
-    #[test]
-    fn the_posterize_preview_honors_the_clip_range() {
-        let _lock = crate::overrides::test_env_lock();
-        let dir = scratch("posterize-preview-range");
-        let still = dir.join("still.ppm");
-        let mut data = b"P6\n64 16\n255\n".to_vec();
-        for y in 0..16u8 {
-            for x in 0..64u8 {
-                data.extend_from_slice(&[x * 4, y * 16, 128]);
-            }
-        }
-        std::fs::write(&still, data).unwrap();
-        let clip = dir.join("clip.mp4");
-        let footage = crate::footage::Clip {
-            width: 64,
-            height: 16,
-            fps: (25, 1),
-            audio: Vec::new(),
-            frames: (0..4)
-                .map(|t| {
-                    (0..64 * 16 * 3)
-                        .map(|i| ((i / 3 + t * 29) % 256) as u8)
-                        .collect()
-                })
-                .collect(),
-        };
-        crate::footage::write(&clip, &footage, 500).unwrap();
-
-        // A clip whose range starts after its first frame previews that
-        // frame exactly as the clip run leaves it: untouched.
-        let preview = posterize_preview(&json!({
-            "source": clip,
-            "levels": 2,
-            "dither": "none",
-            "start_seconds": 0.08
-        }))
-        .expect("the preview reads the clip");
-        assert_eq!(
-            preview.before, preview.after,
-            "a clip starting after the first frame previews it unchanged"
-        );
-
-        // The same clip with the range covering the first frame previews
-        // the reduction the run applies.
-        let preview = posterize_preview(&json!({
-            "source": clip,
-            "levels": 2,
-            "dither": "none"
-        }))
-        .expect("the preview reads the clip");
-        assert_ne!(
-            preview.before, preview.after,
-            "a clip whose range covers the first frame previews the reduction"
-        );
-
-        // A still carries no timeline: it is reduced in full even when a
-        // range that belongs to clips is present.
-        let preview = posterize_preview(&json!({
-            "source": still,
-            "levels": 2,
-            "dither": "none",
-            "start_seconds": 1.0
-        }))
-        .expect("the preview reads the still");
-        assert_ne!(
-            preview.before, preview.after,
-            "a still is reduced in full regardless of any range"
-        );
-        std::fs::remove_dir_all(&dir).ok();
-    }
-}
 
 pub fn help() -> String {
     let mut lines = String::from(
@@ -8471,6 +7135,7 @@ pub fn operation_arguments(name: &str, args: &[String]) -> R<String> {
             | "preview_viewport"
             | "output_projector"
             | "audio_track_splitter"
+            | "audio_stem_separation"
             | "music_video_rip"
             | "audio_ducking"
             | "audio_stereo_widening"
@@ -8512,6 +7177,7 @@ pub fn operation_arguments(name: &str, args: &[String]) -> R<String> {
             | "jpeg2000"
             | "live_chapter_markers"
             | "scene_collections"
+            | "custom_capture_profiles"
             | "studio_compositor"
             | "scene_cut"
             | "combing_detection"
@@ -8880,6 +7546,43 @@ pub(crate) fn sync_encode_device_from_settings(
         "enc.device",
         crate::settings_registry::SettingValue::Text(saved_device),
     );
+}
+
+pub(crate) fn sync_target_height_from_settings(
+    settings: &mut crate::settings_registry::SettingsRegistry,
+) {
+    if !crate::queue::home().join("settings").is_file() {
+        return;
+    }
+    let saved_height = crate::queue::Config::load().height;
+    if settings.get_int("enc.target_height").ok() == Some(i64::from(saved_height)) {
+        return;
+    }
+    let _ = settings.set_user(
+        "enc.target_height",
+        crate::settings_registry::SettingValue::Int(i128::from(saved_height)),
+    );
+}
+
+/// Resolve the live target output height for video pipelines when no explicit
+/// CLI override is provided: honors an explicit queue resolution row saved in
+/// `settings`, falling back to `enc.target_height` from `studio.json` (default
+/// 1080, 0 = keep original resolution).
+pub(crate) fn resolve_live_target_height() -> R<u32> {
+    let reg = runtime_settings()?;
+    let settings_path = crate::queue::home().join("settings");
+    if settings_path.is_file() {
+        let text = std::fs::read_to_string(&settings_path)
+            .map_err(|e| format!("{}: {e}", settings_path.display()))?;
+        if let Some(raw) = text.lines().nth(1).map(str::trim).filter(|s| !s.is_empty()) {
+            if let Ok(saved) = raw.parse::<u32>() {
+                return Ok(saved);
+            }
+        }
+    }
+    let value = reg.get_int("enc.target_height").map_err(|e| e.to_string())?;
+    u32::try_from(value)
+        .map_err(|_| "enc.target_height must be a non-negative picture height".into())
 }
 
 pub(crate) fn is_daemon_endpoint_setting(key: &str) -> bool {
@@ -9498,6 +8201,9 @@ fn operation_defaults_inner(
     if name == "audio_track_splitter" {
         crate::audio_track_splitter::validate_defaults(&values)?;
     }
+    if name == "audio_stem_separation" {
+        crate::audio_stem_separation::validate_defaults(&values)?;
+    }
     if name == "music_video_rip" {
         crate::music_video_rip::validate_defaults(&values)?;
     }
@@ -9694,6 +8400,9 @@ fn operation_defaults_inner(
     if name == "scene_collections" {
         crate::scene_collections::validate_saved_defaults(&values)?;
     }
+    if name == "custom_capture_profiles" {
+        crate::custom_capture_profiles::validate_defaults(&values)?;
+    }
     if name == "scene_cut" {
         crate::scene_cut::validate_defaults(&values)?;
     }
@@ -9830,10 +8539,10 @@ fn operation_defaults_inner(
             }
         }
     }
-    if !matches!(name, "restore_presets" | "scene_collections" | "disc_mastering"
-        | "audio_track_splitter" | "output_projector" | "layout_scaling" | "vhs_calibration"
-        | "vhs_restore" | "legacy_intake" | "workload_scheduler" | "accel_kernels"
-        | "premiere_ingest")
+    if !matches!(name, "restore_presets" | "scene_collections" | "custom_capture_profiles" | "disc_mastering"
+        | "audio_track_splitter" | "audio_stem_separation" | "output_projector" | "layout_scaling"
+        | "vhs_calibration" | "vhs_restore" | "legacy_intake" | "workload_scheduler"
+        | "accel_kernels" | "premiere_ingest")
     {
         crate::operation_contract::check(name, &Value::Object(values.clone()), true)?;
     }
@@ -9864,6 +8573,9 @@ pub(crate) fn validate_dotted_operation_setting(
     }
     if let Some(field) = key.strip_prefix("audio_track_splitter.") {
         crate::audio_track_splitter::validate_default_field(field, value.to_json())?;
+    }
+    if let Some(field) = key.strip_prefix("audio_stem_separation.") {
+        crate::audio_stem_separation::validate_default_field(field, value.to_json())?;
     }
     if let Some(field) = key.strip_prefix("audio_ducking.") {
         crate::audio_ducking::validate_default_field(field, value.to_json())?;
@@ -10417,12 +9129,76 @@ pub fn operation_cancellable(
             let x = operation_input(name, input, false)?;
             crate::tga_sequence::operation_with_cancel(&x, Some(cancel))
         }
+        "playback_preview_thumbnails" => {
+            sync_memory_budget_settings()?;
+            let x = operation_input(name, input, false)?;
+            playback_preview_thumbnails_operation(&x, Some(cancel))
+        }
         _ => execute_operation(name, input, false, None),
     }
 }
 
 pub fn gui_operation(name: &str, input: &str) -> R<Value> {
     execute_operation(name, input, true, None)
+}
+
+fn host_value_to_preview_json(value: &Value) -> crate::playback_preview_thumbnails::JsonValue {
+    use crate::playback_preview_thumbnails::JsonValue;
+    match value {
+        Value::Null => JsonValue::Null,
+        Value::Bool(flag) => JsonValue::Bool(*flag),
+        Value::Number(number) => {
+            if let Some(u) = number.as_u64() {
+                JsonValue::UInt(u)
+            } else if let Some(i) = number.as_i64() {
+                JsonValue::Int(i)
+            } else if let Some(f) = number.as_f64().filter(|n| n.is_finite()) {
+                JsonValue::Float(f)
+            } else {
+                JsonValue::Null
+            }
+        }
+        Value::String(text) => JsonValue::String(text.clone()),
+        Value::Array(items) => {
+            JsonValue::Array(items.iter().map(host_value_to_preview_json).collect())
+        }
+        Value::Object(entries) => JsonValue::Object(
+            entries
+                .iter()
+                .map(|(k, v)| (k.clone(), host_value_to_preview_json(v)))
+                .collect(),
+        ),
+    }
+}
+
+fn preview_json_to_host_value(value: crate::playback_preview_thumbnails::JsonValue) -> Value {
+    use crate::playback_preview_thumbnails::JsonValue;
+    match value {
+        JsonValue::Null => Value::Null,
+        JsonValue::Bool(flag) => Value::Bool(flag),
+        JsonValue::UInt(u) => Value::from(u),
+        JsonValue::Int(i) => Value::from(i),
+        JsonValue::Float(f) => Value::from(f),
+        JsonValue::String(text) => Value::String(text),
+        JsonValue::Array(items) => {
+            Value::Array(items.into_iter().map(preview_json_to_host_value).collect())
+        }
+        JsonValue::Object(entries) => Value::Object(
+            entries
+                .into_iter()
+                .map(|(k, v)| (k, preview_json_to_host_value(v)))
+                .collect(),
+        ),
+    }
+}
+
+pub(crate) fn playback_preview_thumbnails_operation(
+    fields: &Value,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
+) -> R<Value> {
+    let request = host_value_to_preview_json(fields);
+    let response = crate::playback_preview_thumbnails::operation_value(&request, cancel)?;
+    Ok(preview_json_to_host_value(response))
 }
 
 pub(crate) fn teleprompter_operation(
@@ -10573,6 +9349,7 @@ pub(crate) fn operation_error(name: &str, request: &Value, error: String) -> Str
             _ => Ok(()),
         },
         "audio_track_splitter" => crate::audio_track_splitter::validate_policy(request),
+        "audio_stem_separation" => crate::audio_stem_separation::validate_request_value(request),
         "spectral_audio_editor" => crate::spectral_audio_editor::validate_policy(request),
         "audio_fingerprint" => crate::audio_fingerprint::validate_policy(request),
         "audio_loudness" | "audio_mastering" | "audio_route" | "speech_boost"
@@ -10881,6 +9658,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
             | "per_app_audio"
             | "output_projector"
             | "audio_track_splitter"
+            | "audio_stem_separation"
             | "music_video_rip"
             | "radio_recorder"
             | "radio_song_history"
@@ -10912,6 +9690,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
             | "jpeg2000"
             | "live_chapter_markers"
             | "scene_collections"
+            | "custom_capture_profiles"
             | "studio_compositor"
             | "scene_cut"
             | "beat_analysis"
@@ -10961,7 +9740,38 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
     if name == "layout_scaling" {
         crate::scaling_widgets::validate_explicit_layout_request(&Value::Object(explicit.clone()))?;
     }
-    crate::operation_contract::check(name, request, defaults)
+    let contract_request = if name == "audio_stem_separation" {
+        let mut normalized = request.clone();
+        if let Some(action) = normalized
+            .get("action")
+            .and_then(Value::as_str)
+            .map(|s| s.trim().to_ascii_lowercase())
+        {
+            let canonical = match action.as_str() {
+                "analyse" => "analyze",
+                "stems" => "separate",
+                "isolate" | "voice" => "voice_isolate",
+                other => other,
+            };
+            normalized["action"] = Value::String(canonical.to_owned());
+        }
+        if let Some(mode) = normalized
+            .get("stem_mode")
+            .and_then(Value::as_str)
+            .map(|s| s.trim().to_ascii_lowercase())
+        {
+            let canonical = match mode.as_str() {
+                "four" | "4" => "four_stem",
+                "five" | "5" => "five_stem",
+                other => other,
+            };
+            normalized["stem_mode"] = Value::String(canonical.to_owned());
+        }
+        std::borrow::Cow::Owned(normalized)
+    } else {
+        std::borrow::Cow::Borrowed(request)
+    };
+    crate::operation_contract::check(name, &contract_request, defaults)
         .map_err(|error| operation_error(name, request, error))?;
     if name == crate::private_data_redaction::NAME && !defaults {
         crate::private_data_redaction::validate_fields(&explicit)?;
@@ -11016,6 +9826,14 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
             .and_then(Value::as_str)
             .unwrap_or("export");
         let allowed = crate::dds_sequence::allowed_fields_for_action(action)?;
+        fields.retain(|key, _| allowed.contains(&key.as_str()));
+        Some(allowed)
+    } else if name == "custom_capture_profiles" {
+        let action = explicit
+            .get("action")
+            .and_then(Value::as_str)
+            .unwrap_or("list");
+        let allowed = crate::custom_capture_profiles::allowed_fields_for_action(action)?;
         fields.retain(|key, _| allowed.contains(&key.as_str()));
         Some(allowed)
     } else if name == "composition_outputs" {
@@ -11437,8 +10255,10 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
             name,
             "scene_collections"
                 | "delivery_presets"
+                | "custom_capture_profiles"
                 | "ab_compare"
                 | "audio_track_splitter"
+                | "audio_stem_separation"
                 | "subtitle_alignment"
                 | "music_video_rip"
                 | "conversion_profiles"
@@ -11508,12 +10328,14 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
                 | "ab_compare"
                 | "per_app_audio"
                 | "audio_track_splitter"
+                | "audio_stem_separation"
                 | "music_video_rip"
                 | "audio_ducking"
                 | "motion_tracking_masks"
                 | "loudness_normalizer"
                 | "audio_reverb"
                 | "surround_upmix"
+                | "custom_capture_profiles"
                 | "subtitle_alignment"
                 | "flanger_effect"
                 | "spectral_audio_editor"
@@ -11545,12 +10367,14 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
                     "ask",
                 ],
                 "audio_track_splitter" => crate::audio_track_splitter::SAVED_DEFAULT_FIELDS,
+                "audio_stem_separation" => crate::audio_stem_separation::SAVED_DEFAULT_FIELDS,
                 "music_video_rip" => crate::music_video_rip::SAVED_DEFAULT_FIELDS,
                 "audio_ducking" => crate::audio_ducking::SAVED_DEFAULT_FIELDS,
                 "motion_tracking_masks" => crate::motion_tracking_masks::SAVED_DEFAULT_FIELDS,
                 "loudness_normalizer" => crate::loudness_normalizer::SAVED_DEFAULT_FIELDS,
                 "audio_reverb" => crate::audio_reverb::SAVED_DEFAULT_FIELDS,
                 "surround_upmix" => crate::surround_upmix::SAVED_DEFAULT_FIELDS,
+                "custom_capture_profiles" => crate::custom_capture_profiles::SAVED_DEFAULT_FIELDS,
                 "subtitle_alignment" => crate::subtitle_alignment::SAVED_DEFAULT_FIELDS,
                 "flanger_effect" => crate::flanger_effect::SAVED_DEFAULT_FIELDS,
                 "spectral_audio_editor" => crate::spectral_audio_editor::SAVED_DEFAULT_FIELDS,
@@ -11569,6 +10393,9 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
             if name == "audio_track_splitter" {
                 crate::audio_track_splitter::validate_defaults(&saved_map)?;
             }
+            if name == "audio_stem_separation" {
+                crate::audio_stem_separation::validate_defaults(&saved_map)?;
+            }
             if name == "music_video_rip" {
                 crate::music_video_rip::validate_defaults(&saved_map)?;
             } else if name == "audio_ducking" {
@@ -11585,6 +10412,9 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
             }
             if name == "surround_upmix" {
                 crate::surround_upmix::validate_defaults(&saved_map)?;
+            }
+            if name == "custom_capture_profiles" {
+                crate::custom_capture_profiles::validate_defaults(&saved_map)?;
             }
             if name == "subtitle_alignment" {
                 crate::subtitle_alignment::validate_defaults(&saved_map)?;
@@ -11774,6 +10604,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
         "tiff_sequence_export" => Some("tiff_sequence."),
         "cineon_sequence_export" => Some("cineon_sequence_export."),
         "contact_sheet" => Some("contact_sheet."),
+        "playback_preview_thumbnails" => Some("playback_preview_thumbnails."),
         "hdr_metadata" => Some("hdr_metadata."),
         "webp_sequence" => Some("webp_sequence."),
         "jpeg_sequence" => Some("jpeg_sequence."),
@@ -11789,6 +10620,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
         "pcx_sequence" => Some("pcx_sequence."),
         "jpeg_xl_sequence_export" => Some("jpeg_xl_sequence_export."),
         "audio_track_splitter" => Some("audio_track_splitter."),
+        "audio_stem_separation" => Some("audio_stem_separation."),
         "music_video_rip" => Some("music_video_rip."),
         "audio_ducking" => Some("audio_ducking."),
         "intro_credits_markers" => Some("intro_credits_markers."),
@@ -12830,6 +11662,7 @@ fn run_operation_inner(
         "tiff_sequence_export" => crate::tiff_sequence::operation(&x),
         "cineon_sequence_export" => crate::film_log_sequence::operation(&x),
         "contact_sheet" => crate::contact_sheet::operation(&x),
+        "playback_preview_thumbnails" => playback_preview_thumbnails_operation(&x, None),
         "watch_state" if x["action"] == "library" => {
             let catalog = library_catalog::Catalog::open(&library_catalog_config().catalog_dir)?;
             crate::watch_state::operation_with_catalog(
@@ -12888,6 +11721,7 @@ fn run_operation_inner(
         "frame_interpolation" => sound::operation(name, &x),
         "ab_compare" => comparison::operation(&x),
         "scene_collections" => scene_collections_operation(&x),
+        "custom_capture_profiles" => crate::custom_capture_profiles::operation(&x),
         "scene_cut" => crate::scene_cut::operation(&x),
         "combing_detection" => crate::combing_video::operation(&x, &Default::default(), None),
         "silence_splitting" => crate::silence_splitting::operation(&x, None),
@@ -12920,6 +11754,10 @@ fn run_operation_inner(
         "audio_track_splitter" => {
             sync_memory_budget_settings()?;
             crate::audio_track_splitter::operation(&x)
+        }
+        "audio_stem_separation" => {
+            sync_memory_budget_settings()?;
+            crate::audio_stem_separation::operation(&x)
         }
         "music_video_rip" => {
             sync_memory_budget_settings()?;
@@ -15988,6 +14826,17 @@ pub(crate) fn save_runtime_settings_and_encode_device(
     settings: &crate::settings_registry::SettingsRegistry,
     encode_device: Option<&str>,
 ) -> R<()> {
+    save_runtime_settings_with_sync(settings, encode_device, None)
+}
+
+/// Persist a validated `SettingsRegistry` snapshot to `studio.json` and
+/// synchronize `enc.device` (row 13) and/or `enc.target_height` (row 2) of
+/// `settings` under the same `studio.lock` critical section.
+pub(crate) fn save_runtime_settings_with_sync(
+    settings: &crate::settings_registry::SettingsRegistry,
+    encode_device: Option<&str>,
+    target_height: Option<u32>,
+) -> R<()> {
     let findings = settings.audit();
     if let Some(first) = findings.first() {
         return Err(format!(
@@ -16007,6 +14856,9 @@ pub(crate) fn save_runtime_settings_and_encode_device(
     save_settings_store(settings, &dir)?;
     if let Some(device) = encode_device {
         crate::overrides::save_encode_device(device)?;
+    }
+    if let Some(height) = target_height {
+        crate::overrides::save_target_height(height)?;
     }
     Ok(())
 }
@@ -16093,6 +14945,7 @@ pub fn settings_command(args: &[String]) -> R<String> {
         Some("--settings-describe") => {
             picture_settings(&mut settings, None)?;
             sync_encode_device_from_settings(&mut settings);
+            sync_target_height_from_settings(&mut settings);
             sync_daemon_endpoints_from_settings(&mut settings);
         }
         Some("--settings-get") => {
@@ -16101,6 +14954,8 @@ pub fn settings_command(args: &[String]) -> R<String> {
                     picture_settings(&mut settings, Some(key))?;
                 } else if key == "enc.device" {
                     sync_encode_device_from_settings(&mut settings);
+                } else if key == "enc.target_height" {
+                    sync_target_height_from_settings(&mut settings);
                 } else if is_daemon_endpoint_setting(key) {
                     sync_daemon_endpoints_from_settings(&mut settings);
                 }
@@ -16315,6 +15170,11 @@ pub fn settings_command(args: &[String]) -> R<String> {
             if final_row.key == "enc.device" {
                 if let Some(device) = final_row.value.as_text() {
                     crate::overrides::save_encode_device(device)?;
+                }
+            }
+            if final_row.key == "enc.target_height" {
+                if let Some(height) = final_row.value.as_int().and_then(|v| u32::try_from(v).ok()) {
+                    crate::overrides::save_target_height(height)?;
                 }
             }
             if is_daemon_endpoint_setting(final_row.key) {

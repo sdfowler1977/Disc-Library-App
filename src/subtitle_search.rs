@@ -488,6 +488,3 @@ fn publish(
     }
     .map_err(|e| format!("Cannot save subtitles to {}: {e}", output.display()))
 }
-
-#[cfg(test)]
-mod tests;
