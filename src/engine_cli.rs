@@ -8118,6 +8118,9 @@ fn operation_defaults_inner(
     if name == "ircam_audio_import" {
         crate::ircam_audio_import::validate_defaults(&values)?;
     }
+    if name == "caf_audio_import" {
+        crate::caf_audio_import::validate_defaults(&values)?;
+    }
     if name == "au_import" {
         crate::au_import::validate_defaults(&values)?;
     }
@@ -9082,6 +9085,10 @@ pub fn operation_cancellable(
             let x = operation_input(name, input, false)?;
             crate::ircam_audio_import::operation(&x, cancel)
         }
+        "caf_audio_import" => {
+            let x = operation_input(name, input, false)?;
+            crate::caf_audio_import::operation(&x, cancel)
+        }
         "combing_detection" => {
             sync_memory_budget_settings()?;
             let x = operation_input(name, input, false)?;
@@ -9506,6 +9513,10 @@ pub(crate) fn sol_panel_defaults() -> R<Value> {
 
 pub(crate) fn ircam_panel_defaults() -> R<Value> {
     merged_operation_fields("ircam_audio_import", &json!({}), true, true)
+}
+
+pub(crate) fn caf_panel_defaults() -> R<Value> {
+    merged_operation_fields("caf_audio_import", &json!({}), true, true)
 }
 
 pub(crate) fn keyframe_panel_defaults() -> R<Value> {
@@ -10220,6 +10231,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
                 | "audio_phaser"
                 | "audio_stereo_widening"
                 | "ircam_audio_import"
+                | "caf_audio_import"
                 | "audio_tremolo"
                 | "au_import"
                 | "media_version_grouping"
@@ -11832,6 +11844,9 @@ fn run_operation_inner(
         ),
         "sol_audio_import" => crate::sol_audio_operation::operation(&x, None),
         "ircam_audio_import" => crate::ircam_audio_import::operation(
+            &x, &std::sync::atomic::AtomicBool::new(false),
+        ),
+        "caf_audio_import" => crate::caf_audio_import::operation(
             &x, &std::sync::atomic::AtomicBool::new(false),
         ),
         "audio_tremolo" => {
