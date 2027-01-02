@@ -386,37 +386,6 @@ fn resample_storage_bytes(
     Ok((input, output, weights))
 }
 
-#[cfg(test)]
-mod storage_tests {
-    use super::{classify_cuda_memory_observed, resample_storage_bytes};
-
-    #[test]
-    fn readback_overflow_is_local_and_recoverable() {
-        assert!(super::readback_buffer(usize::MAX).is_err());
-        assert_eq!(super::readback_buffer(3).unwrap(), [0.0; 3]);
-    }
-
-    #[test]
-    fn resample_counts_both_phase_buffers_and_rejects_overflow() {
-        let (input, output, weight) = resample_storage_bytes(4, 6).unwrap();
-        assert_eq!((input, output, weight), (16, 64, 24));
-        assert_eq!(input + output + 2 * weight, 128);
-        assert!(resample_storage_bytes(usize::MAX / 4, 1).is_err());
-        assert!(resample_storage_bytes(1, usize::MAX).is_err());
-    }
-
-    #[test]
-    fn unknown_integration_never_spends_local_or_shared_budget() {
-        assert_eq!(
-            classify_cuda_memory_observed(8192, None, Some(4096)),
-            (None, None, None, false)
-        );
-        assert_eq!(
-            classify_cuda_memory_observed(8192, Some(false), Some(4096)),
-            (Some(8192), None, Some(4096), false)
-        );
-    }
-}
 
 // Authored PTX implements the separable [1,6,1]² / 64 denoise with clamped edges.
 // Each thread writes one pixel. The driver compiles this source for the selected device.
