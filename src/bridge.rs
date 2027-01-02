@@ -8817,7 +8817,16 @@ impl State {
 fn inspect(p: &Path) -> R<V> {
     let i = match media::probe(p) {
         Ok(i)=>i,
-        Err(e)=>return crate::queue::source_metadata(p).map_err(|_|e),
+        Err(e)=>return crate::queue::source_metadata(p).map_err(|meta_err| {
+            if matches!(
+                crate::media_pipeline::source::detect(p),
+                Ok(crate::media_pipeline::source::SourceKind::Wav)
+            ) {
+                meta_err
+            } else {
+                e
+            }
+        }),
     };
     Ok(
         json!({"width":i.size.0,"height":i.size.1,"duration":i.ticks as f64/1e7,"frame_rate":[i.fps.0,i.fps.1],"pixel_aspect":[i.par.0,i.par.1],"video":if i.video==0x34363248{"h264".into()}else{format!("{:08x}",i.video)},"audio":if i.audio==0x1610{"aac".into()}else{format!("{:08x}",i.audio)}}),
@@ -11711,6 +11720,128 @@ fn operation_tool_audio_track_splitter(entry: &mut V) {
 }
 
 #[inline(never)]
+fn operation_tool_audio_stem_separation(entry: &mut V) {
+    entry["inputSchema"]["additionalProperties"] = json!(false);
+    entry["inputSchema"]["properties"] = json!({
+        "action": {
+            "type": "string",
+            "enum": ["analyze", "separate", "voice_isolate", "status"]
+        },
+        "input": {"type": ["string", "object"], "minLength": 1},
+        "output_dir": {"type": "string", "minLength": 1},
+        "stems": {
+            "type": "array",
+            "items": {
+                "type": "string",
+                "enum": crate::audio_stem_separation::STEM_CHOICES
+            }
+        },
+        "stem_mode": {
+            "type": "string",
+            "enum": crate::audio_stem_separation::STEM_MODE_CHOICES
+        },
+        "output_format": {
+            "type": "string",
+            "enum": crate::audio_stem_separation::OUTPUT_FORMAT_CHOICES
+        },
+        "output_bit_depth": {
+            "type": "integer",
+            "minimum": 8,
+            "maximum": 32
+        },
+        "output_float": {"type": "boolean"},
+        "bitrate_kbps": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 2304
+        },
+        "fft_size": {
+            "type": "integer",
+            "minimum": 2
+        },
+        "hop_size": {
+            "type": "integer",
+            "minimum": 1
+        },
+        "window": {
+            "type": "string",
+            "enum": crate::audio_stem_separation::WINDOW_CHOICES
+        },
+        "kaiser_beta": {
+            "type": "number",
+            "minimum": 0.0
+        },
+        "mask_strength": {
+            "type": "number",
+            "exclusiveMinimum": 0.0
+        },
+        "hpss_time_width": {
+            "type": "integer",
+            "minimum": 1
+        },
+        "hpss_freq_width": {
+            "type": "integer",
+            "minimum": 1
+        },
+        "voice_band_low_hz": {
+            "type": "number",
+            "minimum": 0.0
+        },
+        "voice_band_high_hz": {
+            "type": "number",
+            "exclusiveMinimum": 0.0
+        },
+        "voice_center_weight": {
+            "type": "number",
+            "minimum": 0.0
+        },
+        "voice_tonality_weight": {
+            "type": "number",
+            "minimum": 0.0
+        },
+        "residual_share": {
+            "type": "number",
+            "minimum": 0.0,
+            "maximum": 1.0
+        },
+        "bass_band_low_hz": {
+            "type": "number",
+            "minimum": 0.0
+        },
+        "bass_band_high_hz": {
+            "type": "number",
+            "exclusiveMinimum": 0.0
+        },
+        "repetition_separation": {"type": "boolean"},
+        "repetition_max_lag": {
+            "type": "integer",
+            "minimum": 1
+        },
+        "repetition_weight": {
+            "type": "number",
+            "minimum": 0.0,
+            "maximum": 1.0
+        },
+        "stem_template": {"type": "string", "minLength": 1},
+        "stem_peak_normalize": {"type": "boolean"},
+        "stem_peak_target": {
+            "type": "number",
+            "exclusiveMinimum": 0.0,
+            "maximum": 1.0
+        },
+        "write_tags": {"type": "boolean"},
+        "stream_block_samples": {
+            "type": "integer",
+            "minimum": 0
+        },
+        "workers": {
+            "type": "integer",
+            "minimum": 0
+        }
+    });
+}
+
+#[inline(never)]
 fn operation_tool_music_video_rip(entry: &mut V) {
 
                 entry["inputSchema"]["additionalProperties"] = json!(false);
@@ -13169,6 +13300,7 @@ static OPERATION_TOOL_SCHEMAS: &[(&str, fn(&mut V))] = &[
     ("dlna", operation_tool_dlna),
     ("delivery_presets", operation_tool_delivery_presets),
     ("audio_track_splitter", operation_tool_audio_track_splitter),
+    ("audio_stem_separation", operation_tool_audio_stem_separation),
     ("music_video_rip", operation_tool_music_video_rip),
     ("spectral_audio_editor", operation_tool_spectral_audio_editor),
     ("audio_fingerprint", operation_tool_audio_fingerprint),
@@ -13681,7 +13813,10 @@ impl App for Desktop {
             "settings.set" => {
                 let key = x.get("key").and_then(V::as_str);
                 let changing_encode_device = key == Some("enc.device");
-                if changing_encode_device && self.jobs.lock().unwrap().iter().any(Job::active) {
+                let changing_target_height = key == Some("enc.target_height");
+                if (changing_encode_device || changing_target_height)
+                    && self.jobs.lock().unwrap().iter().any(Job::active)
+                {
                     return Err("Settings unlock when all jobs finish or stop.".into());
                 }
                 let changing_camera = key.is_some_and(|k| k.starts_with("output.virtual_camera_"));
@@ -13727,6 +13862,19 @@ impl App for Desktop {
                         let mut guard = self.cfg.lock().unwrap();
                         if let Some(cfg) = guard.as_mut() {
                             cfg.device = device.to_owned();
+                            *self.changed.lock().unwrap() = Some(cfg.clone());
+                        }
+                    }
+                }
+                if changing_target_height {
+                    if let Some(height) = result
+                        .get("value")
+                        .and_then(V::as_u64)
+                        .and_then(|v| u32::try_from(v).ok())
+                    {
+                        let mut guard = self.cfg.lock().unwrap();
+                        if let Some(cfg) = guard.as_mut() {
+                            cfg.height = height;
                             *self.changed.lock().unwrap() = Some(cfg.clone());
                         }
                     }
@@ -13849,9 +13997,11 @@ impl App for Desktop {
                 )
             }
             "get_configuration" => {
+                let disk = Config::load();
                 if home().join("settings").is_file() {
-                    c.device = Config::load().device;
+                    c.device = disk.device;
                 }
+                c.height = disk.height;
                 let mut v = settings(&c);
                 v["devices"] = V::Array(crate::accelerator::devices());
                 v["settings_locked"] = json!(self.jobs.lock().unwrap().iter().any(Job::active));
@@ -13873,8 +14023,22 @@ impl App for Desktop {
                 let mut guard = self.cfg.lock().unwrap();
                 let mut c = guard.clone().ok_or("No settings")?;
                 c.extra = Config::load().extra;
+                let previous_height = c.height;
                 change(&mut c, x)?;
                 crate::queue::save(&home().join("settings"), &c.data())?;
+                if !x["height"].is_null() || c.height != previous_height {
+                    if let Ok(mut reg) = crate::engine_cli::runtime_settings() {
+                        if reg
+                            .set_user(
+                                "enc.target_height",
+                                crate::settings_registry::SettingValue::Int(i128::from(c.height)),
+                            )
+                            .is_ok()
+                        {
+                            let _ = crate::engine_cli::save_runtime_settings(&reg);
+                        }
+                    }
+                }
                 *guard = Some(c.clone());
                 *self.changed.lock().unwrap() = Some(c.clone());
                 let mut v = settings(&c);
@@ -13898,6 +14062,8 @@ impl App for Desktop {
                 let mut reg = crate::engine_cli::runtime_settings()?;
                 if key == "enc.device" {
                     crate::engine_cli::sync_encode_device_from_settings(&mut reg);
+                } else if key == "enc.target_height" {
+                    crate::engine_cli::sync_target_height_from_settings(&mut reg);
                 } else if crate::engine_cli::is_daemon_endpoint_setting(key) {
                     crate::engine_cli::sync_daemon_endpoints_from_settings(&mut reg);
                 } else if matches!(
@@ -13984,7 +14150,10 @@ impl App for Desktop {
                     }));
                 }
                 let changing_encode_device = key == "enc.device";
-                if changing_encode_device && self.jobs.lock().unwrap().iter().any(Job::active) {
+                let changing_target_height = key == "enc.target_height";
+                if (changing_encode_device || changing_target_height)
+                    && self.jobs.lock().unwrap().iter().any(Job::active)
+                {
                     return Err("Settings unlock when all jobs finish or stop.".into());
                 }
                 let changing_camera = key.starts_with("output.virtual_camera_");
@@ -14198,7 +14367,14 @@ impl App for Desktop {
                 let encode_device = changing_encode_device
                     .then(|| applied.as_text())
                     .flatten();
-                crate::engine_cli::save_runtime_settings_and_encode_device(&reg, encode_device)?;
+                let target_height = changing_target_height
+                    .then(|| applied.as_int().and_then(|v| u32::try_from(v).ok()))
+                    .flatten();
+                crate::engine_cli::save_runtime_settings_with_sync(
+                    &reg,
+                    encode_device,
+                    target_height,
+                )?;
                 if key == "streaming_outputs" {
                     if let Some(raw) = applied.as_text() {
                         crate::engine_cli::prune_streaming_outputs_secrets_for_text(raw)?;
@@ -14212,6 +14388,13 @@ impl App for Desktop {
                     let mut guard = self.cfg.lock().unwrap();
                     if let Some(cfg) = guard.as_mut() {
                         cfg.device = device.to_owned();
+                        *self.changed.lock().unwrap() = Some(cfg.clone());
+                    }
+                }
+                if let Some(height) = target_height {
+                    let mut guard = self.cfg.lock().unwrap();
+                    if let Some(cfg) = guard.as_mut() {
+                        cfg.height = height;
                         *self.changed.lock().unwrap() = Some(cfg.clone());
                     }
                 }

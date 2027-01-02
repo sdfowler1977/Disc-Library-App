@@ -1695,21 +1695,25 @@ fn decode_xml_entity_body(body: &str) -> R<char> {
     if let Some(number) = body.strip_prefix('#') {
         let code = if let Some(hex) = number.strip_prefix('x') {
             if hex.is_empty() || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
-                return Err(format!("Malformed numeric character reference &#x{hex}"));
+                return Err(format!("Malformed numeric character reference &#x{hex};"));
             }
             u32::from_str_radix(hex, 16)
-                .map_err(|_| format!("Malformed numeric character reference &#x{hex}"))?
+                .map_err(|_| format!("Malformed numeric character reference &#x{hex};"))?
+        } else if number.starts_with('X') {
+            return Err(format!(
+                "Malformed numeric character reference &#{number}; (XML 1.0 requires lowercase 'x' for hexadecimal character references; for example &#x41; is valid and &#X41; is invalid)"
+            ));
         } else {
             if number.is_empty() || !number.bytes().all(|b| b.is_ascii_digit()) {
-                return Err(format!("Malformed numeric character reference &#{number}"));
+                return Err(format!("Malformed numeric character reference &#{number};"));
             }
             number
                 .parse::<u32>()
-                .map_err(|_| format!("Malformed numeric character reference &#{number}"))?
+                .map_err(|_| format!("Malformed numeric character reference &#{number};"))?
         };
         char::from_u32(code)
             .filter(|c| xml_character(*c))
-            .ok_or_else(|| format!("Numeric character reference &#{number} is not a character"))
+            .ok_or_else(|| format!("Numeric character reference &#{number}; is not a character"))
     } else {
         match body {
             "amp" => Ok('&'),
@@ -3501,15 +3505,65 @@ fn record_in_flight_bytes(record: &OnlineTitleRecord) -> u64 {
     bytes
 }
 
+fn panic_payload_message(payload: &(dyn std::any::Any + Send)) -> String {
+    if let Some(msg) = payload.downcast_ref::<&str>() {
+        (*msg).to_owned()
+    } else if let Some(msg) = payload.downcast_ref::<String>() {
+        msg.clone()
+    } else {
+        "unexpected panic".to_owned()
+    }
+}
+
+fn format_worker_panic_error(
+    source: &MetadataSource,
+    payload: &(dyn std::any::Any + Send),
+) -> String {
+    let raw = panic_payload_message(payload);
+    let detail = match source
+        .auth_token
+        .as_ref()
+        .map(ProtectedCredential::expose)
+        .filter(|s| !s.is_empty())
+    {
+        Some(secret) => redact_credential_text(&raw, &[secret]),
+        None => raw,
+    };
+    format!(
+        "{NAME}: metadata fetch worker panicked while querying {}: {detail}",
+        source.name
+    )
+}
+
+struct InFlightGuard<'a> {
+    in_flight: &'a AtomicUsize,
+}
+
+impl Drop for InFlightGuard<'_> {
+    fn drop(&mut self) {
+        self.in_flight.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+struct CancelOnDrop<'a> {
+    cancel: &'a AtomicBool,
+}
+
+impl Drop for CancelOnDrop<'_> {
+    fn drop(&mut self) {
+        self.cancel.store(true, Ordering::Release);
+    }
+}
+
 /// Fetch multiple metadata sources concurrently across up to `requested_workers`
 /// threads (honoring explicit user worker counts without capping them to CPU
 /// core count, bounded only by the number of source tasks; a zero-worker
 /// request still runs one worker because the pool is never empty).
 ///
 /// Records and per-source errors are streamed to `on_event` on the caller's
-/// thread as soon as they arrive. One failing source emits a scoped
-/// [`ConcurrentFetchEvent::SourceError`] and never discards results from other
-/// sources.
+/// thread as soon as they arrive. One failing or panicking source emits a
+/// scoped [`ConcurrentFetchEvent::SourceError`] and never discards results from
+/// other sources.
 ///
 /// The aggregate in-flight metadata memory of the whole run — raw response
 /// bytes held by every worker plus records queued for the caller — is charged
@@ -3523,10 +3577,101 @@ pub fn fetch_multiple_sources_concurrent(
     cancel: Option<&AtomicBool>,
     on_event: &mut dyn FnMut(ConcurrentFetchEvent) -> R<()>,
 ) -> R<ConcurrentFetchStats> {
+    fetch_multiple_sources_concurrent_with(
+        tasks,
+        requested_workers,
+        cancel,
+        on_event,
+        |task, cancel, on_record, budget| {
+            fetch_online_records_streaming(
+                &task.source,
+                &task.url,
+                task.timeout,
+                cancel,
+                on_record,
+                budget,
+            )
+        },
+    )
+}
+
+/// Execute multiple metadata source fetch tasks concurrently with a custom
+/// per-source fetcher closure while enforcing the shared
+/// [`AggregateMetadataBudget`], cancellation, deterministic event streaming,
+/// and worker panic isolation.
+pub fn fetch_multiple_sources_concurrent_with<F>(
+    tasks: &[MetadataFetchTask],
+    requested_workers: usize,
+    cancel: Option<&AtomicBool>,
+    on_event: &mut dyn FnMut(ConcurrentFetchEvent) -> R<()>,
+    fetch_one: F,
+) -> R<ConcurrentFetchStats>
+where
+    F: Fn(
+            &MetadataFetchTask,
+            Option<&AtomicBool>,
+            &mut dyn FnMut(OnlineTitleRecord) -> R<()>,
+            Option<&AggregateMetadataBudget>,
+        ) -> R<usize>
+        + Sync,
+{
     if tasks.is_empty() {
         return Ok(ConcurrentFetchStats::default());
     }
     check_cancelled(cancel)?;
+
+    let run_single_task_direct =
+        |source_index: usize,
+         task: &MetadataFetchTask,
+         budget: &AggregateMetadataBudget,
+         records_fetched: &mut usize,
+         failed_sources: &mut usize,
+         on_event: &mut dyn FnMut(ConcurrentFetchEvent) -> R<()>|
+         -> R<()> {
+            check_cancelled(cancel)?;
+            let mut record_index = 0usize;
+            let mut callback_err: Option<String> = None;
+            let res = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                fetch_one(
+                    task,
+                    cancel,
+                    &mut |record| {
+                        let seq = record_index;
+                        record_index += 1;
+                        *records_fetched += 1;
+                        if let Err(err) = on_event(ConcurrentFetchEvent::Record {
+                            source_index,
+                            record_index: seq,
+                            record,
+                        }) {
+                            callback_err = Some(err.clone());
+                            return Err(err);
+                        }
+                        Ok(())
+                    },
+                    Some(budget),
+                )
+            })) {
+                Ok(inner) => inner,
+                Err(panic_payload) => Err(format_worker_panic_error(
+                    &task.source,
+                    panic_payload.as_ref(),
+                )),
+            };
+            if let Some(err) = callback_err {
+                return Err(err);
+            }
+            if let Err(err_msg) = res {
+                check_cancelled(cancel)?;
+                *failed_sources += 1;
+                on_event(ConcurrentFetchEvent::SourceError {
+                    source_index,
+                    source_name: task.source.name.clone(),
+                    error: err_msg,
+                })?;
+            }
+            Ok(())
+        };
 
     // The worker pool is never empty: even a zero-worker request runs one
     // worker, and the pool is bounded only by the number of source tasks.
@@ -3538,42 +3683,14 @@ pub fn fetch_multiple_sources_concurrent(
         let mut records_fetched = 0usize;
         let mut failed_sources = 0usize;
         for (source_index, task) in tasks.iter().enumerate() {
-            check_cancelled(cancel)?;
-            let mut record_index = 0usize;
-            let mut callback_err: Option<String> = None;
-            let res = fetch_online_records_streaming(
-                &task.source,
-                &task.url,
-                task.timeout,
-                cancel,
-                &mut |record| {
-                    let seq = record_index;
-                    record_index += 1;
-                    records_fetched += 1;
-                    if let Err(err) = on_event(ConcurrentFetchEvent::Record {
-                        source_index,
-                        record_index: seq,
-                        record,
-                    }) {
-                        callback_err = Some(err.clone());
-                        return Err(err);
-                    }
-                    Ok(())
-                },
-                Some(&budget),
-            );
-            if let Some(err) = callback_err {
-                return Err(err);
-            }
-            if let Err(err_msg) = res {
-                check_cancelled(cancel)?;
-                failed_sources += 1;
-                on_event(ConcurrentFetchEvent::SourceError {
-                    source_index,
-                    source_name: task.source.name.clone(),
-                    error: err_msg,
-                })?;
-            }
+            run_single_task_direct(
+                source_index,
+                task,
+                &budget,
+                &mut records_fetched,
+                &mut failed_sources,
+                on_event,
+            )?;
         }
         return Ok(ConcurrentFetchStats {
             total_sources: tasks.len(),
@@ -3597,13 +3714,23 @@ pub fn fetch_multiple_sources_concurrent(
     // shared budget instead of each worker multiplying the system ceiling.
     let budget = AggregateMetadataBudget::new();
 
+    // Track each worker's active task so even an unexpected unwind outside the
+    // per-task catch_unwind can still be attributed and reported on join.
+    let worker_active_sources: Vec<AtomicUsize> =
+        (0..pool).map(|_| AtomicUsize::new(usize::MAX)).collect();
+    let mut reported_errors = vec![false; tasks.len()];
+
     let mut spawned = 0usize;
     let mut records_fetched = 0usize;
     let mut failed_sources = 0usize;
     let mut callback_err: Option<String> = None;
 
     std::thread::scope(|scope| {
-        for _ in 0..pool {
+        let _cancel_on_drop = CancelOnDrop {
+            cancel: &effective_cancel,
+        };
+        let mut worker_handles = Vec::with_capacity(pool);
+        for worker_idx in 0..pool {
             let tx_worker = tx.clone();
             let tasks_ref = tasks;
             let next_ref = &next_index;
@@ -3612,6 +3739,8 @@ pub fn fetch_multiple_sources_concurrent(
             let cancel_ref = &effective_cancel;
             let budget_ref = &budget;
             let ext_cancel = cancel;
+            let active_source_ref = &worker_active_sources[worker_idx];
+            let fetch_ref = &fetch_one;
             let spawn_result = std::thread::Builder::new()
                 .name("metadata-fetch".to_owned())
                 .spawn_scoped(scope, move || loop {
@@ -3625,41 +3754,55 @@ pub fn fetch_multiple_sources_concurrent(
                     if source_index >= tasks_ref.len() {
                         break;
                     }
+                    active_source_ref.store(source_index, Ordering::Release);
                     let active = in_flight_ref.fetch_add(1, Ordering::AcqRel) + 1;
                     peak_ref.fetch_max(active, Ordering::AcqRel);
+                    let _in_flight_guard = InFlightGuard {
+                        in_flight: in_flight_ref,
+                    };
 
                     let task = &tasks_ref[source_index];
                     let mut record_index = 0usize;
-                    let res = fetch_online_records_streaming(
-                        &task.source,
-                        &task.url,
-                        task.timeout,
-                        Some(cancel_ref),
-                        &mut |record| {
-                            let seq = record_index;
-                            record_index += 1;
-                            // The parsed record occupies memory from the moment
-                            // it is queued for the caller until it is delivered,
-                            // so draw it from the shared aggregate budget too.
-                            budget_ref
-                                .charge_queued(record_in_flight_bytes(&record))
-                                .map_err(|err| {
+                    let res = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        fetch_ref(
+                            task,
+                            Some(cancel_ref),
+                            &mut |record| {
+                                let seq = record_index;
+                                record_index += 1;
+                                // The parsed record occupies memory from the moment
+                                // it is queued for the caller until it is delivered,
+                                // so draw it from the shared aggregate budget too.
+                                let record_bytes = record_in_flight_bytes(&record);
+                                budget_ref.charge_queued(record_bytes).map_err(|err| {
                                     format!(
                                         "{NAME}: queued metadata records from {}: {err}",
                                         task.source.name
                                     )
                                 })?;
-                            tx_worker
-                                .send(ConcurrentFetchEvent::Record {
-                                    source_index,
-                                    record_index: seq,
-                                    record,
-                                })
-                                .map_err(|_| format!("{NAME}: cancelled"))
-                        },
-                        Some(budget_ref),
-                    );
-                    in_flight_ref.fetch_sub(1, Ordering::AcqRel);
+                                if tx_worker
+                                    .send(ConcurrentFetchEvent::Record {
+                                        source_index,
+                                        record_index: seq,
+                                        record,
+                                    })
+                                    .is_err()
+                                {
+                                    budget_ref.release_queued(record_bytes);
+                                    return Err(format!("{NAME}: cancelled"));
+                                }
+                                Ok(())
+                            },
+                            Some(budget_ref),
+                        )
+                    })) {
+                        Ok(inner) => inner,
+                        Err(panic_payload) => Err(format_worker_panic_error(
+                            &task.source,
+                            panic_payload.as_ref(),
+                        )),
+                    };
+                    drop(_in_flight_guard);
 
                     if let Err(err_msg) = res {
                         let is_cancelled = cancel_ref.load(Ordering::Acquire)
@@ -3673,11 +3816,14 @@ pub fn fetch_multiple_sources_concurrent(
                             });
                         }
                     }
+                    active_source_ref.store(usize::MAX, Ordering::Release);
                 });
-            if spawn_result.is_ok() {
-                spawned += 1;
-            } else {
-                break;
+            match spawn_result {
+                Ok(handle) => {
+                    worker_handles.push((worker_idx, handle));
+                    spawned += 1;
+                }
+                Err(_) => break,
             }
         }
         drop(tx);
@@ -3687,51 +3833,16 @@ pub fn fetch_multiple_sources_concurrent(
             // Graceful fallback to sequential execution on the caller thread
             // if the OS refused every worker thread spawn.
             for (source_index, task) in tasks.iter().enumerate() {
-                if let Err(err) = check_cancelled(cancel) {
+                if let Err(err) = run_single_task_direct(
+                    source_index,
+                    task,
+                    &budget,
+                    &mut records_fetched,
+                    &mut failed_sources,
+                    on_event,
+                ) {
                     callback_err = Some(err);
                     break;
-                }
-                let mut record_index = 0usize;
-                let mut local_cb_err: Option<String> = None;
-                let res = fetch_online_records_streaming(
-                    &task.source,
-                    &task.url,
-                    task.timeout,
-                    cancel,
-                    &mut |record| {
-                        let seq = record_index;
-                        record_index += 1;
-                        records_fetched += 1;
-                        if let Err(err) = on_event(ConcurrentFetchEvent::Record {
-                            source_index,
-                            record_index: seq,
-                            record,
-                        }) {
-                            local_cb_err = Some(err.clone());
-                            return Err(err);
-                        }
-                        Ok(())
-                    },
-                    Some(&budget),
-                );
-                if let Some(err) = local_cb_err {
-                    callback_err = Some(err);
-                    break;
-                }
-                if let Err(err_msg) = res {
-                    if let Err(err) = check_cancelled(cancel) {
-                        callback_err = Some(err);
-                        break;
-                    }
-                    failed_sources += 1;
-                    if let Err(err) = on_event(ConcurrentFetchEvent::SourceError {
-                        source_index,
-                        source_name: task.source.name.clone(),
-                        error: err_msg,
-                    }) {
-                        callback_err = Some(err);
-                        break;
-                    }
                 }
             }
             peak_in_flight.store(1, Ordering::Release);
@@ -3754,8 +3865,11 @@ pub fn fetch_multiple_sources_concurrent(
                             records_fetched += 1;
                             Some(record_in_flight_bytes(record))
                         }
-                        ConcurrentFetchEvent::SourceError { .. } => {
+                        ConcurrentFetchEvent::SourceError { source_index, .. } => {
                             failed_sources += 1;
+                            if let Some(slot) = reported_errors.get_mut(*source_index) {
+                                *slot = true;
+                            }
                             None
                         }
                     };
@@ -3775,6 +3889,63 @@ pub fn fetch_multiple_sources_concurrent(
             }
         }
         drop(rx);
+
+        // Explicitly join every worker thread so any uncaught worker panic is
+        // preserved and reported as a scoped SourceError instead of being
+        // dropped on channel disconnect or unwinding the caller thread.
+        for (worker_idx, handle) in worker_handles {
+            if let Err(panic_payload) = handle.join() {
+                let is_cancelled = effective_cancel.load(Ordering::Acquire)
+                    || cancel.is_some_and(|flag| flag.load(Ordering::Acquire))
+                    || disc_os_ffi::fs::shutdown_requested();
+                if is_cancelled || callback_err.is_some() {
+                    continue;
+                }
+                let active_idx = worker_active_sources[worker_idx].load(Ordering::Acquire);
+                if active_idx < tasks.len() && !reported_errors[active_idx] {
+                    reported_errors[active_idx] = true;
+                    failed_sources += 1;
+                    let task = &tasks[active_idx];
+                    let err_msg =
+                        format_worker_panic_error(&task.source, panic_payload.as_ref());
+                    if let Err(err) = on_event(ConcurrentFetchEvent::SourceError {
+                        source_index: active_idx,
+                        source_name: task.source.name.clone(),
+                        error: err_msg,
+                    }) {
+                        callback_err = Some(err);
+                    }
+                } else if active_idx >= tasks.len() {
+                    let msg = panic_payload_message(panic_payload.as_ref());
+                    callback_err = Some(format!("{NAME}: metadata fetch worker panicked: {msg}"));
+                }
+            }
+        }
+
+        // If every worker exited prematurely before claiming all tasks, finish
+        // any unclaimed tasks on the caller thread so none are silently lost.
+        let is_cancelled = effective_cancel.load(Ordering::Acquire)
+            || cancel.is_some_and(|flag| flag.load(Ordering::Acquire))
+            || disc_os_ffi::fs::shutdown_requested();
+        if !is_cancelled && callback_err.is_none() {
+            loop {
+                let source_index = next_index.fetch_add(1, Ordering::Relaxed);
+                if source_index >= tasks.len() {
+                    break;
+                }
+                if let Err(err) = run_single_task_direct(
+                    source_index,
+                    &tasks[source_index],
+                    &budget,
+                    &mut records_fetched,
+                    &mut failed_sources,
+                    on_event,
+                ) {
+                    callback_err = Some(err);
+                    break;
+                }
+            }
+        }
     });
 
     if let Some(err) = callback_err {

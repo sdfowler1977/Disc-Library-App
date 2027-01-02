@@ -2749,6 +2749,35 @@ fn read_matroska_inner(
                     )?);
                 }
             }
+            "V_AV1" => {
+                let seq = probe_matroska_av1_sequence(
+                    &mut file,
+                    &video.private,
+                    &timeline.frames,
+                    0,
+                    &budget,
+                )?;
+                let color = video
+                    .color
+                    .or_else(|| av1_sequence_color_metadata(&seq))
+                    .unwrap_or_else(disc_library::time_remap::ColorMetadata::bt709);
+                let mut dec = crate::media_pipeline::av1::SoftwareAv1Decoder::from_sequence(seq)?;
+                for &(off, len, _) in &timeline.frames {
+                    let end = off
+                        .checked_add(len as u64)
+                        .ok_or("Matroska AV1 packet range overflow")?;
+                    let packet = MediaSpan { start: off, end }.read(&mut file, &budget)?;
+                    let mut pics = dec.decode_temporal_unit(&packet)?;
+                    let frame = pics
+                        .pop()
+                        .ok_or("Matroska AV1 temporal unit returned no picture")?;
+                    let dims = (frame.width, frame.height);
+                    if shape.replace(dims).is_some_and(|prev| prev != dims) {
+                        return Err("Matroska picture dimensions change".into());
+                    }
+                    frames.push(av1_decoded_to_rgb24(&frame, color)?);
+                }
+            }
             "V_MS/VFW/FOURCC" => {
                 let header = &video.private;
                 let depth = u16le(header, 14)?;
@@ -3496,6 +3525,42 @@ pub(crate) fn read_matroska_precision(path: &Path) -> Result<crate::footage::Pre
                 out,
             )
         }
+        "V_AV1" => {
+            let seq = probe_matroska_av1_sequence(
+                &mut file,
+                &video.private,
+                &timeline.frames,
+                0,
+                &budget,
+            )?;
+            let bd = seq.bit_depth.max(8);
+            let ch = av1_chroma_subsampling(&seq);
+            let col = container_color
+                .or_else(|| av1_sequence_color_metadata(&seq))
+                .unwrap_or(fallback_color);
+            let mut dec = crate::media_pipeline::av1::SoftwareAv1Decoder::from_sequence(seq)?;
+            let mut out = Vec::with_capacity(timeline.frames.len());
+            let mut dims = None;
+            for &(start, len, _) in &timeline.frames {
+                let end = start
+                    .checked_add(len as u64)
+                    .ok_or("Matroska AV1 packet range overflow")?;
+                let packet = MediaSpan { start, end }.read(&mut file, &budget)?;
+                let mut pics = dec.decode_temporal_unit(&packet)?;
+                let f = pics
+                    .pop()
+                    .ok_or("Matroska AV1 temporal unit returned no picture")?;
+                if dims.is_some_and(|prev| prev != (f.width, f.height)) {
+                    return Err("Matroska picture dimensions change".into());
+                }
+                dims = Some((f.width, f.height));
+                out.push(crate::footage::PrecisionFrame::Yuv(
+                    av1_decoded_to_yuv_picture(f, col)?,
+                ));
+            }
+            let (w, h) = dims.ok_or("Matroska AV1 contains no pictures")?;
+            (w, h, bd, ch, false, col, out)
+        }
         "V_UNCOMPRESSED" => {
             use disc_library::time_remap::ChromaSubsampling;
             use crate::footage::PrecisionFrame;
@@ -3648,6 +3713,23 @@ pub(crate) fn probe_matroska_precision_index(path: &Path) -> Result<MkvPrecision
             fallback_color,
             video.color.is_some(),
         ),
+        "V_AV1" => {
+            let seq = probe_matroska_av1_sequence(
+                &mut file,
+                &video.private,
+                &timeline.frames,
+                0,
+                &budget,
+            )?;
+            let seq_col = av1_sequence_color_metadata(&seq);
+            (
+                seq.bit_depth.max(8),
+                av1_chroma_subsampling(&seq),
+                false,
+                video.color.or(seq_col).unwrap_or(fallback_color),
+                video.color.is_some() || seq_col.is_some(),
+            )
+        }
         "V_QUICKTIME" => {
             // The QuickTime ImageDescription carries the ProRes fourcc behind
             // the atom size and type.
@@ -3760,6 +3842,207 @@ pub(crate) fn probe_matroska_precision_index(path: &Path) -> Result<MkvPrecision
         audio_track_decode_peak_bytes,
         estimated_audio_bytes,
     })
+}
+
+fn av1_sequence_color_metadata(
+    seq: &disc_os_ffi::vulkan_video::av1::Av1DecodeSequence,
+) -> Option<disc_library::time_remap::ColorMetadata> {
+    use disc_os_ffi::vulkan_video::av1::StdVideoAV1ColorConfigFlags;
+    let cc = &seq.header.color_config;
+    let desc_present = cc
+        .flags
+        .get(StdVideoAV1ColorConfigFlags::COLOR_DESCRIPTION_PRESENT_FLAG);
+    let full_range = cc.flags.get(StdVideoAV1ColorConfigFlags::COLOR_RANGE);
+    if !desc_present && !full_range {
+        return None;
+    }
+    let primaries = if desc_present && cc.color_primaries != 2 {
+        cc.color_primaries as u16
+    } else {
+        1
+    };
+    let transfer_characteristics = if desc_present && cc.transfer_characteristics != 2 {
+        cc.transfer_characteristics as u16
+    } else {
+        1
+    };
+    let matrix_coefficients = if desc_present && cc.matrix_coefficients != 2 {
+        cc.matrix_coefficients as u16
+    } else {
+        1
+    };
+    Some(disc_library::time_remap::ColorMetadata {
+        primaries,
+        transfer_characteristics,
+        matrix_coefficients,
+        full_range,
+    })
+}
+
+fn av1_chroma_subsampling(
+    seq: &disc_os_ffi::vulkan_video::av1::Av1DecodeSequence,
+) -> disc_library::time_remap::ChromaSubsampling {
+    use disc_library::time_remap::ChromaSubsampling;
+    if seq.mono_chrome || (seq.subsampling_x && seq.subsampling_y) {
+        ChromaSubsampling::Yuv420
+    } else if seq.subsampling_x {
+        ChromaSubsampling::Yuv422
+    } else {
+        ChromaSubsampling::Yuv444
+    }
+}
+
+fn probe_matroska_av1_sequence(
+    file: &mut File,
+    private: &[u8],
+    frames: &[(u64, usize, bool)],
+    preferred_frame: usize,
+    budget: &ParseBudget,
+) -> Result<disc_os_ffi::vulkan_video::av1::Av1DecodeSequence, String> {
+    use disc_os_ffi::vulkan_video::av1::{
+        parse_av1_sequence_header_for_decode, parse_av1c_sequence_header,
+    };
+    if !private.is_empty() {
+        let cfg = crate::hevc_av1::parse_av1c(private)?;
+        if !cfg.config_obus.is_empty() {
+            match parse_av1c_sequence_header(private) {
+                Ok(seq) => return Ok(seq),
+                Err(err) if err.contains("carries no OBU_SEQUENCE_HEADER") => {}
+                Err(err) => return Err(err),
+            }
+        }
+    }
+    let mut try_frame = |idx: usize| -> Result<Option<disc_os_ffi::vulkan_video::av1::Av1DecodeSequence>, String> {
+        let Some(&(off, len, _)) = frames.get(idx) else {
+            return Ok(None);
+        };
+        let end = off
+            .checked_add(len as u64)
+            .ok_or("Matroska AV1 packet range overflow")?;
+        let packet = MediaSpan { start: off, end }.read(file, budget)?;
+        match parse_av1_sequence_header_for_decode(&packet) {
+            Ok(seq) => Ok(Some(seq)),
+            Err(err) if err.contains("carries no OBU_SEQUENCE_HEADER") => Ok(None),
+            Err(err) => Err(err),
+        }
+    };
+    if let Some(seq) = try_frame(preferred_frame)? {
+        return Ok(seq);
+    }
+    if preferred_frame != 0 {
+        if let Some(seq) = try_frame(0)? {
+            return Ok(seq);
+        }
+    }
+    Err("Matroska AV1 track carries no OBU_SEQUENCE_HEADER".into())
+}
+
+pub(crate) fn open_matroska_av1_decoder(
+    file: &mut File,
+    private: &[u8],
+    frames: &[(u64, usize, bool)],
+    preferred_frame: usize,
+) -> Result<crate::media_pipeline::av1::SoftwareAv1Decoder, String> {
+    let budget = ParseBudget::system();
+    let seq = probe_matroska_av1_sequence(file, private, frames, preferred_frame, &budget)?;
+    crate::media_pipeline::av1::SoftwareAv1Decoder::from_sequence(seq)
+}
+
+pub(crate) fn av1_decoded_to_yuv_picture(
+    frame: crate::media_pipeline::h264::DecodedYuvFrame,
+    color: disc_library::time_remap::ColorMetadata,
+) -> Result<disc_library::time_remap::YuvPicture, String> {
+    use crate::media_pipeline::h264::YuvChromaFormat;
+    use disc_library::time_remap::{ChromaSubsampling, YuvPicture};
+    let depth = frame.bit_depth();
+    let w = u32::try_from(frame.width).map_err(|_| "AV1 picture width overflows u32")?;
+    let h = u32::try_from(frame.height).map_err(|_| "AV1 picture height overflows u32")?;
+    let chroma = match frame.chroma_format {
+        YuvChromaFormat::Monochrome400 | YuvChromaFormat::Yuv420 => ChromaSubsampling::Yuv420,
+        YuvChromaFormat::Yuv422 => ChromaSubsampling::Yuv422,
+        YuvChromaFormat::Yuv444 => ChromaSubsampling::Yuv444,
+    };
+    let (cw, ch) = chroma.chroma_dimensions(w, h);
+    let chroma_len = (cw as usize)
+        .checked_mul(ch as usize)
+        .ok_or("AV1 chroma plane size overflow")?;
+    if depth > 8 {
+        let mid = 1u16 << (u32::from(depth) - 1);
+        let (y, cb, cr) = if let Some(hbd) = frame.high_bit_depth {
+            (hbd.y, hbd.u, hbd.v)
+        } else if frame.chroma_format.is_monochrome() {
+            (frame.y16, vec![mid; chroma_len], vec![mid; chroma_len])
+        } else {
+            (frame.y16, frame.u16_plane, frame.v16_plane)
+        };
+        YuvPicture::new(w, h, depth, chroma, color, y, cb, cr, None).map_err(|e| e.to_string())
+    } else if frame.chroma_format.is_monochrome() {
+        let y: Vec<u16> = frame.y.into_iter().map(u16::from).collect();
+        let cb = vec![128u16; chroma_len];
+        let cr = vec![128u16; chroma_len];
+        YuvPicture::new(w, h, 8, chroma, color, y, cb, cr, None).map_err(|e| e.to_string())
+    } else {
+        let y: Vec<u16> = frame.y.into_iter().map(u16::from).collect();
+        let cb: Vec<u16> = frame.u.into_iter().map(u16::from).collect();
+        let cr: Vec<u16> = frame.v.into_iter().map(u16::from).collect();
+        YuvPicture::new(w, h, 8, chroma, color, y, cb, cr, None).map_err(|e| e.to_string())
+    }
+}
+
+fn av1_decoded_to_rgb24(
+    frame: &crate::media_pipeline::h264::DecodedYuvFrame,
+    color: disc_library::time_remap::ColorMetadata,
+) -> Result<Vec<u8>, String> {
+    use crate::media_pipeline::h264::YuvChromaFormat;
+    let depth = frame.bit_depth();
+    let (sx, sy, mono) = match frame.chroma_format {
+        YuvChromaFormat::Monochrome400 => (true, true, true),
+        YuvChromaFormat::Yuv420 => (true, true, false),
+        YuvChromaFormat::Yuv422 => (true, false, false),
+        YuvChromaFormat::Yuv444 => (false, false, false),
+    };
+    let matrix = match color.matrix_coefficients {
+        0 | 1 | 4 | 5 | 6 | 7 | 8 | 9 | 10 => color.matrix_coefficients,
+        _ => 1,
+    };
+    if depth > 8 {
+        let (y, u, v) = if let Some(ref hbd) = frame.high_bit_depth {
+            (hbd.y.as_slice(), hbd.u.as_slice(), hbd.v.as_slice())
+        } else {
+            (
+                frame.y16.as_slice(),
+                frame.u16_plane.as_slice(),
+                frame.v16_plane.as_slice(),
+            )
+        };
+        crate::media_pipeline::color::yuv_planar_matrix_to_rgb24(
+            y,
+            u,
+            v,
+            frame.width,
+            frame.height,
+            sx,
+            sy,
+            mono,
+            depth,
+            matrix,
+            color.full_range,
+        )
+    } else {
+        crate::media_pipeline::color::yuv_planar_matrix_to_rgb24(
+            &frame.y,
+            &frame.u,
+            &frame.v,
+            frame.width,
+            frame.height,
+            sx,
+            sy,
+            mono,
+            8,
+            matrix,
+            color.full_range,
+        )
+    }
 }
 
 /// Lightweight file-offset index for on-demand RIFF AVI frame decoding.
