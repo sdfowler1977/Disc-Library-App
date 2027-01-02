@@ -378,7 +378,16 @@ fn profile_mp4(path: &Path) -> R<Profile> {
                 profile.width = track.width;
                 profile.height = track.height;
                 profile.video = video_name(track.codec.as_bytes());
-                let (fmt, chroma) = picture_format_and_chroma(&track.codec, &track.avcc_record);
+                let first_sample = (track.codec == "av01"
+                    && !track.sizes.is_empty()
+                    && av1_format_and_chroma(&track.avcc_record, None).is_none())
+                .then(|| super::mp4::read_sample(&mut file, track, 0).ok())
+                .flatten();
+                let (fmt, chroma) = picture_format_and_chroma(
+                    &track.codec,
+                    &track.avcc_record,
+                    first_sample.as_deref(),
+                );
                 profile.format = fmt;
                 profile.chroma_subsampling = chroma;
                 profile.interlaced = read_sequence_interlaced(&track.avcc_record).unwrap_or(false);
@@ -681,13 +690,17 @@ fn matroska_format_and_chroma(d: &super::containers::MatroskaDetail) -> (String,
 }
 
 /// The picture format and chroma subsampling of a video track.
-fn picture_format_and_chroma(codec: &str, avcc: &[u8]) -> (String, Option<String>) {
+fn picture_format_and_chroma(
+    codec: &str,
+    avcc: &[u8],
+    first_sample: Option<&[u8]>,
+) -> (String, Option<String>) {
     match codec {
         "av01" => {
-            if let Some((fmt, chroma)) = av1_format_and_chroma(avcc, None) {
+            if let Some((fmt, chroma)) = av1_format_and_chroma(avcc, first_sample) {
                 return (fmt, Some(chroma));
             }
-            ("yuv420p".into(), Some("4:2:0".into()))
+            (String::new(), None)
         }
         "hvc1" | "hev1" => {
             if let Ok(cfg) = crate::hevc_av1::parse_hvcc(avcc) {

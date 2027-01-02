@@ -318,16 +318,28 @@ fn write_planar_ppm(
     let mut file = options.open(target).map_err(|e| e.to_string())?;
     match &frame.planes {
         disc_os_ffi::video_decode::Planes::Eight { y, u, v } => {
-            let rgb = disc_library::media_pipeline::color::yuv420p_bt709_to_rgb24(y, u, v, w, h)?;
+            let rgb = if u.is_empty() && v.is_empty() {
+                disc_library::media_pipeline::color::yuv_planar_matrix_to_rgb24(
+                    y, u, v, w, h, true, true, true, 8, 1, false,
+                )?
+            } else {
+                disc_library::media_pipeline::color::yuv420p_bt709_to_rgb24(y, u, v, w, h)?
+            };
             write!(file, "P6\n{w} {h}\n255\n")
                 .and_then(|_| file.write_all(&rgb))
                 .and_then(|_| file.sync_all())
                 .map_err(|e| e.to_string())?;
         }
         disc_os_ffi::video_decode::Planes::Ten { y, u, v } => {
-            let (r16, g16, b16) = disc_library::media_pipeline::color::yuv420p_matrix_to_rgb16(
-                y, u, v, w, h, 10, 1, false, None,
-            )?;
+            let (r16, g16, b16) = if u.is_empty() && v.is_empty() {
+                disc_library::media_pipeline::color::yuv_planar_matrix_to_rgb16(
+                    y, u, v, w, h, true, true, true, 10, 1, false, None,
+                )?
+            } else {
+                disc_library::media_pipeline::color::yuv420p_matrix_to_rgb16(
+                    y, u, v, w, h, 10, 1, false, None,
+                )?
+            };
             let mut be = Vec::with_capacity(w * h * 6);
             for idx in 0..(w * h) {
                 be.extend_from_slice(&r16[idx].to_be_bytes());

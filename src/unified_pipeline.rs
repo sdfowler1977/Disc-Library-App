@@ -34,7 +34,7 @@ use crate::media_pipeline::ac3;
 use crate::media_pipeline::analysis;
 use crate::media_pipeline::color;
 use crate::media_pipeline::compute::ComputeTopology;
-use crate::media_pipeline::h264::RealH264Encoder;
+use crate::media_pipeline::h264::{RealH264Encoder, YuvChromaFormat};
 use crate::media_pipeline::metadata;
 use crate::media_pipeline::mp4;
 use crate::media_pipeline::profile::{self, Profile};
@@ -772,7 +772,14 @@ impl Delivery {
             }
             for frame in &clip.frames {
                 let (y, u, v) = color::rgb24_to_yuv420p(frame, clip.width, clip.height)?;
-                self.deliver_one(&Picture { width: clip.width, height: clip.height, y, u, v })?;
+                self.deliver_one(&Picture {
+                    width: clip.width,
+                    height: clip.height,
+                    chroma_format: YuvChromaFormat::Yuv420,
+                    y,
+                    u,
+                    v,
+                })?;
                 report(follower, Stage::Pictures, self.pictures, clip.frames.len() as u64, "Delivering the pictures");
             }
             self.route = self.engine.route();
@@ -789,6 +796,7 @@ impl Delivery {
                     let picture = Picture {
                         width: frame.width,
                         height: frame.height,
+                        chroma_format: YuvChromaFormat::Yuv420,
                         y: frame.y.clone(),
                         u: frame.cb.clone(),
                         v: frame.cr.clone(),
@@ -824,6 +832,7 @@ impl Delivery {
                     let picture = Picture {
                         width: frame.width,
                         height: frame.height,
+                        chroma_format: frame.chroma_format,
                         y: frame.y,
                         u: frame.u,
                         v: frame.v,
@@ -855,13 +864,29 @@ impl Delivery {
                 picture.width, picture.height, upscale.sw, upscale.sh
             ));
         }
-        let packed = color::yuv420p_to_rgb24(
-            &picture.y,
-            &picture.u,
-            &picture.v,
-            picture.width,
-            picture.height,
-        )?;
+        let packed = if picture.chroma_format == YuvChromaFormat::Yuv420 {
+            color::yuv420p_to_rgb24(
+                &picture.y,
+                &picture.u,
+                &picture.v,
+                picture.width,
+                picture.height,
+            )?
+        } else {
+            color::yuv_planar_matrix_to_rgb24(
+                &picture.y,
+                &picture.u,
+                &picture.v,
+                picture.width,
+                picture.height,
+                picture.chroma_format.subsampling_x(),
+                picture.chroma_format.subsampling_y(),
+                picture.chroma_format.is_monochrome(),
+                8,
+                6,
+                false,
+            )?
+        };
         let scaled = self.engine.upscale_frame(&packed)?;
         if scaled.len() != upscale.out_bytes() {
             return Err("The picture engine returned a picture of the wrong size".into());
@@ -1137,6 +1162,7 @@ impl Delivery {
 struct Picture {
     width: usize,
     height: usize,
+    chroma_format: YuvChromaFormat,
     y: Vec<u8>,
     u: Vec<u8>,
     v: Vec<u8>,
@@ -1239,6 +1265,7 @@ fn source_pictures(source: &Path, kind: SourceKind, limit: usize) -> Option<Vec<
                 pictures.push(Picture {
                     width: frame.width,
                     height: frame.height,
+                    chroma_format: YuvChromaFormat::Yuv420,
                     y: frame.y.clone(),
                     u: frame.cb.clone(),
                     v: frame.cr.clone(),
@@ -1251,6 +1278,7 @@ fn source_pictures(source: &Path, kind: SourceKind, limit: usize) -> Option<Vec<
                 pictures.push(Picture {
                     width: frame.width,
                     height: frame.height,
+                    chroma_format: YuvChromaFormat::Yuv420,
                     y: frame.y.clone(),
                     u: frame.cb.clone(),
                     v: frame.cr.clone(),
@@ -1279,6 +1307,7 @@ fn source_pictures(source: &Path, kind: SourceKind, limit: usize) -> Option<Vec<
                 pictures.push(Picture {
                     width: frame.width,
                     height: frame.height,
+                    chroma_format: frame.chroma_format,
                     y: frame.y,
                     u: frame.u,
                     v: frame.v,
@@ -1403,14 +1432,59 @@ fn measure_delivery(
     if count == 0 || width == 0 || height == 0 {
         return Err("The delivery and its source share no pictures".into());
     }
-    // The source and the delivery do not have to share a geometry, so the
-    // pictures of the source are averaged onto the geometry of the delivery
-    // before they are compared.
+    // The source and the delivery do not have to share a geometry or chroma
+    // layout, so the pictures of the source are projected onto the 4:2:0
+    // geometry of the delivery before they are compared. Monochrome sources
+    // carry no chroma planes and project to neutral (128) chroma.
+    let target_chroma_width = (width + 1) / 2;
+    let target_chroma_height = (height + 1) / 2;
+    let target_chroma_len = target_chroma_width * target_chroma_height;
+    let project_chroma = |chroma_format: YuvChromaFormat,
+                          pic_width: usize,
+                          pic_height: usize,
+                          u_plane: &[u8],
+                          v_plane: &[u8]|
+     -> (Vec<u8>, Vec<u8>) {
+        let (src_cw, src_ch) = chroma_format.chroma_dimensions(pic_width, pic_height);
+        let src_len = src_cw.saturating_mul(src_ch);
+        if chroma_format.is_monochrome()
+            || src_len == 0
+            || u_plane.len() < src_len
+            || v_plane.len() < src_len
+        {
+            (
+                vec![128u8; target_chroma_len],
+                vec![128u8; target_chroma_len],
+            )
+        } else {
+            (
+                analysis::gray_plane(
+                    u_plane,
+                    src_cw,
+                    src_ch,
+                    target_chroma_width,
+                    target_chroma_height,
+                ),
+                analysis::gray_plane(
+                    v_plane,
+                    src_cw,
+                    src_ch,
+                    target_chroma_width,
+                    target_chroma_height,
+                ),
+            )
+        }
+    };
     let reference_planes: Vec<quality::SceneFrame> = reference[..count]
         .iter()
         .map(|picture| {
-            let source_chroma_width = (picture.width + 1) / 2;
-            let source_chroma_height = (picture.height + 1) / 2;
+            let (u, v) = project_chroma(
+                picture.chroma_format,
+                picture.width,
+                picture.height,
+                &picture.u,
+                &picture.v,
+            );
             quality::SceneFrame {
                 y: analysis::gray_plane(
                     &picture.y,
@@ -1419,29 +1493,33 @@ fn measure_delivery(
                     width,
                     height,
                 ),
-                u: analysis::gray_plane(
-                    &picture.u,
-                    source_chroma_width,
-                    source_chroma_height,
-                    (width + 1) / 2,
-                    (height + 1) / 2,
-                ),
-                v: analysis::gray_plane(
-                    &picture.v,
-                    source_chroma_width,
-                    source_chroma_height,
-                    (width + 1) / 2,
-                    (height + 1) / 2,
-                ),
+                u,
+                v,
             }
         })
         .collect();
     let delivered_planes: Vec<quality::SceneFrame> = delivered.frames[..count]
         .iter()
-        .map(|frame| quality::SceneFrame {
-            y: frame.y.clone(),
-            u: frame.u.clone(),
-            v: frame.v.clone(),
+        .map(|frame| {
+            let (u, v) = if frame.chroma_format == YuvChromaFormat::Yuv420
+                && frame.u.len() == target_chroma_len
+                && frame.v.len() == target_chroma_len
+            {
+                (frame.u.clone(), frame.v.clone())
+            } else {
+                project_chroma(
+                    frame.chroma_format,
+                    frame.width,
+                    frame.height,
+                    &frame.u,
+                    &frame.v,
+                )
+            };
+            quality::SceneFrame {
+                y: frame.y.clone(),
+                u,
+                v,
+            }
         })
         .collect();
     let measured = quality::measure_sequence(&reference_planes, &delivered_planes, width, height)?;

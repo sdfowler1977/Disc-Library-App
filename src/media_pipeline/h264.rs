@@ -14914,7 +14914,10 @@ impl DecodedYuvFrame {
             },
             _ if self.bit_depth == 10
                 && !self.y16.is_empty()
-                && self.chroma_format == YuvChromaFormat::Yuv420 =>
+                && matches!(
+                    self.chroma_format,
+                    YuvChromaFormat::Yuv420 | YuvChromaFormat::Monochrome400
+                ) =>
             {
                 Planes::Ten {
                     y: self.y16.clone(),

@@ -103,8 +103,17 @@ fn percentile(histogram: &[u32; 256], count: u64, share: u32) -> f64 {
 /// Each part of the source is averaged, so the result holds the brightness of
 /// the area it covers.
 pub fn gray_plane(y: &[u8], width: usize, height: usize, out_width: usize, out_height: usize) -> Vec<u8> {
-    let mut out = vec![0u8; out_width * out_height];
+    let Some(out_len) = out_width.checked_mul(out_height) else {
+        return Vec::new();
+    };
+    let mut out = vec![0u8; out_len];
     if width == 0 || height == 0 || out_width == 0 || out_height == 0 {
+        return out;
+    }
+    let Some(expected) = width.checked_mul(height) else {
+        return out;
+    };
+    if y.len() < expected {
         return out;
     }
     for row in 0..out_height {
