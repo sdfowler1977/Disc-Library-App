@@ -5950,6 +5950,26 @@ impl SettingsRegistry {
                 },
             )?;
         }
+        if descriptor.key == "delivery_presets" {
+            let text = value.as_text().ok_or_else(|| RegistryError::Refused {
+                key: descriptor.key.to_owned(),
+                reason: "delivery_presets: saved defaults must be a JSON object string".into(),
+            })?;
+            crate::delivery_presets::validate_defaults_json(text).map_err(|reason| {
+                RegistryError::Refused {
+                    key: descriptor.key.to_owned(),
+                    reason,
+                }
+            })?;
+        }
+        if let Some(field) = descriptor.key.strip_prefix("delivery_presets.") {
+            crate::delivery_presets::validate_default_field(field, value.to_json()).map_err(
+                |reason| RegistryError::Refused {
+                    key: descriptor.key.to_owned(),
+                    reason,
+                },
+            )?;
+        }
         if let Some(field) = descriptor.key.strip_prefix("intro_credits_markers.") {
             crate::intro_credits_markers::validate_default_field(field, value.to_json())
                 .map_err(|reason| RegistryError::Refused {
@@ -6366,6 +6386,32 @@ impl SettingsRegistry {
                     });
                 }
             }
+            if d.key == "delivery_presets" {
+                match d.default.as_text() {
+                    Some(text) => {
+                        if let Err(reason) = crate::delivery_presets::validate_defaults_json(text) {
+                            findings.push(AuditFinding {
+                                key: d.key.to_owned(),
+                                reason: format!("the built-in default breaks the rule: {reason}"),
+                            });
+                        }
+                    }
+                    None => findings.push(AuditFinding {
+                        key: d.key.to_owned(),
+                        reason: "the built-in default breaks the rule: expected text".to_owned(),
+                    }),
+                }
+            }
+            if let Some(field) = d.key.strip_prefix("delivery_presets.") {
+                if let Err(reason) =
+                    crate::delivery_presets::validate_default_field(field, d.default.to_json())
+                {
+                    findings.push(AuditFinding {
+                        key: d.key.to_owned(),
+                        reason: format!("the built-in default breaks the rule: {reason}"),
+                    });
+                }
+            }
         }
         for (key, count) in counts {
             if count > 1 {
@@ -6443,6 +6489,31 @@ impl SettingsRegistry {
                         }
                         if let Some(field) = d.key.strip_prefix("audio_ducking.") {
                             if let Err(reason) = crate::audio_ducking::validate_default_field(
+                                field,
+                                value.to_json(),
+                            ) {
+                                findings.push(AuditFinding {
+                                    key: key.clone(),
+                                    reason: format!("the {label} layer breaks the rule: {reason}"),
+                                });
+                            }
+                        }
+                        if d.key == "delivery_presets" {
+                            if let Some(text) = value.as_text() {
+                                if let Err(reason) =
+                                    crate::delivery_presets::validate_defaults_json(text)
+                                {
+                                    findings.push(AuditFinding {
+                                        key: key.clone(),
+                                        reason: format!(
+                                            "the {label} layer breaks the rule: {reason}"
+                                        ),
+                                    });
+                                }
+                            }
+                        }
+                        if let Some(field) = d.key.strip_prefix("delivery_presets.") {
+                            if let Err(reason) = crate::delivery_presets::validate_default_field(
                                 field,
                                 value.to_json(),
                             ) {
@@ -8018,6 +8089,11 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         "studio_compositor",
         "Report compositor status or render a show or live scene set to a still image or video (action status or render, show or show_file, scene, sources or sources_file, output, width, height, bit_depth, transparent, cancel_file, accelerator, workers, layout, transition, transition_to_scene, transition_progress, frames, fps, fps_num, fps_den, cfr, frame_durations_ms, codec, rate_control, passes, bitrate_kbps, max_bitrate_kbps, qp, crf, keyframe_interval, b_frames, profile, color_space, full_range, audio_source, audio_tracks, audio_bitrate_kbps, audio_resync)",
         "{}",
+    ),
+    (
+        "delivery_presets",
+        "Delivery presets and compatibility estimation (list, catalog, plan, add, replace, remove, import, export; preset, duration_seconds, file, output, overwrite, catalog, overrides)",
+        r#"{}"#,
     ),
     (
         "captions",
@@ -13741,6 +13817,26 @@ static STUDIO_SPECS_15: &[DescriptorSpec] = &[
         Unit::Choice,
         DefaultSpec::Text("auto"),
         Rule::Choice(&["auto", "x11", "wayland"]),
+        BOTH_MODES,
+        1,
+    ),
+    DescriptorSpec::new(
+        "delivery_presets.catalog",
+        "Delivery presets added or replaced at runtime",
+        ValueType::Text,
+        Unit::None,
+        DefaultSpec::Text(""),
+        Rule::Text,
+        BOTH_MODES,
+        1,
+    ),
+    DescriptorSpec::new(
+        "delivery_presets.overrides",
+        "Delivery preset override tokens saved as defaults",
+        ValueType::Text,
+        Unit::None,
+        DefaultSpec::Text(""),
+        Rule::Text,
         BOTH_MODES,
         1,
     ),
