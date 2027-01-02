@@ -4,7 +4,7 @@
   "id": "widget.disc-library.operations",
   "surface_identity": "page.disc-library.operations",
   "title": "Operations",
-  "content_digest": "sha256:15e8a263a1ed508081b65c378deed7c4a91dd4d66ae504d92278f107299e8565",
+  "content_digest": "sha256:c1fb47ae9f095b0ce70a174c059d1313452827a99d534a2eb0ccb2dacdfa5642",
   "controls": {
     "teletext_subtitles": {
       "label": "Teletext subtitles",
@@ -2047,6 +2047,8 @@
         "preamp_db:float",
         "prevent_clipping:bool",
         "hardware:bool",
+        "album_title:text",
+        "album_artist:text",
         "workers:uint",
         "resource_mode:choice:auto|standard|performance|yolo"
       ]

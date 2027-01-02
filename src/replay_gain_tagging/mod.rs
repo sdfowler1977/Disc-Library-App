@@ -4,7 +4,7 @@ mod publication;
 
 use crate::audio_mastering::Soundtrack;
 use crate::memory_budget::{self, BudgetLease, ResourceMode};
-use disc_library::replay_gain::{edit, Format, Tags};
+use disc_library::replay_gain::{edit, Album, Format, Tags};
 use disc_os_ffi::audio_out::AudioOutputSink;
 use serde_json::{json, Map, Value};
 use std::path::{Path, PathBuf};
@@ -34,6 +34,10 @@ pub(crate) fn properties() -> Value {
         "playback_mode":{"type":"string","enum":["track","album","off"]},
         "preamp_db":{"type":"number"}, "prevent_clipping":{"type":"boolean"},
         "hardware":{"type":"boolean"},
+        "album_title":{"type":"string","minLength":1,
+            "description":"Album title written beside the gain tags (write action)"},
+        "album_artist":{"type":"string","minLength":1,
+            "description":"Album artist written beside the gain tags (write action)"},
         "workers":{"type":"integer","minimum":0,"description":"0 uses available CPU cores"},
         "resource_mode":{"type":"string","enum":["auto","standard","performance","yolo"]}
     })
@@ -118,9 +122,57 @@ fn outputs(
     }
 }
 
-fn tags(t: Tags) -> Value {
+fn tags(t: Tags, album: &Album) -> Value {
     json!({"track_gain_db":t.track_gain_db,"track_peak":t.track_peak,
-        "album_gain_db":t.album_gain_db,"album_peak":t.album_peak})
+        "album_gain_db":t.album_gain_db,"album_peak":t.album_peak,
+        "album_title":album.title,"album_artist":album.artist})
+}
+
+/// The album identity a request names, checked before it reaches a tag writer.
+fn album_identity(x: &Value, action: &str) -> R<Option<Album>> {
+    let title = identity_field(x.get("album_title"), "album_title")?;
+    let artist = identity_field(x.get("album_artist"), "album_artist")?;
+    if title.is_none() && artist.is_none() {
+        return Ok(None);
+    }
+    if action != "write" {
+        let field = if title.is_some() { "album_title" } else { "album_artist" };
+        return Err(format!("{field}: Only the write action writes an album identity"));
+    }
+    Ok(Some(Album { title, artist }))
+}
+
+/// One album field, checked before it reaches a tag writer.
+fn identity_field(value: Option<&Value>, field: &str) -> R<Option<String>> {
+    let Some(value) = value else {
+        return Ok(None);
+    };
+    let Some(text) = value.as_str() else {
+        return Err(format!("{field}: Expected a text value"));
+    };
+    let text = text.trim();
+    if text.is_empty() {
+        return Err(format!("{field}: Expected a nonempty value"));
+    }
+    if text.chars().any(|c| c.is_control()) {
+        return Err(format!("{field}: Expected a value without control characters"));
+    }
+    Ok(Some(text.to_owned()))
+}
+
+/// True when the file carries the album identity the request names.
+fn identity_written(requested: Option<&Album>, saved: &Album) -> bool {
+    let Some(requested) = requested else {
+        return true;
+    };
+    requested
+        .title
+        .as_deref()
+        .is_none_or(|title| saved.title.as_deref() == Some(title))
+        && requested
+            .artist
+            .as_deref()
+            .is_none_or(|artist| saved.artist.as_deref() == Some(artist))
 }
 
 fn gain(target: f64, loudness: Option<f64>) -> f64 {
@@ -243,6 +295,8 @@ pub(crate) fn operation(x: &Value, cancel: &AtomicBool) -> R<Value> {
     let action = x["action"].as_str().unwrap_or("analyze");
     let modify = matches!(action, "write" | "remove");
     let analyzing = matches!(action, "write" | "analyze");
+    let identity = album_identity(x, action)?;
+    let named = identity.clone().unwrap_or_default();
     let target = x["target_lufs"].as_f64().unwrap_or(-18.0);
     let true_peak = x["peak_mode"] == "true_peak";
     let mut config = memory_budget::effective_config();
@@ -270,10 +324,10 @@ pub(crate) fn operation(x: &Value, cancel: &AtomicBool) -> R<Value> {
         check(cancel)?;
         let _lease = reserve(source, config.mode)?;
         let data = crate::conversion_resources::read(source)?;
-        let inspect = edit(&data, None)
+        let inspect = edit(&data, None, None)
             .or_else(|e| {
                 if modify {
-                    edit(&data, Some(Tags::default()))
+                    edit(&data, Some(Tags::default()), None)
                 } else {
                     Err(e)
                 }
@@ -294,7 +348,8 @@ pub(crate) fn operation(x: &Value, cancel: &AtomicBool) -> R<Value> {
         }
         check(cancel)?;
         let mut row = json!({"source":source,"format":inspect.format.label(),"frames":track.frames(),
-            "sample_rate":track.sample_rate,"channels":track.channels,"tags":tags(inspect.saved)});
+            "sample_rate":track.sample_rate,"channels":track.channels,
+            "tags":tags(inspect.saved, &inspect.saved_album)});
         if analyzing {
             let program = album.measure(
                 &track,
@@ -325,7 +380,7 @@ pub(crate) fn operation(x: &Value, cancel: &AtomicBool) -> R<Value> {
                 album_gain_db: Some(album_gain),
                 album_peak: Some(album.peak),
             };
-            rows[i]["analysis"] = tags(replacement);
+            rows[i]["analysis"] = tags(replacement, &named);
         }
         if modify {
             let dest = &destinations[i];
@@ -334,17 +389,20 @@ pub(crate) fn operation(x: &Value, cancel: &AtomicBool) -> R<Value> {
             let _lease = reserve(source, config.mode)?;
             let data = crate::conversion_resources::read(source)?;
             publication::unchanged(source, before)?;
-            let result = edit(&data, Some(replacement))?;
+            let result = edit(&data, Some(replacement), identity.as_ref())?;
             drop(data);
-            let verified = edit(&result.bytes, None)?;
-            if verified.format != result.format || !replacement.matches_encoded(verified.saved) {
+            let verified = edit(&result.bytes, None, None)?;
+            if verified.format != result.format
+                || !replacement.matches_encoded(verified.saved)
+                || !identity_written(identity.as_ref(), &verified.saved_album)
+            {
                 return Err(format!(
                     "ReplayGain verification failed for {}",
                     source.display()
                 ));
             }
             stage.write(&result.bytes, cancel)?;
-            rows[i]["tags"] = tags(verified.saved);
+            rows[i]["tags"] = tags(verified.saved, &verified.saved_album);
             rows[i]["output"] = json!(dest);
             stages.push(stage);
         }
@@ -352,7 +410,8 @@ pub(crate) fn operation(x: &Value, cancel: &AtomicBool) -> R<Value> {
     let result = json!({"action":action,"tracks":rows,"workers":workers,"requested_workers":requested,
         "analysis_threads":album.threads,"resource_mode":config.mode.key(),
         "album": analyzing.then(||json!({"integrated_lufs":album_lufs,"gain_db":album_gain,"peak":album.peak,
-            "target_lufs":target,"peak_mode":if true_peak {"true_peak"} else {"sample"}}))});
+            "target_lufs":target,"peak_mode":if true_peak {"true_peak"} else {"sample"},
+            "title":named.title,"artist":named.artist}))});
     publication::commit(&mut stages, cancel)?;
     Ok(result)
 }

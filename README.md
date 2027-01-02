@@ -101,6 +101,10 @@ disc-library --delivery-presets '{"action":"list"}'
 disc-library --delivery-presets '{"action":"plan","preset":"vod-upload-1080p","duration_seconds":60}'
 disc-library --delivery-presets '{"action":"export","output":"presets.json"}'
 
+# Measure and write ReplayGain tags without re-encoding the audio
+disc-library --replay-gain-tagging '{"action":"analyze","source":"track.wav"}'
+disc-library --replay-gain-tagging '{"action":"write","sources":["01.wav","02.wav"],"output_directory":"album","album_title":"Silver Lining","album_artist":"The Quiet Hours"}'
+
 # Manage, validate, apply, and record with custom capture profiles
 disc-library --custom-capture-profiles list
 disc-library --custom-capture-profiles create '{"name":"Studio-1080p60","container":"mp4","video_codec":"h264","rate_control":"vbr","bitrate_kbps":12000,"max_bitrate_kbps":16000,"width":1920,"height":1080,"scaling_mode":"fit","scaling_filter":"lanczos","fps_num":60000,"fps_den":1001,"frame_timing":"cfr","audio_codec":"aac","audio_channels":"stereo","audio_sample_rate_hz":48000,"audio_bitrate_kbps":256}'
@@ -210,6 +214,19 @@ The served `actor_director_tag_search` RPC/MCP operation accepts the same `metad
 ### NFO Sidecar XML Validation
 
 When `include_nfo` is enabled in `library_search` or `actor_director_tag_search` (across the desktop UI, CLI, and JSON-RPC/MCP), sibling `<stem>.nfo` and single-movie folder `movie.nfo` credit sidecars are streamed and strictly validated against W3C XML 1.0 (Fifth Edition). In accordance with XML 1.0 Section 4.1 (`[66] CharRef`), hexadecimal numeric character references require a lowercase `x` prefix, so uppercase `&#X...;` references are rejected (for example, `&#x41;` is valid and `&#X41;` is invalid; hexadecimal digits `0-9`, `a-f`, and `A-F` after `&#x` remain accepted). Any malformed NFO sidecar is reported as a scoped entry in `nfo_errors`—including the complete offending character reference and reason—without blocking valid sibling NFO files or other library results.
+
+### ReplayGain Tagging
+
+Open **Operations → ReplayGain**, or run `--replay-gain-tagging` on the command line (and `replay_gain_tagging` over JSON-RPC/MCP), to measure and write ReplayGain tags without re-encoding the audio. Actions are `analyze`, `write`, `read`, `remove`, and `playback`. The measurement applies ITU-R BS.1770 K-weighting and speaker weights over gated 400 ms blocks, and writes `REPLAYGAIN_TRACK_GAIN`, `REPLAYGAIN_TRACK_PEAK`, `REPLAYGAIN_ALBUM_GAIN`, and `REPLAYGAIN_ALBUM_PEAK` losslessly into the container's own metadata (Vorbis comments for FLAC and Ogg, ID3 for MPEG audio, WAVE, and AIFF, and items for MP4 and M4A).
+
+Request fields: `action`, `source` or `sources`, `output`, `output_directory`, `in_place`, `overwrite`, `target_lufs` (default −18 LUFS), `peak_mode` (`sample` or `true_peak`), `playback_mode` (`track`, `album`, or `off`), `preamp_db`, `prevent_clipping`, `hardware`, `album_title`, `album_artist`, `workers` (default `0` for automatic multicore sizing), and `resource_mode`. Saved defaults live under `replay_gain_tagging.*` settings; explicit request values take precedence.
+
+**Album identity.** `album_title` and `album_artist` name the album whose tags are written. The `write` action stores them in the container's own album fields beside the gain tags — `ALBUM` and `ALBUMARTIST` comments for FLAC and Ogg, `TALB` and `TPE2` text frames for MPEG audio, WAVE, and AIFF, and the `©alb` and `aART` items for MP4 and M4A — so the tagged files carry the album they were measured as. A field the request leaves unset keeps the tag the file already carries, and `read` reports both fields per track. Only `write` writes an identity; asking any other action for one fails with a scoped error naming the field, and a value that is empty, not text, or carries control characters is refused before a single byte is written.
+
+```sh
+# Write the album's tags and name the album in the same pass
+disc-library --replay-gain-tagging '{"action":"write","sources":["01.wav","02.wav"],"output_directory":"album","album_title":"Silver Lining","album_artist":"The Quiet Hours"}'
+```
 
 ### Audio Stem Separation and Voice Isolation
 
