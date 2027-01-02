@@ -415,8 +415,9 @@ pub struct SearchQuery {
     pub max_duration_seconds: Option<u64>,
     /// Whether the matches must (or must not) be duplicates of another file.
     pub has_duplicate: Option<bool>,
-    /// Whether sibling NFO sidecar actor and director credits are included
-    /// when this query runs; `None` inherits `library.credits.include_nfo`.
+    /// Whether sibling NFO and single-movie folder `movie.nfo` actor and
+    /// director credits are included during search; `None` inherits
+    /// `library.credits.include_nfo`.
     pub include_nfo: Option<bool>,
     /// The sort instructions, applied in order.
     pub sort: Vec<SortSpec>,
@@ -853,7 +854,7 @@ pub fn field_selection_for(input: &Value) -> R<FieldSelection> {
 
 /// Concise description of `include_nfo` shared across CLI help, served RPC
 /// tool schemas, settings metadata, and Operations UI.
-pub const INCLUDE_NFO_DESCRIPTION: &str = "Read sibling and single-movie folder NFO sidecar credits. Setting false stops reading NFO files but keeps credits already applied via apply_credits or edit_credits.";
+pub const INCLUDE_NFO_DESCRIPTION: &str = "Read sibling NFO and single-movie folder movie.nfo actor and director credits during search (library_search and actor_director_tag_search; overrides library.credits.include_nfo). Setting false stops reading NFO files but keeps credits already applied via apply_credits or edit_credits.";
 
 /// Short clarification shown in the Library search filters popup (fits cleanly at 640x480).
 pub const INCLUDE_NFO_POPUP_NOTE_COMPACT: &str =
@@ -890,7 +891,10 @@ Key fields:
   sort / limit / offset / fields / saved / name
 
 Settings:
-  library.credits.include_nfo    Default for include_nfo (true). Setting false stops
+  library.credits.include_nfo    Default for include_nfo during search across
+                                 library_search and actor_director_tag_search (true).
+                                 Reads sibling NFO and single-movie folder movie.nfo
+                                 actor and director credits; setting false stops
                                  reading NFO files but keeps credits already applied.
 
 Examples:
@@ -901,8 +905,9 @@ Examples:
     )
 }
 
-/// Reads whether sibling NFO sidecar actor and director credits are included
-/// from the `library.credits.include_nfo` setting (defaulting to `true`).
+/// Reads whether sibling NFO and single-movie folder `movie.nfo` actor and
+/// director credits are included during search from the
+/// `library.credits.include_nfo` setting (defaulting to `true`).
 pub fn include_nfo_setting() -> bool {
     crate::engine_cli::runtime_settings()
         .ok()
@@ -910,9 +915,10 @@ pub fn include_nfo_setting() -> bool {
         .unwrap_or(true)
 }
 
-/// Reads whether one request includes sibling NFO sidecar actor and director
-/// credits: an explicit boolean `include_nfo` field overrides
-/// `library.credits.include_nfo` for that request only.
+/// Reads whether one request includes sibling NFO and single-movie folder
+/// `movie.nfo` actor and director credits during search: an explicit boolean
+/// `include_nfo` field overrides `library.credits.include_nfo` for that
+/// request only.
 pub fn include_nfo_for(input: &Value) -> R<bool> {
     match input.get("include_nfo").filter(|value| !value.is_null()) {
         None => Ok(include_nfo_setting()),
@@ -1203,10 +1209,11 @@ impl SearchIndex {
         Ok(stats)
     }
 
-    /// Overlays optional sibling NFO sidecar actor/director credits (across a
-    /// bounded multicore worker pool in deterministic order) and persisted
-    /// credit overrides (which preserve user edits over both container tags
-    /// and NFO sidecars) onto the in-memory index documents.
+    /// Overlays optional sibling NFO and single-movie folder `movie.nfo`
+    /// actor/director credits at search time (across a bounded multicore worker
+    /// pool in deterministic order) and persisted credit overrides (which
+    /// preserve user edits over both container tags and NFO sidecars) onto the
+    /// in-memory index documents.
     ///
     /// A malformed or unreadable NFO file is recorded as a scoped
     /// [`disc_library::actor_director_search_core::NfoSidecarError`] and never

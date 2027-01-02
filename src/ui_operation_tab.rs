@@ -33,6 +33,16 @@ fn widget_list(kind: &str, key: &str) -> Vec<&'static str> {
 fn operation_field_description(kind: &str, key: &str) -> Option<&'static str> {
     operation_widget()["controls"][kind]["field_descriptions"][key].as_str()
 }
+fn operation_nfo_hint(kind: &str, max_width: i32, fallback: &'static str) -> &'static str {
+    let full = operation_field_description(kind, "include_nfo");
+    let compact = operation_widget()["controls"][kind]["description"]
+        .as_str()
+        .unwrap_or(fallback);
+    match full {
+        Some(text) if disc_library::ui_font::measure_width(text, 14, false) <= max_width => text,
+        _ => compact,
+    }
+}
 pub(crate) fn is_secret_operation_field(kind: &str, key: &str) -> bool {
     widget_list(kind, "fields")
         .iter()
@@ -27706,7 +27716,11 @@ impl App {
             ("actor_director_tag_search", "apply_credits") => "Apply selected online credits to a library item. Existing user edits are preserved unless overwrite is explicitly confirmed.",
             ("actor_director_tag_search", "edit_credits") => "Save manual actor and director credits on a library item and mark them as protected user edits.",
             ("actor_director_tag_search", "sources") => "List, add or remove configured online metadata sources for optional credit lookup.",
-            ("actor_director_tag_search", _) => "Search the local catalog by actor or director by default. Turn on online lookup or use Online search to query configured metadata sources.",
+            ("actor_director_tag_search", _) => operation_nfo_hint(
+                "actor_director_tag_search",
+                width - 48,
+                "Search local or online credits; turning off NFO keeps applied credits.",
+            ),
             ("subtitle_search", "download") => "Save the selected release beside the video or add a selectable track to a separate MP4 or MOV.",
             ("subtitle_search", _) => "Choose a video and a language, then search a local catalog or your online subtitle service.",
             ("media_version_grouping", _) => "Compare recordings and choose a preferred copy. Group changes leave media files untouched.",
@@ -27777,20 +27791,11 @@ impl App {
             ("save_locations", "configure") => "Set a separate folder for audio-only or video outputs. An emptied field clears that location and restores the existing default.",
             ("save_locations", "preview") => "Preview the destination a conversion output would receive, including collision renaming and explicit per-job overrides.",
             ("save_locations", _) => "Choose Status to review the saved locations, Configure to change them, or Preview to test a destination.",
-            ("library_search", _) => {
-                let full = operation_field_description("library_search", "include_nfo");
-                let compact = operation_widget()["controls"]["library_search"]["description"]
-                    .as_str()
-                    .unwrap_or("Turning off NFO stops reading NFO files; applied credits stay.");
-                match full {
-                    Some(text)
-                        if disc_library::ui_font::measure_width(text, 14, false) <= width - 48 =>
-                    {
-                        text
-                    }
-                    _ => compact,
-                }
-            }
+            ("library_search", _) => operation_nfo_hint(
+                "library_search",
+                width - 48,
+                "Turning off NFO stops reading NFO files; applied credits stay.",
+            ),
             _ => operation_widget()["controls"][self.operation.kind]["description"]
                 .as_str()
                 .unwrap_or("Choose an operation. Run it now or add a step for the next render or recording."),
@@ -28504,7 +28509,10 @@ impl App {
                     &summary,
                     0,
                 );
-            } else if self.operation.kind == "library_search" && key == "include_nfo" {
+            } else if (self.operation.kind == "library_search"
+                || self.operation.kind == "actor_director_tag_search")
+                && key == "include_nfo"
+            {
                 let enabled = self.operation.effective_bool(key);
                 let saved = if self.operation.configured_bools.contains(key) {
                     " (saved)"
