@@ -1109,6 +1109,9 @@ pub(crate) fn enrich_tool(entry: &mut V) {
                 "sources" if name == "legacy_intake" => {
                     props[key] = json!({"type":"array","items":{"type":"string","minLength":1}})
                 }
+                "sources" if name == "subtitle_alignment" => {
+                    props[key] = json!({"type":"array","items":{"type":"string","minLength":1}})
+                }
                 _ => props[key] = match kind {
                     "uint" => json!({"type":"integer","minimum":0}),
                     "int" => json!({"type":"integer"}),

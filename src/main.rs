@@ -126,6 +126,7 @@ mod rolling_shutter;
 mod spherical_video;
 mod series;
 mod subtitles_chapters;
+mod subtitle_alignment;
 mod subtitle_image_recognition;
 mod series_planner;
 mod timecode_slate;

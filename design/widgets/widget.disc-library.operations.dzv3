@@ -4,7 +4,7 @@
   "id": "widget.disc-library.operations",
   "surface_identity": "page.disc-library.operations",
   "title": "Operations",
-  "content_digest": "sha256:5ac84992b493359d37ef8ec1a5522fac8bbfaa0923f39cf97e9ba274c87eebb9",
+  "content_digest": "sha256:e19f1a74c88a7aeb2a4c48b6bda878954c5513f1f9e0e43b523cb0e15455c1d7",
   "controls": {
     "teletext_subtitles": {
       "label": "Teletext subtitles",
@@ -2367,6 +2367,7 @@
         "voice_de_esser_release_ms:float",
         "voice_de_esser_mix:float",
         "voice_loudness_enabled:bool",
+        "voice_loudness_channel_positions:text",
         "voice_target_lufs:float",
         "voice_ceiling_dbtp:float",
         "voice_limiter_release_ms:float",
@@ -3591,6 +3592,56 @@
         "strip_metadata:bool",
         "overwrite:bool",
         "yolo:bool"
+      ]
+    },
+    "subtitle_alignment": {
+      "label": "Subtitle alignment",
+      "actions": [
+        "analyze",
+        "apply",
+        "mux"
+      ],
+      "fields": [
+        "source:path",
+        "sources:list:source.path",
+        "subtitles:path",
+        "output:path",
+        "output_directory:path",
+        "media_output:path",
+        "name_template:text",
+        "report:path",
+        "offset_ms:float",
+        "source_fps:float",
+        "target_fps:float",
+        "detect_drift:bool",
+        "min_drift_scale:float",
+        "max_drift_scale:float",
+        "drift_threshold:float",
+        "detect_segments:bool",
+        "segment_gap_ms:float",
+        "min_segment_cues:uint",
+        "max_offset_ms:float",
+        "search_window_ms:float",
+        "max_candidates_per_cue:uint",
+        "offset_pair_budget:uint",
+        "offset_sample_cues:uint",
+        "max_offset_peaks:uint",
+        "passage_offset_peaks:uint",
+        "max_piecewise_peaks:uint",
+        "frame_ms:float",
+        "speech_margin_db:float",
+        "attack_ms:float",
+        "min_speech_ms:float",
+        "min_gap_ms:float",
+        "high_confidence_ratio:float",
+        "high_confidence_mad_ms:float",
+        "medium_confidence_ratio:float",
+        "medium_confidence_mad_ms:float",
+        "track:uint",
+        "format:choice:auto|srt|vtt|ass|ttml|scc|mcc",
+        "overwrite:bool",
+        "workers:uint",
+        "resource_mode:choice:auto|standard|performance|yolo"
       ]
     },
     "radio_recorder": {

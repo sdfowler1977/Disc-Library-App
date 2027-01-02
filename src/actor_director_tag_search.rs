@@ -666,7 +666,9 @@ fn enrich_docs_parallel(
 
     let next_index = AtomicUsize::new(0);
     let cancelled = AtomicBool::new(false);
+    let local_budget = crate::memory_budget::local_config();
     let work = || -> Vec<(usize, LocalItem, Option<NfoSidecarError>)> {
+        let _budget_guard = local_budget.map(crate::memory_budget::enter_local_config);
         let mut local = Vec::new();
         loop {
             if cancel.is_some_and(|c| c.load(Ordering::Acquire))

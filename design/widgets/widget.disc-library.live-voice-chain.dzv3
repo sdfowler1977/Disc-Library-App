@@ -55,7 +55,7 @@
     "voice.sibilance_control",
     "voice.loudness_ride"
   ],
-  "content_digest": "sha256:1ed3a3cf77b573eb6669f37194f60353ade00d41c0348f6d310b89c73c15238c",
+  "content_digest": "sha256:174dde1d93d92706eb910d0a74ece163135eade5a543dcfa14275fc7d7093a59",
   "data_contracts": [
     "voice.chain_settings",
     "voice.chain_report"
@@ -293,6 +293,7 @@
           "control": "group",
           "fields": [
             "voice_loudness_enabled",
+            "voice_loudness_channel_positions",
             "voice_target_lufs",
             "voice_ceiling_dbtp",
             "voice_limiter_release_ms",

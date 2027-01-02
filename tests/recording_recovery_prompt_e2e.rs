@@ -8,6 +8,9 @@
 //! user takes is carried out on the bytes, and the settings and declaration
 //! that drive the prompt hold their shape. The product decodes the result.
 
+#[path = "support/scene_audio.rs"]
+mod scene_audio;
+
 use disc_library::capture_studio_widgets::canonical_digest;
 use disc_library::media_pipeline::{
     aac::AacEncoder,
@@ -104,6 +107,28 @@ fn prompt_list(dir: &Path) -> Value {
             &json!({"action": "list"}).to_string(),
         ],
     )
+}
+
+fn assert_audio_track_count(recording: &Value, expected: u64) {
+    assert_eq!(
+        recording["audio_tracks"].as_u64(),
+        Some(expected),
+        "{recording}"
+    );
+    let tracks = recording["tracks"]
+        .as_array()
+        .expect("recording listing includes its tracks");
+    let audio_tracks: Vec<_> = tracks
+        .iter()
+        .filter(|track| track["kind"].as_str() == Some("audio"))
+        .collect();
+    assert_eq!(audio_tracks.len() as u64, expected, "{recording}");
+    assert!(
+        audio_tracks
+            .iter()
+            .all(|track| track["samples"].as_u64().is_some_and(|samples| samples > 0)),
+        "every reported audio track carries samples: {recording}"
+    );
 }
 
 fn generate_source(dir: &Path, name: &str, frames: u32) -> PathBuf {
@@ -608,6 +633,7 @@ impl Drop for Serve {
 #[test]
 fn basic_preset_default_mp4_recording_survives_interruption_with_video_audio_and_journal() {
     let dir = scratch("basic-default-mp4-interruption");
+    scene_audio::scene_audio_only(&dir);
 
     // Verify fresh Basic preset defaults without overriding capture.mode or output.container.
     let mode_setting = cli(&dir, &["--settings-get", "capture.mode"]);
@@ -688,7 +714,7 @@ fn basic_preset_default_mp4_recording_survives_interruption_with_video_audio_and
     assert!(frag_video_count >= 6, "expected retained video samples, got {frag_video_count}");
     assert!(frag_audio_count > 0, "expected retained audio samples, got {frag_audio_count}");
 
-    // 3. CLI and MCP list both report the interrupted default MP4 with video and audio tracks.
+    // 3. CLI and MCP list both report primary and derived speech audio tracks.
     let listed = prompt_list(&dir);
     assert_eq!(listed["count"].as_u64(), Some(1), "{listed}");
     let rec_entry = &listed["recordings"][0];
@@ -697,7 +723,7 @@ fn basic_preset_default_mp4_recording_survives_interruption_with_video_audio_and
     assert_eq!(rec_entry["state"].as_str(), Some("partial"), "{listed}");
     assert_eq!(rec_entry["orphan"].as_bool(), Some(false), "{listed}");
     assert_eq!(rec_entry["video_track"].as_bool(), Some(true), "{listed}");
-    assert_eq!(rec_entry["audio_tracks"].as_u64(), Some(1), "{listed}");
+    assert_audio_track_count(rec_entry, 2);
     let tracks_listed = rec_entry["tracks"].as_array().unwrap();
     let listed_video = tracks_listed.iter().find(|t| t["kind"] == "video").unwrap();
     let listed_audio = tracks_listed.iter().find(|t| t["kind"] == "audio").unwrap();
@@ -718,6 +744,7 @@ fn basic_preset_default_mp4_recording_survives_interruption_with_video_audio_and
     assert_eq!(recovered["journal_cleared"].as_bool(), Some(true), "{recovered}");
     assert_eq!(recovered["state"].as_str(), Some("finalized"), "{recovered}");
     assert_eq!(recovered["container"].as_str(), Some("mp4"), "{recovered}");
+    assert_audio_track_count(&recovered, 2);
 
     let final_bytes = fs::read(&movie).unwrap();
     let final_kinds = top_kinds(&final_bytes, true);
@@ -782,6 +809,7 @@ fn basic_preset_default_mp4_recording_survives_interruption_with_video_audio_and
 #[test]
 fn basic_mode_restores_non_default_encoder_preference_across_recovery_and_scoped_failure() {
     let dir = scratch("basic-non-default-encoder-pref-e2e");
+    scene_audio::scene_audio_only(&dir);
 
     // Start in default Basic mode with default mp4 container.
     assert_eq!(
@@ -886,7 +914,7 @@ fn basic_mode_restores_non_default_encoder_preference_across_recovery_and_scoped
     assert_eq!(listed["count"].as_u64(), Some(1), "{listed}");
     assert_eq!(listed["recordings"][0]["state"].as_str(), Some("partial"));
     assert_eq!(listed["recordings"][0]["video_track"].as_bool(), Some(true));
-    assert_eq!(listed["recordings"][0]["audio_tracks"].as_u64(), Some(1));
+    assert_audio_track_count(&listed["recordings"][0], 2);
 
     let recovered = server.structured(
         "recording_recovery_prompt",
@@ -894,7 +922,12 @@ fn basic_mode_restores_non_default_encoder_preference_across_recovery_and_scoped
     );
     assert_eq!(recovered["recovered"].as_bool(), Some(true), "{recovered}");
     assert_eq!(recovered["verified"].as_bool(), Some(true), "{recovered}");
-    assert_eq!(recovered["journal_cleared"].as_bool(), Some(true), "{recovered}");
+    assert_eq!(
+        recovered["journal_cleared"].as_bool(),
+        Some(true),
+        "{recovered}"
+    );
+    assert_audio_track_count(&recovered, 2);
 
     // Recovered MP4 is finalized, faststart, and decodable on both video and audio.
     let final_bytes = fs::read(&movie).unwrap();
@@ -919,11 +952,15 @@ fn basic_mode_restores_non_default_encoder_preference_across_recovery_and_scoped
     );
     assert!(decoded_video.is_file());
     let decoded_audio = dir.join("basic_sw_recovered_audio.wav");
+    // Match the MP4 reader fixtures (zero-byte reserve) for this small
+    // verification export. Recording and recovery ran with their defaults.
+    cli(&dir, &["--settings-set", "memory_budget.reserve_bytes=0"]);
+    // WAV has one audio stream, so select the recovered primary track explicitly.
     cli(
         &dir,
         &[
             "--audio-loudness",
-            &json!({"source": &movie, "output": &decoded_audio}).to_string(),
+            &json!({"source": &movie, "output": &decoded_audio, "track": 1}).to_string(),
         ],
     );
     assert!(decoded_audio.is_file());
@@ -946,6 +983,7 @@ fn basic_mode_restores_non_default_encoder_preference_across_recovery_and_scoped
 #[test]
 fn legacy_crash_safe_recover_and_mcp_recover_recording_reconcile_journal_and_retain_unverified() {
     let dir = scratch("legacy-and-mcp-journal-reconcile");
+    scene_audio::scene_audio_only(&dir);
     let source = generate_multi_audio_source(&dir, "reconcile_source.mp4", 250);
 
     // Helper: produce one real journaled interrupted MP4 recording via abrupt server kill.
@@ -1098,9 +1136,16 @@ fn legacy_crash_safe_recover_and_mcp_recover_recording_reconcile_journal_and_ret
     );
     assert_eq!(mcp_unrec["recovered"].as_bool(), Some(false), "{mcp_unrec}");
     assert_eq!(mcp_unrec["verified"].as_bool(), Some(false), "{mcp_unrec}");
-    assert_eq!(mcp_unrec["journal_cleared"].as_bool(), Some(false), "{mcp_unrec}");
     assert_eq!(
-        read_json(&journal_path)["entries"].as_array().unwrap().len(),
+        mcp_unrec["journal_cleared"].as_bool(),
+        Some(false),
+        "{mcp_unrec}"
+    );
+    assert_eq!(
+        read_json(&journal_path)["entries"]
+            .as_array()
+            .unwrap()
+            .len(),
         1,
         "unverified MCP recover_recording must retain journal"
     );
@@ -1132,12 +1177,15 @@ fn basic_engine_recording_killed_mid_capture_retains_video_audio_and_journal() {
     cli(&dir, &["--settings-set", "capture.region=0,0,160,120"]);
     cli(&dir, &["--settings-set", "output.fragment_frames=3"]);
 
-    // Spawn the real product binary directly into EngineMode::Basic (`--capture-basic`).
+    // Allow startup and fragment publication the same 60 seconds as the
+    // requested Basic recording. Interrupt immediately on complete fragments.
+    let capture_duration = Duration::from_secs(60);
+    let seconds = capture_duration.as_secs().to_string();
     let mut child = process(&dir)
         .args([
             "--capture-basic",
             out_dir.to_str().unwrap(),
-            "60",
+            &seconds,
             "--capture-fps",
             "15",
         ])
@@ -1147,7 +1195,7 @@ fn basic_engine_recording_killed_mid_capture_retains_video_audio_and_journal() {
         .expect("spawn --capture-basic");
 
     let journal_path = dir.join("recording-recovery").join("journal.json");
-    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    let deadline = std::time::Instant::now() + capture_duration;
 
     let movie = loop {
         if let Some(status) = child.try_wait().unwrap() {
@@ -1239,7 +1287,7 @@ fn basic_engine_recording_killed_mid_capture_retains_video_audio_and_journal() {
     assert_eq!(rec["state"].as_str(), Some("partial"), "{listed}");
     assert_eq!(rec["orphan"].as_bool(), Some(false), "{listed}");
     assert_eq!(rec["video_track"].as_bool(), Some(true), "{listed}");
-    assert_eq!(rec["audio_tracks"].as_u64(), Some(1), "{listed}");
+    assert_audio_track_count(rec, 2);
 
     // 4. Recovery finalizes into a standard faststart MP4 and reconciles the journal.
     let recovered = cli(
@@ -1251,8 +1299,17 @@ fn basic_engine_recording_killed_mid_capture_retains_video_audio_and_journal() {
     );
     assert_eq!(recovered["recovered"].as_bool(), Some(true), "{recovered}");
     assert_eq!(recovered["verified"].as_bool(), Some(true), "{recovered}");
-    assert_eq!(recovered["journal_cleared"].as_bool(), Some(true), "{recovered}");
-    assert_eq!(recovered["state"].as_str(), Some("finalized"), "{recovered}");
+    assert_eq!(
+        recovered["journal_cleared"].as_bool(),
+        Some(true),
+        "{recovered}"
+    );
+    assert_eq!(
+        recovered["state"].as_str(),
+        Some("finalized"),
+        "{recovered}"
+    );
+    assert_audio_track_count(&recovered, 2);
 
     let final_bytes = fs::read(&movie).unwrap();
     let final_kinds = top_kinds(&final_bytes, true);
@@ -1353,6 +1410,9 @@ fn unsuccessful_or_unverified_recovery_does_not_clear_journal() {
 fn non_vbr_studio_recordings_survive_interruption_with_multipass_selected() {
     for mode in ["crf", "cqp", "cbr"] {
         let dir = scratch(mode);
+        // This color-only scene exercises video rate control and fragment
+        // publication without waiting for host loopback or microphone data.
+        scene_audio::scene_audio_only(&dir);
         for setting in [
             "output.container=hybrid_mp4",
             "output.video_encoder=h264",
