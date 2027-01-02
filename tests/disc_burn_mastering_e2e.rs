@@ -2,6 +2,8 @@
 //! codec fidelity, legal format compliance, CLI + `--serve` MCP RPC parity,
 //! settings persistence, R5 anti-spoofing, and honest hardware-burn errors.
 
+use disc_library::audio_codecs::{mpeg_audio, PcmTrack};
+use disc_library::disc_mastering::aac_dec::decode_mp4_media;
 use disc_library::disc_mastering::cdda::{CDDA_FRAME_BYTES, CDDA_SAMPLE_RATE};
 use disc_library::disc_mastering::dvd_author::{build_mpeg2_es, DvdAspect, DvdAudioCoding};
 use disc_library::disc_mastering::iso_udf::{
@@ -14,6 +16,7 @@ use disc_library::hevc_av1::{
     build_hvcc, insert_emulation_prevention, HevcConfiguration, NalArray, ProfileTierLevel,
     PICTURE_PARAMETER_SET, SEQUENCE_PARAMETER_SET, VIDEO_PARAMETER_SET,
 };
+use disc_library::iso_archive::{image::ImageReader, iso9660, udf};
 use disc_library::media_pipeline::aac::AacEncoder;
 use disc_library::media_pipeline::aac_lc;
 use disc_library::media_pipeline::compute::ComputeTopology;
@@ -64,6 +67,8 @@ fn bin_cmd(data: &Path) -> Command {
     let mut c = Command::new(env!("CARGO_BIN_EXE_disc-library"));
     c.env("DISC_LIBRARY_DATA", data);
     c.env("CUDA_VISIBLE_DEVICES", "");
+    // Exercise the shipped executable with no tools on the search path.
+    c.env("PATH", data.join("empty-path"));
     c
 }
 
@@ -264,7 +269,7 @@ fn write_flac_from_wav(wav_path: &Path, flac_path: &Path, depth_24: bool) {
         .map(|c| i16::from_le_bytes([c[0], c[1]]))
         .collect();
     let total_frames = samples.len() / channels;
-    write_pure_rust_flac(flac_path, &samples, sr, channels, total_frames);
+    write_verbatim_flac(flac_path, &samples, sr, channels, total_frames);
 }
 
 fn flac_crc8(data: &[u8]) -> u8 {
@@ -289,7 +294,7 @@ fn flac_crc16(data: &[u8]) -> u16 {
     crc
 }
 
-fn write_pure_rust_flac(path: &Path, interleaved: &[i16], sr: u32, channels: usize, total_frames: usize) {
+fn write_verbatim_flac(path: &Path, interleaved: &[i16], sr: u32, channels: usize, total_frames: usize) {
     let mut out = Vec::new();
     out.extend_from_slice(b"fLaC");
     // STREAMINFO (last metadata block = 0x80, length = 34)
@@ -350,8 +355,9 @@ fn write_pure_rust_flac(path: &Path, interleaved: &[i16], sr: u32, channels: usi
         pos += bs;
         frame_num += 1;
     }
-    fs::write(path, out).expect("write pure-rust flac");
+    fs::write(path, out).expect("write verbatim FLAC");
 }
+
 
 fn write_mpeg2_sample(path: &Path) {
     let bytes = build_mpeg2_es(160, 112, DvdAspect::Ratio16x9, 90, 140);
@@ -409,13 +415,13 @@ fn generate_test_pattern_yuv420p(w: usize, h: usize, count: usize) -> Vec<(Vec<u
 /// Author a real native H.264 MP4 (Baseline, Main/CABAC, or High/CABAC + B-frames) + 48 kHz AAC-LC audio,
 /// returning the exact source YUV420p frames so callers can assert real decoded PSNR!
 #[allow(clippy::too_many_arguments)]
-fn write_native_h264_mp4(
+fn write_h264_mp4(
     path: &Path,
     w: usize,
     h: usize,
     fps: u32,
     num_frames: usize,
-    use_cabac: bool,
+    profile_idc: u8,
     b_frames: u8,
     freq_hz: f64,
 ) -> Vec<(Vec<u8>, Vec<u8>, Vec<u8>)> {
@@ -425,7 +431,8 @@ fn write_native_h264_mp4(
     let cfg = H264EncoderConfig {
         rate_control: RateControlMode::Cqp { qp: 18 },
         keyframe_interval: 12,
-        use_cabac,
+        profile_idc: Some(profile_idc),
+        use_cabac: profile_idc != 66,
         b_frames,
         ..H264EncoderConfig::new(w, h, fps, bitrate_kbps)
     };
@@ -1075,8 +1082,8 @@ mod hevc_fixture {
     }
 }
 
-/// Extract video ES from a DVD VOB (0xE0 PES packets across 2048-byte pack sectors) and decode via native MPEG-2.
-fn decode_dvd_vob_video_native(vob_path: &Path) -> Vec<mpeg2::DecodedFrame> {
+/// Reassemble one elementary stream from the DVD's sector-sized packs.
+fn dvd_stream(vob_path: &Path, stream_id: u8) -> Vec<u8> {
     let bytes = fs::read(vob_path).expect("read VOB");
     assert_eq!(bytes.len() % SECTOR_SIZE, 0);
     let mut es = Vec::new();
@@ -1089,11 +1096,18 @@ fn decode_dvd_vob_video_native(vob_path: &Path) -> Vec<mpeg2::DecodedFrame> {
         while pos + 6 <= SECTOR_SIZE && sec[pos..pos + 3] == [0x00, 0x00, 0x01] {
             let sid = sec[pos + 3];
             let plen = usize::from(u16::from_be_bytes([sec[pos + 4], sec[pos + 5]]));
-            let next = (pos + 6 + plen).min(SECTOR_SIZE);
-            if sid == 0xE0 && pos + 9 <= next {
-                let hdr_len = usize::from(sec[pos + 8]);
-                let pstart = (pos + 9 + hdr_len).min(next);
-                es.extend_from_slice(&sec[pstart..next]);
+            let next = pos + 6 + plen;
+            assert!(next <= SECTOR_SIZE, "PES packet exceeds its DVD pack");
+            if sid == stream_id {
+                let start = pos + 9 + usize::from(sec[pos + 8]);
+                let payload = &sec[start..next];
+                if sid == 0xBD {
+                    assert_eq!(payload[0], 0xA0, "expected LPCM substream");
+                    assert_eq!(payload[5], 0x01, "expected 48 kHz stereo 16-bit LPCM");
+                    es.extend_from_slice(&payload[7..]);
+                } else {
+                    es.extend_from_slice(payload);
+                }
             }
             if plen == 0 {
                 break;
@@ -1101,11 +1115,20 @@ fn decode_dvd_vob_video_native(vob_path: &Path) -> Vec<mpeg2::DecodedFrame> {
             pos = next;
         }
     }
-    mpeg2::decode_mpeg2(&es).expect("native MPEG-2 decode of VOB")
+    assert!(
+        !es.is_empty(),
+        "missing stream {stream_id:#x} in {}",
+        vob_path.display()
+    );
+    es
+}
+
+fn decode_dvd_video(vob_path: &Path) -> Vec<mpeg2::DecodedFrame> {
+    mpeg2::decode_mpeg2(&dvd_stream(vob_path, 0xE0)).expect("MPEG-2 decode of VOB")
 }
 
 /// Extract H.264 ES from a Blu-ray M2TS (PID 0x1011) and decode all frames natively.
-fn decode_bdmv_m2ts_h264_native(m2ts_path: &Path) -> Vec<disc_library::media_pipeline::h264::DecodedYuvFrame> {
+fn decode_bdmv_video(m2ts_path: &Path) -> Vec<disc_library::media_pipeline::h264::DecodedYuvFrame> {
     let bytes = fs::read(m2ts_path).expect("read M2TS");
     assert_eq!(bytes.len() % 192, 0);
     let mut cur_pes = Vec::new();
@@ -1497,7 +1520,7 @@ fn dvd_video_enforces_legal_resolutions_and_visually_renders_menu_title() {
     }
 
     // Verify title VOB conforms to legal 720x480 NTSC (NEVER illegal 160x112!)
-    let title_frames = decode_dvd_vob_video_native(&dvd_a.join("VIDEO_TS/VTS_01_1.VOB"));
+    let title_frames = decode_dvd_video(&dvd_a.join("VIDEO_TS/VTS_01_1.VOB"));
     assert!(!title_frames.is_empty());
     assert_eq!(
         (title_frames[0].width, title_frames[0].height),
@@ -1506,8 +1529,8 @@ fn dvd_video_enforces_legal_resolutions_and_visually_renders_menu_title() {
     );
 
     // Verify menu VOB is legal 720x480 AND visually rasterizes `menu_title`!
-    let menu_a = decode_dvd_vob_video_native(&dvd_a.join("VIDEO_TS/VIDEO_TS.VOB"));
-    let menu_b = decode_dvd_vob_video_native(&dvd_b.join("VIDEO_TS/VIDEO_TS.VOB"));
+    let menu_a = decode_dvd_video(&dvd_a.join("VIDEO_TS/VIDEO_TS.VOB"));
+    let menu_b = decode_dvd_video(&dvd_b.join("VIDEO_TS/VIDEO_TS.VOB"));
     assert_eq!((menu_a[0].width, menu_a[0].height), (720, 480), "Menu VOB must be legal 720x480");
     assert_eq!((menu_b[0].width, menu_b[0].height), (720, 480));
     // Title banner lives in rows 40..130: ALPHA CINEMA vs OMEGA STUDIO MUST differ strongly there!
@@ -1534,7 +1557,7 @@ fn dvd_video_enforces_legal_resolutions_and_visually_renders_menu_title() {
         "Different menu_title values must visibly change rendered menu pixels, got {title_diff_pixels}"
     );
 
-    // Cross-verify with `--dvd-nav`, `--disc-mastering verify`, and `7z` when present.
+    // Check navigation, mastering verification and independent archive extraction.
     let nav = cli_json(&data, &["--dvd-nav", dvd_a.to_str().unwrap()]);
     assert_eq!(nav["titles"].as_array().unwrap().len(), 1);
     assert_eq!(nav["titles"][0]["chapters"], 3);
@@ -1555,6 +1578,29 @@ fn dvd_video_enforces_legal_resolutions_and_visually_renders_menu_title() {
 // ---------------------------------------------------------------------------
 // Blocker #4: MPEG-2 Program Stream (`.mpg` with MP2 audio) -> DVD-Video
 // ---------------------------------------------------------------------------
+
+/// Interleave MPEG video and optional Layer II audio in program stream packs.
+fn write_program_stream(path: &Path, video: &[u8], audio: &[u8]) {
+    let mut ps = Vec::new();
+    let mut video = video.chunks(1900);
+    let mut audio = audio.chunks(1152);
+    loop {
+        let pair = [(0xE0, video.next()), (0xC0, audio.next())];
+        if pair.iter().all(|(_, payload)| payload.is_none()) {
+            break;
+        }
+        for (id, payload) in pair {
+            let Some(data) = payload else { continue };
+            ps.extend_from_slice(&[0, 0, 1, 0xBA, 0x44, 0, 4, 0, 4, 1, 1, 0x89, 0xC3, 0xF8]);
+            ps.extend_from_slice(&[0, 0, 1, id]);
+            ps.extend_from_slice(&((3 + data.len()) as u16).to_be_bytes());
+            ps.extend_from_slice(&[0x80, 0, 0]);
+            ps.extend_from_slice(data);
+        }
+    }
+    ps.extend_from_slice(&[0, 0, 1, 0xB9]);
+    fs::write(path, ps).unwrap();
+}
 
 #[test]
 fn mpeg2_program_stream_mpg_with_mp2_audio_authors_clean_dvd_video() {
@@ -1578,11 +1624,19 @@ fn mpeg2_program_stream_mpg_with_mp2_audio_authors_clean_dvd_video() {
         "include_menu": true
     });
     let res = cli_json(&data, &["--disc-mastering", "author_dvd", &req.to_string()]);
-    assert_eq!(res["verified"], true, ".mpg -> author_dvd must succeed cleanly: {res}");
+    assert_eq!(
+        res["verified"], true,
+        ".mpg -> author_dvd must succeed cleanly: {res}"
+    );
 
     let vob_path = dvd_dir.join("VIDEO_TS/VTS_01_1.VOB");
-    let frames = decode_dvd_vob_video_native(&vob_path);
-    assert!(frames.len() >= 18, "decoded .mpg VOB frames: {}", frames.len());
+    let frames = decode_dvd_video(&vob_path);
+    assert_eq!(
+        frames.len(),
+        30,
+        "decoded .mpg VOB frames: {}",
+        frames.len()
+    );
     assert_eq!(
         (frames[0].width, frames[0].height),
         (720, 480),
@@ -1614,7 +1668,7 @@ fn h264_cabac_bframes_and_1080p_baseline_mp4_author_dvd_and_bdmv_with_real_psnr_
 
     // 1. Native High/Main CABAC + B-frames (320x240 @ 25fps -> PAL 720x576 DVD & 320x240 BDMV)
     let cabac_b_mp4 = s.dir.join("cabac_bframes_25fps.mp4");
-    let cabac_b_src = write_native_h264_mp4(&cabac_b_mp4, 320, 240, 25, 16, true, 2, 440.0);
+    let cabac_b_src = write_h264_mp4(&cabac_b_mp4, 320, 240, 25, 16, 100, 2, 440.0);
 
     let dvd_cabac_dir = s.dir.join("dvd_cabac_b");
     let dvd_res = cli_json(
@@ -1638,7 +1692,7 @@ fn h264_cabac_bframes_and_1080p_baseline_mp4_author_dvd_and_bdmv_with_real_psnr_
     );
     assert_eq!(dvd_res["verified"], true, "{dvd_res}");
     assert_eq!(dvd_res["audio_coding"], "lpcm");
-    let dvd_frames = decode_dvd_vob_video_native(&dvd_cabac_dir.join("VIDEO_TS/VTS_01_1.VOB"));
+    let dvd_frames = decode_dvd_video(&dvd_cabac_dir.join("VIDEO_TS/VTS_01_1.VOB"));
     assert_eq!(dvd_frames.len(), 16, "zero frame drops on CABAC+B-frame DVD");
     assert_eq!(
         (dvd_frames[0].width, dvd_frames[0].height),
@@ -1697,7 +1751,7 @@ fn h264_cabac_bframes_and_1080p_baseline_mp4_author_dvd_and_bdmv_with_real_psnr_
     assert_eq!(bd_rpc["height"], 576);
     assert_eq!(bd_rpc["video_coding"], "h264");
     assert_eq!(bd_rpc["audio_coding"], "lpcm");
-    let bd_frames = decode_bdmv_m2ts_h264_native(&bd_rpc_dir.join("BDMV/STREAM/00000.m2ts"));
+    let bd_frames = decode_bdmv_video(&bd_rpc_dir.join("BDMV/STREAM/00000.m2ts"));
     assert_eq!(bd_frames.len(), 16, "zero frame drops on CABAC+B-frame BDMV");
     assert_eq!(
         (bd_frames[0].width, bd_frames[0].height),
@@ -1722,7 +1776,7 @@ fn h264_cabac_bframes_and_1080p_baseline_mp4_author_dvd_and_bdmv_with_real_psnr_
 
     // 3. 1920x1080 Constrained Baseline MP4 -> DVD (720x480) & Blu-ray (1920x1080) with real PSNR!
     let hd_mp4 = s.dir.join("baseline_1080p.mp4");
-    let hd_src = write_native_h264_mp4(&hd_mp4, 1920, 1080, 30, 4, false, 0, 523.25);
+    let hd_src = write_h264_mp4(&hd_mp4, 1920, 1080, 30, 4, 66, 0, 523.25);
 
     let dvd_1080_dir = s.dir.join("dvd_from_1080p");
     let dvd_1080_rpc = rpc.call_disc_mastering(json!({
@@ -1733,7 +1787,7 @@ fn h264_cabac_bframes_and_1080p_baseline_mp4_author_dvd_and_bdmv_with_real_psnr_
         "menu_title": "1080p Master"
     }));
     assert_eq!(dvd_1080_rpc["verified"], true, "{dvd_1080_rpc}");
-    let dvd_1080_frames = decode_dvd_vob_video_native(&dvd_1080_dir.join("VIDEO_TS/VTS_01_1.VOB"));
+    let dvd_1080_frames = decode_dvd_video(&dvd_1080_dir.join("VIDEO_TS/VTS_01_1.VOB"));
     assert_eq!(dvd_1080_frames.len(), 4);
     assert_eq!((dvd_1080_frames[0].width, dvd_1080_frames[0].height), (720, 480));
     let (ref_1080_dvd, _, _) = rescale_yuv420p(
@@ -1769,7 +1823,7 @@ fn h264_cabac_bframes_and_1080p_baseline_mp4_author_dvd_and_bdmv_with_real_psnr_
         ],
     );
     assert_eq!(bd_1080_res["verified"], true, "{bd_1080_res}");
-    let bd_1080_frames = decode_bdmv_m2ts_h264_native(&bd_1080_dir.join("BDMV/STREAM/00000.m2ts"));
+    let bd_1080_frames = decode_bdmv_video(&bd_1080_dir.join("BDMV/STREAM/00000.m2ts"));
     assert_eq!(bd_1080_frames.len(), 4);
     assert_eq!((bd_1080_frames[0].width, bd_1080_frames[0].height), (1920, 1080));
     let psnr_1080_bd = compute_psnr_db(&hd_src[0].0, &bd_1080_frames[0].y);
@@ -1883,7 +1937,7 @@ fn hevc_main_profile_mp4_authors_dvd_and_bdmv_with_real_visual_fidelity() {
     fs::create_dir_all(&data).unwrap();
 
     // 1. Pure-Rust non-PCM HEVC Main Profile 8-bit 4:2:0 (`hvc1` with conformance crop 64x64 -> 64x48)
-    let hevc_mp4 = s.dir.join("native_hevc_main.mp4");
+    let hevc_mp4 = s.dir.join("cropped_main.mp4");
     hevc_fixture::write_hevc_hvc1_mp4(&hevc_mp4, 64, 64, 16, 25, 10);
 
     let dvd_dir = s.dir.join("dvd_from_hevc");
@@ -1902,7 +1956,7 @@ fn hevc_main_profile_mp4_authors_dvd_and_bdmv_with_real_visual_fidelity() {
         ],
     );
     assert_eq!(dvd_res["verified"], true, "HEVC Main MP4 -> DVD must succeed without PCM refusal: {dvd_res}");
-    let dvd_frames = decode_dvd_vob_video_native(&dvd_dir.join("VIDEO_TS/VTS_01_1.VOB"));
+    let dvd_frames = decode_dvd_video(&dvd_dir.join("VIDEO_TS/VTS_01_1.VOB"));
     assert_eq!(dvd_frames.len(), 10);
     assert_eq!((dvd_frames[0].width, dvd_frames[0].height), (720, 576));
     assert_ne!(dvd_frames[0].y, dvd_frames[1].y, "HEVC temporal motion must be preserved in DVD VOB");
@@ -1925,7 +1979,7 @@ fn hevc_main_profile_mp4_authors_dvd_and_bdmv_with_real_visual_fidelity() {
     assert_eq!(bd_res["verified"], true, "HEVC Main MP4 -> BDMV must succeed: {bd_res}");
     assert_eq!(bd_res["width"], 720);
     assert_eq!(bd_res["height"], 576);
-    let bd_frames = decode_bdmv_m2ts_h264_native(&bd_dir.join("BDMV/STREAM/00000.m2ts"));
+    let bd_frames = decode_bdmv_video(&bd_dir.join("BDMV/STREAM/00000.m2ts"));
     assert_eq!(bd_frames.len(), 10);
     assert_eq!((bd_frames[0].width, bd_frames[0].height), (720, 576));
     assert_ne!(bd_frames[0].y, bd_frames[1].y, "HEVC temporal motion must be preserved in BDMV");
@@ -2453,7 +2507,7 @@ fn dvd_vob_authors_non_black_high_psnr_frames_across_single_axis_and_ntsc_pal_ra
     .enumerate()
     {
         let mp4 = s.dir.join(format!("repro_h264_{w}x{h}_{fps}fps.mp4"));
-        let src = write_native_h264_mp4(&mp4, w, h, fps, 6, true, 0, 440.0);
+        let src = write_h264_mp4(&mp4, w, h, fps, 6, 100, 0, 440.0);
         let dvd_out = s.dir.join(format!("dvd_h264_{idx}_{w}x{h}"));
         let res = if use_rpc {
             rpc.call_disc_mastering(json!({
@@ -2475,7 +2529,7 @@ fn dvd_vob_authors_non_black_high_psnr_frames_across_single_axis_and_ntsc_pal_ra
         };
         assert_eq!(res["verified"], true, "failed on {w}x{h}@{fps}: {res}");
         let vob = dvd_out.join("VIDEO_TS/VTS_01_1.VOB");
-        let frames = decode_dvd_vob_video_native(&vob);
+        let frames = decode_dvd_video(&vob);
         assert_eq!(frames.len(), 6, "{w}x{h}@{fps} frame count");
         assert_eq!((frames[0].width, frames[0].height), (720, 480));
         // Assert real non-black luma AND non-zero chroma matching rescaled source!
@@ -2500,7 +2554,7 @@ fn dvd_vob_authors_non_black_high_psnr_frames_across_single_axis_and_ntsc_pal_ra
         let psnr_u = compute_psnr_db(&ref_u, &frames[0].cb);
         let psnr_v = compute_psnr_db(&ref_v, &frames[0].cr);
         assert!(
-            psnr_y >= 28.0 && psnr_u >= 28.0 && psnr_v >= 28.0,
+            psnr_y >= 30.0 && psnr_u >= 30.0 && psnr_v >= 30.0,
             "{w}x{h}@{fps} VOB PSNR too low: Y={psnr_y:.2}, U={psnr_u:.2}, V={psnr_v:.2}"
         );
         {
@@ -2855,7 +2909,7 @@ fn strict_numeric_validation_operation_defaults_and_mcp_schema_across_all_surfac
     assert_eq!(ok_nomenu["chapters"].as_array().unwrap().len(), 11);
 
     let pal_mp4 = s.dir.join("pal_25fps.mp4");
-    let _ = write_native_h264_mp4(&pal_mp4, 320, 240, 25, 45, false, 0, 440.0);
+    let _ = write_h264_mp4(&pal_mp4, 320, 240, 25, 45, 66, 0, 440.0);
     let chapters_13: Vec<Value> = (0..13)
         .map(|i| json!({"start_ms": i * 100, "title": format!("PAL Ch {}", i + 1)}))
         .collect();
@@ -2872,7 +2926,7 @@ fn strict_numeric_validation_operation_defaults_and_mcp_schema_across_all_surfac
 
     // 6. Blu-ray MP4 out-of-range dimensions (> 1920 or > 1080) rejected honestly instead of `.clamp(16, 1920)`!
     let oversize_mp4 = s.dir.join("oversize_1936x1080.mp4");
-    let _ = write_native_h264_mp4(&oversize_mp4, 1936, 1080, 24, 2, false, 0, 440.0);
+    let _ = write_h264_mp4(&oversize_mp4, 1936, 1080, 24, 2, 66, 0, 440.0);
     let oversize_bd_dir = s.dir.join("oversize_bdmv");
     let err_bd = rpc.call_disc_mastering_err(json!({
         "action": "author_bdmv",
@@ -3447,8 +3501,7 @@ fn strict_mp3_stream_validation_rejects_spoofed_garbage_mp3_in_cdda_and_dvd() {
 }
 
 // ---------------------------------------------------------------------------
-// Regression: Third-party encoder tags (`Lavc60.31`, `LAME3.100`, `Lavf...`)
-// in Xing/Info frames and ancillary padding are stripped on MP3 CD passthrough
+// MP3 CD passthrough scrubs encoder metadata from headers and ancillary padding.
 // ---------------------------------------------------------------------------
 
 #[test]
@@ -3464,19 +3517,15 @@ fn mp3_cd_passthrough_strips_xing_info_and_ancillary_encoder_tags() {
     let stereo = disc_library::disc_mastering::cdda::resample_to_stereo(&pcm, 44_100);
     let (audio_frames, _, audio_fc) = encode_stereo_44k1_to_mp3(&stereo, 192).unwrap();
 
-    // 1. Deterministic pure-Rust MP3 fixture containing:
-    //    - Leading ID3v2.3 `TSSE` frame with `Lavf60.16.100`
-    //    - MPEG-1 Layer III 192 kbps 44.1 kHz stereo `Xing` Frame 0 (626 bytes) with `Lavc60.31`
-    //      at the exact 36-byte LAME/Lavc Info Tag offset (4 + 32 + 8 + 4 + 4 + 100 + 4 = 156)
-    //    - Trailing silence audio frame carrying `LAME3.100UUUUUUUUUUUU` in unused ancillary bytes!
-    let lavc_tag = concat!("Lavc", "60.31");
-    let lavf_tag = concat!("Lavf", "60.16.100");
-    let lame_tag = concat!("LAME", "3.100");
+    // Legacy input signatures in the seek frame, container and ancillary data.
+    let info_tag = concat!("Lavc", "60.31");
+    let container_tag = concat!("Lavf", "60.16.100");
+    let padding_tag = concat!("LAME", "3.100");
 
     let mut tagged_mp3 = Vec::new();
     // ID3v2.3 TSSE frame
     let mut tsse_payload = vec![0x00];
-    tsse_payload.extend_from_slice(lavf_tag.as_bytes());
+    tsse_payload.extend_from_slice(container_tag.as_bytes());
     let mut id3_body = Vec::new();
     id3_body.extend_from_slice(b"TSSE");
     id3_body.extend_from_slice(&(tsse_payload.len() as u32).to_be_bytes());
@@ -3508,27 +3557,26 @@ fn mp3_cd_passthrough_strips_xing_info_and_ancillary_encoder_tags() {
     }
     xing_frame[xoff + 116..xoff + 120].copy_from_slice(&78u32.to_be_bytes());
     let tag_off = xoff + 120; // offset 156
-    xing_frame[tag_off..tag_off + lavc_tag.len()].copy_from_slice(lavc_tag.as_bytes());
+    xing_frame[tag_off..tag_off + info_tag.len()].copy_from_slice(info_tag.as_bytes());
     tagged_mp3.extend_from_slice(&xing_frame);
 
     // Real encoded audio frames
     tagged_mp3.extend_from_slice(&audio_frames);
 
-    // Final valid 192 kbps frame with 0 part2_3_length (all main_data is unused ancillary padding)
-    // carrying `LAME3.100UUUUUUUUUUUU`!
+    // A final frame with zero part2_3_length leaves all main data for ancillary padding.
     let mut anc_frame = vec![0u8; xing_frame_len];
     anc_frame[0..4].copy_from_slice(&[0xFF, 0xFB, 0xB0, 0x00]);
-    anc_frame[36..36 + lame_tag.len()].copy_from_slice(lame_tag.as_bytes());
-    anc_frame[36 + lame_tag.len()..36 + lame_tag.len() + 32].fill(b'U');
+    anc_frame[36..36 + padding_tag.len()].copy_from_slice(padding_tag.as_bytes());
+    anc_frame[36 + padding_tag.len()..36 + padding_tag.len() + 32].fill(b'U');
     tagged_mp3.extend_from_slice(&anc_frame);
 
-    // Sanity check: our synthetic tagged MP3 has valid MP3 frames AND contains all 3 third-party tags!
     assert!(verify_mp3_bytes(&tagged_mp3).is_ok());
-    assert!(tagged_mp3.windows(lavc_tag.len()).any(|w| w == lavc_tag.as_bytes()));
-    assert!(tagged_mp3.windows(lavf_tag.len()).any(|w| w == lavf_tag.as_bytes()));
-    assert!(tagged_mp3.windows(lame_tag.len()).any(|w| w == lame_tag.as_bytes()));
+    let tags = [info_tag, container_tag, padding_tag];
+    for tag in tags {
+        assert!(tagged_mp3.windows(tag.len()).any(|w| w == tag.as_bytes()));
+    }
 
-    let synth_tagged_path = s.dir.join("synthetic_lavc_xing.mp3");
+    let synth_tagged_path = s.dir.join("tagged.mp3");
     fs::write(&synth_tagged_path, &tagged_mp3).unwrap();
 
     let mut tracks = vec![json!({
@@ -3542,7 +3590,7 @@ fn mp3_cd_passthrough_strips_xing_info_and_ancillary_encoder_tags() {
         let mut vbr = variable_rate_mp3(&wav);
         let len = (vbr.len() + xing_frame.len()) as u32;
         xing_frame[xoff + 12..xoff + 16].copy_from_slice(&len.to_be_bytes());
-        let mut tagged = xing_frame;
+        let mut tagged = xing_frame.clone();
         tagged.append(&mut vbr);
         fs::write(&ff_mp3, tagged).unwrap();
         let raw_ff = fs::read(&ff_mp3).unwrap();
@@ -3569,33 +3617,27 @@ fn mp3_cd_passthrough_strips_xing_info_and_ancillary_encoder_tags() {
     }));
     assert_eq!(res["verified"], true, "{res}");
 
-    let iso_bytes = fs::read(&out_iso).unwrap();
-    for forbidden in [b"Lavc".as_slice(), b"lavc", b"Lavf", b"lavf", b"LAME", b"lame"] {
-        assert!(
-            !iso_bytes.windows(forbidden.len()).any(|w| w == forbidden),
-            "Authored MP3 CD ISO still contains third-party encoder tag {:?}",
-            String::from_utf8_lossy(forbidden)
-        );
-    }
+    let check_metadata = |bytes: &[u8]| {
+        for tag in tags {
+            let signature = &tag.as_bytes()[..4];
+            assert!(!bytes.windows(4).any(|w| w.eq_ignore_ascii_case(signature)),
+                "Encoder metadata remains in the published output");
+        }
+    };
+    check_metadata(&fs::read(&out_iso).unwrap());
+    assert_eq!(res["tracks"].as_array().unwrap().len(), 2);
 
     for tr in res["tracks"].as_array().unwrap() {
         assert_eq!(tr["source_kind"], "verified_mp3");
         let disc_rel = tr["disc_path"].as_str().unwrap();
         let mp3_out = fs::read(out_dir.join(disc_rel)).unwrap();
-        for forbidden in [b"Lavc".as_slice(), b"lavc", b"Lavf", b"lavf", b"LAME", b"lame"] {
-            assert!(
-                !mp3_out.windows(forbidden.len()).any(|w| w == forbidden),
-                "Authored MP3 track {disc_rel} still contains {:?}",
-                String::from_utf8_lossy(forbidden)
-            );
-        }
+        check_metadata(&mp3_out);
         let (fc, sr, _, _, clean) = verify_mp3_bytes(&mp3_out).expect("valid MP3 frames after scrub");
         assert!(fc >= audio_fc && sr == 44_100);
-        // Confirm Xing header magic & seek TOC remain intact on Track 1 while tag bytes are zeroed!
-        if disc_rel.starts_with("01_") {
-            assert_eq!(&clean[36..40], b"Xing");
-            assert_eq!(&clean[156..165], &[0u8; 9]);
-        }
+        // Both the constant and variable bitrate tracks retain the seek table.
+        assert_eq!(&clean[36..40], b"Xing");
+        assert_eq!(&clean[xoff + 16..xoff + 116], &xing_frame[xoff + 16..xoff + 116]);
+        assert_eq!(&clean[156..165], &[0u8; 9]);
         let dec = decode_mp3_bytes(&mp3_out, Path::new(disc_rel)).expect("decode scrubbed MP3");
         let dec_l: Vec<f32> = dec.samples.iter().step_by(2).copied().collect();
         let dom_hz = dominant_freq_hz(&dec_l, 44_100, 380, 500);
@@ -3718,12 +3760,29 @@ fn cue_references_and_mastering_inputs_reject_escape_on_cli_and_rpc() {
     }));
     assert!(source_err.contains("traversal"), "{source_err}");
 
-    let iso_source_err = rpc.call_disc_mastering_err(json!({
-        "action": "master_iso",
-        "source": s.dir.join("../../../etc/passwd"),
-        "output": s.dir.join("escape_iso.iso")
-    }));
-    assert!(iso_source_err.contains("traversal"), "{iso_source_err}");
+    // Every source form must reject parent components before looking up
+    // either an existing file or a missing one, even with a safe disc name.
+    let output = s.dir.join("escape_iso.iso");
+    for path in [data.join("../tone.wav"), data.join("../missing.wav")] {
+        for mut request in [
+            json!({"source": path}),
+            json!({"sources": [path]}),
+            json!({"sources": [{"source": path, "disc_path": "tone.wav"}]}),
+        ] {
+            request["output"] = json!(output);
+            let cli = bin_cmd(&data)
+                .args(["--disc-mastering", "master_iso", &request.to_string()])
+                .output()
+                .unwrap();
+            let error = String::from_utf8_lossy(&cli.stderr);
+            assert!(!cli.status.success() && error.contains("traversal"), "{error}");
+            assert!(!output.exists());
+            request["action"] = json!("master_iso");
+            let error = rpc.call_disc_mastering_err(request);
+            assert!(error.contains("traversal"), "{error}");
+            assert!(!output.exists());
+        }
+    }
 
     // 6. burn_disc rejects a traversal image path before touching hardware.
     let burn_image_err = rpc.call_disc_mastering_err(json!({
@@ -3751,7 +3810,7 @@ fn remediation_blockers_hdmv_conformance_cue_containment_streaming_and_r16_polic
     // 1. P2-2: Non-HDMV 640x360 widescreen MP4 conforms cleanly to legal 1280x720 HDMV Blu-ray,
     //    and tampered CLPI video_format is rejected honestly by verify_bdmv_dir.
     let widescreen_mp4 = s.dir.join("clip_640x360.mp4");
-    let _ = write_native_h264_mp4(&widescreen_mp4, 640, 360, 24, 4, false, 0, 440.0);
+    let _ = write_h264_mp4(&widescreen_mp4, 640, 360, 24, 4, 66, 0, 440.0);
     let bd_720_dir = s.dir.join("bdmv_640x360_conformed");
     let bd_res = cli_json(
         &data,
@@ -3769,7 +3828,7 @@ fn remediation_blockers_hdmv_conformance_cue_containment_streaming_and_r16_polic
     assert_eq!(bd_res["verified"], true, "{bd_res}");
     assert_eq!(bd_res["width"], 1280, "640x360 must conform to legal 1280x720 HDMV");
     assert_eq!(bd_res["height"], 720, "640x360 must conform to legal 1280x720 HDMV");
-    let bd_frames = decode_bdmv_m2ts_h264_native(&bd_720_dir.join("BDMV/STREAM/00000.m2ts"));
+    let bd_frames = decode_bdmv_video(&bd_720_dir.join("BDMV/STREAM/00000.m2ts"));
     assert_eq!(bd_frames.len(), 4);
     assert_eq!((bd_frames[0].width, bd_frames[0].height), (1280, 720));
 
@@ -4002,7 +4061,7 @@ fn pure_udf250_multisession_finalization_dvd_menu_vm_and_mmc6_burn_protocol_e2e(
     // 2. DVD-Video menu PGC pre-commands == 0, post-commands == 1 (JumpTT 1), infinite still,
     //    and Nav Pack JumpVTS_PTT operand byte order [0x30, 0x05, 0x00, ch, 0x01, 0x01, 0x00, 0x00].
     let src_mp4 = s.dir.join("dvd_menu_clip.mp4");
-    write_native_h264_mp4(&src_mp4, 640, 360, 30, 12, false, 0, 440.0);
+    write_h264_mp4(&src_mp4, 640, 360, 30, 12, 66, 0, 440.0);
     let dvd_with_menu = s.dir.join("dvd_with_menu");
     let dvd_no_menu = s.dir.join("dvd_no_menu");
 
@@ -4131,4 +4190,40 @@ fn pure_udf250_multisession_finalization_dvd_menu_vm_and_mmc6_burn_protocol_e2e(
             ..
         }
     ));
+}
+
+#[test]
+fn speech_archive_round_trips_on_cli_and_served_rpc_after_a_missing_source() {
+    let s = Scratch::new("speech-archive");
+    let data = s.dir.join("data");
+    fs::create_dir(&data).unwrap();
+    let source = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/spoken_language/english_speech.mp3");
+    let iso = s.dir.join("speech.iso");
+    let request = json!({"source": source, "output": iso, "filesystem": "iso9660_udf"});
+    let receipt = cli_json(
+        &data,
+        &["--disc-mastering", "master_iso", &request.to_string()],
+    );
+    assert_eq!(receipt["verified"], true);
+    assert_eq!(receipt["file_count"], 1);
+    verify_iso_contents(&iso, &[("english_speech.mp3", &source)], false);
+
+    let rpc = RpcServer::start(&data);
+    let output = s.dir.join("served.iso");
+    let error = rpc.call_disc_mastering_err(json!({
+        "action": "master_iso", "source": s.dir.join("missing.mp3"), "output": output
+    }));
+    assert!(error.contains("missing.mp3"), "{error}");
+    assert!(!output.exists());
+    let radio = rpc.call_tool_raw("radio_recorder", json!({"action":"status"}));
+    let status: Value =
+        serde_json::from_str(radio["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(status["action"], "status");
+    let served = rpc.call_disc_mastering(json!({
+        "action": "master_iso", "source": source, "output": output, "filesystem": "iso9660_udf"
+    }));
+    assert_eq!(served["verified"], true);
+    assert_eq!(served["total_bytes"], receipt["total_bytes"]);
+    verify_iso_contents(&output, &[("english_speech.mp3", &source)], false);
 }

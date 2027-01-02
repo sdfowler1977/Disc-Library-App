@@ -14,10 +14,12 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 #[derive(Default)]
 struct ClockedInput {
     pending: VecDeque<f32>,
+    room: Option<disc_library::audio_dereverberation::Processor>,
 }
 
 impl ClockedInput {
-    fn block(&mut self, incoming: Vec<f32>, len: usize) -> R<Block> {
+    fn block(&mut self, incoming: Vec<f32>, len: usize, channel: &Channel,
+        control: &crate::dereverberation::Control) -> R<Block> {
         if incoming.len() % 2 != 0 || !incoming.iter().all(|s| s.is_finite()) {
             return Err("Application audio must be finite interleaved stereo".into());
         }
@@ -34,6 +36,20 @@ impl ClockedInput {
         out.try_reserve_exact(len).map_err(|e| e.to_string())?;
         out.extend(self.pending.drain(..len.min(self.pending.len())));
         out.resize(len, 0.0);
+        // Process aligned callbacks before routing. The microphone also
+        // travels through this desk whenever application capture is enabled.
+        let track = format!("track:{}", channel.id);
+        let source = if channel.id == 2 { "mic".to_owned() } else { format!("app_audio:{}",channel.label) };
+        let settings = crate::dereverberation::source_settings(control, &[&source, &track]);
+        if settings.is_some() {
+            let mut samples: Vec<_> = out.iter().copied().map(f64::from).collect();
+            crate::dereverberation::filter_source(&mut self.room, settings, 48_000, 2, &mut samples)?;
+            for (sample, value) in out.iter_mut().zip(samples) {
+                *sample = value as f32;
+            }
+        } else {
+            self.room = None;
+        }
         Block::new(2, out).map_err(|e| e.to_string())
     }
 }
@@ -43,6 +59,7 @@ pub(crate) struct ApplicationSources {
     alignment: Vec<ClockedInput>,
     last_ms: Option<u64>,
     pub desk: ApplicationDesk,
+    pub dereverberation: crate::dereverberation::Control,
 }
 
 impl ApplicationSources {
@@ -71,6 +88,7 @@ impl ApplicationSources {
                 .collect(),
             last_ms: None,
             desk,
+            dereverberation: Default::default(),
         })
     }
 
@@ -80,8 +98,9 @@ impl ApplicationSources {
         mic: Option<AudioChunk>,
         faders: &BTreeMap<u64, (bool, f64)>,
         solo: &BTreeSet<u64>,
+        filter: impl FnMut(u64, &str, &mut Block) -> R<()>,
     ) -> R<Option<ApplicationFrame>> {
-        self.read_with_balance(pts_ms, mic, faders, solo, &BTreeMap::new())
+        self.read_with_balance(pts_ms, mic, faders, solo, &BTreeMap::new(), filter)
     }
 
     pub fn read_with_balance(
@@ -91,6 +110,7 @@ impl ApplicationSources {
         faders: &BTreeMap<u64, (bool, f64)>,
         solo: &BTreeSet<u64>,
         balance: &BTreeMap<u64, SourceBalanceSyncConfig>,
+        mut filter: impl FnMut(u64, &str, &mut Block) -> R<()>,
     ) -> R<Option<ApplicationFrame>> {
         let previous = self.last_ms.replace(pts_ms);
         let elapsed = pts_ms.saturating_sub(previous.unwrap_or(pts_ms));
@@ -117,7 +137,7 @@ impl ApplicationSources {
                     .map(|x| f32::from(x) / 32768.0)
                     .collect()
             });
-            blocks.push(self.alignment[0].block(samples, len)?);
+            blocks.push(self.alignment[0].block(samples, len, &self.desk.channels[0], &self.dereverberation)?);
         }
         for (i, stream) in self.streams.iter_mut().enumerate() {
             let index = i + usize::from(self.desk.mic);
@@ -126,11 +146,15 @@ impl ApplicationSources {
                 .map_err(|e| format!("{}: {e}", self.desk.channels[index].label))?;
             // Drop pre-roll while the recorder and network sinks were opening.
             if previous.is_some() {
-                blocks.push(self.alignment[index].block(samples, len)?);
+                blocks.push(self.alignment[index].block(samples, len,
+                    &self.desk.channels[index], &self.dereverberation)?);
             }
         }
         if len == 0 {
             return Ok(None);
+        }
+        for (channel, block) in self.desk.channels.iter().zip(&mut blocks) {
+            filter(channel.id, &channel.label, block)?;
         }
         self.desk
             .mix_with_balance(&blocks, faders, solo, balance)
@@ -373,4 +397,43 @@ pub(crate) fn pcm(block: &Block) -> Vec<i16> {
         .iter()
         .map(|s| (s * 32768.0).round() as i16)
         .collect()
+}
+
+#[cfg(test)]
+mod room_tests {
+    use super::*;
+
+    #[test]
+    fn audio_dereverberation_precedes_application_and_microphone_routing() {
+        let inputs = disc_library::studio_audio_mixer::application_inputs(
+            r#"[{"label":"Dialogue","window":"Dialogue:Audio:Player"}]"#,
+        ).unwrap();
+        let mut desk = ApplicationDesk::new(&inputs, true, 1, Some(3)).unwrap();
+        let (_, control) = crate::dereverberation::split_filters(
+            r#"{"app_audio:Dialogue":{"dereverberation":{"workers":2,"strength":1}}}"#,
+        ).unwrap();
+        let mut mic = ClockedInput::default();
+        let mut app = ClockedInput::default();
+        let dry: Vec<_> = (0..9600).flat_map(|i| {
+            let t = i as f32 / 48_000.0;
+            let x = 0.2 * (t * 500.0 * std::f32::consts::TAU).sin()
+                * 10.0_f32.powf(-5.0 * (t - 0.06).max(0.0));
+            [x, x]
+        }).collect();
+        let input = |source: &mut ClockedInput, channel: &Channel| {
+            source.block(dry.clone(), dry.len(), channel, &control).unwrap()
+        };
+        let a = input(&mut mic, &desk.channels[0]);
+        let b = input(&mut app, &desk.channels[1]);
+        assert_eq!(a.samples(), dry);
+        assert_eq!(b.samples()[..2048], dry[..2048]);
+        let energy = |s: &[f32]| s[14400..].iter().map(|x|x*x).sum::<f32>();
+        assert!(energy(b.samples()) < 0.3 * energy(&dry));
+        let routed = desk.mix(&[a, b], &BTreeMap::new(), &BTreeSet::new()).unwrap();
+        assert!(energy(routed.channels[1].1.samples()) < 0.3 * energy(routed.channels[0].1.samples()));
+        let settings = control.lock().unwrap().remove("app_audio:Dialogue").unwrap();
+        control.lock().unwrap().insert("mic".into(), settings);
+        assert_eq!(input(&mut app, &desk.channels[1]).samples(), dry);
+        assert!(energy(input(&mut mic, &desk.channels[0]).samples()) < 0.3 * energy(&dry));
+    }
 }

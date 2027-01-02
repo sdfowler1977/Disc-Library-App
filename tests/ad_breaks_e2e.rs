@@ -603,6 +603,9 @@ fn mp4_cuts_preserve_trim_and_timeshift_tx3g_and_vobsub_subtitles() {
     for sub in &cut_tracks[2..] {
         assert_eq!(sub.sizes.len(), 1);
         assert_eq!(mp4::read_sample(&mut f2, sub, 0).unwrap(), vec![0x00, 0x00]);
+        if sub.codec == "tx3g" {
+            assert_eq!(sub.sample_durations, [2000], "Clear the entire retained timeline");
+        }
     }
 }
 

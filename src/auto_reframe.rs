@@ -1837,6 +1837,7 @@ fn reframe(options: &Options) -> R<Value> {
         audio_out: None,
         neural: None,
         reframe: Some(hook),
+        picture_hook: None,
         progress: &mut progress,
     };
     crate::media_pipeline::transcode(&mut request)?;

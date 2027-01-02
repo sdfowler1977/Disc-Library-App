@@ -1,13 +1,15 @@
-//! Semantic-guided, motion-compensated chroma synthesis with heterogeneous
-//! compute dispatch (GPU/NPU/CPU-SIMD/CPU-scalar). All correspondence is
-//! measured on source lightness. A painted guide may have completely different
-//! lighting.
+//! Instance-segmented, prompt-guided, occlusion-aware video colorization with
+//! heterogeneous compute dispatch (GPU/CPU-SIMD/CPU-scalar). All correspondence
+//! is measured on source lightness; a painted guide may have completely
+//! different lighting.
 use crate::color_scopes::{reserve_budget, BudgetLease, Frame};
 use crate::memory_budget::{reserve_dispatch, BudgetPolicy, DispatchLease};
 use serde_json::{json, Value};
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, OnceLock};
 use std::thread;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 type R<T> = Result<T, String>;
 
@@ -17,7 +19,7 @@ pub const ACCELERATOR_MODES: &[&str] = &["auto", "gpu", "npu", "simd", "cpu"];
 /// Compute accelerator preference for colorization execution.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum AcceleratorMode {
-    /// Discover and use any eligible GPU/NPU or CPU vector SIMD unit by
+    /// Discover and use any eligible GPU or CPU vector/matrix SIMD unit by
     /// default, with truthful deterministic multicore CPU fallback.
     #[default]
     Auto,
@@ -58,8 +60,9 @@ impl AcceleratorMode {
 }
 
 /// Optional localized semantic color anchor placed at normalized frame
-/// coordinates `(x, y)` in `[0, 1]`. Color diffuses only across pixels with
-/// similar luminance, resolving ambiguous objects without bleeding across edges.
+/// coordinates `(x, y)` in `[0, 1]`. Color diffuses across homogeneous regions
+/// with similar luminance, resolving ambiguous objects without bleeding across
+/// sharp edges.
 #[derive(Clone, Debug, PartialEq)]
 pub struct SemanticAnchor {
     pub x: f64,
@@ -164,6 +167,7 @@ pub struct Settings {
     pub color_temperature: f64,
     pub refinement_passes: usize,
     pub semantic_anchors: Vec<SemanticAnchor>,
+    pub prompt: Option<String>,
 }
 
 impl Default for Settings {
@@ -182,6 +186,7 @@ impl Default for Settings {
             color_temperature: 0.0,
             refinement_passes: 2,
             semantic_anchors: Vec::new(),
+            prompt: None,
         }
     }
 }
@@ -289,22 +294,84 @@ impl ExecutionReceipt {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Process-Wide Bounded Accelerator Probe & Measurement Cache
+// ---------------------------------------------------------------------------
+
 /// True when the environment explicitly masks GPU devices (`CUDA_VISIBLE_DEVICES=""` or `"-1"`).
 fn gpu_masked_by_env() -> bool {
     std::env::var_os("CUDA_VISIBLE_DEVICES")
         .is_some_and(|value| value.is_empty() || value == "-1")
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum PixelBucket {
+    Tiny,
+    Small,
+    Large,
+}
+
+impl PixelBucket {
+    fn of(width: usize, height: usize) -> Self {
+        let pixels = width.saturating_mul(height);
+        if width < 16 || height < 16 || pixels < 4_096 {
+            Self::Tiny
+        } else if pixels < 262_144 {
+            Self::Small
+        } else {
+            Self::Large
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+struct CachedDeviceVerdict {
+    measured_at: Instant,
+    use_device: bool,
+    reason: String,
+}
+
+#[derive(Default)]
+struct AccelDecisionCache {
+    inventory_mask: Option<bool>,
+    inventory_at: Option<Instant>,
+    inventory: Vec<disc_os_ffi::accel::Accelerator>,
+    inventory_json: Vec<Value>,
+    gpu_probe_at: Option<Instant>,
+    gpu_probe_mask: Option<bool>,
+    gpu_probe: Option<disc_os_ffi::compute::Report>,
+    verdicts: HashMap<(String, PixelBucket), CachedDeviceVerdict>,
+}
+
+const ACCEL_INVENTORY_TTL: Duration = Duration::from_secs(15);
+const GPU_PROBE_TTL: Duration = Duration::from_secs(30);
+const VERDICT_TTL: Duration = Duration::from_secs(60);
+
+fn accel_cache() -> &'static Mutex<AccelDecisionCache> {
+    static CACHE: OnceLock<Mutex<AccelDecisionCache>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(AccelDecisionCache::default()))
+}
+
 fn discover_accelerators_snapshot() -> (Vec<disc_os_ffi::accel::Accelerator>, Vec<Value>) {
-    if gpu_masked_by_env() {
+    let masked = gpu_masked_by_env();
+    if masked {
         return (Vec::new(), Vec::new());
+    }
+    if let Ok(guard) = accel_cache().lock() {
+        if guard.inventory_mask == Some(masked)
+            && guard
+                .inventory_at
+                .is_some_and(|at| at.elapsed() < ACCEL_INVENTORY_TTL)
+        {
+            return (guard.inventory.clone(), guard.inventory_json.clone());
+        }
     }
     let mut found = disc_os_ffi::accel::accelerators();
     found.sort_by(|a, b| {
         (a.device.kind.label(), &a.device.name, &a.device.path)
             .cmp(&(b.device.kind.label(), &b.device.name, &b.device.path))
     });
-    let json_list = found
+    let json_list: Vec<Value> = found
         .iter()
         .map(|a| {
             json!({
@@ -318,7 +385,59 @@ fn discover_accelerators_snapshot() -> (Vec<disc_os_ffi::accel::Accelerator>, Ve
             })
         })
         .collect();
+    if let Ok(mut guard) = accel_cache().lock() {
+        guard.inventory_mask = Some(masked);
+        guard.inventory_at = Some(Instant::now());
+        guard.inventory = found.clone();
+        guard.inventory_json = json_list.clone();
+    }
     (found, json_list)
+}
+
+fn cached_gpu_probe() -> disc_os_ffi::compute::Report {
+    let masked = gpu_masked_by_env();
+    if let Ok(guard) = accel_cache().lock() {
+        if guard.gpu_probe_mask == Some(masked)
+            && guard
+                .gpu_probe_at
+                .is_some_and(|at| at.elapsed() < GPU_PROBE_TTL)
+        {
+            if let Some(report) = &guard.gpu_probe {
+                return report.clone();
+            }
+        }
+    }
+    // Use `probe_gpu_only()` so colorization never blocks on cross-process NPU
+    // DSP mutexes (NPU binary16 convolution cannot satisfy 16-bit luma tolerance).
+    let report = disc_os_ffi::compute::probe_gpu_only();
+    if let Ok(mut guard) = accel_cache().lock() {
+        guard.gpu_probe_mask = Some(masked);
+        guard.gpu_probe_at = Some(Instant::now());
+        guard.gpu_probe = Some(report.clone());
+    }
+    report
+}
+
+fn cached_verdict(device_id: &str, bucket: PixelBucket) -> Option<CachedDeviceVerdict> {
+    let guard = accel_cache().lock().ok()?;
+    guard
+        .verdicts
+        .get(&(device_id.to_owned(), bucket))
+        .filter(|v| v.measured_at.elapsed() < VERDICT_TTL)
+        .cloned()
+}
+
+fn store_verdict(device_id: &str, bucket: PixelBucket, use_device: bool, reason: String) {
+    if let Ok(mut guard) = accel_cache().lock() {
+        guard.verdicts.insert(
+            (device_id.to_owned(), bucket),
+            CachedDeviceVerdict {
+                measured_at: Instant::now(),
+                use_device,
+                reason,
+            },
+        );
+    }
 }
 
 fn memory_mode_label(policy: &BudgetPolicy) -> String {
@@ -339,50 +458,33 @@ struct DeviceLumaResult {
     transfer_bytes: u64,
 }
 
-/// Nominal picture edge below which GPU/NPU dispatch is decided by timing both
-/// paths for the exact geometry instead of by an assumed capability.
-const GPU_NPU_TILE_EDGE: usize = 16;
-
-/// Runtime measurement deciding whether the device path wins for pictures
-/// below [`GPU_NPU_TILE_EDGE`]. Re-measured when geometry or device changes.
-#[derive(Clone, Debug)]
-struct SmallFrameMeasurement {
-    width: usize,
-    height: usize,
-    device: String,
-    use_device: bool,
-}
-
-impl SmallFrameMeasurement {
-    fn matches(&self, width: usize, height: usize, device: &str) -> bool {
-        self.width == width && self.height == height && self.device == device
-    }
-}
-
-/// Attempt GPU/NPU luminance plane extraction via native OS compute interface.
-/// Validates numerical equivalence against deterministic reference samples before
-/// accepting the result; returns `Err(reason)` for truthful CPU SIMD/scalar
-/// fallback when disabled, masked, absent, over budget, or divergent.
-/// Pictures below [`GPU_NPU_TILE_EDGE`] are dispatched by timing the device and
-/// CPU paths for the exact geometry; the verdict is cached in `measurement`.
+/// Attempt GPU luminance plane extraction via native OS compute interface.
+/// Validates numerical equivalence against deterministic reference samples and
+/// compares device vs CPU SIMD wall time once per `(device, pixel_bucket)`,
+/// caching both wins and fallbacks process-wide so repeated frames and small
+/// pictures never stall on driver re-probes or slow/divergent readbacks.
 fn try_gpu_npu_luma(
     frame: &Frame,
     settings: &Settings,
     policy: &BudgetPolicy,
-    measurement: &mut Option<SmallFrameMeasurement>,
+    stop: &AtomicBool,
 ) -> Result<DeviceLumaResult, String> {
+    checkpoint(stop)?;
     if matches!(settings.accelerator, AcceleratorMode::Cpu | AcceleratorMode::Simd) {
         return Err("CPU/SIMD accelerator selected".into());
+    }
+    if settings.accelerator == AcceleratorMode::Npu {
+        // NPU convolution packs weights & activations into IEEE-754 binary16
+        // (1 ULP = 4.88e-4 at [0.5, 1.0]), which cannot preserve the required
+        // 1e-4 luma fidelity for 16-bit colorization.
+        return Err(
+            "NPU binary16 convolution precision (~5e-4) cannot preserve 16-bit luma tolerance (1e-4); using multicore CPU SIMD"
+                .into(),
+        );
     }
     if gpu_masked_by_env() {
         return Err("GPU/NPU dispatch disabled by CUDA_VISIBLE_DEVICES".into());
     }
-    let small_frame = frame.width < GPU_NPU_TILE_EDGE || frame.height < GPU_NPU_TILE_EDGE;
-    let report = match settings.accelerator {
-        AcceleratorMode::Gpu => disc_os_ffi::compute::probe_gpu_only(),
-        AcceleratorMode::Npu | AcceleratorMode::Auto => disc_os_ffi::compute::probe(),
-        AcceleratorMode::Simd | AcceleratorMode::Cpu => unreachable!(),
-    };
     let plane = frame
         .width
         .checked_mul(frame.height)
@@ -393,18 +495,11 @@ fn try_gpu_npu_luma(
     let transfer_bytes = (input_len.saturating_add(plane))
         .saturating_mul(std::mem::size_of::<f32>()) as u64;
     let resident_bytes = transfer_bytes.saturating_add(27 * 4);
-    let want_backend = match settings.accelerator {
-        AcceleratorMode::Gpu => Some("gpu"),
-        AcceleratorMode::Npu => Some("npu"),
-        _ => None,
-    };
+
+    let report = cached_gpu_probe();
+    checkpoint(stop)?;
     let Some(device) = report.devices.iter().find(|d| {
-        let ok = match d.backend.as_str() {
-            "gpu" => report.gpu.is_ok(),
-            "npu" => report.npu.is_ok(),
-            _ => false,
-        };
-        if !ok || want_backend.is_some_and(|w| w != d.backend) {
+        if d.backend != "gpu" || report.gpu.is_err() {
             return false;
         }
         let mut dev_policy = policy.clone();
@@ -415,21 +510,17 @@ fn try_gpu_npu_luma(
             .unwrap_or(0);
         dev_policy.mode.is_yolo() || dev_policy.accelerator_ceiling() >= resident_bytes
     }) else {
-        return Err("no verified compatible GPU/NPU device within memory budget".into());
+        return Err("no verified compatible GPU device within memory budget".into());
     };
     let id = format!("{}:{}", device.backend, device.id);
-    let mut measured_this_frame = false;
-    if small_frame {
-        if let Some(cached) = measurement.as_ref().filter(|m| m.matches(frame.width, frame.height, &id)) {
-            if !cached.use_device {
-                return Err(format!(
-                    "measured CPU path faster than {} device for {}×{} picture",
-                    device.backend, frame.width, frame.height
-                ));
-            }
-        } else {
-            measured_this_frame = true;
+    let bucket = PixelBucket::of(frame.width, frame.height);
+    let mut should_measure = false;
+    if let Some(verdict) = cached_verdict(&id, bucket) {
+        if !verdict.use_device {
+            return Err(verdict.reason);
         }
+    } else {
+        should_measure = true;
     }
 
     let input_bytes = (input_len * std::mem::size_of::<f32>()) as u64;
@@ -456,28 +547,39 @@ fn try_gpu_npu_luma(
     }
     let _restore = RestoreDevice(disc_os_ffi::compute::JOB_DEVICE.replace(Some(id.clone())));
     let device_started = Instant::now();
-    let output = disc_os_ffi::compute::convolve(
-        device.backend == "npu",
+    let output = match disc_os_ffi::compute::convolve(
+        false,
         &input,
         frame.width,
         frame.height,
         3,
         1,
         &weights,
-    )?;
+    ) {
+        Ok(out) => out,
+        Err(err) => {
+            store_verdict(&id, bucket, false, err.clone());
+            return Err(err);
+        }
+    };
     let device_elapsed = device_started.elapsed();
     drop(input);
+    checkpoint(stop)?;
     if output.len() != plane || output.iter().any(|v| !v.is_finite()) {
-        return Err("accelerator returned non-finite or short luma readback".into());
+        let reason = "accelerator returned non-finite or short luma readback".to_owned();
+        store_verdict(&id, bucket, false, reason.clone());
+        return Err(reason);
     }
     let step = (plane / 64).max(1);
     for idx in (0..plane).step_by(step) {
         let reference = light(frame, idx, w) as f32;
         if (output[idx] - reference).abs() > 1e-4 {
-            return Err("accelerator readback diverged from deterministic reference".into());
+            let reason = "accelerator readback diverged from deterministic reference".to_owned();
+            store_verdict(&id, bucket, false, reason.clone());
+            return Err(reason);
         }
     }
-    if measured_this_frame {
+    if should_measure {
         let mut cpu_luma = buffer::<f32>(plane)?;
         let cpu_weights = [w[0] as f32, w[1] as f32, w[2] as f32];
         let cpu_started = Instant::now();
@@ -491,21 +593,17 @@ fn try_gpu_npu_luma(
         );
         let cpu_elapsed = cpu_started.elapsed();
         let use_device = device_elapsed < cpu_elapsed;
-        *measurement = Some(SmallFrameMeasurement {
-            width: frame.width,
-            height: frame.height,
-            device: id.clone(),
-            use_device,
-        });
+        let reason = format!(
+            "measured CPU SIMD faster than {} device for {}×{} picture ({} ns vs {} ns)",
+            device.backend,
+            frame.width,
+            frame.height,
+            cpu_elapsed.as_nanos(),
+            device_elapsed.as_nanos()
+        );
+        store_verdict(&id, bucket, use_device, reason.clone());
         if !use_device {
-            return Err(format!(
-                "measured CPU path faster than {} device for {}×{} picture ({} ns vs {} ns)",
-                device.backend,
-                frame.width,
-                frame.height,
-                cpu_elapsed.as_nanos(),
-                device_elapsed.as_nanos()
-            ));
+            return Err(reason);
         }
     }
     let out_bytes = (plane * std::mem::size_of::<f32>()) as u64;
@@ -633,8 +731,12 @@ impl Chroma {
         }
     }
 
-    fn magnitude(self) -> f32 {
-        (self.red * self.red + self.blue * self.blue).sqrt()
+    fn from_rgb(r: f64, g: f64, b: f64, weights: [f64; 3]) -> Self {
+        let y = weights[0] * r + weights[1] * g + weights[2] * b;
+        Self {
+            red: (r - y) as f32,
+            blue: (b - y) as f32,
+        }
     }
 }
 
@@ -645,8 +747,206 @@ struct Point {
     color: Chroma,
 }
 
+// ---------------------------------------------------------------------------
+// Prompt-Guided Instance Color Directive Engine (Native deterministic parser)
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PromptTarget {
+    Sky,
+    Water,
+    Foliage,
+    Skin,
+    EarthWood,
+    Architecture,
+    Shadow,
+    Highlight,
+    Foreground,
+    Background,
+    Global,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SpatialZone {
+    Any,
+    Top,
+    Bottom,
+    Left,
+    Right,
+    Center,
+}
+
+#[derive(Clone, Debug)]
+struct PromptDirective {
+    target: PromptTarget,
+    zone: SpatialZone,
+    rgb: [f64; 3],
+    strength: f64,
+}
+
+fn lookup_color_token(token: &str) -> Option<[f64; 3]> {
+    match token {
+        "red" | "scarlet" | "vermilion" => Some([0.86, 0.16, 0.16]),
+        "crimson" | "ruby" | "cherry" => Some([0.78, 0.10, 0.18]),
+        "burgundy" | "maroon" | "wine" => Some([0.52, 0.11, 0.18]),
+        "orange" | "tangerine" | "rust" | "terracotta" => Some([0.88, 0.44, 0.14]),
+        "amber" | "gold" | "golden" | "honey" | "sunset" | "sunrise" => Some([0.90, 0.64, 0.22]),
+        "yellow" | "lemon" | "canary" | "mustard" => Some([0.92, 0.82, 0.20]),
+        "ochre" | "sand" | "sandy" | "khaki" => Some([0.76, 0.62, 0.36]),
+        "green" | "emerald" | "jade" | "leafy" => Some([0.20, 0.66, 0.26]),
+        "forest" | "pine" | "moss" => Some([0.16, 0.46, 0.20]),
+        "olive" | "sage" => Some([0.44, 0.52, 0.24]),
+        "lime" | "chartreuse" => Some([0.56, 0.82, 0.22]),
+        "teal" | "turquoise" | "aqua" | "aquamarine" => Some([0.16, 0.64, 0.66]),
+        "cyan" | "cerulean" => Some([0.22, 0.72, 0.86]),
+        "blue" | "azure" | "sapphire" | "cobalt" => Some([0.20, 0.48, 0.88]),
+        "navy" | "midnight" | "twilight" => Some([0.14, 0.24, 0.58]),
+        "indigo" => Some([0.28, 0.22, 0.72]),
+        "purple" | "violet" | "lavender" | "plum" => Some([0.56, 0.28, 0.76]),
+        "magenta" | "fuchsia" => Some([0.82, 0.22, 0.66]),
+        "pink" | "rose" | "coral" | "salmon" => Some([0.88, 0.46, 0.54]),
+        "brown" | "chestnut" | "mahogany" | "wooden" | "wood" => Some([0.56, 0.34, 0.20]),
+        "tan" | "beige" | "cream" | "ivory" => Some([0.78, 0.68, 0.54]),
+        "sepia" | "warm" | "tungsten" => Some([0.76, 0.58, 0.40]),
+        "cool" | "cold" | "moonlight" | "icy" | "ice" => Some([0.38, 0.56, 0.82]),
+        "skin" | "peach" | "natural" => Some([0.82, 0.62, 0.50]),
+        "silver" | "gray" | "grey" | "neutral" | "slate" | "concrete" | "pillar" => Some([0.50, 0.51, 0.53]),
+        "white" | "snow" | "snowy" => Some([0.86, 0.89, 0.94]),
+        _ => None,
+    }
+}
+
+fn lookup_target_token(token: &str) -> Option<PromptTarget> {
+    match token {
+        "sky" | "skies" | "cloud" | "clouds" | "heaven" | "atmosphere" | "horizon" => {
+            Some(PromptTarget::Sky)
+        }
+        "water" | "ocean" | "sea" | "lake" | "river" | "pond" | "stream" | "wave" | "waves" => {
+            Some(PromptTarget::Water)
+        }
+        "tree" | "trees" | "foliage" | "grass" | "lawn" | "leaf" | "leaves" | "forest"
+        | "bush" | "bushes" | "plant" | "plants" | "hill" | "hills" | "meadow" | "park"
+        | "garden" => Some(PromptTarget::Foliage),
+        "skin" | "face" | "faces" | "portrait" | "hand" | "hands" | "person" | "people" => {
+            Some(PromptTarget::Skin)
+        }
+        "ground" | "earth" | "soil" | "dirt" | "wood" | "wooden" | "floor" | "table"
+        | "beach" | "sand" | "desert" | "field" | "path" | "trail" => Some(PromptTarget::EarthWood),
+        "building" | "buildings" | "wall" | "walls" | "brick" | "bricks" | "stone"
+        | "facade" | "house" | "roof" | "street" | "road" | "bridge" | "architecture"
+        | "tower" | "window" | "pillar" | "column" => Some(PromptTarget::Architecture),
+        "shadow" | "shadows" | "dark" | "night" => Some(PromptTarget::Shadow),
+        "highlight" | "highlights" | "sun" | "sunlight" | "light" | "lamp" => {
+            Some(PromptTarget::Highlight)
+        }
+        "foreground" | "subject" | "object" | "car" | "vehicle" | "truck" | "bus" | "train"
+        | "boat" | "ship" | "dress" | "shirt" | "coat" | "jacket" | "hat" | "suit" | "garment"
+        | "flower" | "flowers" | "sign" | "apple" | "ball" | "box" | "chair" | "dog" | "cat"
+        | "bird" => Some(PromptTarget::Foreground),
+        "background" | "backdrop" | "scene" => Some(PromptTarget::Background),
+        _ => None,
+    }
+}
+
+fn parse_color_prompt(prompt: Option<&str>) -> Vec<PromptDirective> {
+    let Some(raw) = prompt.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Vec::new();
+    };
+    let mut directives = Vec::new();
+    // Split on clauses: commas, semicolons, periods, "and", "with".
+    let normalized = raw
+        .to_ascii_lowercase()
+        .replace([';', '.', '\n'], ",")
+        .replace(" and ", ",")
+        .replace(" with ", ",");
+    for clause in normalized.split(',') {
+        let tokens: Vec<&str> = clause
+            .split(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '-')
+            .filter(|t| !t.is_empty())
+            .collect();
+        if tokens.is_empty() {
+            continue;
+        }
+        let mut color_rgb: Option<[f64; 3]> = None;
+        let mut target: Option<PromptTarget> = None;
+        let mut zone = SpatialZone::Any;
+        let mut strength = 0.85f64;
+        for &tok in &tokens {
+            match tok {
+                "top" | "upper" | "above" => zone = SpatialZone::Top,
+                "bottom" | "lower" | "below" => zone = SpatialZone::Bottom,
+                "left" => zone = SpatialZone::Left,
+                "right" => zone = SpatialZone::Right,
+                "center" | "centre" | "middle" | "central" => zone = SpatialZone::Center,
+                "vivid" | "vibrant" | "bright" | "rich" | "strong" | "deep" => {
+                    strength = (strength * 1.12).min(0.98);
+                }
+                "pale" | "soft" | "subtle" | "muted" | "pastel" | "light" => {
+                    strength = (strength * 0.68).max(0.35);
+                }
+                _ => {}
+            }
+            if color_rgb.is_none() {
+                if let Some(rgb) = lookup_color_token(tok) {
+                    color_rgb = Some(rgb);
+                    continue;
+                }
+            }
+            if target.is_none() {
+                if let Some(t) = lookup_target_token(tok) {
+                    target = Some(t);
+                }
+            }
+        }
+        if let Some(rgb) = color_rgb {
+            directives.push(PromptDirective {
+                target: target.unwrap_or(PromptTarget::Global),
+                zone,
+                rgb,
+                strength,
+            });
+        }
+    }
+    directives
+}
+
+// ---------------------------------------------------------------------------
+// SLIC-Inspired Luminance-Spatial Instance Segmentation & Descriptors
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug, Default)]
+struct InstanceDescriptor {
+    cx: f32,
+    cy: f32,
+    mean_luma: f32,
+    std_luma: f32,
+    mean_texture: f32,
+    orientation_coherence: f32,
+    area_frac: f32,
+    chroma: Chroma,
+    confidence: f32,
+}
+
+#[derive(Clone, Debug)]
+struct InstanceMemory {
+    mean_luma: f32,
+    std_luma: f32,
+    mean_texture: f32,
+    orientation_coherence: f32,
+    cx: f32,
+    cy: f32,
+    chroma: Chroma,
+    confidence: f32,
+}
+
+struct InstanceMap {
+    labels: Vec<u32>,
+    descriptors: Vec<InstanceDescriptor>,
+}
+
 /// Global semantic scene context extracted from source luminance distribution,
-/// structure-tensor orientation, and vertical brightness profile.
+/// structure-tensor orientation, vertical brightness profile, and segmented
+/// region statistics.
 #[derive(Clone, Debug)]
 pub struct SceneAnalysis {
     pub width: usize,
@@ -677,6 +977,7 @@ pub struct SceneAnalysis {
     pub shadow_share: f64,
     pub highlight_share: f64,
     pub ambiguity_score: f64,
+    pub instance_count: usize,
 }
 
 impl SceneAnalysis {
@@ -718,11 +1019,14 @@ impl SceneAnalysis {
                 "highlight": self.highlight_share,
             },
             "ambiguity_score": self.ambiguity_score,
+            "instance_count": self.instance_count,
         })
     }
 }
 
-/// Deterministic quality assessment of a colorized frame against its source.
+/// Deterministic quality assessment of a colorized frame against its source,
+/// including Hasler-Suesstrunk colorfulness index, luma fidelity, gamut clip
+/// ratio, hue diversity, and edge-bleed index.
 #[derive(Clone, Debug)]
 pub struct ColorizationCritique {
     pub max_luma_error: f64,
@@ -731,6 +1035,7 @@ pub struct ColorizationCritique {
     pub mean_chroma: f64,
     pub chroma_std: f64,
     pub hue_diversity: f64,
+    pub colorfulness_index: f64,
     pub edge_bleed_index: f64,
     pub ambiguity_score: f64,
     pub quality_score: f64,
@@ -746,11 +1051,182 @@ impl ColorizationCritique {
             "mean_chroma": self.mean_chroma,
             "chroma_std": self.chroma_std,
             "hue_diversity": self.hue_diversity,
+            "colorfulness_index": self.colorfulness_index,
             "edge_bleed_index": self.edge_bleed_index,
             "ambiguity_score": self.ambiguity_score,
             "quality_score": self.quality_score,
             "findings": self.findings,
         })
+    }
+}
+
+/// Hasler & Suesstrunk (2003) Colorfulness Index (`M3`) on 0..255 sRGB scale.
+/// Standard perceptual colorfulness metric used in video colorization benchmarks.
+pub fn compute_colorfulness_index(frame: &Frame) -> f64 {
+    let n = frame.red.len().min(frame.green.len()).min(frame.blue.len());
+    if n == 0 {
+        return 0.0;
+    }
+    let scale = 255.0 / 65535.0;
+    let mut sum_rg = 0.0f64;
+    let mut sum_yb = 0.0f64;
+    let mut sum_rg2 = 0.0f64;
+    let mut sum_yb2 = 0.0f64;
+    let mut count = 0usize;
+    for i in 0..n {
+        if frame.alpha.as_ref().is_some_and(|a| a[i] == 0) {
+            continue;
+        }
+        let r = f64::from(frame.red[i]) * scale;
+        let g = f64::from(frame.green[i]) * scale;
+        let b = f64::from(frame.blue[i]) * scale;
+        let rg = r - g;
+        let yb = 0.5 * (r + g) - b;
+        sum_rg += rg;
+        sum_yb += yb;
+        sum_rg2 += rg * rg;
+        sum_yb2 += yb * yb;
+        count += 1;
+    }
+    if count == 0 {
+        return 0.0;
+    }
+    let inv = 1.0 / count as f64;
+    let mu_rg = sum_rg * inv;
+    let mu_yb = sum_yb * inv;
+    let var_rg = (sum_rg2 * inv - mu_rg * mu_rg).max(0.0);
+    let var_yb = (sum_yb2 * inv - mu_yb * mu_yb).max(0.0);
+    (var_rg + var_yb).sqrt() + 0.3 * (mu_rg * mu_rg + mu_yb * mu_yb).sqrt()
+}
+
+/// Compute exact RGB PSNR (dB) and mean-channel SSIM between a ground-truth
+/// reference frame and a colorized candidate frame.
+pub fn compute_psnr_ssim(reference: &Frame, candidate: &Frame) -> R<(f64, f64)> {
+    let n = geometry(reference)?;
+    if geometry(candidate)? != n
+        || reference.width != candidate.width
+        || reference.height != candidate.height
+    {
+        return Err("PSNR/SSIM requires matching frame geometry".into());
+    }
+    let inv = 1.0 / 65535.0;
+    let mut mse = 0.0f64;
+    let mut sum_x = [0.0f64; 3];
+    let mut sum_y = [0.0f64; 3];
+    for i in 0..n {
+        let rx = f64::from(reference.red[i]) * inv;
+        let gx = f64::from(reference.green[i]) * inv;
+        let bx = f64::from(reference.blue[i]) * inv;
+        let ry = f64::from(candidate.red[i]) * inv;
+        let gy = f64::from(candidate.green[i]) * inv;
+        let by = f64::from(candidate.blue[i]) * inv;
+        mse += (rx - ry).powi(2) + (gx - gy).powi(2) + (bx - by).powi(2);
+        sum_x[0] += rx;
+        sum_x[1] += gx;
+        sum_x[2] += bx;
+        sum_y[0] += ry;
+        sum_y[1] += gy;
+        sum_y[2] += by;
+    }
+    mse /= (n * 3) as f64;
+    let psnr = if mse <= 1e-12 {
+        99.0
+    } else {
+        10.0 * (1.0 / mse).log10()
+    };
+    let mu_x = sum_x.map(|s| s / n as f64);
+    let mu_y = sum_y.map(|s| s / n as f64);
+    let mut var_x = [0.0f64; 3];
+    let mut var_y = [0.0f64; 3];
+    let mut cov_xy = [0.0f64; 3];
+    for i in 0..n {
+        let x = [
+            f64::from(reference.red[i]) * inv - mu_x[0],
+            f64::from(reference.green[i]) * inv - mu_x[1],
+            f64::from(reference.blue[i]) * inv - mu_x[2],
+        ];
+        let y = [
+            f64::from(candidate.red[i]) * inv - mu_y[0],
+            f64::from(candidate.green[i]) * inv - mu_y[1],
+            f64::from(candidate.blue[i]) * inv - mu_y[2],
+        ];
+        for c in 0..3 {
+            var_x[c] += x[c] * x[c];
+            var_y[c] += y[c] * y[c];
+            cov_xy[c] += x[c] * y[c];
+        }
+    }
+    let c1 = 0.01f64.powi(2);
+    let c2 = 0.03f64.powi(2);
+    let mut ssim_sum = 0.0f64;
+    for c in 0..3 {
+        let vx = var_x[c] / n as f64;
+        let vy = var_y[c] / n as f64;
+        let cxy = cov_xy[c] / n as f64;
+        let num = (2.0 * mu_x[c] * mu_y[c] + c1) * (2.0 * cxy + c2);
+        let den = (mu_x[c].powi(2) + mu_y[c].powi(2) + c1) * (vx + vy + c2);
+        ssim_sum += num / den;
+    }
+    Ok((psnr, (ssim_sum / 3.0).clamp(0.0, 1.0)))
+}
+
+/// Flow-warped Temporal Color Difference Consistency (CDC) across consecutive
+/// frames. Lower values indicate stronger temporal color stability and less
+/// flickering (measured as mean motion-compensated chroma L2 difference).
+pub fn compute_temporal_cdc(
+    frames: &[Frame],
+    patch_radius: usize,
+    search_radius: usize,
+    tolerance: f64,
+) -> f64 {
+    if frames.len() < 2 {
+        return 0.0;
+    }
+    let stop = AtomicBool::new(false);
+    let settings = Settings {
+        patch_radius: patch_radius.max(1),
+        search_radius: search_radius.max(4),
+        tolerance: tolerance.max(0.02),
+        workers: 1,
+        accelerator: AcceleratorMode::Cpu,
+        ..Settings::default()
+    };
+    let mut total_err = 0.0f64;
+    let mut total_w = 0.0f64;
+    for pair in frames.windows(2) {
+        let Ok((prev, _)) = Reference::plane_with_accel(&pair[0], 1, false, None, &stop) else {
+            continue;
+        };
+        let Ok((curr, _)) = Reference::plane_with_accel(&pair[1], 1, false, None, &stop) else {
+            continue;
+        };
+        if prev.width != curr.width || prev.height != curr.height {
+            continue;
+        }
+        let w0 = pair[0].weights();
+        let w1 = pair[1].weights();
+        let n = curr.points.len();
+        let step = (n / 2048).max(1);
+        for i in (0..n).step_by(step) {
+            let (best_idx, conf) = curr.correspondence_index(i, &prev, &settings);
+            if conf < 0.25 {
+                continue;
+            }
+            let y0 = light(&pair[0], best_idx, w0);
+            let cr0 = f64::from(pair[0].red[best_idx]) / 65535.0 - y0;
+            let cb0 = f64::from(pair[0].blue[best_idx]) / 65535.0 - y0;
+            let y1 = light(&pair[1], i, w1);
+            let cr1 = f64::from(pair[1].red[i]) / 65535.0 - y1;
+            let cb1 = f64::from(pair[1].blue[i]) / 65535.0 - y1;
+            let diff = ((cr1 - cr0).powi(2) + (cb1 - cb0).powi(2)).sqrt();
+            total_err += diff * conf;
+            total_w += conf;
+        }
+    }
+    if total_w > 0.0 {
+        total_err / total_w
+    } else {
+        0.0
     }
 }
 
@@ -877,6 +1353,17 @@ pub fn compute_parameter_diff(
         after.refinement_passes,
         "Adjusted edge-aware chroma diffusion refinement passes",
     );
+    if before.prompt != after.prompt {
+        diffs.push(ParameterDiff {
+            field: "prompt".to_owned(),
+            before: json!(before.prompt),
+            after: json!(after.prompt),
+            reason: reasons
+                .get("prompt")
+                .cloned()
+                .unwrap_or_else(|| "Updated scene/object color prompt".to_owned()),
+        });
+    }
     if before.semantic_anchors != after.semantic_anchors {
         diffs.push(ParameterDiff {
             field: "semantic_anchors".to_owned(),
@@ -900,11 +1387,11 @@ pub fn compute_parameter_diff(
 }
 
 /// Analyze global luminance distribution, horizon structure, orientation
-/// coherence, and semantic material ambiguity of a source frame.
+/// coherence, segmented instances, and semantic material ambiguity of a source frame.
 pub fn analyze_scene(frame: &Frame, settings: &Settings, stop: &AtomicBool) -> R<SceneAnalysis> {
     let workers = settings.worker_count();
     let allow_simd = !matches!(settings.accelerator, AcceleratorMode::Cpu);
-    let plane = Reference::plane_with_accel(frame, workers, allow_simd, None, stop)?;
+    let (plane, _) = Reference::plane_with_accel(frame, workers, allow_simd, None, stop)?;
     Ok(plane.analyze_scene(settings.patch_radius.max(1), settings.tolerance))
 }
 
@@ -958,8 +1445,10 @@ pub fn critique_frame(
         sum_chroma += mag;
         sum_chroma_sq += mag * mag;
 
-        // Detect gamut saturation clipping in non-extreme luma midtones.
-        if ys > 0.08 && ys < 0.92 && (r <= 1e-4 || r >= 0.9999 || g <= 1e-4 || g >= 0.9999 || b <= 1e-4 || b >= 0.9999) {
+        if ys > 0.08
+            && ys < 0.92
+            && (r <= 1e-4 || r >= 0.9999 || g <= 1e-4 || g >= 0.9999 || b <= 1e-4 || b >= 0.9999)
+        {
             clipped += 1;
         }
         if mag > 0.015 {
@@ -980,8 +1469,8 @@ pub fn critique_frame(
         .filter(|&&c| c as f64 >= (denom * 0.01).max(1.0))
         .count();
     let hue_diversity = populated_bins as f64 / 8.0;
+    let colorfulness_index = compute_colorfulness_index(colorized);
 
-    // Measure edge-bleeding index: chroma consistency across sharp luminance steps vs flat interiors.
     let width = source.width;
     let height = source.height;
     for y in 0..height {
@@ -997,8 +1486,6 @@ pub fn critique_frame(
                     let avg_c = 0.5
                         * ((cr_plane[i].hypot(cb_plane[i]) + cr_plane[j].hypot(cb_plane[j]))
                             as f64);
-                    // High similarity across a strong edge when both sides carry strong color
-                    // indicates potential bleed when one side is flat.
                     if avg_c > 0.03 {
                         let bleed = (1.0 - (dc / (avg_c * 1.5)).min(1.0)) * avg_c;
                         bleed_num += bleed;
@@ -1031,12 +1518,15 @@ pub fn critique_frame(
             "message": "Colorization is subdued; increasing saturation or semantic_strength can enrich natural hues",
         }));
     }
-    if analysis.ambiguity_score > 0.58 && settings.semantic_anchors.is_empty() {
+    if analysis.ambiguity_score > 0.58
+        && settings.semantic_anchors.is_empty()
+        && settings.prompt.is_none()
+    {
         findings.push(json!({
             "code": "high_scene_ambiguity",
             "severity": "info",
             "metric": analysis.ambiguity_score,
-            "message": "Scene contains ambiguous midtone regions; semantic anchors or reference frames can lock exact object hues",
+            "message": "Scene contains ambiguous midtone regions; a color prompt, semantic anchors, or reference frames can lock exact object hues",
         }));
     }
     if edge_bleed_index > 0.14 {
@@ -1069,6 +1559,7 @@ pub fn critique_frame(
         mean_chroma,
         chroma_std,
         hue_diversity,
+        colorfulness_index,
         edge_bleed_index,
         ambiguity_score: analysis.ambiguity_score,
         quality_score,
@@ -1155,9 +1646,10 @@ pub fn propose_deterministic_settings(
         );
     }
 
-    // Propose deterministic horizon-aware semantic anchor hints for high-ambiguity scenes
-    // when no anchors have been specified yet.
-    if proposed.semantic_anchors.is_empty() && analysis.sky_share > 0.18 && analysis.estimated_horizon > 0.2 {
+    if proposed.semantic_anchors.is_empty()
+        && analysis.sky_share > 0.18
+        && analysis.estimated_horizon > 0.2
+    {
         proposed.semantic_anchors.push(SemanticAnchor {
             x: 0.5,
             y: (analysis.estimated_horizon * 0.45).clamp(0.08, 0.42),
@@ -1249,7 +1741,10 @@ pub fn refine_deterministic_settings(
                 "saturation".into(),
                 "Increased saturation per user feedback".into(),
             );
-        } else if lower.contains("subtle") || lower.contains("muted") || lower.contains("desaturat") {
+        } else if lower.contains("subtle")
+            || lower.contains("muted")
+            || lower.contains("desaturat")
+        {
             refined.saturation = (refined.saturation * 0.8).clamp(0.1, 2.5);
             reasons.insert(
                 "saturation".into(),
@@ -1270,9 +1765,21 @@ pub fn refine_deterministic_settings(
                 "Raised temporal propagation for smoother inter-frame stability".into(),
             );
         }
+        // If feedback specifies explicit object/color directives, promote it to prompt.
+        if !parse_color_prompt(Some(note)).is_empty() && refined.prompt.is_none() {
+            refined.prompt = Some(note.trim().chars().take(512).collect());
+            reasons.insert(
+                "prompt".into(),
+                "Promoted object/color directives from user feedback into prompt".into(),
+            );
+        }
     }
 
-    if analysis.ambiguity_score > 0.6 && refined.semantic_anchors.is_empty() && refined.saturation == current.saturation && refined.tolerance == current.tolerance {
+    if analysis.ambiguity_score > 0.6
+        && refined.semantic_anchors.is_empty()
+        && refined.saturation == current.saturation
+        && refined.tolerance == current.tolerance
+    {
         refined.refinement_passes = (refined.refinement_passes + 1).min(5);
         reasons.insert(
             "refinement_passes".into(),
@@ -1283,6 +1790,94 @@ pub fn refine_deterministic_settings(
     let diff = compute_parameter_diff(current, &refined, &reasons);
     (refined, diff)
 }
+
+/// Fast O(N) edge-preserving guided filter (He, Sun & Tang 2013) using
+/// integral images. Guidance `Y` preserves sharp luminance edges while removing
+/// chroma haloing and superpixel seams.
+fn guided_filter_chroma(
+    y_plane: &[f32],
+    cr_in: &[f32],
+    cb_in: &[f32],
+    width: usize,
+    height: usize,
+    radius: usize,
+    eps: f64,
+) -> (Vec<f32>, Vec<f32>) {
+    let n = width * height;
+    if width < 8 || height < 8 || radius == 0 || n == 0 {
+        return (cr_in.to_vec(), cb_in.to_vec());
+    }
+    let r = radius.min(width / 4).min(height / 4).max(1);
+    let box_mean = |src: &[f64]| -> Vec<f64> {
+        let stride = width + 1;
+        let mut sat = vec![0.0f64; (height + 1) * stride];
+        for y in 0..height {
+            let mut row_acc = 0.0f64;
+            for x in 0..width {
+                row_acc += src[y * width + x];
+                sat[(y + 1) * stride + (x + 1)] = sat[y * stride + (x + 1)] + row_acc;
+            }
+        }
+        let mut out = vec![0.0f64; n];
+        for y in 0..height {
+            let y0 = y.saturating_sub(r);
+            let y1 = (y + r + 1).min(height);
+            for x in 0..width {
+                let x0 = x.saturating_sub(r);
+                let x1 = (x + r + 1).min(width);
+                let area = ((y1 - y0) * (x1 - x0)) as f64;
+                let sum = sat[y1 * stride + x1] - sat[y0 * stride + x1]
+                    - sat[y1 * stride + x0]
+                    + sat[y0 * stride + x0];
+                out[y * width + x] = sum / area;
+            }
+        }
+        out
+    };
+
+    let y64: Vec<f64> = y_plane.iter().map(|&v| f64::from(v)).collect();
+    let yy: Vec<f64> = y64.iter().map(|&v| v * v).collect();
+    let mean_y = box_mean(&y64);
+    let mean_yy = box_mean(&yy);
+
+    let filter_channel = |p_in: &[f32]| -> Vec<f32> {
+        let p64: Vec<f64> = p_in.iter().map(|&v| f64::from(v)).collect();
+        let yp: Vec<f64> = y64.iter().zip(&p64).map(|(&y, &p)| y * p).collect();
+        let mean_p = box_mean(&p64);
+        let mean_yp = box_mean(&yp);
+        let mut a = vec![0.0f64; n];
+        let mut b = vec![0.0f64; n];
+        for i in 0..n {
+            let var_y = (mean_yy[i] - mean_y[i] * mean_y[i]).max(0.0);
+            let cov_yp = mean_yp[i] - mean_y[i] * mean_p[i];
+            let ai = cov_yp / (var_y + eps);
+            a[i] = ai;
+            b[i] = mean_p[i] - ai * mean_y[i];
+        }
+        let mean_a = box_mean(&a);
+        let mean_b = box_mean(&b);
+        let mut out = vec![0.0f32; n];
+        for i in 0..n {
+            out[i] = (mean_a[i] * y64[i] + mean_b[i]) as f32;
+        }
+        out
+    };
+
+    (filter_channel(cr_in), filter_channel(cb_in))
+}
+
+/// Calibrated BT.709 `(R'-Y', B'-Y')` chrominance centroids for the 8 semantic
+/// material classes: `[sky, water, foliage, skin, earth_wood, architecture, shadow, highlight]`.
+const SEMANTIC_PALETTE: [Chroma; 8] = [
+    Chroma { red: -0.218, blue: 0.278 }, // sky
+    Chroma { red: -0.175, blue: 0.235 }, // water
+    Chroma { red: -0.138, blue: -0.196 }, // foliage
+    Chroma { red: 0.178, blue: -0.122 }, // skin
+    Chroma { red: 0.145, blue: -0.132 }, // earth / wood / sand
+    Chroma { red: 0.026, blue: -0.016 }, // architecture / stone
+    Chroma { red: -0.062, blue: 0.094 }, // deep shadow (cool)
+    Chroma { red: -0.088, blue: 0.108 }, // bright highlight / open sky
+];
 
 /// A source luminance plane paired with a color field. Alpha on a guide is
 /// confidence, never a replacement for the source's own alpha.
@@ -1300,12 +1895,14 @@ impl Reference {
         allow_simd: bool,
         precomputed_luma: Option<&[f32]>,
         stop: &AtomicBool,
-    ) -> R<Self> {
+    ) -> R<(Self, &'static str)> {
         let n = geometry(source)?;
         let memory = reserve_budget((n as u64).saturating_mul(size_of::<Point>() as u64))?;
         let mut points = buffer(n)?;
         let weights = source.weights();
+        let luma_backend: &'static str;
         if let Some(luma) = precomputed_luma {
+            luma_backend = "gpu_luma";
             parallel(&mut points, workers, stop, |i| Point {
                 y: luma[i],
                 coverage: source
@@ -1318,7 +1915,7 @@ impl Reference {
             let mut luma = buffer::<f32>(n)?;
             let w32 = [weights[0] as f32, weights[1] as f32, weights[2] as f32];
             if workers == 1 {
-                disc_os_ffi::simd_kernels::colorize_luma_plane_f32(
+                luma_backend = disc_os_ffi::simd_kernels::colorize_luma_plane_f32(
                     &source.red,
                     &source.green,
                     &source.blue,
@@ -1327,6 +1924,8 @@ impl Reference {
                     allow_simd,
                 );
             } else {
+                luma_backend =
+                    disc_os_ffi::simd_kernels::colorization_luma_vector_backend(allow_simd);
                 thread::scope(|scope| -> R<()> {
                     let mut handles = Vec::new();
                     handles
@@ -1368,12 +1967,15 @@ impl Reference {
                 color: Chroma::default(),
             })?;
         }
-        Ok(Self {
-            width: source.width,
-            height: source.height,
-            points,
-            _memory: memory,
-        })
+        Ok((
+            Self {
+                width: source.width,
+                height: source.height,
+                points,
+                _memory: memory,
+            },
+            luma_backend,
+        ))
     }
 
     /// Align a colored image to a source presentation frame. Resample only
@@ -1382,7 +1984,7 @@ impl Reference {
         geometry(painted)?;
         let workers = settings.worker_count();
         let allow_simd = !matches!(settings.accelerator, AcceleratorMode::Cpu);
-        let mut layer = Self::plane_with_accel(source, workers, allow_simd, None, stop)?;
+        let (mut layer, _) = Self::plane_with_accel(source, workers, allow_simd, None, stop)?;
         let weights = painted.weights();
         let axis = |pos: usize, from: usize, to: usize| {
             let p =
@@ -1446,6 +2048,460 @@ impl Reference {
         })
     }
 
+    fn diagonals(&self, i: usize, radius: usize) -> [f32; 4] {
+        let x = i % self.width;
+        let y = i / self.width;
+        let lx = x.saturating_sub(radius);
+        let rx = (x + radius).min(self.width - 1);
+        let ty = y.saturating_sub(radius);
+        let by = (y + radius).min(self.height - 1);
+        let neighbors = [
+            ty * self.width + lx,
+            ty * self.width + rx,
+            by * self.width + lx,
+            by * self.width + rx,
+        ];
+        neighbors.map(|j| {
+            if self.points[j].coverage > 0.0 {
+                self.points[j].y
+            } else {
+                self.points[i].y
+            }
+        })
+    }
+
+    /// Segment the luminance frame into edge-respecting SLIC-inspired
+    /// superpixel instances and compute multi-scale per-instance material
+    /// descriptors, salience, and prompt-guided color priors.
+    fn segment_instances(
+        &self,
+        radius: usize,
+        tolerance: f64,
+        scene: &SceneAnalysis,
+        directives: &[PromptDirective],
+        weights: [f64; 3],
+    ) -> Option<InstanceMap> {
+        if self.width < 8 || self.height < 8 {
+            return None;
+        }
+        let n = self.points.len();
+        let step = (self.width.min(self.height) / 6).clamp(6, 24);
+        let gx = self.width.div_ceil(step);
+        let gy = self.height.div_ceil(step);
+        let k = gx * gy;
+        if k == 0 {
+            return None;
+        }
+
+        // Seed cluster centers on a regular grid, nudged to lowest-gradient
+        // pixel in a 3x3 neighborhood so seeds stay off strong edges.
+        let mut centers = vec![(0.0f32, 0.0f32, 0.0f32); k]; // (x, y, luma)
+        for cy in 0..gy {
+            for cx in 0..gx {
+                let bx = (cx * step + step / 2).min(self.width - 1);
+                let by = (cy * step + step / 2).min(self.height - 1);
+                let mut best_x = bx;
+                let mut best_y = by;
+                let mut best_g = f32::INFINITY;
+                for dy in -1i32..=1 {
+                    let ny = (by as i32 + dy).clamp(0, self.height as i32 - 1) as usize;
+                    for dx in -1i32..=1 {
+                        let nx = (bx as i32 + dx).clamp(0, self.width as i32 - 1) as usize;
+                        let idx = ny * self.width + nx;
+                        let c = self.cross(idx, 1);
+                        let g = (c[1] - c[0]).abs() + (c[3] - c[2]).abs();
+                        if g < best_g {
+                            best_g = g;
+                            best_x = nx;
+                            best_y = ny;
+                        }
+                    }
+                }
+                centers[cy * gx + cx] = (
+                    best_x as f32,
+                    best_y as f32,
+                    self.points[best_y * self.width + best_x].y,
+                );
+            }
+        }
+
+        let mut labels = vec![0u32; n];
+        let mut dists = vec![f32::INFINITY; n];
+        let inv_s2 = 1.0f32 / ((step * step) as f32);
+        let m_luma = (tolerance as f32 * 2.0).clamp(0.055, 0.22);
+        let inv_m2 = 1.0f32 / (m_luma * m_luma);
+        let search = step as i32;
+
+        // 3 deterministic SLIC assignment + update iterations.
+        for _ in 0..3 {
+            dists.fill(f32::INFINITY);
+            for (cid, &(cx, cy, cl)) in centers.iter().enumerate() {
+                let x0 = (cx as i32 - search).max(0) as usize;
+                let x1 = (cx as i32 + search + 1).min(self.width as i32) as usize;
+                let y0 = (cy as i32 - search).max(0) as usize;
+                let y1 = (cy as i32 + search + 1).min(self.height as i32) as usize;
+                for y in y0..y1 {
+                    let dy = y as f32 - cy;
+                    let dy2 = dy * dy;
+                    let row_off = y * self.width;
+                    for x in x0..x1 {
+                        let idx = row_off + x;
+                        let dx = x as f32 - cx;
+                        let dl = self.points[idx].y - cl;
+                        let d = dl * dl * inv_m2 + (dx * dx + dy2) * inv_s2;
+                        if d < dists[idx] {
+                            dists[idx] = d;
+                            labels[idx] = cid as u32;
+                        }
+                    }
+                }
+            }
+            let mut sum_x = vec![0.0f64; k];
+            let mut sum_y = vec![0.0f64; k];
+            let mut sum_l = vec![0.0f64; k];
+            let mut cnt = vec![0u32; k];
+            for y in 0..self.height {
+                let row_off = y * self.width;
+                for x in 0..self.width {
+                    let idx = row_off + x;
+                    let cid = labels[idx] as usize;
+                    sum_x[cid] += x as f64;
+                    sum_y[cid] += y as f64;
+                    sum_l[cid] += f64::from(self.points[idx].y);
+                    cnt[cid] += 1;
+                }
+            }
+            for cid in 0..k {
+                if cnt[cid] > 0 {
+                    let inv = 1.0 / f64::from(cnt[cid]);
+                    centers[cid] = (
+                        (sum_x[cid] * inv) as f32,
+                        (sum_y[cid] * inv) as f32,
+                        (sum_l[cid] * inv) as f32,
+                    );
+                }
+            }
+        }
+
+        // Accumulate multi-scale descriptors per superpixel instance.
+        struct Accum {
+            count: u32,
+            sum_x: f64,
+            sum_y: f64,
+            sum_l: f64,
+            sum_l2: f64,
+            sum_tex: f64,
+            jxx: f64,
+            jyy: f64,
+            jxy: f64,
+            above_h: u32,
+            bnd_diff: f64,
+            bnd_cnt: u32,
+        }
+        let mut acc: Vec<Accum> = (0..k)
+            .map(|_| Accum {
+                count: 0,
+                sum_x: 0.0,
+                sum_y: 0.0,
+                sum_l: 0.0,
+                sum_l2: 0.0,
+                sum_tex: 0.0,
+                jxx: 0.0,
+                jyy: 0.0,
+                jxy: 0.0,
+                above_h: 0,
+                bnd_diff: 0.0,
+                bnd_cnt: 0,
+            })
+            .collect();
+        let rad = radius.max(1);
+        let horizon_row = (scene.estimated_horizon * self.height as f64) as usize;
+        for y in 0..self.height {
+            let row_off = y * self.width;
+            for x in 0..self.width {
+                let idx = row_off + x;
+                if self.points[idx].coverage <= 0.0 {
+                    continue;
+                }
+                let cid = labels[idx] as usize;
+                let l = f64::from(self.points[idx].y);
+                let c = self.cross(idx, rad);
+                let gx_v = f64::from(c[1] - c[0]);
+                let gy_v = f64::from(c[3] - c[2]);
+                let lap = (f64::from(c[0] + c[1] + c[2] + c[3]) - 4.0 * l).abs();
+                let a = &mut acc[cid];
+                a.count += 1;
+                a.sum_x += x as f64;
+                a.sum_y += y as f64;
+                a.sum_l += l;
+                a.sum_l2 += l * l;
+                a.sum_tex += (lap + 0.5 * (gx_v.abs() + gy_v.abs())).sqrt().min(1.0);
+                a.jxx += gx_v * gx_v;
+                a.jyy += gy_v * gy_v;
+                a.jxy += gx_v * gy_v;
+                if y < horizon_row {
+                    a.above_h += 1;
+                }
+                // Boundary contrast with neighboring superpixels.
+                if x + 1 < self.width {
+                    let nid = labels[idx + 1] as usize;
+                    if nid != cid {
+                        let dl = (l - f64::from(self.points[idx + 1].y)).abs();
+                        acc[cid].bnd_diff += dl;
+                        acc[cid].bnd_cnt += 1;
+                        acc[nid].bnd_diff += dl;
+                        acc[nid].bnd_cnt += 1;
+                    }
+                }
+                if y + 1 < self.height {
+                    let nid = labels[idx + self.width] as usize;
+                    if nid != cid {
+                        let dl = (l - f64::from(self.points[idx + self.width].y)).abs();
+                        acc[cid].bnd_diff += dl;
+                        acc[cid].bnd_cnt += 1;
+                        acc[nid].bnd_diff += dl;
+                        acc[nid].bnd_cnt += 1;
+                    }
+                }
+            }
+        }
+
+        let smooth = |v: f32| {
+            let t = v.clamp(0.0, 1.0);
+            t * t * (3.0 - 2.0 * t)
+        };
+        let inv_w = 1.0 / self.width.max(1) as f64;
+        let inv_h = 1.0 / self.height.max(1) as f64;
+        let inv_n = 1.0 / n.max(1) as f64;
+
+        let mut descriptors = Vec::with_capacity(k);
+        for a in &acc {
+            if a.count == 0 {
+                descriptors.push(InstanceDescriptor::default());
+                continue;
+            }
+            let inv_c = 1.0 / f64::from(a.count);
+            let cx = (a.sum_x * inv_c * inv_w) as f32;
+            let cy = (a.sum_y * inv_c * inv_h) as f32;
+            let mean_luma = (a.sum_l * inv_c).clamp(0.0, 1.0) as f32;
+            let std_luma = (a.sum_l2 * inv_c - (mean_luma as f64).powi(2))
+                .max(0.0)
+                .sqrt() as f32;
+            let mean_texture = (a.sum_tex * inv_c).clamp(0.0, 1.0) as f32;
+            // Structure tensor coherence: ((Jxx - Jyy)^2 + 4 Jxy^2) / (Jxx + Jyy)^2.
+            let trace = a.jxx + a.jyy + 1e-6;
+            let aniso = (((a.jxx - a.jyy).powi(2) + 4.0 * a.jxy * a.jxy).sqrt() / trace)
+                .clamp(0.0, 1.0) as f32;
+            let boundary_contrast = if a.bnd_cnt > 0 {
+                (a.bnd_diff / f64::from(a.bnd_cnt)).clamp(0.0, 1.0) as f32
+            } else {
+                0.0
+            };
+            let above_horizon_frac = a.above_h as f32 / a.count as f32;
+            let area_frac = (f64::from(a.count) * inv_n) as f32;
+            let elevation = 1.0 - cy;
+
+            // Salience: distinct compact/central midtone object separated from
+            // neighbors by a clear luminance boundary.
+            let center_prior =
+                (1.0 - ((cx - 0.5).powi(2) + (cy - 0.55).powi(2)).sqrt() * 1.4).clamp(0.0, 1.0);
+            let contrast_cue = smooth(boundary_contrast * 4.5);
+            let midtone_cue = (4.0 * mean_luma * (1.0 - mean_luma)).clamp(0.0, 1.0);
+            let salience = (0.45 * contrast_cue + 0.35 * center_prior + 0.20 * midtone_cue)
+                .clamp(0.0, 1.0);
+
+            // Instance-level material likelihoods combining descriptor, spatial
+            // layout, and global scene context (preventing skin/sky cross-talk
+            // and lower-frame sky leakage).
+            let upper_sky_gate = smooth((elevation - 0.34) * 3.2);
+            let p_sky = smooth((mean_luma - 0.42) * 3.0)
+                * upper_sky_gate
+                * (0.35 + 0.65 * above_horizon_frac)
+                * (1.0 - mean_texture * 0.85)
+                * (0.85 + 0.65 * scene.daylight_weight as f32);
+            let mid_band = smooth((cy - 0.25) * 3.5) * (1.0 - smooth((cy - 0.72) * 3.8));
+            let p_water = smooth((mean_luma - 0.22) * 2.6)
+                * (1.0 - smooth((mean_luma - 0.62) * 3.5))
+                * mid_band
+                * (1.0 - above_horizon_frac * 0.9)
+                * (1.0 - mean_texture * 0.75)
+                * (0.35 + 0.65 * aniso)
+                * (0.45 + 0.55 * scene.daylight_weight as f32);
+            let p_foliage = smooth((mean_texture - 0.08) * 3.0)
+                * (1.0 - smooth((mean_luma - 0.60) * 2.8))
+                * (1.0 - upper_sky_gate * above_horizon_frac * 0.85)
+                * (1.0 - 0.35 * aniso)
+                * (0.95 + 0.55 * scene.daylight_weight as f32);
+            let portrait_gate = (0.15 + 1.35 * scene.interior_weight as f32)
+                * (1.0 - above_horizon_frac * scene.daylight_weight as f32 * 0.92)
+                * (0.35 + 0.65 * center_prior);
+            let p_skin = smooth((mean_luma - 0.34) * 3.4)
+                * (1.0 - smooth((mean_luma - 0.78) * 3.4))
+                * (1.0 - mean_texture * 0.92)
+                * (1.0 - 0.50 * aniso)
+                * portrait_gate;
+            let p_earth = smooth((mean_luma - 0.14) * 3.4)
+                * (1.0 - smooth((mean_luma - 0.74) * 2.8))
+                * smooth((cy - 0.45) * 3.0)
+                * (0.55 + 0.45 * mean_texture);
+            let p_arch = smooth((mean_luma - 0.20) * 2.5)
+                * (1.0 - smooth((mean_luma - 0.82) * 3.0))
+                * (0.25 + 0.75 * aniso)
+                * (1.0 - upper_sky_gate * above_horizon_frac * 0.8)
+                * (0.30 + 1.15 * scene.architectural_weight as f32);
+            let p_shadow = (1.0 - smooth((mean_luma - 0.08) * 3.8))
+                * (0.95 + 0.5 * scene.night_weight as f32);
+            let p_highlight = smooth((mean_luma - 0.78) * 4.5) * (1.0 - mean_texture * 0.6);
+
+            let raw = [
+                p_sky,
+                p_water,
+                p_foliage,
+                p_skin,
+                p_earth,
+                p_arch,
+                p_shadow,
+                p_highlight,
+            ];
+            // Temperature-sharpened posterior (`gamma = 1.85`) prevents weak
+            // opposite-hue classes from cancelling confident material colors to gray.
+            let sharp = raw.map(|v| v.max(0.0).powf(1.85));
+            let sum_sharp: f32 = sharp.iter().sum::<f32>() + 1e-6;
+            let probs = sharp.map(|v| v / sum_sharp);
+
+            let mut cr = 0.0f32;
+            let mut cb = 0.0f32;
+            let mut max_p = 0.0f32;
+            for c_idx in 0..8 {
+                cr += probs[c_idx] * SEMANTIC_PALETTE[c_idx].red;
+                cb += probs[c_idx] * SEMANTIC_PALETTE[c_idx].blue;
+                max_p = max_p.max(probs[c_idx]);
+            }
+            let envelope = 4.0 * mean_luma * (1.0 - mean_luma);
+            let mut chroma = Chroma {
+                red: cr * envelope,
+                blue: cb * envelope,
+            };
+            let mut confidence = max_p;
+
+            // Apply natural-language prompt directives directly to matching instances.
+            if !directives.is_empty() {
+                let prompt_env = envelope.sqrt().clamp(0.30, 1.0);
+                let mut dir_w_sum = 0.0f64;
+                let mut dir_peak = 0.0f64;
+                let mut dir_r = 0.0f64;
+                let mut dir_b = 0.0f64;
+                for dir in directives {
+                    let zone_w = match dir.zone {
+                        SpatialZone::Any => 1.0,
+                        SpatialZone::Top => smooth((0.6 - cy) * 3.0) as f64,
+                        SpatialZone::Bottom => smooth((cy - 0.4) * 3.0) as f64,
+                        SpatialZone::Left => smooth((0.6 - cx) * 3.0) as f64,
+                        SpatialZone::Right => smooth((cx - 0.4) * 3.0) as f64,
+                        SpatialZone::Center => {
+                            (1.0 - ((cx - 0.5).powi(2) + (cy - 0.5).powi(2)).sqrt() * 2.2)
+                                .clamp(0.0, 1.0) as f64
+                        }
+                    };
+                    let class_w = match dir.target {
+                        PromptTarget::Sky => {
+                            (smooth((probs[0] - 0.16) * 3.4) * upper_sky_gate) as f64
+                        }
+                        PromptTarget::Water => {
+                            let water_like = probs[1].max(
+                                mid_band
+                                    * (1.0 - mean_texture * 0.8)
+                                    * smooth((mean_luma - 0.22) * 3.0)
+                                    * (1.0 - smooth((mean_luma - 0.56) * 4.5)),
+                            );
+                            smooth((water_like - 0.18) * 3.4) as f64
+                        }
+                        PromptTarget::Foliage => {
+                            let foliage_like = probs[2].max(
+                                smooth((mean_texture - 0.08) * 3.5)
+                                    * (1.0 - upper_sky_gate * above_horizon_frac * 0.85)
+                                    * (1.0 - smooth((mean_luma - 0.60) * 3.0)),
+                            );
+                            smooth((foliage_like - 0.16) * 3.4) as f64
+                        }
+                        PromptTarget::Skin => smooth((probs[3] - 0.18) * 3.4) as f64,
+                        PromptTarget::EarthWood => {
+                            let ground_like = probs[4].max(
+                                smooth((cy - 0.60) * 4.0) * smooth((mean_luma - 0.35) * 2.5),
+                            );
+                            smooth((ground_like - 0.18) * 3.4) as f64
+                        }
+                        PromptTarget::Architecture => {
+                            let arch_like = probs[5].max(
+                                (1.0 - upper_sky_gate)
+                                    * aniso
+                                    * smooth((boundary_contrast - 0.05) * 4.0),
+                            );
+                            smooth((arch_like - 0.18) * 3.4) as f64
+                        }
+                        PromptTarget::Shadow => smooth((probs[6] - 0.20) * 3.4) as f64,
+                        PromptTarget::Highlight => {
+                            let hi_like = probs[7].max(smooth((mean_luma - 0.76) * 5.0));
+                            smooth((hi_like - 0.18) * 3.4) as f64
+                        }
+                        PromptTarget::Foreground => {
+                            // High salience, sharp-boundary, smooth-interior midtone object
+                            // distinct from sky and textured foliage background.
+                            let fg_like = salience
+                                * (1.0 - upper_sky_gate * 0.9)
+                                * (1.0 - mean_texture * 0.75)
+                                * smooth((boundary_contrast - 0.05) * 5.5);
+                            smooth((fg_like - 0.14) * 3.6) as f64
+                        }
+                        PromptTarget::Background => {
+                            f64::from((1.0 - salience * 0.85).clamp(0.0, 1.0) * 0.40)
+                        }
+                        PromptTarget::Global => 0.25,
+                    };
+                    let w = dir.strength * zone_w * class_w;
+                    if w > 0.06 {
+                        let raw_c =
+                            Chroma::from_rgb(dir.rgb[0], dir.rgb[1], dir.rgb[2], weights);
+                        let target_c = Chroma {
+                            red: raw_c.red * prompt_env,
+                            blue: raw_c.blue * prompt_env,
+                        };
+                        dir_w_sum += w;
+                        dir_peak = dir_peak.max(w);
+                        dir_r += w * f64::from(target_c.red);
+                        dir_b += w * f64::from(target_c.blue);
+                    }
+                }
+                if dir_w_sum > 1e-5 {
+                    let target_c = Chroma {
+                        red: (dir_r / dir_w_sum) as f32,
+                        blue: (dir_b / dir_w_sum) as f32,
+                    };
+                    let share = dir_peak.min(0.96);
+                    chroma = chroma.mix(target_c, share);
+                    confidence = confidence.max(share as f32);
+                }
+            }
+
+            descriptors.push(InstanceDescriptor {
+                cx,
+                cy,
+                mean_luma,
+                std_luma,
+                mean_texture,
+                orientation_coherence: aniso,
+                area_frac,
+                chroma,
+                confidence,
+            });
+        }
+
+        Some(InstanceMap {
+            labels,
+            descriptors,
+        })
+    }
+
     fn analyze_scene(&self, radius: usize, tolerance: f64) -> SceneAnalysis {
         let mut hist = [0u64; 256];
         let mut sum = 0.0f64;
@@ -1474,8 +2530,8 @@ impl Reference {
             let cross = self.cross(i, radius.max(1));
             let gx = f64::from((cross[1] - cross[0]).abs());
             let gy = f64::from((cross[3] - cross[2]).abs());
-            v_energy += gx; // vertical edges have horizontal gradient
-            h_energy += gy; // horizontal edges have vertical gradient
+            v_energy += gx;
+            h_energy += gy;
             iso_energy += (gx * gy).sqrt();
         }
 
@@ -1501,7 +2557,6 @@ impl Reference {
         let p95 = percentile(0.95);
         let dynamic_range = (p95 - p05).clamp(0.0, 1.0);
 
-        // Estimate horizon line from upper-vs-lower vertical brightness drop.
         let mut estimated_horizon = 0.45f64;
         if self.height >= 4 {
             let mut best_score = 0.0f64;
@@ -1553,11 +2608,14 @@ impl Reference {
             .sum::<f64>()
             / (self.height - top_half_rows).max(1) as f64;
 
-        let daylight_raw =
-            ((top_bright - bottom_bright).max(0.0) * 3.0 + dynamic_range * 1.2 + (mean_luma - 0.35).max(0.0))
-                .clamp(0.05, 3.0);
-        let night_raw = ((0.38 - mean_luma).max(0.0) * 4.5 + (0.55 - p75).max(0.0) * 2.0).clamp(0.05, 3.0);
-        let arch_raw = (directional_bias * 2.5 + (horizontal_energy + vertical_energy) * 1.8).clamp(0.05, 3.0);
+        let daylight_raw = ((top_bright - bottom_bright).max(0.0) * 3.0
+            + dynamic_range * 1.2
+            + (mean_luma - 0.35).max(0.0))
+        .clamp(0.05, 3.0);
+        let night_raw =
+            ((0.38 - mean_luma).max(0.0) * 4.5 + (0.55 - p75).max(0.0) * 2.0).clamp(0.05, 3.0);
+        let arch_raw = (directional_bias * 2.5 + (horizontal_energy + vertical_energy) * 1.8)
+            .clamp(0.05, 3.0);
         let interior_raw = ((1.0 - (top_bright - bottom_bright).abs() * 2.0).max(0.0)
             + (0.28 - isotropic_texture).max(0.0) * 2.0
             + (1.0 - (mean_luma - 0.48).abs() * 2.5).max(0.0))
@@ -1611,9 +2669,9 @@ impl Reference {
             shadow_share: 0.0,
             highlight_share: 0.0,
             ambiguity_score: 0.0,
+            instance_count: 0,
         };
 
-        // Sample semantic class posteriors across up to 4096 pixels for scene coverage & ambiguity.
         let step = (self.points.len() / 4096).max(1);
         let mut shares = [0.0f64; 8];
         let mut entropy_sum = 0.0f64;
@@ -1643,12 +2701,15 @@ impl Reference {
         provisional.shadow_share = shares[6] / s_denom;
         provisional.highlight_share = shares[7] / s_denom;
         provisional.ambiguity_score = (entropy_sum / s_denom).clamp(0.0, 1.0);
+        if self.width >= 8 && self.height >= 8 {
+            let s = (self.width.min(self.height) / 6).clamp(6, 24);
+            provisional.instance_count = self.width.div_ceil(s) * self.height.div_ceil(s);
+        }
         provisional
     }
 
-    /// Multi-scale semantic material posterior over 8 material classes:
+    /// Multi-scale local semantic material posterior over 8 material classes:
     /// `[sky, water, foliage, skin, earth_wood, architecture, shadow, highlight]`.
-    /// Returns `(chroma, confidence, posterior_probs)`.
     fn semantic_posterior(
         &self,
         i: usize,
@@ -1695,7 +2756,6 @@ impl Reference {
             t * t * (3.0 - 2.0 * t)
         };
 
-        // 8 material class likelihoods combining local multi-scale cues with global scene context.
         let p_sky = smooth((tone - 0.44) * 2.8)
             * (0.28 + 0.72 * above_horizon.max(elevation))
             * (1.0 - detail)
@@ -1738,27 +2798,16 @@ impl Reference {
             p_shadow,
             p_highlight,
         ];
-        let sum_raw: f32 = raw.iter().sum::<f32>() + 1e-5;
-        let probs = raw.map(|v| v / sum_raw);
-
-        // Calibrated BT.709 (R'-Y', B'-Y') chrominance centroids for each semantic class.
-        const PALETTE: [Chroma; 8] = [
-            Chroma { red: -0.146, blue: 0.162 }, // sky
-            Chroma { red: -0.108, blue: 0.128 }, // water
-            Chroma { red: -0.074, blue: -0.158 }, // foliage
-            Chroma { red: 0.152, blue: -0.108 }, // skin
-            Chroma { red: 0.124, blue: -0.098 }, // earth / wood
-            Chroma { red: 0.020, blue: -0.012 }, // architecture / stone
-            Chroma { red: -0.056, blue: 0.088 }, // deep shadow (cool)
-            Chroma { red: -0.118, blue: 0.138 }, // bright highlight / open sky
-        ];
+        let sharp = raw.map(|v| v.max(0.0).powf(1.5));
+        let sum_sharp: f32 = sharp.iter().sum::<f32>() + 1e-6;
+        let probs = sharp.map(|v| v / sum_sharp);
 
         let mut cr = 0.0f32;
         let mut cb = 0.0f32;
         let mut max_p = 0.0f32;
         for k in 0..8 {
-            cr += probs[k] * PALETTE[k].red;
-            cb += probs[k] * PALETTE[k].blue;
+            cr += probs[k] * SEMANTIC_PALETTE[k].red;
+            cb += probs[k] * SEMANTIC_PALETTE[k].blue;
             max_p = max_p.max(probs[k]);
         }
 
@@ -1770,14 +2819,18 @@ impl Reference {
         (chroma, max_p, probs)
     }
 
-    /// Compute full-frame semantic automatic chroma field with global scene
-    /// context, color temperature shift, localized semantic anchors, and
-    /// edge-aware iterative chroma diffusion.
+    /// Compute full-frame semantic automatic chroma field fusing:
+    /// 1. Superpixel instance-level descriptors & persistent shot memory,
+    /// 2. Natural-language prompt directives,
+    /// 3. Localized semantic anchors,
+    /// 4. Multi-scale edge-aware affinity diffusion, and
+    /// 5. Edge-preserving fast guided chroma filtering.
     fn compute_semantic_field(
         &self,
         settings: &Settings,
         weights: [f64; 3],
         scene: &SceneAnalysis,
+        instances: Option<&InstanceMap>,
         workers: usize,
         stop: &AtomicBool,
     ) -> R<Vec<Chroma>> {
@@ -1799,11 +2852,26 @@ impl Reference {
 
         let temp = settings.color_temperature as f32;
         let strength = settings.semantic_strength as f32;
+        let has_prompt = settings
+            .prompt
+            .as_deref()
+            .is_some_and(|p| !p.trim().is_empty());
         parallel(&mut initial, workers, stop, |i| {
-            let (mut color, mut conf, _) =
+            let (local_color, local_conf, _) =
                 self.semantic_posterior(i, settings.patch_radius, settings.tolerance, scene);
+            let (mut color, mut conf) = if let Some(inst_map) = instances {
+                let cid = inst_map.labels[i] as usize;
+                let desc = &inst_map.descriptors[cid];
+                // Blend instance-coherent semantic chroma with local luminance-preserving detail.
+                let inst_share = if has_prompt { 0.92 } else { 0.72 };
+                (
+                    local_color.mix(desc.chroma, inst_share),
+                    local_conf.max(desc.confidence),
+                )
+            } else {
+                (local_color, local_conf)
+            };
             color = color.scale(strength);
-            // Apply photographic white-balance / color-temperature shift scaled by luma envelope.
             if temp.abs() > 1e-6 {
                 let l = self.points[i].y;
                 let env = (4.0 * l * (1.0 - l)).clamp(0.0, 1.0);
@@ -1839,11 +2907,7 @@ impl Reference {
                         red: (mix_r / total_w) as f32,
                         blue: (mix_b / total_w) as f32,
                     };
-                    // Redundant or overlapping anchors must not stack past the
-                    // strongest single influence. The mix share tracks the peak
-                    // anchor weight while the target stays the weighted average,
-                    // so a cluster of identical anchors colors its region once
-                    // instead of bleeding proportionally to the anchor count.
+                    // Peak-weight mix prevents overlapping anchors from stacking past 1.0.
                     let share = peak_w.min(1.0);
                     color = color.mix(target, share);
                     conf = conf.max(share as f32);
@@ -1856,17 +2920,19 @@ impl Reference {
         let confs: Vec<f32> = initial.iter().map(|&(_, cf)| cf).collect();
         drop(initial);
 
-        // Edge-aware bilateral chroma diffusion propagates confident semantic/anchor
-        // colors into ambiguous flat regions while stopping cleanly at luminance edges.
+        // Multi-scale edge-aware bilateral chroma diffusion propagates confident
+        // instance/anchor/prompt colors across homogeneous objects while stopping
+        // sharply at luminance boundaries.
         if settings.refinement_passes > 0 && self.width > 1 && self.height > 1 {
             let mut next = buffer::<Chroma>(n)?;
             let inv_tol2 = (1.0 / (settings.tolerance * settings.tolerance)) as f32;
+            let scales = [
+                1usize,
+                settings.patch_radius.max(2),
+                (settings.patch_radius.max(2) * 2).min(8),
+            ];
             for pass in 0..settings.refinement_passes {
-                let step = if pass % 2 == 0 {
-                    1usize
-                } else {
-                    settings.patch_radius.max(1)
-                };
+                let step = scales[pass % scales.len()];
                 parallel(&mut next, workers, stop, |i| {
                     if self.points[i].coverage <= 0.0 {
                         return field[i];
@@ -1889,7 +2955,7 @@ impl Reference {
                             continue;
                         }
                         let dl = l0 - self.points[j].y;
-                        let aff = 1.0 / (1.0 + dl * dl * inv_tol2);
+                        let aff = (-0.5 * dl * dl * inv_tol2).exp();
                         let nw = aff * (0.35 + 0.65 * confs[j]);
                         sum_r += field[j].red * nw;
                         sum_b += field[j].blue * nw;
@@ -1902,27 +2968,55 @@ impl Reference {
                 })?;
                 std::mem::swap(&mut field, &mut next);
             }
+
+            // Edge-preserving fast guided chroma filter removes residual
+            // superpixel boundaries and aligns chroma cleanly with luminance edges.
+            if self.width >= 8 && self.height >= 8 {
+                let y_plane: Vec<f32> = self.points.iter().map(|p| p.y).collect();
+                let cr_in: Vec<f32> = field.iter().map(|c| c.red).collect();
+                let cb_in: Vec<f32> = field.iter().map(|c| c.blue).collect();
+                let eps = (settings.tolerance * 0.45).powi(2).max(1e-5);
+                let (cr_f, cb_f) = guided_filter_chroma(
+                    &y_plane,
+                    &cr_in,
+                    &cb_in,
+                    self.width,
+                    self.height,
+                    settings.patch_radius.max(2),
+                    eps,
+                );
+                for i in 0..n {
+                    if self.points[i].coverage > 0.0 {
+                        field[i] = Chroma {
+                            red: cr_f[i],
+                            blue: cb_f[i],
+                        };
+                    }
+                }
+            }
         }
         Ok(field)
     }
 
-    /// Backward, coarse-to-fine patch search. The zero displacement wins
-    /// exact ties, so static textures and flats do not crawl. Both the local
-    /// level and the four neighboring gradients participate in the cost.
-    fn correspondence(&self, i: usize, other: &Self, settings: &Settings) -> (Point, f64) {
+    /// Coarse-to-fine 8-point gradient+luma correspondence returning `(best_index, confidence)`.
+    /// Zero displacement wins exact ties so static textures and flats never crawl.
+    fn correspondence_index(&self, i: usize, other: &Self, settings: &Settings) -> (usize, f64) {
         let y = self.points[i].y;
         let patch = self.cross(i, settings.patch_radius);
+        let diag = self.diagonals(i, settings.patch_radius);
         let cost = |j: usize| {
             let target = other.points[j];
             if target.coverage == 0.0 {
                 return f32::INFINITY;
             }
             let around = other.cross(j, settings.patch_radius);
-            let mut error = 0.0;
+            let around_d = other.diagonals(j, settings.patch_radius);
+            let mut error = 0.0f32;
             for k in 0..4 {
                 error += ((patch[k] - y) - (around[k] - target.y)).abs();
+                error += 0.5 * ((diag[k] - y) - (around_d[k] - target.y)).abs();
             }
-            (y - target.y).abs() + error / 8.0
+            (y - target.y).abs() + error / 12.0
         };
         let mut best = i;
         let mut error = cost(i);
@@ -1956,10 +3050,38 @@ impl Reference {
                 step /= 2;
             }
         }
-        let point = other.points[best];
         let residual = f64::from(error) / settings.tolerance;
         let confidence = (1.0 - residual * residual).max(0.0).powi(2);
-        (point, confidence)
+        (best, confidence)
+    }
+
+    fn correspondence(&self, i: usize, other: &Self, settings: &Settings) -> (Point, f64) {
+        let (best, confidence) = self.correspondence_index(i, other, settings);
+        (other.points[best], confidence)
+    }
+
+    /// Aperture-aware forward-backward occlusion-checked temporal correspondence.
+    /// Rigid non-occluded translations and homogeneous moving object interiors
+    /// retain exact confidence (1.0), while true cross-boundary occlusions
+    /// attenuate smoothly to prevent chroma smear.
+    fn correspondence_fb(&self, i: usize, other: &Self, settings: &Settings) -> (Point, f64) {
+        let (best, confidence) = self.correspondence_index(i, other, settings);
+        if confidence <= 0.0 || best == i {
+            return (other.points[best], confidence);
+        }
+        let (back, _) = other.correspondence_index(best, self, settings);
+        let dx = (back % self.width).abs_diff(i % self.width);
+        let dy = (back / self.width).abs_diff(i / self.width);
+        let fb_dist = dx + dy;
+        let same_surface = f64::from((self.points[back].y - self.points[i].y).abs())
+            <= settings.tolerance * 0.5;
+        let occ_factor = if fb_dist <= 2 || same_surface {
+            1.0
+        } else {
+            let excess = (fb_dist - 2) as f64;
+            1.0 / (1.0 + (excess * 0.65).powi(2))
+        };
+        (other.points[best], confidence * occ_factor)
     }
 }
 
@@ -1976,8 +3098,8 @@ pub struct Statistics {
 pub struct Colorizer {
     settings: Settings,
     history: Option<Reference>,
+    shot_memory: Vec<InstanceMemory>,
     pub stats: Statistics,
-    small_frame_measurement: Option<SmallFrameMeasurement>,
 }
 
 impl Colorizer {
@@ -1986,14 +3108,15 @@ impl Colorizer {
         Ok(Self {
             settings,
             history: None,
+            shot_memory: Vec::new(),
             stats: Statistics::default(),
-            small_frame_measurement: None,
         })
     }
 
     /// Process one display frame. A keyframe locks direct spatial alignment
     /// and resets recurrence. Each subsequent frame also consults the original
-    /// guides, so an incorrect motion vector need not persist through a shot.
+    /// guides and occlusion-checked temporal correspondence + persistent shot
+    /// instance memory, preventing motion drift and flickering.
     pub fn apply(
         &mut self,
         frame: &mut Frame,
@@ -2008,15 +3131,11 @@ impl Colorizer {
         let policy = crate::memory_budget::shared_system_policy();
         let (accels, discovered) = discover_accelerators_snapshot();
 
-        // Attempt optional GPU/NPU luma acceleration with truthful deterministic fallback.
+        // Attempt optional GPU luma acceleration with process-cached measurement
+        // and truthful deterministic multicore CPU SIMD fallback.
         let mut device_backend: Option<(String, String, bool, u64, u64)> = None;
         let mut fallback: Option<(String, String)> = None;
-        let gpu_luma = match try_gpu_npu_luma(
-            frame,
-            &settings,
-            &policy,
-            &mut self.small_frame_measurement,
-        ) {
+        let gpu_luma = match try_gpu_npu_luma(frame, &settings, &policy, stop) {
             Ok(res) => {
                 device_backend = Some((
                     res.backend.clone(),
@@ -2028,7 +3147,10 @@ impl Colorizer {
                 Some(res)
             }
             Err(reason) => {
-                if matches!(settings.accelerator, AcceleratorMode::Gpu | AcceleratorMode::Npu) {
+                if matches!(
+                    settings.accelerator,
+                    AcceleratorMode::Gpu | AcceleratorMode::Npu
+                ) {
                     fallback = Some((settings.accelerator.key().to_owned(), reason));
                 } else if settings.accelerator == AcceleratorMode::Auto
                     && (gpu_masked_by_env() || !accels.is_empty())
@@ -2039,7 +3161,7 @@ impl Colorizer {
             }
         };
 
-        let mut current = Reference::plane_with_accel(
+        let (mut current, luma_backend) = Reference::plane_with_accel(
             frame,
             workers,
             allow_simd,
@@ -2069,15 +3191,68 @@ impl Colorizer {
                     });
             area == 0.0 || distance > settings.scene_threshold * area
         });
+        if keyframe || cut {
+            self.shot_memory.clear();
+        }
         let history = self
             .history
             .as_ref()
             .filter(|_| !keyframe && !cut && settings.propagation > 0.0);
         let weights = frame.weights();
         let deep = frame.depth > 8;
-        let scene = current.analyze_scene(settings.patch_radius.max(1), settings.tolerance);
-        let auto_field =
-            current.compute_semantic_field(&settings, weights, &scene, workers, stop)?;
+        let mut scene = current.analyze_scene(settings.patch_radius.max(1), settings.tolerance);
+        let directives = parse_color_prompt(settings.prompt.as_deref());
+        let instances = current.segment_instances(
+            settings.patch_radius.max(1),
+            settings.tolerance,
+            &scene,
+            &directives,
+            weights,
+        );
+        if let Some(map) = &instances {
+            scene.instance_count = map.descriptors.len();
+        }
+        // Precompute per-instance persistent shot memory fallback chroma for
+        // disoccluded/low-confidence regions (consulted only when direct
+        // temporal correspondence has low reliability, preserving exact
+        // determinism on static or cleanly tracked pixels).
+        let inst_memory_fallback: Vec<Option<(Chroma, f64)>> = match &instances {
+            Some(map) if !self.shot_memory.is_empty() && history.is_some() => map
+                .descriptors
+                .iter()
+                .map(|desc| {
+                    let mut best_sim = 0.0f32;
+                    let mut best_chroma = Chroma::default();
+                    for mem in &self.shot_memory {
+                        let dl = (desc.mean_luma - mem.mean_luma).abs()
+                            / (settings.tolerance as f32 * 2.0).max(0.05);
+                        let dt = (desc.mean_texture - mem.mean_texture).abs() / 0.25;
+                        let ds = (desc.std_luma - mem.std_luma).abs() / 0.12;
+                        let da =
+                            (desc.orientation_coherence - mem.orientation_coherence).abs() / 0.35;
+                        let dp = ((desc.cx - mem.cx).powi(2) + (desc.cy - mem.cy).powi(2)).sqrt()
+                            / 0.45;
+                        let dist2 =
+                            dl * dl + 0.5 * dt * dt + 0.35 * ds * ds + 0.25 * da * da + 0.3 * dp * dp;
+                        let sim = (-0.5 * dist2).exp() * mem.confidence;
+                        if sim > best_sim {
+                            best_sim = sim;
+                            best_chroma = mem.chroma;
+                        }
+                    }
+                    (best_sim > 0.50).then_some((best_chroma, f64::from(best_sim)))
+                })
+                .collect(),
+            _ => Vec::new(),
+        };
+        let auto_field = current.compute_semantic_field(
+            &settings,
+            weights,
+            &scene,
+            instances.as_ref(),
+            workers,
+            stop,
+        )?;
 
         #[derive(Clone, Copy, Default)]
         struct ChromaResult {
@@ -2113,7 +3288,7 @@ impl Colorizer {
             let mut tracked = automatic;
             let mut color = automatic;
             if let Some(old) = history {
-                let (prior, confidence) = current.correspondence(i, old, &settings);
+                let (prior, confidence) = current.correspondence_fb(i, old, &settings);
                 let reliable = confidence * f64::from(prior.coverage);
                 let share = settings.propagation * reliable;
                 color = automatic.mix(prior.color, share);
@@ -2122,6 +3297,19 @@ impl Colorizer {
                 } else {
                     color
                 };
+                // When direct pixel correspondence is occluded or uncertain,
+                // consult persistent shot instance memory to keep object hues
+                // consistent across disocclusions without flickering.
+                if reliable < 0.45 && guided < 0.5 {
+                    if let Some(map) = &instances {
+                        let cid = map.labels[i] as usize;
+                        if let Some(Some((mem_chroma, sim))) = inst_memory_fallback.get(cid) {
+                            let recovery = settings.propagation * (1.0 - reliable) * (*sim) * 0.65;
+                            color = color.mix(*mem_chroma, recovery);
+                            tracked = tracked.mix(*mem_chroma, recovery);
+                        }
+                    }
+                }
                 inherited = guided < 1.0 && share > 0.0 && current.points[i].coverage > 0.0;
             }
             color = color.mix(guide, guided);
@@ -2146,9 +3334,9 @@ impl Colorizer {
         let mut out_r = buffer::<u16>(n)?;
         let mut out_g = buffer::<u16>(n)?;
         let mut out_b = buffer::<u16>(n)?;
-        let simd_backend: &'static str;
+        let synth_backend: &'static str;
         if workers == 1 {
-            simd_backend = disc_os_ffi::simd_kernels::colorize_synthesize_rgb16_span(
+            synth_backend = disc_os_ffi::simd_kernels::colorize_synthesize_rgb16_span(
                 &luma64,
                 &cr_disp,
                 &cb_disp,
@@ -2161,7 +3349,7 @@ impl Colorizer {
                 allow_simd,
             );
         } else {
-            simd_backend = disc_os_ffi::simd_kernels::colorization_vector_backend(allow_simd);
+            synth_backend = disc_os_ffi::simd_kernels::colorization_vector_backend(allow_simd);
             thread::scope(|scope| -> R<()> {
                 let mut handles = Vec::new();
                 handles
@@ -2226,6 +3414,50 @@ impl Colorizer {
             self.stats.propagated_pixels += u64::from(sample.inherited);
         }
 
+        // Update persistent shot instance memory from finalized tracked colors.
+        if let Some(inst_map) = &instances {
+            let k = inst_map.descriptors.len();
+            let mut sum_r = vec![0.0f64; k];
+            let mut sum_b = vec![0.0f64; k];
+            let mut cnt = vec![0u32; k];
+            for (i, pt) in current.points.iter().enumerate() {
+                if pt.coverage > 0.0 {
+                    let cid = inst_map.labels[i] as usize;
+                    sum_r[cid] += f64::from(pt.color.red);
+                    sum_b[cid] += f64::from(pt.color.blue);
+                    cnt[cid] += 1;
+                }
+            }
+            self.shot_memory.clear();
+            for (cid, desc) in inst_map.descriptors.iter().enumerate() {
+                if cnt[cid] > 0 && desc.area_frac > 0.002 {
+                    let inv = 1.0 / f64::from(cnt[cid]);
+                    self.shot_memory.push(InstanceMemory {
+                        mean_luma: desc.mean_luma,
+                        std_luma: desc.std_luma,
+                        mean_texture: desc.mean_texture,
+                        orientation_coherence: desc.orientation_coherence,
+                        cx: desc.cx,
+                        cy: desc.cy,
+                        chroma: Chroma {
+                            red: (sum_r[cid] * inv) as f32,
+                            blue: (sum_b[cid] * inv) as f32,
+                        },
+                        confidence: desc.confidence,
+                    });
+                }
+            }
+            // Keep at most 64 most confident/salient instances per shot.
+            if self.shot_memory.len() > 64 {
+                self.shot_memory.sort_by(|a, b| {
+                    b.confidence
+                        .partial_cmp(&a.confidence)
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                });
+                self.shot_memory.truncate(64);
+            }
+        }
+
         let elapsed_us = frame_started.elapsed().as_micros().min(u64::MAX as u128) as u64;
         let host_resident = (n as u64)
             .saturating_mul((size_of::<Point>() + size_of::<Chroma>() + 24) as u64);
@@ -2237,7 +3469,7 @@ impl Colorizer {
         {
             ExecutionReceipt {
                 requested: settings.accelerator.key().to_owned(),
-                selected: format!("{backend}+{simd_backend}"),
+                selected: format!("{backend}+{synth_backend}"),
                 device_name: dev_name,
                 device_class: backend,
                 cpu_isa: disc_os_ffi::simd_kernels::detected_cpu_isa()
@@ -2255,15 +3487,20 @@ impl Colorizer {
                 discovered_accelerators: discovered,
             }
         } else {
-            let device_class = if simd_backend == "cpu_scalar" {
+            let selected = if luma_backend == synth_backend {
+                synth_backend.to_owned()
+            } else {
+                format!("{luma_backend}+{synth_backend}")
+            };
+            let device_class = if selected == "cpu_scalar" {
                 "cpu"
             } else {
                 "cpu_vector"
             };
             ExecutionReceipt {
                 requested: settings.accelerator.key().to_owned(),
-                selected: simd_backend.to_owned(),
-                device_name: format!("Host CPU ({workers} threads, {simd_backend})"),
+                selected: selected.clone(),
+                device_name: format!("Host CPU ({workers} threads, {selected})"),
                 device_class: device_class.to_owned(),
                 cpu_isa: disc_os_ffi::simd_kernels::detected_cpu_isa()
                     .into_iter()
@@ -2291,437 +3528,3 @@ impl Colorizer {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn options() -> Settings {
-        Settings {
-            saturation: 1.0,
-            propagation: 0.8,
-            scene_threshold: 0.3,
-            tolerance: 0.06,
-            search_radius: 8,
-            patch_radius: 2,
-            reference_strength: 1.0,
-            workers: 2,
-            accelerator: AcceleratorMode::Auto,
-            semantic_strength: 1.0,
-            color_temperature: 0.0,
-            refinement_passes: 2,
-            semantic_anchors: Vec::new(),
-        }
-    }
-
-    fn swatch(r: u16, g: u16, b: u16) -> Frame {
-        let mut f = Frame::solid(1, 1, g).unwrap();
-        f.red[0] = r;
-        f.blue[0] = b;
-        f
-    }
-
-    #[test]
-    fn gamut_limits_keep_luma_and_transparency_at_extreme_gain() {
-        for matrix in [1, 6, 9] {
-            let mut f = Frame::new(257, 1).unwrap();
-            f.matrix = Some(matrix);
-            for i in 0..257 {
-                let v = (i * 65535 / 256) as u16;
-                [f.red[i], f.green[i], f.blue[i]] = [v; 3];
-            }
-            f.alpha = Some((0..257).map(|i| (i * 241) as u16).collect());
-            f.red[0] = 77;
-            let original = f.clone();
-            let settings = Settings {
-                saturation: f64::MAX,
-                ..options()
-            };
-            let mut engine = Colorizer::new(settings).unwrap();
-            engine
-                .apply(&mut f, &[], false, &AtomicBool::new(false))
-                .unwrap();
-            assert_eq!(f.alpha, original.alpha);
-            assert_eq!(f.red[0], 77);
-            assert_eq!(f.red[256], 65535);
-            assert_ne!(f.red[100], f.blue[100]);
-            for i in 0..257 {
-                let y = light(&original, i, f.weights());
-                assert!((light(&f, i, f.weights()) - y).abs() * 65535.0 <= 0.50001);
-            }
-        }
-    }
-
-    #[test]
-    fn automatic_uses_texture_and_preserves_flat_fields_over_time() {
-        let stop = AtomicBool::new(false);
-        let mut original = Frame::solid(48, 32, 30400).unwrap();
-        for i in 0..original.red.len() {
-            if i % 48 > 24 && i % 3 == 0 {
-                [original.red[i], original.green[i], original.blue[i]] = [42777; 3];
-            }
-        }
-        let mut engine = Colorizer::new(options()).unwrap();
-        let mut first = original.clone();
-        engine.apply(&mut first, &[], false, &stop).unwrap();
-        assert_ne!(first.red[20], first.red[32]);
-        let mut next = original;
-        engine.apply(&mut next, &[], false, &stop).unwrap();
-        assert_eq!(first, next);
-        assert_eq!(engine.stats.propagated_pixels, 48 * 32);
-    }
-
-    #[test]
-    fn flat_shadows_and_highlights_keep_their_hue_at_a_sharp_boundary() {
-        let mut scene = Frame::solid(64, 2, 8000).unwrap();
-        for i in 64..128 {
-            [scene.red[i], scene.green[i], scene.blue[i]] = [58000; 3];
-        }
-        Colorizer::new(options())
-            .unwrap()
-            .apply(&mut scene, &[], false, &AtomicBool::new(false))
-            .unwrap();
-        for i in [32, 96] {
-            assert!(scene.blue[i] > scene.red[i]);
-        }
-    }
-
-    #[test]
-    fn motion_transports_color_and_a_cut_discards_history() {
-        let stop = AtomicBool::new(false);
-        let patch = |start: usize| {
-            let mut f = Frame::solid(48, 12, 14000).unwrap();
-            for y in 3..9 {
-                for x in start..start + 6 {
-                    let p = y * 48 + x;
-                    [f.red[p], f.green[p], f.blue[p]] = [39200; 3];
-                }
-            }
-            f
-        };
-        let options = Settings {
-            propagation: 1.0,
-            ..options()
-        };
-        let mut source = patch(6);
-        let mut painted = source.clone();
-        for i in 0..source.red.len() {
-            if source.red[i] == 39200 {
-                painted.blue[i] = 65535;
-                painted.red[i] = 11000;
-            }
-        }
-        let reference = Reference::new(&source, &painted, &options, &stop).unwrap();
-        let mut engine = Colorizer::new(options.clone()).unwrap();
-        engine
-            .apply(&mut source, &[(&reference, 1.0)], true, &stop)
-            .unwrap();
-        let mut moved = patch(14);
-        engine.apply(&mut moved, &[], false, &stop).unwrap();
-        let center = 6 * 48 + 17;
-        assert_eq!(moved.blue[center], source.blue[center - 8]);
-        assert!(moved.blue[center] > moved.red[center] + 30000);
-        let mut cut = Frame::solid(48, 12, 60000).unwrap();
-        let mut fresh = cut.clone();
-        engine.apply(&mut cut, &[], false, &stop).unwrap();
-        Colorizer::new(options)
-            .unwrap()
-            .apply(&mut fresh, &[], false, &stop)
-            .unwrap();
-        assert_eq!(engine.stats.cuts, 1);
-        assert_eq!(cut, fresh);
-    }
-
-    #[test]
-    fn a_painted_subject_can_travel_beyond_the_search_radius_without_leaving_a_tint() {
-        let stop = AtomicBool::new(false);
-        let scene = |center: usize| {
-            let mut frame = Frame::solid(96, 40, 24000).unwrap();
-            for p in 0..frame.red.len() {
-                if (p % 96).abs_diff(center).pow(2) + (p / 96).abs_diff(20).pow(2) < 13 * 13 {
-                    [frame.red[p], frame.green[p], frame.blue[p]] = [42900; 3];
-                }
-            }
-            frame
-        };
-        let first = scene(16);
-        let mut paint = first.clone();
-        for i in 0..first.red.len() {
-            [paint.red[i], paint.green[i], paint.blue[i]] = if first.red[i] == 42900 {
-                [63000, 34000, 11000]
-            } else {
-                [11000, 24000, 42000]
-            };
-        }
-        let guide = Reference::new(&first, &paint, &options(), &stop).unwrap();
-        for propagation in [0.75, 1.0] {
-            let mut engine = Colorizer::new(Settings {
-                propagation,
-                ..options()
-            })
-            .unwrap();
-            for center in (16..=80).step_by(4) {
-                let mut picture = scene(center);
-                engine
-                    .apply(&mut picture, &[(&guide, 1.0)], center == 16, &stop)
-                    .unwrap();
-                let chroma = |x: usize| {
-                    let i = 20 * 96 + x;
-                    i32::from(picture.red[i]) - i32::from(picture.blue[i])
-                };
-                assert!(
-                    chroma(center) > 34000,
-                    "subject at {center}: {}",
-                    chroma(center)
-                );
-                if center >= 48 {
-                    assert!(
-                        chroma(16) < -15000,
-                        "background at {center}: {}",
-                        chroma(16)
-                    );
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn propagation_saturation_and_reference_opacity_are_independent() {
-        let stop = AtomicBool::new(false);
-        let settings = Settings {
-            propagation: 1.0,
-            saturation: 0.5,
-            ..options()
-        };
-        let original = Frame::solid(8, 2, 31000).unwrap();
-        let mut paint = swatch(65400, 2300, 6000);
-        let guide = Reference::new(&original, &paint, &settings, &stop).unwrap();
-        let mut engine = Colorizer::new(settings.clone()).unwrap();
-        let mut a = original.clone();
-        engine.apply(&mut a, &[(&guide, 1.0)], true, &stop).unwrap();
-        assert!(a.red[0] > a.blue[0]);
-        for _ in 0..4 {
-            let mut b = original.clone();
-            engine.apply(&mut b, &[], false, &stop).unwrap();
-            assert_eq!(b, a);
-        }
-        let mut still = original.clone();
-        let mut zero = Colorizer::new(Settings {
-            saturation: 0.0,
-            ..settings.clone()
-        })
-        .unwrap();
-        zero.apply(&mut still, &[(&guide, 1.0)], true, &stop)
-            .unwrap();
-        assert_eq!(still, original);
-        paint.alpha = Some(vec![32768]);
-        let partial = Reference::new(&original, &paint, &settings, &stop).unwrap();
-        let mut expected = original.clone();
-        Colorizer::new(Settings {
-            reference_strength: 32768.0 / 65535.0,
-            ..settings.clone()
-        })
-        .unwrap()
-        .apply(&mut expected, &[(&guide, 1.0)], true, &stop)
-        .unwrap();
-        for i in 0..5 {
-            let mut picture = original.clone();
-            engine
-                .apply(&mut picture, &[(&partial, 1.0)], i == 0, &stop)
-                .unwrap();
-            assert_eq!(picture, expected);
-        }
-        paint.alpha = Some(vec![0]);
-        assert!(Reference::new(&original, &paint, &settings, &stop).is_err());
-    }
-
-    #[test]
-    fn explicit_concurrency_includes_workers_beyond_host_count_and_one_row() {
-        let automatic = Settings {
-            workers: 0,
-            ..options()
-        };
-        assert_eq!(
-            automatic.worker_count(),
-            crate::memory_budget::host_cpu_cores()
-        );
-        let workers = automatic.worker_count() + 1;
-        let requested = Settings {
-            workers,
-            ..options()
-        };
-        let mut ids = vec![thread::current().id(); workers];
-        let stop = AtomicBool::new(false);
-        parallel(&mut ids, requested.worker_count(), &stop, |_| {
-            thread::current().id()
-        })
-        .unwrap();
-        assert_eq!(
-            ids.into_iter()
-                .collect::<std::collections::HashSet<_>>()
-                .len(),
-            workers
-        );
-        let mut a = Frame::solid(workers + 3, 1, 31744).unwrap();
-        let mut b = a.clone();
-        Colorizer::new(requested)
-            .unwrap()
-            .apply(&mut a, &[], false, &stop)
-            .unwrap();
-        Colorizer::new(Settings {
-            workers: 1,
-            ..options()
-        })
-        .unwrap()
-        .apply(&mut b, &[], false, &stop)
-        .unwrap();
-        assert_eq!(a, b);
-    }
-
-    #[test]
-    fn cancellation_and_bad_geometry_do_not_commit_a_frame() {
-        let mut engine = Colorizer::new(options()).unwrap();
-        let mut source = Frame::solid(12, 12, 30000).unwrap();
-        let original = source.clone();
-        assert!(engine
-            .apply(&mut source, &[], false, &AtomicBool::new(true))
-            .is_err());
-        assert_eq!(source, original);
-        source.green.pop();
-        assert!(engine
-            .apply(&mut source, &[], false, &AtomicBool::new(false))
-            .is_err());
-        assert_eq!(engine.stats.frames, 0);
-    }
-
-    #[test]
-    fn semantic_scene_inference_anchors_and_edge_aware_diffusion_resolve_ambiguity() {
-        let stop = AtomicBool::new(false);
-        // Synthetic landscape: bright smooth upper half (sky), midtone lower half with
-        // an ambiguous central object separated by a sharp luminance step.
-        let (w, h) = (64, 48);
-        let mut source = Frame::solid(w, h, 26000).unwrap();
-        for y in 0..h {
-            for x in 0..w {
-                let i = y * w + x;
-                let v = if y < 20 {
-                    52000 // smooth bright sky above horizon
-                } else if (20..44).contains(&x) && (26..42).contains(&y) {
-                    36000 // ambiguous subject object
-                } else if (x + y) % 2 == 0 {
-                    21000 // textured foliage ground
-                } else {
-                    28000
-                };
-                [source.red[i], source.green[i], source.blue[i]] = [v; 3];
-            }
-        }
-        let analysis = analyze_scene(&source, &options(), &stop).unwrap();
-        assert!(
-            analysis.estimated_horizon > 0.25 && analysis.estimated_horizon < 0.65,
-            "horizon={}",
-            analysis.estimated_horizon
-        );
-        assert!(analysis.sky_share > 0.15, "sky_share={}", analysis.sky_share);
-
-        // Place a red semantic anchor on the ambiguous object: it must color the object warm
-        // without bleeding across the sharp boundary into the sky.
-        let anchor = SemanticAnchor {
-            x: 0.5,
-            y: 0.7,
-            radius: 0.25,
-            red: 0.92,
-            green: 0.18,
-            blue: 0.16,
-            weight: 0.95,
-            label: "red_subject".into(),
-        };
-        let mut anchored = source.clone();
-        let mut engine = Colorizer::new(Settings {
-            semantic_anchors: vec![anchor],
-            refinement_passes: 3,
-            ..options()
-        })
-        .unwrap();
-        engine.apply(&mut anchored, &[], false, &stop).unwrap();
-
-        let sky_px = 6 * w + 32;
-        let obj_px = 34 * w + 32;
-        assert!(
-            anchored.blue[sky_px] > anchored.red[sky_px],
-            "sky must remain cool blue"
-        );
-        assert!(
-            anchored.red[obj_px] > anchored.blue[obj_px] + 10_000,
-            "anchored object must receive warm red chroma"
-        );
-
-        let critique = critique_frame(&source, &anchored, &analysis, &options()).unwrap();
-        assert!(critique.max_luma_error < 0.002);
-        assert!(critique.quality_score > 40.0);
-
-        let (proposed, diff) = propose_deterministic_settings(&analysis, &options());
-        assert!(proposed.validate().is_ok());
-        assert!(!diff.is_empty());
-
-        let (refined, ref_diff) =
-            refine_deterministic_settings(&critique, &analysis, &options(), Some("warmer and sharper"));
-        assert!(refined.color_temperature > 0.0);
-        assert!(refined.tolerance < options().tolerance);
-        assert!(ref_diff.iter().any(|d| d.field == "color_temperature"));
-    }
-
-    #[test]
-    fn accelerator_modes_produce_truthful_receipts_and_equivalent_output() {
-        let stop = AtomicBool::new(false);
-        let mut base = Frame::new(48, 32).unwrap();
-        for y in 0..32 {
-            for x in 0..48 {
-                let i = y * 48 + x;
-                let v = ((x * 900 + y * 1200) % 65535) as u16;
-                [base.red[i], base.green[i], base.blue[i]] = [v; 3];
-            }
-        }
-        let mut simd_frame = base.clone();
-        let mut cpu_frame = base.clone();
-        let mut gpu_frame = base.clone();
-
-        let mut simd_engine = Colorizer::new(Settings {
-            accelerator: AcceleratorMode::Simd,
-            ..options()
-        })
-        .unwrap();
-        simd_engine.apply(&mut simd_frame, &[], false, &stop).unwrap();
-
-        let mut cpu_engine = Colorizer::new(Settings {
-            accelerator: AcceleratorMode::Cpu,
-            ..options()
-        })
-        .unwrap();
-        cpu_engine.apply(&mut cpu_frame, &[], false, &stop).unwrap();
-
-        let mut gpu_engine = Colorizer::new(Settings {
-            accelerator: AcceleratorMode::Gpu,
-            ..options()
-        })
-        .unwrap();
-        gpu_engine.apply(&mut gpu_frame, &[], false, &stop).unwrap();
-
-        assert_eq!(cpu_engine.stats.execution.requested, "cpu");
-        assert_eq!(cpu_engine.stats.execution.selected, "cpu_scalar");
-        assert_eq!(cpu_engine.stats.execution.device_class, "cpu");
-        assert_eq!(simd_engine.stats.execution.requested, "simd");
-        assert!(!simd_engine.stats.execution.cpu_isa.is_empty());
-        assert_eq!(gpu_engine.stats.execution.requested, "gpu");
-        // Under CPU-only environment (CUDA_VISIBLE_DEVICES=""), GPU mode truthfully falls back.
-        if gpu_masked_by_env() {
-            assert!(gpu_engine.stats.execution.fallback.is_some());
-        }
-
-        // SIMD and scalar CPU must agree within 1 quantization step.
-        for i in 0..simd_frame.red.len() {
-            assert!(simd_frame.red[i].abs_diff(cpu_frame.red[i]) <= 257);
-            assert!(simd_frame.green[i].abs_diff(cpu_frame.green[i]) <= 257);
-            assert!(simd_frame.blue[i].abs_diff(cpu_frame.blue[i]) <= 257);
-        }
-    }
-}

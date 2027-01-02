@@ -507,6 +507,7 @@ impl Video {
             ),
             codec: self.codec,
             config: None,
+            color: None,
             extensions,
         }
     }

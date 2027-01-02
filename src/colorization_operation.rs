@@ -75,6 +75,20 @@ fn parse_anchors(value: &Value) -> R<Vec<SemanticAnchor>> {
     Ok(anchors)
 }
 
+fn parse_prompt(value: &Value) -> R<Option<String>> {
+    match value.get("prompt") {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => {
+            let text = v.as_str().ok_or("prompt must be text")?.trim();
+            if text.is_empty() {
+                Ok(None)
+            } else {
+                Ok(Some(text.chars().take(512).collect()))
+            }
+        }
+    }
+}
+
 fn settings(input: &Value) -> R<Settings> {
     let number = |key: &str| input[key].as_f64().ok_or_else(|| format!("Invalid {key}"));
     let accelerator = match input.get("accelerator").and_then(Value::as_str) {
@@ -99,6 +113,7 @@ fn settings(input: &Value) -> R<Settings> {
         color_temperature: opt_number(input, "color_temperature", 0.0)?,
         refinement_passes: opt_index(input, "refinement_passes", 2)?,
         semantic_anchors: parse_anchors(input)?,
+        prompt: parse_prompt(input)?,
     };
     settings.validate()?;
     Ok(settings)
@@ -119,6 +134,7 @@ fn settings_to_json(s: &Settings) -> Value {
         "color_temperature": s.color_temperature,
         "refinement_passes": s.refinement_passes,
         "semantic_anchors": s.semantic_anchors.iter().map(SemanticAnchor::to_json).collect::<Vec<_>>(),
+        "prompt": s.prompt,
     })
 }
 
@@ -643,6 +659,17 @@ fn parse_ai_proposal(
             parsed_anchors.push(SemanticAnchor::from_json(entry)?);
         }
         proposed.semantic_anchors = parsed_anchors;
+    }
+
+    if let Some(prompt_val) = obj.get("prompt") {
+        if prompt_val.is_null() {
+            proposed.prompt = None;
+        } else if let Some(s) = prompt_val.as_str() {
+            let trimmed = s.trim();
+            proposed.prompt = (!trimmed.is_empty()).then(|| trimmed.chars().take(512).collect());
+        } else {
+            return Err("AI field 'prompt' must be text or null".into());
+        }
     }
 
     proposed.validate()?;
@@ -1208,11 +1235,17 @@ fn frame_from_rgba8(width: usize, height: usize, rgba: &[u8], keep_alpha: bool) 
 }
 
 pub fn preview(input: &Value) -> R<(Frame, Frame)> {
+    preview_cancellable(input, &AtomicBool::new(false))
+}
+
+pub fn preview_cancellable(input: &Value, stop: &AtomicBool) -> R<(Frame, Frame)> {
+    checkpoint(stop)?;
     let mut timeline = Timeline::new(input)?;
     let source = read_source(timeline.source, VideoSelection::Default, true)?.frame;
     let _memory = reserve_budget(frame_resident_bytes(&source).saturating_mul(2))?;
+    checkpoint(stop)?;
     let mut color = source.clone();
-    timeline.process(&mut color, &AtomicBool::new(false))?;
+    timeline.process(&mut color, stop)?;
     Ok((source, color))
 }
 
@@ -1438,6 +1471,7 @@ pub fn operation(input: &Value, stop: &AtomicBool) -> R<Value> {
         "color_temperature": timeline.settings.color_temperature,
         "refinement_passes": timeline.settings.refinement_passes,
         "semantic_anchors": timeline.settings.semantic_anchors.iter().map(SemanticAnchor::to_json).collect::<Vec<_>>(),
+        "prompt": timeline.settings.prompt,
         "scene_analysis": stats.last_scene.as_ref().map(SceneAnalysis::to_json),
         "scene_cuts": stats.cuts,
         "propagated_pixels": stats.propagated_pixels,
@@ -1510,6 +1544,7 @@ pub fn arguments(args: &[String]) -> R<String> {
             | "reference_selection"
             | "accelerator"
             | "video_codec"
+            | "prompt"
             | "feedback"
             | "candidate" => json!(value),
             "references" => {
