@@ -15666,6 +15666,7 @@ fn operation_result_lines(
                 | "audio_bitcrusher"
                 | "replay_gain_tagging"
                 | "audio_declipping"
+                | "four_xa_audio_import"
                 | "audio_phaser"
                 | "audio_reverb"
                 | "audio_dereverberation"
@@ -18786,6 +18787,7 @@ impl OperationPanel {
                 | "keyframe_restoration"
                 | "audio_bitcrusher"
                 | "audio_declipping"
+                | "four_xa_audio_import"
                 | "audio_dereverberation"
                 | "lip_sync_correction"
                 | "audio_tremolo"
@@ -18849,6 +18851,7 @@ impl OperationPanel {
                 | "intro_credits_markers"
                 | "audio_ducking"
                 | "audio_declipping"
+                | "four_xa_audio_import"
                 | "audio_dereverberation"
                 | "desktop_audio_loopback"
                 | "spectral_audio_editor"
@@ -24316,6 +24319,7 @@ impl App {
                     | "combing_detection"
             ) && field == "output";
             let declipped = self.operation.kind == "audio_declipping" && field == "output";
+            let imported_audio = self.operation.kind == "four_xa_audio_import" && field == "output";
             let stereo = self.operation.kind == "audio_stereo_widening" && field == "output";
             let ircam_output = self.operation.kind == "ircam_audio_import" && field == "output";
             let album_folder =
@@ -24365,6 +24369,7 @@ impl App {
                 "Choose the destination folder".into()
             } else if bitcrusher_folder
                 || declipped
+                || imported_audio
                 || vibrato
                 || silence_output
                 || phaser_output
@@ -24394,6 +24399,11 @@ impl App {
                     self.operation.fields.remove("overwrite");
                 } else if declipped {
                     path.push(crate::audio_declipping_media::output_name(&self.operation.source));
+                    self.operation.fields.remove("overwrite");
+                } else if imported_audio {
+                    path.push(crate::four_xa_media::output_name(std::path::Path::new(
+                        &self.operation.source,
+                    )));
                     self.operation.fields.remove("overwrite");
                 } else if self.operation.kind == "audio_dereverberation" && movie {
                     let source = std::path::Path::new(&self.operation.source);
@@ -24588,6 +24598,7 @@ impl App {
                     | "subtitle_search"
                     | "audio_bitcrusher"
                     | "audio_declipping"
+                    | "four_xa_audio_import"
                     | "audio_dereverberation"
                     | "lip_sync_correction"
                     | "audio_phaser"
@@ -25420,6 +25431,7 @@ impl App {
                         | "keyframe_restoration"
                         | "audio_bitcrusher"
                         | "audio_declipping"
+                        | "four_xa_audio_import"
                         | "audio_dereverberation"
                         | "lip_sync_correction"
                         | "audio_phaser"
@@ -30082,6 +30094,7 @@ impl App {
                     | "live_private_data_redaction"
                     | "replay_gain_tagging"
                     | "audio_declipping"
+                    | "four_xa_audio_import"
                     | "audio_dereverberation"
                     | "lip_sync_correction"
                     | "teletext_subtitles"
