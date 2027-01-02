@@ -1412,6 +1412,10 @@ pub enum Rule {
     MetadataSourcesJson,
     /// Single-file SGI output name pattern (no path separators or directory traversal).
     SgiNamePattern,
+    /// Single-component plain file name staying inside an output folder (no path separators, drive prefix, NUL, or `.`/`..`).
+    PlainFileName,
+    /// Single-component playback preview index file name (plain file name that cannot collide with control, staging, or preview image files).
+    PreviewIndexName,
     /// Optional ISO 639-1/639-2 language specification for recorded audio tracks.
     AudioTrackLanguages,
     /// Positive rational (`N/D`) or decimal frame rate text (e.g. `"25"`, `"29.97"`, `"30000/1001"`).
@@ -1827,6 +1831,14 @@ impl Rule {
                 Some(text) => validate_sgi_name_pattern(text),
                 None => Err("sgi_rgb_sequence.name_pattern must be text".to_owned()),
             },
+            Rule::PlainFileName => match value.as_text() {
+                Some(text) => validate_plain_file_name(text),
+                None => Err("the file name must be text".to_owned()),
+            },
+            Rule::PreviewIndexName => match value.as_text() {
+                Some(text) => validate_preview_index_name(text),
+                None => Err("the index file name must be text".to_owned()),
+            },
             Rule::AudioTrackLanguages => match value.as_text() {
                 Some(text) => parse_audio_track_languages(text).map(|_| ()),
                 None => Err("output.audio_track_languages must be text".to_owned()),
@@ -1969,6 +1981,66 @@ fn validate_sgi_name_pattern(raw: &str) -> Result<(), String> {
     }
     if raw.len() >= 2 && raw.as_bytes()[0].is_ascii_alphabetic() && raw.as_bytes()[1] == b':' {
         return Err("sgi_rgb_sequence.name_pattern must not carry a drive prefix".into());
+    }
+    Ok(())
+}
+
+/// Validates a single-component plain file name staying strictly inside an
+/// output directory (no path separators, traversal, drive prefixes, or NUL).
+pub fn validate_plain_file_name(raw: &str) -> Result<(), String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("the file name must not be empty".into());
+    }
+    if raw.contains('\0') {
+        return Err("the file name must not contain NUL bytes".into());
+    }
+    if raw.contains('/') || raw.contains('\\') {
+        return Err("the file name must not contain path separators".into());
+    }
+    if trimmed == "." || trimmed == ".." {
+        return Err("the file name must not reference the current or parent directory".into());
+    }
+    if trimmed.contains(':') {
+        return Err("the file name must not contain a drive prefix or colon".into());
+    }
+    let mut components = std::path::Path::new(trimmed).components();
+    if !matches!(components.next(), Some(std::path::Component::Normal(_)))
+        || components.next().is_some()
+    {
+        return Err("the file name must be a single plain file name".into());
+    }
+    Ok(())
+}
+
+/// Validates a playback preview index file name (`index_name` or
+/// `sheet_index_name`): must be a single plain file name and must not collide
+/// with reserved control/staging files or generated preview image names.
+pub fn validate_preview_index_name(raw: &str) -> Result<(), String> {
+    validate_plain_file_name(raw)?;
+    let trimmed = raw.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    if lower == "generation.state" || lower == "cancel.request" {
+        return Err(format!(
+            "the index file name '{trimmed}' conflicts with a reserved control file"
+        ));
+    }
+    if lower.starts_with(".preview-") {
+        return Err(format!(
+            "the index file name '{trimmed}' conflicts with a reserved staging file prefix"
+        ));
+    }
+    if let Some((stem, ext)) = lower.rsplit_once('.') {
+        if matches!(ext, "png" | "jpg" | "jpeg" | "webp") {
+            let digits = stem
+                .strip_prefix("chapter_")
+                .or_else(|| stem.strip_prefix("preview_"));
+            if digits.is_some_and(|d| !d.is_empty() && d.bytes().all(|b| b.is_ascii_digit())) {
+                return Err(format!(
+                    "the index file name '{trimmed}' conflicts with generated preview image names"
+                ));
+            }
+        }
     }
     Ok(())
 }
@@ -6073,6 +6145,44 @@ impl SettingsRegistry {
             self.write_layer("replay.retention_seconds", SettingValue::Int(secs), origin);
             return Ok(());
         }
+        if key == "playback_preview_thumbnails.sheet_index_name" {
+            if let (Some(candidate), Ok(existing)) = (
+                value.as_text().map(str::trim),
+                self.get("playback_preview_thumbnails.index_name"),
+            ) {
+                if existing
+                    .as_text()
+                    .map(str::trim)
+                    .is_some_and(|other| other.eq_ignore_ascii_case(candidate))
+                {
+                    return Err(RegistryError::Refused {
+                        key: descriptor.key.to_owned(),
+                        reason: format!(
+                            "sheet_index_name ('{candidate}') must differ from index_name so exporting does not overwrite the preview index"
+                        ),
+                    });
+                }
+            }
+        }
+        if key == "playback_preview_thumbnails.index_name" {
+            if let (Some(candidate), Ok(existing)) = (
+                value.as_text().map(str::trim),
+                self.get("playback_preview_thumbnails.sheet_index_name"),
+            ) {
+                if existing
+                    .as_text()
+                    .map(str::trim)
+                    .is_some_and(|other| other.eq_ignore_ascii_case(candidate))
+                {
+                    return Err(RegistryError::Refused {
+                        key: descriptor.key.to_owned(),
+                        reason: format!(
+                            "index_name ('{candidate}') must differ from sheet_index_name so exporting does not overwrite the preview index"
+                        ),
+                    });
+                }
+            }
+        }
         self.write_layer(key, value, origin);
         Ok(())
     }
@@ -7616,6 +7726,11 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         "{}",
     ),
     (
+        "playback_preview_thumbnails",
+        "Playback preview thumbnails (action generate/regenerate/cancel/export/lookup/status, source, output_dir, interval, chapter thumbnails, thumbnail size, scale filter, fit, background, labels, image format, sheet layout, name patterns, index names, range, workers, force, position)",
+        "{}",
+    ),
+    (
         "hdr_metadata",
         "High dynamic range signalling of a movie (action inspect or preserve, source, output, mode off/preserve/strict, overwrite)",
         "{}",
@@ -7719,6 +7834,11 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
     (
         "scene_collections",
         "Scene collections and profiles (list, create, show, export, import, duplicate, rename, delete, switch, detect_missing, relink, profiles_list, profiles_create, profiles_duplicate, profiles_rename, profiles_delete, profiles_export, profiles_import, profiles_apply, profiles_switch)",
+        r#"{}"#,
+    ),
+    (
+        "custom_capture_profiles",
+        "Custom capture profiles: create, update, duplicate, rename, delete, import, export, validate, apply, and record named local capture profiles for basic capture, studio recording, and streaming while preserving built-in delivery profiles (action, profile, name, new_name, from_builtin, description, target, targets, container, video_codec, audio_codec, rate_control, bitrate_kbps, max_bitrate_kbps, quality, preset, bitstream_profile, keyframe_interval_sec, bframes, width, height, scaling_mode, scaling_filter, fps_num, fps_den, fps_mode, frame_timing, audio_bitrate_kbps, audio_sample_rate_hz, audio_channels, audio_bit_depth, stream_protocol, endpoint, source, output, path, directory, overwrite, force, workers, resource_mode, batch_frames, audio_packet_batch, stream_connect_timeout_ms, digest_buffer_bytes)",
         r#"{}"#,
     ),
     (
@@ -9737,6 +9857,124 @@ static STUDIO_SPECS_7: &[DescriptorSpec] = &[
     DescriptorSpec::new(
         "contact_sheet.workers", "Contact sheet decode workers (zero picks from the budget)", ValueType::Int, Unit::Count,
         DefaultSpec::Int(0), Rule::NonNegativeU32, BOTH_MODES, 2,
+    ),
+    DescriptorSpec::new(
+        "playback_preview_thumbnails.interval_seconds", "Playback preview interval between timestamped preview images", ValueType::Float, Unit::Seconds,
+        DefaultSpec::Float(5.0), Rule::Positive, BOTH_MODES, 2,
+    ),
+    DescriptorSpec::new(
+        "playback_preview_thumbnails.chapter_thumbnails", "Playback preview draws a thumbnail for every chapter", ValueType::Bool, Unit::None,
+        DefaultSpec::Bool(true), Rule::Boolean, BOTH_MODES, 2,
+    ),
+    DescriptorSpec::new(
+        "playback_preview_thumbnails.thumbnail_width", "Playback preview thumbnail width", ValueType::Int, Unit::Pixels,
+        DefaultSpec::Int(160), Rule::PositiveU32, BOTH_MODES, 2,
+    ),
+    DescriptorSpec::new(
+        "playback_preview_thumbnails.thumbnail_height", "Playback preview thumbnail height (zero keeps the source aspect)", ValueType::Int, Unit::Pixels,
+        DefaultSpec::Int(0), Rule::NonNegativeU32, BOTH_MODES, 2,
+    ),
+    DescriptorSpec::new(
+        "playback_preview_thumbnails.scale_filter", "Playback preview thumbnail resampling filter", ValueType::Text, Unit::Choice,
+        DefaultSpec::Text("bilinear"),
+        Rule::Choice(&["nearest", "bilinear", "box"]),
+        BOTH_MODES, 2,
+    ),
+    DescriptorSpec::new(
+        "playback_preview_thumbnails.fit", "Playback preview thumbnail fit", ValueType::Text, Unit::Choice,
+        DefaultSpec::Text("contain"),
+        Rule::Choice(&["contain", "stretch", "crop"]),
+        BOTH_MODES, 2,
+    ),
+    DescriptorSpec::new(
+        "playback_preview_thumbnails.format", "Playback preview image format", ValueType::Text, Unit::Choice,
+        DefaultSpec::Text("png"),
+        Rule::Choice(&["png", "jpeg", "webp"]),
+        BOTH_MODES, 2,
+    ),
+    DescriptorSpec::new(
+        "playback_preview_thumbnails.background", "Playback preview background colour as #RRGGBB", ValueType::Text, Unit::None,
+        DefaultSpec::Text("#000000"), Rule::Text, BOTH_MODES, 2,
+    ),
+    DescriptorSpec::new(
+        "playback_preview_thumbnails.label_timestamp", "Playback preview draws a timestamp on every preview image", ValueType::Bool, Unit::None,
+        DefaultSpec::Bool(false), Rule::Boolean, BOTH_MODES, 2,
+    ),
+    DescriptorSpec::new(
+        "playback_preview_thumbnails.label_chapter", "Playback preview draws a chapter title on every preview image", ValueType::Bool, Unit::None,
+        DefaultSpec::Bool(false), Rule::Boolean, BOTH_MODES, 2,
+    ),
+    DescriptorSpec::new(
+        "playback_preview_thumbnails.label_px", "Playback preview label text size in pixels", ValueType::Int, Unit::Pixels,
+        DefaultSpec::Int(14), Rule::PositiveU32, BOTH_MODES, 2,
+    ),
+    DescriptorSpec::new(
+        "playback_preview_thumbnails.label_color", "Playback preview label colour as #RRGGBB", ValueType::Text, Unit::None,
+        DefaultSpec::Text("#FFFFFF"), Rule::Text, BOTH_MODES, 2,
+    ),
+    DescriptorSpec::new(
+        "playback_preview_thumbnails.sheet_rows", "Playback preview sheet rows per page", ValueType::Int, Unit::Count,
+        DefaultSpec::Int(4), Rule::PositiveU32, BOTH_MODES, 2,
+    ),
+    DescriptorSpec::new(
+        "playback_preview_thumbnails.sheet_columns", "Playback preview sheet columns per page", ValueType::Int, Unit::Count,
+        DefaultSpec::Int(5), Rule::PositiveU32, BOTH_MODES, 2,
+    ),
+    DescriptorSpec::new(
+        "playback_preview_thumbnails.sheet_spacing", "Playback preview sheet spacing between cells", ValueType::Int, Unit::Pixels,
+        DefaultSpec::Int(8), Rule::NonNegativeU32, BOTH_MODES, 2,
+    ),
+    DescriptorSpec::new(
+        "playback_preview_thumbnails.sheet_margin", "Playback preview sheet margin around the page", ValueType::Int, Unit::Pixels,
+        DefaultSpec::Int(8), Rule::NonNegativeU32, BOTH_MODES, 2,
+    ),
+    DescriptorSpec::new(
+        "playback_preview_thumbnails.sheet_cell_width", "Playback preview sheet cell width (zero uses the preview image size)", ValueType::Int, Unit::Pixels,
+        DefaultSpec::Int(0), Rule::NonNegativeU32, BOTH_MODES, 2,
+    ),
+    DescriptorSpec::new(
+        "playback_preview_thumbnails.sheet_cell_height", "Playback preview sheet cell height (zero uses the preview image size)", ValueType::Int, Unit::Pixels,
+        DefaultSpec::Int(0), Rule::NonNegativeU32, BOTH_MODES, 2,
+    ),
+    DescriptorSpec::new(
+        "playback_preview_thumbnails.sheet_name_pattern", "Playback preview sheet output name pattern ({name}, {page}, {pages}, {format})", ValueType::Text, Unit::None,
+        DefaultSpec::Text("{name}_preview_sheet_{page}"), Rule::PlainFileName, BOTH_MODES, 2,
+    ),
+    DescriptorSpec::new(
+        "playback_preview_thumbnails.output_dir", "Playback preview set folder (empty places it beside the source)", ValueType::Text, Unit::Folder,
+        DefaultSpec::Text(""), Rule::OutputFolder, BOTH_MODES, 2,
+    ),
+    DescriptorSpec::new(
+        "playback_preview_thumbnails.index_name", "Playback preview index file name", ValueType::Text, Unit::None,
+        DefaultSpec::Text("preview_index.json"), Rule::PreviewIndexName, BOTH_MODES, 2,
+    ),
+    DescriptorSpec::new(
+        "playback_preview_thumbnails.sheet_index_name", "Playback preview sheet index file name", ValueType::Text, Unit::None,
+        DefaultSpec::Text("preview_sheet_index.json"), Rule::PreviewIndexName, BOTH_MODES, 2,
+    ),
+    DescriptorSpec::new(
+        "playback_preview_thumbnails.cache_max_bytes", "Maximum retained bytes for the player preview thumbnail cache (0 for automatic R16 memory budget)", ValueType::Int, Unit::Bytes,
+        DefaultSpec::Int(0), Rule::NonNegativeU64, BOTH_MODES, 2,
+    ),
+    DescriptorSpec::new(
+        "playback_preview_thumbnails.start_ms", "Playback preview range start in milliseconds (zero starts at the first frame)", ValueType::Int, Unit::Milliseconds,
+        DefaultSpec::Int(0), Rule::NonNegativeU64, BOTH_MODES, 2,
+    ),
+    DescriptorSpec::new(
+        "playback_preview_thumbnails.end_ms", "Playback preview range end in milliseconds (zero ends at the last frame)", ValueType::Int, Unit::Milliseconds,
+        DefaultSpec::Int(0), Rule::NonNegativeU64, BOTH_MODES, 2,
+    ),
+    DescriptorSpec::new(
+        "playback_preview_thumbnails.workers", "Playback preview decode workers (zero picks from the budget)", ValueType::Int, Unit::Count,
+        DefaultSpec::Int(0), Rule::NonNegativeU32, BOTH_MODES, 2,
+    ),
+    DescriptorSpec::new(
+        "playback_preview_thumbnails.force", "Playback preview regenerates the set even when the source has not changed", ValueType::Bool, Unit::None,
+        DefaultSpec::Bool(false), Rule::Boolean, BOTH_MODES, 2,
+    ),
+    DescriptorSpec::new(
+        "playback_preview_thumbnails.position_ms", "Playback preview lookup time in milliseconds", ValueType::Int, Unit::Milliseconds,
+        DefaultSpec::Int(0), Rule::NonNegativeU64, BOTH_MODES, 2,
     ),
     DescriptorSpec::new(
         "hdr_metadata.mode", "High dynamic range signalling kept when a movie is copied", ValueType::Text, Unit::Choice,
@@ -13895,6 +14133,177 @@ static STUDIO_SPECS_16: &[DescriptorSpec] = &[
         1,
     ),
     DescriptorSpec::new(
+        "capture.active_profile",
+        "Active custom capture profile",
+        ValueType::Text,
+        Unit::None,
+        DefaultSpec::Text(""),
+        Rule::Text,
+        BOTH_MODES,
+        1,
+    ),
+    DescriptorSpec::new(
+        "capture.basic_profile",
+        "Active custom capture profile for basic capture",
+        ValueType::Text,
+        Unit::None,
+        DefaultSpec::Text(""),
+        Rule::Text,
+        BOTH_MODES,
+        1,
+    ),
+    DescriptorSpec::new(
+        "capture.studio_profile",
+        "Active custom capture profile for studio recording",
+        ValueType::Text,
+        Unit::None,
+        DefaultSpec::Text(""),
+        Rule::Text,
+        BOTH_MODES,
+        1,
+    ),
+    DescriptorSpec::new(
+        "capture.stream_profile",
+        "Active custom capture profile for live streaming",
+        ValueType::Text,
+        Unit::None,
+        DefaultSpec::Text(""),
+        Rule::Text,
+        BOTH_MODES,
+        1,
+    ),
+    DescriptorSpec::new(
+        "custom_capture_profiles.directory",
+        "Custom capture profiles folder (empty for default)",
+        ValueType::Text,
+        Unit::Folder,
+        DefaultSpec::Text(""),
+        Rule::Text,
+        BOTH_MODES,
+        1,
+    ),
+    DescriptorSpec::new(
+        "custom_capture_profiles.default_target",
+        "Default target for applying custom capture profiles",
+        ValueType::Text,
+        Unit::Choice,
+        DefaultSpec::Text("studio"),
+        Rule::Choice(&["studio", "basic", "streaming", "all"]),
+        BOTH_MODES,
+        1,
+    ),
+    DescriptorSpec::new(
+        "custom_capture_profiles.default_container",
+        "Default container for new custom capture profiles",
+        ValueType::Text,
+        Unit::Choice,
+        DefaultSpec::Text("mp4"),
+        Rule::Choice(&["mp4", "hybrid_mp4", "fmp4", "mkv", "webm", "mov", "ts", "flv"]),
+        BOTH_MODES,
+        1,
+    ),
+    DescriptorSpec::new(
+        "custom_capture_profiles.default_video_codec",
+        "Default video codec for new custom capture profiles",
+        ValueType::Text,
+        Unit::Choice,
+        DefaultSpec::Text("h264"),
+        Rule::Choice(&[
+            "h264",
+            "h264_intra",
+            "avc_intra",
+            "hevc",
+            "av1",
+            "vp8",
+            "prores_proxy",
+            "prores_lt",
+            "prores_422",
+            "prores_422_hq",
+            "prores_4444",
+            "prores_4444_xq",
+            "dnxhr_lb",
+            "dnxhr_sq",
+            "dnxhr_hq",
+            "dnxhr_hqx",
+            "dnxhr_444",
+            "dnxhd",
+            "ffv1",
+            "mjpeg",
+        ]),
+        BOTH_MODES,
+        1,
+    ),
+    DescriptorSpec::new(
+        "custom_capture_profiles.default_audio_codec",
+        "Default audio codec for new custom capture profiles",
+        ValueType::Text,
+        Unit::Choice,
+        DefaultSpec::Text("aac"),
+        Rule::Choice(&["aac", "pcm", "flac", "ac3", "vorbis"]),
+        BOTH_MODES,
+        1,
+    ),
+    DescriptorSpec::new(
+        "custom_capture_profiles.default_scaling_mode",
+        "Default scaling mode for new custom capture profiles",
+        ValueType::Text,
+        Unit::Choice,
+        DefaultSpec::Text("fit"),
+        Rule::Choice(&["source", "fit", "fill", "stretch", "upscale"]),
+        BOTH_MODES,
+        1,
+    ),
+    DescriptorSpec::new(
+        "custom_capture_profiles.default_scaling_filter",
+        "Default scaling filter for new custom capture profiles",
+        ValueType::Text,
+        Unit::Choice,
+        DefaultSpec::Text("lanczos"),
+        Rule::Choice(&["lanczos", "bicubic", "bilinear", "area"]),
+        BOTH_MODES,
+        1,
+    ),
+    DescriptorSpec::new(
+        "custom_capture_profiles.batch_frames",
+        "Video frame batch size for capture profile recording (0 for automatic)",
+        ValueType::Int,
+        Unit::Count,
+        DefaultSpec::Int(0),
+        Rule::NonNegative,
+        BOTH_MODES,
+        1,
+    ),
+    DescriptorSpec::new(
+        "custom_capture_profiles.audio_packet_batch",
+        "Audio packets decoded per chunk during capture profile recording (0 for automatic)",
+        ValueType::Int,
+        Unit::Count,
+        DefaultSpec::Int(0),
+        Rule::NonNegative,
+        BOTH_MODES,
+        1,
+    ),
+    DescriptorSpec::new(
+        "custom_capture_profiles.stream_connect_timeout_ms",
+        "Live streaming transport connect timeout in milliseconds",
+        ValueType::Int,
+        Unit::Milliseconds,
+        DefaultSpec::Int(5_000),
+        Rule::Positive,
+        BOTH_MODES,
+        1,
+    ),
+    DescriptorSpec::new(
+        "custom_capture_profiles.digest_buffer_bytes",
+        "Streaming file digest I/O buffer size in bytes",
+        ValueType::Int,
+        Unit::Bytes,
+        DefaultSpec::Int(65_536),
+        Rule::Positive,
+        BOTH_MODES,
+        1,
+    ),
+    DescriptorSpec::new(
         "legacy_intake.default_output_container",
         "Default output container for legacy intake conversion",
         ValueType::Text,
@@ -15198,6 +15607,12 @@ static STUDIO_SPECS_18: &[DescriptorSpec] = &[
             &["none", "cinema_warm", "broadcast_crisp", "noir", "hdr_punch", "vintage_film"],
         ),
         (
+            "video.scaling_mode",
+            "Output resolution scaling mode",
+            "stretch",
+            &["source", "fit", "fill", "stretch", "upscale"],
+        ),
+        (
             "video.downscale_filter",
             "Canvas downscale filter",
             "lanczos",
@@ -15623,6 +16038,9 @@ static STUDIO_INTS: &[(&str, &str, i64, Unit, Rule)] = &[
         ("output.buffer_size_kbps", "Rate-control VBV buffer (zero auto)", 0, Unit::KilobitsPerSecond, Rule::NonNegative),
         ("output.qp_crf", "Constant quality QP / CRF level", 18, Unit::Level, Rule::NonNegative),
         ("output.keyframe_interval_sec", "Keyframe interval (zero auto)", 2, Unit::Seconds, Rule::NonNegative),
+        // Bounded by the unsigned 8-bit encoder field (`u8::MIN..=u8::MAX`, 0..=255)
+        // in `ContainerEncodeOptions::bframes` and `H264Config::b_frames`; no video
+        // codec standard in this set defines a separate B-frame count limit.
         ("output.bframes", "Consecutive B-frames", 2, Unit::Count, Rule::BoundedInt { min: 0, max: u8::MAX as i64 }),
         ("output.lookahead_frames", "Encoder lookahead frames", 4, Unit::Count, Rule::NonNegative),
         ("output.split_minutes", "Split recording interval", 0, Unit::Minutes, Rule::NonNegative),
@@ -16596,6 +17014,8 @@ pub fn setting_category(key: &str) -> &'static str {
         || key.starts_with("cap.")
         || key.starts_with("capture.")
         || key.starts_with("capture_performance.")
+        || key.starts_with("custom_capture_profiles.")
+        || key == "custom_capture_profiles"
         || key.starts_with("recording.")
         || key.starts_with("web_page.")
         || key.starts_with("radio.")
