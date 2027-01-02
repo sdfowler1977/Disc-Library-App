@@ -4,7 +4,7 @@
   "id": "widget.disc-library.operations",
   "surface_identity": "page.disc-library.operations",
   "title": "Operations",
-  "content_digest": "sha256:286a569d1e408f9b0d910ee26c2184cc680ea7d4f3d2cd2b6574cf9183e6a33e",
+  "content_digest": "sha256:86ea87b95918b9fc3d79543e11b06f1891c179c6bfa1e83cc42e97f745aa519c",
   "controls": {
     "teletext_subtitles": {
       "label": "Teletext subtitles",
@@ -2868,7 +2868,7 @@
         "profile:text",
         "name:text",
         "new_name:text",
-        "from_builtin:choice:|archival-master|home-theater-4k-hdr|living-room-1080p|portable|8k-ready|broadcast-mastering|web-streaming|mobile-playback|dvd-video|blu-ray|editing-intermediate",
+        "from_builtin:choice:|archival-master|home-theater-4k-hdr|living-room-1080p|portable|8k-ready|broadcast-mastering|web-streaming|mobile-playback|optical-dvd|optical-bluray|editing-intermediate",
         "description:text",
         "target:choice:studio|basic|streaming|all",
         "targets:text",
