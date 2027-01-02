@@ -6191,6 +6191,7 @@ pub(super) fn execute_video(x: &Value) -> Result<Value, String> {
             enc_opts.cfr = matches!(timeline.timing, Timing::Constant(_));
             enc_opts.video_codec = match video_codec {
                 VideoCodecChoice::HevcIntra => RecordingVideoCodec::Hevc,
+                VideoCodecChoice::Vp8 => RecordingVideoCodec::Vp8,
                 _ => RecordingVideoCodec::H264,
             };
             enc_opts.video_bit_depth = out_bit_depth;
@@ -6861,5 +6862,81 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn webm_default_codec_and_incompatible_codec_rejection_in_delivery_plan() {
+        let auto_opts = Options::parse(&Map::new()).unwrap();
+        let webm_plan = resolve_video_codec(
+            &auto_opts,
+            VideoContainer::WebM,
+            8,
+            ChromaSubsampling::Yuv420,
+            false,
+            ColorMetadata::bt709(),
+        )
+        .unwrap();
+        assert_eq!(webm_plan.video_codec, VideoCodecChoice::Vp8);
+        assert_eq!(webm_plan.audio_codec, AudioCodecChoice::Vorbis);
+
+        let mut explicit_vp8 = Map::new();
+        explicit_vp8.insert("video_codec".into(), json!("vp8"));
+        let vp8_plan = resolve_video_codec(
+            &Options::parse(&explicit_vp8).unwrap(),
+            VideoContainer::WebM,
+            8,
+            ChromaSubsampling::Yuv420,
+            false,
+            ColorMetadata::bt709(),
+        )
+        .unwrap();
+        assert_eq!(vp8_plan.video_codec, VideoCodecChoice::Vp8);
+        assert_eq!(vp8_plan.audio_codec, AudioCodecChoice::Vorbis);
+
+        for incompatible in ["h264", "h264_intra", "hevc_intra", "v210", "yuv16", "rgba16"] {
+            let mut fields = Map::new();
+            fields.insert("video_codec".into(), json!(incompatible));
+            let err = resolve_video_codec(
+                &Options::parse(&fields).unwrap(),
+                VideoContainer::WebM,
+                8,
+                ChromaSubsampling::Yuv420,
+                false,
+                ColorMetadata::bt709(),
+            )
+            .err()
+            .unwrap_or_else(|| panic!("WebM must reject incompatible codec {incompatible}"));
+            assert!(
+                !err.is_empty(),
+                "WebM refusal for {incompatible} must produce a non-empty error"
+            );
+        }
+
+        // Default behavior for non-WebM containers remains H.264 for 8-bit 4:2:0 SDR.
+        for other in [
+            VideoContainer::Mp4,
+            VideoContainer::HybridMp4,
+            VideoContainer::Fmp4,
+            VideoContainer::Mov,
+            VideoContainer::Mkv,
+            VideoContainer::Avi,
+            VideoContainer::Ts,
+            VideoContainer::Flv,
+        ] {
+            let plan = resolve_video_codec(
+                &auto_opts,
+                other,
+                8,
+                ChromaSubsampling::Yuv420,
+                false,
+                ColorMetadata::bt709(),
+            )
+            .unwrap();
+            assert_eq!(
+                plan.video_codec,
+                VideoCodecChoice::H264,
+                "default 8-bit 4:2:0 SDR codec for {other:?} must remain H.264"
+            );
+        }
     }
 }

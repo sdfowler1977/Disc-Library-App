@@ -4411,3 +4411,123 @@ fn disk_spooled_cpu_resample_matches_in_memory_on_real_wav_material() {
         );
     }
 }
+
+#[test]
+fn webm_default_codec_selects_vp8_and_rejects_incompatible_explicit_codecs() {
+    let work = Work::new("webm-default-codec");
+    let source = synth_movie(&work, "source.mp4");
+
+    // 1. Default `.webm` output with no `video_codec` chooses VP8 + Vorbis via CLI.
+    let default_webm = work.file("default.webm");
+    let r_default = work.cli(
+        "time_remap",
+        json!({"source": source, "output": default_webm, "speed": 1.0, "interpolation": "blend"}),
+    );
+    assert_eq!(r_default["video_frames"], 24);
+    assert_eq!(r_default["execution"]["precision"]["video_codec"], "vp8");
+    assert_eq!(r_default["execution"]["precision"]["audio_codec"], "vorbis");
+    let default_bytes = fs::read(&default_webm).unwrap();
+    assert_eq!(&default_bytes[..4], &[0x1A, 0x45, 0xDF, 0xA3]);
+    assert!(default_bytes.windows(4).any(|w| w == b"webm"));
+    assert!(default_bytes.windows(5).any(|w| w == b"V_VP8"));
+    assert!(default_bytes.windows(8).any(|w| w == b"A_VORBIS"));
+    let default_track = media_pipeline::mkv::extract_mkv_video_any(&default_webm)
+        .unwrap()
+        .expect("default WebM video track must parse");
+    assert_eq!(default_track.codec_id, "V_VP8");
+    assert_eq!(default_track.packets.len(), 24);
+
+    // 2. Explicit compatible `video_codec: "vp8"` on `.webm` is preserved.
+    let explicit_vp8 = work.file("explicit-vp8.webm");
+    let r_vp8 = work.cli(
+        "time_remap",
+        json!({
+            "source": source,
+            "output": explicit_vp8,
+            "speed": 1.0,
+            "interpolation": "blend",
+            "video_codec": "vp8"
+        }),
+    );
+    assert_eq!(r_vp8["video_frames"], 24);
+    assert_eq!(r_vp8["execution"]["precision"]["video_codec"], "vp8");
+    let vp8_bytes = fs::read(&explicit_vp8).unwrap();
+    assert!(vp8_bytes.windows(4).any(|w| w == b"webm"));
+    assert!(vp8_bytes.windows(5).any(|w| w == b"V_VP8"));
+    let vp8_track = media_pipeline::mkv::extract_mkv_video_any(&explicit_vp8)
+        .unwrap()
+        .expect("explicit VP8 WebM video track must parse");
+    assert_eq!(vp8_track.codec_id, "V_VP8");
+    assert_eq!(vp8_track.packets.len(), 24);
+
+    // 3. Explicit incompatible codecs on `.webm` fail with a scoped error and leave no file.
+    for bad_codec in ["h264", "h264_intra", "hevc_intra"] {
+        let bad_out = work.file(&format!("reject-{bad_codec}.webm"));
+        let err = work.cli_fail(
+            "time_remap",
+            &json!({
+                "source": source,
+                "output": bad_out,
+                "speed": 1.0,
+                "interpolation": "blend",
+                "video_codec": bad_codec
+            })
+            .to_string(),
+        );
+        assert!(
+            err.to_ascii_lowercase().contains("webm"),
+            "incompatible WebM codec {bad_codec} must report a scoped WebM error, got: {err}"
+        );
+        assert!(
+            !bad_out.exists(),
+            "rejected WebM output for {bad_codec} must not leave a partial file"
+        );
+    }
+
+    // 4. Default behavior for other containers (e.g. `.mp4`) remains H.264.
+    let default_mp4 = work.file("default.mp4");
+    let r_mp4 = work.cli(
+        "time_remap",
+        json!({"source": source, "output": default_mp4, "speed": 1.0, "interpolation": "blend"}),
+    );
+    assert_eq!(r_mp4["video_frames"], 24);
+    assert_eq!(r_mp4["execution"]["precision"]["video_codec"], "h264");
+    assert_eq!(footage::read(&default_mp4).unwrap().frames.len(), 24);
+
+    // 5. Served RPC (MCP) ordinary WebM success + scoped incompatible failure + healthy recovery.
+    let server = Server::start(&work);
+    let rpc_bad = work.file("rpc-reject-h264.webm");
+    let rpc_err = server.tool_fail(
+        "time_remap",
+        json!({
+            "source": source,
+            "output": rpc_bad,
+            "speed": 1.0,
+            "interpolation": "blend",
+            "video_codec": "h264"
+        }),
+    );
+    assert!(
+        rpc_err.to_ascii_lowercase().contains("webm"),
+        "served RPC must reject explicit h264 for WebM with a scoped error, got: {rpc_err}"
+    );
+    assert!(!rpc_bad.exists());
+
+    // After the scoped failure, the same served RPC instance still serves an ordinary `.webm` export.
+    let rpc_ok = work.file("rpc-default.webm");
+    let r_rpc = server.tool(
+        "time_remap",
+        json!({"source": source, "output": rpc_ok, "speed": 1.0, "interpolation": "blend"}),
+    );
+    assert_eq!(r_rpc["video_frames"], 24);
+    assert_eq!(r_rpc["execution"]["precision"]["video_codec"], "vp8");
+    assert_eq!(r_rpc["execution"]["precision"]["audio_codec"], "vorbis");
+    let rpc_bytes = fs::read(&rpc_ok).unwrap();
+    assert!(rpc_bytes.windows(4).any(|w| w == b"webm"));
+    assert!(rpc_bytes.windows(5).any(|w| w == b"V_VP8"));
+    let rpc_track = media_pipeline::mkv::extract_mkv_video_any(&rpc_ok)
+        .unwrap()
+        .expect("served RPC WebM video track must parse");
+    assert_eq!(rpc_track.codec_id, "V_VP8");
+    assert_eq!(rpc_track.packets.len(), 24);
+}
