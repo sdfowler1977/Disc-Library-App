@@ -7094,6 +7094,12 @@ pub fn validate_descriptor_value(
             return Err("Choose an even movie dimension of at least 16 or zero for Auto".into());
         }
     }
+    if descriptor.key == "enc.target_height" {
+        let height = value.as_int().unwrap_or(-1);
+        if height != 0 && !(16..=4320).contains(&height) {
+            return Err("enc.target_height must be 0 or an even height between 16 and 4320".into());
+        }
+    }
     if descriptor.key == "restore_presets.target_height" {
         let height = value.as_int().unwrap_or(-1);
         if height != 0 && !(16..=4320).contains(&height) {
