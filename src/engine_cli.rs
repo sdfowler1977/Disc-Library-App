@@ -2832,6 +2832,44 @@ pub(crate) fn validate_strict_operation_fields(
         "output_projector" => {
             crate::output_projector::validate_request_fields(fields)?;
         }
+        "delivery_presets" => {
+            let action = match fields.get("action") {
+                None | Some(Value::Null) => {
+                    return Err(
+                        "The delivery preset operation needs an action: list, catalog, plan, add, replace, remove, import or export."
+                            .into(),
+                    );
+                }
+                Some(v) => v
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or("The delivery preset action must be text")?,
+            };
+            let allowed: &[&str] = match action {
+                "list" | "catalog" => &["action", "catalog", "overrides"],
+                "export" => &["action", "catalog", "overrides", "output", "overwrite"],
+                "plan" => &["action", "preset", "duration_seconds", "catalog", "overrides"],
+                "add" | "replace" => &["action", "preset", "catalog"],
+                "remove" => &["action", "preset", "catalog"],
+                "import" => &["action", "file", "catalog"],
+                other => {
+                    return Err(format!(
+                        "The delivery preset operation has no {other:?} action."
+                    ))
+                }
+            };
+            reject_unknown_fields(
+                &Value::Object(fields.clone()),
+                "delivery_presets",
+                allowed,
+            )?;
+            if let Some(overwrite) = fields.get("overwrite") {
+                if !overwrite.is_boolean() {
+                    return Err("The export overwrite flag must be a boolean true or false.".into());
+                }
+            }
+        }
         "audio_track_splitter" => {
             let action = match fields.get("action") {
                 None => "analyze",
@@ -3697,6 +3735,14 @@ list, show, plan, apply, status, save, duplicate, delete, import, export and pre
                 }
                 if !allowed.contains(&key.as_str()) {
                     return Err(format!("Unknown surround_upmix field {key:?}"));
+                }
+            }
+        }
+        "subtitle_alignment" => {
+            let allowed = crate::subtitle_alignment::FIELDS;
+            for (key, _value) in fields {
+                if !allowed.contains(&key.as_str()) {
+                    return Err(format!("Unknown subtitle_alignment field {key:?}"));
                 }
             }
         }
@@ -8452,6 +8498,7 @@ pub fn operation_arguments(name: &str, args: &[String]) -> R<String> {
             | "library_tag_naming"
             | "library_search"
             | "actor_director_tag_search"
+            | "delivery_presets"
             | "captions"
             | "timecode_slate"
             | "render_delay"
@@ -9359,6 +9406,9 @@ fn operation_defaults_inner(
     if name == "audio_stereo_widening" {
         crate::stereo_media::validate_defaults(&values)?;
     }
+    if name == "ircam_audio_import" {
+        crate::ircam_audio_import::validate_defaults(&values)?;
+    }
     if name == "au_import" {
         crate::au_import::validate_defaults(&values)?;
     }
@@ -9373,6 +9423,9 @@ fn operation_defaults_inner(
     }
     if name == "surround_upmix" {
         crate::surround_upmix::validate_defaults(&values)?;
+    }
+    if name == "subtitle_alignment" {
+        crate::subtitle_alignment::validate_defaults(&values)?;
     }
     if name == "flanger_effect" {
         crate::flanger_effect::validate_defaults(&values)?;
@@ -9480,6 +9533,9 @@ fn operation_defaults_inner(
     }
     if name == "jpeg_sequence" {
         crate::jpeg_sequence::validate_defaults(&Value::Object(values.clone()))?;
+    }
+    if name == "delivery_presets" {
+        crate::delivery_presets::validate_defaults(&values)?;
     }
     if name == "disc_identify" {
         validate_disc_identify_input(&Value::Object(values.clone()))?;
@@ -9879,6 +9935,9 @@ pub(crate) fn validate_dotted_operation_setting(
     }
     if let Some(field) = key.strip_prefix("audials_autotag.") {
         crate::audials_autotag::validate_default_field(field, value.to_json())?;
+    }
+    if let Some(field) = key.strip_prefix("delivery_presets.") {
+        crate::delivery_presets::validate_default_field(field, value.to_json())?;
     }
     Ok(())
 }
@@ -10308,6 +10367,10 @@ pub fn operation_cancellable(
             let x = operation_input(name, input, false)?;
             crate::composition_outputs::operation(&x, Some(cancel))
         }
+        "ircam_audio_import" => {
+            let x = operation_input(name, input, false)?;
+            crate::ircam_audio_import::operation(&x, cancel)
+        }
         "combing_detection" => {
             sync_memory_budget_settings()?;
             let x = operation_input(name, input, false)?;
@@ -10657,6 +10720,10 @@ pub(crate) fn stereo_panel_defaults() -> R<Value> {
     merged_operation_fields("audio_stereo_widening", &json!({}), true, true)
 }
 
+pub(crate) fn ircam_panel_defaults() -> R<Value> {
+    merged_operation_fields("ircam_audio_import", &json!({}), true, true)
+}
+
 pub(crate) fn keyframe_panel_defaults() -> R<Value> {
     merged_operation_fields("keyframe_restoration", &json!({}), true, true)
 }
@@ -10834,6 +10901,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
             | "portable_device_transfer"
             | "library_search"
             | "actor_director_tag_search"
+            | "delivery_presets"
             | "captions"
             | "timecode_slate"
             | "render_delay"
@@ -11076,10 +11144,13 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
             ("timeout_ms", "library.credits.timeout_ms"),
             ("conflict_policy", "library.credits.conflict_policy"),
             ("workers", "library.credits.workers"),
+            ("source_workers", "library.credits.source_workers"),
             ("include_nfo", "library.credits.include_nfo"),
             ("write_nfo", "library.credits.write_nfo"),
         ] {
-            if explicit.contains_key(field) {
+            if explicit.contains_key(field)
+                || (field == "source_workers" && explicit.contains_key("workers"))
+            {
                 continue;
             }
             if let Ok((saved, origin)) = settings.get_with_origin(key) {
@@ -11286,6 +11357,16 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
     } else {
         None
     };
+    let delivery_presets_action = if name == "delivery_presets" {
+        explicit
+            .get("action")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+    } else {
+        None
+    };
     if gui
         && !matches!(
             name,
@@ -11298,6 +11379,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
                 | "audio_vibrato"
                 | "audio_phaser"
                 | "audio_stereo_widening"
+                | "ircam_audio_import"
                 | "audio_tremolo"
                 | "au_import"
                 | "media_version_grouping"
@@ -11354,8 +11436,10 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
         } else if matches!(
             name,
             "scene_collections"
+                | "delivery_presets"
                 | "ab_compare"
                 | "audio_track_splitter"
+                | "subtitle_alignment"
                 | "music_video_rip"
                 | "conversion_profiles"
                 | "scene_cut"
@@ -11419,6 +11503,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
             "network_delivery"
                 | "memory_budget"
                 | "library_catalog"
+                | "delivery_presets"
                 | "restore_presets"
                 | "ab_compare"
                 | "per_app_audio"
@@ -11429,6 +11514,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
                 | "loudness_normalizer"
                 | "audio_reverb"
                 | "surround_upmix"
+                | "subtitle_alignment"
                 | "flanger_effect"
                 | "spectral_audio_editor"
                 | "audio_fingerprint"
@@ -11444,6 +11530,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
                     "retry_backoff_ms",
                     "reserve_bytes",
                 ],
+                "delivery_presets" => crate::delivery_presets::SAVED_DEFAULT_FIELDS,
                 "library_tag_naming" => crate::library_tag_naming::SAVED_DEFAULT_FIELDS,
                 "memory_budget" => &["mode", "ceiling_bytes", "reserve_bytes"],
                 "ab_compare" => AB_COMPARE_SAVED_FIELDS,
@@ -11464,6 +11551,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
                 "loudness_normalizer" => crate::loudness_normalizer::SAVED_DEFAULT_FIELDS,
                 "audio_reverb" => crate::audio_reverb::SAVED_DEFAULT_FIELDS,
                 "surround_upmix" => crate::surround_upmix::SAVED_DEFAULT_FIELDS,
+                "subtitle_alignment" => crate::subtitle_alignment::SAVED_DEFAULT_FIELDS,
                 "flanger_effect" => crate::flanger_effect::SAVED_DEFAULT_FIELDS,
                 "spectral_audio_editor" => crate::spectral_audio_editor::SAVED_DEFAULT_FIELDS,
                 "audio_fingerprint" => crate::audio_fingerprint::SAVED_DEFAULT_FIELDS,
@@ -11498,6 +11586,9 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
             if name == "surround_upmix" {
                 crate::surround_upmix::validate_defaults(&saved_map)?;
             }
+            if name == "subtitle_alignment" {
+                crate::subtitle_alignment::validate_defaults(&saved_map)?;
+            }
             if name == "flanger_effect" {
                 crate::flanger_effect::validate_defaults(&saved_map)?;
             }
@@ -11515,6 +11606,9 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
             }
             if name == "intro_credits_markers" {
                 crate::intro_credits_markers::validate_defaults(&saved_map)?;
+            }
+            if name == "delivery_presets" {
+                crate::delivery_presets::validate_defaults(&saved_map)?;
             }
         } else if matches!(
             name,
@@ -11620,6 +11714,18 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
                     fields.insert(k, v);
                 }
             }
+        } else if let Some(dp_action) = delivery_presets_action.as_deref() {
+            for (k, v) in saved_map {
+                let keep = match k.as_str() {
+                    "catalog" => true,
+                    "overrides" => matches!(dp_action, "list" | "catalog" | "plan" | "export"),
+                    "duration_seconds" => dp_action == "plan",
+                    _ => false,
+                };
+                if keep {
+                    fields.insert(k, v);
+                }
+            }
         } else if name == "output_projector" && output_projector_action == "configure" {
             // `configure` writes only the settings explicitly supplied in this request;
             // prior persisted defaults must never masquerade as newly configured fields.
@@ -11700,6 +11806,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
         "watch_state" => Some("watch_state."),
         "subtitle_search" => Some("subtitle_search."),
         "subtitle_translation" => Some("subtitle_translation."),
+        "delivery_presets" => Some("delivery_presets."),
         "output_projector" if output_projector_action != "configure" => Some("output_projector."),
         "captions" => Some("captions."),
         "caption_burn_in" => Some("caption_burn_in."),
@@ -11931,6 +12038,13 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
                     continue;
                 }
             }
+            if let Some(dp_action) = delivery_presets_action.as_deref() {
+                if field == "overrides"
+                    && !matches!(dp_action, "list" | "catalog" | "plan" | "export")
+                {
+                    continue;
+                }
+            }
             let (saved, origin) = settings.get_with_origin(key).map_err(|e| e.to_string())?;
             let value = match overrides::studio_environment(key)? {
                 Some((variable, raw)) => {
@@ -12052,8 +12166,10 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
                 {
                     continue
                 }
-                None if name == "scene_collections"
-                    && saved.as_text().is_some_and(|text| text.trim().is_empty()) =>
+                None if matches!(name, "scene_collections" | "delivery_presets")
+                    && saved
+                        .as_text()
+                        .is_some_and(|text| text.trim().is_empty()) =>
                 {
                     continue
                 }
@@ -12847,6 +12963,9 @@ fn run_operation_inner(
         "audio_stereo_widening" => crate::stereo_media::operation(
             &x, &std::sync::atomic::AtomicBool::new(false),
         ),
+        "ircam_audio_import" => crate::ircam_audio_import::operation(
+            &x, &std::sync::atomic::AtomicBool::new(false),
+        ),
         "audio_tremolo" => {
             let stop = crate::net::operation_token().unwrap_or_default();
             crate::tremolo_media::operation(&x, &stop)
@@ -12854,6 +12973,10 @@ fn run_operation_inner(
         "surround_upmix" => {
             sync_memory_budget_settings()?;
             crate::surround_upmix::operation(&x)
+        }
+        "subtitle_alignment" => {
+            sync_memory_budget_settings()?;
+            crate::subtitle_alignment::operation(&x)
         }
         "flanger_effect" => {
             sync_memory_budget_settings()?;
@@ -13072,6 +13195,7 @@ fn run_operation_inner(
             crate::clip_color_match::operation(&x)
         }
         "library_export" => crate::library_export::operation(&x),
+        "delivery_presets" => delivery_presets::request(&x),
         "captions" => crate::captions_operation::operation(&x),
         "ad_breaks" => {
             sync_memory_budget_settings()?;
@@ -13148,6 +13272,15 @@ fn run_operation_inner(
         if let Ok(out) = result.as_ref() {
             let mut settings = runtime_settings()?;
             persist_widget_state(&mut settings, out)?;
+        }
+    }
+    // The delivery preset operation persists the catalog its `add`,
+    // `replace`, `remove` or `import` produced, so every later request - on
+    // this machine or on the server - loads the runtime extension instead of
+    // starting from the published presets again.
+    if name == "delivery_presets" {
+        if let Ok(out) = result.as_ref() {
+            persist_delivery_presets(out)?;
         }
     }
     result
@@ -13772,6 +13905,33 @@ fn decode_color_scopes_video(
         selected_frame,
         timestamp_ms,
     })
+}
+
+/// Persist the catalog a delivery preset operation produced.
+///
+/// Only the writing actions return a catalog, and only a catalog is written:
+/// a `list`, a `catalog`, a `plan` or an `export` leaves the saved settings
+/// exactly as they were, so a read never rewrites what the user saved.
+fn persist_delivery_presets(result: &Value) -> R<()> {
+    let action = result
+        .get("action")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    if !matches!(action, "add" | "replace" | "remove" | "import") {
+        return Ok(());
+    }
+    let catalog = result
+        .get("catalog")
+        .and_then(Value::as_str)
+        .ok_or("the delivery preset operation returned no catalog")?;
+    let mut settings = runtime_settings()?;
+    settings
+        .set_user(
+            "delivery_presets.catalog",
+            crate::settings_registry::SettingValue::Text(catalog.to_owned()),
+        )
+        .map_err(|e| e.to_string())?;
+    save_runtime_settings(&settings)
 }
 
 /// The configuration the local media library catalog runs with: the

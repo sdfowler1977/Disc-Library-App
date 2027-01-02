@@ -1020,6 +1020,7 @@ pub(crate) fn enrich_tool(entry: &mut V) {
                 | "layout_scaling"
                 | "restore_presets"
                 | "recording_pause"
+                | "delivery_presets"
                 | "color_scopes"
                 | "caption_burn_in"
                 | "clip_color_match"
@@ -1063,6 +1064,7 @@ pub(crate) fn enrich_tool(entry: &mut V) {
                 | "audio_dereverberation"
                 | "audio_vibrato"
                 | "audio_stereo_widening"
+                | "ircam_audio_import"
                 | "surround_upmix"
                 | "flanger_effect"
                 | "library_export"
@@ -1106,6 +1108,9 @@ pub(crate) fn enrich_tool(entry: &mut V) {
                 "bindings_file" => props["bindings"] = json!({"type":"object"}),
                 "ignore_suffixes" => props[key] = json!({"type":"array","items":{"type":"string"}}),
                 "sources" if name == "legacy_intake" => {
+                    props[key] = json!({"type":"array","items":{"type":"string","minLength":1}})
+                }
+                "sources" if name == "subtitle_alignment" => {
                     props[key] = json!({"type":"array","items":{"type":"string","minLength":1}})
                 }
                 _ => props[key] = match kind {
@@ -1483,6 +1488,14 @@ fn operation_payload(name: &str, args: &V) -> R<V> {
     match input {
         V::Object(_) => Ok(input.clone()),
         V::String(text) => {
+            if name == "delivery_presets"
+                && (text.is_empty()
+                    || text
+                        .chars()
+                        .any(|c| c.is_control() && !matches!(c, '\n' | '\r' | '\t')))
+            {
+                return Err("Invalid input".into());
+            }
             check_no_duplicate_keys(text.as_bytes())?;
             serde_json::from_str::<serde_json::Map<String,V>>(text)
                 .map(V::Object).map_err(|e| format!("Invalid {name} input: {e}"))
@@ -1575,7 +1588,32 @@ fn command_checked_with_cancel(
         if d.is_null() {
             return Err((-32602, format!("Unknown {k} field '{key}'")));
         }
-        let ok = matches_schema_type(d, v);
+        let ok = if (k == "delivery_presets"
+            && matches!(key.as_str(), "catalog" | "preset" | "overrides" | "input"))
+            || (matches!(k, "settings_set" | "settings.set")
+                && key == "value"
+                && matches!(
+                    args.get("key").and_then(V::as_str),
+                    Some(
+                        "delivery_presets"
+                            | "delivery_presets.catalog"
+                            | "delivery_presets.overrides"
+                    )
+                ))
+        {
+            let min_len = d.get("minLength").and_then(V::as_u64).unwrap_or(1) as usize;
+            let max_len = d.get("maxLength").and_then(V::as_u64).map(|n| n as usize);
+            let json_text_ok = v.as_str().is_some_and(|s| {
+                s.len() >= min_len
+                    && max_len.is_none_or(|limit| s.len() <= limit)
+                    && !s
+                        .chars()
+                        .any(|c| c.is_control() && !matches!(c, '\n' | '\r' | '\t'))
+            });
+            json_text_ok || matches_schema_type(d, v)
+        } else {
+            matches_schema_type(d, v)
+        };
         let enum_ok = d["enum"].as_array().is_none_or(|choices| {
             choices.contains(v)
                 || (k == "scene_collections"

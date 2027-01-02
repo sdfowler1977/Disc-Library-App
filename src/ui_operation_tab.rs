@@ -1263,6 +1263,204 @@ fn format_recording_pause_lines(response: &OperationValue) -> Vec<String> {
     lines
 }
 
+fn format_delivery_presets_lines(response: &OperationValue) -> Vec<String> {
+    let mut lines = Vec::new();
+    let action = response["action"].as_str().unwrap_or("list");
+    let count = response["count"].as_u64().unwrap_or_default();
+    match action {
+        "list" | "catalog" => {
+            push_wrapped(
+                &mut lines,
+                format!("Delivery presets: {count} in the catalog."),
+            );
+            for preset in response["presets"].as_array().into_iter().flatten() {
+                push_wrapped(&mut lines, format_delivery_preset_line(preset));
+            }
+        }
+        "plan" => {
+            let preset = response.get("preset").filter(|value| value.is_object());
+            let length = response["estimate"]["duration_seconds"]
+                .as_f64()
+                .map(|seconds| format!("{seconds} seconds"))
+                .unwrap_or_else(|| "an unknown length".to_owned());
+            push_wrapped(
+                &mut lines,
+                format!(
+                    "Plan for {} over {length}.",
+                    preset
+                        .and_then(|value| value["label"].as_str())
+                        .unwrap_or("a preset")
+                ),
+            );
+            if let Some(preset) = preset {
+                push_wrapped(&mut lines, format_delivery_preset_line(preset));
+            }
+            if let Some(estimate) = response.get("estimate").filter(|value| value.is_object()) {
+                push_wrapped(
+                    &mut lines,
+                    format!(
+                        "Size: {} picture, {} soundtrack, {} total; {} frames in a picture group.",
+                        format_byte_count(estimate["video_bytes"].as_u64().unwrap_or_default()),
+                        format_byte_count(estimate["audio_bytes"].as_u64().unwrap_or_default()),
+                        format_byte_count(estimate["total_bytes"].as_u64().unwrap_or_default()),
+                        estimate["gop_frames"].as_u64().unwrap_or_default(),
+                    ),
+                );
+            }
+            if let Some(report) = response.get("compatibility").filter(|value| value.is_object()) {
+                let verdict = if report["compatible"].as_bool().unwrap_or(false) {
+                    "carries every published limit"
+                } else {
+                    "reaches past a published limit"
+                };
+                push_wrapped(
+                    &mut lines,
+                    format!(
+                        "{}: {verdict}.",
+                        report["preset"].as_str().unwrap_or("the delivery")
+                    ),
+                );
+                for check in report["checks"].as_array().into_iter().flatten() {
+                    let state = if check["compatible"].as_bool().unwrap_or(false) {
+                        "carried"
+                    } else {
+                        "past"
+                    };
+                    push_wrapped(
+                        &mut lines,
+                        format!(
+                            "  {} ({state}): {}",
+                            check["field"].as_str().unwrap_or("a field"),
+                            check["detail"].as_str().unwrap_or("")
+                        ),
+                    );
+                }
+            }
+        }
+        "add" | "replace" | "remove" => {
+            let preset = response.get("preset").filter(|value| value.is_object());
+            let (verb, tail) = match action {
+                "add" => ("added", "in the catalog"),
+                "replace" => ("replaced", "in the catalog"),
+                _ => ("removed", "left in the catalog"),
+            };
+            push_wrapped(
+                &mut lines,
+                format!(
+                    "Delivery preset {verb}: {} — {count} {tail}.",
+                    preset
+                        .and_then(|value| value["label"].as_str())
+                        .unwrap_or("a preset")
+                ),
+            );
+            if let Some(preset) = preset {
+                push_wrapped(&mut lines, format_delivery_preset_line(preset));
+            }
+        }
+        "import" => {
+            let imported = response["imported"].as_u64().unwrap_or_else(|| {
+                let before = response["count_before"].as_u64().unwrap_or(count);
+                count.saturating_sub(before)
+            });
+            push_wrapped(
+                &mut lines,
+                format!(
+                    "Delivery presets imported from {}: {imported} presets loaded, {count} in the catalog.",
+                    response["file"].as_str().unwrap_or("the catalog file"),
+                ),
+            );
+        }
+        "export" => {
+            if let Some(output) = response["output"]
+                .as_str()
+                .filter(|path| !path.trim().is_empty())
+            {
+                push_wrapped(
+                    &mut lines,
+                    format!(
+                        "Delivery presets exported to {output}: {} bytes, {count} presets.",
+                        response["bytes"].as_u64().unwrap_or_default(),
+                    ),
+                );
+            } else {
+                let catalog_text = response["catalog"].as_str().unwrap_or("");
+                let bytes = response["bytes"]
+                    .as_u64()
+                    .unwrap_or(catalog_text.len() as u64);
+                push_wrapped(
+                    &mut lines,
+                    format!(
+                        "Delivery presets exported inline ({count} presets, {bytes} bytes)."
+                    ),
+                );
+                if let Ok(parsed) = serde_json::from_str::<OperationValue>(catalog_text) {
+                    for preset in parsed["presets"].as_array().into_iter().flatten() {
+                        push_wrapped(&mut lines, format_delivery_preset_line(preset));
+                    }
+                }
+            }
+        }
+        _ => {
+            push_wrapped(
+                &mut lines,
+                format!("Delivery presets: {count} in the catalog."),
+            );
+        }
+    }
+    lines
+}
+
+fn format_delivery_preset_line(preset: &OperationValue) -> String {
+    let video = preset.get("video").filter(|value| value.is_object());
+    let audio = preset.get("audio").filter(|value| value.is_object());
+    format!(
+        "  {} — {} · {} · {} · {}×{} @ {} · {} at {} · {} {} channels at {} · GOP {} seconds",
+        preset["id"].as_str().unwrap_or("a preset"),
+        preset["label"].as_str().unwrap_or("unnamed"),
+        preset["target"].as_str().unwrap_or("a target"),
+        preset["container"].as_str().unwrap_or("a container"),
+        video
+            .and_then(|value| value["width"].as_u64())
+            .unwrap_or_default(),
+        video
+            .and_then(|value| value["height"].as_u64())
+            .unwrap_or_default(),
+        video
+            .and_then(|value| value["frame_rate"].as_str())
+            .unwrap_or("a frame rate"),
+        video
+            .and_then(|value| value["codec"].as_str())
+            .unwrap_or("a codec"),
+        format_delivery_bitrate(
+            video
+                .and_then(|value| value["bitrate_bps"].as_u64())
+                .unwrap_or_default()
+        ),
+        audio
+            .and_then(|value| value["codec"].as_str())
+            .unwrap_or("a codec"),
+        audio
+            .and_then(|value| value["channels"].as_u64())
+            .unwrap_or_default(),
+        format_delivery_bitrate(
+            audio
+                .and_then(|value| value["bitrate_bps"].as_u64())
+                .unwrap_or_default()
+        ),
+        video
+            .and_then(|value| value["gop_seconds"].as_f64())
+            .unwrap_or_default(),
+    )
+}
+
+fn format_delivery_bitrate(bitrate_bps: u64) -> String {
+    if bitrate_bps >= 1_000_000 {
+        format!("{:.1} Mbit/s", bitrate_bps as f64 / 1_000_000.0)
+    } else {
+        format!("{:.0} kbit/s", bitrate_bps as f64 / 1_000.0)
+    }
+}
+
 fn format_studio_status_lines(response: &OperationValue) -> Vec<String> {
     let mut lines = Vec::new();
     let mode = response
@@ -6497,6 +6695,24 @@ fn stereo_readout(response: &OperationValue) -> Vec<String> {
       }
       lines
   }
+fn ircam_readout(response: &OperationValue) -> Vec<String> {
+    let mut lines = vec![
+        format!("IRCAM import   ·   {}   ·   {} endian   ·   gain {} dB",
+            response["encoding"].as_str().unwrap_or_default(),
+            response["endianness"].as_str().unwrap_or_default(),
+            response["gain_db"].as_f64().unwrap_or_default()),
+        format!("Track {} ch   ·   {} Hz   ·   {} frames   ·   {:.3} s",
+            response["channels"], response["sample_rate"], response["frames"],
+            response["duration_ms"].as_f64().unwrap_or_default() / 1000.0),
+        format!("{} audio tracks   ·   {} workers   ·   {} ms",
+            response["audio_tracks"], response["workers"], response["elapsed_ms"]),
+    ];
+    if let Some(output) = response["output"].as_str() {
+        push_wrapped(&mut lines, format!("Saved {}", stereo_filename(output)));
+    }
+    lines
+}
+
 fn format_tremolo_lines(response: &OperationValue) -> Vec<String> {
     let mut lines = Vec::new();
     let mode = if response["mode"] == "auto_pan" {
@@ -6755,6 +6971,71 @@ fn format_surround_upmix_lines(response: &OperationValue) -> Vec<String> {
             &mut lines,
             format!("Output {peak:.1} dBFS  ·  ceiling {ceiling:.1} dBFS  ·  reduction {reduction:.1} dB"),
         );
+    }
+    lines
+}
+/// The lines the subtitle alignment panel shows after a run.
+fn format_subtitle_alignment_lines(response: &OperationValue) -> Vec<String> {
+    let mut lines = Vec::new();
+    let action = response["action"].as_str().unwrap_or("");
+    let processed = response["processed"].as_u64().unwrap_or(0);
+    let resource_mode = response["resource_mode"].as_str().unwrap_or("standard");
+    let workers = response["workers"]
+        .as_u64()
+        .map(|count| format!("  ·  {count} CPU worker(s)"))
+        .unwrap_or_default();
+    push_wrapped(
+        &mut lines,
+        format!(
+            "Subtitle alignment: {action}  ·  {processed} file(s)  ·  mode {resource_mode}{workers}"
+        ),
+    );
+    for file in response["files"].as_array().into_iter().flatten() {
+        let name = file["source"]
+            .as_str()
+            .or_else(|| file["subtitles"].as_str())
+            .unwrap_or("");
+        let cues = file["cues"].as_u64().unwrap_or(0);
+        let matched = file["matched"].as_u64().unwrap_or(0);
+        let unmatched = file["unmatched"].as_u64().unwrap_or(0);
+        let confidence = file["confidence"].as_str().unwrap_or("");
+        push_wrapped(
+            &mut lines,
+            format!("{name}  ·  {matched}/{cues} cue(s) matched  ·  {unmatched} unmatched  ·  {confidence} confidence"),
+        );
+        let offset = file["offset_ms"].as_f64().unwrap_or(0.0);
+        let scale = file["scale"].as_f64().unwrap_or(1.0);
+        let drift = if file["drift_detected"].as_bool().unwrap_or(false) {
+            "drift detected"
+        } else {
+            "no drift"
+        };
+        push_wrapped(
+            &mut lines,
+            format!("Offset {offset:+.0} ms  ·  scale {scale:.6}  ·  {drift}"),
+        );
+        let segments = file["segments"].as_array().map_or(0, Vec::len);
+        if segments > 1 {
+            push_wrapped(&mut lines, format!("{segments} alignment segment(s) for inserted or deleted material"));
+        }
+        let median = file["residual_ms"]["median"].as_f64().unwrap_or(0.0);
+        let mad = file["residual_ms"]["mad"].as_f64().unwrap_or(0.0);
+        push_wrapped(
+            &mut lines,
+            format!("Residual median {median:.0} ms  ·  deviation {mad:.0} ms"),
+        );
+        if let Some(output) = file["output"].as_str() {
+            let bytes = file["bytes"].as_u64().unwrap_or(0);
+            push_wrapped(&mut lines, format!("Aligned subtitles: {output}  ·  {bytes} byte(s)"));
+        }
+        if let Some(output) = file["media_output"].as_str() {
+            let samples = file["subtitle_samples"].as_u64().unwrap_or(0);
+            let bytes = file["media_bytes"].as_u64().unwrap_or(0);
+            push_wrapped(
+                &mut lines,
+                format!("Media with subtitle track: {output}  ·  {samples} cue(s)  ·  {bytes} byte(s)"),
+            );
+        }
     }
     lines
 }
@@ -13174,6 +13455,23 @@ fn operation_result_lines(
                             "Scope: {scope}   ·   Local matches: {matched}   ·   Online matches: {online_matched}   ·   Streamed: {streamed}   ·   Workers: {workers}"
                         ),
                     );
+                    let active_source_workers = resp["active_source_workers"].as_u64().unwrap_or(0);
+                    if active_source_workers > 0 {
+                        let source_workers = resp["source_workers"].as_u64().unwrap_or(workers);
+                        let peak_concurrent =
+                            resp["peak_concurrent_sources"].as_u64().unwrap_or(0);
+                        let queried_count = resp["queried_sources"]
+                            .as_array()
+                            .map(|a| a.len())
+                            .unwrap_or(0);
+                        let status = resp["online_status"].as_str().unwrap_or("queried");
+                        push_wrapped(
+                            &mut lines,
+                            format!(
+                                "Sources: {queried_count} ({status})   ·   Source workers: {source_workers} ({active_source_workers} active, peak {peak_concurrent} concurrent)"
+                            ),
+                        );
+                    }
                     for err in resp["source_errors"].as_array().into_iter().flatten() {
                         let src = err["source"].as_str().unwrap_or("source");
                         let msg = err["error"].as_str().unwrap_or("error");
@@ -14295,6 +14593,9 @@ fn operation_result_lines(
         if kind == "audio_stereo_widening" {
             return Some((stereo_readout(resp), "Page"));
         }
+        if kind == "ircam_audio_import" {
+            return Some((ircam_readout(resp), "Page"));
+        }
         if kind == "audio_tremolo" {
             return Some((format_tremolo_lines(resp), "Page"));
         }
@@ -14348,6 +14649,12 @@ fn operation_result_lines(
             let lines = format_surround_upmix_lines(resp);
             if !lines.is_empty() {
                 return Some((lines, "Delivery"));
+            }
+        }
+        if kind == "subtitle_alignment" {
+            let lines = format_subtitle_alignment_lines(resp);
+            if !lines.is_empty() {
+                return Some((lines, "Alignment"));
             }
         }
         if kind == "flanger_effect" {
@@ -14543,6 +14850,12 @@ fn operation_result_lines(
         }
         if kind == "video_stabilizer" {
             let lines = format_video_stabilizer_lines(resp);
+            if !lines.is_empty() {
+                return Some((lines, "Details"));
+            }
+        }
+        if kind == "delivery_presets" {
+            let lines = format_delivery_presets_lines(resp);
             if !lines.is_empty() {
                 return Some((lines, "Details"));
             }
@@ -14970,6 +15283,7 @@ fn operation_result_lines(
                 | "animated_gif"
                 | "render_delay"
                 | "source_scroll"
+                | "delivery_presets"
                 | "streaming_outputs"
                 | "transport_rist"
                 | "stream_health"
@@ -14992,6 +15306,7 @@ fn operation_result_lines(
                 | "audio_tremolo"
                 | "audio_vibrato"
                 | "surround_upmix"
+                | "subtitle_alignment"
                 | "flanger_effect"
                 | "live_voice_chain"
                 | "spectral_audio_editor"
@@ -16041,6 +16356,7 @@ struct OperationPanel {
     audio_cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     generation: Option<std::sync::Arc<crate::generation_loss_operation::Progress>>,
     stereo_cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    ircam_cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     subtitle_search_cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     subtitle_library: Vec<OperationValue>,
     subtitle_cues: Vec<crate::captions_engine::Cue>,
@@ -16094,6 +16410,9 @@ impl Drop for OperationPanel {
             progress.cancel.store(true, std::sync::atomic::Ordering::Release);
         }
         if let Some(cancel) = &self.stereo_cancel {
+            cancel.store(true, std::sync::atomic::Ordering::Release);
+        }
+        if let Some(cancel) = &self.ircam_cancel {
             cancel.store(true, std::sync::atomic::Ordering::Release);
         }
         if let Some(cancel) = &self.subtitle_search_cancel {
@@ -16274,6 +16593,7 @@ impl Default for OperationPanel {
             lip_sync_cancel: None,
             generation: None,
             stereo_cancel: None,
+            ircam_cancel: None,
             subtitle_search_cancel: None,
             subtitle_library: Vec::new(),
             subtitle_cues: Vec::new(),
@@ -17349,6 +17669,52 @@ impl OperationPanel {
             let allowed = crate::library_playlists::allowed_fields_for_action(self.action)
                 .unwrap_or_default();
             fields.retain(|spec| allowed.contains(&spec.split(':').next().unwrap_or_default()));
+        } else if self.kind == "delivery_presets" {
+            fields.retain(|spec| {
+                let key = spec.split(':').next().unwrap_or_default();
+                match self.action {
+                    "list" | "catalog" => false,
+                    "plan" => matches!(
+                        key,
+                        "preset"
+                            | "duration_seconds"
+                            | "label"
+                            | "target"
+                            | "container"
+                            | "video.width"
+                            | "video.height"
+                            | "video.frame_rate"
+                            | "video.codec"
+                            | "video.bitrate_bps"
+                            | "video.gop_seconds"
+                            | "audio.codec"
+                            | "audio.channels"
+                            | "audio.sample_rate_hz"
+                            | "audio.bitrate_bps"
+                    ),
+                    "add" | "replace" => matches!(
+                        key,
+                        "id"
+                            | "label"
+                            | "target"
+                            | "container"
+                            | "video.width"
+                            | "video.height"
+                            | "video.frame_rate"
+                            | "video.codec"
+                            | "video.bitrate_bps"
+                            | "video.gop_seconds"
+                            | "audio.codec"
+                            | "audio.channels"
+                            | "audio.sample_rate_hz"
+                            | "audio.bitrate_bps"
+                    ),
+                    "remove" => key == "preset",
+                    "import" => key == "file",
+                    "export" => matches!(key, "output" | "overwrite"),
+                    _ => false,
+                }
+            });
         } else if self.kind == "disc_mastering" {
             fields.retain(|spec| {
                 let key = spec.split(':').next().unwrap_or_default();
@@ -17852,6 +18218,8 @@ impl OperationPanel {
             self.remap_defaults[key].as_str().unwrap_or("")
         } else if raw.is_empty() && self.kind == "audio_vibrato" {
             self.remap_defaults[key].as_str().unwrap_or("")
+        } else if raw.is_empty() && self.kind == "ircam_audio_import" {
+            self.remap_defaults[key].as_str().unwrap_or("auto")
         } else if raw.is_empty() && self.kind == "conversion_profiles" {
             match key {
                 "export_format" => "xml",
@@ -17915,6 +18283,7 @@ impl OperationPanel {
                 | "audio_vibrato"
                 | "generation_loss_detection"
                 | "audio_stereo_widening"
+                | "ircam_audio_import"
         ) && editing == "output")
             || (self.kind == "replay_gain_tagging"
                 && matches!(editing.as_str(), "source" | "output" | "output_directory"))
@@ -18000,6 +18369,7 @@ impl OperationPanel {
                 | "media_version_grouping"
                 | "library_tag_naming"
                 | "portable_device_transfer"
+                | "delivery_presets"
                 | "captions"
                 | "timecode_slate"
                 | "animated_gif"
@@ -18043,6 +18413,7 @@ impl OperationPanel {
                 | "job_notifications"
                 | "save_locations"
                 | "target_quality_encoding"
+                | "subtitle_alignment"
                 | "post_save_verification"
         ) || self.kind == "legacy_intake"
             || (self.kind == "restore_presets" && !restore_presets_tape_mode)
@@ -18297,7 +18668,7 @@ impl OperationPanel {
                 "choice" if self.kind == "library_export" && key == "kinds" => {
                     OperationValue::String(raw.to_owned())
                 }
-                "array" if self.kind == "actor_director_tag_search" && matches!(key, "actors" | "directors") => {
+                "array" if self.kind == "actor_director_tag_search" && matches!(key, "actors" | "directors" | "metadata_sources") => {
                     if raw.trim_start().starts_with('[') {
                         serde_json::from_str::<OperationValue>(raw)
                             .map_err(|e| format!("{key} must be valid JSON array or comma-separated names: {e}"))?
@@ -18678,6 +19049,52 @@ impl OperationPanel {
                     continue;
                 }
             }
+            if self.kind == "delivery_presets" {
+                let keep = match self.action {
+                    "plan" => matches!(
+                        key,
+                        "preset"
+                            | "duration_seconds"
+                            | "label"
+                            | "target"
+                            | "container"
+                            | "video.width"
+                            | "video.height"
+                            | "video.frame_rate"
+                            | "video.codec"
+                            | "video.bitrate_bps"
+                            | "video.gop_seconds"
+                            | "audio.codec"
+                            | "audio.channels"
+                            | "audio.sample_rate_hz"
+                            | "audio.bitrate_bps"
+                    ),
+                    "add" | "replace" => matches!(
+                        key,
+                        "id"
+                            | "label"
+                            | "target"
+                            | "container"
+                            | "video.width"
+                            | "video.height"
+                            | "video.frame_rate"
+                            | "video.codec"
+                            | "video.bitrate_bps"
+                            | "video.gop_seconds"
+                            | "audio.codec"
+                            | "audio.channels"
+                            | "audio.sample_rate_hz"
+                            | "audio.bitrate_bps"
+                    ),
+                    "remove" => key == "preset",
+                    "import" => key == "file",
+                    "export" => matches!(key, "output" | "overwrite"),
+                    _ => false,
+                };
+                if !keep {
+                    continue;
+                }
+            }
             if self.kind == "per_app_audio"
                 && key == "match_priority"
                 && self.field("window").trim().is_empty()
@@ -19048,7 +19465,9 @@ impl OperationPanel {
                         .filter_map(|row| row["source"].as_str().map(OperationValue::from))
                         .collect();
                     values.insert(key.clone(), OperationValue::Array(paths));
-                } else if self.kind == "flanger_effect" && key == "sources" {
+                } else if (self.kind == "subtitle_alignment" || self.kind == "flanger_effect")
+                    && key == "sources"
+                {
                     let paths: Vec<OperationValue> = rows
                         .iter()
                         .filter_map(|row| row["source"].as_str().map(OperationValue::from))
@@ -19290,6 +19709,90 @@ impl OperationPanel {
                     }
                 }
                 values.insert("timecode".into(), OperationValue::Object(timecode));
+            }
+        }
+        if self.kind == "delivery_presets" {
+            // The panel carries one flat field per preset property. A plan
+            // turns every property the operator filled in into an override
+            // token on the preset it names; an add or a replace assembles the
+            // properties back into the nested preset object the catalog reads.
+            const PRESET_FIELDS: [&str; 13] = [
+                "label",
+                "target",
+                "container",
+                "video.width",
+                "video.height",
+                "video.frame_rate",
+                "video.codec",
+                "video.bitrate_bps",
+                "video.gop_seconds",
+                "audio.codec",
+                "audio.channels",
+                "audio.sample_rate_hz",
+                "audio.bitrate_bps",
+            ];
+            match self.action {
+                "plan" => {
+                    let preset = values
+                        .remove("preset")
+                        .and_then(|value| value.as_str().map(str::to_owned))
+                        .filter(|id| !id.trim().is_empty())
+                        .ok_or("Enter the preset the plan estimates")?;
+                    let duration = values
+                        .remove("duration_seconds")
+                        .ok_or("Enter the program length the plan estimates")?;
+                    let mut overrides = Vec::new();
+                    for field in PRESET_FIELDS {
+                        if let Some(value) = values.remove(field) {
+                            let rendered = match value.as_str() {
+                                Some(text) => text.to_owned(),
+                                None => value.to_string(),
+                            };
+                            overrides.push(OperationValue::from(format!(
+                                "{preset}.{field}={rendered}"
+                            )));
+                        }
+                    }
+                    values.clear();
+                    values.insert("action".into(), OperationValue::from("plan"));
+                    values.insert("preset".into(), OperationValue::from(preset));
+                    values.insert("duration_seconds".into(), duration);
+                    if !overrides.is_empty() {
+                        values.insert("overrides".into(), OperationValue::Array(overrides));
+                    }
+                }
+                "add" | "replace" => {
+                    let mut preset = serde_json::Map::new();
+                    for field in ["id", "label", "target", "container"] {
+                        if let Some(value) = values.remove(field) {
+                            preset.insert(field.to_owned(), value);
+                        }
+                    }
+                    let blocks: [(&str, &[&str]); 2] = [
+                        ("video", &PRESET_FIELDS[3..9]),
+                        ("audio", &PRESET_FIELDS[9..]),
+                    ];
+                    for (block, fields) in blocks {
+                        let mut nested = serde_json::Map::new();
+                        for field in fields {
+                            if let Some(value) = values.remove(*field) {
+                                let leaf =
+                                    field.rsplit_once('.').map_or(*field, |(_, tail)| tail);
+                                nested.insert(leaf.to_owned(), value);
+                            }
+                        }
+                        if !nested.is_empty() {
+                            preset.insert(block.to_owned(), OperationValue::Object(nested));
+                        }
+                    }
+                    values.clear();
+                    values.insert("action".into(), OperationValue::from(self.action));
+                    values.insert("preset".into(), OperationValue::Object(preset));
+                }
+                // A list and a catalog carry no fields; a remove carries the
+                // preset it names, an import the file it reads and an export
+                // the file it writes.
+                _ => {}
             }
         }
         if self.kind == "hotkey_macros" {
@@ -20236,6 +20739,13 @@ impl App {
             }
             return Ok(());
         }
+        if key == "op:cancel-ircam" {
+            if let Some(cancel) = &self.operation.ircam_cancel {
+                cancel.store(true, std::sync::atomic::Ordering::Release);
+                self.operation.result = "Cancelling…".into();
+            }
+            return Ok(());
+        }
         if key == "op:cancel-faded-color" {
             if let Some(stop) = &self.operation.restoration_stop {
                 stop.store(true, std::sync::atomic::Ordering::Release);
@@ -20992,11 +21502,14 @@ impl App {
                 "export"
             } else if value == "sgi_rgb_sequence" {
                 "export"
+            } else if value == "subtitle_alignment" {
+                "analyze"
             } else if value == "legacy_intake" {
                 "probe"
             } else if matches!(
                 value,
-                "streaming_outputs"
+                "delivery_presets"
+                    | "streaming_outputs"
                     | "restore_presets"
                     | "scene_collections"
                     | "conversion_profiles"
@@ -21094,6 +21607,11 @@ impl App {
                 self.operation.workers.clear();
                 self.operation.bitrate.clear();
                 crate::engine_cli::stereo_panel_defaults()?
+            } else if value == "ircam_audio_import" {
+                self.operation.output.clear();
+                self.operation.workers.clear();
+                self.operation.bitrate.clear();
+                crate::engine_cli::ircam_panel_defaults()?
             } else if value == "audio_tremolo" {
                 self.operation.workers.clear();
                 self.operation.bitrate.clear();
@@ -21764,6 +22282,28 @@ impl App {
                         configured[key].as_bool().unwrap_or(default_on),
                     );
                 }
+            }
+            if value == "subtitle_alignment" {
+                let settings = crate::engine_cli::runtime_settings()?;
+                let saved = settings.get_text(value).map_err(|e| e.to_string())?;
+                let (_, origin) = settings.get_with_origin(value).map_err(|e| e.to_string())?;
+                let configured: OperationValue = serde_json::from_str(&saved).map_err(|e| e.to_string())?;
+                for (key, default_on) in [
+                    ("detect_drift", true),
+                    ("detect_segments", true),
+                    ("overwrite", false),
+                ] {
+                    if origin != crate::settings_registry::Origin::BuiltInDefault
+                        && configured.get(key).is_some()
+                    {
+                        self.operation.configured_bools.insert(key.into());
+                    }
+                    self.operation.bool_defaults.insert(
+                        key.into(),
+                        configured[key].as_bool().unwrap_or(default_on),
+                    );
+                }
+                self.operation.remap_defaults = configured;
             }
             if value == "chroma_key" {
                 let settings = crate::engine_cli::runtime_settings()?;
@@ -22835,6 +23375,10 @@ impl App {
                 "measure" => "measure",
                 "grade" => "grade",
                 "export_lut" => "export_lut",
+                "catalog" => "catalog",
+                "replace" => "replace",
+                "import" => "import",
+                "export" => "export",
                 "targets" => "targets",
                 "open" => "open",
                 "render_frame" => "render_frame",
@@ -22882,6 +23426,11 @@ impl App {
                     None => return Err("Unknown action".into()),
                 },
             };
+            if self.operation.kind == "delivery_presets" {
+                self.operation.fields.clear();
+                self.operation.id.clear();
+                self.operation.output.clear();
+            }
             self.operation.action_explicit = true;
             if self.operation.kind == "job_notifications" && value == "history" {
                 return self.operation_action_inner("op:execute");
@@ -23065,6 +23614,7 @@ impl App {
             ) && field == "output";
             let declipped = self.operation.kind == "audio_declipping" && field == "output";
             let stereo = self.operation.kind == "audio_stereo_widening" && field == "output";
+            let ircam_output = self.operation.kind == "ircam_audio_import" && field == "output";
             let album_folder =
                 self.operation.kind == "replay_gain_tagging" && field == "output_directory";
             let analysis_report = self.operation.kind == "combing_detection" && field == "report";
@@ -23120,6 +23670,8 @@ impl App {
                 "Choose the output folder".into()
             } else if stereo {
                 "Choose an output folder".into()
+            } else if ircam_output {
+                "Choose the output file".into()
             } else if movie {
                 "Choose the movie folder".into()
             } else if color_report || timecode_report || generation_report || analysis_report {
@@ -23171,6 +23723,15 @@ impl App {
                     let stem = src.file_stem().and_then(|s| s.to_str()).unwrap_or("Audio");
                     let ext = src.extension().and_then(|s| s.to_str()).unwrap_or("wav");
                     path.push(format!("{stem}-stereo.{ext}"));
+                    self.operation.fields.remove("overwrite");
+                } else if ircam_output {
+                    let source = std::path::Path::new(&self.operation.source);
+                    let stem = source.file_stem().and_then(|s| s.to_str()).unwrap_or("Audio");
+                    let ext = match self.operation.display_choice("format") {
+                        "" | "auto" => "wav",
+                        format => format,
+                    };
+                    path.push(format!("{stem}-import.{ext}"));
                     self.operation.fields.remove("overwrite");
                 } else if self.operation.kind == "keyframe_restoration" && movie {
                     let stem = std::path::Path::new(&self.operation.source)
@@ -23334,6 +23895,7 @@ impl App {
                     | "audio_vibrato"
                     | "generation_loss_detection"
                     | "audio_stereo_widening"
+                    | "ircam_audio_import"
             ) {
                 // A retry must never silently replace a completed recording.
                 self.operation.fields.remove("overwrite");
@@ -23519,6 +24081,12 @@ impl App {
                     let result = crate::engine_cli::operation_input(&name, &payload, true)
                         .and_then(|x| crate::stereo_media::operation(&x, &cancel));
                     let _ = tx.send(result);
+                });
+            } else if name == "ircam_audio_import" {
+                let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+                self.operation.ircam_cancel = Some(cancel.clone());
+                thread::spawn(move || {
+                    let _ = tx.send(crate::engine_cli::operation_cancellable(&name, &payload, &cancel));
                 });
             } else if name == "faded_color_restoration" {
                 let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -23939,6 +24507,15 @@ impl App {
                 "bass_mono_hz" if default == 0 => "Off (0)".into(),
                 _ => format!("Default   {default}"),
             }
+        } else if self.operation.kind == "ircam_audio_import" {
+            let default = &self.operation.remap_defaults[key];
+            match key {
+                "source" => "IRCAM sound file (.sf)".into(),
+                "output" => "New file path".into(),
+                "bitrate_kbps" if default == 0 => "Automatic".into(),
+                "workers" if default == 0 => "All available cores".into(),
+                _ => format!("Default   {default}"),
+            }
         } else if self.operation.kind == "bloom_effect" {
             let default = &self.operation.remap_defaults[key];
             match key {
@@ -24055,6 +24632,10 @@ impl App {
                 _ if default.is_number() => format!("Default   {default}"),
                 _ => "Click to enter".into(),
             }
+        } else if self.operation.kind == "subtitle_alignment"
+            && self.operation.remap_defaults[key].is_number()
+        {
+            format!("Default   {}", self.operation.remap_defaults[key])
         } else if self.operation.kind == "live_voice_chain"
             && key == "voice_loudness_channel_positions"
         {
@@ -24166,6 +24747,7 @@ impl App {
                         | "audio_vibrato"
                         | "generation_loss_detection"
                         | "audio_stereo_widening"
+                        | "ircam_audio_import"
                 )
                 || (self.operation.kind == "library_export"
                     && self.operation.action != "embed_art"));
@@ -24232,7 +24814,7 @@ impl App {
                 &hint
             } else if let Some(path) = &compact_path {
                 path
-            } else if self.operation.kind == "audio_stereo_widening"
+            } else if matches!(self.operation.kind, "audio_stereo_widening" | "ircam_audio_import")
                 && path_field
                 && !active
                 && value.chars().count() as i32 * 10 > entry_width - 16
@@ -25080,6 +25662,7 @@ impl App {
                 self.operation.movie = None;
                 self.operation.versions.cancel = None;
                 self.operation.stereo_cancel = None;
+                self.operation.ircam_cancel = None;
                 self.operation.restoration_stop = None;
                 self.operation.phaser_stop = None;
                 self.operation.bloom_cancel = None;
@@ -26346,7 +26929,7 @@ impl App {
         // says it rather than repeating the chooser's own instruction.
         let hint = match (self.operation.kind, self.operation.action) {
             ("keyframe_restoration", _) => "Choose keyframes or start at each shot. Corrections follow motion until the next scene cut.",
-            ("actor_director_tag_search", "online_search") => "Query a configured metadata source explicitly by actor, director or title. Local library files remain untouched.",
+            ("actor_director_tag_search", "online_search") => "Query configured metadata sources concurrently by actor, director or title. Local library files remain untouched.",
             ("actor_director_tag_search", "apply_credits") => "Apply selected online credits to a library item. Existing user edits are preserved unless overwrite is explicitly confirmed.",
             ("actor_director_tag_search", "edit_credits") => "Save manual actor and director credits on a library item and mark them as protected user edits.",
             ("actor_director_tag_search", "sources") => "List, add or remove configured online metadata sources for optional credit lookup.",
@@ -26744,6 +27327,9 @@ impl App {
                 ("web_page", "migrate") => "Migrate",
                 ("web_page", "inspect") => "Inspect",
                 ("web_page", "render") => "Render",
+                ("subtitle_alignment", "analyze") => "Analyze",
+                ("subtitle_alignment", "apply") => "Apply",
+                ("subtitle_alignment", "mux") => "Mux",
                 ("recording_recovery_prompt", "list") => "List",
                 ("recording_recovery_prompt", "recover") => "Recover",
                 ("recording_recovery_prompt", "keep_partial") => "Keep partial",
@@ -27118,6 +27704,8 @@ impl App {
                     "Timing segments".into()
                 } else if self.operation.kind == "cineon_sequence_export" && key == "sources" {
                     "Reel sources".into()
+                } else if self.operation.kind == "subtitle_alignment" && key == "sources" {
+                    "Source files".into()
                 } else {
                     key.replace('_', " ")
                 };
@@ -27231,11 +27819,11 @@ impl App {
                 } else if self.operation.kind == "audio_stereo_widening" {
                     let caption = if key == "hardware" { "Play on device" } else { "Replace output" };
                     format!("{caption}   ·   {}", if enabled { "On" } else { "Off" })
-                } else if self.operation.kind == "audio_phaser" && key == "overwrite" {
-                    format!(
-                        "Replace existing file  ·  {}",
-                        if enabled { "On" } else { "Off" }
-                    )
+                } else if (self.operation.kind == "audio_phaser"
+                    || self.operation.kind == "ircam_audio_import")
+                    && key == "overwrite"
+                {
+                    format!("Replace existing file  ·  {}", if enabled { "On" } else { "Off" })
                 } else if self.operation.kind == "audio_tremolo" {
                     format!(
                         "Replace existing file  ·  {}",
@@ -27399,6 +27987,8 @@ impl App {
                         ("replay_gain_tagging", "resource_mode") => "Resource mode".into(),
                         ("replay_gain_tagging", "peak_mode") => "Peak measurement".into(),
                         ("replay_gain_tagging", "playback_mode") => "Saved gain".into(),
+                        ("ircam_audio_import", "format") => "Output format".into(),
+                        ("ircam_audio_import", "resource_mode") => "Resource mode".into(),
                         ("audio_tremolo", "resource_mode") => "Resource mode".into(),
                         ("audio_tremolo", "mode") => "Effect".into(),
                         ("audio_tremolo", "waveform") => "Waveform".into(),
@@ -28205,8 +28795,8 @@ impl App {
                     match key {
                         "source" => "Movie or subtitle file",
                         "track" => "Track (0-based or language)",
-                        "source_language" => "Source language (auto detects)",
-                        "target_language" => "Target language",
+                        "source_language" => "Source language (auto; built-in: en, fr, es, de)",
+                        "target_language" => "Target language (built-in: en, fr, es, de)",
                         "method" => "Method",
                         "dictionary_path" => "Dictionary file",
                         "glossary_path" => "Glossary file",
@@ -28242,6 +28832,13 @@ impl App {
                         "high_width" => "High band width", "low_crossover_hz" => "Low crossover (Hz)",
                         "high_crossover_hz" => "High crossover (Hz)", "meter_window_ms" => "Meter window (ms)",
                         "workers" => "CPU workers (0 = auto)", "bitrate_kbps" => "Lossy output (kbps)",
+                        _ => key,
+                    }.to_owned()
+                } else if self.operation.kind == "ircam_audio_import" {
+                    match key {
+                        "source" => "Source .sf file", "output" => "Output file",
+                        "format" => "Output format", "bitrate_kbps" => "Audio bitrate (kbps)",
+                        "gain_db" => "Gain (dB)", "workers" => "CPU workers (0 = auto)",
                         _ => key,
                     }.to_owned()
                 } else if self.operation.kind == "audio_phaser" {
@@ -28651,6 +29248,27 @@ impl App {
                         _ => key,
                     }
                     .replace('_', " ")
+                } else if self.operation.kind == "subtitle_alignment" {
+                    match key {
+                        "attack_ms" => "Speech attack (ms)",
+                        "max_offset_ms" => "Max offset (ms, 0=uncapped)",
+                        "search_window_ms" => "Search window (ms, 0=uncapped)",
+                        "min_drift_scale" => "Min drift scale (0=uncapped)",
+                        "max_drift_scale" => "Max drift scale (0=uncapped)",
+                        "drift_threshold" => "Drift threshold",
+                        "high_confidence_ratio" => "High confidence ratio",
+                        "high_confidence_mad_ms" => "High confidence MAD (ms)",
+                        "medium_confidence_ratio" => "Medium confidence ratio",
+                        "medium_confidence_mad_ms" => "Medium confidence MAD (ms)",
+                        "max_candidates_per_cue" => "Candidates per cue (0=uncapped)",
+                        "offset_pair_budget" => "Offset pair budget (0=uncapped)",
+                        "offset_sample_cues" => "Offset sample cues (0=uncapped)",
+                        "max_offset_peaks" => "Global offset peaks (0=uncapped)",
+                        "passage_offset_peaks" => "Passage offset peaks (0=uncapped)",
+                        "max_piecewise_peaks" => "Piecewise peaks (0=uncapped)",
+                        _ => key,
+                    }
+                    .replace('_', " ")
                 } else if self.operation.kind == "radio_recorder" && key == "id" {
                     match self.operation.action {
                         "schedule_remove" => "Schedule ID",
@@ -28792,6 +29410,7 @@ impl App {
                     | "audio_bitcrusher"
                     | "generation_loss_detection"
                     | "audio_stereo_widening"
+                    | "ircam_audio_import"
                     | "radio_song_history"
             );
             if numbered {
@@ -28946,6 +29565,8 @@ impl App {
                 "Analyze video"
             } else if self.operation.kind == "audio_stereo_widening" {
                 if self.operation.action == "render" { "Save mix" } else { "Run preview" }
+            } else if self.operation.kind == "ircam_audio_import" {
+                "Import audio"
             } else if self.operation.kind == "target_quality_encoding" {
                 "Encode MP4"
             } else if self.operation.kind == "keyframe_restoration" {
@@ -29026,6 +29647,8 @@ impl App {
             self.btn(c, x + 198, submit_y, 160, 40, "op:cancel-vibrato", "Cancel vibrato", 0);
         } else if self.operation.stereo_cancel.is_some() {
             self.btn(c, x + 198, submit_y, 160, 40, "op:cancel-stereo", "Cancel", 0);
+        } else if self.operation.ircam_cancel.is_some() {
+            self.btn(c, x + 198, submit_y, 160, 40, "op:cancel-ircam", "Cancel", 0);
         } else if self.operation.transfer_cancel.is_some() {
             self.btn(c, x + 198, submit_y, 160, 40, "op:cancel-transfer", "Cancel transfer", 0);
         } else if self.operation.bloom_cancel.is_some() {
@@ -44339,6 +44962,270 @@ mod operation_tests {
     }
 
     #[test]
+    fn subtitle_alignment_panel_applies_attack_over_the_saved_default() {
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("subtitle-attack");
+        let source = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/spoken_language/english_speech.mp3");
+        let subtitles = data.path.join("speech.srt");
+        fs::write(&subtitles, "1\n00:00:01,000 --> 00:00:02,000\nSpeech\n\n").unwrap();
+        let mut app = App::new(start(true));
+        let mut canvas = Canvas::new(1440, 900);
+        app.action(r#"cfg:set:subtitle_alignment:{"attack_ms":100000}"#).unwrap();
+        app.action("operations_page").unwrap();
+        app.action("op:kind:subtitle_alignment").unwrap();
+        app.action("op:field:source").unwrap();
+        app.input(source.to_str().unwrap());
+        app.action("op:field:subtitles").unwrap();
+        app.input(subtitles.to_str().unwrap());
+        execute(&mut app, &mut canvas);
+        assert!(app.operation.result.contains("no detectable speech"), "{}", app.operation.result);
+
+        let fields = app.operation.visible_fields();
+        let page = fields.iter().position(|spec| spec.starts_with("attack_ms:")).unwrap() / 9;
+        app.action(&format!("op:fields:{page}")).unwrap();
+        app.draw(&mut canvas);
+        assert!(app.hits.iter().any(|h| h.action == "op:field:attack_ms"));
+        audio_panel_snapshot(&mut canvas, "subtitle-attack");
+        app.action("op:field:attack_ms").unwrap();
+        app.input("40");
+        let payload: OperationValue = serde_json::from_str(&app.operation.payload().unwrap()).unwrap();
+        assert_eq!(payload["attack_ms"], 40.0);
+        execute(&mut app, &mut canvas);
+        let response = app.operation.last_response.as_ref().expect(&app.operation.result);
+        assert_eq!(response["files"][0]["matched"], 1);
+        assert_eq!(response["files"][0]["preview"][0]["new_start_ms"], 600);
+        let lines = format_subtitle_alignment_lines(response);
+        assert!(lines.iter().any(|line| line.contains("CPU worker")));
+        app.draw(&mut canvas);
+        audio_panel_snapshot(&mut canvas, "subtitle-result");
+    }
+
+    #[test]
+    fn subtitle_alignment_panel_resource_mode_auto_runs_and_overrides_saved_mode() {
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("subtitle-resource-mode-auto");
+        let source = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/spoken_language/english_speech.mp3");
+        let subtitles = data.path.join("speech.srt");
+        fs::write(&subtitles, "1\n00:00:01,000 --> 00:00:02,000\nSpeech\n\n").unwrap();
+
+        let mut app = App::new(start(true));
+        let mut canvas = Canvas::new(1440, 900);
+        app.action(r#"cfg:set:subtitle_alignment:{"resource_mode":"yolo"}"#).unwrap();
+        app.action("operations_page").unwrap();
+        app.action("op:kind:subtitle_alignment").unwrap();
+        app.action("op:field:source").unwrap();
+        app.input(source.to_str().unwrap());
+        app.action("op:field:subtitles").unwrap();
+        app.input(subtitles.to_str().unwrap());
+
+        // Navigate to the page holding resource_mode and verify its auto choice renders.
+        let fields = app.operation.visible_fields();
+        let page = fields
+            .iter()
+            .position(|spec| spec.starts_with("resource_mode:"))
+            .unwrap()
+            / 9;
+        app.action(&format!("op:fields:{page}")).unwrap();
+        app.draw(&mut canvas);
+        assert!(app.hits.iter().any(|h| h.action == "op:choice:resource_mode:auto"));
+
+        // Selecting standard runs in standard mode, then switching back to auto
+        // emits "resource_mode": "auto" and succeeds under the active global policy.
+        app.action("op:choice:resource_mode:standard").unwrap();
+        execute(&mut app, &mut canvas);
+        let std_resp = app.operation.last_response.as_ref().expect(&app.operation.result);
+        assert_eq!(std_resp["resource_mode"], "standard");
+
+        app.action("op:choice:resource_mode:auto").unwrap();
+        let payload: OperationValue =
+            serde_json::from_str(&app.operation.payload().unwrap()).unwrap();
+        assert_eq!(payload["resource_mode"], "auto");
+        execute(&mut app, &mut canvas);
+        let auto_resp = app.operation.last_response.as_ref().expect(&app.operation.result);
+        assert_eq!(auto_resp["resource_mode"], "standard");
+        assert_eq!(auto_resp["files"][0]["matched"], 1);
+        assert_eq!(auto_resp["files"][0]["confidence"], "low");
+    }
+
+    #[test]
+    fn subtitle_alignment_panel_exposes_configurable_search_parameters() {
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("subtitle-search-params");
+        let source = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/spoken_language/english_speech.mp3");
+        let subtitles = data.path.join("speech.srt");
+        fs::write(&subtitles, "1\n00:00:01,000 --> 00:00:02,000\nSpeech\n\n").unwrap();
+
+        let mut app = App::new(start(true));
+        let mut canvas = Canvas::new(1440, 900);
+        app.action("operations_page").unwrap();
+        app.action("op:kind:subtitle_alignment").unwrap();
+        app.action("op:field:source").unwrap();
+        app.input(source.to_str().unwrap());
+        app.action("op:field:subtitles").unwrap();
+        app.input(subtitles.to_str().unwrap());
+
+        let fields = app.operation.visible_fields();
+        for (field, value) in [
+            ("max_candidates_per_cue", "0"),
+            ("offset_pair_budget", "0"),
+            ("offset_sample_cues", "0"),
+            ("max_offset_peaks", "24"),
+            ("passage_offset_peaks", "12"),
+            ("max_piecewise_peaks", "16"),
+        ] {
+            let page = fields
+                .iter()
+                .position(|spec| spec.starts_with(&format!("{field}:")))
+                .unwrap_or_else(|| panic!("subtitle_alignment UI missing field {field}"))
+                / 9;
+            app.action(&format!("op:fields:{page}")).unwrap();
+            app.draw(&mut canvas);
+            assert!(
+                app.hits.iter().any(|h| h.action == format!("op:field:{field}")),
+                "missing hit target for {field}"
+            );
+            app.action(&format!("op:field:{field}")).unwrap();
+            app.input(value);
+        }
+        let payload: OperationValue =
+            serde_json::from_str(&app.operation.payload().unwrap()).unwrap();
+        assert_eq!(payload["max_candidates_per_cue"], 0);
+        assert_eq!(payload["offset_pair_budget"], 0);
+        assert_eq!(payload["offset_sample_cues"], 0);
+        assert_eq!(payload["max_offset_peaks"], 24);
+        assert_eq!(payload["passage_offset_peaks"], 12);
+        assert_eq!(payload["max_piecewise_peaks"], 16);
+
+        execute(&mut app, &mut canvas);
+        let response = app.operation.last_response.as_ref().expect(&app.operation.result);
+        assert_eq!(response["files"][0]["matched"], 1);
+        assert_eq!(response["files"][0]["confidence"], "low");
+    }
+
+    #[test]
+    fn subtitle_alignment_panel_exposes_configurable_drift_and_confidence_settings() {
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("subtitle-drift-confidence");
+        let source = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/spoken_language/english_speech.mp3");
+        let subtitles = data.path.join("speech.srt");
+        fs::write(
+            &subtitles,
+            "1\n00:00:00,600 --> 00:00:01,200\nFirst line\n\n\
+             2\n00:00:04,800 --> 00:00:05,400\nSecond line\n\n\
+             3\n00:00:10,300 --> 00:00:11,000\nThird line\n\n\
+             4\n00:00:13,000 --> 00:00:13,800\nFourth line\n\n\
+             5\n00:00:16,500 --> 00:00:17,500\nFifth line\n\n",
+        )
+        .unwrap();
+
+        let mut app = App::new(start(true));
+        let mut canvas = Canvas::new(1440, 900);
+        app.action("operations_page").unwrap();
+        app.action("op:kind:subtitle_alignment").unwrap();
+        app.action("op:field:source").unwrap();
+        app.input(source.to_str().unwrap());
+        app.action("op:field:subtitles").unwrap();
+        app.input(subtitles.to_str().unwrap());
+
+        let fields = app.operation.visible_fields();
+        for (field, value) in [
+            ("min_drift_scale", "0.5"),
+            ("max_drift_scale", "1.6"),
+            ("drift_threshold", "0.001"),
+            ("high_confidence_ratio", "0.5"),
+            ("high_confidence_mad_ms", "1000"),
+            ("medium_confidence_ratio", "0.25"),
+            ("medium_confidence_mad_ms", "2000"),
+        ] {
+            let page = fields
+                .iter()
+                .position(|spec| spec.starts_with(&format!("{field}:")))
+                .unwrap_or_else(|| panic!("subtitle_alignment UI missing field {field}"))
+                / 9;
+            app.action(&format!("op:fields:{page}")).unwrap();
+            app.draw(&mut canvas);
+            assert!(
+                app.hits.iter().any(|h| h.action == format!("op:field:{field}")),
+                "missing hit target for {field}"
+            );
+            app.action(&format!("op:field:{field}")).unwrap();
+            app.input(value);
+        }
+        let payload: OperationValue =
+            serde_json::from_str(&app.operation.payload().unwrap()).unwrap();
+        assert_eq!(payload["min_drift_scale"], 0.5);
+        assert_eq!(payload["max_drift_scale"], 1.6);
+        assert_eq!(payload["drift_threshold"], 0.001);
+        assert_eq!(payload["high_confidence_ratio"], 0.5);
+        assert_eq!(payload["high_confidence_mad_ms"], 1000.0);
+        assert_eq!(payload["medium_confidence_ratio"], 0.25);
+        assert_eq!(payload["medium_confidence_mad_ms"], 2000.0);
+
+        execute(&mut app, &mut canvas);
+        let response = app.operation.last_response.as_ref().expect(&app.operation.result);
+        assert_eq!(response["files"][0]["confidence"], "high");
+        let speech_count = response["files"][0]["speech_segments"].as_u64().unwrap() as usize;
+        assert_eq!(
+            response["files"][0]["speech_segment_list"].as_array().unwrap().len(),
+            speech_count
+        );
+    }
+
+    #[test]
+    fn subtitle_alignment_panel_accepts_fractional_frame_speech_and_gap_durations() {
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("subtitle-fractional-vad");
+        let source = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/spoken_language/english_speech.mp3");
+        let subtitles = data.path.join("speech.srt");
+        fs::write(&subtitles, "1\n00:00:01,000 --> 00:00:02,000\nSpeech\n\n").unwrap();
+
+        let mut app = App::new(start(true));
+        let mut canvas = Canvas::new(1440, 900);
+        app.action("operations_page").unwrap();
+        app.action("op:kind:subtitle_alignment").unwrap();
+        app.action("op:field:source").unwrap();
+        app.input(source.to_str().unwrap());
+        app.action("op:field:subtitles").unwrap();
+        app.input(subtitles.to_str().unwrap());
+
+        let fields = app.operation.visible_fields();
+        for (field, value) in [
+            ("frame_ms", "12.5"),
+            ("min_speech_ms", "62.5"),
+            ("min_gap_ms", "200.5"),
+        ] {
+            let page = fields
+                .iter()
+                .position(|spec| spec.starts_with(&format!("{field}:")))
+                .unwrap_or_else(|| panic!("subtitle_alignment UI missing field {field}"))
+                / 9;
+            app.action(&format!("op:fields:{page}")).unwrap();
+            app.draw(&mut canvas);
+            assert!(
+                app.hits.iter().any(|h| h.action == format!("op:field:{field}")),
+                "missing hit target for {field}"
+            );
+            app.action(&format!("op:field:{field}")).unwrap();
+            app.input(value);
+        }
+        let payload: OperationValue =
+            serde_json::from_str(&app.operation.payload().unwrap()).unwrap();
+        assert_eq!(payload["frame_ms"], 12.5);
+        assert_eq!(payload["min_speech_ms"], 62.5);
+        assert_eq!(payload["min_gap_ms"], 200.5);
+
+        execute(&mut app, &mut canvas);
+        let response = app.operation.last_response.as_ref().expect(&app.operation.result);
+        assert_eq!(response["files"][0]["matched"], 1);
+        assert!(response["vector_kernel"].as_str().is_some());
+    }
+
+    #[test]
     fn flanger_panel_shows_the_delivered_peak_and_runs_headless_monitoring() {
         let _lock = crate::overrides::test_env_lock();
         let data = crate::overrides::TestDataDir::new("flanger-panel");
@@ -45518,6 +46405,136 @@ mod operation_tests {
         assert_eq!(result["monitor"]["mono"], true);
         assert_eq!(result["monitor"]["samples_written"], 48000);
         assert_eq!(fs::read(&out).unwrap(), original);
+    }
+
+    /// One synthetic IRCAM sound file: masked marker pair, the three header
+    /// fields in the file's endianness, then `frames` interleaved 16-bit PCM
+    /// frames that ramp deterministically across every channel.
+    fn build_ircam_file(big: bool, sample_rate: f32, channels: u32, frames: usize) -> Vec<u8> {
+        let mut head = vec![0u8; disc_library::audio_codecs::ircam::HEADER_SIZE];
+        if big {
+            head[0] = 0x64;
+            head[1] = 0xA3;
+            head[2] = 0x02;
+            head[3] = 0x00;
+        } else {
+            head[0] = 0x00;
+            head[1] = 0x03;
+            head[2] = 0xA3;
+            head[3] = 0x64;
+        }
+        let order = |value: u32| if big { value.to_be_bytes() } else { value.to_le_bytes() };
+        head[4..8].copy_from_slice(&order(sample_rate.to_bits()));
+        head[8..12].copy_from_slice(&order(channels));
+        head[12..16].copy_from_slice(&order(0x0000_0002));
+        for frame in 0..frames {
+            for channel in 0..channels as usize {
+                let value = ((((frame * 37 + channel * 101) % 4001) as i32) - 2000) as i16;
+                let bytes = if big { value.to_be_bytes() } else { value.to_le_bytes() };
+                head.extend_from_slice(&bytes);
+            }
+        }
+        head
+    }
+
+    #[test]
+    fn ircam_audio_import_panel_renders_fields_imports_cancels_and_recovers() {
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("ircam-panel");
+        crate::engine_cli::settings_command(&[
+            "--settings-set".into(),
+            r#"ircam_audio_import={"gain_db":3,"workers":1}"#.into(),
+        ]).unwrap();
+        let source = data.path.join("field.sf");
+        fs::write(&source, build_ircam_file(true, 44_100.0, 2, 1_000)).unwrap();
+        let out = data.path.join("import.wav");
+        let mut app = App::new(start(true));
+        let mut canvas = Canvas::new(1440, 900);
+        app.action("operations_page").unwrap();
+        app.action("op:kind:ircam_audio_import").unwrap();
+        // The saved controls fill the panel's defaults.
+        assert_eq!(app.operation.remap_defaults["gain_db"], 3);
+        assert_eq!(app.operation.remap_defaults["workers"], 1);
+        assert_eq!(app.operation.remap_defaults["format"], "auto");
+        let snapshot = |c: &mut Canvas, name: &str| {
+            if let Some(root) = std::env::var_os("DISC_IRCAM_PANEL_SNAPSHOTS") {
+                fs::write(PathBuf::from(root).join(name),
+                    crate::snapshot_png::encode(1440, 900, c.data(), &[])).unwrap();
+            }
+        };
+        // Every widget field renders, with the choice fields cycling.
+        let mut hits = BTreeSet::new();
+        for page in 0..2 {
+            app.action(&format!("op:fields:{page}")).unwrap();
+            app.draw(&mut canvas);
+            hits.extend(app.hits.iter().map(|h| h.action.clone()));
+        }
+        for key in ["source", "output", "bitrate_kbps", "gain_db", "workers"] {
+            assert!(hits.contains(&format!("op:field:{key}")), "{key}");
+        }
+        assert!(hits.iter().any(|hit| hit.starts_with("op:choice:format:")));
+        assert!(hits.iter().any(|hit| hit.starts_with("op:choice:resource_mode:")));
+        for action in ["op:toggle:overwrite", "op:execute"] {
+            assert!(hits.contains(action), "{action}");
+        }
+        snapshot(&mut canvas, "ircam-settings.png");
+        // The explicit worker count outranks the saved one; the saved gain
+        // trim applies to the import.
+        app.action("op:fields:0").unwrap();
+        app.action("op:field:source").unwrap();
+        app.input(source.to_str().unwrap());
+        app.action("op:field:output").unwrap();
+        app.input(out.to_str().unwrap());
+        app.action("op:field:workers").unwrap();
+        app.input("2");
+        execute(&mut app, &mut canvas);
+        assert!(out.is_file(), "{}", app.operation.result);
+        let result = app.operation.last_response.as_ref().unwrap();
+        assert_eq!(result["workers"], 2);
+        assert_eq!(result["gain_db"], 3.0);
+        assert_eq!(result["format"], "wav");
+        assert_eq!(result["encoding"], "16-bit PCM");
+        assert_eq!(result["endianness"], "big");
+        let (lines, _) = operation_result_lines(
+            "ircam_audio_import",
+            Some(result),
+            &app.operation.result,
+        )
+        .unwrap();
+        assert!(lines[0].contains("16-bit PCM"), "{lines:?}");
+        assert!(lines.last().unwrap().contains("import.wav"), "{lines:?}");
+        app.draw(&mut canvas);
+        snapshot(&mut canvas, "ircam-result.png");
+        // A larger import can be cancelled mid-flight: the completed output
+        // stays untouched and the panel recovers.
+        let big_source = data.path.join("big.sf");
+        fs::write(&big_source, build_ircam_file(true, 44_100.0, 2, 2_000_000)).unwrap();
+        let original = fs::read(&out).unwrap();
+        app.action("op:field:source").unwrap();
+        app.input(&"\u{8}".repeat(source.to_str().unwrap().len()));
+        app.input(big_source.to_str().unwrap());
+        app.action("op:toggle:overwrite").unwrap();
+        app.action("op:execute").unwrap();
+        assert!(app.operation.ircam_cancel.is_some());
+        app.action("op:cancel-ircam").unwrap();
+        wait_for_operation(&mut app, &mut canvas);
+        assert!(app.operation.result.contains("Cancelled"), "{}", app.operation.result);
+        assert!(app.operation.last_response.is_none());
+        assert_eq!(fs::read(&out).unwrap(), original);
+        // A non-IRCAM source fails cleanly into a new output.
+        let plain = data.path.join("plain.wav");
+        fs::write(&plain, b"RIFF\0\0\0\0WAVEfmt ").unwrap();
+        let plain_out = data.path.join("plain-out.wav");
+        app.action("op:field:source").unwrap();
+        app.input(&"\u{8}".repeat(big_source.to_str().unwrap().len()));
+        app.input(plain.to_str().unwrap());
+        app.action("op:field:output").unwrap();
+        app.input(&"\u{8}".repeat(out.to_str().unwrap().len()));
+        app.input(plain_out.to_str().unwrap());
+        execute(&mut app, &mut canvas);
+        assert!(app.operation.last_response.is_none());
+        assert!(app.operation.result.contains("not an IRCAM"), "{}", app.operation.result);
+        assert!(!plain_out.exists());
     }
 
     #[test]
@@ -57877,6 +58894,77 @@ mod operation_tests {
         assert_eq!(app.lib.search_json["include_nfo"], true);
         assert_eq!(app.lib.search_json["matched"], 1);
         assert_eq!(app.lib.search_include_nfo, None);
+        app.draw(&mut canvas);
+    }
+
+    #[test]
+    fn library_search_ui_streams_over_16_mib_nfo_sidecar_and_isolates_malformed_sibling() {
+        use std::io::{BufWriter, Write};
+
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("library-search-over16m-nfo-gui");
+        let lib_root = data.path.join("library");
+        std::fs::create_dir_all(&lib_root).unwrap();
+
+        let large_movie = lib_root.join("Over16MiB Epic (2025).mkv");
+        std::fs::write(&large_movie, b"untagged-large-nfo-video").unwrap();
+        let large_nfo = large_movie.with_extension("nfo");
+        {
+            let mut w = BufWriter::new(std::fs::File::create(&large_nfo).unwrap());
+            w.write_all(b"<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<movie><title>Over16MiB Epic</title><plot>")
+                .unwrap();
+            let filler = vec![b'P'; 64 * 1024];
+            for _ in 0..272 {
+                w.write_all(&filler).unwrap();
+            }
+            w.write_all(
+                b"</plot><director>Park Chan-wook</director><actor><name>Tang Wei</name><role>Seo-rae</role></actor></movie>",
+            )
+            .unwrap();
+            w.flush().unwrap();
+        }
+        assert!(std::fs::metadata(&large_nfo).unwrap().len() > 16 * 1024 * 1024);
+
+        let broken = lib_root.join("Broken Sibling (2025).mkv");
+        std::fs::write(&broken, b"untagged-broken-video").unwrap();
+        std::fs::write(
+            broken.with_extension("nfo"),
+            "<movie><director>Bad XML</actor></movie>",
+        )
+        .unwrap();
+
+        let mut app = App::new(start(true));
+        app.cfg.dest = lib_root.display().to_string();
+        let mut canvas = Canvas::new(1440, 900);
+
+        // Operations UI executes library_search and matches the >16 MiB sidecar.
+        app.page = Page::Operations;
+        app.action("op:kind:library_search").unwrap();
+        *app.operation.field_mut("root").unwrap() = lib_root.display().to_string();
+        *app.operation.field_mut("actor").unwrap() = "Tang Wei".into();
+        let payload = app.operation.payload().unwrap();
+        let resp = crate::engine_cli::gui_operation("library_search", &payload).unwrap();
+        assert_eq!(resp["include_nfo"], true);
+        assert_eq!(resp["matched"], 1);
+        assert_eq!(resp["results"][0]["directors"], json!(["Park Chan-wook"]));
+        assert_eq!(resp["nfo_errors"].as_array().unwrap().len(), 1);
+        assert_eq!(resp["nfo_errors"][0]["path"], broken.display().to_string());
+
+        // Native Library UI saves and restores an include_nfo=true search over the >16 MiB sidecar.
+        app.page = Page::Library;
+        app.lib.library_view = true;
+        app.lib.search_filters_open = true;
+        app.action("lib:edit:library-search-director").unwrap();
+        app.input("Park Chan-wook");
+        app.action("lib:library-filter-nfo-on").unwrap();
+        app.action("lib:library-filters-apply").unwrap();
+        assert_eq!(app.lib.search_json["matched"], 1);
+        assert_eq!(app.lib.search_json["include_nfo"], true);
+        assert!(
+            app.lib.note.contains("1 malformed NFO skipped"),
+            "expected scoped malformed NFO notice, got: {}",
+            app.lib.note
+        );
         app.draw(&mut canvas);
     }
 

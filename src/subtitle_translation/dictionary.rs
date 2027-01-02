@@ -69,14 +69,33 @@ impl Dictionaries {
         self.summary(&self.glossary_path, &self.glossary)
     }
 
-    /// Distinct languages the built dictionary vocabulary covers.
-    pub fn language_count(&self) -> usize {
+    /// Distinct languages covered by the loaded dictionary and glossary.
+    pub fn supported_languages(&self) -> Vec<String> {
         let mut languages = BTreeSet::new();
-        for entry in &self.entries {
+        for entry in self.entries.iter().chain(self.glossary.iter()) {
             languages.insert(base_language(&entry.source_language));
             languages.insert(base_language(&entry.target_language));
         }
-        languages.len()
+        languages.into_iter().collect()
+    }
+
+    /// Distinct directed language pairs (`source->target`) covered by the
+    /// loaded dictionary and glossary.
+    pub fn supported_pairs(&self) -> Vec<String> {
+        let mut pairs = BTreeSet::new();
+        for entry in self.entries.iter().chain(self.glossary.iter()) {
+            pairs.insert(format!(
+                "{}->{}",
+                base_language(&entry.source_language),
+                base_language(&entry.target_language)
+            ));
+        }
+        pairs.into_iter().collect()
+    }
+
+    /// Distinct languages the loaded dictionary and glossary cover.
+    pub fn language_count(&self) -> usize {
+        self.supported_languages().len()
     }
 }
 

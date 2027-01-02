@@ -1,6 +1,6 @@
 //! Exercise the shipped CLI and the served RPC with Sun/NeXT AU sources.
-//! Every G.711 / linear PCM / float encoding is imported through the real
-//! binary, and the delivered samples, reports and refusals are examined
+//! Every G.711 / linear PCM / float / ADPCM encoding is imported through the
+//! real binary, and the delivered samples, reports and refusals are examined
 //! independently of the operation implementation.
 #[path = "support/movie_rpc.rs"]
 mod movie_rpc;
@@ -156,6 +156,70 @@ fn ref_ulaw(u: u8) -> i16 {
         sample as i16
     }
 }
+
+/// E2E ADPCM oracle material. Each payload is the leading codewords of a
+/// sine-wave recording encoded by the FFmpeg ADPCM encoders (G.726 at 2, 3, 4
+/// and 5 bits per sample and G.722 at 64 kbit/s), and each sample block is the
+/// FFmpeg 6.1.1 decoder's expansion of that payload, embedded so the E2E path
+/// checks the shipped decoders against an independent reference rather than
+/// against themselves. The excerpts start at byte 0: the ADPCM predictor state
+/// carries from the first codeword, so a prefix decodes identically to the
+/// first samples of the whole stream.
+const G726_4BIT_PAYLOAD: [u8; 20] = [
+    0x7f, 0x77, 0x77, 0x77, 0xe5, 0xb8, 0xaa, 0xbb, 0xfd, 0x31,
+    0x55, 0x45, 0x23, 0xd1, 0xac, 0xba, 0xcb, 0xed, 0x32, 0x55
+];
+const G726_4BIT_SAMPLES: [i16; 40] = [
+    0, 88, 120, 172, 244, 376, 588, 1052,
+    1308, 172, -980, -2092, -3196, -3900, -3808, -4024,
+    -2788, -1388, -440, 948, 2376, 3344, 4156, 4116,
+    3572, 2752, 1928, 228, -992, -2468, -3508, -3696,
+    -3884, -3508, -2792, -1984, -392, 804, 2336, 3368
+];
+const G726_3BIT_PAYLOAD: [u8; 15] = [
+    0xdf, 0xb6, 0x6d, 0x3b, 0x49, 0xd6, 0x7e, 0x22, 0x2d, 0xc9,
+    0xed, 0xb6, 0xad, 0x1f, 0x49
+];
+const G726_3BIT_SAMPLES: [i16; 40] = [
+    0, 60, 76, 92, 108, 132, 180, 252,
+    376, 88, -336, -836, -1780, -3568, -4400, -3128,
+    -2928, -1420, 92, 692, 2040, 2616, 4560, 3588,
+    3380, 3148, 1660, -12, -876, -2276, -3036, -3548,
+    -3872, -4152, -3392, -2056, -460, 1324, 2480, 3236
+];
+const G726_5BIT_PAYLOAD: [u8; 25] = [
+    0xff, 0xbd, 0xf7, 0xde, 0x7b, 0x6f, 0x47, 0x49, 0xeb, 0xc5,
+    0xda, 0x93, 0x83, 0x12, 0x42, 0xa6, 0x7c, 0x9e, 0xaf, 0xbd,
+    0x37, 0xef, 0x4f, 0x0c, 0x4a
+];
+const G726_5BIT_SAMPLES: [i16; 40] = [
+    0, 188, 228, 280, 364, 480, 648, 956,
+    1476, 120, -1340, -2572, -3468, -4092, -3800, -3484,
+    -2772, -1604, -256, 1272, 2264, 3468, 3720, 4140,
+    3564, 2996, 1616, 488, -896, -2228, -3392, -3800,
+    -4224, -3872, -3056, -1840, -432, 828, 2220, 3364
+];
+const G726_2BIT_PAYLOAD: [u8; 10] = [
+    0x54, 0x55, 0xa1, 0xaa, 0x4f, 0x04, 0xf1, 0xbb, 0x3f, 0x50
+];
+const G726_2BIT_SAMPLES: [i16; 40] = [
+    12, 60, 68, 80, 100, 120, 144, 192,
+    264, 156, -144, -384, -740, -1252, -2164, -3608,
+    -2440, -2256, -480, 1968, 1420, 4056, 3020, 2760,
+    5156, 3980, 1148, -24, -740, -3152, -2732, -5120,
+    -4168, -3712, -3252, -1172, -76, 668, 2368, 4528
+];
+const G722_PAYLOAD: [u8; 20] = [
+    0xfa, 0xdb, 0x32, 0x9b, 0x27, 0x95, 0xa0, 0xa0, 0xa0, 0xe0,
+    0xe1, 0xec, 0x71, 0xf7, 0xfe, 0xd9, 0xd5, 0xd2, 0xd2, 0x53
+];
+const G722_SAMPLES: [i16; 40] = [
+    0, -1, -1, 0, 0, -1, -1, 0,
+    -1, -1, 0, 3, 0, -6, -2, 3,
+    4, -17, -5, 10, 19, -27, -31, 55,
+    117, 134, 264, 554, 771, 1191, 2343, 3799,
+    4431, 4057, 3535, 3217, 2757, 2061, 1406, 815
+];
 
 /// Read back a written WAV: the import path always delivers IEEE float, so
 /// the header walk asserts that and returns the declared rate and channels.
@@ -364,6 +428,59 @@ fn every_encoding_imports_preserving_rate_channels_and_fidelity() {
             64,
             true,
         ),
+        // The ADPCM family the NeXT table reserves: leading codewords of
+        // FFmpeg-encoded sine material against the embedded FFmpeg 6.1.1
+        // expansions. Every codeword expands to 16-bit linear PCM.
+        (
+            "g726-4bit",
+            23,
+            1,
+            G726_4BIT_PAYLOAD.to_vec(),
+            G726_4BIT_SAMPLES.iter().map(|&v| f32::from(v) / 32768.0).collect(),
+            "G.726 4-bit ADPCM",
+            16,
+            false,
+        ),
+        (
+            "g722",
+            24,
+            1,
+            G722_PAYLOAD.to_vec(),
+            G722_SAMPLES.iter().map(|&v| f32::from(v) / 32768.0).collect(),
+            "G.722 64 kbit ADPCM",
+            16,
+            false,
+        ),
+        (
+            "g726-3bit",
+            25,
+            1,
+            G726_3BIT_PAYLOAD.to_vec(),
+            G726_3BIT_SAMPLES.iter().map(|&v| f32::from(v) / 32768.0).collect(),
+            "G.726 3-bit ADPCM",
+            16,
+            false,
+        ),
+        (
+            "g726-5bit",
+            26,
+            1,
+            G726_5BIT_PAYLOAD.to_vec(),
+            G726_5BIT_SAMPLES.iter().map(|&v| f32::from(v) / 32768.0).collect(),
+            "G.726 5-bit ADPCM",
+            16,
+            false,
+        ),
+        (
+            "g726-2bit",
+            0x3732_3632,
+            1,
+            G726_2BIT_PAYLOAD.to_vec(),
+            G726_2BIT_SAMPLES.iter().map(|&v| f32::from(v) / 32768.0).collect(),
+            "G.726 2-bit ADPCM",
+            16,
+            false,
+        ),
     ];
 
     for (index, (label, encoding, channels, payload, expected, enc_name, bits, float)) in
@@ -440,7 +557,9 @@ fn malformed_truncated_and_non_au_inputs_are_scope_errors() {
     let malformed = au_file(3, RATE, 1, &[0, 1, 2, 3, 4], b"");
     let zero_channels = au_file(3, RATE, 0, &be_i16(&[1]), b"");
     let zero_rate = au_file(3, 0, 1, &be_i16(&[1]), b"");
-    let adpcm = au_file(23, RATE, 1, &[0; 8], b"");
+    let unknown_encoding = au_file(22, RATE, 1, &[0; 8], b"");
+    let adpcm_stereo = au_file(23, RATE, 2, &[0; 8], b"");
+    let adpcm_misaligned = au_file(25, RATE, 1, &[0; 8], b"");
     let empty = au_file(3, RATE, 1, &[], b"");
     let cases: Vec<(Vec<u8>, &str)> = vec![
         (b"RIFF\0\0\0\0WAVE".to_vec(), "not a Sun/NeXT AU file"),
@@ -450,7 +569,9 @@ fn malformed_truncated_and_non_au_inputs_are_scope_errors() {
         (malformed, "malformed"),
         (zero_channels, "0 channels"),
         (zero_rate, "0 Hz"),
-        (adpcm, "Unsupported AU encoding"),
+        (unknown_encoding, "Unsupported AU encoding"),
+        (adpcm_stereo, "the ADPCM family is mono"),
+        (adpcm_misaligned, "ADPCM codeword frames"),
         (empty, "no audio samples"),
     ];
     for (index, (bytes, needle)) in cases.iter().enumerate() {
@@ -764,4 +885,100 @@ fn a_law_all_256_bytes_match_g711_across_library_cli_convert_and_rpc() {
     assert_eq!(r_rate, 8_000);
     assert_eq!(r_channels, 1);
     assert_eq!(r_samples, expected_f32);
+}
+
+#[test]
+fn adpcm_every_encoding_decodes_bit_exactly_across_library_cli_convert_and_rpc() {
+    let f = Files::new();
+    let cases: [(&str, u32, &'static [u8], &'static [i16], &str); 5] = [
+        (
+            "g726-4bit",
+            23,
+            &G726_4BIT_PAYLOAD,
+            &G726_4BIT_SAMPLES,
+            "G.726 4-bit ADPCM",
+        ),
+        ("g722", 24, &G722_PAYLOAD, &G722_SAMPLES, "G.722 64 kbit ADPCM"),
+        (
+            "g726-3bit",
+            25,
+            &G726_3BIT_PAYLOAD,
+            &G726_3BIT_SAMPLES,
+            "G.726 3-bit ADPCM",
+        ),
+        (
+            "g726-5bit",
+            26,
+            &G726_5BIT_PAYLOAD,
+            &G726_5BIT_SAMPLES,
+            "G.726 5-bit ADPCM",
+        ),
+        (
+            "g726-2bit",
+            0x3732_3632,
+            &G726_2BIT_PAYLOAD,
+            &G726_2BIT_SAMPLES,
+            "G.726 2-bit ADPCM",
+        ),
+    ];
+    movie_rpc::enable_mcp_settings(&f.0);
+    let (_guard, port, key) = movie_rpc::start_serve(&f.0);
+    for (index, (label, encoding, payload, expected, enc_name)) in
+        cases.into_iter().enumerate()
+    {
+        let expected_f32: Vec<f32> = expected.iter().map(|&v| f32::from(v) / 32768.0).collect();
+        let au_bytes = au_file(encoding, RATE, 1, payload, b"");
+
+        // 1. Library decoder path (used by src/audio_io.rs).
+        let track = au::decode(&au_bytes).unwrap();
+        assert_eq!(track.sample_rate, RATE, "{label}");
+        assert_eq!(track.channels, 1, "{label}");
+        assert_eq!(track.samples, expected_f32, "{label}");
+
+        let src = f.write_au(&format!("adpcm{index}.au"), &au_bytes);
+        // 2. CLI `--au-import` path. The ADPCM predictor state is sequential,
+        //    so the payload decodes as one range on exactly one worker.
+        let cli_out = f.file(&format!("adpcm{index}-cli.wav"));
+        let report = f.run(json!({"source": src, "output": cli_out}));
+        assert_eq!(report["encoding"], enc_name, "{label}");
+        assert_eq!(report["bit_depth"], 16, "{label}");
+        assert_eq!(report["float"], false, "{label}");
+        assert_eq!(report["frames"], expected.len(), "{label}");
+        assert_eq!(report["workers_used"], 1, "{label}");
+        let (rate, channels, samples) = wav_f32(&fs::read(&cli_out).unwrap());
+        assert_eq!(rate, RATE, "{label}");
+        assert_eq!(channels, 1, "{label}");
+        assert_eq!(samples, expected_f32, "{label}");
+
+        // 3. CLI `--convert` path.
+        let convert_out = f.file(&format!("adpcm{index}-convert.wav"));
+        let conv = f.cli(&[
+            "--convert",
+            src.to_str().unwrap(),
+            convert_out.to_str().unwrap(),
+        ]);
+        assert!(conv.status.success(), "{label}: {}", message(&conv));
+        let (c_rate, c_channels, c_samples) = wav_i16(&fs::read(&convert_out).unwrap());
+        assert_eq!(c_rate, RATE, "{label}");
+        assert_eq!(c_channels, 1, "{label}");
+        assert_eq!(c_samples, *expected, "{label}");
+
+        // 4. Served RPC `tools/call au_import` path.
+        let rpc_out = f.file(&format!("adpcm{index}-rpc.wav"));
+        let rpc_report = movie_rpc::tool_call(
+            port,
+            &key,
+            OP,
+            json!({"source": src, "output": rpc_out}),
+        );
+        assert_eq!(rpc_report["encoding"], enc_name, "{label}");
+        assert_eq!(rpc_report["bit_depth"], 16, "{label}");
+        assert_eq!(rpc_report["float"], false, "{label}");
+        assert_eq!(rpc_report["frames"], expected.len(), "{label}");
+        assert_eq!(rpc_report["workers_used"], 1, "{label}");
+        let (r_rate, r_channels, r_samples) = wav_f32(&fs::read(&rpc_out).unwrap());
+        assert_eq!(r_rate, RATE, "{label}");
+        assert_eq!(r_channels, 1, "{label}");
+        assert_eq!(r_samples, expected_f32, "{label}");
+    }
 }

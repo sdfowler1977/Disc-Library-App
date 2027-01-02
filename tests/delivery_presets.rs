@@ -32,12 +32,16 @@ use delivery_presets::{
 use metadata::{looks_like_provenance, verify_clean_metadata};
 use serde_json::{json, Value};
 
-/// The seven published presets, in catalog order: one per delivery
-/// category, with the optical category carrying one preset per disc format.
-const PUBLISHED: [(&str, &str); 7] = [
+/// The nine published presets, in catalog order: one per delivery category,
+/// with the streaming category carrying dedicated VOD upload and live
+/// broadcast presets and the optical category carrying one preset per disc
+/// format.
+const PUBLISHED: [(&str, &str); 9] = [
     ("archival-master", "Archival Master"),
     ("broadcast-mastering", "Broadcast Mastering"),
     ("web-streaming", "Web Streaming"),
+    ("vod-upload-1080p", "VOD Upload 1080p"),
+    ("live-broadcast-1080p60", "Live Broadcast 1080p60"),
     ("mobile-playback", "Mobile Playback"),
     ("optical-dvd", "Optical Disc DVD"),
     ("optical-bluray", "Optical Disc Blu-ray"),
@@ -421,10 +425,15 @@ fn the_compatibility_estimator_reports_every_published_limit() {
     let report = compatibility(&dvd, &estimate(&dvd, 20_000.0).expect("the estimate"));
     assert!(!check(&report, "disc capacity").compatible);
     assert!(check(&report, "video bitrate").compatible);
-    // The Blu-ray preset fits, a 500 megabit override is reported, and the
-    // Blu-ray target publishes no picture group limit.
+    // The Blu-ray preset carries true 24-bit / 48 kHz / 6-channel PCM
+    // (6,912,000 bits/s), fits HD BD-ROM limits, enforces the 1-second GOP
+    // ceiling above 15 Mbit/s (2 seconds at or below 15 Mbit/s), and reports
+    // a 500 Mbit/s or 4K override past HD BD-ROM limits while UHD-BD carries
+    // 4K up to 108 Mbit/s video / 128 Mbit/s muxed.
     let bluray = catalog.get("optical-bluray").expect("the preset").clone();
+    assert_eq!(bluray.audio.bitrate_bps, 6_912_000, "24 * 48000 * 6 PCM");
     let plan = estimate(&bluray, 3_600.0).expect("the estimate");
+    assert_eq!(plan.audio_bytes, 3_110_400_000);
     assert!(compatibility(&bluray, &plan).compatible);
     let mut wide = bluray.clone();
     wide.apply_field("video.bitrate_bps", "500000000").expect("the override");
@@ -434,7 +443,33 @@ fn the_compatibility_estimator_reports_every_published_limit() {
     let bluray_report = compatibility(&bluray, &plan);
     let group = check(&bluray_report, "picture group");
     assert!(group.compatible);
-    assert!(group.detail.contains("no picture group limit"), "{}", group.detail);
+    assert!(group.detail.contains("24 pictures"), "{}", group.detail);
+    // Above 15 Mbit/s, a 2-second GOP exceeds the 1-second BD-ROM limit.
+    let mut long_gop = bluray.clone();
+    long_gop.apply_field("video.gop_seconds", "2").expect("the override");
+    let report = compatibility(&long_gop, &estimate(&long_gop, 60.0).expect("the estimate"));
+    assert!(!check(&report, "picture group").compatible);
+    // At or below 15 Mbit/s, a 2-second GOP fits while 3 seconds exceeds.
+    let mut low_rate = bluray.clone();
+    low_rate.apply_field("video.bitrate_bps", "15000000").expect("the override");
+    low_rate.apply_field("video.gop_seconds", "2").expect("the override");
+    let report = compatibility(&low_rate, &estimate(&low_rate, 60.0).expect("the estimate"));
+    assert!(check(&report, "picture group").compatible);
+    low_rate.apply_field("video.gop_seconds", "3").expect("the override");
+    let report = compatibility(&low_rate, &estimate(&low_rate, 60.0).expect("the estimate"));
+    assert!(!check(&report, "picture group").compatible);
+    // 4K 100 Mbit/s exceeds HD BD-ROM (1920x1080 / 40 Mbit/s) but fits UHD-BD.
+    let mut uhd = bluray.clone();
+    uhd.apply_field("video.width", "3840").expect("width");
+    uhd.apply_field("video.height", "2160").expect("height");
+    uhd.apply_field("video.bitrate_bps", "100000000").expect("bitrate");
+    let hd_report = compatibility(&uhd, &estimate(&uhd, 3_600.0).expect("the estimate"));
+    assert!(!check(&hd_report, "picture width").compatible);
+    assert!(!check(&hd_report, "picture height").compatible);
+    assert!(!check(&hd_report, "video bitrate").compatible);
+    uhd.apply_field("target", "bluray-uhd").expect("uhd target");
+    let uhd_report = compatibility(&uhd, &estimate(&uhd, 3_600.0).expect("the estimate"));
+    assert!(uhd_report.compatible, "{:?}", uhd_report.checks);
     // A file target publishes no limit on any field.
     let archival = catalog.get("archival-master").expect("the preset").clone();
     let report = compatibility(&archival, &estimate(&archival, 100.0).expect("the estimate"));
@@ -525,3 +560,4 @@ fn a_preset_that_carries_no_shape_is_refused() {
     big.audio.channels = u32::MAX;
     catalog.upsert(big).expect("nothing in the catalog caps a count");
 }
+

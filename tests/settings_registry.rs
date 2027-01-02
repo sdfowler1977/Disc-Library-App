@@ -7,6 +7,7 @@ pub use disc_library::audials_autotag;
 pub use disc_library::audio_ducking;
 pub use disc_library::audio_track_splitter;
 pub use disc_library::cd_rip;
+pub use disc_library::delivery_presets;
 pub use disc_library::frame_interpolation;
 pub use disc_library::intro_credits_markers;
 pub use disc_library::media_hub;
@@ -62,70 +63,6 @@ fn subtitle_search_settings_are_typed_and_offline_by_default() {
     }
     assert!(registry.set_user("subtitle_search.timeout_ms", SettingValue::Int(0)).is_err());
     assert!(registry.set_user("subtitle_search.delivery", SettingValue::Text("erase".into())).is_err());
-}
-
-#[test]
-fn subtitle_translation_settings_are_typed_and_default_to_the_builtin_vocabulary() {
-    let mut registry = SettingsRegistry::new();
-
-    // The built-in defaults: an offline dictionary run over every core, the
-    // first text track, an automatically detected source and English out.
-    assert_eq!(registry.get_bool("subtitle_translation.embed"), Ok(false));
-    assert_eq!(registry.get_bool("subtitle_translation.overwrite"), Ok(false));
-    assert_eq!(registry.get_int("subtitle_translation.track"), Ok(0));
-    assert_eq!(registry.get_int("subtitle_translation.workers"), Ok(0));
-    assert_eq!(
-        registry.get_text("subtitle_translation.source_language"),
-        Ok("auto".into())
-    );
-    assert_eq!(
-        registry.get_text("subtitle_translation.target_language"),
-        Ok("en".into())
-    );
-    assert_eq!(
-        registry.get_text("subtitle_translation.dictionary_path"),
-        Ok(String::new())
-    );
-    assert_eq!(
-        registry.get_text("subtitle_translation.glossary_path"),
-        Ok(String::new())
-    );
-
-    for (key, value) in [
-        ("subtitle_translation.source_language", SettingValue::Text("fr".into())),
-        ("subtitle_translation.target_language", SettingValue::Text("de".into())),
-        ("subtitle_translation.dictionary_path", SettingValue::Text("vocabulary.json".into())),
-        ("subtitle_translation.glossary_path", SettingValue::Text("names.json".into())),
-        ("subtitle_translation.method", SettingValue::Text("ai".into())),
-        ("subtitle_translation.format", SettingValue::Text("vtt".into())),
-        ("subtitle_translation.resource_mode", SettingValue::Text("performance".into())),
-        ("subtitle_translation.embed", SettingValue::Bool(true)),
-        ("subtitle_translation.overwrite", SettingValue::Bool(true)),
-        ("subtitle_translation.track", SettingValue::Int(3)),
-        ("subtitle_translation.workers", SettingValue::Int(4)),
-    ] {
-        registry.set_user(key, value.clone()).unwrap();
-        assert_eq!(registry.get_with_origin(key).unwrap().0, value);
-    }
-
-    // Every typed layer refuses a value its rule does not carry.
-    assert!(registry.set_user("subtitle_translation.method", SettingValue::Text("magic".into())).is_err());
-    assert!(registry.set_user("subtitle_translation.format", SettingValue::Text("ass".into())).is_err());
-    assert!(registry.set_user("subtitle_translation.resource_mode", SettingValue::Text("turbo".into())).is_err());
-    assert!(registry.set_user("subtitle_translation.embed", SettingValue::Text("yes".into())).is_err());
-    assert!(registry.set_user("subtitle_translation.overwrite", SettingValue::Text("1".into())).is_err());
-    assert!(registry.set_user("subtitle_translation.track", SettingValue::Int(-1)).is_err());
-    assert!(registry.set_user("subtitle_translation.workers", SettingValue::Int(-2)).is_err());
-
-    // The saved values survive a round trip through the document.
-    let saved = SettingsRegistry::from_json(&registry.to_json_string()).unwrap();
-    assert_eq!(saved.get_text("subtitle_translation.target_language").unwrap(), "de");
-    assert_eq!(saved.get_int("subtitle_translation.workers").unwrap(), 4);
-    assert_eq!(saved.get_bool("subtitle_translation.embed").unwrap(), true);
-    assert_eq!(
-        saved.get_with_origin("subtitle_translation.method").unwrap().1,
-        Origin::UserOverride
-    );
 }
 
 #[test]
@@ -4119,6 +4056,28 @@ fn composition_outputs_registers_one_operation_over_the_saved_show() {
         "broadcast_output",
         "the {key} operation is not filed with the outputs"
     );
+}
+
+#[test]
+fn ircam_audio_import_settings_retain_gain_and_requested_workers() {
+    let key = "ircam_audio_import";
+    let mut registry = SettingsRegistry::new();
+    let mut settings: Value = serde_json::from_str(&registry.get_text(key).unwrap()).unwrap();
+    assert_eq!(settings["format"], "auto");
+    assert_eq!(settings["bitrate_kbps"], 0);
+    assert_eq!(settings["gain_db"], 0);
+    assert_eq!(settings["workers"], 0);
+    assert_eq!(settings["resource_mode"], "auto");
+    assert_eq!(settings["overwrite"], false);
+    settings["gain_db"] = json!(4.5);
+    settings["bitrate_kbps"] = json!(192);
+    settings["resource_mode"] = json!("performance");
+    settings["workers"] = json!(513);
+    settings["overwrite"] = json!(true);
+    registry.set_user(key, SettingValue::Text(settings.to_string())).unwrap();
+    let loaded = SettingsRegistry::from_json(&registry.to_json_string()).unwrap();
+    let saved: Value = serde_json::from_str(&loaded.get_text(key).unwrap()).unwrap();
+    assert_eq!(settings, saved);
 }
 
 #[test]

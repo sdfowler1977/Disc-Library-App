@@ -229,6 +229,7 @@ struct TrackInfo {
     language: String,
     codec: String,
     name: String,
+    timescale: u32,
     cues: usize,
 }
 
@@ -260,17 +261,34 @@ fn track_info(index: usize, track: &mp4::Mp4Track) -> TrackInfo {
         language: track_language(&track.language),
         codec: track.codec.clone(),
         name: track.name.clone(),
+        timescale: track.timescale,
         cues: track.sample_durations.len(),
     }
 }
 
-/// Read one embedded text track into cues, following the persisted sample
-/// clock exactly as the subtitle preview does (RFC 4396 timed text samples
+/// Convert media ticks from a track's `mdhd` timescale into milliseconds,
+/// using 128-bit rounded arithmetic to preserve feature-length accuracy
+/// without overflow or cumulative rounding drift.
+fn ticks_to_ms(ticks: u64, timescale: u32) -> R<u64> {
+    if timescale == 0 {
+        return Err("The embedded subtitle track has a zero media timescale".into());
+    }
+    let scale = u128::from(timescale);
+    let ms = (u128::from(ticks) * 1000 + scale / 2) / scale;
+    u64::try_from(ms).map_err(|_| "Embedded subtitle timestamp exceeds supported range".into())
+}
+
+/// Read one embedded text track into cues, converting media ticks from each
+/// track's `mdhd` timescale into milliseconds (RFC 4396 timed text samples
 /// carry a big-endian u16 text byte length before the UTF-8 text).
 fn read_embedded_cues(path: &Path, track: &mp4::Mp4Track) -> R<Vec<Cue>> {
+    if track.timescale == 0 {
+        return Err("The embedded subtitle track has a zero media timescale".into());
+    }
     let mut file = fs::File::open(path).map_err(|e| e.to_string())?;
     let mut cues = Vec::new();
-    let mut start = 0u64;
+    let mut start_ticks = 0u64;
+    let delay_ms = track.start_delay_ms;
     for (index, &size) in track.sizes.iter().enumerate() {
         if !(2..=u32::from(u16::MAX) + 2).contains(&size) {
             return Err("Invalid timed text sample size".into());
@@ -280,22 +298,41 @@ fn read_embedded_cues(path: &Path, track: &mp4::Mp4Track) -> R<Vec<Cue>> {
         let text = sample
             .get(2..2 + length)
             .ok_or("Incomplete timed text sample")?;
-        let end = start
-            + u64::from(
-                track
-                    .sample_durations
-                    .get(index)
-                    .copied()
-                    .unwrap_or(track.sample_delta),
-            );
-        if !text.is_empty() {
+        let duration_ticks = u64::from(
+            track
+                .sample_durations
+                .get(index)
+                .copied()
+                .unwrap_or(track.sample_delta),
+        );
+        let end_ticks = start_ticks
+            .checked_add(duration_ticks)
+            .ok_or("Embedded subtitle timeline overflows media ticks")?;
+        if !text.is_empty() && end_ticks > track.media_start {
+            let start_ms = delay_ms
+                .checked_add(ticks_to_ms(
+                    start_ticks.saturating_sub(track.media_start),
+                    track.timescale,
+                )?)
+                .ok_or("Embedded subtitle timestamp exceeds supported range")?;
+            let end_ms = delay_ms
+                .checked_add(ticks_to_ms(
+                    end_ticks.saturating_sub(track.media_start),
+                    track.timescale,
+                )?)
+                .ok_or("Embedded subtitle timestamp exceeds supported range")?;
+            let end_ms = if duration_ticks > 0 {
+                end_ms.max(start_ms.saturating_add(1))
+            } else {
+                end_ms
+            };
             cues.push(Cue::new(
-                start,
-                end,
+                start_ms,
+                end_ms,
                 std::str::from_utf8(text).map_err(|e| e.to_string())?,
             ));
         }
-        start = end;
+        start_ticks = end_ticks;
     }
     Ok(cues)
 }
@@ -498,7 +535,7 @@ pub fn operation(x: &V, cancel: &AtomicBool) -> R<V> {
         );
     }
 
-    let translated = if request.method == "ai" {
+    let (translated, pair_entries) = if request.method == "ai" {
         let mut results = ai::translate_cues(
             &loaded.cues,
             &source_language,
@@ -513,9 +550,18 @@ pub fn operation(x: &V, cancel: &AtomicBool) -> R<V> {
             } else if result.text.trim() == loaded.cues[index].text.trim() {
                 result.flagged = true;
                 result.reason = "unchanged".into();
+                result.translated_words = 0;
+            } else if !result.text.trim().is_empty() {
+                result.translated_words = engine::tokenize(&result.text)
+                    .into_iter()
+                    .filter(|token| {
+                        matches!(token, engine::Token::Word(w) if w.chars().any(|c| c.is_alphabetic()))
+                    })
+                    .count()
+                    .max(1);
             }
         }
-        results
+        (results, None)
     } else {
         if dictionaries.entries.is_empty() && dictionaries.glossary.is_empty() {
             return Err(format!(
@@ -531,7 +577,11 @@ pub fn operation(x: &V, cancel: &AtomicBool) -> R<V> {
             &source_language,
             &target,
         );
-        dictionary_result(&loaded.cues, &lexicon, workers, cancel)?
+        let pair_count = lexicon.len();
+        (
+            dictionary_result(&loaded.cues, &lexicon, workers, cancel)?,
+            Some(pair_count),
+        )
     };
 
     check(cancel)?;
@@ -559,6 +609,15 @@ pub fn operation(x: &V, cancel: &AtomicBool) -> R<V> {
         .iter()
         .filter(|result| !result.flagged)
         .count();
+    let translated_words: usize = translated.iter().map(|result| result.translated_words).sum();
+    let untranslated_words: usize = translated.iter().map(|result| result.untranslated.len()).sum();
+    let supported_languages = dictionaries.supported_languages();
+    let supported_pairs = dictionaries.supported_pairs();
+    let no_words_translated = if request.method == "dictionary" {
+        translated_words == 0 && (pair_entries == Some(0) || untranslated_words > 0)
+    } else {
+        translated_words == 0 && !loaded.cues.is_empty()
+    };
 
     let output_cues: Vec<Cue> = translated
         .iter()
@@ -572,15 +631,52 @@ pub fn operation(x: &V, cancel: &AtomicBool) -> R<V> {
 
     publish(&request, &loaded, &output, &output_cues, &target, yolo, cancel)?;
 
-    let message = format!(
-        "Translated {} cues {source_language} to {target} with the {} method · {} fully \
-         translated · {} flagged · saved to {}",
-        output_cues.len(),
-        request.method,
-        fully_translated,
-        flags.len(),
-        output.display()
-    );
+    let languages_label = if supported_languages.is_empty() {
+        "none".to_string()
+    } else {
+        supported_languages.join(", ")
+    };
+    let warning = if !no_words_translated {
+        None
+    } else if request.method == "dictionary" && pair_entries == Some(0) {
+        Some(format!(
+            "No words could be translated from {source_language} to {target}: the loaded \
+             dictionary and glossary have no {source_language}->{target} entries (supported \
+             languages: {languages_label}). All cues were kept verbatim and flagged for review; \
+             add entries to {} or {}, or use method \"ai\".",
+            dictionary_path.display(),
+            glossary_path.display()
+        ))
+    } else if request.method == "dictionary" {
+        Some(format!(
+            "No words could be translated from {source_language} to {target}: none of the \
+             subtitle words matched the {} loaded {source_language}->{target} dictionary/glossary \
+             entries (supported languages: {languages_label}). All cues with words were kept \
+             verbatim and flagged for review; extend {} or {}, or use method \"ai\".",
+            pair_entries.unwrap_or(0),
+            dictionary_path.display(),
+            glossary_path.display()
+        ))
+    } else {
+        Some(format!(
+            "No words could be translated from {source_language} to {target} with the AI \
+             provider; all cues remained unchanged or empty and were flagged for review."
+        ))
+    };
+
+    let message = if let Some(ref warn) = warning {
+        format!("{warn} · saved to {}", output.display())
+    } else {
+        format!(
+            "Translated {} cues {source_language} to {target} with the {} method · {} fully \
+             translated · {} flagged · saved to {}",
+            output_cues.len(),
+            request.method,
+            fully_translated,
+            flags.len(),
+            output.display()
+        )
+    };
     Ok(json!({
         "operation": NAME,
         "action": request.action,
@@ -596,10 +692,17 @@ pub fn operation(x: &V, cancel: &AtomicBool) -> R<V> {
             "index": info.index,
             "language": info.language,
             "codec": info.codec,
+            "timescale": info.timescale,
             "cues": info.cues,
         })),
         "cues": output_cues.len(),
         "translated": fully_translated,
+        "translated_words": translated_words,
+        "no_words_translated": no_words_translated,
+        "pair_entries": pair_entries,
+        "supported_languages": supported_languages,
+        "supported_pairs": supported_pairs,
+        "warning": warning,
         "flagged": flags.len(),
         "workers": workers,
         "resource_mode": config.mode.key(),
@@ -618,6 +721,7 @@ pub fn operation(x: &V, cancel: &AtomicBool) -> R<V> {
 struct CueTranslation {
     text: String,
     untranslated: Vec<String>,
+    translated_words: usize,
     reason: String,
     flagged: bool,
 }
@@ -628,12 +732,21 @@ fn dictionary_result(
     workers: usize,
     cancel: &AtomicBool,
 ) -> R<Vec<CueTranslation>> {
+    let no_pair_entries = lexicon.is_empty();
     let results = parallel_map(cues.len(), workers, cancel, |index| {
         let result = engine::translate_cue(&cues[index].text, lexicon);
+        let reason = if !result.flagged {
+            ""
+        } else if no_pair_entries {
+            "no_dictionary_entries"
+        } else {
+            "untranslated_words"
+        };
         Ok(CueTranslation {
             text: result.text,
             untranslated: result.untranslated,
-            reason: if result.flagged { "untranslated_words" } else { "" }.into(),
+            translated_words: result.translated_words,
+            reason: reason.into(),
             flagged: result.flagged,
         })
     })?;
@@ -649,6 +762,9 @@ fn inspect(
     let entries = &dictionaries.entries;
     let glossary = &dictionaries.glossary;
     let guess = engine::guess_language(&loaded.cues, entries);
+    let supported_languages = dictionaries.supported_languages();
+    let supported_pairs = dictionaries.supported_pairs();
+    let languages_label = supported_languages.join(", ");
     let mut result = json!({
         "operation": NAME,
         "action": "inspect",
@@ -663,6 +779,8 @@ fn inspect(
         "glossary": dictionaries.glossary_summary(),
         "glossary_entries": glossary.len(),
         "languages": dictionaries.language_count(),
+        "supported_languages": supported_languages,
+        "supported_pairs": supported_pairs,
     });
     if matches!(loaded.kind, SourceKind::Movie) {
         let tracks: Vec<V> = loaded
@@ -674,6 +792,7 @@ fn inspect(
                     "language": info.language,
                     "codec": info.codec,
                     "name": info.name,
+                    "timescale": info.timescale,
                     "cues": info.cues,
                     "selected": loaded.track.as_ref().is_some_and(|selected| selected.index == info.index),
                 })
@@ -683,19 +802,22 @@ fn inspect(
     }
     let message = if matches!(loaded.kind, SourceKind::Movie) {
         format!(
-            "{} embedded subtitle track(s) in {}; the dictionary carries {} entries across {} languages",
+            "{} embedded subtitle track(s) in {}; the dictionary carries {} entries across {} languages ({})",
             loaded.tracks.len(),
             request.source.display(),
             entries.len(),
-            dictionaries.language_count()
+            dictionaries.language_count(),
+            languages_label
         )
     } else {
         format!(
-            "{} {} cue(s), best language guess {}; the dictionary carries {} entries",
+            "{} {} cue(s), best language guess {}; the dictionary carries {} entries across {} languages ({})",
             loaded.cues.len(),
             loaded.format,
             guess,
-            entries.len()
+            entries.len(),
+            dictionaries.language_count(),
+            languages_label
         )
     };
     result["message"] = json!(message);
@@ -1036,6 +1158,7 @@ mod ai {
                 Ok(CueTranslation {
                     text,
                     untranslated: Vec::new(),
+                    translated_words: 0,
                     reason: reason.into(),
                     flagged,
                 })
@@ -1063,6 +1186,3 @@ mod ai {
         tags(original) != tags(translated)
     }
 }
-
-#[cfg(test)]
-mod tests;

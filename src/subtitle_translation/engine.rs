@@ -120,6 +120,14 @@ impl Lexicon {
         }
         Lexicon { map }
     }
+
+    pub fn len(&self) -> usize {
+        self.map.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.map.is_empty()
+    }
 }
 
 /// Render the target keeping the source case pattern: ALL CAPS becomes
@@ -147,6 +155,8 @@ pub struct CueText {
     pub text: String,
     /// Words kept verbatim because the vocabulary does not cover them.
     pub untranslated: Vec<String>,
+    /// Number of source words covered by dictionary or glossary matches.
+    pub translated_words: usize,
     pub flagged: bool,
 }
 
@@ -154,6 +164,7 @@ pub fn translate_cue(text: &str, lexicon: &Lexicon) -> CueText {
     let tokens = tokenize(text);
     let mut out = String::with_capacity(text.len());
     let mut untranslated = Vec::new();
+    let mut translated_words = 0usize;
     let mut index = 0;
     while index < tokens.len() {
         match &tokens[index] {
@@ -194,6 +205,7 @@ pub fn translate_cue(text: &str, lexicon: &Lexicon) -> CueText {
                         continue;
                     };
                     out.push_str(&apply_case(word, target));
+                    translated_words += length;
                     index = run[length - 1] + 1;
                     matched = true;
                     break;
@@ -212,6 +224,7 @@ pub fn translate_cue(text: &str, lexicon: &Lexicon) -> CueText {
     CueText {
         text: out,
         untranslated,
+        translated_words,
         flagged,
     }
 }
