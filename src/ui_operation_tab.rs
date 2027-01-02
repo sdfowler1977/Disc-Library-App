@@ -5526,6 +5526,18 @@ fn format_audio_stem_separation_lines(response: &OperationValue) -> Vec<String> 
                 response["channels"].as_u64().unwrap_or(0),
             );
             push_wrapped(&mut lines, summary);
+            if let Some(window_frames) = response["window_frames"].as_u64() {
+                let working_mib = response["estimated_working_bytes"]
+                    .as_u64()
+                    .unwrap_or(0) as f64
+                    / (1024.0 * 1024.0);
+                push_wrapped(
+                    &mut lines,
+                    format!(
+                        "Streaming window: {window_frames} STFT frames  ·  working set {working_mib:.1} MiB"
+                    ),
+                );
+            }
             if let Some(levels) = response["levels"].as_array() {
                 for entry in levels {
                     let name = entry["stem"].as_str().unwrap_or("");
@@ -5589,6 +5601,18 @@ fn format_audio_stem_separation_lines(response: &OperationValue) -> Vec<String> 
                 response["stem_mode"].as_str().unwrap_or("four_stem"),
             );
             push_wrapped(&mut lines, summary);
+            if let Some(window_frames) = response["window_frames"].as_u64() {
+                let working_mib = response["estimated_working_bytes"]
+                    .as_u64()
+                    .unwrap_or(0) as f64
+                    / (1024.0 * 1024.0);
+                push_wrapped(
+                    &mut lines,
+                    format!(
+                        "Streaming window: {window_frames} STFT frames  ·  working set {working_mib:.1} MiB"
+                    ),
+                );
+            }
             if let Some(stems) = response["stems"].as_array() {
                 for stem in stems {
                     let name = stem["stem"].as_str().unwrap_or("");
@@ -17592,6 +17616,7 @@ impl OperationPanel {
                         key,
                         "input"
                             | "stem_mode"
+                            | "stream_block_samples"
                             | "workers"
                             | "fft_size"
                             | "hop_size"
@@ -19698,6 +19723,7 @@ impl OperationPanel {
                         key,
                         "input"
                             | "stem_mode"
+                            | "stream_block_samples"
                             | "workers"
                             | "fft_size"
                             | "hop_size"

@@ -2942,6 +2942,7 @@ pub(crate) fn validate_strict_operation_fields(
                 "repetition_separation",
                 "repetition_max_lag",
                 "repetition_weight",
+                "stream_block_samples",
                 "workers",
             ];
             let output_fields: &[&str] = &[
