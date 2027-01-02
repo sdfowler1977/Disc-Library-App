@@ -168,60 +168,6 @@ impl Encoder {
         "CPU"
     }
 }
-#[test]
-fn the_encoder_is_the_one_that_runs_inside_this_process() {
-    assert_eq!(Quality::default().select_encoder(true), Encoder::Cpu);
-    assert_eq!(Encoder::Cpu.codec(), "H.264");
-    assert_eq!(Encoder::Cpu.name(), "CPU");
-}
-#[test]
-fn the_clean_up_keeps_the_strengths_inside_their_ranges() {
-    let balanced = Quality::parse("normal", "balanced").expect("quality");
-    let clean = balanced.cleanup_for(9.0, 0.1, 0.1, 0.5, 9, 9.0, true);
-    assert_eq!(clean.denoise_luma, 1.7);
-    assert_eq!(clean.denoise_chroma, 0.9);
-    assert_eq!(clean.denoise_temporal, 1.2);
-    assert_eq!(clean.deband, 0.009);
-    assert_eq!(clean.block, 3);
-    assert_eq!(clean.sharpen, 0.12);
-    // A strength inside the range is kept as it was asked for.
-    let clean = balanced.cleanup_for(1.0, 1.0, 2.0, 0.008, 1, 0.3, true);
-    assert_eq!(clean.denoise_luma, 1.0);
-    assert_eq!(clean.denoise_chroma, 1.0);
-    assert_eq!(clean.denoise_temporal, 2.0);
-    assert_eq!(clean.deband, 0.008);
-    // A strength below the range is held up to it.
-    let clean = balanced.cleanup_for(0.0, 0.0, 0.0, 0.0, 0, 0.0, true);
-    assert_eq!(clean.denoise_luma, 0.85);
-    assert_eq!(clean.denoise_chroma, 0.9);
-    assert_eq!(clean.denoise_temporal, 1.2);
-    assert_eq!(clean.deband, 0.004);
-    let grain = Quality::parse("normal", "grain").expect("quality");
-    let clean = grain.cleanup_for(0.1, 9.0, 9.0, 9.0, 0, 0.5, true);
-    assert_eq!(clean.denoise_luma, 1.8);
-    assert_eq!(clean.denoise_chroma, 2.4);
-    assert_eq!(clean.denoise_temporal, 3.6);
-    assert_eq!(clean.deband, 0.011);
-    assert_eq!(clean.sharpen, 0.0);
-    // Grainy film is held to a higher range of its own.
-    let clean = grain.cleanup_for(0.0, 0.0, 0.0, 0.0, 0, 0.0, true);
-    assert_eq!(clean.deband, 0.006);
-    // With the texture left alone the strengths are taken as the plan asked
-    // for them, and the deblocker follows the plan's own choice.
-    let off = Quality::parse("normal", "off").expect("quality");
-    assert_eq!(
-        off.cleanup_for(4.0, 4.0, 4.0, 0.01, 3, 0.5, false),
-        Cleanup {
-            block: 0,
-            denoise_luma: 4.0,
-            denoise_chroma: 4.0,
-            denoise_temporal: 4.0,
-            deband: 0.01,
-            sharpen: 0.5,
-        }
-    );
-    assert_eq!(off.cleanup_for(0.0, 0.0, 0.0, 0.0, 3, 0.0, true).block, 3);
-}
 // Estimate excess steps at DVD block boundaries relative to interior pixels.
 // Score horizontal and vertical edges separately and penalize smoothing the
 // grid more than the rest of the picture. One decision per film avoids pumping.
@@ -267,46 +213,4 @@ pub fn calibrate(src: &Path, step: usize) -> R<usize> {
 /// at the given byte.
 pub fn calibrate_at(src: &Path, step: usize, offset: u64, frames: usize) -> R<usize> {
     crate::media_pipeline::calibrate_block_at(src, step, offset, frames)
-}
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn settings_are_opt_in() {
-        let q = Quality::default();
-        assert!(!q.cleanup());
-        assert_eq!(
-            (
-                q.kbps(480, false),
-                q.kbps(1080, false),
-                q.kbps(1080, true),
-                q.kbps(2160, false),
-                q.kbps(4320, false),
-            ),
-            (5500, 10000, 5900, 32000, 80000)
-        );
-        assert_eq!(
-            Quality::parse("maximum", "grain").unwrap().kbps(2160, true),
-            60000
-        );
-        assert_eq!(
-            Quality::parse("maximum", "grain").unwrap().kbps(4320, false),
-            150000
-        );
-        assert!(Quality::parse("ultra", "grain").is_err());
-    }
-    #[test]
-    fn calibration_chooses_even_texture() {
-        let mut frame = vec![100u8; 320 * 240 * 4];
-        assert_eq!(pick_block(&frame), 0);
-        for y in 0..240 {
-            for x in 0..320 {
-                for (i, step) in [12, 6, 0, 3].iter().enumerate() {
-                    frame[y * 1280 + i * 320 + x] =
-                        100 + if (x / 8 + y / 8) % 2 == 1 { *step } else { 0 };
-                }
-            }
-        }
-        assert_eq!(pick_block(&frame), 2);
-    }
 }

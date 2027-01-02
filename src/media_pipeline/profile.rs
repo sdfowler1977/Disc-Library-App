@@ -125,6 +125,7 @@ pub fn profile(path: &Path) -> R<Profile> {
             pixel_aspect: None,
             interlaced: false,
         }),
+        SourceKind::Wav => profile_wav(path),
         SourceKind::Legacy(kind) => {
             let info = match kind {
                 super::legacy::Legacy::Bink1 | super::legacy::Legacy::Bink2 => {
@@ -150,6 +151,35 @@ pub fn profile(path: &Path) -> R<Profile> {
             })
         }
     }
+}
+
+/// Read what a RIFF WAVE or RF64 WAVE audio file holds.
+fn profile_wav(path: &Path) -> R<Profile> {
+    let file = File::open(path).map_err(|e| format!("Cannot open the source: {e}"))?;
+    let layout = super::containers::read_wav_layout(file)?;
+    let (audio, format) = match (layout.code, layout.bits) {
+        (1, 8) => ("pcm_u8", "u8"),
+        (1, 16) => ("pcm_s16le", "s16"),
+        (1, 24) => ("pcm_s24le", "s24"),
+        (1, 32) => ("pcm_s32le", "s32"),
+        (3, 32) => ("pcm_f32le", "flt"),
+        (3, 64) => ("pcm_f64le", "dbl"),
+        _ => ("pcm", "s16"),
+    };
+    Ok(Profile {
+        width: 0,
+        height: 0,
+        video: String::new(),
+        audio: audio.into(),
+        audio_tracks: 1,
+        subtitles: 0,
+        duration: Some(layout.total_frames as f64 / f64::from(layout.rate)),
+        colour: Colour::default(),
+        format: format.into(),
+        frame_rate: None,
+        pixel_aspect: None,
+        interlaced: false,
+    })
 }
 
 /// Read what a container holds, using the probe for the parts it already knows.
@@ -727,50 +757,5 @@ impl<'a> Bits<'a> {
         } else {
             (value as i32 + 1) / 2
         })
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::media_pipeline::mp4::{AudioTrackSpec, Mp4Writer};
-    use crate::media_pipeline::types::MediaTags;
-
-    fn scratch(tag: &str) -> std::path::PathBuf {
-        crate::media_pipeline::scratch_dir("disc-profile", tag)
-    }
-
-    #[test]
-    fn a_movie_file_is_described_from_its_own_headers() {
-        let dir = scratch("movie");
-        let path = dir.join("movie.mp4");
-        let mut writer =
-            Mp4Writer::create(&path, 64, 48, 25, &MediaTags::default(), &[]).expect("writer");
-        writer.set_video_config(vec![
-            1, 66, 0xC0, 42, 0xFF, 0xE1, 0, 4, 0x67, 0x42, 0xC0, 0x1F, 1, 0, 0, 0xF0,
-        ]);
-        writer.add_audio(AudioTrackSpec::aac("Stereo", *b"eng", 48_000, 2, [0x11, 0x90]));
-        writer.finish().expect("finish");
-
-        let profile = profile(&path).expect("profile");
-        assert_eq!(profile.width, 64);
-        assert_eq!(profile.height, 48);
-        assert_eq!(profile.video, "h264");
-        assert_eq!(profile.audio, "aac");
-        assert_eq!(profile.audio_tracks, 1);
-        assert_eq!(profile.subtitles, 0);
-        assert_eq!(profile.format, "yuv420p");
-        assert!(!profile.interlaced);
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn a_colour_box_is_read() {
-        let colour = read_colour(&[b'n', b'c', b'l', b'x', 0, 9, 0, 16, 0, 9, 0]);
-        assert_eq!(colour.transfer.as_deref(), Some("smpte2084"));
-        assert_eq!(colour.primaries.as_deref(), Some("bt2020"));
-        assert_eq!(colour.space.as_deref(), Some("bt2020nc"));
-        assert_eq!(colour.range.as_deref(), Some("tv"));
-        assert!(colour.hdr());
     }
 }

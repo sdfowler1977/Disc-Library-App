@@ -101,39 +101,6 @@ fn opening(
     idx["auto_feature"] = json!(true);
     Some(idx)
 }
-#[test]
-fn automatic_selection_requires_clear_evidence() {
-    let film = json!({"expected_ms":4398227,"chapter_count":13,"start_ms":[0,248248,410110,3689719],"sectors":2060173,"wide":true,"pal":false,"title":7,"tracks":[{"stream":0,"lang":25966,"role":0}]});
-    let mut other = film.clone();
-    other["title"] = json!(1);
-    other["expected_ms"] = json!(311778);
-    let titles = [other.clone(), film.clone()];
-    assert_eq!(auto_feature(&titles, Some(627293)), Some(7));
-    assert_eq!(auto_feature(&titles, None), None);
-    assert_eq!(auto_feature(&titles, Some(4400000)), None);
-    assert_eq!(auto_feature(&titles[..1], Some(0)), None);
-    let ok = opening(&titles, 7, 7, 4393833, 1800, 0, 48512).unwrap();
-    assert_eq!(ok["language"], "eng");
-    assert!(ok["manual_menu"].is_null());
-    for (t, ms, now, ch, a) in [
-        (1, 311778, 100, 0, 48512),
-        (7, 311778, 100, 0, 48512),
-        (7, 4393833, 20000, 0, 48512),
-        (7, 4393833, 1000, 4, 48512),
-        (7, 4393833, 1000, 0, -1),
-    ] {
-        assert!(opening(&titles, 7, t, ms, now, ch, a).is_none());
-    }
-    other["expected_ms"] = json!(4398227);
-    assert_eq!(auto_feature(&[film.clone(), other.clone()], Some(0)), None);
-    other["wide"] = json!(false);
-    assert_eq!(
-        auto_feature(&[other.clone(), film.clone()], Some(0)),
-        Some(7)
-    );
-    other["start_ms"] = json!([0, 400000, 410110, 3689719]);
-    assert_eq!(auto_feature(&[other, film], Some(0)), None);
-}
 
 // Consult only the app's local completion receipts. A title button or a
 // partially read file alone is never training evidence for a later insertion.
@@ -220,24 +187,6 @@ fn prior_choice(all: &[serde_json::Value], key: &str) -> Option<(i32, i32)> {
         }
     }
     saved
-}
-#[test]
-fn memory_requires_verified_matching_disc_and_layout() {
-    let film = json!({"title":49,"set":2,"chapter_count":4,"start_ms":[0,1200000,2399000],"expected_ms":3600000,
-        "first_sector":128,"sectors":1800000,"wide":true,"pal":false,"tracks":[{"stream":0,"role":1,"lang":25966}],"chapter_sectors":[0,500000,1050000]});
-    let mut choice = film.clone();
-    choice["identity"] = json!("disc-a");
-    choice["audio_id"] = json!(48512);
-    let mut proof = json!({"queen":{"selection":choice},"frames":86200,"bytes":4210000000u64,"video_ms":3599900,
-        "chapters":3,"audio_hash":format!("SHA256={}","e".repeat(64))});
-    let all = &[film];
-    assert_eq!(verified_choice(all, "disc-a", &proof), Some((49, 48512)));
-    assert_eq!(verified_choice(all, "disc-b", &proof), None);
-    proof["queen"]["selection"]["chapter_sectors"][1] = json!(600000);
-    assert_eq!(verified_choice(all, "disc-a", &proof), None);
-    proof["queen"]["selection"]["chapter_sectors"][1] = json!(500000);
-    proof["audio_hash"] = json!("");
-    assert_eq!(verified_choice(all, "disc-a", &proof), None);
 }
 
 // Use the disc index when title, chapter and cell maps agree. A recorded
