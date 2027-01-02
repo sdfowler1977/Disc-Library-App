@@ -2015,7 +2015,7 @@ fn open_basic_recorder(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn build_basic_container_options(
+pub(crate) fn build_basic_container_options(
     container: crate::container_recording::RecordingContainer,
     width: usize,
     height: usize,

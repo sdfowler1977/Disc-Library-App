@@ -10,7 +10,7 @@ Disc Library ships as standalone binaries (`disc-library`, `disc-node`, and `dis
 - **Media & Audio Conversion**: In-process conversion across MP4, M4V, MOV, MKV, M2TS, TS, MPG, VOB, AVI, WMV, FLAC, WAV, M4A, AC-3, MP3, Ogg, AIFF, Sun/NeXT AU (`.au`/`.snd`, including G.711 mu-law/A-law, linear PCM, IEEE float, and G.726/G.722 ADPCM), image sequences, and subtitle tracks. Includes delivery presets, anamorphic pixel aspect ratio preservation, CFR cadence enforcement, CBR, 1-pass/2-pass VBR, CRF, CQP, All-Intra mezzanine output, EBU R128 loudness mastering, lip-sync correction, silence splitting, commercial break analysis, and audio restoration.
 - **Video Enhancement & Analog Tape Restoration**: Multicore CPU and hardware-accelerated upscaling, interlaced field handling, chroma alignment, temporal denoising, faded color restoration, dropout and hum cleanup, and keyframe/generation-loss repair.
 - **Internet Radio & Podcast Recording**: Station directory and `.m3u`/`.m3u8`/`.pls` playlist import, live stream recording with metadata track splitting, wishlists, scheduled captures, and RSS/Atom podcast downloads.
-- **Live Capture & Broadcast Studio**: Standard and Professional studio modes with per-application and per-window audio routing, live LUFS loudness metering, multi-track mixing, scenes and transitions, video/audio filters, replay clip buffers, hotkeys, MIDI control, crash-safe hybrid MP4 recording, virtual camera output, and native RTMP/RTMPS, SRT, RIST, WHIP/WHEP, HLS, DASH, RTSP, and MPEG-TS streaming.
+- **Live Capture & Broadcast Studio**: Standard and Professional studio modes with named custom capture profiles (for Basic capture, Studio recording, and live streaming while preserving built-in delivery profiles and presets), per-application and per-window audio routing, live LUFS loudness metering, multi-track mixing, scenes and transitions, video/audio filters, replay clip buffers, hotkeys, MIDI control, crash-safe hybrid MP4 recording, virtual camera output, and native RTMP/RTMPS, SRT, RIST, WHIP/WHEP, HLS, DASH, RTSP, and MPEG-TS streaming.
 - **Library Catalog & Credits Search**: Local library indexing with actor/director tag search and concurrent multi-source online metadata fetching.
 - **Native Desktop UI & Headless Automation**: Direct native GUI on Windows (Win32) and Linux (X11/Wayland) with full CLI parity and local JSON-RPC, MCP, ACP, and A2A automation interfaces.
 
@@ -101,6 +101,22 @@ disc-library --delivery-presets '{"action":"list"}'
 disc-library --delivery-presets '{"action":"plan","preset":"vod-upload-1080p","duration_seconds":60}'
 disc-library --delivery-presets '{"action":"export","output":"presets.json"}'
 
+# Manage, validate, apply, and record with custom capture profiles
+disc-library --custom-capture-profiles list
+disc-library --custom-capture-profiles create '{"name":"Studio-1080p60","container":"mp4","video_codec":"h264","rate_control":"vbr","bitrate_kbps":12000,"max_bitrate_kbps":16000,"width":1920,"height":1080,"scaling_mode":"fit","scaling_filter":"lanczos","fps_num":60000,"fps_den":1001,"frame_timing":"cfr","audio_codec":"aac","audio_channels":"stereo","audio_sample_rate_hz":48000,"audio_bitrate_kbps":256}'
+disc-library --custom-capture-profiles apply '{"profile":"Studio-1080p60","target":"studio"}'
+
+# Generate, inspect, and export playback preview thumbnails
+disc-library --playback-preview-thumbnails '{"action":"generate","source":"movie.mov","interval_seconds":5.0}'
+disc-library --playback-preview-thumbnails '{"action":"status","source":"movie.mov"}'
+disc-library --playback-preview-thumbnails '{"action":"regenerate","source":"movie.mov"}'
+disc-library --playback-preview-thumbnails '{"action":"lookup","source":"movie.mov","position_ms":12500}'
+disc-library --playback-preview-thumbnails '{"action":"export","source":"movie.mov","sheet_rows":4,"sheet_columns":5}'
+disc-library --playback-preview-thumbnails '{"action":"cancel","source":"movie.mov"}'
+
+# Measure and write ReplayGain tags without re-encoding the audio
+disc-library --replay-gain-tagging '{"action":"analyze","source":"track.wav"}'
+
 # Query multiple metadata sources concurrently for actor/director credits
 disc-library --actor-director-tag-search '{"action":"online_search","director":"Denis Villeneuve","metadata_sources":["catalog_a","catalog_b"],"source_workers":4}'
 
@@ -152,6 +168,12 @@ The ADPCM family (codes 23–26 and `0x37323632`) is mono and expands in pure Ru
 
 Request fields: `source` (required), `output` (required), `track` (default `0`; single-track only), `format` (default `auto`), `bitrate_kbps` (default `0`), `workers` (default `0` for automatic multicore chunked decoding; ADPCM decodes sequentially on one core), `resource_mode` (`auto`, `standard`, `performance`, or `yolo`), and `overwrite` (default `false`). The import report records `decode_workers_used` for the measured AU decode stage (`1` for sequential ADPCM regardless of payload size) and `workers_used` for peak worker participation across the full import job (decode plus output encoding). Standing preferences can be set via `au_import.*` settings (e.g., `--settings-set au_import.workers=4`); explicit request fields override saved defaults. Malformed, truncated, misaligned, or unsupported inputs return scoped errors, self-replacement (`output` equal to `source`) is refused, and symlinked output ancestors are rejected before decoding starts.
 
+### Core Audio Format (CAF) Audio Import
+
+Open **Operations → CAF audio import**, select a `.caf` file and choose an output path, or run `--caf-audio-import` on the command line (and `caf_audio_import` over JSON-RPC/MCP). The pure-Rust CAF reader detects files by the `caff` header, parses `'desc'`, `'data'`, `'pakt'`, `'chan'`, `'kuki'`, and `'info'` chunks (supporting both indexed `CAFStringID` offset tables and sequential NUL-terminated key/value strings), decodes linear PCM (`lpcm`, `twos`, `sowt` — 8/12/16/18/20/24/32-bit signed integers and 32/64-bit floats, big- and little-endian, packed and high-aligned unpacked) across the multicore CPU pool, and decodes G.711 mu-law/A-law, ALAC, MPEG Layer II/III, and AAC-LC sequentially.
+
+Request fields: `source` (required), `output` (required), `format` (default `auto`), `bitrate_kbps` (default `0`), `gain_db` (default `0`), `workers` (default `0` for automatic budget-driven multicore selection), `resource_mode` (`auto`, `standard`, `performance`, or `yolo`), and `overwrite` (default `false`). Parsed `'info'` metadata is returned in the import response, exposed to library indexing and `--media-metadata`, and carries `title` to the output track. Malformed or truncated chunks return scoped errors without writing partial outputs.
+
 ### Delivery Presets
 
 Choose **Operations → Delivery presets** or run `--delivery-presets` on the command line (and `delivery_presets` over JSON-RPC/MCP) to browse, customize, and validate delivery target presets without altering existing playback delivery profiles (`delivery_profiles`).
@@ -159,6 +181,34 @@ Choose **Operations → Delivery presets** or run `--delivery-presets` on the co
 Built-in presets cover archival mastering (`archival-master`), broadcast mastering (`broadcast-mastering`), web streaming (`web-streaming`), VOD upload (`vod-upload-1080p`), live broadcast (`live-broadcast-1080p60`), mobile playback (`mobile-playback`), optical disc targets (`optical-dvd`, `optical-bluray`), and editing intermediate (`editing-intermediate`).
 
 Supported actions are `list`, `catalog`, `plan`, `add`, `replace`, `remove`, `import`, and `export`. `plan` estimates total, video, and audio byte sizes and reports target compatibility checks (including DVD and HD/UHD Blu-ray picture, bitrate, and GOP limits) without clamping override values. Write actions (`add`, `replace`, `remove`, `import`) persist the updated catalog in `delivery_presets.catalog`, while `delivery_presets.overrides` and `delivery_presets` store optional default override tokens and request defaults.
+
+### Custom Capture Profiles
+
+Open **Operations → Capture profiles** (or run `--custom-capture-profiles` on the command line and `custom_capture_profiles` over JSON-RPC/MCP) to create, inspect, update, duplicate, rename, archive, import, export, validate, apply, and record with named local capture profiles. Each profile groups container, video codec, audio codec, rate control, bitrate or quantizer quality, resolution and scaling, fractional frame rate, frame timing (`cfr` or `vfr`), audio layout, and live-streaming transport settings for **Basic capture**, **Studio recording**, and **Live streaming**.
+
+Local capture profiles are stored as JSON documents under the application data directory (`capture-profiles/` by default, or an explicit `directory`). Deleting a profile is non-destructive: the file moves to `archived/` instead of being unlinked (and refuses active profiles unless `force` is `true`). Built-in delivery profiles and delivery presets are read-only and protected from mutation, deletion, or name collisions; duplicate or seed from any built-in entry (`from_builtin`) to create a customized local profile.
+
+Actions: `list`, `show`, `create`, `update`, `duplicate`, `rename`, `delete`, `export`, `import`, `validate`, `apply`, and `record`.
+
+- `validate` checks a local profile, inline field set, or built-in delivery preset (with optional overrides) for target compatibility and 1-minute size estimation without writing state.
+- `apply` applies a validated profile to `basic`, `studio`, `streaming`, or `all` settings (rolling back persisted settings on failure) and optionally runs real-media recording when `source` and `output` (or streaming `endpoint`) are supplied.
+- `record` executes a profile directly against a real MP4, MKV, or FLV `source` into a local container `output` or a live streaming `endpoint`.
+- `export` and `import` support both individual local profiles (`disc-library.capture-profile` with a SHA-256 receipt) and the built-in delivery preset catalog (`disc-delivery-presets`).
+
+```sh
+disc-library --custom-capture-profiles validate '{"profile":"Studio-1080p60","target":"all"}'
+disc-library --custom-capture-profiles record '{"profile":"Studio-1080p60","target":"studio","source":"clip.mp4","output":"recorded.mp4"}'
+disc-library --custom-capture-profiles export '{"profile":"Studio-1080p60","path":"exports/studio-1080p60.json"}'
+disc-library --custom-capture-profiles import '{"path":"exports/studio-1080p60.json","new_name":"Studio-Copy"}'
+disc-library --custom-capture-profiles show '{"profile":"optical-dvd"}'
+disc-library --custom-capture-profiles validate '{"profile":"optical-dvd","bitrate_kbps":15000}'
+disc-library --custom-capture-profiles export '{"profile":"delivery-presets","path":"exports/delivery-presets.json"}'
+disc-library --custom-capture-profiles import '{"path":"exports/delivery-presets.json","profile":"web-streaming","new_name":"Web-Custom"}'
+```
+
+Standing preferences are stored under `custom_capture_profiles` or `custom_capture_profiles.*` (`directory`, `default_target`, `default_container`, `default_video_codec`, `default_audio_codec`, `default_scaling_mode`, `default_scaling_filter`, `batch_frames`, `audio_packet_batch`, `stream_connect_timeout_ms`, `digest_buffer_bytes`), alongside `video.scaling_mode` (`source`, `fit`, `fill`, `stretch`, `upscale`; default `stretch`), `output.bframes` (default `2`, validated against `0..=255` at save time), and active target assignments (`capture.active_profile`, `capture.basic_profile`, `capture.studio_profile`, `capture.stream_profile`).
+
+Resource policy (`resource_mode`: `auto`, `standard`, `performance`, or `yolo`) and CPU worker count (`workers`, `0` for automatic) control execution budgets independently of profile quality. Profile names, bitrates, dimensions above the minimum, frame rates, keyframe intervals, worker counts, batch sizes, connect timeouts, and digest buffer sizes carry no artificial upper ceilings; enforced numeric bounds follow published specifications and storage fields (even dimensions `>= 16` per ITU-T H.264 clauses 6.2/7.4.2.1.1; per-codec quantizer bounds `0..=51` for 8-bit H.264/H.265/VP8/MJPEG and `0..=255` for AV1 `base_q_idx` and `u8` mezzanine codecs; `0..=255` `u8` B-frames; AAC-LC `>= 8000` Hz per ISO/IEC 14496-3 Table 1.18; AC-3 `32000`/`44100`/`48000` Hz and `<= 6` channels per ATSC A/52; FLV/RTMP/RTMPS/WHIP `<= 2` audio channels; `16`/`24`-bit integer PCM; `1..=4294967295` 90 kHz VFR `stts` sample delta). Incompatible codec, container, rate-control, audio, or transport combinations fail with a scoped error without mutating saved profiles or persisted runtime settings.
 
 ### Concurrent Online Metadata Fetching
 
@@ -169,6 +219,14 @@ The served `actor_director_tag_search` RPC/MCP operation accepts the same `metad
 ### NFO Sidecar XML Validation
 
 When `include_nfo` is enabled in `library_search` or `actor_director_tag_search` (across the desktop UI, CLI, and JSON-RPC/MCP), sibling `<stem>.nfo` and single-movie folder `movie.nfo` credit sidecars are streamed and strictly validated against W3C XML 1.0 (Fifth Edition). In accordance with XML 1.0 Section 4.1 (`[66] CharRef`), hexadecimal numeric character references require a lowercase `x` prefix, so uppercase `&#X...;` references are rejected (for example, `&#x41;` is valid and `&#X41;` is invalid; hexadecimal digits `0-9`, `a-f`, and `A-F` after `&#x` remain accepted). Any malformed NFO sidecar is reported as a scoped entry in `nfo_errors`—including the complete offending character reference and reason—without blocking valid sibling NFO files or other library results.
+
+### ReplayGain Tagging
+
+Open **Operations → ReplayGain tagging** or run `--replay-gain-tagging` on the command line (and `replay_gain_tagging` over JSON-RPC/MCP) to measure and write ReplayGain tags without re-encoding the audio. Actions are `analyze`, `write`, `read`, `remove`, and `playback`. The measurement applies ITU-R BS.1770 K-weighting and speaker weights over gated 400 ms blocks, and writes `REPLAYGAIN_TRACK_GAIN`, `REPLAYGAIN_TRACK_PEAK`, `REPLAYGAIN_ALBUM_GAIN`, and `REPLAYGAIN_ALBUM_PEAK` losslessly into the container's own metadata (Vorbis comments for FLAC and Ogg, ID3 or APEv2 for MPEG audio, WAVE, and AIFF, freeform items for MP4 and M4A).
+
+Request fields: `action`, `source` or `sources`, `output`, `output_directory`, `in_place`, `overwrite`, `target_lufs` (default −18 LUFS), `peak_mode` (`sample` or `true_peak`), `undocumented_channels` (`equal` or `require_layout`), `playback_mode` (`track`, `album`, or `off`), `preamp_db`, `prevent_clipping`, `hardware`, `workers` (default `0` for automatic multicore sizing), and `resource_mode`. Saved defaults live under `replay_gain_tagging.*` settings; explicit request values take precedence.
+
+**Undocumented channel layouts.** A channel mask declared in the file header always decides the weights. When a track declares nothing usable past the published 1–8 channel orders, no surround is documented and no LFE is named, so ReplayGain 2.0 and ITU-R BS.1770-4 Annex 1 leave every channel at weight 1.0 and drop none: each channel counts once, and nine such channels measure 10 log10(9) ≈ 9.54 LU above the same tone on one channel because the standard sums channel powers rather than averaging them. Every such track reports `channel_weighting` beside its measurement, naming the mode, the channel count, the weight each unnamed channel received, the dropped-channel count, and the reference behind those weights. No gain is ever fabricated: a file whose layout the header never names is measured with all of its channels, or refused with a scoped error that names the channel count under `undocumented_channels: "require_layout"`. Declared layouts are unaffected either way.
 
 ### Audio Stem Separation and Voice Isolation
 
@@ -203,6 +261,12 @@ Block-size and execution parameters (`copy_repair.*` settings or request fields)
 - Streaming I/O follows the active `resource_mode` budget (`auto`, `standard`, `performance`, or `yolo`), and `.sha256` sidecar files stream through Rust's standard `std::io::BufReader` with UTF-8 validation through EOF. When `action` is `repair` and zero repairable regions can be verified, the operation fails truthfully without creating or modifying the output.
 
 In the Operations panel, both `copy_repair` and `verified_copy_repair` render paginated reports showing the headline summary (`repaired`, `intact`, `unrecoverable` of `total`, bytes recovered, and repaired file count for folders), source and output paths, a `Settings:` line reporting `comparison block <N> B`, minimum match percentage, worker count, and resource mode, warnings/notes and media verification metrics, candidate copy stats, and per-region proof details.
+
+### Playback Preview Thumbnails
+
+In **Operations → Playback preview thumbnails**, choose a video source and run `generate`, `regenerate`, `cancel`, `export`, `lookup`, or `status`. The CLI flag `--playback-preview-thumbnails` and the served MCP tool `playback_preview_thumbnails` accept the same JSON fields and inherit saved defaults from the `playback_preview_thumbnails.*` settings namespace (`chapter_thumbnails` defaults to `true`).
+
+A preview set lives in `output_dir` (or `<stem>_previews` beside the source when empty) and stores chapter thumbnails (when `chapter_thumbnails` is enabled), interval thumbnails across `start_ms..end_ms`, and a local cache index (`preview_index.json` by default) that binds the cached images to a non-identifying SHA-256 hash of the source media bytes without persisting source paths, output paths, generation timestamps, or user/creator metadata. Images are rendered across the active multicore compute topology with hardware and CPU vector accelerators enabled by default (and deterministic scalar CPU fallback when accelerators are explicitly disabled), encoded through the built-in PNG, JPEG, or WebP encoders, and verified by full image decoding on `status`, `lookup`, `export`, `regenerate`, and player loading. Missing, truncated, or corrupt thumbnails mark the set incomplete and are replaced atomically on `regenerate`. Generation, sheet export, and player LRU caching reserve exact working-set host memory leases through the shared memory budget ledger (`Standard`, `Performance`, and `YOLO` modes; `playback_preview_thumbnails.cache_max_bytes` uses automatic headroom at `0`).
 
 ### Headless Server & Automation (MCP / ACP / A2A)
 
