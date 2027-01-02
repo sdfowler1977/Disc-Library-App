@@ -10282,7 +10282,7 @@ static STUDIO_SPECS_8: &[DescriptorSpec] = &[
         DefaultSpec::Bool(false), Rule::Boolean, BOTH_MODES, 2,
     ),
     DescriptorSpec::new(
-        "copy_repair.block_size", "Comparison block size in bytes (minimum 1 byte, smallest positive partition size; default 2048 per ECMA-119 / ISO/IEC 9660:2023, ECMA-267 DVD-ROM, OSTA UDF 2.60; no upper cap)", ValueType::Int, Unit::Bytes,
+        "copy_repair.block_size", "Comparison block size in bytes (minimum 1 byte, smallest positive partition size; default 2048 per ECMA-119 5th ed. / ISO/IEC 9660:2023 §7.1.2 optical disc logical sector size; no upper cap)", ValueType::Int, Unit::Bytes,
         DefaultSpec::Int(2048), Rule::MinInt { min: 1 }, BOTH_MODES, 2,
     ),
     DescriptorSpec::new(
