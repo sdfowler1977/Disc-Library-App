@@ -1325,6 +1325,7 @@ static OPERATION_PROPERTY_PATCHERS: &[(&str, fn(&str, &mut Value))] = &[
     ("jpeg_sequence", properties_jpeg_sequence),
     ("vhs_restore", properties_vhs_restore),
     ("audio_track_splitter", properties_audio_track_splitter),
+    ("audio_stem_separation", properties_audio_track_splitter),
     ("audiobook_hub", properties_audio_track_splitter),
     ("beat_analysis", properties_audio_track_splitter),
     ("music_video_rip", properties_audio_track_splitter),
@@ -1493,6 +1494,7 @@ pub(crate) fn tool(name: &str, description: &str, defaults: &str) -> Value {
     schema["properties"]["input"] = if matches!(
         name,
         "audio_track_splitter"
+            | "audio_stem_separation"
             | "audiobook_hub"
             | "beat_analysis"
             | "music_video_rip"
