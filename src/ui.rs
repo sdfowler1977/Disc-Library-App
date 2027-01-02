@@ -365,6 +365,7 @@ struct App {
     cs_bitrate_buf: String,
     cs_web_page_url_buf: String,
     cs_slideshow_deck_buf: String,
+    cs_slideshow_goto_buf: String,
     pad_clip_window_buf: String,
     /// Macro Pad key pagination, selected key index for assignment, and
     /// selected command index into `PAD_KEY_COMMANDS`.
@@ -743,6 +744,7 @@ impl App {
             cs_bitrate_buf,
             cs_web_page_url_buf,
             cs_slideshow_deck_buf,
+            cs_slideshow_goto_buf: String::new(),
             pad_clip_window_buf,
             pad_key_page: 0,
             pad_selected_key: 0,

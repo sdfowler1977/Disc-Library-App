@@ -929,12 +929,12 @@ impl App {
 
         // Slideshow deck or Web page source input + apply button
         let web_y = body + 32;
-        if self.capture_studio.selected_source().kind
-            == crate::capture_studio_widgets::SourceKind::Slideshow
-        {
+        let slideshow_selected = self.capture_studio.selected_source().kind
+            == crate::capture_studio_widgets::SourceKind::Slideshow;
+        if slideshow_selected {
             let set_w = 34;
-            let nav_w = 22;
-            let deck_w = (iw - set_w - nav_w * 2 - 9).max(60);
+            let del_w = 34;
+            let deck_w = (iw - set_w - del_w - 6).max(60);
             let deck_buf = self.cs_slideshow_deck_buf.clone();
             self.cap_field(
                 c,
@@ -949,9 +949,46 @@ impl App {
             let mut bx = ix + deck_w + 3;
             self.btn(c, bx, web_y, set_w, 24, "cs_slideshow_apply", "Set", 2);
             bx += set_w + 3;
-            self.btn(c, bx, web_y, nav_w, 24, "cs_slideshow_prev", "<", 0);
-            bx += nav_w + 3;
-            self.btn(c, bx, web_y, nav_w, 24, "cs_slideshow_next", ">", 0);
+            self.btn(c, bx, web_y, del_w, 24, "cs_slideshow_delete", "Del", 0);
+
+            let ctrl_y = web_y + 28;
+            let nav_w = 24;
+            let pause_w = 44;
+            let go_w = 40;
+            let idx_w = (iw - nav_w * 2 - pause_w - go_w - 12).max(36);
+            let paused = crate::screen_capture::studio::slideshow::live_control(
+                self.capture_studio.slideshow_deck().trim(),
+            )
+            .is_some_and(|ctrl| ctrl.status().paused);
+            let goto_buf = self.cs_slideshow_goto_buf.clone();
+            let mut sx = ix;
+            self.btn(c, sx, ctrl_y, nav_w, 24, "cs_slideshow_prev", "<", 0);
+            sx += nav_w + 3;
+            self.btn(
+                c,
+                sx,
+                ctrl_y,
+                pause_w,
+                24,
+                "cs_slideshow_pause",
+                if paused { "Play" } else { "Hold" },
+                if paused { 2 } else { 0 },
+            );
+            sx += pause_w + 3;
+            self.btn(c, sx, ctrl_y, nav_w, 24, "cs_slideshow_next", ">", 0);
+            sx += nav_w + 3;
+            self.cap_field(
+                c,
+                sx,
+                ctrl_y,
+                idx_w,
+                24,
+                "capedit:cs_slideshow_goto",
+                &goto_buf,
+                "Idx",
+            );
+            sx += idx_w + 3;
+            self.btn(c, sx, ctrl_y, ix + iw - sx, 24, "cs_slideshow_goto", "Goto", 0);
         } else {
             let web_set_w = 40;
             let web_url_w = (iw - web_set_w - 4).max(76);
@@ -985,7 +1022,7 @@ impl App {
         }
 
         // Live capture source picker (`cap_src:0..3`, pagination, refresh)
-        let src_y = body + 60;
+        let src_y = if slideshow_selected { body + 88 } else { body + 60 };
         let src_pages = self.cap_sources.len().div_ceil(4).max(1);
         self.cap_src_page = self.cap_src_page.min(src_pages - 1);
         let page_start = self.cap_src_page * 4;

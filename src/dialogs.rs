@@ -2018,6 +2018,22 @@ impl App {
             }
             return;
         }
+        if self.page == Page::Capture && self.cap_editing == "cs_slideshow_goto" {
+            for ch in s.chars() {
+                if ch == '\u{8}' {
+                    self.cs_slideshow_goto_buf.pop();
+                    continue;
+                }
+                if ch == '\r' || ch == '\n' {
+                    let _ = self.action("cs_slideshow_goto");
+                    continue;
+                }
+                if ch.is_ascii_digit() && self.cs_slideshow_goto_buf.len() < 8 {
+                    self.cs_slideshow_goto_buf.push(ch);
+                }
+            }
+            return;
+        }
         if self.page == Page::Capture && !self.has_active_capture() {
             if self.cap_editing == "cs_slideshow_deck" {
                 for ch in s.chars() {
@@ -3839,6 +3855,45 @@ impl App {
                         );
                     }
                     Err(e) => self.status = format!("Slideshow step error: {e}"),
+                }
+            }
+            "cs_slideshow_goto" => {
+                let raw = self.cs_slideshow_goto_buf.trim().to_owned();
+                match raw.parse::<usize>() {
+                    Ok(index) => match self.capture_studio.step_slideshow(None, "goto", Some(index)) {
+                        Ok(status) => {
+                            self.pro_scene_frame_cache.clear();
+                            self.status = format!(
+                                "Slideshow '{}': goto slide {}/{}{}",
+                                status.deck,
+                                index + 1,
+                                status.slides.max(1),
+                                if status.paused { " (paused)" } else { "" }
+                            );
+                        }
+                        Err(e) => self.status = format!("Slideshow goto error: {e}"),
+                    },
+                    Err(_) => {
+                        self.status = "Slideshow goto error: enter a non-negative slide index".into();
+                    }
+                }
+            }
+            "cs_slideshow_delete" => {
+                let requested = self.cs_slideshow_deck_buf.trim().to_owned();
+                let target = if requested.is_empty() {
+                    None
+                } else {
+                    Some(requested.as_str())
+                };
+                match self.capture_studio.delete_slideshow_deck(target) {
+                    Ok(deleted) => {
+                        if self.cs_slideshow_deck_buf.trim() == deleted {
+                            self.cs_slideshow_deck_buf.clear();
+                        }
+                        self.pro_scene_frame_cache.clear();
+                        self.status = format!("Deleted slideshow deck '{deleted}'");
+                    }
+                    Err(e) => self.status = format!("Slideshow delete error: {e}"),
                 }
             }
             "cs_web_page_apply" => {

@@ -25,6 +25,27 @@ pub struct StillImage {
     pub rgba: Vec<u8>,
 }
 
+/// One timed frame of a decoded picture (1 frame for static images,
+/// multiple timed frames for animated GIFs).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DecodedFrame {
+    /// Frame width in pixels.
+    pub width: u32,
+    /// Frame height in pixels.
+    pub height: u32,
+    /// Frame pixels in top-down RGBA8 order.
+    pub rgba: Vec<u8>,
+    /// How long this frame displays in milliseconds (0 for single-frame stills).
+    pub delay_ms: u64,
+}
+
+/// A decoded still or animated picture.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DecodedPicture {
+    /// One or more timed frames in presentation order.
+    pub frames: Vec<DecodedFrame>,
+}
+
 /// The still picture formats the product reads.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StillFormat {
@@ -125,7 +146,44 @@ fn sniff_by_extension(path: &Path) -> Option<StillFormat> {
     }
 }
 
+/// Read a picture off disk and decode it, preserving all timed frames for
+/// animated GIFs and delegating all other formats to the shared still decoders.
+pub fn decode_picture(path: &Path) -> R<DecodedPicture> {
+    let bytes = fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    decode_picture_bytes(&bytes, path)
+}
+
+/// Decode still or animated picture bytes whose origin is named by `path`.
+pub fn decode_picture_bytes(bytes: &[u8], path: &Path) -> R<DecodedPicture> {
+    let format = sniff(bytes).or_else(|| sniff_by_extension(path));
+    if matches!(format, Some(StillFormat::Gif)) {
+        let animation = crate::preview_stills::decode_gif_animation_bytes(bytes, 0)
+            .map_err(|err| with_path(path, err))?;
+        let frames = animation
+            .frames
+            .into_iter()
+            .map(|frame| DecodedFrame {
+                width: animation.width,
+                height: animation.height,
+                rgba: frame.rgba,
+                delay_ms: frame.delay_ms.max(1),
+            })
+            .collect();
+        return Ok(DecodedPicture { frames });
+    }
+    let still = decode_still_bytes(bytes, path)?;
+    Ok(DecodedPicture {
+        frames: vec![DecodedFrame {
+            width: still.width,
+            height: still.height,
+            rgba: still.rgba,
+            delay_ms: 0,
+        }],
+    })
+}
+
 /// Read a still picture off disk and decode it.
+#[allow(dead_code)]
 pub fn decode_still_image(path: &Path) -> R<StillImage> {
     let bytes = fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
     decode_still_bytes(&bytes, path)

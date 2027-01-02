@@ -18900,6 +18900,7 @@ impl OperationPanel {
                 | "universal_auto_capture"
                 | "sdi_input"
                 | "web_page"
+                | "slideshow"
                 | "radio_podcast"
                 | "iso_archive"
                 | "midi_control"

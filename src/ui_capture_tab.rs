@@ -1404,11 +1404,9 @@ impl App {
             if self.capture_studio.selected_source().kind
                 == crate::capture_studio_widgets::SourceKind::Slideshow
             {
-                let nav_w = 24;
-                let pause_w = 42;
-                let set_w = 34;
-                let controls_w = set_w + nav_w * 2 + pause_w + 12;
-                let deck_w = (cs_ix + cs_iw - fx - controls_w).max(64);
+                let set_w = 36;
+                let del_w = 42;
+                let deck_w = (cs_ix + cs_iw - fx - set_w - del_w - 6).max(64);
                 let deck_buf = self.cs_slideshow_deck_buf.clone();
                 self.cap_field(
                     c,
@@ -1420,27 +1418,9 @@ impl App {
                     &deck_buf,
                     "Deck name or folder",
                 );
-                let mut bx = fx + deck_w + 3;
+                let bx = fx + deck_w + 3;
                 self.btn(c, bx, fy, set_w, 26, "cs_slideshow_apply", "Set", 2);
-                bx += set_w + 3;
-                self.btn(c, bx, fy, nav_w, 26, "cs_slideshow_prev", "<", 0);
-                bx += nav_w + 3;
-                let paused = crate::screen_capture::studio::slideshow::live_control(
-                    self.capture_studio.slideshow_deck().trim(),
-                )
-                .is_some_and(|ctrl| ctrl.status().paused);
-                self.btn(
-                    c,
-                    bx,
-                    fy,
-                    pause_w,
-                    26,
-                    "cs_slideshow_pause",
-                    if paused { "Play" } else { "Hold" },
-                    if paused { 2 } else { 0 },
-                );
-                bx += pause_w + 3;
-                self.btn(c, bx, fy, nav_w, 26, "cs_slideshow_next", ">", 0);
+                self.btn(c, bx + set_w + 3, fy, del_w, 26, "cs_slideshow_delete", "Del", 0);
             } else {
                 let set_w = 40;
                 let url_w = (cs_ix + cs_iw - fx - set_w - 4).max(76);
@@ -1473,43 +1453,118 @@ impl App {
                 );
             }
 
-            // Codec & Transition segmented tracks
+            // Codec & Transition segmented tracks (plus live slideshow stepping when Slideshow is selected)
             let ey = cs_body + 72;
-            self.seg_row(
-                c,
-                cs_ix,
-                ey,
-                192,
-                26,
-                &[
-                    ("cs_codec:h264", "H.264", cs_codec == crate::capture_studio_widgets::VideoCodec::H264),
-                    ("cs_codec:hevc", "HEVC", cs_codec == crate::capture_studio_widgets::VideoCodec::Hevc),
-                    ("cs_codec:av1", "AV1", cs_codec == crate::capture_studio_widgets::VideoCodec::Av1),
-                ],
-            );
-            self.seg_row(
-                c,
-                cs_ix + 202,
-                ey,
-                (cs_iw - 202).max(160),
-                26,
-                &[
-                    ("cs_transition:cut", "Cut", cs_transition == crate::capture_studio_widgets::SceneTransition::Cut),
-                    ("cs_transition:fade", "Fade", cs_transition == crate::capture_studio_widgets::SceneTransition::Fade),
-                    ("cs_transition:swipe", "Swipe", cs_transition == crate::capture_studio_widgets::SceneTransition::Swipe),
-                    ("cs_transition:luma_wipe", "Luma", cs_transition == crate::capture_studio_widgets::SceneTransition::LumaWipe),
-                    ("cfg:transitions", "More…", matches!(cs_transition, crate::capture_studio_widgets::SceneTransition::Slide
-                        | crate::capture_studio_widgets::SceneTransition::Stinger
-                        | crate::capture_studio_widgets::SceneTransition::FadeToColor)),
-                ],
-            );
+            if self.capture_studio.selected_source().kind
+                == crate::capture_studio_widgets::SourceKind::Slideshow
+            {
+                let nav_w = 22;
+                let pause_w = 38;
+                let idx_w = 38;
+                let go_w = 34;
+                let slide_ctrl_w = nav_w * 2 + pause_w + idx_w + go_w + 12;
+                let codec_w = 156;
+                let trans_x = cs_ix + codec_w + 6;
+                let trans_w = (cs_iw - codec_w - slide_ctrl_w - 12).max(120);
+                self.seg_row(
+                    c,
+                    cs_ix,
+                    ey,
+                    codec_w,
+                    26,
+                    &[
+                        ("cs_codec:h264", "H.264", cs_codec == crate::capture_studio_widgets::VideoCodec::H264),
+                        ("cs_codec:hevc", "HEVC", cs_codec == crate::capture_studio_widgets::VideoCodec::Hevc),
+                        ("cs_codec:av1", "AV1", cs_codec == crate::capture_studio_widgets::VideoCodec::Av1),
+                    ],
+                );
+                self.seg_row(
+                    c,
+                    trans_x,
+                    ey,
+                    trans_w,
+                    26,
+                    &[
+                        ("cs_transition:cut", "Cut", cs_transition == crate::capture_studio_widgets::SceneTransition::Cut),
+                        ("cs_transition:fade", "Fade", cs_transition == crate::capture_studio_widgets::SceneTransition::Fade),
+                        ("cs_transition:swipe", "Swipe", cs_transition == crate::capture_studio_widgets::SceneTransition::Swipe),
+                        ("cs_transition:luma_wipe", "Luma", cs_transition == crate::capture_studio_widgets::SceneTransition::LumaWipe),
+                        ("cfg:transitions", "More…", matches!(cs_transition, crate::capture_studio_widgets::SceneTransition::Slide
+                            | crate::capture_studio_widgets::SceneTransition::Stinger
+                            | crate::capture_studio_widgets::SceneTransition::FadeToColor)),
+                    ],
+                );
+                let paused = crate::screen_capture::studio::slideshow::live_control(
+                    self.capture_studio.slideshow_deck().trim(),
+                )
+                .is_some_and(|ctrl| ctrl.status().paused);
+                let goto_buf = self.cs_slideshow_goto_buf.clone();
+                let mut sx = trans_x + trans_w + 6;
+                self.btn(c, sx, ey, nav_w, 26, "cs_slideshow_prev", "<", 0);
+                sx += nav_w + 3;
+                self.btn(
+                    c,
+                    sx,
+                    ey,
+                    pause_w,
+                    26,
+                    "cs_slideshow_pause",
+                    if paused { "Play" } else { "Hold" },
+                    if paused { 2 } else { 0 },
+                );
+                sx += pause_w + 3;
+                self.btn(c, sx, ey, nav_w, 26, "cs_slideshow_next", ">", 0);
+                sx += nav_w + 3;
+                self.cap_field(
+                    c,
+                    sx,
+                    ey,
+                    idx_w,
+                    26,
+                    "capedit:cs_slideshow_goto",
+                    &goto_buf,
+                    "Idx",
+                );
+                sx += idx_w + 3;
+                self.btn(c, sx, ey, go_w, 26, "cs_slideshow_goto", "Go", 0);
+            } else {
+                self.seg_row(
+                    c,
+                    cs_ix,
+                    ey,
+                    192,
+                    26,
+                    &[
+                        ("cs_codec:h264", "H.264", cs_codec == crate::capture_studio_widgets::VideoCodec::H264),
+                        ("cs_codec:hevc", "HEVC", cs_codec == crate::capture_studio_widgets::VideoCodec::Hevc),
+                        ("cs_codec:av1", "AV1", cs_codec == crate::capture_studio_widgets::VideoCodec::Av1),
+                    ],
+                );
+                self.seg_row(
+                    c,
+                    cs_ix + 202,
+                    ey,
+                    (cs_iw - 202).max(160),
+                    26,
+                    &[
+                        ("cs_transition:cut", "Cut", cs_transition == crate::capture_studio_widgets::SceneTransition::Cut),
+                        ("cs_transition:fade", "Fade", cs_transition == crate::capture_studio_widgets::SceneTransition::Fade),
+                        ("cs_transition:swipe", "Swipe", cs_transition == crate::capture_studio_widgets::SceneTransition::Swipe),
+                        ("cs_transition:luma_wipe", "Luma", cs_transition == crate::capture_studio_widgets::SceneTransition::LumaWipe),
+                        ("cfg:transitions", "More…", matches!(cs_transition, crate::capture_studio_widgets::SceneTransition::Slide
+                            | crate::capture_studio_widgets::SceneTransition::Stinger
+                            | crate::capture_studio_widgets::SceneTransition::FadeToColor)),
+                    ],
+                );
+            }
 
         } else if self.capture_studio.selected_source().kind
             == crate::capture_studio_widgets::SourceKind::Slideshow
         {
             let fy = cs_body + 38;
-            let set_w = 56;
-            let deck_w = (cs_iw - set_w - 6).max(80);
+            let set_w = 52;
+            let del_w = 60;
+            let deck_w = (cs_iw - set_w - del_w - 12).max(80);
             let deck_buf = self.cs_slideshow_deck_buf.clone();
             self.cap_field(
                 c,
@@ -1531,12 +1586,27 @@ impl App {
                 "Set",
                 2,
             );
+            self.btn(
+                c,
+                cs_ix + deck_w + set_w + 12,
+                fy,
+                del_w,
+                26,
+                "cs_slideshow_delete",
+                "Delete",
+                0,
+            );
             let by = cs_body + 72;
-            let bw = (cs_iw - 12) / 3;
+            let idx_w = 50;
+            let goto_w = 50;
+            let goto_total = idx_w + goto_w + 12;
+            let nav_total = (cs_iw - goto_total).max(160);
+            let bw = (nav_total - 12) / 3;
             let paused = crate::screen_capture::studio::slideshow::live_control(
                 self.capture_studio.slideshow_deck().trim(),
             )
             .is_some_and(|ctrl| ctrl.status().paused);
+            let goto_buf = self.cs_slideshow_goto_buf.clone();
             self.btn(c, cs_ix, by, bw, 26, "cs_slideshow_prev", "Previous", 0);
             self.btn(
                 c,
@@ -1548,7 +1618,30 @@ impl App {
                 if paused { "Resume" } else { "Pause" },
                 if paused { 2 } else { 0 },
             );
-            self.btn(c, cs_ix + (bw + 6) * 2, by, cs_iw - (bw + 6) * 2, 26, "cs_slideshow_next", "Next", 0);
+            let next_x = cs_ix + (bw + 6) * 2;
+            let next_w = nav_total - (bw + 6) * 2;
+            self.btn(c, next_x, by, next_w, 26, "cs_slideshow_next", "Next", 0);
+            let idx_x = cs_ix + nav_total + 6;
+            self.cap_field(
+                c,
+                idx_x,
+                by,
+                idx_w,
+                26,
+                "capedit:cs_slideshow_goto",
+                &goto_buf,
+                "Idx",
+            );
+            self.btn(
+                c,
+                idx_x + idx_w + 6,
+                by,
+                cs_ix + cs_iw - (idx_x + idx_w + 6),
+                26,
+                "cs_slideshow_goto",
+                "Goto",
+                0,
+            );
         } else if self.capture_studio.selected_source().kind
             == crate::capture_studio_widgets::SourceKind::WebPage
         {

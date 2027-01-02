@@ -1755,11 +1755,32 @@ fn gif_lzw_decode(min_code_size: u8, sub_blocks: &[u8], expected: usize) -> Resu
     Ok(out)
 }
 
-pub fn decode_gif_bytes(
-    data: &[u8],
-    selector: &FrameSelector,
-    resident: usize,
-) -> Result<FrameData, String> {
+/// One decoded frame of a GIF animation (RGBA8 pixels and frame delay in ms).
+#[derive(Clone, Debug)]
+pub struct GifAnimationFrame {
+    pub rgba: Vec<u8>,
+    pub delay_ms: u64,
+}
+
+/// Complete decoded GIF image or multi-frame animation.
+#[derive(Clone, Debug)]
+pub struct GifAnimation {
+    pub width: u32,
+    pub height: u32,
+    pub has_alpha: bool,
+    pub total_ms: u64,
+    pub frames: Vec<GifAnimationFrame>,
+}
+
+struct DecodedGifFrames {
+    width: usize,
+    height: usize,
+    any_alpha: bool,
+    total_ms: u64,
+    frames: Vec<(u64, u64, crate::preview_media_io::LeasedBytes)>,
+}
+
+fn decode_gif_frames_internal(data: &[u8], resident: usize) -> Result<DecodedGifFrames, String> {
     if data.len() < 13 || (&data[0..6] != b"GIF87a" && &data[0..6] != b"GIF89a") {
         return Err("Invalid GIF signature".into());
     }
@@ -1787,7 +1808,7 @@ pub fn decode_gif_bytes(
         .and_then(|n| n.checked_mul(4))
         .ok_or("GIF dimensions overflow")?;
     let mut canvas = reserve_byte_buffer(canvas_bytes, resident)?;
-    let mut frames: Vec<(u64, crate::preview_media_io::LeasedBytes)> = Vec::new();
+    let mut frames: Vec<(u64, u64, crate::preview_media_io::LeasedBytes)> = Vec::new();
     let mut total_ms = 0u64;
     let mut trans_idx: Option<u8> = None;
     let mut delay_ms = 100u64;
@@ -1914,7 +1935,7 @@ pub fn decode_gif_bytes(
                 }
                 let mut frame_copy = reserve_byte_buffer(canvas_bytes, resident)?;
                 frame_copy.copy_from_slice(&canvas);
-                frames.push((total_ms, frame_copy));
+                frames.push((total_ms, delay_ms, frame_copy));
                 total_ms = total_ms.saturating_add(delay_ms);
                 if disposal == 2 {
                     for r in 0..fh {
@@ -1934,6 +1955,7 @@ pub fn decode_gif_bytes(
                     canvas = prev;
                 }
                 trans_idx = None;
+                delay_ms = 100;
                 disposal = 0;
             }
             _ => break,
@@ -1942,6 +1964,49 @@ pub fn decode_gif_bytes(
     if frames.is_empty() {
         return Err("GIF contains no image frames".into());
     }
+    drop(canvas);
+    Ok(DecodedGifFrames {
+        width,
+        height,
+        any_alpha,
+        total_ms,
+        frames,
+    })
+}
+
+/// Decode every timed frame of a GIF87a/GIF89a image or animation using the
+/// shared pure-Rust GIF LZW and disposal engine.
+pub fn decode_gif_animation_bytes(data: &[u8], resident: usize) -> Result<GifAnimation, String> {
+    let decoded = decode_gif_frames_internal(data, resident)?;
+    let frames = decoded
+        .frames
+        .into_iter()
+        .map(|(_, delay_ms, rgba)| GifAnimationFrame {
+            rgba: rgba.to_vec(),
+            delay_ms,
+        })
+        .collect();
+    Ok(GifAnimation {
+        width: decoded.width as u32,
+        height: decoded.height as u32,
+        has_alpha: decoded.any_alpha,
+        total_ms: decoded.total_ms,
+        frames,
+    })
+}
+
+pub fn decode_gif_bytes(
+    data: &[u8],
+    selector: &FrameSelector,
+    resident: usize,
+) -> Result<FrameData, String> {
+    let DecodedGifFrames {
+        width,
+        height,
+        any_alpha,
+        total_ms,
+        frames,
+    } = decode_gif_frames_internal(data, resident)?;
     let fps = if frames.len() > 1 && total_ms > 0 {
         let hz = ((frames.len() as f64) * 1000.0 / (total_ms as f64)).round().clamp(1.0, 60.0) as u32;
         (hz, 1)
@@ -1955,7 +2020,7 @@ pub fn decode_gif_bytes(
     } else if let Some(ms) = selector.time_ms {
         frames
             .iter()
-            .rposition(|(t, _)| *t <= ms)
+            .rposition(|(t, _, _)| *t <= ms)
             .unwrap_or(0)
     } else {
         0
@@ -1966,8 +2031,7 @@ pub fn decode_gif_bytes(
             frames.len() - 1
         ));
     }
-    drop(canvas);
-    let (time_ms, ref rgba8) = frames[target];
+    let (time_ms, _, ref rgba8) = frames[target];
     let mut rgba16 = reserve_u16_buffer(width * height * 4, resident)?;
     for (dst, &src) in rgba16.iter_mut().zip(rgba8.iter()) {
         *dst = u16::from(src) * 257;

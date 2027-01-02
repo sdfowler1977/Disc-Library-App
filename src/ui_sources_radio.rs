@@ -14,6 +14,7 @@ const STUDIO_SOURCE_KINDS: &[(&str, &str, &str)] = &[
     ("window", "Window", "window:<title>"),
     ("camera", "Camera", "camera:0"),
     ("network_stream", "Stream", "rtsp:// or http:// stream URL"),
+    ("slideshow", "Slideshow", "Deck name, folder path, or deck=folder"),
 ];
 
 impl App {
@@ -52,13 +53,14 @@ impl App {
         c.txt(x, t + 18, span - 110, "Studio Sources & Layers", 22, true, WHITE);
         self.btn(c, right - 92, t + 16, 92, 32, "srcmgr:close", "Close", 0);
 
-        // Source kind selector grid (2 rows x 4 columns, every hit >= 26px tall)
+        // Source kind selector grid (2 rows x 5 columns, every hit >= 26px tall)
         c.txt(x, t + 58, span, "Source Type", 13, true, CYAN);
         let col_gap = 8;
-        let kw = (span - col_gap * 3) / 4;
+        let cols = 5;
+        let kw = (span - col_gap * (cols - 1)) / cols;
         for (idx, (_, label, _)) in STUDIO_SOURCE_KINDS.iter().enumerate() {
-            let col = (idx % 4) as i32;
-            let row = (idx / 4) as i32;
+            let col = (idx as i32) % cols;
+            let row = (idx as i32) / cols;
             let bx = x + col * (kw + col_gap);
             let by = t + 80 + row * 32;
             self.btn(
@@ -218,12 +220,83 @@ impl App {
                 } else {
                     self.src_mgr_name.trim().to_owned()
                 };
-                let target = if self.src_mgr_target.trim().is_empty() {
+                let target = if kind_id == "slideshow" {
+                    let raw = self.src_mgr_target.trim();
+                    if raw.is_empty() {
+                        return Err(
+                            "Slideshow source needs a deck name, image file path, or picture folder"
+                                .into(),
+                        );
+                    }
+                    if let Some((deck_name, folder)) = raw.split_once('=') {
+                        let deck = crate::screen_capture::studio::slideshow::deck_from_folder(
+                            deck_name.trim(),
+                            std::path::Path::new(folder.trim()),
+                        )?;
+                        crate::screen_capture::studio::slideshow::save_deck(&deck)?;
+                        self.cs_slideshow_deck_buf = deck.name.clone();
+                        deck.name
+                    } else if std::path::Path::new(raw).is_dir() {
+                        let folder = std::path::Path::new(raw);
+                        let derived = folder
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .map(|s| {
+                                let clean: String = s
+                                    .chars()
+                                    .map(|c| {
+                                        if c.is_ascii_alphanumeric()
+                                            || c == '-'
+                                            || c == '_'
+                                            || c == '.'
+                                        {
+                                            c
+                                        } else {
+                                            '-'
+                                        }
+                                    })
+                                    .collect();
+                                let trimmed = clean.trim_start_matches('.');
+                                if trimmed.is_empty() {
+                                    "slideshow".to_owned()
+                                } else {
+                                    trimmed.to_owned()
+                                }
+                            })
+                            .unwrap_or_else(|| "slideshow".to_owned());
+                        let deck = crate::screen_capture::studio::slideshow::deck_from_folder(
+                            &derived, folder,
+                        )?;
+                        crate::screen_capture::studio::slideshow::save_deck(&deck)?;
+                        self.cs_slideshow_deck_buf = deck.name.clone();
+                        deck.name
+                    } else {
+                        if let Some(deck_name) =
+                            crate::screen_capture::studio::slideshow::resolve_deck_spec(raw)
+                        {
+                            crate::screen_capture::studio::slideshow::load_deck(&deck_name)?;
+                            self.cs_slideshow_deck_buf = deck_name.clone();
+                            deck_name
+                        } else {
+                            raw.to_owned()
+                        }
+                    }
+                } else if self.src_mgr_target.trim().is_empty() {
                     kind_id.to_owned()
                 } else {
                     self.src_mgr_target.trim().to_owned()
                 };
                 let res = self.mcp.studio_add_layer(&name, kind_id, &target)?;
+                if kind_id == "slideshow" {
+                    if self.capture_studio.mode()
+                        == crate::capture_studio_widgets::ProductMode::Standard
+                    {
+                        self.capture_studio
+                            .set_mode(crate::capture_studio_widgets::ProductMode::Professional);
+                    }
+                    let _ = self.capture_studio.configure_slideshow(&target, Some(&name));
+                    self.cs_slideshow_deck_buf = self.capture_studio.slideshow_deck().to_owned();
+                }
                 self.pro_scene_frame_cache.clear();
                 self.src_mgr_note = format!(
                     "Added {} layer '{}' ({} total).",

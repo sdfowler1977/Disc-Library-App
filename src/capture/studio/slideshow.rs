@@ -38,7 +38,19 @@ const CACHED_CANVASES: usize = 4;
 /// The clock a source reads its time from.
 type Clock = Arc<AtomicU64>;
 
-/// A scene source that shows a deck of still pictures in order.
+/// A cached slide entry: either a pre-composed single-frame canvas or an
+/// animated GIF whose source-resolution frames are composed on demand as the
+/// animation clock advances.
+enum CachedSlide {
+    Single(Arc<Vec<u8>>),
+    Animated {
+        frames: Vec<(Frame, u64)>,
+        total_delay_ms: u64,
+        rendered: Option<(usize, Arc<Vec<u8>>)>,
+    },
+}
+
+/// A scene source that shows a deck of still or animated pictures in order.
 pub struct SlideshowSource {
     /// The deck the source plays.
     deck: Deck,
@@ -56,6 +68,10 @@ pub struct SlideshowSource {
     previous: Option<usize>,
     /// How long the current slide has been on screen.
     elapsed_ms: u64,
+    /// Animation playback clock for the current slide (used by animated GIFs).
+    anim_elapsed_ms: u64,
+    /// Frozen animation playback clock for the outgoing transition slide.
+    prev_anim_elapsed_ms: u64,
     /// The way the deck travels: one for forwards, minus one for backwards.
     direction: i32,
     /// The deck is held and will not move on.
@@ -66,8 +82,8 @@ pub struct SlideshowSource {
     width: u32,
     /// The height of the canvas the slides are drawn on.
     height: u32,
-    /// The slides drawn on the canvas, by slide index (BGRA order).
-    canvas: HashMap<usize, Arc<Vec<u8>>>,
+    /// Cached slides by slide index.
+    canvas: HashMap<usize, CachedSlide>,
     /// The order the canvases were used in, the oldest first.
     order: VecDeque<usize>,
     /// The slides whose picture could not be read, formatted with failure reasons.
@@ -91,6 +107,8 @@ impl SlideshowSource {
             index: 0,
             previous: None,
             elapsed_ms: 0,
+            anim_elapsed_ms: 0,
+            prev_anim_elapsed_ms: 0,
             direction: 1,
             paused: false,
             finished: false,
@@ -129,6 +147,8 @@ impl SlideshowSource {
             index,
             previous: None,
             elapsed_ms: 0,
+            anim_elapsed_ms: 0,
+            prev_anim_elapsed_ms: 0,
             direction: 1,
             paused: true,
             finished: false,
@@ -197,7 +217,9 @@ impl SlideshowSource {
         let next = next as usize;
         if next != self.index {
             self.previous = Some(self.index);
+            self.prev_anim_elapsed_ms = self.anim_elapsed_ms;
             self.index = next;
+            self.anim_elapsed_ms = 0;
         }
         self.elapsed_ms = 0;
         true
@@ -220,8 +242,10 @@ impl SlideshowSource {
                     if index < self.deck.slides.len() {
                         self.finished = false;
                         self.previous = Some(self.index);
+                        self.prev_anim_elapsed_ms = self.anim_elapsed_ms;
                         self.index = index;
                         self.elapsed_ms = 0;
+                        self.anim_elapsed_ms = 0;
                     }
                 }
                 Step::Pause => self.paused = true,
@@ -233,16 +257,16 @@ impl SlideshowSource {
         }
     }
 
-    /// The canvas the slide at the given index is drawn on (in BGRA order).
-    fn canvas_of(&mut self, index: usize) -> Arc<Vec<u8>> {
-        if let Some(cached) = self.canvas.get(&index).cloned() {
+    /// Ensure the slide at `index` is decoded and cached.
+    fn load_cached_slide(&mut self, index: usize) {
+        if self.canvas.contains_key(&index) {
             self.touch(index);
-            return cached;
+            return;
         }
         let slide = self.deck.slides.get(index).cloned();
-        let composed = match slide {
-            Some(slide) => match self.compose(&slide) {
-                Ok(canvas) => canvas,
+        let entry = match slide {
+            Some(slide) => match self.decode_slide(&slide) {
+                Ok(entry) => entry,
                 Err(failure) => {
                     // A picture that cannot be read does not stop the show:
                     // the backdrop shows and the fault with its reason is reported.
@@ -267,13 +291,12 @@ impl SlideshowSource {
                     if !self.broken.contains(&summary) {
                         self.broken.push(summary);
                     }
-                    self.backdrop()
+                    CachedSlide::Single(Arc::new(self.backdrop()))
                 }
             },
-            None => self.backdrop(),
+            None => CachedSlide::Single(Arc::new(self.backdrop())),
         };
-        let composed = Arc::new(composed);
-        self.canvas.insert(index, composed.clone());
+        self.canvas.insert(index, entry);
         self.touch(index);
         while self.canvas.len() > CACHED_CANVASES {
             match self.order.pop_front() {
@@ -283,7 +306,38 @@ impl SlideshowSource {
                 None => break,
             }
         }
-        composed
+    }
+
+    /// The canvas the slide at the given index is drawn on at `anim_ms` (in BGRA order).
+    fn canvas_of(&mut self, index: usize, anim_ms: u64) -> Arc<Vec<u8>> {
+        self.load_cached_slide(index);
+        let width = self.width;
+        let height = self.height;
+        let fit_mode = self.deck.fit_mode();
+        let bg = self.deck.background_rgba();
+        match self.canvas.get_mut(&index) {
+            Some(CachedSlide::Single(canvas)) => canvas.clone(),
+            Some(CachedSlide::Animated {
+                frames,
+                total_delay_ms,
+                rendered,
+            }) => {
+                let frame_idx = select_animation_frame(frames, *total_delay_ms, anim_ms);
+                if let Some((cached_idx, cached_canvas)) = rendered.as_ref() {
+                    if *cached_idx == frame_idx {
+                        return cached_canvas.clone();
+                    }
+                }
+                let composed = frames
+                    .get(frame_idx)
+                    .and_then(|(frame, _)| compose_bgra_frame(frame, width, height, fit_mode, bg).ok())
+                    .unwrap_or_else(|| make_backdrop(width, height, bg));
+                let arc = Arc::new(composed);
+                *rendered = Some((frame_idx, arc.clone()));
+                arc
+            }
+            None => Arc::new(self.backdrop()),
+        }
     }
 
     /// Note that a canvas was used, so the oldest one is dropped first.
@@ -294,60 +348,61 @@ impl SlideshowSource {
 
     /// The backdrop the canvas shows when no slide covers it (in BGRA order).
     fn backdrop(&self) -> Vec<u8> {
-        let colour = self.deck.background_rgba();
-        let pixels = (self.width as usize) * (self.height as usize);
-        let mut canvas = Vec::with_capacity(pixels * 4);
-        for _ in 0..pixels {
-            canvas.extend_from_slice(&[colour[2], colour[1], colour[0], colour[3]]);
-        }
-        canvas
+        make_backdrop(self.width, self.height, self.deck.background_rgba())
     }
 
-    /// Draw the slide on the canvas (in BGRA order): the picture is fitted onto
-    /// the canvas and the backdrop shows at the sides.
-    fn compose(&self, slide: &Slide) -> R<Vec<u8>> {
-        let picture = crate::image_decode::decode_still_image(&slide.path)?;
-        if picture.width == 0 || picture.height == 0 {
+    /// Decode a slide into either a pre-composed single frame or a timed
+    /// multi-frame animation cache entry.
+    fn decode_slide(&self, slide: &Slide) -> R<CachedSlide> {
+        let picture = crate::image_decode::decode_picture(&slide.path)?;
+        if picture.frames.is_empty() {
             return Err(format!(
-                "{}: the picture carries no pixels",
+                "{}: the picture carries no frames",
                 slide.path.display()
             ));
         }
-        let source = Frame::from_bgra(
-            picture.width,
-            picture.height,
-            0,
-            rgba_to_bgra(&picture.rgba),
-        )?;
-        let (offset_x, offset_y, scaled_w, scaled_h) = fit_rect(
-            picture.width,
-            picture.height,
-            self.width,
-            self.height,
-            self.deck.fit_mode(),
-        );
-        let scaled = super::resize_bgra_frame(&source, scaled_w, scaled_h, "lanczos")?;
-        let mut canvas = self.backdrop();
-        let canvas_w = self.width as usize;
-        let canvas_h = self.height as usize;
-        for row in 0..scaled_h as usize {
-            let y = offset_y + row as i64;
-            if y < 0 || y >= canvas_h as i64 {
-                continue;
+        if picture.frames.len() == 1 {
+            let first = &picture.frames[0];
+            if first.width == 0 || first.height == 0 {
+                return Err(format!(
+                    "{}: the picture carries no pixels",
+                    slide.path.display()
+                ));
             }
-            for column in 0..scaled_w as usize {
-                let x = offset_x + column as i64;
-                if x < 0 || x >= canvas_w as i64 {
-                    continue;
-                }
-                let from = (row * scaled_w as usize + column) * 4;
-                let to = (y as usize * canvas_w + x as usize) * 4;
-                if from + 4 <= scaled.bgra.len() && to + 4 <= canvas.len() {
-                    canvas[to..to + 4].copy_from_slice(&scaled.bgra[from..from + 4]);
-                }
-            }
+            let source = Frame::from_bgra(
+                first.width,
+                first.height,
+                0,
+                rgba_to_bgra(&first.rgba),
+            )?;
+            let canvas = compose_bgra_frame(
+                &source,
+                self.width,
+                self.height,
+                self.deck.fit_mode(),
+                self.deck.background_rgba(),
+            )?;
+            return Ok(CachedSlide::Single(Arc::new(canvas)));
         }
-        Ok(canvas)
+        let mut frames = Vec::with_capacity(picture.frames.len());
+        let mut total_delay_ms = 0u64;
+        for frame in picture.frames {
+            if frame.width == 0 || frame.height == 0 {
+                return Err(format!(
+                    "{}: an animation frame carries no pixels",
+                    slide.path.display()
+                ));
+            }
+            let delay = frame.delay_ms.max(1);
+            let bgra = Frame::from_bgra(frame.width, frame.height, 0, rgba_to_bgra(&frame.rgba))?;
+            total_delay_ms = total_delay_ms.saturating_add(delay);
+            frames.push((bgra, delay));
+        }
+        Ok(CachedSlide::Animated {
+            frames,
+            total_delay_ms,
+            rendered: None,
+        })
     }
 
     /// Publish the live state of the deck.
@@ -384,26 +439,33 @@ impl FrameSource for SlideshowSource {
         // A hand takes precedence over the clock.
         self.take_steps();
 
-        if !self.paused && !self.finished {
-            self.elapsed_ms = self.elapsed_ms.saturating_add(elapsed);
+        if !self.paused {
+            self.anim_elapsed_ms = self.anim_elapsed_ms.saturating_add(elapsed);
+            if !self.finished {
+                self.elapsed_ms = self.elapsed_ms.saturating_add(elapsed);
+            }
         }
         // The deck moves on when the slide has held for its time.
         while !self.finished && self.elapsed_ms >= self.deck.duration_of(self.index) {
             let held = self.elapsed_ms - self.deck.duration_of(self.index);
+            let old_index = self.index;
             if !self.move_to(self.travel()) {
                 break;
             }
             self.elapsed_ms = held;
+            if self.index != old_index {
+                self.anim_elapsed_ms = held;
+            }
         }
 
         let background = self.deck.background_rgba();
         let (kind, length) = self.deck.transition_of(self.index, background);
-        let current = self.canvas_of(self.index);
+        let current = self.canvas_of(self.index, self.anim_elapsed_ms);
         let bgra = match self.previous {
             Some(previous)
                 if previous != self.index && length > 0 && self.elapsed_ms < length =>
             {
-                let before = self.canvas_of(previous);
+                let before = self.canvas_of(previous, self.prev_anim_elapsed_ms);
                 let from = Picture::from_rgba8(
                     self.width,
                     self.height,
@@ -425,6 +487,84 @@ impl FrameSource for SlideshowSource {
         self.publish_status();
         Ok(Some(frame))
     }
+}
+
+fn make_backdrop(width: u32, height: u32, colour: [u8; 4]) -> Vec<u8> {
+    let pixels = (width as usize) * (height as usize);
+    let mut canvas = Vec::with_capacity(pixels * 4);
+    for _ in 0..pixels {
+        canvas.extend_from_slice(&[colour[2], colour[1], colour[0], colour[3]]);
+    }
+    canvas
+}
+
+fn select_animation_frame(frames: &[(Frame, u64)], total_delay_ms: u64, anim_ms: u64) -> usize {
+    if frames.len() <= 1 || total_delay_ms == 0 {
+        return 0;
+    }
+    let mut pos = anim_ms % total_delay_ms;
+    for (idx, (_, delay)) in frames.iter().enumerate() {
+        let d = (*delay).max(1);
+        if pos < d {
+            return idx;
+        }
+        pos -= d;
+    }
+    0
+}
+
+fn compose_bgra_frame(
+    source: &Frame,
+    dst_w: u32,
+    dst_h: u32,
+    fit_mode: FitMode,
+    background: [u8; 4],
+) -> R<Vec<u8>> {
+    let (offset_x, offset_y, scaled_w, scaled_h) = fit_rect(
+        source.width,
+        source.height,
+        dst_w,
+        dst_h,
+        fit_mode,
+    );
+    let scaled = if scaled_w == source.width && scaled_h == source.height {
+        source.clone()
+    } else {
+        super::resize_bgra_frame(source, scaled_w, scaled_h, "lanczos")?
+    };
+    let mut canvas = make_backdrop(dst_w, dst_h, background);
+    let canvas_w = dst_w as usize;
+    let canvas_h = dst_h as usize;
+    for row in 0..scaled_h as usize {
+        let y = offset_y + row as i64;
+        if y < 0 || y >= canvas_h as i64 {
+            continue;
+        }
+        for column in 0..scaled_w as usize {
+            let x = offset_x + column as i64;
+            if x < 0 || x >= canvas_w as i64 {
+                continue;
+            }
+            let from = (row * scaled_w as usize + column) * 4;
+            let to = (y as usize * canvas_w + x as usize) * 4;
+            if from + 4 <= scaled.bgra.len() && to + 4 <= canvas.len() {
+                let sa = scaled.bgra[from + 3] as u32;
+                if sa == 255 {
+                    canvas[to..to + 4].copy_from_slice(&scaled.bgra[from..from + 4]);
+                } else if sa > 0 {
+                    let inv = 255 - sa;
+                    for ch in 0..3 {
+                        canvas[to + ch] = ((scaled.bgra[from + ch] as u32 * sa
+                            + canvas[to + ch] as u32 * inv
+                            + 127)
+                            / 255) as u8;
+                    }
+                    canvas[to + 3] = 255;
+                }
+            }
+        }
+    }
+    Ok(canvas)
 }
 
 /// Where a picture lands on the canvas: the offset of its top-left corner,

@@ -1449,6 +1449,9 @@ pub fn resize_bgra_frame(src: &Frame, dst_w: u32, dst_h: u32, filter: &str) -> R
     if dw == 0 || dh == 0 {
         return Err("Target dimensions must be positive".into());
     }
+    if sw == dw && sh == dh {
+        return Ok(src.clone());
+    }
     let mut out = vec![255u8; dw * dh * 4];
     let sx_scale = sw as f64 / dw as f64;
     let sy_scale = sh as f64 / dh as f64;
@@ -1504,42 +1507,72 @@ pub fn resize_bgra_frame(src: &Frame, dst_w: u32, dst_h: u32, filter: &str) -> R
         }
         mode => {
             let radius: isize = if mode == "bicubic" { 2 } else { 3 };
-            for dy in 0..dh {
-                let cy = (dy as f64 + 0.5) * sy_scale - 0.5;
-                let iy = cy.floor() as isize;
-                for dx in 0..dw {
-                    let cx = (dx as f64 + 0.5) * sx_scale - 0.5;
-                    let ix = cx.floor() as isize;
-                    let mut acc = [0.0f64; 3];
+            let kernel = |d: f64| -> f64 {
+                if mode == "bicubic" {
+                    catmull_rom(d)
+                } else {
+                    lanczos3(d)
+                }
+            };
+            let build_taps = |src_len: usize, dst_len: usize, scale: f64| -> Vec<Vec<(usize, f32)>> {
+                let mut table = Vec::with_capacity(dst_len);
+                for dst in 0..dst_len {
+                    let center = (dst as f64 + 0.5) * scale - 0.5;
+                    let base = center.floor() as isize;
+                    let mut taps = Vec::with_capacity((radius * 2) as usize);
                     let mut wsum = 0.0f64;
-                    for ky in (iy - radius + 1)..=(iy + radius) {
-                        let wy = if mode == "bicubic" {
-                            catmull_rom(cy - ky as f64)
-                        } else {
-                            lanczos3(cy - ky as f64)
-                        };
-                        let sy = ky.clamp(0, (sh - 1) as isize) as usize;
-                        for kx in (ix - radius + 1)..=(ix + radius) {
-                            let wx = if mode == "bicubic" {
-                                catmull_rom(cx - kx as f64)
-                            } else {
-                                lanczos3(cx - kx as f64)
-                            };
-                            let w = wx * wy;
-                            let sx = kx.clamp(0, (sw - 1) as isize) as usize;
-                            let p = (sy * sw + sx) * 4;
-                            acc[0] += f64::from(src.bgra[p]) * w;
-                            acc[1] += f64::from(src.bgra[p + 1]) * w;
-                            acc[2] += f64::from(src.bgra[p + 2]) * w;
+                    for k in (base - radius + 1)..=(base + radius) {
+                        let w = kernel(center - k as f64);
+                        if w.abs() > 1e-12 {
+                            let s = k.clamp(0, (src_len - 1) as isize) as usize;
+                            taps.push((s, w));
                             wsum += w;
                         }
                     }
-                    let dp = (dy * dw + dx) * 4;
                     let norm = if wsum.abs() > 1e-9 { 1.0 / wsum } else { 1.0 };
-                    for c in 0..3 {
-                        out[dp + c] = (acc[c] * norm).round().clamp(0.0, 255.0) as u8;
+                    table.push(
+                        taps.into_iter()
+                            .map(|(s, w)| (s, (w * norm) as f32))
+                            .collect(),
+                    );
+                }
+                table
+            };
+            let x_taps = build_taps(sw, dw, sx_scale);
+            let y_taps = build_taps(sh, dh, sy_scale);
+            let mut horiz = vec![0.0f32; sh * dw * 4];
+            for sy in 0..sh {
+                let src_row = &src.bgra[sy * sw * 4..(sy + 1) * sw * 4];
+                let dst_row = &mut horiz[sy * dw * 4..(sy + 1) * dw * 4];
+                for (dx, taps) in x_taps.iter().enumerate() {
+                    let mut acc = [0.0f32; 4];
+                    for &(sx, w) in taps {
+                        let p = sx * 4;
+                        acc[0] += f32::from(src_row[p]) * w;
+                        acc[1] += f32::from(src_row[p + 1]) * w;
+                        acc[2] += f32::from(src_row[p + 2]) * w;
+                        acc[3] += f32::from(src_row[p + 3]) * w;
                     }
-                    out[dp + 3] = 255;
+                    let dp = dx * 4;
+                    dst_row[dp..dp + 4].copy_from_slice(&acc);
+                }
+            }
+            for (dy, taps) in y_taps.iter().enumerate() {
+                let out_row = &mut out[dy * dw * 4..(dy + 1) * dw * 4];
+                for dx in 0..dw {
+                    let mut acc = [0.0f32; 4];
+                    for &(sy, w) in taps {
+                        let p = (sy * dw + dx) * 4;
+                        acc[0] += horiz[p] * w;
+                        acc[1] += horiz[p + 1] * w;
+                        acc[2] += horiz[p + 2] * w;
+                        acc[3] += horiz[p + 3] * w;
+                    }
+                    let dp = dx * 4;
+                    out_row[dp] = acc[0].round().clamp(0.0, 255.0) as u8;
+                    out_row[dp + 1] = acc[1].round().clamp(0.0, 255.0) as u8;
+                    out_row[dp + 2] = acc[2].round().clamp(0.0, 255.0) as u8;
+                    out_row[dp + 3] = acc[3].round().clamp(0.0, 255.0) as u8;
                 }
             }
         }

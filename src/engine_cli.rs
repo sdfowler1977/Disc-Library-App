@@ -4162,10 +4162,23 @@ list, show, plan, apply, status, save, duplicate, delete, import, export and pre
                 "background",
                 "step",
                 "index",
+                "connection",
             ];
             for key in fields.keys() {
                 if !ALL_FIELDS.contains(&key.as_str()) {
                     return Err(format!("Unknown slideshow field {key:?}"));
+                }
+            }
+            if let Some(conn) = fields.get("connection") {
+                if !conn.is_null() {
+                    let s = conn
+                        .as_str()
+                        .map(str::trim)
+                        .filter(|v| !v.is_empty())
+                        .ok_or("The slideshow connection must be a non-empty file path")?;
+                    if s.len() > 4096 {
+                        return Err("The slideshow connection path exceeds 4096 bytes".into());
+                    }
                 }
             }
             let action = match fields.get("action") {
@@ -6868,7 +6881,7 @@ pub fn help() -> String {
          --hotkey-profile FILE [--save OUT] [--macro-run NAME]      Load a hotkey/macro profile\n\
          --macro-run NAME [--hotkey-profile FILE]                   Run a named studio macro\n\
          --photo-slideshow FOLDER OUTPUT [--soundtrack FILE]       Make a photo movie\n\
-         --slideshow [list|get NAME|save JSON|from-folder NAME FOLDER|delete NAME|status [NAME]|next NAME|previous NAME|goto NAME INDEX|pause NAME|resume NAME|JSON]  Manage and control live slideshow decks\n\
+         --slideshow [list|get NAME|save JSON|from-folder NAME FOLDER|delete NAME|status [NAME]|next NAME|previous NAME|goto NAME INDEX|pause NAME|resume NAME|JSON] [--connection FILE]  Manage and control live slideshow decks\n\
          --audio-vibrato SOURCE OUTPUT [--waveform sine|triangle|smoothed_square] [--rate-hz HZ] [--depth-cents CENTS]\n\
              [--phase-deg DEGREES] [--stereo-offset-deg DEGREES] [--fade-in-ms MS] [--mix WET] [--square-smoothing FRACTION]\n\
              [--track NUMBER] [--format FORMAT] [--bitrate-kbps RATE] [--buffer-frames N] [--workers N] [--resource-mode MODE] [--overwrite]\n\
@@ -7050,46 +7063,83 @@ pub fn operation_arguments(name: &str, args: &[String]) -> R<String> {
         };
     }
     if name == "slideshow" {
-        return match args {
-            [] => Ok(json!({"action": "list"}).to_string()),
-            [body] if body.trim_start().starts_with('{') => Ok(body.clone()),
-            [sub] if matches!(sub.as_str(), "list" | "status") => {
-                Ok(json!({"action": sub}).to_string())
+        let mut connection: Option<String> = None;
+        let mut positional: Vec<&str> = Vec::with_capacity(args.len());
+        let mut i = 0usize;
+        while i < args.len() {
+            if args[i] == "--connection" {
+                let path = args
+                    .get(i + 1)
+                    .map(String::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or("--connection requires a file path")?;
+                if connection.replace(path.to_owned()).is_some() {
+                    return Err("Duplicate --connection".into());
+                }
+                i += 2;
+            } else if let Some(path) = args[i].strip_prefix("--connection=") {
+                let path = path.trim();
+                if path.is_empty() {
+                    return Err("--connection requires a file path".into());
+                }
+                if connection.replace(path.to_owned()).is_some() {
+                    return Err("Duplicate --connection".into());
+                }
+                i += 1;
+            } else {
+                positional.push(args[i].as_str());
+                i += 1;
             }
+        }
+        let mut payload: Value = match positional.as_slice() {
+            [] => json!({"action": "list"}),
+            [body] if body.trim_start().starts_with('{') => {
+                serde_json::from_str(body).map_err(|e| e.to_string())?
+            }
+            [sub] if matches!(*sub, "list" | "status") => json!({"action": sub}),
             [sub, body] if body.trim_start().starts_with('{') => {
                 let mut obj: serde_json::Map<String, Value> =
                     serde_json::from_str(body).map_err(|e| e.to_string())?;
                 obj.entry("action".to_owned())
                     .or_insert_with(|| json!(sub.replace('-', "_")));
-                Ok(Value::Object(obj).to_string())
+                Value::Object(obj)
             }
             [sub, name]
                 if matches!(
-                    sub.as_str(),
+                    *sub,
                     "get" | "show" | "delete" | "status" | "next" | "previous" | "prev" | "pause" | "resume"
                 ) =>
             {
-                Ok(json!({"action": sub, "name": name}).to_string())
+                json!({"action": sub, "name": name})
             }
             [sub, name, folder]
                 if matches!(
-                    sub.as_str(),
+                    *sub,
                     "from-folder" | "from_folder" | "import-folder" | "import_folder"
                 ) =>
             {
-                Ok(json!({"action": "from_folder", "name": name, "folder": folder}).to_string())
+                json!({"action": "from_folder", "name": name, "folder": folder})
             }
-            [sub, name, index] if sub == "goto" => {
+            [sub, name, index] if *sub == "goto" => {
                 let idx = index
                     .parse::<usize>()
                     .map_err(|_| format!("Invalid slide index {index:?}"))?;
-                Ok(json!({"action": "goto", "name": name, "index": idx}).to_string())
+                json!({"action": "goto", "name": name, "index": idx})
             }
-            _ => Err(
-                "Use --slideshow [list|get NAME|save JSON|from-folder NAME FOLDER|delete NAME|status [NAME]|next NAME|previous NAME|goto NAME INDEX|pause NAME|resume NAME] or a JSON object"
-                    .into(),
-            ),
+            _ => {
+                return Err(
+                    "Use --slideshow [list|get NAME|save JSON|from-folder NAME FOLDER|delete NAME|status [NAME]|next NAME|previous NAME|goto NAME INDEX|pause NAME|resume NAME] [--connection FILE] or a JSON object"
+                        .into(),
+                );
+            }
         };
+        if let Some(conn) = connection {
+            if let Some(obj) = payload.as_object_mut() {
+                obj.entry("connection".to_owned()).or_insert_with(|| json!(conn));
+            }
+        }
+        return Ok(payload.to_string());
     }
     if name == "audio_visualization" {
         if let [body] = args {
@@ -11618,6 +11668,89 @@ pub(crate) fn run_operation_in_server(
     )
 }
 
+fn try_route_slideshow_to_local_runtime(request: &Value) -> R<Option<Value>> {
+    let conn_path = crate::queue::home().join(crate::bridge::RUNTIME_CONNECTION_FILE);
+    if std::fs::symlink_metadata(&conn_path).is_ok_and(|meta| meta.file_type().is_symlink()) {
+        return Ok(None);
+    }
+    if !conn_path.is_file() {
+        return Ok(None);
+    }
+    let Ok(client) = crate::net::Client::load(&conn_path) else {
+        return Ok(None);
+    };
+    if std::net::TcpStream::connect_timeout(&client.addr, std::time::Duration::from_millis(250))
+        .is_err()
+    {
+        return Ok(None);
+    }
+    let mut forwarded = request.clone();
+    if let Some(map) = forwarded.as_object_mut() {
+        map.remove("connection");
+    }
+    client.rpc(
+        "initialize",
+        json!({"protocolVersion":crate::net::VERSION,"capabilities":{},"clientInfo":{"name":"Studio","version":crate::net::VERSION}}),
+    )?;
+    client.rpc("notifications/initialized", json!({}))?;
+    let mut response = client.call("slideshow", forwarded)?;
+    if let Some(obj) = response.as_object_mut() {
+        obj.insert("routed".into(), json!(true));
+    }
+    Ok(Some(response))
+}
+
+fn slideshow_operation(
+    x: &Value,
+    runtime: crate::caption_burn_in::LiveRuntimeMode,
+) -> R<Value> {
+    if let Some(connection) = x
+        .get("connection")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let mut forwarded = x.clone();
+        if let Some(map) = forwarded.as_object_mut() {
+            map.remove("connection");
+        }
+        let mut response = call_studio_connection(connection, "slideshow", forwarded)?;
+        if let Some(obj) = response.as_object_mut() {
+            obj.insert("routed".into(), json!(true));
+        }
+        return Ok(response);
+    }
+    let action = x
+        .get("action")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("status")
+        .to_ascii_lowercase();
+    if runtime == crate::caption_burn_in::LiveRuntimeMode::PersistedCli
+        && matches!(
+            action.as_str(),
+            "step"
+                | "control"
+                | "next"
+                | "previous"
+                | "prev"
+                | "goto"
+                | "pause"
+                | "resume"
+                | "status"
+                | "list"
+                | "get"
+                | "show"
+        )
+    {
+        if let Some(routed) = try_route_slideshow_to_local_runtime(x)? {
+            return Ok(routed);
+        }
+    }
+    crate::screen_capture::studio::slideshow::operation(x)
+}
+
 fn try_route_caption_burn_in_to_local_runtime(request: &Value) -> R<Option<Value>> {
     let conn_path = crate::queue::home().join(crate::bridge::RUNTIME_CONNECTION_FILE);
     if std::fs::symlink_metadata(&conn_path).is_ok_and(|meta| meta.file_type().is_symlink()) {
@@ -12010,7 +12143,7 @@ fn run_operation_inner(
             sync_memory_budget_settings()?;
             crate::web_page::operation(&x)
         }
-        "slideshow" => crate::screen_capture::studio::slideshow::operation(&x),
+        "slideshow" => slideshow_operation(&x, caption_runtime),
         "radio_podcast" => crate::radio_subscriptions::dispatch(&x),
         "broadcast_capture" => {
             sync_memory_budget_settings()?;

@@ -10,7 +10,7 @@ Disc Library ships as standalone binaries (`disc-library`, `disc-node`, and `dis
 - **Media & Audio Conversion**: In-process conversion across MP4, M4V, MOV, MKV, M2TS, TS, MPG, VOB, AVI, WMV, FLAC, WAV, M4A, AC-3, MP3, Ogg, AIFF, Sun/NeXT AU (`.au`/`.snd`, including G.711 mu-law/A-law, linear PCM, IEEE float, and G.726/G.722 ADPCM), image sequences, and subtitle tracks. Includes delivery presets, anamorphic pixel aspect ratio preservation, CFR cadence enforcement, CBR, 1-pass/2-pass VBR, CRF, CQP, All-Intra mezzanine output, EBU R128 loudness mastering, lip-sync correction, silence splitting, commercial break analysis, and audio restoration.
 - **Video Enhancement & Analog Tape Restoration**: Multicore CPU and hardware-accelerated upscaling, interlaced field handling, chroma alignment, temporal denoising, faded color restoration, dropout and hum cleanup, and keyframe/generation-loss repair.
 - **Internet Radio & Podcast Recording**: Station directory and `.m3u`/`.m3u8`/`.pls` playlist import, live stream recording with metadata track splitting, wishlists, scheduled captures, and RSS/Atom podcast downloads.
-- **Live Capture & Broadcast Studio**: Standard and Professional studio modes with named custom capture profiles (for Basic capture, Studio recording, and live streaming while preserving built-in delivery profiles and presets), per-application and per-window audio routing, live LUFS loudness metering, multi-track mixing, scenes and transitions, video/audio filters, replay clip buffers, hotkeys, MIDI control, crash-safe hybrid MP4 recording, virtual camera output, and native RTMP/RTMPS, SRT, RIST, WHIP/WHEP, HLS, DASH, RTSP, and MPEG-TS streaming.
+- **Live Capture & Broadcast Studio**: Standard and Professional studio modes with named custom capture profiles (for Basic capture, Studio recording, and live streaming while preserving built-in delivery profiles and presets), live slideshow decks (including animated GIF playback, transitions, and operator controls), per-application and per-window audio routing, live LUFS loudness metering, multi-track mixing, scenes and transitions, video/audio filters, replay clip buffers, hotkeys, MIDI control, crash-safe hybrid MP4 recording, virtual camera output, and native RTMP/RTMPS, SRT, RIST, WHIP/WHEP, HLS, DASH, RTSP, and MPEG-TS streaming.
 - **Library Catalog & Credits Search**: Local library indexing with actor/director tag search and concurrent multi-source online metadata fetching.
 - **Native Desktop UI & Headless Automation**: Direct native GUI on Windows (Win32) and Linux (X11/Wayland) with full CLI parity and local JSON-RPC, MCP, ACP, and A2A automation interfaces.
 
@@ -119,6 +119,15 @@ disc-library --actor-director-tag-search '{"action":"online_search","director":"
 
 # Preview or run verified copy repair on damaged files or disc folders
 disc-library --verified-copy-repair '{"source":"damaged.m2v","copies":["copy-a.m2v","copy-b.m2v"],"output":"repaired.m2v","action":"repair"}'
+
+# Manage and control live slideshow decks (routes live steps to a running --serve instance)
+disc-library --slideshow from-folder intro-deck ./slides
+disc-library --slideshow list
+disc-library --slideshow next intro-deck
+disc-library --slideshow goto intro-deck 1
+disc-library --slideshow pause intro-deck
+disc-library --slideshow resume intro-deck
+disc-library --slideshow delete intro-deck
 
 # Capture live HLS, DASH, RTSP, or MPEG-TS streams
 disc-library --stream-ingest https://example.invalid/live.m3u8 --out ./captures --title "Live Event"
@@ -250,6 +259,14 @@ In the Operations panel, both `copy_repair` and `verified_copy_repair` render pa
 In **Operations → Playback preview thumbnails**, choose a video source and run `generate`, `regenerate`, `cancel`, `export`, `lookup`, or `status`. The CLI flag `--playback-preview-thumbnails` and the served MCP tool `playback_preview_thumbnails` accept the same JSON fields and inherit saved defaults from the `playback_preview_thumbnails.*` settings namespace (`chapter_thumbnails` defaults to `true`).
 
 A preview set lives in `output_dir` (or `<stem>_previews` beside the source when empty) and stores chapter thumbnails (when `chapter_thumbnails` is enabled), interval thumbnails across `start_ms..end_ms`, and a local cache index (`preview_index.json` by default) that binds the cached images to a non-identifying SHA-256 hash of the source media bytes without persisting source paths, output paths, generation timestamps, or user/creator metadata. Images are rendered across the active multicore compute topology with hardware and CPU vector accelerators enabled by default (and deterministic scalar CPU fallback when accelerators are explicitly disabled), encoded through the built-in PNG, JPEG, or WebP encoders, and verified by full image decoding on `status`, `lookup`, `export`, `regenerate`, and player loading. Missing, truncated, or corrupt thumbnails mark the set incomplete and are replaced atomically on `regenerate`. Generation, sheet export, and player LRU caching reserve exact working-set host memory leases through the shared memory budget ledger (`Standard`, `Performance`, and `YOLO` modes; `playback_preview_thumbnails.cache_max_bytes` uses automatic headroom at `0`).
+
+### Live Slideshow Decks
+
+Named slideshow decks are stored as JSON documents under `<data>/slideshows/<name>.json` and render ordered still images and animated GIFs inside Capture Studio scenes, live recordings, previews, and output projectors. Slides are decoded by magic bytes through the built-in pure-Rust decoders (PNG, baseline/extended/progressive JPEG, animated and still GIF, BMP, WebP, TIFF, QOI, DPX, TGA, PCX, and Netpbm/PFM). Each deck configures default or per-slide `duration_ms`, `transition` (`cut`, `cross_fade`, `swipe_*`, `slide_*`, `fade_to_color`), `transition_ms`, `loop_mode` (`loop`, `stop`, `ping_pong`), `fit` (`contain`, `cover`, `stretch`), and `background`. Unreadable slides display the deck backdrop, record their path and failure reason in live status, and let playback continue cleanly.
+
+- **Command line (`--slideshow`)**: Supports `list`, `get NAME`, `save JSON`, `from-folder NAME FOLDER`, `delete NAME`, `status [NAME]`, `next NAME`, `previous NAME`, `goto NAME INDEX`, `pause NAME`, and `resume NAME`. When a local `disc-library --serve` session is running in the same data directory, live controls and status queries route automatically via `runtime_server.connection` (or explicitly via `--connection FILE`).
+- **Served RPC / MCP**: Call the `slideshow` tool with the same actions (`list`, `get`, `save`, `from_folder`, `delete`, `status`, `step`, `next`, `previous`, `goto`, `pause`, `resume`) and attach a deck to a scene with `source_switch` using `{"kind":"slideshow","id":"<deck-name>"}`.
+- **Desktop UI**: Select **Slideshow** in the Capture Studio panel or Professional Workspace **Sources & Layers** dock to load a deck or import a folder (`Set`), remove a saved deck (`Delete` / `Del`), and step live playback (`Previous`, `Pause`/`Resume`, `Next`, and `Idx` + `Goto`). Open **Sources & Overlays** / **+ Source** to add a **Slideshow** layer directly to the active scene, or manage decks from **Operations → Slideshow deck**.
 
 ### Headless Server & Automation (MCP / ACP / A2A)
 

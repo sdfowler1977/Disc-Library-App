@@ -1821,8 +1821,43 @@ impl CaptureStudioState {
                 message: format!("slideshow deck '{target}' is not currently running"),
             }
         })?;
+        if let crate::slideshow_deck::Step::Goto(slide_index) = step {
+            let current = ctrl.status();
+            if current.slides > 0 && slide_index >= current.slides {
+                return Err(BindingError::Engine {
+                    message: format!(
+                        "slide index {slide_index} is out of range for deck '{target}' ({} slides)",
+                        current.slides
+                    ),
+                });
+            }
+        }
         ctrl.step(step);
         Ok(ctrl.status())
+    }
+
+    /// Delete the named or currently configured slideshow deck from disk.
+    pub fn delete_slideshow_deck(
+        &mut self,
+        deck: Option<&str>,
+    ) -> Result<String, BindingError> {
+        let raw = deck
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| self.slideshow_deck.trim());
+        if raw.is_empty() {
+            return Err(BindingError::Engine {
+                message: "no slideshow deck is named to delete".to_owned(),
+            });
+        }
+        let name = crate::slideshow_deck::check_name(raw)
+            .map_err(|message| BindingError::Engine { message })?;
+        crate::slideshow_deck::delete_deck(&name)
+            .map_err(|message| BindingError::Engine { message })?;
+        if self.slideshow_deck.trim() == name {
+            self.slideshow_deck.clear();
+        }
+        Ok(name)
     }
 
     /// The configured web page document path, URL, or JSON description.

@@ -8175,7 +8175,23 @@ impl State {
         } else {
             name.trim().to_owned()
         };
-        let clean_id = if source_id.trim().is_empty() {
+        let clean_id = if kind == crate::screen_capture::studio::sources::SourceKind::ImageSlideshow
+        {
+            let trimmed = source_id.trim();
+            if trimmed.is_empty() {
+                return Err(
+                    "Slideshow source needs a deck name, image file path, or directory".into(),
+                );
+            }
+            if let Some(deck_name) =
+                crate::screen_capture::studio::slideshow::resolve_deck_spec(trimmed)
+            {
+                crate::screen_capture::studio::slideshow::load_deck(&deck_name)?;
+                deck_name
+            } else {
+                trimmed.to_owned()
+            }
+        } else if source_id.trim().is_empty() {
             kind.name().to_owned()
         } else {
             source_id.trim().to_owned()
@@ -8196,6 +8212,12 @@ impl State {
         scene.layers.push(layer);
         let total = scene.layers.len();
         scenes.save()?;
+        let published = scenes.clone();
+        st.control
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .publish_scenes(&published, None);
+        crate::output_projector::notify_live_refresh();
         Ok(json!({
             "added": clean_name,
             "kind": kind.name(),
@@ -12906,7 +12928,8 @@ fn operation_tool_slideshow(entry: &mut V) {
         "fit": {"type": "string", "enum": ["contain", "cover", "stretch"]},
         "background": {"type": "string"},
         "step": {"type": "string", "enum": ["next", "previous", "goto", "pause", "resume"]},
-        "index": {"type": "integer", "minimum": 0}
+        "index": {"type": "integer", "minimum": 0},
+        "connection": {"type": "string", "minLength": 1}
     });
 }
 
