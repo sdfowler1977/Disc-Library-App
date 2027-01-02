@@ -1705,6 +1705,187 @@ mod linux_impl {
         (!p.is_null()).then_some(p)
     }
 
+    /// Evaluate explicit environment overrides that disable Vulkan probing.
+    pub(crate) fn vulkan_disabled_reason(
+        vk_icd_filenames: Option<&str>,
+        vk_driver_files: Option<&str>,
+        cuda_visible_devices: Option<&str>,
+        libva_drivers_path: Option<&str>,
+    ) -> Option<String> {
+        for (key, value) in [
+            ("VK_ICD_FILENAMES", vk_icd_filenames),
+            ("VK_DRIVER_FILES", vk_driver_files),
+        ] {
+            if let Some(raw) = value {
+                let trimmed = raw.trim();
+                if trimmed.is_empty()
+                    || !trimmed
+                        .split(':')
+                        .filter(|part| !part.is_empty())
+                        .any(|entry| std::path::Path::new(entry).exists())
+                {
+                    return Some(format!("Vulkan Video disabled by {key}"));
+                }
+            }
+        }
+        let cuda_disabled = cuda_visible_devices
+            .is_some_and(|v| v.trim().is_empty() || v.trim() == "-1");
+        let vaapi_disabled = libva_drivers_path.is_some_and(|raw| {
+            let trimmed = raw.trim();
+            !trimmed.is_empty()
+                && !trimmed
+                    .split(':')
+                    .filter(|part| !part.is_empty())
+                    .any(|dir| std::path::Path::new(dir).is_dir())
+        });
+        if cuda_disabled && vaapi_disabled {
+            return Some("Vulkan Video disabled in CPU-only environment".into());
+        }
+        None
+    }
+
+    /// Whether the current process environment disables Vulkan hardware probing.
+    pub(crate) fn vulkan_disabled_by_env() -> Option<String> {
+        let vk_icd = std::env::var("VK_ICD_FILENAMES").ok();
+        let vk_driver = std::env::var("VK_DRIVER_FILES").ok();
+        let cuda_visible = std::env::var("CUDA_VISIBLE_DEVICES").ok();
+        let libva_drivers = std::env::var("LIBVA_DRIVERS_PATH").ok();
+        vulkan_disabled_reason(
+            vk_icd.as_deref(),
+            vk_driver.as_deref(),
+            cuda_visible.as_deref(),
+            libva_drivers.as_deref(),
+        )
+    }
+
+    /// Process-wide shared Vulkan 1.3 `VkInstance`.
+    ///
+    /// Per the Vulkan 1.3 specification (Section 3.6 "Threading Behavior"), an
+    /// initialized `VkInstance` is externally immutable and may be shared
+    /// across threads for `vkGetInstanceProcAddr`, physical-device queries,
+    /// and `vkCreateDevice`. Retaining one lazily created instance on a
+    /// persistent loader thread avoids NVIDIA's `libGLX_nvidia.so.0` ICD
+    /// teardown race where `vkDestroyInstance` frees driver state still
+    /// referenced by exiting threads' pthread TSD destructors
+    /// (`__nptl_deallocate_tsd`), which otherwise triggers SIGSEGV.
+    #[derive(Clone, Copy)]
+    pub(crate) struct SharedVulkanInstance {
+        pub(crate) instance: P,
+        pub(crate) get_inst: FnGetInstProc,
+    }
+
+    // SAFETY: `VkInstance` and `vkGetInstanceProcAddr` are valid for the
+    // lifetime of the process once created and never destroyed mid-process.
+    unsafe impl Send for SharedVulkanInstance {}
+    unsafe impl Sync for SharedVulkanInstance {}
+
+    type VulkanTask = Box<dyn FnOnce() + Send + 'static>;
+
+    fn vulkan_worker_sender() -> &'static std::sync::mpsc::Sender<VulkanTask> {
+        static SENDER: std::sync::OnceLock<std::sync::mpsc::Sender<VulkanTask>> =
+            std::sync::OnceLock::new();
+        SENDER.get_or_init(|| {
+            let (tx, rx) = std::sync::mpsc::channel::<VulkanTask>();
+            let _ = std::thread::Builder::new()
+                .name("disc-vulkan-loader".into())
+                .spawn(move || {
+                    while let Ok(task) = rx.recv() {
+                        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(task));
+                    }
+                });
+            tx
+        })
+    }
+
+    /// Run a Vulkan loader / physical-device probe on the persistent Vulkan
+    /// thread so ephemeral caller threads never register `libGLX_nvidia.so.0`
+    /// pthread TSD destructors and concurrent loader calls stay serialized.
+    pub(crate) fn run_on_vulkan_thread<T: Send + 'static>(
+        f: impl FnOnce() -> T + Send + 'static,
+    ) -> Option<T> {
+        let (reply_tx, reply_rx) = std::sync::mpsc::channel::<T>();
+        let job: VulkanTask = Box::new(move || {
+            let out = f();
+            let _ = reply_tx.send(out);
+        });
+        vulkan_worker_sender().send(job).ok()?;
+        reply_rx.recv().ok()
+    }
+
+    static SHARED_VK_INSTANCE: std::sync::Mutex<Option<SharedVulkanInstance>> =
+        std::sync::Mutex::new(None);
+    static VULKAN_PROBE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    /// Serialize Vulkan physical-device enumeration and `vkCreateDevice`
+    /// against concurrent Vulkan ICD initialization.
+    pub(crate) fn vulkan_probe_lock() -> std::sync::MutexGuard<'static, ()> {
+        VULKAN_PROBE_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Initialize or retrieve the shared `VkInstance` while already running on
+    /// the persistent `disc-vulkan-loader` thread.
+    pub(crate) fn shared_vk_instance_on_thread() -> Result<SharedVulkanInstance, String> {
+        if let Some(shared) = *SHARED_VK_INSTANCE
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+        {
+            return Ok(shared);
+        }
+        let lib = vk_open().ok_or("libvulkan.so.1 not present")?;
+        let get_inst_sym =
+            vk_sym(lib, "vkGetInstanceProcAddr").ok_or("Missing vkGetInstanceProcAddr")?;
+        let create_inst_sym =
+            vk_sym(lib, "vkCreateInstance").ok_or("Missing vkCreateInstance")?;
+        let get_inst: FnGetInstProc = unsafe { std::mem::transmute(get_inst_sym) };
+        let create_inst: FnCreateInstance = unsafe { std::mem::transmute(create_inst_sym) };
+
+        let app_name = CString::new("DiscLibrary").unwrap();
+        let app_info = VkApplicationInfo {
+            s_type: VK_STRUCTURE_TYPE_APPLICATION_INFO,
+            p_next: null(),
+            p_application_name: app_name.as_ptr(),
+            application_version: 1,
+            p_engine_name: app_name.as_ptr(),
+            engine_version: 1,
+            api_version: VK_API_VERSION_1_3,
+        };
+        let inst_ci = VkInstanceCreateInfo {
+            s_type: VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO,
+            p_next: null(),
+            flags: 0,
+            p_application_info: &app_info,
+            enabled_layer_count: 0,
+            pp_enabled_layer_names: null(),
+            enabled_extension_count: 0,
+            pp_enabled_extension_names: null(),
+        };
+        let mut instance = null_mut();
+        let inst_res = unsafe { create_inst(&inst_ci, null_mut(), &mut instance) };
+        if inst_res != VK_SUCCESS || instance.is_null() {
+            return Err(format!("vkCreateInstance(1.3) failed (VkResult={inst_res})"));
+        }
+        let shared = SharedVulkanInstance { instance, get_inst };
+        *SHARED_VK_INSTANCE
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(shared);
+        Ok(shared)
+    }
+
+    /// Retrieve the shared `VkInstance`, creating it lazily on the persistent
+    /// Vulkan loader thread if it has not been initialized yet.
+    pub(crate) fn shared_vk_instance() -> Result<SharedVulkanInstance, String> {
+        if let Some(shared) = *SHARED_VK_INSTANCE
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+        {
+            return Ok(shared);
+        }
+        run_on_vulkan_thread(shared_vk_instance_on_thread)
+            .unwrap_or_else(|| Err("Vulkan loader worker unavailable".into()))
+    }
+
     #[repr(C)]
     struct VkApplicationInfo {
         s_type: u32,
@@ -1972,7 +2153,6 @@ mod linux_impl {
     type FnGetInstProc = unsafe extern "C" fn(P, *const c_char) -> P;
     type FnGetDevProc = unsafe extern "C" fn(P, *const c_char) -> P;
     type FnCreateInstance = unsafe extern "C" fn(*const VkInstanceCreateInfo, P, *mut P) -> i32;
-    type FnDestroyInstance = unsafe extern "C" fn(P, P);
     type FnEnumPhysDevs = unsafe extern "C" fn(P, *mut u32, *mut P) -> i32;
     type FnEnumDevExts =
         unsafe extern "C" fn(P, *const c_char, *mut u32, *mut VkExtensionProperties) -> i32;
@@ -2072,7 +2252,6 @@ mod linux_impl {
         *mut std::ffi::c_void,
     ) -> i32;
     struct VkFns {
-        destroy_instance: FnDestroyInstance,
         destroy_device: FnDestroyDevice,
         destroy_cmd_pool: FnDestroyCmdPool,
         reset_cmd_buf: FnResetCmdBuf,
@@ -2122,7 +2301,6 @@ mod linux_impl {
     /// and Intel Mesa ANV GPUs.
     pub struct VulkanVideoLiveEncoder {
         fns: VkFns,
-        instance: P,
         device: P,
         queue: P,
         cmd_pool: u64,
@@ -2182,66 +2360,13 @@ mod linux_impl {
             if width < 16 || height < 16 || width % 2 != 0 || height % 2 != 0 {
                 return Err(format!("Invalid Vulkan Video dimensions: {width}x{height}"));
             }
-            for key in ["VK_ICD_FILENAMES", "VK_DRIVER_FILES"] {
-                if let Ok(raw) = std::env::var(key) {
-                    let trimmed = raw.trim();
-                    if trimmed.is_empty()
-                        || !trimmed
-                            .split(':')
-                            .filter(|part| !part.is_empty())
-                            .any(|entry| std::path::Path::new(entry).exists())
-                    {
-                        return Err(format!("Vulkan Video disabled by {key}"));
-                    }
-                }
+            if let Some(reason) = vulkan_disabled_by_env() {
+                return Err(reason);
             }
-            let cuda_disabled = std::env::var("CUDA_VISIBLE_DEVICES")
-                .is_ok_and(|v| v.trim().is_empty() || v.trim() == "-1");
-            let vaapi_disabled = std::env::var("LIBVA_DRIVERS_PATH").is_ok_and(|raw| {
-                let trimmed = raw.trim();
-                !trimmed.is_empty()
-                    && !trimmed
-                        .split(':')
-                        .filter(|part| !part.is_empty())
-                        .any(|dir| std::path::Path::new(dir).is_dir())
-            });
-            if cuda_disabled && vaapi_disabled {
-                return Err("Vulkan Video disabled in CPU-only environment".into());
-            }
-            let lib = vk_open().ok_or("libvulkan.so.1 not present")?;
-            let get_inst_sym =
-                vk_sym(lib, "vkGetInstanceProcAddr").ok_or("Missing vkGetInstanceProcAddr")?;
-            let create_inst_sym =
-                vk_sym(lib, "vkCreateInstance").ok_or("Missing vkCreateInstance")?;
-            let get_inst: FnGetInstProc = unsafe { std::mem::transmute(get_inst_sym) };
-            let create_inst: FnCreateInstance = unsafe { std::mem::transmute(create_inst_sym) };
-
-            let app_name = CString::new("DiscLibrary").unwrap();
-            let app_info = VkApplicationInfo {
-                s_type: VK_STRUCTURE_TYPE_APPLICATION_INFO,
-                p_next: null(),
-                p_application_name: app_name.as_ptr(),
-                application_version: 1,
-                p_engine_name: app_name.as_ptr(),
-                engine_version: 1,
-                api_version: VK_API_VERSION_1_3,
-            };
-            let inst_ci = VkInstanceCreateInfo {
-                s_type: VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO,
-                p_next: null(),
-                flags: 0,
-                p_application_info: &app_info,
-                enabled_layer_count: 0,
-                pp_enabled_layer_names: null(),
-                enabled_extension_count: 0,
-                pp_enabled_extension_names: null(),
-            };
-            let mut instance = null_mut();
-            if unsafe { create_inst(&inst_ci, null_mut(), &mut instance) } != VK_SUCCESS
-                || instance.is_null()
-            {
-                return Err("vkCreateInstance(1.3) failed".into());
-            }
+            let shared = shared_vk_instance()?;
+            let _probe_guard = vulkan_probe_lock();
+            let instance = shared.instance;
+            let get_inst = shared.get_inst;
 
             macro_rules! inst_fn {
                 ($name:literal, $ty:ty) => {{
@@ -2253,7 +2378,6 @@ mod linux_impl {
                     unsafe { std::mem::transmute::<P, $ty>(p) }
                 }};
             }
-            let destroy_instance: FnDestroyInstance = inst_fn!("vkDestroyInstance", FnDestroyInstance);
             let enum_phys: FnEnumPhysDevs = inst_fn!("vkEnumeratePhysicalDevices", FnEnumPhysDevs);
             let enum_dev_exts: FnEnumDevExts =
                 inst_fn!("vkEnumerateDeviceExtensionProperties", FnEnumDevExts);
@@ -2266,7 +2390,6 @@ mod linux_impl {
             let get_video_caps_p =
                 unsafe { get_inst(instance, c"vkGetPhysicalDeviceVideoCapabilitiesKHR".as_ptr()) };
             if get_video_caps_p.is_null() {
-                unsafe { destroy_instance(instance, null_mut()) };
                 return Err("Vulkan driver does not expose VK_KHR_video_queue".into());
             }
             let get_video_caps: FnGetVideoCaps = unsafe { std::mem::transmute(get_video_caps_p) };
@@ -2330,12 +2453,10 @@ mod linux_impl {
             let mut dev_count = 0u32;
             let _ = unsafe { enum_phys(instance, &mut dev_count, null_mut()) };
             if dev_count == 0 {
-                unsafe { destroy_instance(instance, null_mut()) };
                 return Err("No Vulkan physical devices available".into());
             }
             let mut phys_devs = vec![null_mut(); dev_count as usize];
             if unsafe { enum_phys(instance, &mut dev_count, phys_devs.as_mut_ptr()) } != VK_SUCCESS {
-                unsafe { destroy_instance(instance, null_mut()) };
                 return Err("vkEnumeratePhysicalDevices failed".into());
             }
 
@@ -2426,7 +2547,6 @@ mod linux_impl {
             }
 
             let Some((phys_dev, q_family, caps)) = chosen else {
-                unsafe { destroy_instance(instance, null_mut()) };
                 return Err(format!(
                     "No Vulkan physical device supports {required_codec_ext} ({pixel_format:?})"
                 ));
@@ -2464,9 +2584,9 @@ mod linux_impl {
             if unsafe { create_device(phys_dev, &dev_ci, null_mut(), &mut device) } != VK_SUCCESS
                 || device.is_null()
             {
-                unsafe { destroy_instance(instance, null_mut()) };
                 return Err("vkCreateDevice for Vulkan Video failed".into());
             }
+            drop(_probe_guard);
 
             macro_rules! dev_fn {
                 ($name:literal, $ty:ty) => {{
@@ -2477,7 +2597,6 @@ mod linux_impl {
                             let d: FnDestroyDevice =
                                 std::mem::transmute(get_dev_proc(device, c"vkDestroyDevice".as_ptr()));
                             d(device, null_mut());
-                            destroy_instance(instance, null_mut());
                         }
                         return Err(format!("Missing Vulkan device symbol {}", $name));
                     }
@@ -2513,7 +2632,6 @@ mod linux_impl {
                 dev_fn!("vkCreateVideoSessionParametersKHR", FnCreateVideoParams);
 
             let fns = VkFns {
-                destroy_instance,
                 destroy_device: dev_fn!("vkDestroyDevice", FnDestroyDevice),
                 destroy_cmd_pool: dev_fn!("vkDestroyCommandPool", FnDestroyCmdPool),
                 reset_cmd_buf: dev_fn!("vkResetCommandBuffer", FnResetCmdBuf),
@@ -2551,7 +2669,6 @@ mod linux_impl {
 
             let mut enc = Self {
                 fns,
-                instance,
                 device,
                 queue,
                 cmd_pool: 0,
@@ -3556,9 +3673,6 @@ mod linux_impl {
                 if !self.device.is_null() {
                     (self.fns.destroy_device)(self.device, null_mut());
                 }
-                if !self.instance.is_null() {
-                    (self.fns.destroy_instance)(self.instance, null_mut());
-                }
             }
         }
     }
@@ -3602,59 +3716,26 @@ mod linux_impl {
     /// physical device exposes the extension that carries it and a queue
     /// family advertises the matching codec operation.
     pub fn vulkan_video_support() -> VulkanVideoSupport {
+        if vulkan_disabled_by_env().is_some() {
+            return VulkanVideoSupport::default();
+        }
+        run_on_vulkan_thread(vulkan_video_support_on_thread).unwrap_or_default()
+    }
+
+    fn vulkan_video_support_on_thread() -> VulkanVideoSupport {
         let mut support = VulkanVideoSupport::default();
-        let Some(lib) = vk_open() else {
+        let Ok(shared) = shared_vk_instance_on_thread() else {
             return support;
         };
-        let Some(get_inst_sym) = vk_sym(lib, "vkGetInstanceProcAddr") else {
-            return support;
-        };
-        let Some(create_inst_sym) = vk_sym(lib, "vkCreateInstance") else {
-            return support;
-        };
-        let get_inst: FnGetInstProc = unsafe { std::mem::transmute(get_inst_sym) };
-        let create_inst: FnCreateInstance = unsafe { std::mem::transmute(create_inst_sym) };
-
-        let app_name = CString::new("DiscLibrary").unwrap();
-        let app_info = VkApplicationInfo {
-            s_type: VK_STRUCTURE_TYPE_APPLICATION_INFO,
-            p_next: null(),
-            p_application_name: app_name.as_ptr(),
-            application_version: 1,
-            p_engine_name: app_name.as_ptr(),
-            engine_version: 1,
-            api_version: VK_API_VERSION_1_3,
-        };
-        let inst_ci = VkInstanceCreateInfo {
-            s_type: VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO,
-            p_next: null(),
-            flags: 0,
-            p_application_info: &app_info,
-            enabled_layer_count: 0,
-            pp_enabled_layer_names: null(),
-            enabled_extension_count: 0,
-            pp_enabled_extension_names: null(),
-        };
-        let mut instance = null_mut();
-        if unsafe { create_inst(&inst_ci, null_mut(), &mut instance) } != VK_SUCCESS
-            || instance.is_null()
-        {
-            return support;
-        }
-
-        let destroy_name = CString::new("vkDestroyInstance").unwrap();
-        let destroy_p = unsafe { get_inst(instance, destroy_name.as_ptr()) };
-        if destroy_p.is_null() {
-            return support;
-        }
-        let destroy_instance: FnDestroyInstance = unsafe { std::mem::transmute(destroy_p) };
+        let _probe_guard = vulkan_probe_lock();
+        let instance = shared.instance;
+        let get_inst = shared.get_inst;
 
         macro_rules! inst_fn {
             ($name:literal, $ty:ty) => {{
                 let cname = CString::new($name).unwrap();
                 let p = unsafe { get_inst(instance, cname.as_ptr()) };
                 if p.is_null() {
-                    unsafe { destroy_instance(instance, null_mut()) };
                     return support;
                 }
                 unsafe { std::mem::transmute::<P, $ty>(p) }
@@ -3669,12 +3750,10 @@ mod linux_impl {
         let mut dev_count = 0u32;
         let _ = unsafe { enum_phys(instance, &mut dev_count, null_mut()) };
         if dev_count == 0 {
-            unsafe { destroy_instance(instance, null_mut()) };
             return support;
         }
         let mut phys_devs = vec![null_mut(); dev_count as usize];
         if unsafe { enum_phys(instance, &mut dev_count, phys_devs.as_mut_ptr()) } != VK_SUCCESS {
-            unsafe { destroy_instance(instance, null_mut()) };
             return support;
         }
 
@@ -3783,7 +3862,6 @@ mod linux_impl {
             }
         }
 
-        unsafe { destroy_instance(instance, null_mut()) };
         support
     }
 }
@@ -3792,6 +3870,10 @@ mod linux_impl {
 pub use linux_impl::decode::VulkanVideoDecoder;
 #[cfg(target_os = "linux")]
 pub use linux_impl::{VulkanVideoLiveEncoder, VulkanVideoSupport, vulkan_video_support};
+#[cfg(target_os = "linux")]
+pub(crate) use linux_impl::{
+    run_on_vulkan_thread, shared_vk_instance_on_thread, vulkan_disabled_by_env, vulkan_probe_lock,
+};
 
 #[cfg(test)]
 mod tests {
@@ -4140,6 +4222,72 @@ mod tests {
                 crate::encode_settings::applied_bitrate_kbps_from_bps(layer.average_bitrate),
                 requested_kbps
             );
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn vulkan_disabled_reason_honors_icd_and_cpu_only_masks() {
+        assert!(linux_impl::vulkan_disabled_reason(Some(""), None, None, None).is_some());
+        assert!(
+            linux_impl::vulkan_disabled_reason(Some("/nonexistent/icd.json"), None, None, None)
+                .is_some()
+        );
+        assert!(linux_impl::vulkan_disabled_reason(None, Some(""), None, None).is_some());
+        assert!(
+            linux_impl::vulkan_disabled_reason(None, None, Some(""), Some("/nonexistent"))
+                .is_some()
+        );
+        assert!(
+            linux_impl::vulkan_disabled_reason(None, None, Some("-1"), Some("/nonexistent"))
+                .is_some()
+        );
+        assert!(
+            linux_impl::vulkan_disabled_reason(None, None, Some(""), None).is_none(),
+            "CUDA_VISIBLE_DEVICES alone must not disable non-NVIDIA Vulkan drivers"
+        );
+        assert!(linux_impl::vulkan_disabled_reason(None, None, None, None).is_none());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn vulkan_loader_thread_serializes_concurrent_ephemeral_callers() {
+        // Fall back to 2 threads (the minimum required for concurrency) if the OS
+        // cannot report CPU parallelism.
+        let concurrency = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(2);
+        let handles: Vec<_> = (0..concurrency)
+            .map(|_| {
+                std::thread::spawn(|| {
+                    let caller_tid = std::thread::current().id();
+                    let worker_tid = linux_impl::run_on_vulkan_thread(|| std::thread::current().id())
+                        .expect("persistent Vulkan loader thread must answer");
+                    assert_ne!(
+                        caller_tid, worker_tid,
+                        "Vulkan loader work must run on the dedicated persistent thread"
+                    );
+                    let support = vulkan_video_support();
+                    (worker_tid, support)
+                })
+            })
+            .collect();
+        let mut observed_worker = None;
+        let mut observed_support = None;
+        for handle in handles {
+            let (worker_tid, support) = handle
+                .join()
+                .expect("ephemeral caller thread must exit cleanly without SIGSEGV");
+            if let Some(prev) = observed_worker {
+                assert_eq!(prev, worker_tid, "all callers must share one persistent Vulkan loader thread");
+            } else {
+                observed_worker = Some(worker_tid);
+            }
+            if let Some(prev) = &observed_support {
+                assert_eq!(prev, &support, "concurrent support probes must agree");
+            } else {
+                observed_support = Some(support);
+            }
         }
     }
 }
