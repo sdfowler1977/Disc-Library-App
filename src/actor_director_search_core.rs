@@ -1695,21 +1695,25 @@ fn decode_xml_entity_body(body: &str) -> R<char> {
     if let Some(number) = body.strip_prefix('#') {
         let code = if let Some(hex) = number.strip_prefix('x') {
             if hex.is_empty() || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
-                return Err(format!("Malformed numeric character reference &#x{hex}"));
+                return Err(format!("Malformed numeric character reference &#x{hex};"));
             }
             u32::from_str_radix(hex, 16)
-                .map_err(|_| format!("Malformed numeric character reference &#x{hex}"))?
+                .map_err(|_| format!("Malformed numeric character reference &#x{hex};"))?
+        } else if number.starts_with('X') {
+            return Err(format!(
+                "Malformed numeric character reference &#{number}; (XML 1.0 requires lowercase 'x' for hexadecimal character references; for example &#x41; is valid and &#X41; is invalid)"
+            ));
         } else {
             if number.is_empty() || !number.bytes().all(|b| b.is_ascii_digit()) {
-                return Err(format!("Malformed numeric character reference &#{number}"));
+                return Err(format!("Malformed numeric character reference &#{number};"));
             }
             number
                 .parse::<u32>()
-                .map_err(|_| format!("Malformed numeric character reference &#{number}"))?
+                .map_err(|_| format!("Malformed numeric character reference &#{number};"))?
         };
         char::from_u32(code)
             .filter(|c| xml_character(*c))
-            .ok_or_else(|| format!("Numeric character reference &#{number} is not a character"))
+            .ok_or_else(|| format!("Numeric character reference &#{number}; is not a character"))
     } else {
         match body {
             "amp" => Ok('&'),
