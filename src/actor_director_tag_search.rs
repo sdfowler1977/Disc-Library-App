@@ -1113,7 +1113,7 @@ fn resolve_online_sources(input: &Value) -> R<Vec<ResolvedOnlineSource>> {
             "{NAME}: unknown metadata_source {selector:?}; configure it in library.credits.sources_json or supply source_url"
         ))
     };
-    let mut push_unique =
+    let push_unique =
         |source: MetadataSource,
          resolved: &mut Vec<MetadataSource>,
          seen: &mut std::collections::HashSet<String>| {
@@ -2726,6 +2726,10 @@ mod tests {
                             let (lock, cvar) = &*rv_conn;
                             let mut g = lock.lock().unwrap();
                             g.0 += 1;
+                            if g.0 > g.1 {
+                                g.1 = g.0;
+                            }
+                            cvar.notify_all();
                             let deadline = std::time::Instant::now() + Duration::from_secs(8);
                             while g.1 < 3 {
                                 let now = std::time::Instant::now();
@@ -2925,11 +2929,14 @@ mod tests {
 
         // search: one source succeeds with zero matches, one fails -> partial,
         // never "queried" (which would hide the failure) and never "error".
+        // The request must ask for online explicitly: `library.credits.online_enabled`
+        // defaults to false, so without `online: true` the run stays "disabled".
         let mixed = operation(
             &json!({
                 "action": "search",
                 "root": root.display().to_string(),
                 "actor": "Nobody Here",
+                "online": true,
                 "metadata_sources": [good.clone(), bad_one.clone()],
                 "source_workers": 2,
             }),
@@ -2946,6 +2953,7 @@ mod tests {
                 "action": "search",
                 "root": root.display().to_string(),
                 "actor": "Nobody Here",
+                "online": true,
                 "metadata_sources": [bad_one.clone(), bad_two.clone()],
                 "source_workers": 2,
             }),
