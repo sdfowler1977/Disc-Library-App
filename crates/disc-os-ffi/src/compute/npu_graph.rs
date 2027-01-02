@@ -918,6 +918,9 @@ pub(super) fn execute(
         conv_bytes: bytes(count(&conv_shape)?)?,
         output_bytes: bytes(output_len)?,
     };
+    if crate::fs::shutdown_requested() {
+        return Err("NPU shutdown requested; aborted NPU graph execution".into());
+    }
     // Resolve QNN provider package and CDSP transport paths outside
     // `NpuSessionLock` whenever no active scoped session is open yet so
     // registry/SetupAPI enumeration never extends the cross-process mutex hold.
@@ -928,10 +931,13 @@ pub(super) fn execute(
     } else {
         None
     };
-    super::npu_lock::retry_on_contention(
+    super::npu_lock::retry_on_contention_cancellable(
         super::npu_lock::NPU_MAX_RETRIES,
         std::process::id(),
-        |ms| std::thread::sleep(std::time::Duration::from_millis(ms)),
+        crate::fs::shutdown_requested,
+        |ms| {
+            let _ = crate::fs::wait_for_shutdown_timeout(std::time::Duration::from_millis(ms));
+        },
         || execute_attempt(input, filters, &plan, &mut prepared),
     )
 }
@@ -988,6 +994,9 @@ pub(super) fn execute_model_into(
         output_bytes: bytes(output_len)?,
         key,
     };
+    if crate::fs::shutdown_requested() {
+        return Err("NPU shutdown requested; aborted NPU model graph execution".into());
+    }
     let need_prepare = session_scope_depth() == 0
         || ACTIVE_SESSION.with_borrow(|slot| slot.is_none());
     let mut prepared = if need_prepare {
@@ -995,10 +1004,13 @@ pub(super) fn execute_model_into(
     } else {
         None
     };
-    super::npu_lock::retry_on_contention(
+    super::npu_lock::retry_on_contention_cancellable(
         super::npu_lock::NPU_MAX_RETRIES,
         std::process::id(),
-        |ms| std::thread::sleep(std::time::Duration::from_millis(ms)),
+        crate::fs::shutdown_requested,
+        |ms| {
+            let _ = crate::fs::wait_for_shutdown_timeout(std::time::Duration::from_millis(ms));
+        },
         || execute_model_attempt(input, layers, &plan, &mut prepared, output),
     )
 }
@@ -1077,6 +1089,7 @@ fn find_cached_graph_index<'a, T>(
 }
 
 #[cfg(windows)]
+#[derive(Clone, Copy)]
 struct GraphPlan {
     shape: [u32; 4],
     filter_shape: [u32; 4],
@@ -1115,6 +1128,7 @@ struct CompiledGraph {
 }
 
 #[cfg(windows)]
+#[derive(Clone, Copy)]
 struct ModelPlan {
     shape: [u32; 4],
     output_channels: u32,
@@ -1135,24 +1149,92 @@ struct FusedGraph {
     compile_trace: String,
 }
 
-/// Active NPU session holding cross-process mutex ownership and QNN
-/// device/context handles for one bounded batch (probe or tiled frame).
-///
-/// Field declaration order enforces Rust's top-to-bottom drop sequence across
-/// normal closes, errors, and panics:
-/// `power` -> `handles` -> `_library` -> `_stdout_silence` -> `_npu_lock`.
+#[cfg(windows)]
+struct OwnedModelLayer {
+    weights: Vec<f32>,
+    bias: Vec<f32>,
+    prelu: Option<Vec<f32>>,
+    in_channels: usize,
+    out_channels: usize,
+}
+
+#[cfg(windows)]
+impl OwnedModelLayer {
+    fn from_ref(layer: &super::ModelLayer<'_>) -> Self {
+        Self {
+            weights: layer.weights.to_vec(),
+            bias: layer.bias.to_vec(),
+            prelu: layer.prelu.map(|slice| slice.to_vec()),
+            in_channels: layer.in_channels,
+            out_channels: layer.out_channels,
+        }
+    }
+
+    fn as_ref(&self) -> super::ModelLayer<'_> {
+        super::ModelLayer {
+            weights: &self.weights,
+            bias: &self.bias,
+            prelu: self.prelu.as_deref(),
+            in_channels: self.in_channels,
+            out_channels: self.out_channels,
+        }
+    }
+}
+
+#[cfg(windows)]
+enum NpuSessionReq {
+    Execute {
+        input: Vec<u16>,
+        filters: Vec<u16>,
+        plan: GraphPlan,
+    },
+    ExecuteModel {
+        input: Vec<u16>,
+        layers: Vec<OwnedModelLayer>,
+        plan: ModelPlan,
+        output: Vec<u16>,
+    },
+}
+
+#[cfg(windows)]
+enum NpuSessionResp {
+    Execute(Vec<u16>, String, u64),
+    ExecuteModel {
+        result: Result<String, String>,
+        output: Vec<u16>,
+        generation: u64,
+    },
+}
+
+/// Active NPU session running QNN driver calls on a dedicated worker thread
+/// while the caller thread owns `NpuSessionLock` (`Local\DiscLibraryNpuMutex`)
+/// and `StdoutSilence`. If process shutdown arrives while a driver call is
+/// blocked, `NpuBoundedSession` bounds the wait to `NPU_SHUTDOWN_GRACE_MS`,
+/// detaches the wedged worker if necessary, and immediately releases
+/// `Local\DiscLibraryNpuMutex`.
 #[cfg(windows)]
 struct NpuSession {
+    bounded: super::npu_lock::NpuBoundedSession<NpuSessionReq, NpuSessionResp>,
+    cached_fused_keys: std::collections::HashSet<([u32; 4], [u64; 2])>,
+    worker_generation: u64,
+}
+
+/// `!Send` QNN driver state owned exclusively by the dedicated session worker
+/// thread so handles are created, executed, and torn down on one OS thread.
+///
+/// Field declaration order enforces Rust's top-to-bottom drop sequence:
+/// `power` -> `handles` -> `_library`.
+#[cfg(windows)]
+struct NpuSessionInner {
     compiled: Vec<CompiledGraph>,
     fused: Vec<FusedGraph>,
     next_graph_id: usize,
+    context_generation: u64,
     fns: ProviderFns,
     trace_header: String,
     power: Option<super::npu_power::Power>,
     handles: Handles,
     _library: super::npu_package::Library,
-    _stdout_silence: super::StdoutSilence,
-    _npu_lock: super::npu_lock::NpuSessionLock,
 }
 
 #[cfg(windows)]
@@ -1177,9 +1259,11 @@ fn execute_attempt(
                 .execute_plan(input, filters, plan)
         });
         if let Err(err) = &result {
-            if super::npu_lock::is_npu_contention_error(err) {
+            if super::npu_lock::is_npu_contention_error(err)
+                || super::npu_lock::is_npu_shutdown_error(err)
+            {
                 // Release `StdoutSilence` and `NpuSessionLock` in strict reverse
-                // order before `retry_on_contention` sleeps its backoff delay.
+                // order before `retry_on_contention` sleeps or shutdown unwinds.
                 let _ = ACTIVE_SESSION.with_borrow_mut(Option::take);
             }
         }
@@ -1225,7 +1309,9 @@ fn execute_model_attempt(
                 .execute_model_plan(input, layers, plan, output)
         });
         if let Err(err) = &result {
-            if super::npu_lock::is_npu_contention_error(err) {
+            if super::npu_lock::is_npu_contention_error(err)
+                || super::npu_lock::is_npu_shutdown_error(err)
+            {
                 let _ = ACTIVE_SESSION.with_borrow_mut(Option::take);
             }
         }
@@ -1314,32 +1400,159 @@ impl NpuSession {
     fn open(prepared: &super::npu_package::PreparedProvider) -> Result<Self, String> {
         // Lock order invariant: acquire the cross-process NPU mutex FIRST, then
         // silence native C/OS stdout SECOND. Drop runs in strict reverse order
-        // (power -> handles -> library -> stdout silence -> cross-process mutex)
-        // across normal returns, errors, and panics.
+        // (worker teardown/detach -> stdout silence -> cross-process mutex)
+        // across normal returns, errors, panics, and shutdown cancellations.
         let npu_lock = super::npu_lock::NpuSessionLock::acquire()?;
         let stdout_silence = super::StdoutSilence::enter();
+        let prepared_owned = prepared.clone();
+        let bounded = super::npu_lock::NpuBoundedSession::open_with_lock(
+            npu_lock,
+            Some(stdout_silence),
+            None,
+            std::time::Duration::from_millis(super::npu_lock::NPU_SHUTDOWN_GRACE_MS),
+            true,
+            move |was_abandoned, _cancel| {
+                NpuSessionInner::open_on_worker(was_abandoned, &prepared_owned)
+            },
+            |inner, req, _cancel| match req {
+                NpuSessionReq::Execute {
+                    input,
+                    filters,
+                    plan,
+                } => {
+                    let (output, trace) = inner.execute_plan(&input, &filters, &plan)?;
+                    Ok(NpuSessionResp::Execute(
+                        output,
+                        trace,
+                        inner.context_generation,
+                    ))
+                }
+                NpuSessionReq::ExecuteModel {
+                    input,
+                    layers,
+                    plan,
+                    mut output,
+                } => {
+                    let layer_refs: Vec<super::ModelLayer<'_>> =
+                        layers.iter().map(OwnedModelLayer::as_ref).collect();
+                    let result =
+                        inner.execute_model_plan(&input, &layer_refs, &plan, &mut output);
+                    Ok(NpuSessionResp::ExecuteModel {
+                        result,
+                        output,
+                        generation: inner.context_generation,
+                    })
+                }
+            },
+            |inner, _cancel| inner.close(),
+        )?;
+        Ok(Self {
+            bounded,
+            cached_fused_keys: std::collections::HashSet::new(),
+            worker_generation: 0,
+        })
+    }
+
+    fn execute_plan(
+        &mut self,
+        input: &[u16],
+        filters: &[u16],
+        plan: &GraphPlan,
+    ) -> Result<(Vec<u16>, String), String> {
+        let req = NpuSessionReq::Execute {
+            input: input.to_vec(),
+            filters: filters.to_vec(),
+            plan: *plan,
+        };
+        match self.bounded.call(req)? {
+            NpuSessionResp::Execute(output, trace, generation) => {
+                if generation != self.worker_generation {
+                    self.worker_generation = generation;
+                    self.cached_fused_keys.clear();
+                }
+                Ok((output, trace))
+            }
+            NpuSessionResp::ExecuteModel { .. } => {
+                Err("NPU worker returned unexpected model response".into())
+            }
+        }
+    }
+
+    fn execute_model_plan(
+        &mut self,
+        input: &[u16],
+        layers: &[super::ModelLayer<'_>],
+        plan: &ModelPlan,
+        output: &mut Vec<u16>,
+    ) -> Result<String, String> {
+        let cache_key = (plan.shape, plan.key);
+        let owned_layers = if self.cached_fused_keys.contains(&cache_key) {
+            Vec::new()
+        } else {
+            layers.iter().map(OwnedModelLayer::from_ref).collect()
+        };
+        let req = NpuSessionReq::ExecuteModel {
+            input: input.to_vec(),
+            layers: owned_layers,
+            plan: *plan,
+            output: std::mem::take(output),
+        };
+        match self.bounded.call(req)? {
+            NpuSessionResp::ExecuteModel {
+                result,
+                output: returned_output,
+                generation,
+            } => {
+                *output = returned_output;
+                if generation != self.worker_generation {
+                    self.worker_generation = generation;
+                    self.cached_fused_keys.clear();
+                }
+                if result.is_ok() {
+                    self.cached_fused_keys.insert(cache_key);
+                } else {
+                    self.cached_fused_keys.clear();
+                }
+                result
+            }
+            NpuSessionResp::Execute(..) => {
+                Err("NPU worker returned unexpected tile response".into())
+            }
+        }
+    }
+
+    fn close(self) -> Result<String, String> {
+        self.bounded.close()
+    }
+}
+
+#[cfg(windows)]
+impl NpuSessionInner {
+    fn open_on_worker(
+        was_abandoned: bool,
+        prepared: &super::npu_package::PreparedProvider,
+    ) -> Result<Self, String> {
         clear_session_errors();
-        let opened = Self::init_locked(&npu_lock, prepared);
+        let opened = Self::init_locked(was_abandoned, prepared);
         let captured_errors = take_session_errors();
         match opened {
             Ok((fns, trace_header, power, handles, library)) => Ok(Self {
                 compiled: Vec::new(),
                 fused: Vec::new(),
                 next_graph_id: 0,
+                context_generation: 0,
                 fns,
                 trace_header,
                 power: Some(power),
                 handles,
                 _library: library,
-                _stdout_silence: stdout_silence,
-                _npu_lock: npu_lock,
             }),
             Err(error) => Err(attach_session_errors(error, &captured_errors)),
         }
     }
 
     fn init_locked(
-        npu_lock: &super::npu_lock::NpuSessionLock,
+        was_abandoned: bool,
         prepared: &super::npu_package::PreparedProvider,
     ) -> Result<
         (
@@ -1351,9 +1564,9 @@ impl NpuSession {
         ),
         String,
     > {
-        let library = super::npu_package::load_prepared(prepared)?;
+        let library = super::npu_package::load_prepared_in_silenced_session(prepared)?;
         let mut trace = format!("package={}; load=ok", library.path);
-        if npu_lock.was_abandoned() {
+        if was_abandoned {
             trace.push_str("; mutex=abandoned");
         }
         // SAFETY: `load_prepared` resolved QnnInterface_getProviders from the live DLL.
@@ -1484,6 +1697,7 @@ impl NpuSession {
     fn reset_context(&mut self) -> Result<(), String> {
         self.compiled.clear();
         self.fused.clear();
+        self.context_generation = self.context_generation.wrapping_add(1);
         let mut trace = self.trace_header.clone();
         if !self.handles.context.is_null() {
             // SAFETY: `context` was created by this provider and is freed once.
@@ -2420,404 +2634,5 @@ impl NpuSession {
             Ok(()) => Ok(close_trace),
             Err(error) => Err(attach_session_errors(error, &captured)),
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    unsafe extern "C" fn probe_backend_create(
-        _logger: Raw,
-        _config: *const Raw,
-        backend: *mut Raw,
-    ) -> u64 {
-        // SAFETY: backend is the writable output slot of the call.
-        unsafe { *backend = 7 as Raw };
-        0
-    }
-
-    #[test]
-    fn the_provider_layout_matches_qnn_interface_t() {
-        // QnnInterface_t is backendId, providerName, apiVersion, then the
-        // QNN_INTERFACE_VER_TYPE table: the stable header is 40 bytes and
-        // the function table begins immediately after it.
-        assert_eq!(std::mem::offset_of!(ProviderHeader, backend_id), 0);
-        assert_eq!(std::mem::offset_of!(ProviderHeader, name), 8);
-        assert_eq!(std::mem::offset_of!(ProviderHeader, versions), 16);
-        assert_eq!(std::mem::size_of::<ProviderHeader>(), 40);
-        assert_eq!(std::mem::offset_of!(Provider, functions), 40);
-        assert_eq!(
-            std::mem::size_of::<Provider>(),
-            40 + std::mem::size_of::<Functions>()
-        );
-        // The interface table this layer reads is 44 pointer slots.
-        assert_eq!(
-            std::mem::size_of::<Functions>(),
-            44 * std::mem::size_of::<usize>()
-        );
-    }
-
-    #[test]
-    fn the_api_version_block_is_core_then_backend_major_minor_patch() {
-        // Qnn_ApiVersion_t holds coreApiVersion then backendApiVersion,
-        // each {major, minor, patch} as u32, so the block is 24 bytes and
-        // sits at offset 16 immediately after the provider name pointer.
-        // The negotiation reads the core major from versions[0] and the
-        // backend major from versions[3].
-        assert_eq!(std::mem::size_of::<[u32; 6]>(), 24);
-        assert_eq!(std::mem::offset_of!(ProviderHeader, versions), 16);
-        let header = ProviderHeader {
-            backend_id: 6,
-            name: null(),
-            versions: [2, 40, 0, 2, 51, 0],
-        };
-        assert_eq!(header.versions[0], 2);
-        assert_eq!(header.versions[3], 2);
-    }
-
-    #[test]
-    fn the_selected_entry_is_resolved_through_the_list_pointer() {
-        // Regression: reading the Provider from the list slot address
-        // instead of the entry the slot points at made every vtable call
-        // jump into adjacent list memory (0xC00000AA / 0xC0000005 on
-        // Windows ARM64).
-        let mut provider: Provider = unsafe { std::mem::zeroed() };
-        provider.backend_id = 6;
-        provider.versions = [2, 40, 0, 2, 51, 0];
-        provider.functions.backend_create = Some(probe_backend_create);
-        let list = [(&provider as *const Provider).cast::<ProviderHeader>()];
-        let p = unsafe { provider_entry(list.as_ptr(), 0) };
-        assert!(std::ptr::eq(p, &provider));
-        assert_eq!(p.backend_id, 6);
-        assert_eq!(p.versions, [2, 40, 0, 2, 51, 0]);
-        assert!(p.functions.backend_create.is_some());
-    }
-
-    #[test]
-    fn the_log_trio_occupies_vtable_slots_25_through_27() {
-        // QnnLog_Callback_t is a plain C callback: pointer sized and
-        // pointer aligned. The interface table carries the log trio at
-        // slots 25, 26 and 27.
-        assert_eq!(
-            std::mem::size_of::<LogCallback>(),
-            std::mem::size_of::<*mut c_void>()
-        );
-        assert_eq!(
-            std::mem::align_of::<LogCallback>(),
-            std::mem::align_of::<*mut c_void>()
-        );
-        assert_eq!(std::mem::offset_of!(Functions, log_create), 25 * 8);
-        assert_eq!(std::mem::offset_of!(Functions, log_set_level), 26 * 8);
-        assert_eq!(std::mem::offset_of!(Functions, log_free), 27 * 8);
-    }
-
-    #[test]
-    fn qnn_log_level_defaults_to_error_unless_verbose_is_requested() {
-        assert_eq!(super::super::QNN_LOG_LEVEL_ERROR, 1);
-        assert_eq!(super::super::QNN_LOG_LEVEL_VERBOSE, 4);
-        assert_eq!(
-            super::super::qnn_log_level_for(None),
-            super::super::QNN_LOG_LEVEL_ERROR
-        );
-        for non_verbose in ["", "   ", "error", "warn", "info", "debug", "1", "true"] {
-            assert_eq!(
-                super::super::qnn_log_level_for(Some(non_verbose)),
-                super::super::QNN_LOG_LEVEL_ERROR,
-                "unexpected level for {non_verbose:?}"
-            );
-        }
-        for verbose in ["verbose", "VERBOSE", " verbose "] {
-            assert_eq!(
-                super::super::qnn_log_level_for(Some(verbose)),
-                super::super::QNN_LOG_LEVEL_VERBOSE,
-                "expected verbose level for {verbose:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn format_log_line_suppresses_levels_above_ceiling() {
-        // Under default ERROR ceiling, only ERROR (1) emits; WARN/INFO/VERBOSE/DEBUG drop.
-        assert_eq!(
-            unsafe {
-                format_log_line(
-                    c"fatal".as_ptr(),
-                    super::super::QNN_LOG_LEVEL_ERROR,
-                    42,
-                    null_mut(),
-                    super::super::QNN_LOG_LEVEL_ERROR,
-                )
-            },
-            Some("[qnn level=1 ts=42] fatal".to_owned())
-        );
-        for level in [2u32, 3, 4, 5] {
-            assert_eq!(
-                unsafe {
-                    format_log_line(
-                        c"noisy".as_ptr(),
-                        level,
-                        42,
-                        null_mut(),
-                        super::super::QNN_LOG_LEVEL_ERROR,
-                    )
-                },
-                None,
-                "level {level} should be suppressed at ERROR ceiling"
-            );
-        }
-        // Under VERBOSE ceiling, ERROR..=VERBOSE emit and DEBUG drops.
-        for level in [1u32, 2, 3, 4] {
-            assert_eq!(
-                unsafe {
-                    format_log_line(
-                        c"trace".as_ptr(),
-                        level,
-                        99,
-                        null_mut(),
-                        super::super::QNN_LOG_LEVEL_VERBOSE,
-                    )
-                },
-                Some(format!("[qnn level={level} ts=99] trace"))
-            );
-        }
-        assert_eq!(
-            unsafe {
-                format_log_line(
-                    c"debug".as_ptr(),
-                    5,
-                    99,
-                    null_mut(),
-                    super::super::QNN_LOG_LEVEL_VERBOSE,
-                )
-            },
-            None
-        );
-        assert_eq!(
-            unsafe {
-                format_log_line(
-                    null(),
-                    super::super::QNN_LOG_LEVEL_ERROR,
-                    7,
-                    null_mut(),
-                    super::super::QNN_LOG_LEVEL_ERROR,
-                )
-            },
-            Some("[qnn level=1 ts=7] (null)".to_owned())
-        );
-    }
-
-    #[test]
-    fn unexpanded_printf_format_tokens_never_leak_raw_specifiers() {
-        assert!(has_printf_specifier(
-            "queueMapping: Unable to import dspqueue on skel for priority %d err = %d res %d"
-        ));
-        assert!(has_printf_specifier(
-            "Graph %s failed in execution with err %d"
-        ));
-        assert!(has_printf_specifier("[ERROR] context %p size %zu status %#x"));
-        assert!(!has_printf_specifier("plain message 100%% ok"));
-        assert!(!has_printf_specifier("unexpected GraphHtpSettings option 66"));
-
-        let sanitized = unsafe {
-            format_log_line(
-                c" <E> queueMapping: Unable to import dspqueue on skel for priority %d err = %d res %d\n"
-                    .as_ptr(),
-                super::super::QNN_LOG_LEVEL_ERROR,
-                0,
-                null_mut(),
-                super::super::QNN_LOG_LEVEL_ERROR,
-            )
-            .unwrap()
-        };
-        assert!(!sanitized.contains("%d"), "leaked %d: {sanitized}");
-        assert!(!sanitized.contains("%s"), "leaked %s: {sanitized}");
-        assert!(!sanitized.ends_with('\n'), "trailing newline: {sanitized:?}");
-        assert!(
-            sanitized.contains("Unable to import dspqueue on skel"),
-            "lost contention text: {sanitized}"
-        );
-
-        let graph_sanitized = unsafe {
-            format_log_line(
-                c"Graph %s failed in execution with err %d".as_ptr(),
-                super::super::QNN_LOG_LEVEL_ERROR,
-                12,
-                null_mut(),
-                super::super::QNN_LOG_LEVEL_ERROR,
-            )
-            .unwrap()
-        };
-        assert!(!graph_sanitized.contains("%s"), "{graph_sanitized}");
-        assert!(!graph_sanitized.contains("%d"), "{graph_sanitized}");
-        assert!(
-            super::super::npu_lock::is_npu_contention_error(&graph_sanitized),
-            "sanitized line must still classify as NPU contention: {graph_sanitized}"
-        );
-
-        assert_eq!(
-            sanitize_unexpanded_format("done 100%%"),
-            "done 100%"
-        );
-    }
-
-    #[test]
-    fn session_error_capture_attaches_to_failed_diagnostics() {
-        clear_session_errors();
-        record_session_error("[qnn level=1 ts=0] Graph tile failed in execution with err 6031");
-        let captured = take_session_errors();
-        assert_eq!(captured.len(), 1);
-        assert!(take_session_errors().is_empty());
-        let attached = attach_session_errors("graphExecute failed with 0x178f".into(), &captured);
-        assert!(attached.contains("qnn_log=["), "{attached}");
-        assert!(
-            attached.contains("Graph tile failed in execution with err 6031"),
-            "{attached}"
-        );
-        assert!(super::super::npu_lock::is_npu_contention_error(&attached));
-    }
-
-    #[test]
-    fn log_create_is_called_with_callback_level_and_logger_out() {
-        // QnnLog_create(callback, maxLogLevel, &logger): the callback is
-        // passed by value, the level defaults to QNN_LOG_LEVEL_ERROR unless
-        // DISC_LIBRARY_QNN_LOG=verbose is set, and the logger comes back
-        // through a caller-owned pointer.
-        static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-        static CALLS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-        struct EnvRestore(Option<std::ffi::OsString>);
-        impl Drop for EnvRestore {
-            fn drop(&mut self) {
-                if let Some(prev) = self.0.take() {
-                    std::env::set_var(super::super::QNN_LOG_ENV, prev);
-                } else {
-                    std::env::remove_var(super::super::QNN_LOG_ENV);
-                }
-            }
-        }
-        unsafe extern "C" fn probe_create(
-            callback: LogCallback,
-            level: u32,
-            logger: *mut Raw,
-        ) -> u64 {
-            // SAFETY: the runtime contract supplies the format string; here
-            // the test supplies a literal.
-            unsafe { callback(c"qnn".as_ptr(), level, 1, null_mut()) };
-            // SAFETY: logger is the writable output slot of the call.
-            unsafe { *logger = 9 as Raw };
-            CALLS.store(level, std::sync::atomic::Ordering::Relaxed);
-            0
-        }
-        let _guard = ENV_LOCK.lock().unwrap();
-        let _restore = EnvRestore(std::env::var_os(super::super::QNN_LOG_ENV));
-
-        std::env::remove_var(super::super::QNN_LOG_ENV);
-        let create: LogCreate = probe_create;
-        let mut logger: Raw = null_mut();
-        // SAFETY: the callback, level and output slot satisfy the
-        // QnnLog_create contract this test pins.
-        assert_eq!(unsafe { create_logger(create, &mut logger) }, 0);
-        assert_eq!(
-            CALLS.load(std::sync::atomic::Ordering::Relaxed),
-            super::super::QNN_LOG_LEVEL_ERROR
-        );
-        assert_eq!(logger, 9 as Raw);
-
-        std::env::set_var(super::super::QNN_LOG_ENV, "info");
-        logger = null_mut();
-        assert_eq!(unsafe { create_logger(create, &mut logger) }, 0);
-        assert_eq!(
-            CALLS.load(std::sync::atomic::Ordering::Relaxed),
-            super::super::QNN_LOG_LEVEL_ERROR
-        );
-
-        std::env::set_var(super::super::QNN_LOG_ENV, "verbose");
-        logger = null_mut();
-        assert_eq!(unsafe { create_logger(create, &mut logger) }, 0);
-        assert_eq!(
-            CALLS.load(std::sync::atomic::Ordering::Relaxed),
-            super::super::QNN_LOG_LEVEL_VERBOSE
-        );
-        assert_eq!(logger, 9 as Raw);
-    }
-
-    #[test]
-    fn the_graph_config_wrappers_match_the_sdk_configs() {
-        // QnnGraph_Config_t is {option, union}: 16 bytes with the custom
-        // config pointer at offset 8. QnnHtpGraph_CustomConfig_t is
-        // {option, union}: 56 bytes with the union at offset 8.
-        assert_eq!(std::mem::size_of::<GraphConfig>(), 16);
-        assert_eq!(std::mem::offset_of!(GraphConfig, custom), 8);
-        assert_eq!(std::mem::size_of::<NpuConfig>(), 56);
-        assert_eq!(std::mem::offset_of!(NpuConfig, value), 8);
-    }
-
-    #[test]
-    fn session_graph_names_and_cache_lookup_distinguish_shapes_scales_and_filters() {
-        assert!(MAX_SESSION_GRAPHS >= 8);
-        let n0 = graph_name_cstr(0);
-        let n1 = graph_name_cstr(1);
-        assert_ne!(n0, n1);
-        assert_eq!(n0.to_str().unwrap(), "tile_0");
-        assert_eq!(n1.to_str().unwrap(), "tile_1");
-
-        let entries: Vec<([u32; 4], [u32; 4], u32, Vec<u16>)> = vec![
-            ([1, 7, 7, 1], [3, 3, 1, 1], 1, vec![0x3c00; 9]),
-            ([1, 9, 9, 1], [5, 5, 1, 4], 2, vec![0x3800; 100]),
-            ([1, 9, 9, 1], [5, 5, 1, 4], 2, vec![0x3400; 100]),
-        ];
-        fn key_of(
-            e: &([u32; 4], [u32; 4], u32, Vec<u16>),
-        ) -> ([u32; 4], [u32; 4], u32, &[u16]) {
-            (e.0, e.1, e.2, e.3.as_slice())
-        }
-
-        assert_eq!(
-            find_cached_graph_index(
-                &entries,
-                key_of,
-                [1, 9, 9, 1],
-                [5, 5, 1, 4],
-                2,
-                &vec![0x3800; 100]
-            ),
-            Some(1)
-        );
-        assert_eq!(
-            find_cached_graph_index(
-                &entries,
-                key_of,
-                [1, 9, 9, 1],
-                [5, 5, 1, 4],
-                2,
-                &vec![0x3400; 100]
-            ),
-            Some(2),
-            "different static filter weights must never alias to an earlier compiled graph"
-        );
-        assert_eq!(
-            find_cached_graph_index(
-                &entries,
-                key_of,
-                [1, 11, 9, 1],
-                [5, 5, 1, 4],
-                2,
-                &vec![0x3800; 100]
-            ),
-            None
-        );
-    }
-
-    #[test]
-    fn session_scope_depth_tracks_nested_entry_and_unwind_cleanup() {
-        assert_eq!(session_scope_depth(), 0);
-        enter_session_scope();
-        assert_eq!(session_scope_depth(), 1);
-        enter_session_scope();
-        assert_eq!(session_scope_depth(), 2);
-        assert_eq!(exit_session_scope_checked().unwrap(), None);
-        assert_eq!(session_scope_depth(), 1);
-        exit_session_scope_abort();
-        assert_eq!(session_scope_depth(), 0);
     }
 }

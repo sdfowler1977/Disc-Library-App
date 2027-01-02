@@ -99,7 +99,7 @@ pub fn probe(path: &Path) -> R<Info> {
 
 /// The output picture size for a source of the given geometry.
 pub fn target(info: &Info, height: u32) -> R<(u32, u32)> {
-    media_pipeline::target_size(info.size, height)
+    media_pipeline::target_size_with_par(info.size, info.par, height)
 }
 
 /// Encode a source into an MP4 file.

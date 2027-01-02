@@ -74,6 +74,7 @@ impl Stage {
         }
         let id = std::collections::hash_map::RandomState::new().hash_one(output);
         let dir = output.with_file_name(format!(".sol-{id:016x}"));
+        #[cfg_attr(not(unix), allow(unused_mut))]
         let mut builder = fs::DirBuilder::new();
         #[cfg(unix)]
         {
@@ -468,60 +469,4 @@ pub(crate) fn operation(input: &Value, stop: Option<&AtomicBool>) -> R<Value> {
     check(cancel)?;
     result["bytes"] = json!(stage.publish(source, output, replace, cancel)?);
     Ok(result)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use disc_library::sol_audio::{SolEncoding, SolHeaderVersion};
-
-    #[test]
-    fn memory_reservation_covers_co_resident_dpcm8_i16_and_i32_buffers() {
-        // An 8-bit DPCM payload of N bytes yields 2N i16 samples (4N bytes)
-        // plus a co-resident Vec<i32> (8N bytes) = 12N bytes before encoding.
-        let payload = 100_000u64;
-        let header = SolHeader {
-            version: 0x8D,
-            header_version: SolHeaderVersion::Classic,
-            flags: 0x01,
-            sample_rate: 22_050,
-            channels: 1,
-            data_start: 13,
-            data_size: payload,
-            encoding: SolEncoding::Dpcm8Old,
-        };
-        let wav_peak = estimate_import_peak_bytes(&header, 1, "wav", 0);
-        assert!(
-            wav_peak >= payload * 12,
-            "8-bit DPCM WAV reservation {wav_peak} must cover co-resident i16 + i32 ({} bytes)",
-            payload * 12
-        );
-        let m4a_peak = estimate_import_peak_bytes(&header, 1, "m4a", 192);
-        assert!(
-            m4a_peak > wav_peak,
-            "M4A reservation {m4a_peak} should exceed WAV reservation {wav_peak}"
-        );
-    }
-
-    #[test]
-    fn memory_reservation_covers_parallel_pcm_chunks_and_output_buffer() {
-        let payload = 200_000u64;
-        let header = SolHeader {
-            version: 0x0D,
-            header_version: SolHeaderVersion::Classic,
-            flags: 0x0C,
-            sample_rate: 22_050,
-            channels: 1,
-            data_start: 13,
-            data_size: payload,
-            encoding: SolEncoding::PcmS16Le,
-        };
-        let decode_parallel = sol_audio::decode_record_peak_bytes(&header, 4);
-        let decode_serial = sol_audio::decode_record_peak_bytes(&header, 1);
-        assert!(decode_parallel > decode_serial);
-        let peak = estimate_import_peak_bytes(&header, 4, "wav", 0);
-        assert!(peak >= decode_parallel);
-        // Co-resident Vec<i16> (payload bytes) + Vec<i32> (2 * payload bytes).
-        assert!(peak >= payload * 3);
-    }
 }

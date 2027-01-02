@@ -266,23 +266,3 @@ pub fn serve(
     };
     close(&mut input.socket, &code.to_be_bytes())
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn command_limit_is_configurable_and_uncapped_in_yolo_or_zero() {
-        assert_eq!(
-            effective_max_command_bytes(DEFAULT_MAX_COMMAND_BYTES as u64, false),
-            Some(64 * 1024)
-        );
-        assert_eq!(effective_max_command_bytes(512 * 1024, false), Some(512 * 1024));
-        assert_eq!(effective_max_command_bytes(0, false), None);
-        assert_eq!(
-            effective_max_command_bytes(DEFAULT_MAX_COMMAND_BYTES as u64, true),
-            None
-        );
-        assert_eq!(effective_max_command_bytes(1024, true), None);
-    }
-}

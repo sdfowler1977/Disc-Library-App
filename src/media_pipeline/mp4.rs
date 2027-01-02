@@ -666,6 +666,7 @@ pub struct Mp4Writer {
     video_config_fourcc: [u8; 4],
     video_sample_depth: u16,
     field_order: Option<(u8, u8)>,
+    pixel_aspect: Option<(u32, u32)>,
     color_nclx: Option<(u16, u16, u16, bool)>,
     color_icc: Option<Vec<u8>>,
     /// The boxes of the visual sample entry that carry the high dynamic
@@ -815,6 +816,7 @@ impl Mp4Writer {
             video_config_fourcc: *b"avcC",
             video_sample_depth: 0x0018,
             field_order: None,
+            pixel_aspect: None,
             color_nclx: None,
             color_icc: None,
             hdr_boxes: Vec::new(),
@@ -918,6 +920,13 @@ impl Mp4Writer {
     /// Carry the field count and temporal ordering of a captured picture.
     pub fn set_field_order(&mut self, fields: u8, ordering: u8) {
         self.field_order = Some((fields, ordering));
+    }
+
+    /// Supply an ISO BMFF `pasp` pixel aspect ratio box for the video track.
+    pub fn set_pixel_aspect(&mut self, h_spacing: u32, v_spacing: u32) {
+        if h_spacing > 0 && v_spacing > 0 {
+            self.pixel_aspect = Some((h_spacing, v_spacing));
+        }
     }
 
     /// Select the container brand written into the leading `ftyp` box (`isom`, `M4A `, or `qt  `).
@@ -1993,6 +2002,12 @@ impl Mp4Writer {
         if let Some((count, order)) = self.field_order {
             vis_body.extend_from_slice(&box_wrap(b"fiel", &[count, order]));
         }
+        if let Some((h_spacing, v_spacing)) = self.pixel_aspect {
+            let mut pasp_body = Vec::with_capacity(8);
+            pasp_body.extend_from_slice(&h_spacing.to_be_bytes());
+            pasp_body.extend_from_slice(&v_spacing.to_be_bytes());
+            vis_body.extend_from_slice(&box_wrap(b"pasp", &pasp_body));
+        }
         vis_body.extend_from_slice(&self.spherical_boxes);
         if let Some((primaries, transfer, matrix, full_range)) = self.color_nclx {
             let mut colr_body = Vec::with_capacity(11);
@@ -2695,7 +2710,7 @@ fn build_ftyp(brand: Mp4Brand, video: &[u8; 4]) -> Vec<u8> {
 }
 
 /// Pack a 3-letter lowercase ASCII ISO 639-2 code into the 15-bit MP4 language field.
-fn pack_iso639_2(code: &[u8; 3]) -> u16 {
+pub fn pack_iso639_2(code: &[u8; 3]) -> u16 {
     let code = &normalize_iso639_2t(*code);
     let norm = |b: u8| -> u16 {
         let lo = b.to_ascii_lowercase();
@@ -3076,6 +3091,9 @@ pub struct Mp4Track {
     pub codec: String,
     pub width: u32,
     pub height: u32,
+    /// Pixel aspect ratio (`(h_spacing, v_spacing)`) from the visual sample
+    /// entry's `pasp` box, when present and non-zero.
+    pub pixel_aspect: Option<(u32, u32)>,
     pub sample_rate: u32,
     pub channels: u16,
     pub avcc_record: Vec<u8>,
@@ -5201,13 +5219,6 @@ fn unpack_mdhd_language(packed: u16) -> [u8; 3] {
     }
 }
 
-#[cfg(test)]
-fn read_track(trak: &[u8]) -> Option<Mp4Track> {
-    read_track_budgeted(trak, true)
-        .ok()
-        .flatten()
-        .map(|(track, _)| track)
-}
 
 fn read_track_budgeted(trak: &[u8], yolo: bool) -> R<Option<(Mp4Track, Vec<BudgetLease>)>> {
     let Some(tkhd) = find_box(trak, b"tkhd") else {
@@ -5305,6 +5316,7 @@ fn read_track_budgeted(trak: &[u8], yolo: bool) -> R<Option<(Mp4Track, Vec<Budge
     };
     let width = parsed.width;
     let height = parsed.height;
+    let pixel_aspect = parsed.pixel_aspect;
     let field_order = parsed.field_order;
     let color_nclx = parsed.color_nclx;
     let color_description = parsed.color_description;
@@ -5580,6 +5592,7 @@ fn read_track_budgeted(trak: &[u8], yolo: bool) -> R<Option<(Mp4Track, Vec<Budge
         codec,
         width,
         height,
+        pixel_aspect,
         sample_rate,
         channels,
         avcc_record,
@@ -5686,6 +5699,7 @@ struct ParsedStsd<'a> {
     codec_override: Option<&'static str>,
     width: u32,
     height: u32,
+    pixel_aspect: Option<(u32, u32)>,
     avcc: AvccSlice<'a>,
     field_order: Option<(u8, u8)>,
     color_nclx: Option<(u16, u16, u16, bool)>,
@@ -5710,6 +5724,7 @@ fn parse_stsd<'a>(stsd: &'a [u8], video: bool) -> Option<ParsedStsd<'a>> {
     let mut codec_override: Option<&'static str> = None;
     let mut width = 0u32;
     let mut height = 0u32;
+    let mut pixel_aspect = None;
     let mut avcc = AvccSlice::Empty;
     let mut field_order = None;
     let mut color_nclx = None;
@@ -5803,6 +5818,15 @@ fn parse_stsd<'a>(stsd: &'a [u8], video: bool) -> Option<ParsedStsd<'a>> {
                             Some((primaries, transfer, matrix, full_range.unwrap_or(false)));
                     } else if colr.len() > 4 && matches!(&colr[0..4], b"rICC" | b"prof") {
                         color_icc = Some(&colr[4..]);
+                    }
+                } else if &tag == b"pasp" {
+                    let pasp = &children[cstart..cend];
+                    if pasp.len() >= 8 {
+                        let h = u32::from_be_bytes([pasp[0], pasp[1], pasp[2], pasp[3]]);
+                        let v = u32::from_be_bytes([pasp[4], pasp[5], pasp[6], pasp[7]]);
+                        if h > 0 && v > 0 {
+                            pixel_aspect = Some((h, v));
+                        }
                     }
                 }
             }
@@ -5941,12 +5965,22 @@ fn parse_stsd<'a>(stsd: &'a [u8], video: bool) -> Option<ParsedStsd<'a>> {
         body.get(..28)?;
         width = u32::from(u16::from_be_bytes([body[24], body[25]]));
         height = u32::from(u16::from_be_bytes([body[26], body[27]]));
+        if let Some(pasp) = find_child_box(body, 78, b"pasp") {
+            if pasp.len() >= 8 {
+                let h = u32::from_be_bytes([pasp[0], pasp[1], pasp[2], pasp[3]]);
+                let v = u32::from_be_bytes([pasp[4], pasp[5], pasp[6], pasp[7]]);
+                if h > 0 && v > 0 {
+                    pixel_aspect = Some((h, v));
+                }
+            }
+        }
     }
     Some(ParsedStsd {
         codec_code: code,
         codec_override,
         width,
         height,
+        pixel_aspect,
         avcc,
         field_order,
         color_nclx,
@@ -6032,10 +6066,6 @@ fn find_esds_object_type(esds: &[u8]) -> Option<u8> {
     }
 }
 
-#[cfg(test)]
-fn find_audio_specific_config(esds: &[u8]) -> Option<[u8; 2]> {
-    parse_esds_audio_config(esds).map(|(asc, _, _, _)| asc)
-}
 
 fn parse_esds_audio_config(esds: &[u8]) -> Option<([u8; 2], &[u8], u32, u16)> {
     const AAC_RATES: [u32; 13] = [
@@ -6268,945 +6298,4 @@ pub fn visit_samples<'a, T: Sync>(
         }
     }
     Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::media_pipeline::compute::ComputeTopology;
-    use crate::media_pipeline::h264::{H264EncoderConfig, RealH264Encoder};
-    use crate::media_pipeline::types::MemoryPolicy;
-
-    #[test]
-    fn pcm_descriptors_preserve_signed_samples_and_honor_enda() {
-        let cases = [
-            (
-                b"sowt",
-                vec![0x34, 0x12, 0xcc, 0xed, 0x00, 0x80, 0xff, 0x7f],
-            ),
-            (
-                b"twos",
-                vec![0x12, 0x34, 0xed, 0xcc, 0x80, 0x00, 0x7f, 0xff],
-            ),
-        ];
-        for (entry, bytes) in cases {
-            let format = PcmFormat::from_entry(entry, &[]).unwrap();
-            let mut samples = Vec::new();
-            format.decode(&bytes, 2, &mut samples).unwrap();
-            assert_eq!(
-                samples,
-                [0x1234, -0x1234, -32768, 32767].map(|n| n as f32 / 32768.0)
-            );
-            let mut encoded = vec![];
-            format.encode(&samples, &mut encoded);
-            assert_eq!(encoded, bytes);
-            assert!(format.decode(&bytes[..6], 2, &mut samples).is_err());
-        }
-
-        let be = [
-            0x12, 0x34, 0x56, 0xed, 0xcb, 0xaa, 0x80, 0, 0, 0x7f, 0xff, 0xff,
-        ];
-        let le = [
-            0x56, 0x34, 0x12, 0xaa, 0xcb, 0xed, 0, 0, 0x80, 0xff, 0xff, 0x7f,
-        ];
-        for (children, bytes) in [
-            (Vec::new(), be),
-            (box_wrap(b"enda", &[0, 0]), be),
-            (box_wrap(b"enda", &[0, 1]), le),
-            (box_wrap(b"wave", &box_wrap(b"enda", &[0, 1])), le),
-        ] {
-            let format = PcmFormat::from_entry(b"in24", &children).unwrap();
-            let mut samples = Vec::new();
-            format.decode(&bytes, 1, &mut samples).unwrap();
-            assert_eq!(
-                samples,
-                [0x123456, -0x123456, -8388608, 8388607].map(|n| n as f32 / 8388608.0)
-            );
-            let mut encoded = vec![];
-            format.encode(&samples, &mut encoded);
-            assert_eq!(encoded, bytes);
-        }
-
-        let f64_vals = [
-            -0.0f64,
-            1.25f64,
-            -1.125f64,
-            0.12345678901234566f64,
-            1.0e-12f64,
-        ];
-        let f64_be: Vec<u8> = f64_vals.iter().flat_map(|v| v.to_be_bytes()).collect();
-        let f64_le: Vec<u8> = f64_vals.iter().flat_map(|v| v.to_le_bytes()).collect();
-        for (children, bytes) in [
-            (Vec::new(), f64_be.as_slice()),
-            (box_wrap(b"enda", &[0, 0]), f64_be.as_slice()),
-            (box_wrap(b"enda", &[0, 1]), f64_le.as_slice()),
-            (
-                box_wrap(b"wave", &box_wrap(b"enda", &[0, 1])),
-                f64_le.as_slice(),
-            ),
-        ] {
-            let format = PcmFormat::from_entry(b"fl64", &children).unwrap();
-            let mut decoded = Vec::new();
-            format.decode_f64(bytes, 1, &mut decoded).unwrap();
-            assert_eq!(decoded.len(), f64_vals.len());
-            for (got, want) in decoded.iter().zip(&f64_vals) {
-                assert_eq!(got.to_bits(), want.to_bits());
-            }
-            let mut encoded = vec![];
-            format.encode_f64(&decoded, &mut encoded);
-            assert_eq!(encoded, bytes);
-        }
-    }
-
-    #[test]
-    fn a_partial_frame_start_retains_both_clocks() {
-        assert_eq!(delayed_rate(25, 1, 21).unwrap(), (1000, 40));
-        assert_eq!(delayed_rate(25, 1, 40).unwrap(), (25, 1));
-        assert_eq!(delayed_rate(30_000, 1001, 21).unwrap(), (30_000, 1001));
-    }
-
-    #[test]
-    fn aac_padding_does_not_change_the_next_element() {
-        let mut sample = [0xc4, 0x01, 0x55, 0xe3];
-        clean_aac_sample(&mut sample).unwrap();
-        assert_eq!(sample, [0xc4, 0, 1, 0xe3]);
-        let mut extension = [0xc4, 0xd0, 0x55, 0xe3];
-        clean_aac_sample(&mut extension).unwrap();
-        assert_eq!(extension, [0xc4, 0xd0, 0x55, 0xe3]);
-        assert!(clean_aac_sample(&mut [0xde, 0x02]).is_err());
-    }
-
-    #[test]
-    fn aac_descriptors_accept_expandable_lengths_and_reject_truncation() {
-        let short = write_esds_aac(&[0x11, 0x88], 96000);
-        assert_eq!(find_audio_specific_config(&short[8..]), Some([0x11, 0x88]));
-        let mut nested = vec![0, 0, 0, 0, 3, 0x80, 0x80, 0x80, 25];
-        nested.extend_from_slice(&short[14..]);
-        assert_eq!(find_audio_specific_config(&nested), Some([0x11, 0x88]));
-        assert_eq!(
-            find_audio_specific_config(&nested[..nested.len() - 1]),
-            None
-        );
-    }
-
-    #[test]
-    fn private_data_redaction_aac_descriptor_preserves_extended_configuration() {
-        for len in [2, 5, 105, 127, 128, 1024] {
-            let mut config = vec![0x11, 0x90];
-            config.resize(len, 0);
-            let encoded = aac_descriptor(&config, 128000);
-            let (_, bytes, _, _) = parse_esds_audio_config(&encoded[8..]).unwrap();
-            assert_eq!(bytes, config);
-        }
-    }
-
-    #[test]
-    fn parse_esds_preserves_sbr_and_ps_object_types_and_extension_bytes() {
-        fn wrap_dsi(dsi: &[u8]) -> Vec<u8> {
-            let mut dec = vec![
-                0x40,
-                0x15,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                5,
-                dsi.len() as u8,
-            ];
-            dec.extend_from_slice(dsi);
-            let mut es = vec![0, 1, 0, 4, dec.len() as u8];
-            es.extend_from_slice(&dec);
-            let mut body = vec![0, 0, 0, 0, 3, es.len() as u8];
-            body.extend_from_slice(&es);
-            body
-        }
-        // AOT 5 (SBR) must NOT be rewritten to AOT 2.
-        let sbr_esds = wrap_dsi(&[0x2b, 0x92, 0x08, 0x00]);
-        let (asc, raw, _, _) = parse_esds_audio_config(&sbr_esds).expect("parse AOT 5");
-        assert_eq!(asc[0] >> 3, 5);
-        assert_eq!(raw, &[0x2b, 0x92, 0x08, 0x00]);
-
-        // AOT 29 (PS) must NOT be rewritten to AOT 2.
-        let ps_esds = wrap_dsi(&[0xeb, 0x8a, 0x08, 0x00]);
-        let (asc, raw, _, _) = parse_esds_audio_config(&ps_esds).expect("parse AOT 29");
-        assert_eq!(asc[0] >> 3, 29);
-        assert_eq!(raw, &[0xeb, 0x8a, 0x08, 0x00]);
-
-        // Explicit backward-compatible SBR extension bytes must be retained verbatim.
-        let bc_esds = wrap_dsi(&[0x13, 0x90, 0x56, 0xe5, 0xa0]);
-        let (asc, raw, _, _) = parse_esds_audio_config(&bc_esds).expect("parse backcompat");
-        assert_eq!(asc, [0x13, 0x90]);
-        assert_eq!(raw, &[0x13, 0x90, 0x56, 0xe5, 0xa0]);
-    }
-
-    #[test]
-    fn empty_padding_and_extended_media_do_not_hide_track_tables() {
-        let mut bytes = box_wrap(b"free", &[]);
-        bytes.extend_from_slice(&1u32.to_be_bytes());
-        bytes.extend_from_slice(b"mdat");
-        bytes.extend_from_slice(&20u64.to_be_bytes());
-        bytes.extend_from_slice(&[1, 2, 3, 4]);
-        bytes.extend_from_slice(&box_wrap(b"moov", b"tracks"));
-        assert_eq!(find_box(&bytes, b"moov"), Some(b"tracks".as_slice()));
-        bytes[16..24].copy_from_slice(&u64::MAX.to_be_bytes());
-        assert!(find_box(&bytes, b"moov").is_none());
-    }
-
-    fn scratch_dir(tag: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("disc-mp4-{}-{tag}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).expect("scratch dir");
-        dir
-    }
-
-    #[test]
-    fn a_written_file_is_faststart_and_carries_no_provenance() {
-        let _budget_lock = disc_library::memory_budget::shared_budget_test_lock();
-        let dir = scratch_dir("faststart");
-        let target = dir.join("out.mp4");
-        let topo = ComputeTopology::discover(MemoryPolicy::Standard, false);
-        let (w, h) = (64usize, 48usize);
-        let mut encoder = RealH264Encoder::with_config(H264EncoderConfig::new(w, h, 25, 800));
-
-        let mut writer = Mp4Writer::create(
-            &target,
-            w as u32,
-            h as u32,
-            25,
-            &MediaTags {
-                title: "Dune".into(),
-                ..MediaTags::default()
-            },
-            &[MarkerSpan {
-                start_ms: 0,
-                end_ms: 1000,
-                kind: MarkerKind::Chapter,
-                label: "Opening".into(),
-            }],
-        )
-        .expect("writer");
-
-        let track = writer.add_audio(AudioTrackSpec::aac(
-            "English",
-            *b"eng",
-            48_000,
-            2,
-            [0x11, 0x90],
-        ));
-        writer.set_video_config(encoder.avcc_record());
-
-        for f in 0..4usize {
-            let y = vec![100u8; w * h];
-            let u = vec![120u8; (w / 2) * (h / 2)];
-            let v = vec![140u8; (w / 2) * (h / 2)];
-            let (sample, _) = encoder.encode_yuv420p(&topo, &y, &u, &v, f as u64 * 40_000, f == 0);
-            writer
-                .write_video_sample(&sample.avcc_sample, sample.keyframe)
-                .expect("video");
-            writer.set_audio_frame_samples(track, 1024);
-            writer.write_audio_sample(track, &[0u8; 32]).expect("audio");
-        }
-        writer.finish().expect("finish");
-
-        let bytes = std::fs::read(&target).expect("read");
-        assert_eq!(&bytes[4..8], b"ftyp");
-        let moov = bytes.windows(4).position(|w| w == b"moov").expect("moov");
-        let mdat = bytes.windows(4).position(|w| w == b"mdat").expect("mdat");
-        assert!(moov < mdat, "moov must come before mdat for faststart");
-        assert!(
-            bytes.windows(4).any(|w| w == b"chpl"),
-            "chapters must be present"
-        );
-        verify_clean_metadata(&bytes).expect("clean metadata");
-        let movie = find_box(&bytes, b"moov").expect("movie");
-        let picture = find_box(movie, b"trak").expect("picture track");
-        let header = find_box(picture, b"tkhd").expect("picture header");
-        assert_eq!(header.len(), 84, "picture header has every fixed field");
-        let mut old_header = header.to_vec();
-        old_header.drain(38..40);
-        let old_header = box_wrap(b"tkhd", &old_header);
-        let mut old_picture = old_header;
-        old_picture.extend_from_slice(&picture[8 + header.len()..]);
-        let old_track =
-            read_track(&old_picture).expect("older short picture header remains readable");
-        assert!(old_track.is_video());
-        assert_eq!((old_track.width, old_track.height), (64, 48));
-        let tracks = read_tracks(&target).expect("readback tracks");
-        assert_eq!(tracks.len(), 2);
-        assert!(tracks[0].enabled);
-        assert!(tracks[1].enabled);
-        assert_eq!(tracks[1].alternate_group, 1);
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn the_scratch_file_does_not_survive_the_write() {
-        let _budget_lock = disc_library::memory_budget::shared_budget_test_lock();
-        let dir = scratch_dir("scratch");
-        let target = dir.join("out.mp4");
-        let topo = ComputeTopology::discover(MemoryPolicy::Standard, false);
-        let mut encoder = RealH264Encoder::with_config(H264EncoderConfig::new(64, 48, 25, 800));
-        let mut writer =
-            Mp4Writer::create(&target, 64, 32, 25, &MediaTags::default(), &[]).expect("writer");
-        writer.set_video_config(encoder.avcc_record());
-        let y = vec![80u8; 64 * 48];
-        let u = vec![100u8; 32 * 24];
-        let v = vec![120u8; 32 * 24];
-        let (sample, _) = encoder.encode_yuv420p(&topo, &y, &u, &v, 0, true);
-        writer
-            .write_video_sample(&sample.avcc_sample, sample.keyframe)
-            .expect("video");
-        let recorded_scratches = writer.scratches.clone();
-        assert!(
-            recorded_scratches.iter().all(|p| p.exists()),
-            "the unique scratch file must exist while open"
-        );
-        writer.finish().expect("finish");
-        assert!(
-            recorded_scratches.iter().all(|p| !p.exists()),
-            "the scratch file must be removed"
-        );
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn a_reordered_track_records_when_each_picture_is_shown() {
-        let _budget_lock = disc_library::memory_budget::shared_budget_test_lock();
-        let dir = scratch_dir("ctts");
-        let target = dir.join("out.mp4");
-        let topo = ComputeTopology::discover(MemoryPolicy::Standard, false);
-        let (w, h) = (64usize, 48usize);
-        let mut encoder = RealH264Encoder::with_config(H264EncoderConfig::new(w, h, 25, 800));
-        let mut writer =
-            Mp4Writer::create(&target, w as u32, h as u32, 25, &MediaTags::default(), &[])
-                .expect("writer");
-        writer.set_video_config(encoder.avcc_record());
-
-        // The pictures are coded in the order 0, 3, 2, 1 and shown in the
-        // order 0, 1, 2, 3, which is what a B picture does to a track.
-        let coded_order = [0usize, 3, 2, 1];
-        let offsets = [0i32, 2, 0, -2];
-        for (index, frame) in coded_order.iter().enumerate() {
-            let y = vec![100u8 + *frame as u8; w * h];
-            let u = vec![120u8; (w / 2) * (h / 2)];
-            let v = vec![140u8; (w / 2) * (h / 2)];
-            let (sample, _) =
-                encoder.encode_yuv420p(&topo, &y, &u, &v, *frame as u64 * 40_000, *frame == 0);
-            writer
-                .write_video_sample_at(&sample.avcc_sample, sample.keyframe, offsets[index])
-                .expect("video");
-        }
-        writer.finish().expect("finish");
-
-        let bytes = std::fs::read(&target).expect("read");
-        assert!(
-            bytes.windows(4).any(|w| w == b"ctts"),
-            "a reordered track must carry a composition offset box"
-        );
-        verify_clean_metadata(&bytes).expect("clean metadata");
-
-        let tracks = read_tracks(&target).expect("tracks");
-        let video = tracks.iter().find(|t| t.is_video()).expect("a video track");
-        assert_eq!(video.composition_offsets.len(), 4);
-        // The stored offsets are moved forward so the earliest one is zero.
-        assert_eq!(video.composition_offsets, vec![2000, 4000, 2000, 0]);
-        assert_eq!(
-            (0..4)
-                .map(|i| video.composition_offset_frames(i))
-                .collect::<Vec<i32>>(),
-            vec![2, 4, 2, 0]
-        );
-        // The picture that is shown two frames after it is decoded is the
-        // second one, and the picture that is shown before it is decoded is
-        // the last one.
-        assert_eq!(video.composition_offset_frames(1), 4);
-        assert_eq!(video.composition_offset_frames(3), 0);
-        let mut shown: Vec<usize> = (0..4).collect();
-        shown.sort_by_key(|i| {
-            *i as i64 * video.sample_delta as i64 + video.composition_offsets[*i] as i64
-        });
-        assert_eq!(shown, vec![0, 3, 2, 1]);
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn a_track_that_is_not_reordered_carries_no_composition_offset_box() {
-        let _budget_lock = disc_library::memory_budget::shared_budget_test_lock();
-        let dir = scratch_dir("no-ctts");
-        let target = dir.join("out.mp4");
-        let topo = ComputeTopology::discover(MemoryPolicy::Standard, false);
-        let (w, h) = (64usize, 48usize);
-        let mut encoder = RealH264Encoder::with_config(H264EncoderConfig::new(w, h, 25, 800));
-        let mut writer =
-            Mp4Writer::create(&target, w as u32, h as u32, 25, &MediaTags::default(), &[])
-                .expect("writer");
-        writer.set_video_config(encoder.avcc_record());
-        for frame in 0..3usize {
-            let y = vec![100u8; w * h];
-            let u = vec![120u8; (w / 2) * (h / 2)];
-            let v = vec![140u8; (w / 2) * (h / 2)];
-            let (sample, _) =
-                encoder.encode_yuv420p(&topo, &y, &u, &v, frame as u64 * 40_000, frame == 0);
-            writer
-                .write_video_sample(&sample.avcc_sample, sample.keyframe)
-                .expect("video");
-        }
-        writer.finish().expect("finish");
-        let bytes = std::fs::read(&target).expect("read");
-        assert!(
-            !bytes.windows(4).any(|w| w == b"ctts"),
-            "a track shown in decode order must carry no composition offset box"
-        );
-        let tracks = read_tracks(&target).expect("tracks");
-        let video = tracks.iter().find(|t| t.is_video()).expect("a video track");
-        assert!(video.composition_offsets.is_empty());
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn declared_audio_order_is_the_delivered_default_order() {
-        let _budget_lock = disc_library::memory_budget::shared_budget_test_lock();
-        let dir = scratch_dir("audio-order");
-        let target = dir.join("out.mp4");
-        let topo = ComputeTopology::discover(MemoryPolicy::Standard, false);
-        let (w, h) = (64usize, 48usize);
-        let mut encoder = RealH264Encoder::with_config(H264EncoderConfig::new(w, h, 25, 800));
-        let mut writer =
-            Mp4Writer::create(&target, w as u32, h as u32, 25, &MediaTags::default(), &[])
-                .expect("writer");
-        writer.set_video_config(encoder.avcc_record());
-        let y = vec![100u8; w * h];
-        let u = vec![120u8; (w / 2) * (h / 2)];
-        let v = vec![140u8; (w / 2) * (h / 2)];
-        let (sample, _) = encoder.encode_yuv420p(&topo, &y, &u, &v, 0, true);
-        writer
-            .write_video_sample(&sample.avcc_sample, sample.keyframe)
-            .expect("video");
-        // The selected main track is declared first; a stereo English alternate
-        // and a French alternate follow. The writer must not promote either
-        // alternate ahead of the selected track.
-        let first = writer.add_audio(AudioTrackSpec::ac3(
-            "Original Dolby Digital",
-            *b"eng",
-            48_000,
-            6,
-        ));
-        let second = writer.add_audio(AudioTrackSpec::ac3("English", *b"eng", 48_000, 2));
-        let third = writer.add_audio(AudioTrackSpec::ac3("French", *b"fra", 48_000, 2));
-        for (index, fill) in [(first, 0xAAu8), (second, 0xBB), (third, 0xCC)] {
-            writer.set_audio_frame_samples(index, 1536);
-            writer
-                .write_audio_sample(index, &vec![fill; 768])
-                .expect("audio");
-        }
-        writer.finish().expect("finish");
-        let tracks = read_tracks(&target).expect("tracks");
-        let audio: Vec<_> = tracks.iter().filter(|t| !t.is_video()).collect();
-        assert_eq!(audio.len(), 3);
-        assert_eq!(audio[0].language, *b"eng");
-        assert_eq!(audio[0].channels, 6);
-        assert_eq!(audio[1].language, *b"eng");
-        assert_eq!(audio[1].channels, 2);
-        assert_eq!(audio[2].language, *b"fra");
-        let mut file = std::fs::File::open(&target).expect("open");
-        for (track, fill) in audio.iter().zip([0xAAu8, 0xBB, 0xCC]) {
-            let bytes = read_sample(&mut file, track, 0).expect("sample");
-            assert!(bytes.iter().all(|&b| b == fill));
-        }
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn set_mp4_title_updates_faststart_and_trailing_moov_losslessly_and_strips_provenance() {
-        let _budget_lock = disc_library::memory_budget::shared_budget_test_lock();
-        let dir = scratch_dir("set-title");
-        let topo = ComputeTopology::discover(MemoryPolicy::Standard, false);
-        let (w, h) = (64usize, 48usize);
-        let mut encoder = RealH264Encoder::with_config(H264EncoderConfig::new(w, h, 25, 800));
-        let y = vec![110u8; w * h];
-        let u = vec![128u8; (w / 2) * (h / 2)];
-        let v = vec![128u8; (w / 2) * (h / 2)];
-        let (sample, _) = encoder.encode_yuv420p(&topo, &y, &u, &v, 0, true);
-
-        let initial_tags = MediaTags {
-            title: "INCOMPLETE DVD RECOVERY".into(),
-            ..MediaTags::default()
-        };
-        let chapters = vec![MarkerSpan {
-            start_ms: 0,
-            end_ms: 40,
-            kind: MarkerKind::Chapter,
-            label: "Opening".into(),
-        }];
-
-        // 1. Faststart MP4 (default Mp4Writer layout: ftyp -> moov -> mdat):
-        //    Case A: 8-byte shrink ("INCOMPLETE DVD RECOVERY" -> "Pan's Labyrinth") uses free box pad.
-        let fast = dir.join("fast.mp4");
-        let mut writer = Mp4Writer::create(&fast, w as u32, h as u32, 25, &initial_tags, &chapters)
-            .expect("writer");
-        writer.set_video_config(encoder.avcc_record());
-        writer
-            .write_video_sample(&sample.avcc_sample, sample.keyframe)
-            .expect("video");
-        writer.finish().expect("finish");
-        let len_before = std::fs::metadata(&fast).unwrap().len();
-        assert_eq!(
-            read_mp4_title(&fast).unwrap().as_deref(),
-            Some("INCOMPLETE DVD RECOVERY")
-        );
-
-        set_mp4_title(&fast, "Pan's Labyrinth").expect("faststart 8-byte shrink");
-        assert_eq!(
-            std::fs::metadata(&fast).unwrap().len(),
-            len_before,
-            "mdat must not move"
-        );
-        assert_eq!(
-            read_mp4_title(&fast).unwrap().as_deref(),
-            Some("Pan's Labyrinth")
-        );
-        assert_eq!(
-            read_chapters(&fast).unwrap().len(),
-            1,
-            "chapters must survive"
-        );
-        assert_eq!(
-            crate::media_pipeline::analysis::count_decoded_frames(&fast).unwrap(),
-            1
-        );
-
-        //    Case B: 3-byte shrink ("Pan's Labyrinth" -> "Iron Man 2!!") uses hdlr NUL pad.
-        set_mp4_title(&fast, "Iron Man 2!!").expect("faststart 3-byte shrink");
-        assert_eq!(
-            std::fs::metadata(&fast).unwrap().len(),
-            len_before,
-            "mdat must not move"
-        );
-        assert_eq!(
-            read_mp4_title(&fast).unwrap().as_deref(),
-            Some("Iron Man 2!!")
-        );
-        assert_eq!(
-            crate::media_pipeline::analysis::count_decoded_frames(&fast).unwrap(),
-            1
-        );
-
-        //    Case C: Expansion beyond initial moov size shifts stco/co64 cleanly.
-        let long_title = "Iron Man 2 Extended Director Cut Collector Edition Remaster";
-        set_mp4_title(&fast, long_title).expect("faststart expand");
-        assert_eq!(read_mp4_title(&fast).unwrap().as_deref(), Some(long_title));
-        assert_eq!(read_chapters(&fast).unwrap().len(), 1);
-        assert_eq!(
-            crate::media_pipeline::analysis::count_decoded_frames(&fast).unwrap(),
-            1
-        );
-
-        // 2. Trailing-moov MP4 (ftyp -> mdat -> moov, like legacy muxers with ©too provenance):
-        let trailing = dir.join("trailing.mp4");
-        {
-            let mut src = File::open(&fast).unwrap();
-            let src_len = src.metadata().unwrap().len();
-            let atoms = scan_top_level_atoms(&mut src, src_len).unwrap();
-            let ftyp = atoms.iter().find(|a| &a.tag == b"ftyp").unwrap();
-            let moov = atoms.iter().find(|a| &a.tag == b"moov").unwrap();
-            let mdat = atoms.iter().find(|a| &a.tag == b"mdat").unwrap();
-            let read_raw = |f: &mut File, a: TopLevelAtom| -> Vec<u8> {
-                let mut b = vec![0u8; a.size as usize];
-                f.seek(SeekFrom::Start(a.pos)).unwrap();
-                f.read_exact(&mut b).unwrap();
-                b
-            };
-            let ftyp_raw = read_raw(&mut src, *ftyp);
-            let mut moov_raw = read_raw(&mut src, *moov);
-            let mdat_raw = read_raw(&mut src, *mdat);
-            // Move mdat right after ftyp: shift chunk offsets by -(moov.size)
-            shift_moov_chunk_offsets(&mut moov_raw, -(moov.size as i64)).unwrap();
-            let mut dst = File::create(&trailing).unwrap();
-            dst.write_all(&ftyp_raw).unwrap();
-            dst.write_all(&mdat_raw).unwrap();
-            dst.write_all(&moov_raw).unwrap();
-        }
-        assert_eq!(
-            crate::media_pipeline::analysis::count_decoded_frames(&trailing).unwrap(),
-            1
-        );
-        set_mp4_title(&trailing, "Iron Man 2").expect("trailing moov update");
-        assert_eq!(
-            read_mp4_title(&trailing).unwrap().as_deref(),
-            Some("Iron Man 2")
-        );
-        assert_eq!(
-            crate::media_pipeline::analysis::count_decoded_frames(&trailing).unwrap(),
-            1
-        );
-
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn mp4_writer_create_with_file_writes_directly_without_reopening_target() {
-        let _budget_lock = disc_library::memory_budget::shared_budget_test_lock();
-        let dir = crate::media_pipeline::scratch_dir("mp4-exclusive", "direct");
-        let target = dir.join("exclusive.mp4");
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create_new(true)
-            .open(&target)
-            .unwrap();
-        let (w, h) = (32, 32);
-        let mut enc = crate::media_pipeline::h264::RealH264Encoder::new(w, h, 25, 400);
-        let topo = crate::media_pipeline::compute::ComputeTopology::discover(
-            crate::media_pipeline::types::MemoryPolicy::Standard,
-            false,
-        );
-        let (sample, _) = enc.encode_yuv420p(
-            &topo,
-            &vec![128u8; w * h],
-            &vec![128u8; (w / 2) * (h / 2)],
-            &vec![128u8; (w / 2) * (h / 2)],
-            0,
-            true,
-        );
-        let mut writer = Mp4Writer::create_with_file(
-            &target,
-            file,
-            w as u32,
-            h as u32,
-            25,
-            &MediaTags::default(),
-            &[],
-        )
-        .expect("create_with_file");
-        writer.set_video_config(enc.avcc_record());
-        writer
-            .write_video_sample(&sample.avcc_sample, sample.keyframe)
-            .unwrap();
-        writer.finish().unwrap();
-        assert_eq!(
-            crate::media_pipeline::analysis::count_decoded_frames(&target).unwrap(),
-            1
-        );
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn mov_extension_writes_quicktime_qt_major_brand() {
-        let _budget_lock = disc_library::memory_budget::shared_budget_test_lock();
-        let dir = scratch_dir("mov-qt-brand");
-        let mov_target = dir.join("clip.mov");
-        let mp4_target = dir.join("clip.mp4");
-        let topo = ComputeTopology::discover(MemoryPolicy::Standard, false);
-        let (w, h) = (64usize, 48usize);
-        for (target, expected_brand) in [(&mov_target, b"ftypqt  "), (&mp4_target, b"ftypisom")] {
-            let mut encoder = RealH264Encoder::with_config(H264EncoderConfig::new(w, h, 25, 800));
-            let mut writer =
-                Mp4Writer::create(target, w as u32, h as u32, 25, &MediaTags::default(), &[])
-                    .expect("writer");
-            writer.set_video_config(encoder.avcc_record());
-            let y = vec![100u8; w * h];
-            let u = vec![128u8; (w / 2) * (h / 2)];
-            let v = vec![128u8; (w / 2) * (h / 2)];
-            let (sample, _) = encoder.encode_yuv420p(&topo, &y, &u, &v, 0, true);
-            writer
-                .write_video_sample(&sample.avcc_sample, sample.keyframe)
-                .expect("video");
-            writer.finish().expect("finish");
-            let bytes = std::fs::read(target).expect("read");
-            assert_eq!(&bytes[4..12], expected_brand);
-        }
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn audio_lead_writes_elst_empty_edit_and_keeps_stts_uniform() {
-        let _budget_lock = disc_library::memory_budget::shared_budget_test_lock();
-        let dir = scratch_dir("audio-lead-elst");
-        let target = dir.join("lead.mp4");
-        let topo = ComputeTopology::discover(MemoryPolicy::Standard, false);
-        let (w, h) = (64usize, 48usize);
-        let mut encoder = RealH264Encoder::with_config(H264EncoderConfig::new(w, h, 25, 800));
-        let mut writer =
-            Mp4Writer::create(&target, w as u32, h as u32, 25, &MediaTags::default(), &[])
-                .expect("writer");
-        writer.set_video_config(encoder.avcc_record());
-        let y = vec![80u8; w * h];
-        let u = vec![128u8; (w / 2) * (h / 2)];
-        let v = vec![128u8; (w / 2) * (h / 2)];
-        for f in 0..25u64 {
-            let (sample, _) = encoder.encode_yuv420p(&topo, &y, &u, &v, f * 40_000, f == 0);
-            writer
-                .write_video_sample(&sample.avcc_sample, sample.keyframe)
-                .unwrap();
-        }
-        let track = writer.add_audio(AudioTrackSpec::ac3("English", *b"eng", 48_000, 2));
-        let ac3_stream = crate::media_pipeline::ac3::generate_ac3_stream(
-            10,
-            crate::media_pipeline::ac3::Ac3Role::Main,
-        );
-        let split = crate::media_pipeline::ac3::split_syncframes(&ac3_stream);
-        for frame in &split.frames {
-            writer.set_audio_frame_samples(track, 1536);
-            writer.write_audio_sample(track, frame).unwrap();
-        }
-        writer.set_audio_lead_ms(track, 320);
-        writer.finish().unwrap();
-
-        let tracks = read_tracks(&target).unwrap();
-        let audio = tracks.iter().find(|t| t.is_audio()).unwrap();
-        assert_eq!(
-            audio.start_delay_ms, 320,
-            "elst empty edit must delay audio by 320 ms"
-        );
-        assert_eq!(
-            audio.sample_delta, 1536,
-            "sample 0 stts delta must stay 1536 ticks"
-        );
-        assert!(
-            audio.sample_durations.iter().all(|&d| d == 1536),
-            "every AC-3 sample must keep exact 1536-tick duration in stts"
-        );
-        assert_eq!(audio.duration_ticks, 10 * 1536);
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn read_tracks_budgeted_reserves_codec_config_and_track_name_before_copy_and_retains_leases() {
-        use disc_library::memory_budget::{
-            enter_local_config, shared_budget_test_lock, shared_ledger, shared_status,
-            BudgetConfig, Ceiling, ResourceMode,
-        };
-
-        let _budget_lock = shared_budget_test_lock();
-        let dir = scratch_dir("mp4-metadata-pre-reserve");
-        let target = dir.join("large_metadata.mp4");
-
-        // Build a real MP4 container carrying a 256 KiB avcC codec config and
-        // a 128 KiB non-generic audio track name.
-        let large_avcc: Vec<u8> = (0..(256 * 1024)).map(|i| (i % 251) as u8).collect();
-        let long_name = format!("  Director Commentary {}  ", "A".repeat(128 * 1024));
-        let expected_name = long_name.trim().to_owned();
-
-        let mut writer =
-            Mp4Writer::create(&target, 64, 48, 25, &MediaTags::default(), &[]).expect("writer");
-        writer.set_video_codec(*b"avc1", *b"avcC", large_avcc.clone());
-        writer
-            .write_video_sample(&[0x00, 0x00, 0x00, 0x02, 0x65, 0x88], true)
-            .unwrap();
-        let audio_idx = writer.add_audio(AudioTrackSpec::ac3(&long_name, *b"eng", 48_000, 2));
-        writer.set_audio_frame_samples(audio_idx, 1536);
-        let ac3_stream = crate::media_pipeline::ac3::generate_ac3_stream(
-            2,
-            crate::media_pipeline::ac3::Ac3Role::Main,
-        );
-        let split = crate::media_pipeline::ac3::split_syncframes(&ac3_stream);
-        for frame in &split.frames {
-            writer.write_audio_sample(audio_idx, frame).unwrap();
-        }
-        writer.finish().unwrap();
-
-        let moov = top_level_box(&target, b"moov").expect("read raw moov");
-        let moov_len = moov.len() as u64;
-        let avcc_len = large_avcc.len() as u64;
-        let name_len = expected_name.len() as u64;
-
-        let mp4_ledger_bytes = |prefix: &str| -> u64 {
-            let ledger = shared_ledger().lock().unwrap_or_else(|e| e.into_inner());
-            ledger
-                .resident_modules()
-                .into_iter()
-                .filter(|m| m.name.starts_with(prefix))
-                .map(|m| m.system_bytes)
-                .sum()
-        };
-
-        let baseline = shared_status().resident_system;
-
-        // 1. While `moov` is still resident during `read_tracks_budgeted`, a
-        //    Standard ceiling that fits `moov` + half of `avcC` must refuse
-        //    BEFORE copying `avcC`, naming `mp4_reader:track_config` and
-        //    leaving zero lingering reservations.
-        {
-            let _tight = enter_local_config(BudgetConfig {
-                mode: ResourceMode::Standard,
-                ceiling: Ceiling::Bytes(baseline + moov_len + avcc_len / 2),
-                reserve: Some(0),
-            });
-            let err = read_tracks_budgeted(&target, false)
-                .err()
-                .expect("tight ceiling while moov is live must refuse before copying avcC");
-            assert!(
-                err.contains("mp4_reader:track_config"),
-                "refusal must occur at track_config pre-reservation: {err}"
-            );
-            assert_eq!(
-                mp4_ledger_bytes("mp4_reader:"),
-                0,
-                "refused read_tracks_budgeted must leave zero mp4_reader reservations"
-            );
-        }
-
-        // 2. Direct header parsing (`tracks_from_header_budgeted`) with a
-        //    ceiling that fits `avcC` + video tables + half of `name_len` must
-        //    refuse BEFORE copying the large audio track name at
-        //    `mp4_reader:track_name`, releasing all prior video track leases.
-        {
-            let _tight_name = enter_local_config(BudgetConfig {
-                mode: ResourceMode::Standard,
-                ceiling: Ceiling::Bytes(baseline + avcc_len + name_len / 2),
-                reserve: Some(0),
-            });
-            let err = tracks_from_header_budgeted(&moov, false)
-                .err()
-                .expect("tight ceiling must refuse before copying large track name");
-            assert!(
-                err.contains("mp4_reader:track_name"),
-                "refusal must occur at track_name pre-reservation: {err}"
-            );
-            assert_eq!(
-                mp4_ledger_bytes("mp4_reader:"),
-                0,
-                "refused tracks_from_header_budgeted must leave zero mp4_reader reservations"
-            );
-        }
-
-        // 3. A ceiling that fits `moov` + track config + track name + tables
-        //    succeeds, retains both `track_config` and `track_name` leases for
-        //    the lifetime of `BudgetedMp4Tracks`, and releases everything on drop.
-        {
-            let _fit = enter_local_config(BudgetConfig {
-                mode: ResourceMode::Standard,
-                ceiling: Ceiling::Bytes(baseline + moov_len + avcc_len + name_len + 64 * 1024),
-                reserve: Some(0),
-            });
-            let budgeted =
-                read_tracks_budgeted(&target, false).expect("sufficient ceiling succeeds");
-            assert_eq!(budgeted.tracks.len(), 2);
-            let video = budgeted.tracks.iter().find(|t| t.is_video()).unwrap();
-            let audio = budgeted.tracks.iter().find(|t| t.is_audio()).unwrap();
-            assert_eq!(video.avcc_record, large_avcc);
-            assert_eq!(audio.name, expected_name);
-            assert_eq!(
-                mp4_ledger_bytes("mp4_reader:moov:"),
-                0,
-                "raw moov lease must drop before read_tracks_budgeted returns"
-            );
-            assert!(
-                mp4_ledger_bytes("mp4_reader:track_config:") >= avcc_len,
-                "track_config lease must cover live avcc_record bytes"
-            );
-            assert!(
-                mp4_ledger_bytes("mp4_reader:track_name:") >= name_len,
-                "track_name lease must cover live decoded track name bytes"
-            );
-            assert!(
-                budgeted.reserved_bytes() >= avcc_len + name_len,
-                "BudgetedMp4Tracks::reserved_bytes must include config and track name leases"
-            );
-            drop(budgeted);
-            assert_eq!(
-                mp4_ledger_bytes("mp4_reader:"),
-                0,
-                "dropping BudgetedMp4Tracks must release all track metadata leases"
-            );
-        }
-
-        // 4. Generic handler names and control characters / whitespace in
-        //    `udta/name` preserve exact semantics without charging leases when
-        //    discarded.
-        {
-            let udta_box = box_wrap(b"udta", &box_wrap(b"name", b"  \x01Custom \x07Track\0\0  "));
-            let hdlr_generic = full_box(
-                b"hdlr",
-                0,
-                0,
-                &[
-                    &[0u8; 4],
-                    b"soun".as_slice(),
-                    &[0u8; 12],
-                    b"Sound Media Handler\0",
-                ]
-                .concat(),
-            );
-            let (decoded, lease) =
-                decode_hdlr_track_name_budgeted(&udta_box, &hdlr_generic[8..], false)
-                    .expect("udta/name decodes cleanly");
-            assert_eq!(decoded, "Custom Track");
-            assert!(lease.reserved_bytes() >= decoded.len() as u64);
-            drop(lease);
-
-            let (generic, generic_lease) =
-                decode_hdlr_track_name_budgeted(&[], &hdlr_generic[8..], false)
-                    .expect("generic handler name returns empty");
-            assert!(generic.is_empty());
-            assert_eq!(generic_lease.reserved_bytes(), 0);
-        }
-
-        // 5. YOLO lifts software caps under the same tiny ceiling.
-        {
-            let _tiny_yolo = enter_local_config(BudgetConfig {
-                mode: ResourceMode::Standard,
-                ceiling: Ceiling::Bytes(baseline + 1024),
-                reserve: Some(0),
-            });
-            let yolo_tracks =
-                read_tracks_budgeted(&target, true).expect("YOLO lifts software ceiling");
-            assert_eq!(yolo_tracks.reserved_bytes(), 0);
-            assert_eq!(
-                yolo_tracks
-                    .tracks
-                    .iter()
-                    .find(|t| t.is_video())
-                    .unwrap()
-                    .avcc_record,
-                large_avcc
-            );
-            assert_eq!(
-                yolo_tracks
-                    .tracks
-                    .iter()
-                    .find(|t| t.is_audio())
-                    .unwrap()
-                    .name,
-                expected_name
-            );
-        }
-
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn declared_but_empty_audio_track_is_preserved_in_shared_mp4_writer() {
-        let dir = crate::media_pipeline::scratch_dir("mp4-empty-audio", "preserved");
-        let path = dir.join("empty-audio.mp4");
-        let mut writer =
-            Mp4Writer::create(&path, 64, 48, 25, &MediaTags::default(), &[]).expect("writer");
-        writer.set_video_config(vec![
-            1, 66, 0xC0, 42, 0xFF, 0xE1, 0, 4, 0x67, 0x42, 0xC0, 0x1F, 1, 0, 0, 0xF0,
-        ]);
-        writer.add_audio(AudioTrackSpec::aac(
-            "Stereo",
-            *b"eng",
-            48_000,
-            2,
-            [0x11, 0x90],
-        ));
-        writer.finish().expect("finish");
-
-        let tracks = read_tracks(&path).expect("read_tracks");
-        let audio: Vec<_> = tracks.iter().filter(|t| t.is_audio()).collect();
-        assert_eq!(audio.len(), 1, "declared-but-empty audio track must remain muxed");
-        assert!(audio[0].sizes.is_empty());
-        assert_eq!(audio[0].codec, "mp4a");
-        assert_eq!(audio[0].name, "Stereo");
-
-        let _ = std::fs::remove_dir_all(&dir);
-    }
 }

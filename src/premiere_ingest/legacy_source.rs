@@ -156,7 +156,7 @@ impl LegacyIndex {
         match self {
             Self::Avi(i) => i.audio_streams.len(),
             Self::Dv(i) => i.audio_tracks,
-            Self::Flv(i) => usize::from(i.audio.is_some()),
+            Self::Flv(i) => i.audio_tracks.len(),
             Self::ProgramStream(i) => i.audio_tracks.len(),
             Self::TransportStream(i) => i.audio_tracks.len(),
             Self::Mpeg2Es(_) => 0,
@@ -708,6 +708,8 @@ struct FlvAudioTag {
 
 #[derive(Debug, Clone)]
 struct FlvAudioIndex {
+    name: String,
+    language: String,
     sound_format: u8,
     sample_rate: u32,
     channels: u16,
@@ -721,7 +723,7 @@ struct FlvAudioIndex {
 pub(crate) struct FlvIndex {
     avcc_record: Vec<u8>,
     video_tags: Vec<FlvVideoTag>,
-    audio: Option<FlvAudioIndex>,
+    audio_tracks: Vec<FlvAudioIndex>,
     timing: SourceTiming,
 }
 
@@ -752,6 +754,12 @@ impl FlvIndex {
         let mut audio_bps = 16u16;
         let mut aac_config = Vec::new();
         let mut audio_tags = Vec::new();
+        let mut enhanced_tracks: std::collections::BTreeMap<u8, FlvAudioIndex> =
+            std::collections::BTreeMap::new();
+        let mut track_meta: std::collections::BTreeMap<
+            u8,
+            crate::media_pipeline::flv_audio::FlvAudioTrackMeta,
+        > = std::collections::BTreeMap::new();
 
         while pos + 11 <= file_len {
             let th = read_exact_at(&mut file, pos, 11)?;
@@ -794,10 +802,75 @@ impl FlvIndex {
                         }
                     }
                 }
+            } else if tag_type == 18 && data_size >= 1 {
+                if let Ok(sz) = usize::try_from(data_size) {
+                    if let Ok(script) = read_exact_at(&mut file, body_start, sz) {
+                        for (tid, meta) in
+                            crate::media_pipeline::flv_audio::parse_on_metadata_audio_track_map(
+                                &script,
+                            )
+                        {
+                            track_meta.insert(tid, meta);
+                        }
+                    }
+                }
             } else if tag_type == 8 && data_size >= 1 {
                 let head_len = (data_size as usize).min(2);
                 let ah = read_exact_at(&mut file, body_start, head_len)?;
                 let fmt = (ah[0] >> 4) & 0x0F;
+                if fmt == crate::media_pipeline::flv_audio::SOUND_FORMAT_EX_HEADER {
+                    let tag_len = usize::try_from(data_size)
+                        .map_err(|_| "premiere_ingest: FLV audio tag size overflow")?;
+                    let body = read_exact_at(&mut file, body_start, tag_len)?;
+                    let segments =
+                        crate::media_pipeline::flv_audio::parse_enhanced_audio_tag(&body)?;
+                    for seg in segments {
+                        let mapped_fmt = match &seg.fourcc {
+                            b"mp4a" => crate::media_pipeline::flv_audio::SOUND_FORMAT_AAC,
+                            b".mp3" => crate::media_pipeline::flv_audio::SOUND_FORMAT_MP3,
+                            _ => crate::media_pipeline::flv_audio::SOUND_FORMAT_EX_HEADER,
+                        };
+                        let entry =
+                            enhanced_tracks.entry(seg.track_id).or_insert_with(|| FlvAudioIndex {
+                                name: format!("Audio {}", usize::from(seg.track_id) + 1),
+                                language: "und".to_owned(),
+                                sound_format: mapped_fmt,
+                                // AES3 / ITU-R BS.646 broadcast defaults until SequenceStart config overrides.
+                                sample_rate: 48_000,
+                                channels: 2,
+                                bits_per_sample: 16,
+                                aac_config: Vec::new(),
+                                first_pts_ms: dts_ms,
+                                tags: Vec::new(),
+                            });
+                        match seg.packet_type {
+                            crate::media_pipeline::flv_audio::AUDIO_PACKET_SEQUENCE_START
+                                if &seg.fourcc == b"mp4a" =>
+                            {
+                                let cfg = &body[seg.body_offset..seg.body_offset + seg.body_len];
+                                entry.aac_config = cfg.to_vec();
+                                if let Ok((sr, ch)) = aac_lc::validate_aac_lc_config(cfg) {
+                                    entry.sample_rate = sr;
+                                    entry.channels = ch;
+                                }
+                            }
+                            crate::media_pipeline::flv_audio::AUDIO_PACKET_CODED_FRAMES
+                                if seg.body_len > 0 =>
+                            {
+                                if let Ok(sz) = u32::try_from(seg.body_len) {
+                                    entry.tags.push(FlvAudioTag {
+                                        offset: body_start + seg.body_offset as u64,
+                                        size: sz,
+                                        pts_ms: dts_ms,
+                                    });
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    pos = body_end + 4;
+                    continue;
+                }
                 let rate_code = (ah[0] >> 2) & 0x03;
                 let size_flag = (ah[0] >> 1) & 0x01;
                 let stereo = ah[0] & 0x01;
@@ -887,7 +960,8 @@ impl FlvIndex {
         );
 
         let mut audio_tracks = Vec::new();
-        let audio = if let Some(fmt) = audio_format.filter(|_| !audio_tags.is_empty()) {
+        let mut indexed_audio = Vec::new();
+        if let Some(fmt) = audio_format.filter(|_| !audio_tags.is_empty()) {
             let first_audio_ms = audio_tags.iter().map(|t| t.pts_ms).min().unwrap_or(0);
             let codec = match fmt {
                 10 => "aac",
@@ -905,7 +979,9 @@ impl FlvIndex {
                 start_delay_timescale: 1_000,
                 start_delay_ms: first_audio_ms,
             });
-            Some(FlvAudioIndex {
+            indexed_audio.push(FlvAudioIndex {
+                name: "Audio 1".to_owned(),
+                language: "und".to_owned(),
                 sound_format: fmt,
                 sample_rate: audio_sr,
                 channels: audio_ch,
@@ -913,10 +989,39 @@ impl FlvIndex {
                 aac_config,
                 first_pts_ms: first_audio_ms,
                 tags: audio_tags,
-            })
-        } else {
-            None
-        };
+            });
+        }
+        for (tid, mut track) in enhanced_tracks {
+            if track.tags.is_empty() {
+                continue;
+            }
+            track.first_pts_ms = track.tags.iter().map(|t| t.pts_ms).min().unwrap_or(0);
+            if let Some(meta) = track_meta.get(&tid) {
+                if let Some(name) = &meta.name {
+                    track.name = name.clone();
+                }
+                if let Some(lang) = meta.language {
+                    track.language = String::from_utf8_lossy(&lang).to_string();
+                }
+            }
+            let codec = match track.sound_format {
+                10 => "aac",
+                2 => "mp3",
+                0 | 3 => "pcm",
+                _ => "unknown",
+            };
+            audio_tracks.push(AudioTrackInfo {
+                name: track.name.clone(),
+                language: track.language.clone(),
+                codec: codec.to_owned(),
+                sample_rate: track.sample_rate,
+                channels: track.channels,
+                start_delay_ticks: track.first_pts_ms,
+                start_delay_timescale: 1_000,
+                start_delay_ms: track.first_pts_ms,
+            });
+            indexed_audio.push(track);
+        }
 
         let timing = SourceTiming {
             container: "flv".to_owned(),
@@ -943,7 +1048,7 @@ impl FlvIndex {
         Ok(Self {
             avcc_record,
             video_tags,
-            audio,
+            audio_tracks: indexed_audio,
             timing,
         })
     }
@@ -3546,10 +3651,13 @@ impl LegacyAudioStream {
                 },
             }),
             LegacyIndex::Flv(flv) => {
+                if flv.audio_tracks.is_empty() {
+                    return Err("premiere_ingest: FLV holds no audio track".into());
+                }
                 let a = flv
-                    .audio
-                    .as_ref()
-                    .ok_or("premiere_ingest: FLV holds no audio track")?;
+                    .audio_tracks
+                    .get(track_idx)
+                    .ok_or("premiere_ingest: FLV audio track out of range")?;
                 let channels = usize::from(a.channels.max(1));
                 let sample_rate = a.sample_rate.max(1);
                 match a.sound_format {
@@ -3562,8 +3670,8 @@ impl LegacyAudioStream {
                         let decoder = AacLcStreamDecoder::new(usize::from(ch), sr)?;
                         Ok(Self {
                             meta: AudioTrackMeta {
-                                name: "Audio 1".to_owned(),
-                                language: "und".to_owned(),
+                                name: a.name.clone(),
+                                language: a.language.clone(),
                                 codec: "aac".to_owned(),
                                 depth: PcmDepth::Bits16,
                                 sample_rate: sr,
@@ -3584,8 +3692,8 @@ impl LegacyAudioStream {
                     }
                     2 => Ok(Self {
                         meta: AudioTrackMeta {
-                            name: "Audio 1".to_owned(),
-                            language: "und".to_owned(),
+                            name: a.name.clone(),
+                            language: a.language.clone(),
                             codec: ".mp3".to_owned(),
                             depth: PcmDepth::Bits16,
                             sample_rate,
@@ -3605,8 +3713,8 @@ impl LegacyAudioStream {
                     }),
                     0 | 3 => Ok(Self {
                         meta: AudioTrackMeta {
-                            name: "Audio 1".to_owned(),
-                            language: "und".to_owned(),
+                            name: a.name.clone(),
+                            language: a.language.clone(),
                             codec: "pcm".to_owned(),
                             depth: PcmDepth::Bits16,
                             sample_rate,

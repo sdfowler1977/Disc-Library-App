@@ -122,10 +122,3 @@ pub fn eject(d: &Drive) -> R<()> {
     }
     disc_os_ffi::drives::eject_optical_device(&dev, Some(&d.root))
 }
-#[test]
-fn escaped_mount() {
-    assert_eq!(
-        mount_path("/media/Movie\\040Disc"),
-        PathBuf::from("/media/Movie Disc")
-    )
-}

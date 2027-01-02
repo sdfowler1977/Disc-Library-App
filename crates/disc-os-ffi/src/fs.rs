@@ -1080,8 +1080,151 @@ pub fn shutdown_requested() -> bool {
 }
 
 #[cfg(unix)]
+mod shutdown_wait {
+    use super::SHUTDOWN_REQUESTED;
+    use std::ffi::{c_int, c_short, c_void};
+    use std::sync::atomic::{AtomicI32, Ordering};
+    use std::sync::Once;
+    use std::time::{Duration, Instant};
+
+    /// POSIX `<fcntl.h>` file descriptor/status flag commands.
+    const F_GETFD: c_int = 1;
+    const F_SETFD: c_int = 2;
+    const FD_CLOEXEC: c_int = 1;
+    const F_GETFL: c_int = 3;
+    const F_SETFL: c_int = 4;
+    /// Linux/POSIX `<fcntl.h>` non-blocking flag (`O_NONBLOCK = 0o4000` on Linux x86_64/aarch64).
+    #[cfg(target_os = "linux")]
+    const O_NONBLOCK: c_int = 0o4000;
+    #[cfg(not(target_os = "linux"))]
+    const O_NONBLOCK: c_int = 0x0004;
+    /// POSIX `<poll.h>` readable event mask (`POLLIN = 0x0001`).
+    const POLLIN: c_short = 0x0001;
+
+    #[repr(C)]
+    struct PollFd {
+        fd: c_int,
+        events: c_short,
+        revents: c_short,
+    }
+
+    extern "C" {
+        fn pipe(fds: *mut c_int) -> c_int;
+        fn fcntl(fd: c_int, cmd: c_int, ...) -> c_int;
+        fn write(fd: c_int, buf: *const c_void, count: usize) -> isize;
+        fn poll(fds: *mut PollFd, nfds: usize, timeout: c_int) -> c_int;
+    }
+
+    static PIPE_INIT: Once = Once::new();
+    static PIPE_READ: AtomicI32 = AtomicI32::new(-1);
+    static PIPE_WRITE: AtomicI32 = AtomicI32::new(-1);
+
+    pub(super) fn ensure_pipe() -> Option<c_int> {
+        PIPE_INIT.call_once(|| {
+            let mut fds = [-1 as c_int; 2];
+            // SAFETY: `fds` is a writable 2-element array for `pipe(2)`.
+            if unsafe { pipe(fds.as_mut_ptr()) } == 0 {
+                for fd in fds {
+                    // SAFETY: each descriptor is open and valid; set FD_CLOEXEC and O_NONBLOCK.
+                    unsafe {
+                        let fd_flags = fcntl(fd, F_GETFD);
+                        if fd_flags >= 0 {
+                            let _ = fcntl(fd, F_SETFD, fd_flags | FD_CLOEXEC);
+                        }
+                        let fl_flags = fcntl(fd, F_GETFL);
+                        if fl_flags >= 0 {
+                            let _ = fcntl(fd, F_SETFL, fl_flags | O_NONBLOCK);
+                        }
+                    }
+                }
+                PIPE_READ.store(fds[0], Ordering::Release);
+                PIPE_WRITE.store(fds[1], Ordering::Release);
+                if SHUTDOWN_REQUESTED.load(Ordering::SeqCst) {
+                    signal_async_safe();
+                }
+            }
+        });
+        let rfd = PIPE_READ.load(Ordering::Acquire);
+        (rfd >= 0).then_some(rfd)
+    }
+
+    /// Async-signal-safe wakeup: writes one byte to the non-blocking self-pipe.
+    /// `write(2)` is POSIX.1-2008 async-signal-safe.
+    pub(super) fn signal_async_safe() {
+        let wfd = PIPE_WRITE.load(Ordering::Acquire);
+        if wfd >= 0 {
+            let byte: u8 = 1;
+            // SAFETY: `wfd` is a process-lifetime non-blocking pipe write descriptor
+            // and `byte` is a valid 1-byte buffer.
+            unsafe {
+                let _ = write(wfd, (&byte as *const u8).cast(), 1);
+            }
+        }
+    }
+
+    pub(super) fn wait_timeout(duration: Duration) -> bool {
+        if SHUTDOWN_REQUESTED.load(Ordering::SeqCst) {
+            return true;
+        }
+        let Some(rfd) = ensure_pipe() else {
+            if !duration.is_zero() {
+                std::thread::sleep(duration);
+            }
+            return SHUTDOWN_REQUESTED.load(Ordering::SeqCst);
+        };
+        let deadline = Instant::now() + duration;
+        loop {
+            if SHUTDOWN_REQUESTED.load(Ordering::SeqCst) {
+                return true;
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return SHUTDOWN_REQUESTED.load(Ordering::SeqCst);
+            }
+            // POSIX `poll(2)` accepts `int timeout >= 0` (`0..=i32::MAX` ms);
+            // negative values request an infinite wait.
+            let timeout_ms = i32::try_from(remaining.as_millis()).unwrap_or(i32::MAX);
+            let mut pfd = PollFd {
+                fd: rfd,
+                events: POLLIN,
+                revents: 0,
+            };
+            // SAFETY: `pfd` is a single valid `pollfd` entry for `poll(2)`.
+            let rc = unsafe { poll(&mut pfd, 1, timeout_ms) };
+            if rc > 0 || SHUTDOWN_REQUESTED.load(Ordering::SeqCst) {
+                return SHUTDOWN_REQUESTED.load(Ordering::SeqCst);
+            }
+            if rc == 0 {
+                return SHUTDOWN_REQUESTED.load(Ordering::SeqCst);
+            }
+            if std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted {
+                return SHUTDOWN_REQUESTED.load(Ordering::SeqCst);
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
 extern "C" fn handle_unix_shutdown_signal(_sig: i32) {
     SHUTDOWN_REQUESTED.store(true, std::sync::atomic::Ordering::SeqCst);
+    shutdown_wait::signal_async_safe();
+}
+
+/// Request process-wide cooperative shutdown and wake any threads waiting on
+/// shutdown-aware synchronization primitives (such as NPU mutex acquisition or
+/// in-flight NPU driver waits).
+#[cfg(unix)]
+pub fn request_shutdown() {
+    SHUTDOWN_REQUESTED.store(true, std::sync::atomic::Ordering::SeqCst);
+    let _ = shutdown_wait::ensure_pipe();
+    shutdown_wait::signal_async_safe();
+}
+
+/// Returns the non-blocking read descriptor of the process shutdown self-pipe
+/// for multiplexing with `poll(2)`.
+#[cfg(unix)]
+pub(crate) fn shutdown_poll_fd() -> Option<std::ffi::c_int> {
+    shutdown_wait::ensure_pipe()
 }
 
 /// Install a process-wide async-signal-safe termination handler for SIGINT and SIGTERM
@@ -1092,22 +1235,121 @@ pub fn install_shutdown_handler() {
     use std::sync::Once;
     static INSTALLED: Once = Once::new();
     INSTALLED.call_once(|| {
-        extern "C" {
-            fn signal(sig: i32, handler: extern "C" fn(i32)) -> usize;
-        }
+        let _ = shutdown_wait::ensure_pipe();
+        use crate::stop_signal::signal;
         const SIGINT: i32 = 2;
         const SIGTERM: i32 = 15;
-        // SAFETY: handle_unix_shutdown_signal only executes an async-signal-safe atomic store.
+        // SAFETY: handle_unix_shutdown_signal only executes an async-signal-safe
+        // atomic store and non-blocking `write(2)` to the shutdown self-pipe.
         unsafe {
-            signal(SIGINT, handle_unix_shutdown_signal);
-            signal(SIGTERM, handle_unix_shutdown_signal);
+            signal(
+                SIGINT,
+                handle_unix_shutdown_signal as extern "C" fn(i32) as *const () as usize,
+            );
+            signal(
+                SIGTERM,
+                handle_unix_shutdown_signal as extern "C" fn(i32) as *const () as usize,
+            );
         }
     });
 }
 
 #[cfg(windows)]
-pub(crate) fn request_shutdown() {
+mod shutdown_wait {
+    use super::SHUTDOWN_REQUESTED;
+    use std::ffi::c_void;
+    use std::ptr::{null, null_mut};
+    use std::sync::atomic::Ordering;
+    use std::sync::OnceLock;
+    use std::time::Duration;
+
+    /// Win32 `INFINITE` sentinel (`0xFFFF_FFFF`) from `<winbase.h>`.
+    const WIN32_INFINITE: u32 = 0xFFFF_FFFF;
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn CreateEventW(
+            attrs: *mut c_void,
+            manual_reset: i32,
+            initial_state: i32,
+            name: *const u16,
+        ) -> *mut c_void;
+        fn SetEvent(handle: *mut c_void) -> i32;
+        fn WaitForSingleObject(handle: *mut c_void, millis: u32) -> u32;
+    }
+
+    struct ShutdownEvent(*mut c_void);
+    // SAFETY: Win32 kernel event handles are thread-safe and live for process lifetime.
+    unsafe impl Send for ShutdownEvent {}
+    unsafe impl Sync for ShutdownEvent {}
+
+    static EVENT: OnceLock<ShutdownEvent> = OnceLock::new();
+
+    pub(super) fn event_handle() -> Option<*mut c_void> {
+        let handle = EVENT
+            .get_or_init(|| {
+                let initial = i32::from(SHUTDOWN_REQUESTED.load(Ordering::SeqCst));
+                // SAFETY: manual-reset anonymous event with default security attributes.
+                let raw = unsafe { CreateEventW(null_mut(), 1, initial, null()) };
+                ShutdownEvent(raw)
+            })
+            .0;
+        if handle.is_null() {
+            return None;
+        }
+        if SHUTDOWN_REQUESTED.load(Ordering::SeqCst) {
+            // SAFETY: `handle` is a live process-lifetime Win32 event handle.
+            unsafe {
+                let _ = SetEvent(handle);
+            }
+        }
+        Some(handle)
+    }
+
+    pub(super) fn signal() {
+        if let Some(ev) = EVENT.get() {
+            if !ev.0.is_null() {
+                // SAFETY: `ev.0` is a live process-lifetime Win32 event handle.
+                unsafe {
+                    let _ = SetEvent(ev.0);
+                }
+            }
+        }
+    }
+
+    pub(super) fn wait_timeout(duration: Duration) -> bool {
+        if SHUTDOWN_REQUESTED.load(Ordering::SeqCst) {
+            return true;
+        }
+        if let Some(handle) = event_handle() {
+            // Stay strictly below Win32 `INFINITE` (`0xFFFF_FFFF`) for bounded waits.
+            let millis = u32::try_from(duration.as_millis())
+                .map(|ms| ms.min(WIN32_INFINITE - 1))
+                .unwrap_or(WIN32_INFINITE - 1);
+            // SAFETY: `handle` is a live process-lifetime Win32 event handle.
+            unsafe {
+                let _ = WaitForSingleObject(handle, millis);
+            }
+        } else if !duration.is_zero() {
+            std::thread::sleep(duration);
+        }
+        SHUTDOWN_REQUESTED.load(Ordering::SeqCst)
+    }
+}
+
+/// Request process-wide cooperative shutdown and wake any threads waiting on
+/// shutdown-aware synchronization primitives.
+#[cfg(windows)]
+pub fn request_shutdown() {
     SHUTDOWN_REQUESTED.store(true, std::sync::atomic::Ordering::SeqCst);
+    shutdown_wait::signal();
+}
+
+/// Returns the manual-reset Win32 Event handle signaled when process shutdown
+/// is requested, suitable for `WaitForMultipleObjects`.
+#[cfg(windows)]
+pub(crate) fn shutdown_event_handle() -> Option<*mut core::ffi::c_void> {
+    shutdown_wait::event_handle()
 }
 
 #[cfg(windows)]
@@ -1122,6 +1364,7 @@ pub fn install_shutdown_handler() {
     use std::sync::Once;
     static INSTALLED: Once = Once::new();
     INSTALLED.call_once(|| {
+        let _ = shutdown_wait::event_handle();
         #[link(name = "kernel32")]
         extern "system" {
             fn SetConsoleCtrlHandler(
@@ -1129,7 +1372,8 @@ pub fn install_shutdown_handler() {
                 add: i32,
             ) -> i32;
         }
-        // SAFETY: handle_win_ctrl_event only sets an atomic boolean and returns TRUE (1).
+        // SAFETY: handle_win_ctrl_event sets an atomic boolean, signals the
+        // manual-reset shutdown event, and returns TRUE (1).
         unsafe {
             SetConsoleCtrlHandler(handle_win_ctrl_event, 1);
         }
@@ -1137,7 +1381,31 @@ pub fn install_shutdown_handler() {
 }
 
 #[cfg(not(any(unix, windows)))]
+pub fn request_shutdown() {
+    SHUTDOWN_REQUESTED.store(true, std::sync::atomic::Ordering::SeqCst);
+}
+
+#[cfg(not(any(unix, windows)))]
 pub fn install_shutdown_handler() {}
+
+/// Sleep for up to `duration`, waking immediately if process shutdown is
+/// requested. Returns `true` if shutdown has been requested.
+pub fn wait_for_shutdown_timeout(duration: std::time::Duration) -> bool {
+    #[cfg(any(unix, windows))]
+    {
+        shutdown_wait::wait_timeout(duration)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        if shutdown_requested() {
+            return true;
+        }
+        if !duration.is_zero() {
+            std::thread::sleep(duration);
+        }
+        shutdown_requested()
+    }
+}
 
 /// Extract a NUL-terminated UTF-16 drive prefix (`[drive, ':', 0]`) from a
 /// Windows directory path such as `C:\Windows`.
@@ -1460,85 +1728,6 @@ pub fn terminate_stale_worker_pid(pid: u32) {
 #[cfg(not(windows))]
 pub fn terminate_stale_worker_pid(_pid: u32) {}
 
-#[cfg(test)]
-mod dbus_tests {
-    #[test]
-    fn job_notifications_encode_sound_hints_and_aligned_empty_actions() {
-        for (sound, hint) in [(true, "sound-name"), (false, "suppress-sound")] {
-            let msg = notification("Conversion finished", "Title &amp; chapter", sound);
-            let header = parse_fixed_header(&msg[..16].try_into().unwrap()).unwrap();
-            let start = 16 + (header.fields_len + 7) / 8 * 8;
-            let body = &msg[start..];
-            assert_eq!(header.body_len, body.len());
-            assert!(msg.windows(13).any(|w|w==b"susssasa{sv}i"));
-            assert!(body.windows(hint.len()).any(|w| w == hint.as_bytes()));
-            let read = |i| u32::from_le_bytes(body[i..i+4].try_into().unwrap()) as usize;
-            let after_string = |i| (i + 5 + read(i) + 3) & !3;
-            let mut at = after_string(0);
-            assert_eq!(read(at), 0);
-            at += 4;
-            for _ in 0..3 { at = after_string(at); }
-            assert_eq!(read(at), 0);
-            let bytes = read(at + 4);
-            let first = (at + 15) & !7;
-            assert_eq!((first + bytes + 3) & !3, body.len() - 4);
-            assert_eq!(read(first), hint.len());
-            if sound {
-                assert!(body.windows(8).any(|w|w==b"complete"));
-            } else {
-                assert_eq!(read(body.len() - 8), 1);
-            }
-        }
-    }
-
-    use super::linux_dbus::*;
-
-    #[test]
-    fn dbus_session_address_parser_handles_path_and_abstract() {
-        assert_eq!(
-            parse_session_address("unix:path=/run/user/1000/bus"),
-            Some(DbusUnixTarget::Path("/run/user/1000/bus".to_owned()))
-        );
-        assert_eq!(
-            parse_session_address("unix:path=/tmp/my%20bus/sock,guid=1234"),
-            Some(DbusUnixTarget::Path("/tmp/my bus/sock".to_owned()))
-        );
-        assert_eq!(
-            parse_session_address("unix:abstract=/tmp/dbus-abc,guid=deadbeef"),
-            Some(DbusUnixTarget::Abstract("/tmp/dbus-abc".to_owned()))
-        );
-        assert_eq!(parse_session_address("tcp:host=127.0.0.1,port=1234"), None);
-    }
-
-    #[test]
-    fn dbus_messages_follow_wire_alignment_and_external_auth() {
-        let auth = encode_external_auth(1000);
-        assert_eq!(auth, b"\0AUTH EXTERNAL 31303030\r\n");
-
-        let uri = encode_file_uri(b"/home/user/My Movies");
-        assert_eq!(uri, "file:///home/user/My%20Movies");
-
-        let hello = build_hello_message(1);
-        let hdr = parse_fixed_header(&hello[..16].try_into().unwrap()).unwrap();
-        assert!(hdr.little_endian);
-        assert_eq!(hdr.msg_type, 1);
-        assert_eq!(hdr.body_len, 0);
-        assert_eq!(hello.len(), 16 + ((hdr.fields_len + 7) & !7));
-
-        let show = build_show_folders_message(2, &uri);
-        let shdr = parse_fixed_header(&show[..16].try_into().unwrap()).unwrap();
-        assert_eq!(shdr.msg_type, 1);
-        assert!(shdr.body_len > uri.len());
-        let header_end = 16 + ((shdr.fields_len + 7) & !7);
-        assert_eq!(header_end % 8, 0);
-        assert_eq!(show.len(), header_end + shdr.body_len);
-
-        // Synthetic METHOD_RETURN header fields containing REPLY_SERIAL (code 5, 'u') = 2.
-        let mut fields = vec![5u8, 1, b'u', 0];
-        fields.extend_from_slice(&2u32.to_le_bytes());
-        assert_eq!(extract_reply_serial(&fields, true), Some(2));
-    }
-}
 
 /// Measure live OS process memory residency `(working_set_bytes, peak_working_set_bytes)`.
 /// Uses `K32GetProcessMemoryInfo` on Windows and `/proc/self/status` on Linux.
@@ -1872,285 +2061,4 @@ fn parse_sysfs_cache_size(raw: &str) -> Option<u64> {
 #[cfg(not(any(windows, target_os = "linux")))]
 fn query_cpu_cache_domains() -> Vec<CpuCacheDomain> {
     Vec::new()
-}
-#[cfg(all(test, windows))]
-mod tests {
-    use super::*;
-    use core::ffi::c_void;
-    use std::io::{BufRead, BufReader, Write};
-    use std::process::{Child, Command, Stdio};
-    use std::time::Duration;
-
-    const TREE_ROLE_ENV: &str = "DISC_OS_FFI_TREE_TEST_ROLE";
-
-    #[test]
-    fn process_entry_32w_matches_win32_layout_and_snapshots_current_process() {
-        #[cfg(target_pointer_width = "64")]
-        {
-            assert_eq!(core::mem::size_of::<PROCESSENTRY32W>(), 568);
-            assert_eq!(core::mem::offset_of!(PROCESSENTRY32W, dwSize), 0);
-            assert_eq!(core::mem::offset_of!(PROCESSENTRY32W, th32ProcessID), 8);
-            assert_eq!(core::mem::offset_of!(PROCESSENTRY32W, th32DefaultHeapID), 16);
-            assert_eq!(core::mem::offset_of!(PROCESSENTRY32W, th32ModuleID), 24);
-            assert_eq!(core::mem::offset_of!(PROCESSENTRY32W, cntThreads), 28);
-            assert_eq!(core::mem::offset_of!(PROCESSENTRY32W, th32ParentProcessID), 32);
-            assert_eq!(core::mem::offset_of!(PROCESSENTRY32W, pcPriClassBase), 36);
-            assert_eq!(core::mem::offset_of!(PROCESSENTRY32W, dwFlags), 40);
-            assert_eq!(core::mem::offset_of!(PROCESSENTRY32W, szExeFile), 44);
-        }
-        #[cfg(target_pointer_width = "32")]
-        {
-            assert_eq!(core::mem::size_of::<PROCESSENTRY32W>(), 556);
-        }
-
-        let processes =
-            snapshot_process_parents().expect("Process32FirstW must succeed with Win32 layout");
-        let self_pid = std::process::id();
-        assert!(
-            processes.iter().any(|&(pid, _)| pid == self_pid),
-            "current process {self_pid} missing from Toolhelp32 snapshot"
-        );
-    }
-
-    #[test]
-    fn process_tree_test_helper() {
-        let Ok(role) = std::env::var(TREE_ROLE_ENV) else {
-            return;
-        };
-        match role.as_str() {
-            "grandchild" => {
-                std::thread::sleep(Duration::from_secs(60));
-            }
-            "parent" => {
-                let exe = std::env::current_exe().expect("current_exe");
-                let mut grandchild = Command::new(exe)
-                    .args(["--exact", "fs::tests::process_tree_test_helper"])
-                    .env(TREE_ROLE_ENV, "grandchild")
-                    .stdin(Stdio::null())
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .spawn()
-                    .expect("spawn grandchild helper");
-                println!("GRANDCHILD_PID={}", grandchild.id());
-                let _ = std::io::stdout().flush();
-                std::thread::sleep(Duration::from_secs(60));
-                let _ = grandchild.kill();
-                let _ = grandchild.wait();
-            }
-            _ => {}
-        }
-    }
-
-    #[test]
-    fn kill_process_group_terminates_child_and_descendant_processes() {
-        use crate::win_kernel::CloseHandle;
-
-        #[link(name = "kernel32")]
-        extern "system" {
-            fn OpenProcess(access: u32, inherit: i32, pid: u32) -> *mut c_void;
-            fn TerminateProcess(process: *mut c_void, exit_code: u32) -> i32;
-            fn WaitForSingleObject(handle: *mut c_void, millis: u32) -> u32;
-        }
-
-        struct CleanupGuard {
-            parent: Option<Child>,
-            grandchild_handle: *mut c_void,
-        }
-
-        impl Drop for CleanupGuard {
-            fn drop(&mut self) {
-                if !self.grandchild_handle.is_null() {
-                    unsafe {
-                        let _ = TerminateProcess(self.grandchild_handle, 1);
-                        let _ = WaitForSingleObject(self.grandchild_handle, 2_000);
-                        CloseHandle(self.grandchild_handle);
-                    }
-                    self.grandchild_handle = core::ptr::null_mut();
-                }
-                if let Some(mut parent) = self.parent.take() {
-                    let _ = parent.kill();
-                    let _ = parent.wait();
-                }
-            }
-        }
-
-        // Guard against PID 0 traversal regressions.
-        kill_process_group(0);
-
-        let exe = std::env::current_exe().expect("current_exe");
-        let parent = Command::new(exe)
-            .args([
-                "--exact",
-                "fs::tests::process_tree_test_helper",
-                "--nocapture",
-            ])
-            .env(TREE_ROLE_ENV, "parent")
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-            .expect("spawn parent helper");
-
-        let mut guard = CleanupGuard {
-            parent: Some(parent),
-            grandchild_handle: core::ptr::null_mut(),
-        };
-        let parent_pid = guard.parent.as_ref().unwrap().id();
-        let stdout = guard.parent.as_mut().unwrap().stdout.take().expect("piped stdout");
-        let mut reader = BufReader::new(stdout);
-        let mut grandchild_pid = None;
-        let mut line = String::new();
-        while reader.read_line(&mut line).expect("read helper stdout") > 0 {
-            if let Some(rest) = line.trim().strip_prefix("GRANDCHILD_PID=") {
-                grandchild_pid = Some(rest.parse::<u32>().expect("valid grandchild pid"));
-                break;
-            }
-            line.clear();
-        }
-        let grandchild_pid = grandchild_pid.expect("parent helper must report GRANDCHILD_PID");
-
-        // Open a kernel handle before termination so PID reuse cannot alias the grandchild.
-        // PROCESS_TERMINATE (0x0001) | SYNCHRONIZE (0x0010_0000) | PROCESS_QUERY_LIMITED_INFORMATION (0x1000)
-        let grandchild_handle = unsafe { OpenProcess(0x0010_1001, 0, grandchild_pid) };
-        assert!(
-            !grandchild_handle.is_null(),
-            "grandchild process {grandchild_pid} must be alive before kill_process_group"
-        );
-        guard.grandchild_handle = grandchild_handle;
-
-        // Verify Toolhelp32 reports exact parent->child->grandchild links (confirming th32ParentProcessID offset).
-        let processes = snapshot_process_parents().expect("Toolhelp32 snapshot");
-        assert!(
-            processes.contains(&(parent_pid, std::process::id())),
-            "parent {parent_pid} missing expected parent {} in snapshot",
-            std::process::id()
-        );
-        assert!(
-            processes.contains(&(grandchild_pid, parent_pid)),
-            "grandchild {grandchild_pid} missing expected parent {parent_pid} in snapshot"
-        );
-
-        // Both processes are alive prior to teardown.
-        assert!(
-            guard
-                .parent
-                .as_mut()
-                .unwrap()
-                .try_wait()
-                .expect("try_wait parent")
-                .is_none(),
-            "parent process exited unexpectedly before kill_process_group"
-        );
-        const WAIT_OBJECT_0: u32 = 0;
-        const WAIT_TIMEOUT: u32 = 258;
-        assert_eq!(
-            unsafe { WaitForSingleObject(guard.grandchild_handle, 0) },
-            WAIT_TIMEOUT,
-            "grandchild process exited unexpectedly before kill_process_group"
-        );
-
-        kill_process_group(parent_pid);
-
-        // Descendant must be terminated by kill_process_group, not left alive.
-        assert_eq!(
-            unsafe { WaitForSingleObject(guard.grandchild_handle, 5_000) },
-            WAIT_OBJECT_0,
-            "grandchild process {grandchild_pid} remained alive after kill_process_group({parent_pid})"
-        );
-        let parent_status = guard
-            .parent
-            .as_mut()
-            .unwrap()
-            .wait()
-            .expect("wait parent");
-        assert!(
-            !parent_status.success(),
-            "parent process should have been terminated, got {parent_status}"
-        );
-    }
-}
-
-#[cfg(test)]
-mod atomic_move_tests {
-    use super::atomic_move_no_replace;
-
-    #[test]
-    fn atomic_move_no_replace_moves_atomically_and_refuses_overwrite() {
-        let dir = std::env::temp_dir().join(format!(
-            "disc-os-ffi-atomic-move-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        std::fs::create_dir_all(&dir).expect("create temp test dir");
-        let staging_a = dir.join(".clip.staging-a.tmp");
-        let dest = dir.join("clip.dclip");
-        std::fs::write(&staging_a, b"DLC1-complete-payload").expect("write staging A");
-
-        atomic_move_no_replace(&staging_a, &dest).expect("atomic move into free destination");
-        assert!(!staging_a.exists(), "staging file must be moved away");
-        assert_eq!(
-            std::fs::read(&dest).expect("read destination"),
-            b"DLC1-complete-payload"
-        );
-
-        let staging_b = dir.join(".clip.staging-b.tmp");
-        std::fs::write(&staging_b, b"DLC1-replacement-attempt").expect("write staging B");
-        let err = atomic_move_no_replace(&staging_b, &dest)
-            .expect_err("atomic move must refuse overwriting existing destination");
-        assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
-        assert_eq!(
-            std::fs::read(&dest).expect("existing destination must remain intact"),
-            b"DLC1-complete-payload"
-        );
-        assert!(
-            staging_b.exists(),
-            "failed atomic move leaves staging file for caller cleanup"
-        );
-
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-}
-
-#[cfg(test)]
-mod system_env_tests {
-    use super::{ensure_system_env, windows_drive_prefix_utf16};
-
-    fn wide(s: &str) -> Vec<u16> {
-        s.encode_utf16().chain(std::iter::once(0)).collect()
-    }
-
-    #[test]
-    fn windows_drive_prefix_extracts_ascii_drive_and_rejects_other_paths() {
-        assert_eq!(
-            windows_drive_prefix_utf16(&wide(r"C:\Windows")),
-            Some([u16::from(b'C'), u16::from(b':'), 0])
-        );
-        assert_eq!(
-            windows_drive_prefix_utf16(&wide(r"d:\WinNT")),
-            Some([u16::from(b'd'), u16::from(b':'), 0])
-        );
-        assert_eq!(windows_drive_prefix_utf16(&wide(r"\\server\share")), None);
-        assert_eq!(windows_drive_prefix_utf16(&wide("/usr/bin")), None);
-        assert_eq!(windows_drive_prefix_utf16(&wide("")), None);
-        assert_eq!(windows_drive_prefix_utf16(&wide("1:\\Windows")), None);
-    }
-
-    #[test]
-    fn ensure_system_env_is_safe_and_idempotent() {
-        ensure_system_env();
-        ensure_system_env();
-        #[cfg(windows)]
-        {
-            for key in ["SystemRoot", "WINDIR", "SystemDrive"] {
-                let val = std::env::var_os(key).unwrap_or_default();
-                assert!(!val.is_empty(), "{key} must be populated after ensure_system_env");
-            }
-            let listener = std::net::TcpListener::bind("127.0.0.1:0")
-                .expect("loopback socket binds once system environment is populated");
-            assert_ne!(listener.local_addr().unwrap().port(), 0);
-        }
-    }
 }

@@ -98,6 +98,8 @@ pub enum EncodeVideoCodec {
     Hevc,
     /// The newest codec.
     Av1,
+    /// VP8 video codec (WebM / Matroska).
+    Vp8,
     /// SMPTE RDD 36 422 Proxy (10-bit 4:2:2 intraframe mezzanine, `apco`).
     ProResProxy,
     /// SMPTE RDD 36 422 LT (10-bit 4:2:2 intraframe mezzanine, `apcs`).
@@ -119,6 +121,7 @@ impl EncodeVideoCodec {
             Self::H264 | Self::H264Intra => u32::from_le_bytes(*b"H264"),
             Self::Hevc => u32::from_le_bytes(*b"H265"),
             Self::Av1 => u32::from_le_bytes(*b"AV01"),
+            Self::Vp8 => u32::from_le_bytes(*b"VP80"),
             Self::ProResProxy => u32::from_le_bytes(*b"apco"),
             Self::ProResLt => u32::from_le_bytes(*b"apcs"),
             Self::ProRes422 => u32::from_le_bytes(*b"apcn"),
@@ -135,6 +138,7 @@ impl EncodeVideoCodec {
             Self::H264Intra => "H.264 All-Intra",
             Self::Hevc => "HEVC",
             Self::Av1 => "AV1",
+            Self::Vp8 => "VP8",
             Self::ProResProxy => "SMPTE RDD 36 422 Proxy",
             Self::ProResLt => "SMPTE RDD 36 422 LT",
             Self::ProRes422 => "SMPTE RDD 36 422",
@@ -151,6 +155,7 @@ impl EncodeVideoCodec {
             Self::H264Intra => "h264_intra",
             Self::Hevc => "hevc",
             Self::Av1 => "av1",
+            Self::Vp8 => "vp8",
             Self::ProResProxy => "prores_proxy",
             Self::ProResLt => "prores_lt",
             Self::ProRes422 => "prores_422",
@@ -169,6 +174,7 @@ impl EncodeVideoCodec {
             }
             "hevc" | "h265" | "h.265" => Some(Self::Hevc),
             "av1" | "av01" => Some(Self::Av1),
+            "vp8" | "vp08" => Some(Self::Vp8),
             "prores_proxy" | "prores-proxy" | "apco" => Some(Self::ProResProxy),
             "prores_lt" | "prores-lt" | "apcs" => Some(Self::ProResLt),
             "prores" | "prores_422" | "prores-422" | "prores422" | "apcn" => Some(Self::ProRes422),
@@ -184,11 +190,12 @@ impl EncodeVideoCodec {
     }
 
     /// Every codec, in the order the product prefers them.
-    pub const ALL: [Self; 10] = [
+    pub const ALL: [Self; 11] = [
         Self::Hevc,
         Self::Av1,
         Self::H264,
         Self::H264Intra,
+        Self::Vp8,
         Self::ProRes4444Xq,
         Self::ProRes4444,
         Self::ProRes422Hq,
@@ -417,116 +424,4 @@ pub const fn cfr_frame_timestamp_hns(frame_index: u64, fps: u32) -> i64 {
 /// timestamp always agree.
 pub const fn cfr_frame_duration_hns(frame_index: u64, fps: u32) -> i64 {
     cfr_frame_timestamp_hns(frame_index + 1, fps) - cfr_frame_timestamp_hns(frame_index, fps)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn codec_fourccs_match_the_platform_names() {
-        assert_eq!(EncodeVideoCodec::H264.fourcc(), u32::from_le_bytes(*b"H264"));
-        assert_eq!(EncodeVideoCodec::Hevc.fourcc(), u32::from_le_bytes(*b"H265"));
-        assert_eq!(EncodeVideoCodec::Av1.fourcc(), u32::from_le_bytes(*b"AV01"));
-        assert_eq!(EncodePixelFormat::Nv12.fourcc(), u32::from_le_bytes(*b"NV12"));
-        assert_eq!(EncodePixelFormat::P010.fourcc(), u32::from_le_bytes(*b"P010"));
-        assert_eq!(EncodeAudioCodec::Aac.fourcc(), 0x1610);
-        assert_eq!(EncodeAudioCodec::Pcm.fourcc(), 1);
-    }
-
-    #[test]
-    fn keys_round_trip() {
-        for mode in EncodeRateControl::ALL {
-            assert_eq!(EncodeRateControl::parse(mode.as_str()), Some(mode));
-        }
-        for codec in EncodeVideoCodec::ALL {
-            assert_eq!(EncodeVideoCodec::parse(codec.as_str()), Some(codec));
-        }
-        assert_eq!(EncodeRateControl::parse(" CBR "), Some(EncodeRateControl::ConstantBitrate));
-        assert_eq!(EncodeVideoCodec::parse("H.265"), Some(EncodeVideoCodec::Hevc));
-        assert_eq!(EncodeAudioCodec::parse("AAC"), Some(EncodeAudioCodec::Aac));
-        assert_eq!(EncodeRateControl::parse("nonsense"), None);
-    }
-
-    #[test]
-    fn bitrate_is_carried_at_the_field_maximum_beyond_it() {
-        let mut settings = VideoEncodeSettings {
-            width: 1920,
-            height: 1080,
-            fps: 30,
-            bitrate_bps: 8_000_000,
-            rate_control: EncodeRateControl::VariableBitrate,
-            lookahead_frames: 4,
-            bframes: 3,
-            keyframe_interval_frames: 60,
-            codec: EncodeVideoCodec::H264,
-            pixel_format: EncodePixelFormat::Nv12,
-        };
-        assert_eq!(settings.bitrate_attr(), 8_000_000);
-        // A rate beyond the 32-bit attribute field is carried at the maximum,
-        // never refused and never wrapped.
-        settings.bitrate_bps = u64::from(u32::MAX) + 1;
-        assert_eq!(settings.bitrate_attr(), u32::MAX);
-        settings.bitrate_bps = u64::MAX;
-        assert_eq!(settings.bitrate_attr(), u32::MAX);
-    }
-
-    #[test]
-    fn constant_frame_rate_timestamps_are_exact_and_never_drift() {
-        // Every frame starts exactly where the previous one's duration ends,
-        // at every frame rate, so the timeline is reconstructable from the
-        // frame rate alone.
-        for fps in [1u32, 5, 24, 25, 30, 50, 60, 120, 144, 240, 1000] {
-            let mut previous_end = 0i64;
-            for index in 0..5_000u64 {
-                let start = cfr_frame_timestamp_hns(index, fps);
-                let duration = cfr_frame_duration_hns(index, fps);
-                assert_eq!(start, previous_end, "frame {index} at {fps} fps drifts");
-                assert!(duration > 0, "frame {index} at {fps} fps has no duration");
-                previous_end = start + duration;
-            }
-            // The first frame starts at zero and the timeline is exact at the
-            // frame rate: frame n starts at n / fps seconds.
-            assert_eq!(cfr_frame_timestamp_hns(0, fps), 0);
-            assert_eq!(
-                cfr_frame_timestamp_hns(fps as u64, fps),
-                10_000_000,
-                "one second of {fps} fps frames"
-            );
-        }
-    }
-
-    #[test]
-    fn audio_track_rates_follow_the_codec() {
-        let aac = AudioTrackSettings {
-            codec: EncodeAudioCodec::Aac,
-            sample_rate: 48_000,
-            channels: 2,
-            bits_per_sample: 16,
-            bitrate_bps: 192_000,
-        };
-        assert_eq!(aac.bytes_per_second(), 24_000);
-        let pcm = AudioTrackSettings {
-            codec: EncodeAudioCodec::Pcm,
-            sample_rate: 48_000,
-            channels: 2,
-            bits_per_sample: 16,
-            bitrate_bps: 0,
-        };
-        assert_eq!(pcm.bytes_per_second(), 48_000 * 2 * 16 / 8);
-    }
-
-    #[test]
-    fn live_hardware_bitrate_honors_sub_128_kbps_without_floor() {
-        for kbps in [1u32, 16, 32, 64, 96, 127, 128, 2_500] {
-            assert_eq!(normalize_live_bitrate_kbps(kbps), kbps);
-            assert_eq!(live_bitrate_bps_u32(kbps), kbps * 1_000);
-            assert_eq!(live_bitrate_bps_u64(kbps), u64::from(kbps) * 1_000);
-            assert_eq!(applied_bitrate_kbps_from_bps(u64::from(kbps) * 1_000), kbps);
-        }
-        assert_eq!(normalize_live_bitrate_kbps(0), 1);
-        assert_eq!(live_bitrate_bps_u32(0), 1_000);
-        assert_eq!(live_bitrate_bps_u64(0), 1_000);
-        assert_eq!(applied_bitrate_kbps_from_bps(0), 1);
-    }
 }

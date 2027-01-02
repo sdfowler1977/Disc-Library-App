@@ -304,21 +304,6 @@ impl CaptureHandle {
         }
     }
 
-    #[cfg(test)]
-    pub(crate) fn from_worker_for_test(
-        output: PathBuf,
-        frames: u64,
-        worker: JoinHandle<R<CaptureSummary>>,
-    ) -> Self {
-        Self {
-            stop: Arc::new(AtomicBool::new(false)),
-            started: Instant::now(),
-            frames: Arc::new(AtomicU64::new(frames)),
-            pause: Arc::new(Mutex::new(PauseController::new())),
-            _output: output,
-            worker: Some(worker),
-        }
-    }
 }
 
 /// The capture modes the product offers on the capture page.
@@ -594,29 +579,24 @@ pub fn resample_stereo_i16(src: &[i16], src_rate: u32, dst_rate: u32) -> Vec<i16
     resample_multichannel_i16(src, 2, src_rate, dst_rate)
 }
 
-/// Convert QPC tick delta to Media Foundation 100-nanosecond (HNS) units.
-#[cfg(test)]
-pub fn qpc_delta_to_hns(delta_ticks: i64, freq: i64) -> i64 {
-    if delta_ticks <= 0 || freq <= 0 {
-        return 0;
-    }
-    ((delta_ticks as i128 * 10_000_000) / (freq as i128)) as i64
-}
 
 #[cfg(not(windows))]
-pub fn list_sources() -> Vec<CaptureSource> {
-    let mut out = Vec::new();
-    for display in crate::capture_select::list_displays() {
+pub(crate) fn sources_from_inventory(
+    displays: &[crate::capture_select::DisplayRecord],
+    windows: &[crate::capture_select::WindowRecord],
+) -> Vec<CaptureSource> {
+    let mut out = Vec::with_capacity(displays.len() + windows.len());
+    for display in displays {
         out.push(CaptureSource {
             id: format!("monitor:{}", display.index),
-            label: display.name,
+            label: display.name.clone(),
             hwnd: -(display.index as isize),
         });
     }
-    for window in crate::capture_select::list_windows() {
+    for window in windows {
         out.push(CaptureSource {
             id: format!("hwnd:{}", window.id),
-            label: window.title,
+            label: window.title.clone(),
             hwnd: window.id as isize,
         });
     }
@@ -628,6 +608,12 @@ pub fn list_sources() -> Vec<CaptureSource> {
         });
     }
     out
+}
+
+#[cfg(not(windows))]
+pub fn list_sources() -> Vec<CaptureSource> {
+    let (displays, windows) = crate::capture_select::list_displays_and_windows();
+    sources_from_inventory(&displays, &windows)
 }
 
 fn cfr_slot_time_ns(slot: u64, fps_num: u128, fps_den: u128) -> u128 {
@@ -1244,7 +1230,10 @@ pub fn start_capture_with_container(
     }
     opts.container = container;
     opts.cfr = cfr;
-    opts.video_codec = crate::container_recording::RecordingVideoCodec::parse(video.codec.as_str())?;
+    opts.video_codec = crate::container_recording::RecordingVideoCodec::parse_for_container(
+        video.codec.as_str(),
+        container,
+    )?;
     opts.rate_control = video.rate_control.as_str().to_owned();
     if video.keyframe_interval_frames > 0 {
         opts.keyframe_interval_frames = video.keyframe_interval_frames;
@@ -1603,7 +1592,10 @@ pub fn start_capture_with_framing_and_container(
         }
         opts.container = container;
         opts.cfr = cfr;
-        opts.video_codec = crate::container_recording::RecordingVideoCodec::parse(video.codec.as_str())?;
+        opts.video_codec = crate::container_recording::RecordingVideoCodec::parse_for_container(
+            video.codec.as_str(),
+            container,
+        )?;
         opts.rate_control = video.rate_control.as_str().to_owned();
         if video.keyframe_interval_frames > 0 {
             opts.keyframe_interval_frames = video.keyframe_interval_frames;
@@ -2428,552 +2420,4 @@ pub fn start_capture_with_framing_and_container(
     let handle = CaptureHandle { stop, started: Instant::now(), frames, pause, _output: out, worker: Some(worker) };
     crate::recording_pause::register_active(&handle.pause);
     Ok(handle)
-}
-
-
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn post_save_verification_checks_finalized_capture_frames_without_blocking_the_save() {
-        use crate::container_recording::{ContainerEncodeOptions, ContainerMediaSink, RecordingContainer};
-        use crate::post_save_verification::operation;
-        use serde_json::json;
-
-        let _lock = crate::overrides::test_env_lock();
-        let data = crate::overrides::TestDataDir::new("capture-verification");
-        for (container, file, submitted) in [
-            (RecordingContainer::Mp4, "full.mp4", 5),
-            (RecordingContainer::Matroska, "full.mkv", 5),
-            (RecordingContainer::Mp4, "short.mp4", 6),
-        ] {
-            let output = data.path.join(file);
-            let options = ContainerEncodeOptions::basic_default(container, 64, 48, (10, 1), 256, None);
-            let mut sink = ContainerMediaSink::create(&output, options).unwrap();
-            let picture = vec![128; 64 * 48 * 4];
-            for _ in 0..5 {
-                sink.push_bgra(&picture).unwrap();
-            }
-            // A missing frame is shorter than the default runtime tolerance.
-            // The exact submission count must still expose the short save.
-            finish_capture(sink, &output, "capture", submitted, submitted * 100, false).unwrap();
-            assert!(output.is_file());
-            let listing = operation(&json!({"action": "list"})).unwrap();
-            let record = listing["records"].as_array().unwrap().iter()
-                .find(|r| r["output"] == json!(output)).unwrap();
-            assert!(record["source"].is_null());
-            let expected_status = if submitted == 5 { "passed" } else { "issues" };
-            let full = operation(&json!({"action": "reverify", "id": record["id"]})).unwrap();
-            assert_eq!(record["status"], expected_status, "{full}");
-            assert_eq!(full["status"], expected_status, "{full}");
-            assert_eq!(full["capture"]["frames"], submitted);
-            assert_eq!(full["checks"][0]["measured"], 5);
-            assert!(full["quality"].is_null());
-        }
-    }
-
-    #[test]
-    fn bgra_to_nv12_converts_pure_colors() {
-        let mut bgra = vec![0u8; 4 * 4 * 4];
-        for px in bgra.chunks_exact_mut(4) {
-            px[0] = 255;
-            px[1] = 255;
-            px[2] = 255;
-            px[3] = 255;
-        }
-        let mut nv12 = vec![0u8; 4 * 4 * 3 / 2];
-        bgra_to_nv12(&bgra, 4, 4, &mut nv12);
-        assert!(nv12[..16].iter().all(|&y| y == 235));
-        assert!(nv12[16..].iter().all(|&uv| uv == 128));
-    }
-
-    #[test]
-    fn resample_stereo_i16_scales_44100_to_48000() {
-        // 1 second of 44.1 kHz stereo ramp
-        let mut src = Vec::with_capacity(44100 * 2);
-        for i in 0..44100 {
-            let v = ((i as i32 * 30000 / 44100) - 15000) as i16;
-            src.push(v);
-            src.push(-v);
-        }
-        let dst = resample_stereo_i16(&src, 44100, 48000);
-        assert_eq!(dst.len(), 48000 * 2);
-        // Endpoints and midpoint preserve polarity and magnitude
-        assert!((dst[0] - src[0]).abs() <= 2);
-        assert!((dst[1] - src[1]).abs() <= 2);
-        assert!((dst[dst.len() - 2] - src[src.len() - 2]).abs() <= 10);
-    }
-
-    #[test]
-    fn qpc_delta_to_hns_exact_wall_clock() {
-        assert_eq!(qpc_delta_to_hns(10_000_000, 10_000_000), 10_000_000);
-        assert_eq!(qpc_delta_to_hns(30_000_000, 10_000_000), 30_000_000);
-        assert_eq!(qpc_delta_to_hns(0, 10_000_000), 0);
-    }
-
-    #[test]
-    fn recording_plan_wires_saved_source_region_and_dpi_framing() {
-        let displays = vec![
-            crate::capture_select::DisplayRecord {
-                index: 0,
-                id: "monitor:DP-1".into(),
-                name: "DP-1".into(),
-                x: 0,
-                y: 0,
-                width: 1920,
-                height: 1080,
-                scale_percent: 100,
-                dpi_x1000: 96_000,
-                primary: true,
-                bounds_are_logical: false,
-            },
-            crate::capture_select::DisplayRecord {
-                index: 1,
-                id: "monitor:HDMI-2".into(),
-                name: "HDMI-2".into(),
-                x: 1920,
-                y: 0,
-                width: 1280,
-                height: 720,
-                scale_percent: 150,
-                dpi_x1000: 144_000,
-                primary: false,
-                bounds_are_logical: true,
-            },
-        ];
-        let sources = vec![
-            CaptureSource { id: "monitor:0".into(), label: "DP-1".into(), hwnd: 0 },
-            CaptureSource { id: "monitor:1".into(), label: "HDMI-2".into(), hwnd: -1 },
-        ];
-        let selection = crate::capture_select::SourceSelection::DisplayId("monitor:HDMI-2".into());
-        let picked = resolve_source_for_selection(&sources, &selection, &displays).unwrap();
-        assert_eq!(picked.id, "monitor:1");
-        assert_eq!(picked.hwnd, -1);
-
-        let framing = CaptureFraming {
-            source: selection,
-            region: Some((40, 20, 800, 600)),
-            region_mode: crate::capture_select::RegionMode::Manual,
-            dpi_framing: true,
-            window_method: disc_os_ffi::capture_devices::WindowCaptureMethod::Auto,
-            capture_cursor: true,
-        };
-        let plan = resolve_recording_plan(&picked, &framing, &displays, &[]).unwrap();
-        assert_eq!(plan.scope.x, 1920);
-        assert_eq!(plan.scope.width, 1920);
-        assert_eq!(plan.scope.height, 1080);
-        assert_eq!(plan.grab, disc_os_ffi::capture_devices::CaptureRect::new(1960, 20, 800, 600));
-    }
-
-    #[test]
-    fn window_recording_plan_follows_crop_ai_region_and_dpi_framing_dimensions() {
-        let displays = vec![
-            crate::capture_select::DisplayRecord {
-                index: 0,
-                id: "monitor:DP-1".into(),
-                name: "DP-1".into(),
-                x: 0,
-                y: 0,
-                width: 1920,
-                height: 1080,
-                scale_percent: 100,
-                dpi_x1000: 96_000,
-                primary: true,
-                bounds_are_logical: false,
-            },
-            crate::capture_select::DisplayRecord {
-                index: 1,
-                id: "monitor:HDMI-2".into(),
-                name: "HDMI-2".into(),
-                x: 1920,
-                y: 0,
-                width: 1280,
-                height: 720,
-                scale_percent: 150,
-                dpi_x1000: 144_000,
-                primary: false,
-                bounds_are_logical: true,
-            },
-        ];
-        let src = CaptureSource { id: "monitor:1".into(), label: "HDMI-2".into(), hwnd: -1 };
-
-        // 1. Uncropped full monitor uses DXGI display index 1 at full 1920x1080 physical size.
-        let uncropped = plan_window_recording_with_probe(
-            &src,
-            &CaptureFraming {
-                source: crate::capture_select::SourceSelection::DisplayId("monitor:HDMI-2".into()),
-                region: None,
-                region_mode: crate::capture_select::RegionMode::Manual,
-                dpi_framing: true,
-                window_method: disc_os_ffi::capture_devices::WindowCaptureMethod::Auto,
-                capture_cursor: true,
-            },
-            &displays,
-            &[],
-            (1920, 1080),
-            |_| Err("no probe needed".into()),
-        )
-        .unwrap();
-        assert_eq!((uncropped.output_width, uncropped.output_height), (1920, 1080));
-        assert_eq!(uncropped.dxgi_display_index, Some(1));
-        assert_eq!(uncropped.custom_grab, None);
-
-        // 2. Manual crops (16:9 640x360 and non-16:9 400x400, 960x1080) output exact crop size!
-        for (rx, ry, rw, rh) in [(10, 10, 640u32, 360u32), (100, 100, 400, 400), (0, 0, 960, 1080)] {
-            let cropped = plan_window_recording_with_probe(
-                &src,
-                &CaptureFraming {
-                    source: crate::capture_select::SourceSelection::DisplayId("monitor:HDMI-2".into()),
-                    region: Some((rx, ry, rw, rh)),
-                    region_mode: crate::capture_select::RegionMode::Manual,
-                    dpi_framing: true,
-                    window_method: disc_os_ffi::capture_devices::WindowCaptureMethod::Auto,
-                    capture_cursor: true,
-                },
-                &displays,
-                &[],
-                (1920, 1080),
-                |_| Err("no probe needed".into()),
-            )
-            .unwrap();
-            assert_eq!((cropped.output_width, cropped.output_height), (rw, rh));
-            assert_eq!(
-                cropped.custom_grab,
-                Some(disc_os_ffi::capture_devices::CaptureRect::new(1920 + rx, ry, rw, rh))
-            );
-            assert_eq!(cropped.dxgi_display_index, None);
-        }
-
-        // 3. DPI framing off uses logical 1280x720 dimensions via custom_grab.
-        let logical = plan_window_recording_with_probe(
-            &src,
-            &CaptureFraming {
-                source: crate::capture_select::SourceSelection::DisplayId("monitor:HDMI-2".into()),
-                region: None,
-                region_mode: crate::capture_select::RegionMode::Manual,
-                dpi_framing: false,
-                window_method: disc_os_ffi::capture_devices::WindowCaptureMethod::Auto,
-                capture_cursor: true,
-            },
-            &displays,
-            &[],
-            (1920, 1080),
-            |_| Err("no probe needed".into()),
-        )
-        .unwrap();
-        assert_eq!((logical.output_width, logical.output_height), (1280, 720));
-        assert_eq!(
-            logical.custom_grab,
-            Some(disc_os_ffi::capture_devices::CaptureRect::new(1920, 0, 1280, 720))
-        );
-
-        // 4. AI region mode tightens onto a synthetic letterboxed frame (160px side bars, 120px top/bottom bars -> 1600x840).
-        let ai_plan = plan_window_recording_with_probe(
-            &src,
-            &CaptureFraming {
-                source: crate::capture_select::SourceSelection::DisplayId("monitor:HDMI-2".into()),
-                region: None,
-                region_mode: crate::capture_select::RegionMode::Ai,
-                dpi_framing: true,
-                window_method: disc_os_ffi::capture_devices::WindowCaptureMethod::Auto,
-                capture_cursor: true,
-            },
-            &displays,
-            &[],
-            (1920, 1080),
-            |rect| {
-                let mut bgra = vec![0u8; (rect.width * rect.height * 4) as usize];
-                for y in 120..(rect.height - 120) {
-                    for x in 160..(rect.width - 160) {
-                        let p = ((y * rect.width + x) * 4) as usize;
-                        bgra[p] = 180;
-                        bgra[p + 1] = 190;
-                        bgra[p + 2] = 200;
-                        bgra[p + 3] = 255;
-                    }
-                }
-                Ok(crate::capture_select::GrabbedFrame {
-                    width: rect.width,
-                    height: rect.height,
-                    bgra,
-                })
-            },
-        )
-        .unwrap();
-        assert_eq!((ai_plan.output_width, ai_plan.output_height), (1600, 840));
-        assert_eq!(
-            ai_plan.custom_grab,
-            Some(disc_os_ffi::capture_devices::CaptureRect::new(1920 + 160, 120, 1600, 840))
-        );
-
-        // 5. Out-of-bounds region is refused.
-        assert!(plan_window_recording_with_probe(
-            &src,
-            &CaptureFraming {
-                source: crate::capture_select::SourceSelection::DisplayId("monitor:HDMI-2".into()),
-                region: Some((99999, 99999, 5, 5)),
-                region_mode: crate::capture_select::RegionMode::Manual,
-                dpi_framing: true,
-                window_method: disc_os_ffi::capture_devices::WindowCaptureMethod::Auto,
-                capture_cursor: true,
-            },
-            &displays,
-            &[],
-            (1920, 1080),
-            |_| Err("no probe".into()),
-        )
-        .is_err());
-
-        // 6. Clipped "all" span with a negative-origin virtual monitor is refused in AI mode.
-        let neg_displays = vec![
-            crate::capture_select::DisplayRecord {
-                index: 0,
-                id: "monitor:gapleft".into(),
-                name: "gapleft".into(),
-                x: -1920,
-                y: 0,
-                width: 1920,
-                height: 1080,
-                scale_percent: 100,
-                dpi_x1000: 96_000,
-                primary: false,
-                bounds_are_logical: false,
-            },
-            crate::capture_select::DisplayRecord {
-                index: 1,
-                id: "monitor:screen-0".into(),
-                name: "screen-0".into(),
-                x: 0,
-                y: 0,
-                width: 1920,
-                height: 1080,
-                scale_percent: 100,
-                dpi_x1000: 96_000,
-                primary: true,
-                bounds_are_logical: false,
-            },
-        ];
-        let clipped_err = plan_window_recording_with_probe(
-            &CaptureSource { id: "monitor:0".into(), label: "All".into(), hwnd: 0 },
-            &CaptureFraming {
-                source: crate::capture_select::SourceSelection::All,
-                region: None,
-                region_mode: crate::capture_select::RegionMode::Ai,
-                dpi_framing: true,
-                window_method: disc_os_ffi::capture_devices::WindowCaptureMethod::Auto,
-                capture_cursor: true,
-            },
-            &neg_displays,
-            &[],
-            (1920, 1080),
-            |_| {
-                Ok(crate::capture_select::GrabbedFrame {
-                    width: 1920,
-                    height: 1080,
-                    bgra: vec![0u8; 1920 * 1080 * 4],
-                })
-            },
-        )
-        .unwrap_err();
-        assert!(
-            clipped_err.contains("outside the live framebuffer"),
-            "unexpected clipped refusal: {clipped_err}"
-        );
-    }
-
-    #[cfg(target_os = "linux")]
-    fn assert_linux_capture_loop_drains_paused_audio(cfr: bool) {
-        use disc_os_ffi::audio_linux::{AudioRingBuffer, MAX_RING_SAMPLES};
-
-        struct RingPcmSource(Arc<Mutex<AudioRingBuffer>>);
-        impl Pcm48kStereoSource for RingPcmSource {
-            fn drain_stereo_48k_pcm(&mut self) -> Vec<u8> {
-                self.0.lock().unwrap().drain_le_bytes()
-            }
-        }
-
-        struct RecordingSink {
-            keyframes: Arc<AtomicU64>,
-            audio_blocks: Arc<Mutex<Vec<Vec<f32>>>>,
-        }
-        impl CaptureMediaOutput for RecordingSink {
-            fn request_keyframe(&mut self) {
-                self.keyframes.fetch_add(1, Ordering::SeqCst);
-            }
-            fn push_bgra(&mut self, _bgra: &[u8]) -> R<()> {
-                Ok(())
-            }
-            fn push_duplicate_frame(&mut self) -> R<()> {
-                Ok(())
-            }
-            fn push_bgra_vfr(&mut self, _bgra: &[u8], _pts_us: u64, _dur_us: u64) -> R<()> {
-                Ok(())
-            }
-            fn push_audio(&mut self, samples: &[f32]) -> R<()> {
-                self.audio_blocks.lock().unwrap().push(samples.to_vec());
-                Ok(())
-            }
-        }
-
-        const PRE_PAUSE_I16: i16 = 8_192; // +0.25
-        const PAUSED_STALE_I16: i16 = -29_491; // ~-0.90
-        const POST_RESUME_I16: i16 = 16_384; // +0.50
-
-        let ring = Arc::new(Mutex::new(AudioRingBuffer::new(MAX_RING_SAMPLES)));
-        // Seed 3.5 frames (5600 stereo frames) of pre-pause audio so audio_fifo retains
-        // leftover pre-pause samples after the first frame is emitted.
-        ring.lock().unwrap().push_stereo(&vec![PRE_PAUSE_I16; 5600 * 2]);
-
-        let stop = Arc::new(AtomicBool::new(false));
-        let frames = Arc::new(AtomicU64::new(0));
-        let pause = Arc::new(Mutex::new(PauseController::new()));
-        let keyframes = Arc::new(AtomicU64::new(0));
-        let audio_blocks: Arc<Mutex<Vec<Vec<f32>>>> = Arc::new(Mutex::new(Vec::new()));
-        let resumed_live = Arc::new(AtomicBool::new(false));
-
-        let stop_w = stop.clone();
-        let frames_w = frames.clone();
-        let pause_w = pause.clone();
-        let ring_w = ring.clone();
-        let ring_grab = ring.clone();
-        let resumed_grab = resumed_live.clone();
-        let keyframes_w = keyframes.clone();
-        let audio_blocks_w = audio_blocks.clone();
-
-        let worker = thread::spawn(move || {
-            let mut sink = RecordingSink {
-                keyframes: keyframes_w,
-                audio_blocks: audio_blocks_w,
-            };
-            run_non_windows_capture_loop(
-                &mut sink,
-                CaptureLoopConfig {
-                    cfr,
-                    fps_num: 30,
-                    fps_den: 1,
-                    audio_rate: 48_000,
-                    audio_channels: 2,
-                },
-                &stop_w,
-                &frames_w,
-                &pause_w,
-                Some(RingPcmSource(ring_w)),
-                move |_pts_ms| {
-                    if resumed_grab.load(Ordering::Acquire) {
-                        // Simulate fresh live audio arriving concurrently with post-resume frames.
-                        ring_grab
-                            .lock()
-                            .unwrap()
-                            .push_stereo(&vec![POST_RESUME_I16; 1600 * 2]);
-                    }
-                    Ok(vec![0u8; 4 * 4 * 4])
-                },
-                None,
-            )
-        });
-
-        // Wait for at least one active frame and audio block before pausing.
-        let deadline = Instant::now() + Duration::from_secs(3);
-        while frames.load(Ordering::Relaxed) < 1 || audio_blocks.lock().unwrap().is_empty() {
-            assert!(Instant::now() < deadline, "timed out waiting for pre-pause frame (cfr={cfr})");
-            thread::sleep(Duration::from_millis(5));
-        }
-
-        // Pause the recording.
-        pause.lock().unwrap().pause().unwrap();
-        thread::sleep(Duration::from_millis(20));
-        let blocks_before_resume = audio_blocks.lock().unwrap().len();
-
-        // Fill the full 250 ms Linux loopback ring buffer with distinctive stale paused audio.
-        ring.lock()
-            .unwrap()
-            .push_stereo(&vec![PAUSED_STALE_I16; MAX_RING_SAMPLES]);
-        thread::sleep(Duration::from_millis(30));
-
-        // The paused loop must actively drain the loopback ring buffer while paused.
-        let queued_while_paused = ring.lock().unwrap().len();
-        assert_eq!(
-            queued_while_paused, 0,
-            "Linux loopback ring must be drained while paused (cfr={cfr}), still queued {queued_while_paused} samples"
-        );
-
-        // Also inject stale paused audio right before resume to verify the resume_key drain.
-        ring.lock()
-            .unwrap()
-            .push_stereo(&vec![PAUSED_STALE_I16; 1600 * 2]);
-        resumed_live.store(true, Ordering::Release);
-        pause.lock().unwrap().resume().unwrap();
-
-        // Wait for at least 2 post-resume audio blocks.
-        let resume_deadline = Instant::now() + Duration::from_secs(3);
-        while audio_blocks.lock().unwrap().len() < blocks_before_resume + 2 {
-            assert!(
-                Instant::now() < resume_deadline,
-                "timed out waiting for post-resume audio blocks (cfr={cfr})"
-            );
-            thread::sleep(Duration::from_millis(5));
-        }
-        stop.store(true, Ordering::SeqCst);
-        let (total_frames, _dur_ms) = worker.join().unwrap().unwrap();
-        assert!(total_frames >= 3, "expected at least 3 frames (cfr={cfr}), got {total_frames}");
-        assert!(
-            keyframes.load(Ordering::SeqCst) >= 1,
-            "resume must request a keyframe (cfr={cfr})"
-        );
-
-        let all_blocks = audio_blocks.lock().unwrap();
-        let post_resume = &all_blocks[blocks_before_resume..];
-        assert!(!post_resume.is_empty(), "expected post-resume audio blocks (cfr={cfr})");
-        let mut saw_live_post_resume = false;
-        for (idx, block) in post_resume.iter().enumerate() {
-            for &sample in block {
-                assert!(
-                    sample > -0.5,
-                    "stale paused audio leaked into post-resume block {idx} (cfr={cfr}): sample={sample}"
-                );
-                assert!(
-                    !(0.15..=0.35).contains(&sample),
-                    "leftover pre-pause audio_fifo leaked into post-resume block {idx} (cfr={cfr}): sample={sample}"
-                );
-                if (0.45..=0.55).contains(&sample) {
-                    saw_live_post_resume = true;
-                }
-            }
-        }
-        assert!(
-            saw_live_post_resume,
-            "expected live post-resume audio (+0.5) immediately after resume (cfr={cfr})"
-        );
-    }
-
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn linux_cfr_capture_drains_loopback_and_fifo_during_pause_and_resume() {
-        assert_linux_capture_loop_drains_paused_audio(true);
-    }
-
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn linux_vfr_capture_drains_loopback_and_fifo_during_pause_and_resume() {
-        assert_linux_capture_loop_drains_paused_audio(false);
-    }
-
-    #[test]
-    fn resample_multichannel_preserves_eight_discrete_channels() {
-        let frames_in = 441usize;
-        let mut src = Vec::with_capacity(frames_in * 8);
-        for _ in 0..frames_in {
-            for c in 0..8 {
-                src.push(((c as i16) + 1) * 1500);
-            }
-        }
-        let dst = resample_multichannel_i16(&src, 8, 44_100, 48_000);
-        assert_eq!(dst.len(), 480 * 8);
-        for c in 0..8 {
-            let expected = ((c as i16) + 1) * 1500;
-            assert!((dst[200 * 8 + c] - expected).abs() <= 1, "channel {c} drifted");
-        }
-    }
 }

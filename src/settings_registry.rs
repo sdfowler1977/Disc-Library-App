@@ -910,7 +910,9 @@ pub fn validate_source_filters_json(raw: &str) -> Result<(), String> {
                 | "expander_enabled"
                 | "eq_enabled"
                 | "compressor_enabled"
-                | "limiter_enabled" => check_bool(source_key, field, val)?,
+                | "limiter_enabled"
+                | "loudness_enabled"
+                | "loudness_bypass" => check_bool(source_key, field, val)?,
                 "noise_suppression_method" => {
                     let s = val.as_str().ok_or_else(|| {
                         format!("source filter {source_key:?} field {field:?} must be a string")
@@ -936,6 +938,49 @@ pub fn validate_source_filters_json(raw: &str) -> Result<(), String> {
                 | "expander_release_ms"
                 | "compressor_release_ms"
                 | "limiter_release_ms" => check_num(source_key, field, val, 0.0, 5000.0, true)?,
+                "loudness_target_lufs" => {
+                    // BS.1770-6 Annex 1 gates at -70 LUFS. With gain 10^(dB/20),
+                    // the target cannot exceed -70 + 20 log10(f64::MAX).
+                    // Other endpoints are finite binary64 extrema, digital
+                    // full scale (0 dBTP), and instantaneous response (0 ms).
+                    let max = 20.0 * f64::MAX.log10() - 70.0;
+                    check_num(source_key, field, val, f64::MIN, max, false)?;
+                },
+                "loudness_ceiling_dbtp" => check_num(source_key, field, val, f64::MIN, 0.0, false)?,
+                "loudness_response_ms" => check_num(source_key, field, val, 0.0, f64::MAX, false)?,
+                "loudness_channel_positions" => {
+                    if !val.is_null() {
+                        let positions: Vec<disc_library::audio_restoration::LoudnessChannelPosition> =
+                            serde_json::from_value(val.clone()).map_err(|e| {
+                                format!(
+                                    "source filter {source_key:?} field {field:?} must be an array of speaker positions: {e}"
+                                )
+                            })?;
+                        disc_library::audio_restoration::speaker_measurement_weights(&positions)
+                            .map_err(|e| {
+                                format!(
+                                    "source filter {source_key:?} field {field:?} is invalid: {e}"
+                                )
+                            })?;
+                    }
+                }
+                "loudness_render_context" => {
+                    if !val.is_null() {
+                        let context: disc_library::audio_restoration::LoudnessRenderContext =
+                            serde_json::from_value(val.clone()).map_err(|e| {
+                                format!(
+                                    "source filter {source_key:?} field {field:?} must name the rendered loudspeaker configuration and rendering algorithm: {e}"
+                                )
+                            })?;
+                        if context.loudspeaker_configuration.trim().is_empty()
+                            || context.rendering_algorithm.trim().is_empty()
+                        {
+                            return Err(format!(
+                                "source filter {source_key:?} field {field:?} needs a non-empty loudspeaker_configuration and rendering_algorithm"
+                            ));
+                        }
+                    }
+                }
                 "expander_preset" => {
                     let s = val.as_str().ok_or_else(|| {
                         format!("source filter {source_key:?} field {field:?} must be a string")
@@ -980,6 +1025,23 @@ pub fn validate_source_filters_json(raw: &str) -> Result<(), String> {
             }
         }
     }
+    Ok(())
+}
+
+/// Validate `audio.voice_loudness_channel_positions` (empty leaves the live
+/// voice loudness stage on the published weights of the channel count;
+/// otherwise a JSON array of rendered speaker positions).
+pub fn validate_voice_loudness_channel_positions(raw: &str) -> Result<(), String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(());
+    }
+    let positions: Vec<disc_library::audio_restoration::LoudnessChannelPosition> =
+        serde_json::from_str(trimmed).map_err(|e| {
+            format!("audio.voice_loudness_channel_positions must be a JSON array of speaker positions: {e}")
+        })?;
+    disc_library::audio_restoration::speaker_measurement_weights(&positions)
+        .map_err(|e| format!("audio.voice_loudness_channel_positions is invalid: {e}"))?;
     Ok(())
 }
 
@@ -1329,6 +1391,9 @@ pub enum Rule {
     EqBandsJson,
     /// Optional JSON object mapping source keys to per-source audio filter chains.
     SourceFiltersJson,
+    /// Optional JSON array of rendered speaker positions for the live voice
+    /// loudness stage, describing a layout no published channel order covers.
+    VoiceLoudnessChannelPositions,
     /// Optional JSON object mapping source keys to per-source balance, pan law,
     /// mono downmix, sync offset, and smoothing controls.
     SourceBalanceSyncJson,
@@ -1725,6 +1790,10 @@ impl Rule {
             Rule::SourceFiltersJson => match value.as_text() {
                 Some(text) => validate_source_filters_json(text),
                 None => Err("audio.source_filters_json must be JSON text".to_owned()),
+            },
+            Rule::VoiceLoudnessChannelPositions => match value.as_text() {
+                Some(text) => validate_voice_loudness_channel_positions(text),
+                None => Err("audio.voice_loudness_channel_positions must be JSON text".to_owned()),
             },
             Rule::SourceBalanceSyncJson => match value.as_text() {
                 Some(text) => validate_source_balance_sync_json(text),
@@ -3790,6 +3859,16 @@ static BUILT_IN_SPECS: &[DescriptorSpec] = &[
             Rule::Positive,
             BOTH_MODES,
             1,
+        ),
+        DescriptorSpec::new(
+            "audio.voice_loudness_channel_positions",
+            "Rendered speaker positions for the live voice loudness stage (optional JSON array; empty uses the published weights of the channel count)",
+            ValueType::Text,
+            Unit::None,
+            DefaultSpec::Text(""),
+            Rule::VoiceLoudnessChannelPositions,
+            BOTH_MODES,
+            2,
         ),
         // The extra speech-boost track: whether it is written, how far speech
         // is lifted, which band carries it, how far the rest is pulled down,
@@ -5863,6 +5942,26 @@ impl SettingsRegistry {
                 },
             )?;
         }
+        if descriptor.key == "delivery_presets" {
+            let text = value.as_text().ok_or_else(|| RegistryError::Refused {
+                key: descriptor.key.to_owned(),
+                reason: "delivery_presets: saved defaults must be a JSON object string".into(),
+            })?;
+            crate::delivery_presets::validate_defaults_json(text).map_err(|reason| {
+                RegistryError::Refused {
+                    key: descriptor.key.to_owned(),
+                    reason,
+                }
+            })?;
+        }
+        if let Some(field) = descriptor.key.strip_prefix("delivery_presets.") {
+            crate::delivery_presets::validate_default_field(field, value.to_json()).map_err(
+                |reason| RegistryError::Refused {
+                    key: descriptor.key.to_owned(),
+                    reason,
+                },
+            )?;
+        }
         if let Some(field) = descriptor.key.strip_prefix("intro_credits_markers.") {
             crate::intro_credits_markers::validate_default_field(field, value.to_json())
                 .map_err(|reason| RegistryError::Refused {
@@ -6269,6 +6368,32 @@ impl SettingsRegistry {
                     });
                 }
             }
+            if d.key == "delivery_presets" {
+                match d.default.as_text() {
+                    Some(text) => {
+                        if let Err(reason) = crate::delivery_presets::validate_defaults_json(text) {
+                            findings.push(AuditFinding {
+                                key: d.key.to_owned(),
+                                reason: format!("the built-in default breaks the rule: {reason}"),
+                            });
+                        }
+                    }
+                    None => findings.push(AuditFinding {
+                        key: d.key.to_owned(),
+                        reason: "the built-in default breaks the rule: expected text".to_owned(),
+                    }),
+                }
+            }
+            if let Some(field) = d.key.strip_prefix("delivery_presets.") {
+                if let Err(reason) =
+                    crate::delivery_presets::validate_default_field(field, d.default.to_json())
+                {
+                    findings.push(AuditFinding {
+                        key: d.key.to_owned(),
+                        reason: format!("the built-in default breaks the rule: {reason}"),
+                    });
+                }
+            }
         }
         for (key, count) in counts {
             if count > 1 {
@@ -6335,6 +6460,31 @@ impl SettingsRegistry {
                         }
                         if let Some(field) = d.key.strip_prefix("audio_ducking.") {
                             if let Err(reason) = crate::audio_ducking::validate_default_field(
+                                field,
+                                value.to_json(),
+                            ) {
+                                findings.push(AuditFinding {
+                                    key: key.clone(),
+                                    reason: format!("the {label} layer breaks the rule: {reason}"),
+                                });
+                            }
+                        }
+                        if d.key == "delivery_presets" {
+                            if let Some(text) = value.as_text() {
+                                if let Err(reason) =
+                                    crate::delivery_presets::validate_defaults_json(text)
+                                {
+                                    findings.push(AuditFinding {
+                                        key: key.clone(),
+                                        reason: format!(
+                                            "the {label} layer breaks the rule: {reason}"
+                                        ),
+                                    });
+                                }
+                            }
+                        }
+                        if let Some(field) = d.key.strip_prefix("delivery_presets.") {
+                            if let Err(reason) = crate::delivery_presets::validate_default_field(
                                 field,
                                 value.to_json(),
                             ) {
@@ -7598,7 +7748,7 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
     ),
     (
         "au_import",
-        "Import Sun/NeXT AU audio (.au / .snd) detected by content: G.711 mu-law, A-law, big-endian linear PCM (8/16/24/32-bit) and IEEE float (32/64-bit) samples, preserving sample rate, channel count and sample fidelity with annotation titles, decoded across all CPU cores by default and written to any existing output format (source, output, track, format, bitrate_kbps, overwrite, workers, resource_mode)",
+        "Import Sun/NeXT AU audio (.au / .snd) detected by content: G.711 mu-law, A-law, big-endian linear PCM (8/16/24/32-bit), IEEE float (32/64-bit) and the ADPCM family the NeXT table reserves (G.726 at 2/3/4/5 bits per sample, G.722 64 kbit/s sub-band ADPCM) samples, preserving sample rate, channel count and sample fidelity with annotation titles, decoded across all CPU cores by default — an ADPCM payload is the one exception, decoding as a single sequential range — and written to any existing output format (source, output, track, format, bitrate_kbps, overwrite, workers, resource_mode)",
         r#"{"track":0,"format":"auto","bitrate_kbps":0,"workers":0,"resource_mode":"auto","overwrite":false}"#,
     ),
     (
@@ -7637,6 +7787,11 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         r#"{"width":1.25,"low_width":1.0,"mid_width":1.0,"high_width":1.0,"low_crossover_hz":250,"high_crossover_hz":2500,"bass_mono_hz":0,"mix":1.0,"meter_window_ms":400,"workers":0,"resource_mode":"auto"}"#,
     ),
     (
+        "ircam_audio_import",
+        "Stream import of an IRCAM sound file (.sf) into the library audio pipeline: the in-house multicore decoder reads the masked-marker header (big- or little-endian, 16-bit PCM, 32-bit PCM, 32-bit float, mu-law or A-law) and publishes the audio through the verified library writer. Output extension selects the format unless format overrides it; bitrate_kbps 0 keeps the format default; gain_db trims the imported level; workers 0 uses the automatic budget-driven multicore count. (source, output, format, bitrate_kbps, gain_db, workers, resource_mode, overwrite)",
+        r#"{"format":"auto","bitrate_kbps":0,"gain_db":0,"workers":0,"resource_mode":"auto","overwrite":false}"#,
+    ),
+    (
         "audio_tremolo",
         "Tremolo and automatic stereo panning for audio and video soundtracks. Set mode, waveform, rate_hz, depth and mix (0–1), phase_deg, stereo_offset_deg, and square_smoothing (fraction of a cycle per edge). Track is zero-based, omit it for all tracks. Active panning expands mono to stereo. Choose source, output, format, bitrate_kbps, overwrite, workers, buffer_frames and resource_mode.",
         r#"{"mode":"tremolo","waveform":"sine","rate_hz":5,"depth":0.5,"phase_deg":0,"stereo_offset_deg":0,"mix":1,"square_smoothing":0.05,"format":"auto","bitrate_kbps":0,"workers":0,"buffer_frames":0,"resource_mode":"auto"}"#,
@@ -7660,6 +7815,11 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         "surround_upmix",
         "Surround upmix for audio and media: a mono or stereo programme becomes 5.1, 7.1 or another configurable surround layout, with centre dialogue extraction, front and surround steering, decorrelated ambience, height channels, a low frequency channel with an optional generated sub octave, bass management, an optional binaural headphone render and a peak ceiling, written beside the source it came from (source, sources, output, output_directory, report, name_template, layout, mode, center_extract, center_gain_db, correlation_window_ms, correlation_smooth_ms, surround_level, surround_width, surround_delay_ms, surround_side_gain, surround_crossfeed, ambience, modulation_depth_ms, modulation_hz, surround_side_offset_ms, back_delay_ms, back_share, height_delay_ms, height_corner_hz, height_front_share, height_middle_share, height_rear_share, lfe_source, crossover_hz, lfe_gain_db, sub_amount, sub_fundamental_min_hz, sub_fundamental_max_hz, sub_envelope_ms, bass_management, bass_rolloff_hz, front_left_gain_db, front_right_gain_db, front_center_gain_db, surround_left_gain_db, surround_right_gain_db, back_gain_db, height_gain_db, binaural, binaural_distance, binaural_notch_depth, peak_ceiling_db, limiter, limiter_lookahead_ms, limiter_release_ms, track, format, bitrate_kbps, overwrite, strip_metadata, workers, resource_mode)",
         r#"{"layout":"5.1","mode":"dpl","center_extract":0.5,"center_gain_db":0,"correlation_window_ms":50,"correlation_smooth_ms":30,"surround_level":0.35,"surround_width":0.6,"surround_delay_ms":12,"surround_side_gain":0.7071067811865476,"surround_crossfeed":0.25,"ambience":0.5,"modulation_depth_ms":3,"modulation_hz":0.7,"surround_side_offset_ms":1.3,"back_delay_ms":8,"back_share":0.6,"height_delay_ms":5,"height_corner_hz":2000,"height_front_share":1,"height_middle_share":0.6,"height_rear_share":0.4,"lfe_source":"extract","crossover_hz":120,"lfe_gain_db":-6,"sub_amount":0.35,"sub_fundamental_min_hz":40,"sub_fundamental_max_hz":160,"sub_envelope_ms":50,"bass_management":true,"bass_rolloff_hz":200,"front_left_gain_db":0,"front_right_gain_db":0,"front_center_gain_db":0,"surround_left_gain_db":0,"surround_right_gain_db":0,"back_gain_db":0,"height_gain_db":0,"binaural":false,"binaural_distance":1,"binaural_notch_depth":0.35,"peak_ceiling_db":-1,"limiter":true,"limiter_lookahead_ms":5,"limiter_release_ms":60,"format":"auto","name_template":"{name}"}"#,
+    ),
+    (
+        "subtitle_alignment",
+        "Automatic alignment of text subtitle tracks and files to the speech detected in a media file's audio: constant offset and framerate drift fitting with multiple segments for inserted or deleted material, previewed before a manual offset is added, then written as a new subtitle file or as a new media file carrying the aligned subtitles as a timed-text track (MP4, MOV, or MKV), leaving the source untouched (action, source, sources, subtitles, output, output_directory, media_output, name_template, report, offset_ms, source_fps, target_fps, detect_drift, min_drift_scale, max_drift_scale, drift_threshold, detect_segments, segment_gap_ms, min_segment_cues, max_offset_ms, search_window_ms, max_candidates_per_cue, offset_pair_budget, offset_sample_cues, max_offset_peaks, passage_offset_peaks, max_piecewise_peaks, frame_ms, speech_margin_db, attack_ms, min_speech_ms, min_gap_ms, high_confidence_ratio, high_confidence_mad_ms, medium_confidence_ratio, medium_confidence_mad_ms, track, format, overwrite, workers, resource_mode)",
+        r#"{"offset_ms":0,"detect_drift":true,"min_drift_scale":0,"max_drift_scale":0,"drift_threshold":0.001,"detect_segments":true,"segment_gap_ms":508,"min_segment_cues":2,"max_offset_ms":0,"search_window_ms":0,"max_candidates_per_cue":0,"offset_pair_budget":0,"offset_sample_cues":0,"max_offset_peaks":0,"passage_offset_peaks":0,"max_piecewise_peaks":0,"frame_ms":20,"speech_margin_db":10,"attack_ms":30,"min_speech_ms":60,"min_gap_ms":200,"high_confidence_ratio":0.75,"high_confidence_mad_ms":45,"medium_confidence_ratio":0.5,"medium_confidence_mad_ms":90,"format":"auto","name_template":"{name}"}"#,
     ),
     (
         "flanger_effect",
@@ -7688,7 +7848,7 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
     ),
     (
         "live_voice_chain",
-        "Live voice chain for podcasts, streaming and gaming: noise suppression, sibilance control, loudness ride and true-peak limiting across audio and media formats: WAV, FLAC, ALAC/M4A, MP3, MP2, AAC, AC-3, AIFF, OGG, Opus, MP4, MKV, MOV (voice_preset, voice_suppression_enabled, voice_suppression_strength, voice_suppression_adaptation, voice_suppression_quality, voice_de_esser_enabled, voice_de_esser_split_hz, voice_de_esser_amount_db, voice_loudness_enabled, voice_target_lufs, voice_ceiling_dbtp, voice_limiter_release_ms, voice_limiter_lookahead_ms, voice_suppression_speech_presence, voice_de_esser_threshold_db, voice_de_esser_max_reduction_db, voice_de_esser_quality, voice_de_esser_attack_ms, voice_de_esser_release_ms, voice_de_esser_mix, voice_ride_ms, voice_max_boost_db, voice_max_cut_db, voice_limiter_attack_ms, track, downmix, format, bitrate_kbps)",
+        "Live voice chain for podcasts, streaming and gaming: noise suppression, sibilance control, loudness ride and true-peak limiting across audio and media formats: WAV, FLAC, ALAC/M4A, MP3, MP2, AAC, AC-3, AIFF, OGG, Opus, MP4, MKV, MOV (voice_preset, voice_suppression_enabled, voice_suppression_strength, voice_suppression_adaptation, voice_suppression_quality, voice_de_esser_enabled, voice_de_esser_split_hz, voice_de_esser_amount_db, voice_loudness_enabled, voice_target_lufs, voice_ceiling_dbtp, voice_limiter_release_ms, voice_limiter_lookahead_ms, voice_suppression_speech_presence, voice_de_esser_threshold_db, voice_de_esser_max_reduction_db, voice_de_esser_quality, voice_de_esser_attack_ms, voice_de_esser_release_ms, voice_de_esser_mix, voice_ride_ms, voice_max_boost_db, voice_max_cut_db, voice_limiter_attack_ms, voice_loudness_channel_positions, track, downmix, format, bitrate_kbps)",
         r#"{"voice_preset":"podcast","format":"auto"}"#,
     ),
     (
@@ -7902,6 +8062,11 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         "{}",
     ),
     (
+        "delivery_presets",
+        "Delivery presets and compatibility estimation (list, catalog, plan, add, replace, remove, import, export; preset, duration_seconds, file, output, overwrite, catalog, overrides)",
+        r#"{}"#,
+    ),
+    (
         "captions",
         "Closed captions (source, output, format, frame rates, offset, overlap policy, line limits, CEA channel)",
         r#"{}"#,
@@ -7920,6 +8085,11 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         "streaming_outputs",
         "Manage live streaming destinations, multi-destination fan-out with backup failover, bitrate ladders, reconnect backoff, recording templates, the virtual camera and stream hotkeys",
         "{}",
+    ),
+    (
+        "composition_outputs",
+        "Name the Studio's compositions and give each one its own streaming destination, recording destination, preview sink and resource budget (status, list, add, remove, rename, enable, disable, bind, unbind, budget, start, stop, restart, check); starting, stopping or restarting one composition leaves the others and the shared preview and program output alone",
+        r#"{}"#,
     ),
     (
         "stream_health",
@@ -8045,13 +8215,13 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
     ),
     (
         "library_search",
-        "Search the local media library index (search, save, list_saved, delete_saved, index or reindex; root, directory, workers, digest, include_nfo, query, format, year_min, year_max, resolution, codec, audio_language, subtitle_language, genre, collection, person, actor, director, artist, album_artist, album, composer, track_number, disc_number, min_bitrate_bps, max_bitrate_bps, has_chapters, has_cover_art, min_duration_seconds, max_duration_seconds, has_duplicate, refresh, fields, sort, limit, offset, saved, name)",
+        "Search the local media library index (search, save, list_saved, delete_saved, index or reindex; root, directory, workers, digest, include_nfo, query, format, year_min, year_max, resolution, codec, audio_language, subtitle_language, genre, collection, person, actor, director, artist, album_artist, album, composer, track_number, disc_number, min_bitrate_bps, max_bitrate_bps, has_chapters, has_cover_art, min_duration_seconds, max_duration_seconds, has_duplicate, refresh, fields, sort, limit, offset, saved, name). Setting include_nfo=false stops reading NFO files but keeps credits already applied via apply_credits or edit_credits.",
         "{}",
     ),
     (
         "actor_director_tag_search",
-        "Search library media by actor and director (local catalog default with optional user-triggered online metadata search through configurable sources, streaming matches, and conflict-safe credit application that preserves user edits; search, online_search, apply_credits, edit_credits, list_edits, clear_edits, sources, index, reindex)",
-        r#"{"online":false,"role":"any","match_mode":"contains","conflict_policy":"preserve_user_edits","include_nfo":true,"write_nfo":false,"timeout_ms":15000,"workers":0}"#,
+        "Search library media by actor and director (local catalog default with optional user-triggered concurrent online metadata search through configurable sources, streaming matches, and conflict-safe credit application that preserves user edits; search, online_search, apply_credits, edit_credits, list_edits, clear_edits, sources, index, reindex)",
+        r#"{"online":false,"role":"any","match_mode":"contains","conflict_policy":"preserve_user_edits","include_nfo":true,"write_nfo":false,"timeout_ms":15000,"workers":0,"source_workers":0}"#,
     ),
     (
         "media_metadata",
@@ -8092,6 +8262,16 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         "tga_sequence_export",
         "Targa image-sequence export from a media or still source, or from a timeline edit (source, timeline, reels, output path template or directory, frame range, frame rate, 24 or 32 bit truecolour with alpha, run-length compression, image origin and pixel order, numbering padding and start number, background colour, workers)",
         r#"{}"#,
+    ),
+    (
+        "copy_repair",
+        "Repair a damaged media file or disc folder from verified duplicate copies (source, copies, output, action, workers, block_size, min_match_percent, expected_sha256, overwrite, resource_mode)",
+        "{}",
+    ),
+    (
+        "verified_copy_repair",
+        "Verified copy repair compatibility operation (source, copies, output, action, workers, block_size, min_match_percent, expected_sha256, overwrite, resource_mode)",
+        "{}",
     ),
     (
         "playback_loops",
@@ -10105,6 +10285,26 @@ static STUDIO_SPECS_8: &[DescriptorSpec] = &[
     DescriptorSpec::new(
         "farbfeld_sequence.yolo", "Lift software thread, queue, and memory caps for farbfeld sequence runs", ValueType::Bool, Unit::None,
         DefaultSpec::Bool(false), Rule::Boolean, BOTH_MODES, 2,
+    ),
+    DescriptorSpec::new(
+        "copy_repair.block_size", "Comparison block size in bytes (minimum 1 byte, smallest positive partition size; default 2048 per ECMA-119 / ISO/IEC 9660:2023, ECMA-267 DVD-ROM, OSTA UDF 2.60; no upper cap)", ValueType::Int, Unit::Bytes,
+        DefaultSpec::Int(2048), Rule::MinInt { min: 1 }, BOTH_MODES, 2,
+    ),
+    DescriptorSpec::new(
+        "copy_repair.min_match_percent", "Minimum strict-majority aligned-block overlap percentage (51-100; smallest integer > 50% strict majority per von Neumann 1956 / Lyons & Vanderkulk 1962 / Boyer & Moore 1991, up to 100% unity per ISO 80000-1) required when no source SHA-256 digest matches", ValueType::Int, Unit::None,
+        DefaultSpec::Int(51), Rule::BoundedInt { min: 51, max: 100 }, BOTH_MODES, 2,
+    ),
+    DescriptorSpec::new(
+        "copy_repair.workers", "Threads that scan the candidate copies (zero follows the resource mode)", ValueType::Int, Unit::None,
+        DefaultSpec::Int(0), Rule::NonNegativeU32, BOTH_MODES, 2,
+    ),
+    DescriptorSpec::new(
+        "copy_repair.overwrite", "Whether an existing different output or the original source may be replaced during copy repair", ValueType::Bool, Unit::None,
+        DefaultSpec::Bool(false), Rule::Boolean, BOTH_MODES, 2,
+    ),
+    DescriptorSpec::new(
+        "copy_repair.resource_mode", "R16 resource mode used to scan candidate copies", ValueType::Text, Unit::Choice,
+        DefaultSpec::Text("standard"), Rule::Choice(&["standard", "performance", "yolo"]), BOTH_MODES, 2,
     ),
     DescriptorSpec::new(
         "dds_sequence.compression", "Compression every written texture carries", ValueType::Text, Unit::Choice,
@@ -13310,6 +13510,26 @@ static STUDIO_SPECS_15: &[DescriptorSpec] = &[
         BOTH_MODES,
         1,
     ),
+    DescriptorSpec::new(
+        "delivery_presets.catalog",
+        "Delivery presets added or replaced at runtime",
+        ValueType::Text,
+        Unit::None,
+        DefaultSpec::Text(""),
+        Rule::Text,
+        BOTH_MODES,
+        1,
+    ),
+    DescriptorSpec::new(
+        "delivery_presets.overrides",
+        "Delivery preset override tokens saved as defaults",
+        ValueType::Text,
+        Unit::None,
+        DefaultSpec::Text(""),
+        Rule::Text,
+        BOTH_MODES,
+        1,
+    ),
 ];
 
 static STUDIO_TYPED_24: &[(&str, &str, ValueType, Unit, DefaultSpec, Rule)] = &[
@@ -14369,7 +14589,7 @@ static STUDIO_SPECS_18: &[DescriptorSpec] = &[
         "Recognized media extensions (comma-separated)",
         ValueType::Text,
         Unit::None,
-        DefaultSpec::Text("mp4,m4v,mkv,mov,webm,ts,m2ts,mts,m2t,flv,f4v,mxf,ogv,3gp,3g2,ivf,y4m,avi,wmv,asf,dv,dif,vob,ifo,bup,bik,bk2,smk,mpg,mpeg,m2v,m1v,m2p,mpv,mod,tod,trp,tp,wtv,dvr-ms,rm,rmvb,divx,xvid,nut,r3d,braw,h264,264,h265,265,hevc,av1,flac,alac,mp3,mp2,aac,m4a,m4b,wav,wave,aif,aiff,aifc,ogg,oga,opus,wma,ac3,eac3,dts,mka,caf,wv,ape,mpc,amr,pcm,au,snd,pvf"),
+        DefaultSpec::Text("mp4,m4v,mkv,mov,webm,ts,m2ts,mts,m2t,flv,f4v,mxf,ogv,3gp,3g2,ivf,y4m,avi,wmv,asf,dv,dif,vob,ifo,bup,bik,bk2,smk,mpg,mpeg,m2v,m1v,m2p,mpv,mod,tod,trp,tp,wtv,dvr-ms,rm,rmvb,divx,xvid,nut,r3d,braw,h264,264,h265,265,hevc,av1,flac,alac,mp3,mp2,aac,m4a,m4b,wav,wave,aif,aiff,aifc,ogg,oga,opus,wma,ac3,eac3,dts,mka,caf,wv,ape,mpc,amr,pcm,sf,au,snd,pvf"),
         Rule::Text,
         BOTH_MODES,
         4,
@@ -15397,7 +15617,7 @@ static STUDIO_SPECS_19: &[DescriptorSpec] = &[
     ),
     DescriptorSpec::new(
         "audio.source_filters_json",
-        "Per-source audio filter chains JSON (keyed by desktop, mic, track:N, or source ID)",
+        "Per-source audio filter chains JSON (keyed by desktop, mic, track:N, or source ID); each chain may carry gain_db, invert_polarity, noise suppression, noise gate, expander, parametric EQ, compressor, brickwall limiter, and live loudness controls (loudness_enabled, loudness_target_lufs, loudness_ceiling_dbtp, loudness_response_ms, loudness_bypass, loudness_channel_positions for BS.1770-6 Annex 3, loudness_render_context for rendered object audio)",
         ValueType::Text,
         Unit::None,
         DefaultSpec::Text(""),
@@ -15635,8 +15855,18 @@ static STUDIO_SPECS_19: &[DescriptorSpec] = &[
         3,
     ),
     DescriptorSpec::new(
+        "library.credits.source_workers",
+        "Parallel workers for concurrent online metadata source fetching (zero uses automatic or library.credits.workers)",
+        ValueType::Int,
+        Unit::Count,
+        DefaultSpec::Int(0),
+        Rule::NonNegative,
+        BOTH_MODES,
+        3,
+    ),
+    DescriptorSpec::new(
         "library.credits.include_nfo",
-        "Include sibling NFO actor and director credits when indexing local library items",
+        "Read sibling NFO actor and director credits when indexing local library items (false stops reading NFO files but keeps credits already applied)",
         ValueType::Bool,
         Unit::None,
         DefaultSpec::Bool(true),
@@ -16056,6 +16286,8 @@ pub fn setting_category(key: &str) -> &'static str {
         || key.starts_with("radio_song_history.")
         || key.starts_with("podcast.")
         || key.starts_with("dlna.")
+        || key == "composition_outputs"
+        || key.starts_with("composition_outputs.")
         || key == MODE_KEY
     {
         "broadcast_output"

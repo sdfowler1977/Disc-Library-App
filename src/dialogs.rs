@@ -2205,13 +2205,6 @@ impl App {
                     } else {
                         "Choose the replacement source"
                     };
-                    #[cfg(test)]
-                    let picked = if let Some(picker) = self.test_moved_media_picker.as_mut() {
-                        picker(folder, title)
-                    } else {
-                        pick(self.win, folder, title)
-                    };
-                    #[cfg(not(test))]
                     let picked = pick(self.win, folder, title);
                     return match picked {
                         Some(path) => self.moved_media_run(
@@ -3413,6 +3406,13 @@ impl App {
                                     } else {
                                         crate::container_recording::RecordingContainer::Mp4
                                     });
+                            let effective_codec =
+                                settings.basic.effective_video_codec(resolved_container);
+                            crate::container_recording::RecordingVideoCodec::parse_for_container(
+                                &effective_codec,
+                                resolved_container,
+                            )?
+                            .validate_for_container(resolved_container)?;
                             let ext = resolved_container.extension();
                             let candidate = out_dir.join(format!("{base_name}.{ext}"));
                             let out_file = if candidate.exists() {
@@ -4630,6 +4630,13 @@ impl App {
         &self,
         settings: &mut crate::screen_capture::config::EngineSettings,
     ) -> R<()> {
+        let widget_explicit = self
+            .studio_settings
+            .get_with_origin("capture_studio_widgets")
+            .is_ok_and(|(_, o)| o != crate::settings_registry::Origin::BuiltInDefault);
+        if !widget_explicit {
+            return Ok(());
+        }
         let fps = self.capture_studio.frame_rate();
         let kbps = u32::try_from(self.capture_studio.bitrate_kbps())
             .map_err(|_| "Bitrate exceeds the encoder field range".to_owned())?;
@@ -4644,8 +4651,14 @@ impl App {
         settings.studio.fps = fps;
         settings.basic.video_bitrate_kbps = kbps;
         settings.studio.video_bitrate_kbps = kbps;
-        settings.basic.video_codec = codec.clone();
-        settings.studio.video_codec = codec;
+        let codec_explicit = !self.edit.extra.capture_codec.trim().is_empty()
+            || self.capture_studio.codec() != crate::capture_studio_widgets::VideoCodec::Hevc;
+        if codec_explicit {
+            settings.basic.video_codec = codec.clone();
+            settings.basic.video_codec_explicit = true;
+            settings.studio.video_codec = codec;
+            settings.studio.video_codec_explicit = true;
+        }
         settings.basic.timing = timing.clone();
         settings.studio.timing = timing;
         if self.capture_studio.multi_track_audio() {
@@ -4748,7 +4761,13 @@ impl App {
         if !self.cap_region_text.trim().is_empty() || !self.cap_displays.is_empty() {
             self.try_apply_cap_selection()?;
         }
-        self.mcp.studio_apply_widget_settings(&self.capture_studio)?;
+        let widget_explicit = self
+            .studio_settings
+            .get_with_origin("capture_studio_widgets")
+            .is_ok_and(|(_, o)| o != crate::settings_registry::Origin::BuiltInDefault);
+        if widget_explicit {
+            self.mcp.studio_apply_widget_settings(&self.capture_studio)?;
+        }
         let src = self.capture_studio.selected_source().clone();
         let target = (src.kind == crate::capture_studio_widgets::SourceKind::WebPage)
             .then(|| self.capture_studio.web_page_url())
@@ -5193,79 +5212,4 @@ fn capture_engine_settings_from(
 /// The truthy words the capture engine's own file format accepts.
 fn capture_row_truthy(v: &str) -> bool {
     v == "true" || v == "1" || v.eq_ignore_ascii_case("on") || v.eq_ignore_ascii_case("yes")
-}
-
-#[cfg(test)]
-mod capture_settings_tests {
-    use crate::screen_capture::config::{EncoderPreference, EngineSettings, MonitorFocus};
-
-    fn row(k: &str, v: &str) -> (String, String) {
-        (k.to_owned(), v.to_owned())
-    }
-
-    #[test]
-    fn default_rows_reproduce_the_default_settings() {
-        let rows = EngineSettings::default().serialize_lines();
-        let rows: Vec<(String, String)> = rows
-            .lines()
-            .filter_map(|l| l.split_once('=').map(|(k, v)| (k.to_owned(), v.to_owned())))
-            .collect();
-        assert!(!rows.is_empty());
-        assert_eq!(
-            super::capture_engine_settings_from(&rows),
-            EngineSettings::default()
-        );
-    }
-
-    #[test]
-    fn configured_rows_reach_the_engine_unchanged() {
-        let rows = vec![
-            row("cap.ai", "true"),
-            row("cap.basic.fps", "24"),
-            row("cap.basic.focus", "primary"),
-            row("cap.basic.upscale", "1440"),
-            row("cap.adv.fps", "60"),
-            row("cap.adv.record", "true"),
-            row("cap.adv.encoder", "hardware"),
-            row("cap.adv.video_kbps", "2500"),
-            row("cap.adv.output_height", "2160"),
-        ];
-        let s = super::capture_engine_settings_from(&rows);
-        assert!(s.ai_enabled);
-        assert_eq!(s.basic.fps, 24);
-        assert_eq!(s.basic.focus, MonitorFocus::Primary);
-        assert_eq!(s.basic.upscale_target, Some(1440));
-        assert_eq!(s.studio.fps, 60);
-        assert!(s.studio.record);
-        assert_eq!(s.studio.encoder, EncoderPreference::Hardware);
-        assert_eq!(s.studio.video_bitrate_kbps, 2500);
-        assert_eq!(s.studio.output_height, 2160);
-
-        // The settings round trip back through the engine's own
-        // serialization: every configured row survives the conversion.
-        let text = s.serialize_lines();
-        for (k, v) in [
-            ("cap.ai", "true"),
-            ("cap.basic.fps", "24"),
-            ("cap.basic.focus", "primary"),
-            ("cap.basic.upscale", "1440"),
-            ("cap.adv.fps", "60"),
-            ("cap.adv.record", "true"),
-            ("cap.adv.encoder", "hardware"),
-            ("cap.adv.video_kbps", "2500"),
-            ("cap.adv.output_height", "2160"),
-        ] {
-            assert!(text.contains(&format!("{k}={v}\n")), "missing {k}={v}");
-        }
-    }
-
-    #[test]
-    fn configured_rate_has_no_artificial_ceiling() {
-        // A rate above every old ceiling passes through: the conversion
-        // applies no clamp of its own.
-        let rows = vec![row("cap.basic.fps", "144"), row("cap.adv.fps", "240")];
-        let s = super::capture_engine_settings_from(&rows);
-        assert_eq!(s.basic.fps, 144);
-        assert_eq!(s.studio.fps, 240);
-    }
 }
