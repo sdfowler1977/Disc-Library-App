@@ -7111,6 +7111,126 @@ fn format_flanger_effect_lines(response: &OperationValue) -> Vec<String> {
     }
     lines
 }
+/// The lines the custom capture profiles panel shows after a run.
+fn format_custom_capture_profiles_lines(response: &OperationValue) -> Vec<String> {
+    let mut lines = Vec::new();
+    let action = response["action"].as_str().unwrap_or("list");
+    match action {
+        "list" => {
+            let count = response["count"].as_u64().unwrap_or(0);
+            let builtins = response["delivery_profiles_count"].as_u64().unwrap_or(0);
+            push_wrapped(
+                &mut lines,
+                format!("Custom capture profiles: {count} saved  ·  {builtins} built-in delivery profiles preserved"),
+            );
+            for prof in response["profiles"].as_array().into_iter().flatten() {
+                let name = prof["name"].as_str().unwrap_or("");
+                let container = prof["container"].as_str().unwrap_or("");
+                let vc = prof["video"]["codec"].as_str().unwrap_or("");
+                let ac = prof["audio"]["codec"].as_str().unwrap_or("");
+                let fps = prof["fps_text"].as_str().unwrap_or("");
+                let w = prof["video"]["width"].as_u64().unwrap_or(0);
+                let h = prof["video"]["height"].as_u64().unwrap_or(0);
+                push_wrapped(
+                    &mut lines,
+                    format!("{name}  ·  {container} ({vc} + {ac})  ·  {w}x{h} @ {fps} fps"),
+                );
+            }
+        }
+        "show" | "create" | "update" | "duplicate" | "import" => {
+            let name = response["name"].as_str().unwrap_or("");
+            let prof = &response["profile"];
+            let container = prof["container"].as_str().unwrap_or("");
+            let vc = prof["video"]["codec"].as_str().unwrap_or("");
+            let ac = prof["audio"]["codec"].as_str().unwrap_or("");
+            let fps = prof["fps_text"].as_str().unwrap_or("");
+            push_wrapped(
+                &mut lines,
+                format!("Capture profile {name}: {action}  ·  {container} ({vc} + {ac})  ·  {fps} fps"),
+            );
+            if let Some(path) = response["path"].as_str().or_else(|| response["saved"].as_str()) {
+                push_wrapped(&mut lines, format!("File: {path}"));
+            }
+        }
+        "rename" => {
+            let from = response["from"].as_str().unwrap_or("");
+            let to = response["name"].as_str().unwrap_or("");
+            push_wrapped(&mut lines, format!("Renamed capture profile {from} -> {to}"));
+        }
+        "delete" => {
+            let name = response["name"].as_str().unwrap_or("");
+            let archived = response["archived"].as_str().unwrap_or("");
+            push_wrapped(&mut lines, format!("Removed capture profile {name} (archived: {archived})"));
+        }
+        "export" => {
+            let name = response["name"].as_str().unwrap_or("");
+            let path = response["path"].as_str().unwrap_or("");
+            let bytes = response["bytes"].as_u64().unwrap_or(0);
+            push_wrapped(&mut lines, format!("Exported capture profile {name} to {path} ({bytes} bytes)"));
+        }
+        "validate" => {
+            let target = response["target"].as_str().unwrap_or("all");
+            let name = response["profile"]["name"].as_str().unwrap_or("");
+            push_wrapped(&mut lines, format!("Validated capture profile {name} for target {target}: compatible"));
+        }
+        "apply" => {
+            let name = response["profile"].as_str().unwrap_or("");
+            let target = response["target"].as_str().unwrap_or("studio");
+            let count = response["applied_settings"].as_object().map_or(0, |m| m.len());
+            push_wrapped(
+                &mut lines,
+                format!("Applied capture profile {name} to {target} ({count} settings updated)"),
+            );
+            if let Some(exec) = response["execution"].as_object() {
+                let out = exec.get("output").and_then(OperationValue::as_str).unwrap_or("");
+                let frames = exec.get("frames_encoded").and_then(OperationValue::as_u64).unwrap_or(0);
+                let bytes = exec.get("bytes").and_then(OperationValue::as_u64).unwrap_or(0);
+                if let Some(tx) = exec.get("transport").and_then(OperationValue::as_object) {
+                    let proto = tx.get("protocol").and_then(OperationValue::as_str).unwrap_or("");
+                    let ep = tx.get("endpoint").and_then(OperationValue::as_str).unwrap_or("");
+                    let wire = tx.get("wire_bytes").and_then(OperationValue::as_u64).unwrap_or(0);
+                    push_wrapped(
+                        &mut lines,
+                        format!("Streamed {frames} frames via {proto} to {ep} ({wire} wire bytes)"),
+                    );
+                }
+                if !out.is_empty() {
+                    push_wrapped(&mut lines, format!("Recorded {frames} frames to {out} ({bytes} bytes)"));
+                }
+            }
+        }
+        "record" => {
+            let name = response["profile"].as_str().unwrap_or("");
+            let target = response["target"].as_str().unwrap_or("studio");
+            let out = response["output"].as_str().unwrap_or("");
+            let frames = response["frames_encoded"].as_u64().unwrap_or(0);
+            let w = response["width"].as_u64().unwrap_or(0);
+            let h = response["height"].as_u64().unwrap_or(0);
+            let vc = response["video_codec"].as_str().unwrap_or("");
+            let ac = response["audio_codec"].as_str().unwrap_or("");
+            let bytes = response["bytes"].as_u64().unwrap_or(0);
+            if let Some(tx) = response["transport"].as_object() {
+                let proto = tx.get("protocol").and_then(OperationValue::as_str).unwrap_or("");
+                let ep = tx.get("endpoint").and_then(OperationValue::as_str).unwrap_or("");
+                let wire = tx.get("wire_bytes").and_then(OperationValue::as_u64).unwrap_or(0);
+                push_wrapped(
+                    &mut lines,
+                    format!("Streamed {frames} frames with {name} ({proto}): {w}x{h} {vc}+{ac} -> {ep} ({wire} wire bytes)"),
+                );
+            } else {
+                push_wrapped(
+                    &mut lines,
+                    format!("Recorded {frames} frames with {name} ({target}): {w}x{h} {vc}+{ac} -> {out} ({bytes} bytes)"),
+                );
+            }
+        }
+        _ => {
+            push_wrapped(&mut lines, format!("Capture profiles action {action} completed"));
+        }
+    }
+    lines
+}
+
 /// The lines the surround upmix panel shows after a run.
 fn format_surround_upmix_lines(response: &OperationValue) -> Vec<String> {
     let mut lines = Vec::new();
@@ -8290,6 +8410,107 @@ fn format_contact_sheet_lines(response: &OperationValue) -> Vec<String> {
             }
             _ => {}
         }
+    }
+    lines
+}
+
+fn format_playback_preview_thumbnails_lines(response: &OperationValue) -> Vec<String> {
+    let mut lines = Vec::new();
+    let action = response["action"].as_str().unwrap_or("generate");
+    match action {
+        "export" => {
+            let sheets = response["sheets"].as_u64().unwrap_or(0);
+            let width = response["sheet_width"].as_u64().unwrap_or(0);
+            let height = response["sheet_height"].as_u64().unwrap_or(0);
+            let rows = response["rows"].as_u64().unwrap_or(0);
+            let columns = response["columns"].as_u64().unwrap_or(0);
+            let cells = response["cells"].as_u64().unwrap_or(0);
+            let format = response["format"].as_str().unwrap_or("png").to_uppercase();
+            let sheet_word = if sheets == 1 { "sheet" } else { "sheets" };
+            lines.push(format!(
+                "{cells} cells on {sheets} {sheet_word} · {width} x {height} {format}"
+            ));
+            lines.push(format!("{rows} x {columns} grid"));
+        }
+        "lookup" => {
+            let position = response["position_ms"].as_u64().unwrap_or(0);
+            let preview = &response["preview"];
+            match preview["file"].as_str() {
+                Some(file) => {
+                    let timestamp = preview["timestamp_ms"].as_u64().unwrap_or(0);
+                    lines.push(format!(
+                        "{:.2} seconds → {} at {:.2} seconds",
+                        position as f64 / 1000.0,
+                        file,
+                        timestamp as f64 / 1000.0
+                    ));
+                }
+                None => lines.push(format!("{:.2} seconds · no preview", position as f64 / 1000.0)),
+            }
+            if let Some(title) = response["chapter"]["title"].as_str() {
+                let start = response["chapter"]["start_ms"].as_u64().unwrap_or(0);
+                lines.push(format!("Chapter: {title} at {:.2} seconds", start as f64 / 1000.0));
+            }
+        }
+        "status" => {
+            let previews = response["previews"].as_u64().unwrap_or(0);
+            let chapters = response["chapters"].as_u64().unwrap_or(0);
+            let exists = response["exists"].as_bool().unwrap_or(false);
+            let running = response["running"].as_bool().unwrap_or(false);
+            let complete = response["complete"].as_bool().unwrap_or(true);
+            let state = if running {
+                "generating"
+            } else if exists && !complete {
+                "incomplete"
+            } else if exists {
+                "ready"
+            } else {
+                "missing"
+            };
+            lines.push(format!("Preview set {state} · {previews} previews · {chapters} chapters"));
+            if let Some(up_to_date) = response["up_to_date"].as_bool() {
+                lines.push(if up_to_date {
+                    "The source has not changed".to_string()
+                } else if exists && !complete {
+                    "The preview set is incomplete".to_string()
+                } else {
+                    "The source has changed".to_string()
+                });
+            }
+        }
+        "cancel" => {
+            let requested = response["cancel_requested"].as_bool().unwrap_or(false);
+            lines.push(if requested {
+                "Cancellation requested".to_string()
+            } else {
+                "No generation is running".to_string()
+            });
+        }
+        _ => {
+            let previews = response["previews"].as_u64().unwrap_or(0);
+            let chapters = response["chapter_previews"].as_u64().unwrap_or(0);
+            let intervals = response["interval_previews"].as_u64().unwrap_or(0);
+            let width = response["thumbnail_width"].as_u64().unwrap_or(0);
+            let height = response["thumbnail_height"].as_u64().unwrap_or(0);
+            let format = response["format"].as_str().unwrap_or("png").to_uppercase();
+            lines.push(format!(
+                "{previews} previews · {chapters} chapters · {intervals} intervals"
+            ));
+            let mut details = format!("{width} x {height} {format}");
+            if let Some(threads) = response["threads"].as_u64() {
+                details.push_str(&format!(" · workers {threads}"));
+            }
+            if response["cancelled"].as_bool().unwrap_or(false) {
+                details.push_str(" · cancelled");
+            }
+            lines.push(details);
+            if let Some(reason) = response["reason"].as_str() {
+                lines.push(reason.to_string());
+            }
+        }
+    }
+    if let Some(directory) = response["output_dir"].as_str() {
+        push_wrapped(&mut lines, format!("Saved to {directory}"));
     }
     lines
 }
@@ -14505,6 +14726,12 @@ fn operation_result_lines(
                 return Some((lines, "Contact sheet"));
             }
         }
+        if kind == "playback_preview_thumbnails" {
+            let lines = format_playback_preview_thumbnails_lines(resp);
+            if !lines.is_empty() {
+                return Some((lines, "Previews"));
+            }
+        }
         if kind == "hdr_metadata" {
             let lines = format_hdr_metadata_lines(resp);
             if !lines.is_empty() {
@@ -15196,6 +15423,12 @@ fn operation_result_lines(
                 return Some((lines, "Results"));
             }
         }
+        if kind == "custom_capture_profiles" {
+            let lines = format_custom_capture_profiles_lines(resp);
+            if !lines.is_empty() {
+                return Some((lines, "Profiles"));
+            }
+        }
         if kind == "generation_loss_detection" {
             return Some((format_generation_loss_lines(resp), "Shots"));
         }
@@ -15540,6 +15773,7 @@ fn operation_result_lines(
                 | "jpeg2000"
                 | "recording_pause"
                 | "scene_collections"
+                | "custom_capture_profiles"
                 | "audio_loudness"
                 | "audio_mastering"
                 | "audio_route"
@@ -17208,6 +17442,35 @@ impl OperationPanel {
                     )
                 });
             }
+        } else if self.kind == "playback_preview_thumbnails" {
+            // Each action reads its own fields: a cancellation names the set,
+            // a lookup names the time, and only the two that build images
+            // carry the picture and sheet settings.
+            fields.retain(|field| {
+                let key = field.split(':').next().unwrap_or("");
+                match self.action {
+                    "cancel" | "status" => matches!(key, "source" | "output_dir" | "index_name"),
+                    "lookup" => matches!(
+                        key,
+                        "source" | "output_dir" | "index_name" | "position_ms"
+                    ),
+                    "export" => matches!(
+                        key,
+                        "source"
+                            | "output_dir"
+                            | "index_name"
+                            | "sheet_index_name"
+                            | "sheet_rows"
+                            | "sheet_columns"
+                            | "sheet_spacing"
+                            | "sheet_margin"
+                            | "sheet_cell_width"
+                            | "sheet_cell_height"
+                            | "sheet_name_pattern"
+                    ),
+                    _ => true,
+                }
+            });
         } else if self.kind == "recording_recovery_prompt" {
             // The list action scans everything; the decision actions name one
             // recording.
@@ -18509,6 +18772,32 @@ impl OperationPanel {
                 });
             }
         }
+        if self.kind == "custom_capture_profiles" {
+            if let Ok(allowed) =
+                crate::custom_capture_profiles::allowed_fields_for_action(self.action)
+            {
+                let action = self.action;
+                fields.retain(|spec| {
+                    let key = spec.split(':').next().unwrap_or("");
+                    if !allowed.contains(&key) {
+                        return false;
+                    }
+                    // Show a single unambiguous profile selector in the GUI:
+                    // `create` uses `name`; existing-profile actions use `profile`.
+                    if action == "create" && key == "profile" {
+                        return false;
+                    }
+                    if matches!(
+                        action,
+                        "show" | "update" | "duplicate" | "rename" | "delete" | "export" | "validate" | "apply" | "record"
+                    ) && key == "name"
+                    {
+                        return false;
+                    }
+                    true
+                });
+            }
+        }
         if self.kind == "studio_compositor" && self.action == "status" {
             fields.clear();
         }
@@ -18736,6 +19025,7 @@ impl OperationPanel {
                 | "live_chapter_markers"
                 | "ad_breaks"
                 | "scene_collections"
+                | "custom_capture_profiles"
                 | "disc_mastering"
                 | "whep_studio"
                 | "vc3_codec"
@@ -18759,6 +19049,7 @@ impl OperationPanel {
                 | "studio_compositor"
                 | "sgi_rgb_sequence"
                 | "contact_sheet"
+                | "playback_preview_thumbnails"
                 | "verified_copy_repair"
                 | "copy_repair"
                 | "hdr_metadata"
@@ -20593,6 +20884,61 @@ impl App {
         }
     }
 
+    fn sync_playback_preview_bool_defaults(&mut self) {
+        if self.operation.kind != "playback_preview_thumbnails" {
+            return;
+        }
+        for (field, dotted, fallback) in [
+            (
+                "chapter_thumbnails",
+                "playback_preview_thumbnails.chapter_thumbnails",
+                true,
+            ),
+            (
+                "label_timestamp",
+                "playback_preview_thumbnails.label_timestamp",
+                false,
+            ),
+            (
+                "label_chapter",
+                "playback_preview_thumbnails.label_chapter",
+                false,
+            ),
+            ("force", "playback_preview_thumbnails.force", false),
+        ] {
+            let enabled = self.studio_settings.get_bool(dotted).unwrap_or(fallback);
+            self.operation.bool_defaults.insert(field.into(), enabled);
+        }
+    }
+
+    fn refresh_playback_preview_bool_defaults(&mut self) {
+        if self.operation.kind != "playback_preview_thumbnails" {
+            return;
+        }
+        let settings = crate::engine_cli::runtime_settings().unwrap_or_default();
+        for (field, dotted, fallback) in [
+            (
+                "chapter_thumbnails",
+                "playback_preview_thumbnails.chapter_thumbnails",
+                true,
+            ),
+            (
+                "label_timestamp",
+                "playback_preview_thumbnails.label_timestamp",
+                false,
+            ),
+            (
+                "label_chapter",
+                "playback_preview_thumbnails.label_chapter",
+                false,
+            ),
+            ("force", "playback_preview_thumbnails.force", false),
+        ] {
+            let enabled = settings.get_bool(dotted).unwrap_or(fallback);
+            self.operation.bool_defaults.insert(field.into(), enabled);
+        }
+    }
+
     fn ab_preview_refresh(&mut self) -> R<()> {
         self.operation.ab_pair = None;
         let index = self
@@ -20958,6 +21304,7 @@ impl App {
         if key == "operations_page" {
             self.page = Page::Operations;
             self.refresh_ab_compare_bool_defaults();
+            self.refresh_playback_preview_bool_defaults();
             return Ok(());
         }
         if key == "op:menu-close" || key == "op:menu-view" {
@@ -22003,6 +22350,7 @@ impl App {
                     | "streaming_outputs"
                     | "restore_presets"
                     | "scene_collections"
+                    | "custom_capture_profiles"
                     | "conversion_profiles"
                     | "desktop_audio_loopback"
             ) {
@@ -22038,6 +22386,8 @@ impl App {
                 "encode"
             } else if value == "cineon_sequence_export" || value == "contact_sheet" {
                 "export"
+            } else if value == "playback_preview_thumbnails" {
+                "generate"
             } else if value == "hdr_metadata" {
                 "preserve"
             } else if value == "midi_control" {
@@ -23461,6 +23811,9 @@ impl App {
                     }
                 }
             }
+            if value == "playback_preview_thumbnails" {
+                self.refresh_playback_preview_bool_defaults();
+            }
             if value == "layout_scaling" {
                 self.operation
                     .fields
@@ -23678,6 +24031,9 @@ impl App {
             }
             if self.operation.kind == "ab_compare" {
                 self.refresh_ab_compare_bool_defaults();
+            }
+            if self.operation.kind == "playback_preview_thumbnails" {
+                self.refresh_playback_preview_bool_defaults();
             }
             let next = if self.operation.effective_bool(field) {
                 "false"
@@ -26367,6 +26723,8 @@ impl App {
                             format_farbfeld_sequence_lines(&v).join("\n")
                         } else if self.operation.kind == "dds_sequence" {
                             format_dds_sequence_lines(&v).join("\n")
+                        } else if self.operation.kind == "custom_capture_profiles" {
+                            format_custom_capture_profiles_lines(&v).join("\n")
                         } else if self.operation.kind == "sgi_rgb_sequence" {
                             format_sgi_rgb_sequence_lines(&v).join("\n")
                         } else if self.operation.kind == "dlna" {
@@ -26443,6 +26801,9 @@ impl App {
                     let _ = self.mcp.studio_reload_scenes();
                     let _ = self.reload_studio_settings_from_disk();
                     self.pro_collections_synced = None;
+                }
+                if self.operation.kind == "custom_capture_profiles" {
+                    let _ = self.reload_studio_settings_from_disk();
                 }
                 self.operation.progress_rx = None;
                 if let Some(rx_spec) = self.operation.spectral_rx.take() {
@@ -28044,6 +28405,18 @@ impl App {
                 ("scene_collections", "profiles_import") => "Imp prof",
                 ("scene_collections", "profiles_apply") => "Apply prof",
                 ("scene_collections", "profiles_switch") => "Switch prof",
+                ("custom_capture_profiles", "list") => "List",
+                ("custom_capture_profiles", "show") => "Show",
+                ("custom_capture_profiles", "create") => "Create",
+                ("custom_capture_profiles", "update") => "Update",
+                ("custom_capture_profiles", "duplicate") => "Duplicate",
+                ("custom_capture_profiles", "rename") => "Rename",
+                ("custom_capture_profiles", "delete") => "Delete",
+                ("custom_capture_profiles", "import") => "Import",
+                ("custom_capture_profiles", "export") => "Export",
+                ("custom_capture_profiles", "validate") => "Validate",
+                ("custom_capture_profiles", "apply") => "Apply",
+                ("custom_capture_profiles", "record") => "Record",
                 ("disc_mastering", "master_iso") => "ISO / UDF",
                 ("disc_mastering", "append_session") => "Add session",
                 ("disc_mastering", "author_dvd") => "DVD-Video",
@@ -28223,6 +28596,7 @@ impl App {
             });
         }
         self.refresh_ab_compare_bool_defaults();
+        self.refresh_playback_preview_bool_defaults();
         // Keep all shortcut preferences together on the second settings page.
         let shortcut_start = (self.operation.kind == "job_notifications")
             .then(|| {
@@ -28615,6 +28989,15 @@ impl App {
                         ("desktop_audio_loopback", "kind") => "Source type".into(),
                         ("desktop_audio_loopback", "resource_mode") => "Resource mode".into(),
                         ("desktop_audio_loopback", "wav_format") => "Wave format".into(),
+                        ("custom_capture_profiles", "resource_mode") => "Resource mode".into(),
+                        ("custom_capture_profiles", "batch_frames") => "Video batch frames".into(),
+                        ("custom_capture_profiles", "audio_packet_batch") => "Audio packet batch".into(),
+                        ("custom_capture_profiles", "stream_connect_timeout_ms") => {
+                            "Connect timeout (ms)".into()
+                        }
+                        ("custom_capture_profiles", "digest_buffer_bytes") => {
+                            "Digest buffer (bytes)".into()
+                        }
                         ("audio_reverb" | "audio_phaser" | "audio_declipping", "resource_mode") => {
                             "Resource mode".into()
                         }
