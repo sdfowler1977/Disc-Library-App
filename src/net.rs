@@ -254,7 +254,7 @@ fn catalog_for_command(a: &dyn App, method: &str, args: &V) -> Vec<V> {
 fn catalog_with(app_tools: Vec<V>) -> Vec<V> {
     let mut t=vec![
  tool("get_capabilities","Negotiate server roles, transfer limits, transports and supported media.",""),
- tool("begin_upload","Reserve an immutable video by byte length and SHA-256. Supply upload_id to resume. Extension excludes the dot.","size:n sha256 extension:mp4|mkv|vob|m2ts|mov|ts|avi|wmv|m4v upload_id?"),
+ tool("begin_upload","Reserve an immutable video or audio source by byte length and SHA-256. Supply upload_id to resume. Extension excludes the dot.","size:n sha256 extension:mp4|mkv|vob|m2ts|mov|ts|avi|wmv|m4v|wav upload_id?"),
  tool("upload_video","Append a base64 chunk at the exact byte offset, up to 4 MiB decoded. Returns next offset.","upload_id offset:n data"),
  tool("finish_upload","Verify length and SHA-256 before making the video available for processing.","upload_id"),
  tool("download_video","Read a verified job output in resumable base64 chunks. Offset and length are bytes.","job_id offset:n length:n"),
