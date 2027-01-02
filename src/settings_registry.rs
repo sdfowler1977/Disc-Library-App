@@ -7927,6 +7927,11 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         r#"{"threshold":0.99,"sensitivity":0.0,"min_run":2,"max_lift_db":12.0,"headroom_db":1.0,"workers":0,"resource_mode":"auto"}"#,
     ),
     (
+        "four_xa_audio_import",
+        "Import the audio of a 4X movie container. Analyze or render a source to output. The importer walks the RIFF 4XMV chunk tree and decodes uncompressed PCM (8, 16, or 24-bit) and four-bit IMA ADPCM segments. Track selects a soundtrack by its declared track number (0 by default); omit it for every audio stream. Output extension selects the format. Workers 0 uses all available cores.",
+        r#"{"workers":0,"resource_mode":"auto"}"#,
+    ),
+    (
         "audio_dereverberation",
         "Late room echo suppression for studio sources and recorded soundtracks (action, source, output, source_id, strength, decay_mode, decay_s, early_ms, analysis_ms, smoothing_ms, bands, mix, track, format, bitrate_kbps, overwrite, workers, resource_mode)",
         r#"{"strength":0.9,"mix":1.0,"decay_mode":"auto","decay_s":0.6,"early_ms":50,"analysis_ms":10,"smoothing_ms":5,"bands":32,"workers":0,"resource_mode":"auto","format":"auto"}"#,
