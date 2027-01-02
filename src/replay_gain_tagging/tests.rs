@@ -21,16 +21,16 @@ fn calibrated_tone_silence_surround_and_peak_are_deterministic() {
     let running = AtomicBool::new(false);
     let t = sine(1000.0, 0.0, 48000);
     let one = analysis::Program::default()
-        .measure(&t, false, false, 1, &running)
+        .measure(&t, false, false, 1, "equal", &running)
         .unwrap();
     let many = analysis::Program::default()
-        .measure(&t, false, false, 7, &running)
+        .measure(&t, false, false, 7, "equal", &running)
         .unwrap();
     assert_eq!(many.threads, 7);
     let short = sine(1000.0, 0.0, 3);
     assert_eq!(
         analysis::Program::default()
-            .measure(&short, false, false, 7, &running)
+            .measure(&short, false, false, 7, "equal", &running)
             .unwrap()
             .threads,
         7
@@ -40,22 +40,22 @@ fn calibrated_tone_silence_surround_and_peak_are_deterministic() {
     assert!((one.peak - 0.1).abs() < 1e-7);
     let inter = sine(12000.0, std::f64::consts::FRAC_PI_4, 2400);
     let plain = analysis::Program::default()
-        .measure(&inter, false, false, 1, &running)
+        .measure(&inter, false, false, 1, "equal", &running)
         .unwrap();
     let oversampled = analysis::Program::default()
-        .measure(&inter, false, true, 3, &running)
+        .measure(&inter, false, true, 3, "equal", &running)
         .unwrap();
     assert!(oversampled.peak > plain.peak * 1.3);
     assert_eq!(
         oversampled.peak,
         analysis::Program::default()
-            .measure(&inter, false, true, 1, &running)
+            .measure(&inter, false, true, 1, "equal", &running)
             .unwrap()
             .peak
     );
     let silence = Soundtrack::new(48000, 2, vec![0.0; 9600]);
     let quiet = analysis::Program::default()
-        .measure(&silence, false, false, 3, &running)
+        .measure(&silence, false, false, 3, "equal", &running)
         .unwrap();
     assert_eq!(quiet.loudness(), None);
     assert_eq!(gain(-18.0, quiet.loudness()), 0.0);
@@ -68,7 +68,7 @@ fn calibrated_tone_silence_surround_and_peak_are_deterministic() {
             .collect(),
     );
     let trace = analysis::Program::default()
-        .measure(&lfe, false, false, 2, &running)
+        .measure(&lfe, false, false, 2, "equal", &running)
         .unwrap();
     assert_eq!(trace.loudness(), None);
     assert_eq!(trace.peak, one.peak);
@@ -167,7 +167,7 @@ fn arbitrary_track_splits_preserve_continuous_album_loudness() {
         }
         let whole = Soundtrack::new(rate, 1, samples);
         let reference = analysis::Program::default()
-            .measure(&whole, false, false, 1, &running)
+            .measure(&whole, false, false, 1, "equal", &running)
             .unwrap();
         let mut album = analysis::Program::default();
         let boundaries = [0, rate / 8, rate * 39 / 100, rate * 43 / 100, rate];
@@ -177,9 +177,9 @@ fn arbitrary_track_splits_preserve_continuous_album_loudness() {
                 1,
                 whole.samples[pair[0] as usize..pair[1] as usize].to_vec(),
             );
-            let track = album.measure(&part, false, false, 3, &running).unwrap();
+            let track = album.measure(&part, false, false, 3, "equal", &running).unwrap();
             let single = analysis::Program::default()
-                .measure(&part, false, false, 1, &running)
+                .measure(&part, false, false, 1, "equal", &running)
                 .unwrap();
             assert_eq!(track.loudness(), single.loudness());
         }
@@ -278,12 +278,8 @@ fn distinct_sibling_files_are_not_aliases_while_hard_links_and_replacements_are_
     assert!(changed_err.contains("File changed"), "{changed_err}");
 }
 
-fn non_extensible_multichannel_wav(
-    channels: u16,
-    sample_rate: u32,
-    frames: usize,
-    amp: f64,
-) -> Vec<u8> {
+/// One 1 kHz tone on every channel, or on `active` alone when it is set.
+fn multichannel_wav(channels: u16, sample_rate: u32, frames: usize, amp: f64, active: Option<usize>) -> Vec<u8> {
     let block_align = channels * 2;
     let byte_rate = sample_rate * u32::from(block_align);
     let data_bytes = (frames * usize::from(block_align)) as u32;
@@ -300,39 +296,182 @@ fn non_extensible_multichannel_wav(
     bytes.extend_from_slice(&byte_rate.to_le_bytes());
     bytes.extend_from_slice(&block_align.to_le_bytes());
     bytes.extend_from_slice(&16u16.to_le_bytes());
+    pcm_data(&mut bytes, channels, sample_rate, frames, amp, active);
+    bytes
+}
+
+/// The same audio inside a WAVEFORMATEXTENSIBLE header whose `dwChannelMask`
+/// names every speaker position, so the layout is declared rather than assumed.
+fn declared_multichannel_wav(
+    channels: u16,
+    mask: u32,
+    sample_rate: u32,
+    frames: usize,
+    amp: f64,
+    active: Option<usize>,
+) -> Vec<u8> {
+    let block_align = channels * 2;
+    let byte_rate = sample_rate * u32::from(block_align);
+    let data_bytes = (frames * usize::from(block_align)) as u32;
+    let mut bytes = Vec::with_capacity(68 + data_bytes as usize);
+    bytes.extend_from_slice(b"RIFF");
+    bytes.extend_from_slice(&(60 + data_bytes).to_le_bytes());
+    bytes.extend_from_slice(b"WAVE");
+    bytes.extend_from_slice(b"fmt ");
+    bytes.extend_from_slice(&40u32.to_le_bytes());
+    bytes.extend_from_slice(&0xfffeu16.to_le_bytes());
+    bytes.extend_from_slice(&channels.to_le_bytes());
+    bytes.extend_from_slice(&sample_rate.to_le_bytes());
+    bytes.extend_from_slice(&byte_rate.to_le_bytes());
+    bytes.extend_from_slice(&block_align.to_le_bytes());
+    bytes.extend_from_slice(&16u16.to_le_bytes());
+    bytes.extend_from_slice(&22u16.to_le_bytes());
+    bytes.extend_from_slice(&16u16.to_le_bytes());
+    bytes.extend_from_slice(&mask.to_le_bytes());
+    // KSDATAFORMAT_SUBTYPE_PCM.
+    bytes.extend_from_slice(&[
+        0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10, 0x00, 0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b,
+        0x71,
+    ]);
     bytes.extend_from_slice(b"data");
     bytes.extend_from_slice(&data_bytes.to_le_bytes());
+    pcm_data(&mut bytes, channels, sample_rate, frames, amp, active);
+    bytes
+}
+
+fn pcm_data(
+    bytes: &mut Vec<u8>,
+    channels: u16,
+    sample_rate: u32,
+    frames: usize,
+    amp: f64,
+    active: Option<usize>,
+) {
+    bytes.extend_from_slice(b"data");
+    bytes.extend_from_slice(
+        &((frames * usize::from(channels) * 2) as u32).to_le_bytes(),
+    );
     for frame in 0..frames {
         let s = ((std::f64::consts::TAU * frame as f64 * 1000.0 / f64::from(sample_rate)).sin()
             * amp
             * 32767.0)
             .round() as i16;
-        for _ in 0..channels {
-            bytes.extend_from_slice(&s.to_le_bytes());
+        for ch in 0..channels {
+            let v = active
+                .is_none_or(|only| only == usize::from(ch))
+                .then_some(s)
+                .unwrap_or(0);
+            bytes.extend_from_slice(&v.to_le_bytes());
         }
     }
-    bytes
 }
 
+/// Nine channels carrying one identical tone measure exactly `10 log10 9`
+/// louder than the same tone on one channel, because every channel of an
+/// undocumented layout carries weight 1.0 and none of them is dropped.
 #[test]
-fn nine_channel_non_extensible_wav_returns_scoped_error_instead_of_zero_gain() {
+fn nine_channel_wav_without_a_layout_measures_every_channel() {
     let _lock = test_env_lock();
     let tmp = TestDataDir::new("gain-nine-channel");
     let nine_ch = tmp.path.join("nine_ch.wav");
+    let mono = tmp.path.join("mono.wav");
     let out = tmp.path.join("nine_ch_tagged.wav");
-    let original = non_extensible_multichannel_wav(9, 48_000, 24_000, 0.25);
+    let original = multichannel_wav(9, 48_000, 24_000, 0.25, None);
+    fs::write(&nine_ch, &original).unwrap();
+    fs::write(
+        &mono,
+        multichannel_wav(1, 48_000, 24_000, 0.25, None),
+    )
+    .unwrap();
+    let cancel = AtomicBool::new(false);
+
+    let ok = operation(
+        &json!({"action": "analyze", "source": nine_ch, "workers": 3}),
+        &cancel,
+    )
+    .expect("a nine channel WAV without a declared layout must measure");
+    let row = &ok["tracks"][0];
+    assert_eq!(row["channels"], 9);
+    let nine = row["integrated_lufs"]
+        .as_f64()
+        .expect("nine channels must report a measured integrated loudness");
+    assert!(
+        nine.is_finite() && nine > -70.0,
+        "nine channels must measure above the absolute gate: {ok}"
+    );
+    let one = operation(
+        &json!({"action": "analyze", "source": mono, "workers": 1}),
+        &cancel,
+    )
+    .expect("the mono reference must measure");
+    let plain = one["tracks"][0]["integrated_lufs"].as_f64().unwrap();
+    // Nine weighted channels sum to nine times one channel's power.
+    let expected = plain + 10.0 * 9f64.log10();
+    assert!(
+        (nine - expected).abs() < 0.02,
+        "every channel must be measured once: {nine} against {expected}"
+    );
+    let weighting = &row["channel_weighting"];
+    assert_eq!(weighting["declared_layout"], false);
+    assert_eq!(weighting["mode"], "equal");
+    assert_eq!(weighting["channels"], 9);
+    assert_eq!(weighting["weight"], 1.0);
+    assert_eq!(weighting["dropped_channels"], 0);
+    assert!(
+        weighting["reference"].as_str().is_some_and(|r| r.contains("BS.1770")),
+        "the report must cite what the weighting came from: {weighting}"
+    );
+
+    // Writing tags a measured gain, never the 0.00 dB a dropped-channel
+    // measurement used to produce.
+    let written = operation(
+        &json!({"action": "write", "source": nine_ch, "output": out, "workers": 2}),
+        &cancel,
+    )
+    .expect("the nine channel write must succeed");
+    let gain = written["tracks"][0]["analysis"]["track_gain_db"]
+        .as_f64()
+        .expect("a written gain tag");
+    assert!(
+        (gain - (-18.0 - nine)).abs() < 0.02,
+        "the written gain must follow the measurement: {gain}"
+    );
+    assert!(gain.abs() > 0.5, "a fabricated 0.00 dB is not a measurement: {written}");
+    let reread = operation(&json!({"action": "read", "source": out}), &cancel)
+        .expect("the tagged output must read back");
+    let saved = reread["tracks"][0]["tags"]["track_gain_db"]
+        .as_f64()
+        .expect("the tag reads back");
+    assert!(
+        (saved - gain).abs() < 1e-6,
+        "the tag must carry the measured gain: {saved} against {gain}"
+    );
+    assert_eq!(fs::read(&nine_ch).unwrap(), original);
+}
+
+/// `require_layout` is the one setting that keeps refusing a track whose
+/// header names no channel layout.
+#[test]
+fn require_layout_still_refuses_a_track_without_a_channel_layout() {
+    let _lock = test_env_lock();
+    let tmp = TestDataDir::new("gain-nine-channel-strict");
+    let nine_ch = tmp.path.join("nine_ch.wav");
+    let out = tmp.path.join("nine_ch_tagged.wav");
+    let original = multichannel_wav(9, 48_000, 24_000, 0.25, None);
     fs::write(&nine_ch, &original).unwrap();
     let cancel = AtomicBool::new(false);
 
     for action in ["analyze", "write"] {
         let req = if action == "write" {
-            json!({"action": action, "source": nine_ch, "output": out, "workers": 2})
+            json!({"action": action, "source": nine_ch, "output": out, "workers": 2,
+                "undocumented_channels": "require_layout"})
         } else {
-            json!({"action": action, "source": nine_ch, "workers": 2})
+            json!({"action": action, "source": nine_ch, "workers": 2,
+                "undocumented_channels": "require_layout"})
         };
         let err = operation(&req, &cancel)
             .err()
-            .expect("9-channel non-extensible WAV must return a scoped error");
+            .expect("require_layout must refuse a nine channel WAV with no layout");
         assert!(
             err.contains("9 channels") && err.contains("BS.1770-6"),
             "unexpected error for {action}: {err}"
@@ -346,26 +485,70 @@ fn nine_channel_non_extensible_wav_returns_scoped_error_instead_of_zero_gain() {
 
     // Scoped failure isolation: a standard stereo WAV still analyzes cleanly.
     let stereo = tmp.path.join("stereo.wav");
-    fs::write(
-        &stereo,
-        non_extensible_multichannel_wav(2, 48_000, 24_000, 0.25),
-    )
-    .unwrap();
+    fs::write(&stereo, multichannel_wav(2, 48_000, 24_000, 0.25, None)).unwrap();
     let ok = operation(
-        &json!({"action": "analyze", "source": stereo, "workers": 2}),
+        &json!({"action": "analyze", "source": stereo, "workers": 2,
+            "undocumented_channels": "require_layout"}),
         &cancel,
     )
-    .expect("stereo WAV analyzes after 9-channel refusal");
+    .expect("a published stereo order needs no declared layout");
     assert!(
         ok["tracks"][0]["integrated_lufs"].as_f64().is_some(),
         "stereo track must report a measured integrated loudness: {ok}"
     );
     assert!(
-        ok["tracks"][0]["analysis"]["track_gain_db"]
-            .as_f64()
-            .unwrap()
-            .abs()
-            > 0.5,
-        "stereo gain must be a genuine measured value, not zero: {ok}"
+        ok["tracks"][0].get("channel_weighting").is_none(),
+        "a published order is not an undocumented layout: {ok}"
+    );
+}
+
+/// A declared channel mask keeps its own weights: the nine channel track
+/// below names its fourth channel as LFE, so that one channel is excluded
+/// from loudness and still reported in true-peak, exactly as before.
+#[test]
+fn a_declared_channel_mask_keeps_its_own_weights() {
+    let _lock = test_env_lock();
+    let tmp = TestDataDir::new("gain-nine-channel-declared");
+    let declared = tmp.path.join("declared.wav");
+    let plain = tmp.path.join("undeclared.wav");
+    let mono = tmp.path.join("mono.wav");
+    // Bits 0..8 name nine speakers; bit 3 is the low-frequency effects one.
+    fs::write(
+        &declared,
+        declared_multichannel_wav(9, 0x1ff, 48_000, 24_000, 0.25, Some(3)),
+    )
+    .unwrap();
+    fs::write(&plain, multichannel_wav(9, 48_000, 24_000, 0.25, Some(3))).unwrap();
+    fs::write(&mono, multichannel_wav(1, 48_000, 24_000, 0.25, Some(0))).unwrap();
+    let cancel = AtomicBool::new(false);
+
+    let named = operation(
+        &json!({"action": "analyze", "source": declared, "workers": 2}),
+        &cancel,
+    )
+    .expect("a declared nine channel layout must analyze");
+    assert_eq!(named["tracks"][0]["integrated_lufs"], Value::Null);
+    assert!(
+        named["tracks"][0]["channel_weighting"].is_null(),
+        "a declared layout is not undocumented: {named}"
+    );
+
+    let unnamed = operation(
+        &json!({"action": "analyze", "source": plain, "workers": 2}),
+        &cancel,
+    )
+    .expect("the same audio without a layout must measure");
+    let row = &unnamed["tracks"][0];
+    assert_eq!(row["channel_weighting"]["channels"], 9);
+    assert_eq!(row["channel_weighting"]["mode"], "equal");
+    let one = operation(
+        &json!({"action": "analyze", "source": mono, "workers": 1}),
+        &cancel,
+    )
+    .expect("the mono reference must measure");
+    let expected = one["tracks"][0]["integrated_lufs"].as_f64().unwrap();
+    assert!(
+        (row["integrated_lufs"].as_f64().unwrap() - expected).abs() < 0.02,
+        "the one audible channel must be measured once: {unnamed}"
     );
 }

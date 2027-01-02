@@ -6382,6 +6382,16 @@ fn replay_gain_lines(response: &OperationValue) -> Vec<String> {
         {
             lines.push("No ReplayGain tags".into());
         }
+        if let Some(weighting) = row.get("channel_weighting") {
+            if let (Some(channels), Some(weight)) = (
+                weighting["channels"].as_u64(),
+                weighting["weight"].as_f64(),
+            ) {
+                lines.push(format!(
+                    "{channels} channels · no declared layout · weight {weight:.1} each"
+                ));
+            }
+        }
         let play = &row["playback"];
         if let Some(gain) = play["applied_gain_db"].as_f64() {
             let mode = play["used"].as_str().unwrap_or_default();
@@ -16325,7 +16335,7 @@ impl OperationPanel {
                 "output" | "output_directory" | "overwrite" => {
                     editing && !self.effective_bool("in_place")
                 }
-                "workers" | "target_lufs" | "peak_mode" => {
+                "workers" | "target_lufs" | "peak_mode" | "undocumented_channels" => {
                     matches!(self.action, "analyze" | "write")
                 }
                 "playback_mode" | "preamp_db" | "prevent_clipping" | "hardware" => {
@@ -27293,6 +27303,9 @@ impl App {
                         ("audio_stereo_widening", "resource_mode") => "Resource mode".into(),
                         ("replay_gain_tagging", "resource_mode") => "Resource mode".into(),
                         ("replay_gain_tagging", "peak_mode") => "Peak measurement".into(),
+                        ("replay_gain_tagging", "undocumented_channels") => {
+                            "Unnamed channels".into()
+                        }
                         ("replay_gain_tagging", "playback_mode") => "Saved gain".into(),
                         ("audio_tremolo", "resource_mode") => "Resource mode".into(),
                         ("audio_tremolo", "mode") => "Effect".into(),
@@ -44899,6 +44912,8 @@ mod operation_tests {
             "field:target_lufs",
             "field:preamp_db",
             "choice:peak_mode:true_peak",
+            "choice:undocumented_channels:equal",
+            "choice:undocumented_channels:require_layout",
             "choice:playback_mode:album",
             "choice:playback_mode:off",
             "toggle:prevent_clipping",
@@ -45044,6 +45059,116 @@ mod operation_tests {
             app.operation.result
         );
         assert_eq!(fs::read(source).unwrap(), bytes);
+    }
+
+    /// The Operations panel offers the undocumented-channel treatment and
+    /// its choice reaches a real nine channel file that names no layout.
+    #[test]
+    fn replay_gain_panel_measures_a_nine_channel_track_without_a_layout() {
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("gain-panel-nine");
+        let source = data.path.join("nine_ch.wav");
+        let copy = data.path.join("nine_ch_tagged.wav");
+        fs::write(
+            &source,
+            undocumented_channel_wav(9, 48_000, 24_000),
+        )
+        .unwrap();
+        let mut app = App::new(start(true));
+        let mut canvas = Canvas::new(1200, 750);
+        app.action("operations_page").unwrap();
+        app.action("op:kind:replay_gain_tagging").unwrap();
+        app.action("op:action:write").unwrap();
+        let mut reached = Vec::new();
+        for page in 0..app.operation.visible_fields().len().div_ceil(9) {
+            app.action(&format!("op:fields:{page}")).unwrap();
+            app.draw(&mut canvas);
+            reached.extend(app.hits.iter().map(|hit| hit.action.clone()));
+        }
+        for control in [
+            "op:choice:undocumented_channels:equal",
+            "op:choice:undocumented_channels:require_layout",
+        ] {
+            assert!(
+                reached.contains(&control.to_owned()),
+                "Missing {control} in {reached:?}"
+            );
+        }
+        app.action("op:fields:0").unwrap();
+        app.draw(&mut canvas);
+        app.operation.source = source.to_string_lossy().into_owned();
+        app.action("op:field:output").unwrap();
+        app.input(copy.to_str().unwrap());
+        execute(&mut app, &mut canvas);
+        let measured = app
+            .operation
+            .last_response
+            .as_ref()
+            .expect(&app.operation.result);
+        let weighting = &measured["tracks"][0]["channel_weighting"];
+        assert_eq!(weighting["channels"], 9);
+        assert_eq!(weighting["mode"], "equal");
+        assert_eq!(weighting["dropped_channels"], 0);
+        assert!(
+            replay_gain_lines(measured)
+                .iter()
+                .any(|line| line.contains("no declared layout")),
+            "{}",
+            app.operation.result
+        );
+        assert!(copy.is_file(), "{}", app.operation.result);
+        assert!(
+            measured["tracks"][0]["tags"]["track_gain_db"]
+                .as_f64()
+                .unwrap()
+                .abs()
+                > 0.5,
+            "the panel must write a measured gain: {measured}"
+        );
+
+        app.action("op:choice:undocumented_channels:require_layout").unwrap();
+        let refused = data.path.join("nine_ch_refused.wav");
+        app.action("op:field:output").unwrap();
+        app.input(refused.to_str().unwrap());
+        execute(&mut app, &mut canvas);
+        assert!(
+            app.operation.result.contains("9 channels"),
+            "{}",
+            app.operation.result
+        );
+        assert!(!refused.is_file(), "a refused write emits nothing");
+    }
+
+    /// Nine channels of one 1 kHz tone inside a 16-byte non-extensible `fmt`
+    /// chunk, so the file really declares no channel layout.
+    fn undocumented_channel_wav(channels: u16, sample_rate: u32, frames: usize) -> Vec<u8> {
+        let block_align = channels * 2;
+        let data_bytes = (frames * usize::from(block_align)) as u32;
+        let mut bytes = Vec::with_capacity(44 + data_bytes as usize);
+        bytes.extend_from_slice(b"RIFF");
+        bytes.extend_from_slice(&(36 + data_bytes).to_le_bytes());
+        bytes.extend_from_slice(b"WAVE");
+        bytes.extend_from_slice(b"fmt ");
+        bytes.extend_from_slice(&16u32.to_le_bytes());
+        bytes.extend_from_slice(&1u16.to_le_bytes());
+        bytes.extend_from_slice(&channels.to_le_bytes());
+        bytes.extend_from_slice(&sample_rate.to_le_bytes());
+        let byte_rate = sample_rate as u64 * u64::from(block_align);
+        bytes.extend_from_slice(&(byte_rate.min(u32::MAX as u64) as u32).to_le_bytes());
+        bytes.extend_from_slice(&block_align.to_le_bytes());
+        bytes.extend_from_slice(&16u16.to_le_bytes());
+        bytes.extend_from_slice(b"data");
+        bytes.extend_from_slice(&data_bytes.to_le_bytes());
+        for frame in 0..frames {
+            let s = ((std::f64::consts::TAU * frame as f64 * 1000.0 / f64::from(sample_rate)).sin()
+                * 0.25
+                * 32767.0)
+                .round() as i16;
+            for _ in 0..channels {
+                bytes.extend_from_slice(&s.to_le_bytes());
+            }
+        }
+        bytes
     }
 
     #[test]

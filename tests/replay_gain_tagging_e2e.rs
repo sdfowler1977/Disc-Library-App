@@ -487,14 +487,9 @@ fn served_cancellation_keeps_the_old_album_and_allows_the_next_request() {
     near(&answer["album"]["peak"], 0.125, 1e-8);
 }
 
-#[test]
-fn nine_channel_non_extensible_wav_is_refused_without_writing_zero_gain() {
-    let w = Work::new("nine-channel");
-    let source = w.path("nine_ch.wav");
-    let out = w.path("nine_ch_out.wav");
-    let channels = 9u16;
-    let sample_rate = 48_000u32;
-    let frames = 24_000usize;
+/// A 16-byte non-extensible PCM fmt chunk carries no channel mask, so the
+/// speaker layout of the file is genuinely undeclared rather than unknown.
+fn undocumented_wav(channels: u16, sample_rate: u32, frames: usize, amp: f64) -> Vec<u8> {
     let block_align = channels * 2;
     let byte_rate = sample_rate * u32::from(block_align);
     let data_bytes = (frames * usize::from(block_align)) as u32;
@@ -514,24 +509,75 @@ fn nine_channel_non_extensible_wav_is_refused_without_writing_zero_gain() {
     bytes.extend_from_slice(&data_bytes.to_le_bytes());
     for frame in 0..frames {
         let s = ((std::f64::consts::TAU * frame as f64 * 1000.0 / f64::from(sample_rate)).sin()
-            * 0.25
+            * amp
             * 32767.0)
             .round() as i16;
         for _ in 0..channels {
             bytes.extend_from_slice(&s.to_le_bytes());
         }
     }
-    fs::write(&source, &bytes).unwrap();
+    bytes
+}
 
+/// A nine channel file with no declared layout is measured once per channel
+/// and reports what was measured, over both the CLI and the served RPC.
+#[test]
+fn nine_channel_undocumented_layout_is_measured_over_cli_and_rpc() {
+    let w = Work::new("nine-channel");
+    let source = w.path("nine_ch.wav");
+    let mono = w.path("mono.wav");
+    let out = w.path("nine_ch_out.wav");
+    let bytes = undocumented_wav(9, 48_000, 24_000, 0.25);
+    fs::write(&source, &bytes).unwrap();
+    fs::write(&mono, undocumented_wav(1, 48_000, 24_000, 0.25)).unwrap();
+
+    let measured = w.run(json!({"action": "analyze", "source": source, "workers": 4}));
+    let row = &measured["tracks"][0];
+    assert_eq!(row["channels"], 9);
+    let nine = row["integrated_lufs"]
+        .as_f64()
+        .expect("nine channels must report a measured integrated loudness");
+    let one = w.run(json!({"action": "analyze", "source": mono, "workers": 1}));
+    let plain = one["tracks"][0]["integrated_lufs"].as_f64().unwrap();
+    // Every channel of an undocumented layout counts once, so nine identical
+    // channels sum to nine times one channel's power.
+    near(&row["integrated_lufs"], plain + 10.0 * 9f64.log10(), 0.02);
+    let weighting = &row["channel_weighting"];
+    assert_eq!(weighting["declared_layout"], false);
+    assert_eq!(weighting["mode"], "equal");
+    assert_eq!(weighting["channels"], 9);
+    assert_eq!(weighting["weight"], 1.0);
+    assert_eq!(weighting["dropped_channels"], 0);
+    assert!(
+        weighting["reference"]
+            .as_str()
+            .is_some_and(|r| r.contains("BS.1770")),
+        "the measurement must say where its weighting came from: {weighting}"
+    );
+
+    let written = w.run(json!({
+        "action": "write", "source": source, "output": out, "workers": 3
+    }));
+    let gain = written["tracks"][0]["tags"]["track_gain_db"]
+        .as_f64()
+        .expect("a measured gain tag");
+    near(&json!(gain), -18.0 - nine, 0.02);
+    assert!(gain.abs() > 0.5, "a fabricated 0.00 dB is no measurement: {written}");
+    assert_eq!(
+        w.run(json!({"action": "read", "source": out}))["tracks"][0]["tags"]["track_gain_db"],
+        gain
+    );
+    assert_eq!(fs::read(&source).unwrap(), bytes);
+
+    // `require_layout` is the one setting that keeps the older refusal.
     for req in [
-        json!({"action": "analyze", "source": source, "workers": 2}),
-        json!({"action": "write", "source": source, "output": out, "workers": 2}),
+        json!({"action": "analyze", "source": source, "workers": 2,
+            "undocumented_channels": "require_layout"}),
+        json!({"action": "write", "source": source, "output": out, "workers": 2,
+            "undocumented_channels": "require_layout"}),
     ] {
         let reply = w.cli("--replay-gain-tagging", &req.to_string());
-        assert!(
-            !reply.status.success(),
-            "9-channel non-extensible WAV must fail: {req}"
-        );
+        assert!(!reply.status.success(), "require_layout must refuse: {req}");
         let msg = format!(
             "{}{}",
             String::from_utf8_lossy(&reply.stdout),
@@ -539,18 +585,55 @@ fn nine_channel_non_extensible_wav_is_refused_without_writing_zero_gain() {
         );
         assert!(
             msg.contains("BS.1770-6") && msg.contains("9 channels"),
-            "error must report BS.1770-6 Annex 3 requirement for 9 channels: {msg}"
+            "error must report the BS.1770 layout requirement for 9 channels: {msg}"
         );
     }
-    assert!(!out.exists(), "failed write must not emit an output file");
-    assert_eq!(fs::read(&source).unwrap(), bytes);
 
     // Scoped failure isolation: a regular 1-channel WAV still tags cleanly.
-    let mono = w.path("mono.wav");
-    fs::write(&mono, wave(0.25)).unwrap();
     let ok = w.run(json!({"action": "analyze", "source": mono, "workers": 2}));
     assert!(
         ok["tracks"][0]["integrated_lufs"].as_f64().is_some(),
         "{ok}"
+    );
+    assert!(
+        ok["tracks"][0].get("channel_weighting").is_none(),
+        "a published mono order is not an undocumented layout: {ok}"
+    );
+
+    rpc::enable_mcp_settings(&w.0);
+    let (_child, port, key) = rpc::start_serve(&w.0);
+    let listed = rpc::rpc_call(port, &key, "tools/list", json!({}))["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|tool| tool["name"] == OP)
+        .cloned()
+        .expect("the operation is advertised");
+    let setting = &listed["inputSchema"]["properties"]["undocumented_channels"];
+    assert_eq!(setting["type"], "string", "{setting}");
+    assert_eq!(
+        setting["enum"],
+        json!(["equal", "require_layout"]),
+        "the served schema must expose the setting: {listed}"
+    );
+    let served = rpc::tool_call(
+        port,
+        &key,
+        OP,
+        json!({"action": "analyze", "source": source, "workers": 2}),
+    );
+    assert_eq!(served["tracks"][0]["channel_weighting"], weighting.clone());
+    near(&served["tracks"][0]["integrated_lufs"], nine, 1e-9);
+    let refused = rpc::rpc_reply(
+        port,
+        &key,
+        "tools/call",
+        json!({"name": OP, "arguments": {"action": "analyze", "source": source,
+            "workers": 2, "undocumented_channels": "require_layout"}}),
+    );
+    assert_eq!(refused["result"]["isError"], true, "{refused}");
+    assert!(
+        refused.to_string().contains("9 channels"),
+        "{refused}"
     );
 }

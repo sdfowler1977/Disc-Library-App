@@ -14,6 +14,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 type R<T> = Result<T, String>;
 
+/// The one treatment that keeps refusing a track whose header names no
+/// channel layout. Every other value measures it: an undocumented layout has
+/// no documented surround and no named LFE, so all of its channels count once.
+pub(crate) const REQUIRE_LAYOUT: &str = "require_layout";
+
 fn check(cancel: &AtomicBool) -> R<()> {
     if cancel.load(Ordering::Acquire)
         || crate::net::operation_cancelled()
@@ -33,6 +38,9 @@ pub(crate) fn properties() -> Value {
         "in_place":{"type":"boolean"}, "overwrite":{"type":"boolean"},
         "target_lufs":{"type":"number","description":"Reference loudness in LUFS (default -18)"},
         "peak_mode":{"type":"string","enum":["sample","true_peak"]},
+        "undocumented_channels":{
+            "type":"string","enum":["equal","require_layout"],
+            "description":"Channels a header leaves unnamed: equal (the default) measures every one of them at weight 1.0 and drops none, because an undocumented layout names no surround and no LFE; require_layout keeps refusing such a track until the file declares a channel layout. Declared layouts are never affected."},
         "playback_mode":{"type":"string","enum":["track","album","off"]},
         "preamp_db":{"type":"number"}, "prevent_clipping":{"type":"boolean"},
         "hardware":{"type":"boolean"},
@@ -47,6 +55,7 @@ pub(crate) fn validate_defaults(values: &Map<String, Value>) -> R<()> {
             key.as_str(),
             "target_lufs"
                 | "peak_mode"
+                | "undocumented_channels"
                 | "playback_mode"
                 | "preamp_db"
                 | "prevent_clipping"
@@ -247,6 +256,13 @@ pub(crate) fn operation(x: &Value, cancel: &AtomicBool) -> R<Value> {
     let analyzing = matches!(action, "write" | "analyze");
     let target = x["target_lufs"].as_f64().unwrap_or(-18.0);
     let true_peak = x["peak_mode"] == "true_peak";
+    let undocumented = match x["undocumented_channels"].as_str() {
+        None | Some("equal") => "equal",
+        Some(REQUIRE_LAYOUT) => REQUIRE_LAYOUT,
+        Some(other) => {
+            return Err(format!("Unknown undocumented channel treatment: {other}"))
+        }
+    };
     let mut config = memory_budget::effective_config();
     if let Some(mode) = x["resource_mode"]
         .as_str()
@@ -303,10 +319,22 @@ pub(crate) fn operation(x: &Value, cancel: &AtomicBool) -> R<Value> {
                 inspect.format == Format::Vorbis,
                 true_peak,
                 workers,
+                undocumented,
                 cancel,
             )?;
             let loudness = program.loudness();
             row["integrated_lufs"] = json!(loudness);
+            // Say what was done with the channels the header never named so a
+            // measured result is never mistaken for a declared-layout one.
+            if let Some((channels, weight)) = program.undocumented {
+                row["channel_weighting"] = json!({
+                    "declared_layout":false,
+                    "mode":undocumented,
+                    "channels":channels,
+                    "weight":weight,
+                    "dropped_channels":0,
+                    "reference":"ReplayGain 2.0 and ITU-R BS.1770-4 Annex 1: an undocumented layout names no surround and no LFE, so every channel carries weight 1.0 and none is excluded"});
+            }
             measured.push((gain(target, loudness), program.peak));
         } else if action == "playback" {
             row["playback"] = playback(&track, inspect.saved, x, cancel)?;

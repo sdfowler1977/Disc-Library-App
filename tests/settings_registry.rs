@@ -1613,12 +1613,14 @@ fn replay_gain_preferences_round_trip_without_paths_or_file_actions() {
     let mut registry = SettingsRegistry::new();
     let defaults: Value = serde_json::from_str(&registry.get_text(key).unwrap()).unwrap();
     assert_eq!(defaults, json!({
-        "target_lufs": -18.0, "peak_mode": "sample", "playback_mode": "track",
+        "target_lufs": -18.0, "peak_mode": "sample", "undocumented_channels": "equal",
+        "playback_mode": "track",
         "preamp_db": 0.0, "prevent_clipping": true, "hardware": true,
         "workers": 0, "resource_mode": "auto"
     }));
     let preferences = json!({
-        "target_lufs": -16.5, "peak_mode": "true_peak", "playback_mode": "album",
+        "target_lufs": -16.5, "peak_mode": "true_peak", "undocumented_channels": "require_layout",
+        "playback_mode": "album",
         "preamp_db": 1.75, "prevent_clipping": false, "hardware": false,
         "workers": 351, "resource_mode": "yolo"
     });
