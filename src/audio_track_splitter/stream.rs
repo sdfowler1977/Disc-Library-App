@@ -17,6 +17,8 @@ use super::audio_codecs::{aiff, flac, mpeg_audio, ogg, opus, PcmTrack};
 use super::tags::TrackTags;
 use super::{mkv_audio, mp4_audio};
 
+use crate::cover_art::CoverArt;
+
 /// The error type every routine in this module returns.
 pub type R<T> = Result<T, String>;
 
@@ -50,10 +52,11 @@ impl InputFormat {
 /// The output containers the split can write.
 ///
 /// `M4a` carries AAC-LC and `Alac` carries Apple lossless; both are MP4
-/// family files with an `.m4a` extension. `Mp2` is MPEG-1 Layer II, the DVD
-/// audio family. `Opus` is Ogg Opus, which keeps the codec of an Opus input
-/// instead of transcoding it. `Source` keeps whatever container the input
-/// used when that container is writable.
+/// family files with an `.m4a` extension. `M4b` carries AAC-LC inside an
+/// `M4B `-branded MP4 audiobook/podcast container with an `.m4b` extension.
+/// `Mp2` is MPEG-1 Layer II, the DVD audio family. `Opus` is Ogg Opus, which
+/// keeps the codec of an Opus input instead of transcoding it. `Source` keeps
+/// whatever container the input used when that container is writable.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OutputFormat {
     Source,
@@ -64,6 +67,7 @@ pub enum OutputFormat {
     Ogg,
     Opus,
     M4a,
+    M4b,
     Alac,
     Aiff,
 }
@@ -71,8 +75,8 @@ pub enum OutputFormat {
 /// Every `output_format` option string accepted by [`OutputFormat::from_option`]
 /// and persisted through the `audio_track_splitter.output_format` setting.
 pub const OUTPUT_FORMAT_CHOICES: &[&str] = &[
-    "source", "auto", "wav", "flac", "mp3", "mp2", "ogg", "oga", "opus", "m4a", "mp4", "aac",
-    "alac", "aiff", "aifc",
+    "source", "auto", "wav", "flac", "mp3", "mp2", "ogg", "oga", "opus", "m4a", "m4b", "mp4",
+    "aac", "alac", "aiff", "aifc",
 ];
 
 impl OutputFormat {
@@ -87,10 +91,11 @@ impl OutputFormat {
             "ogg" | "oga" => Ok(Self::Ogg),
             "opus" => Ok(Self::Opus),
             "m4a" | "mp4" | "aac" => Ok(Self::M4a),
+            "m4b" => Ok(Self::M4b),
             "alac" => Ok(Self::Alac),
             "aiff" | "aifc" => Ok(Self::Aiff),
             other => Err(format!(
-                "Unsupported output format {other:?}; supported formats: source, wav, flac, mp3, mp2, ogg, opus, m4a, alac, aiff"
+                "Unsupported output format {other:?}; supported formats: source, wav, flac, mp3, mp2, ogg, opus, m4a, m4b, alac, aiff"
             )),
         }
     }
@@ -106,6 +111,7 @@ impl OutputFormat {
             Self::Ogg => "ogg",
             Self::Opus => "opus",
             Self::M4a | Self::Alac => "m4a",
+            Self::M4b => "m4b",
             Self::Aiff => "aiff",
         }
     }
@@ -121,6 +127,7 @@ impl OutputFormat {
             Self::Ogg => "ogg",
             Self::Opus => "opus",
             Self::M4a => "m4a",
+            Self::M4b => "m4b",
             Self::Alac => "alac",
             Self::Aiff => "aiff",
         }
@@ -129,7 +136,7 @@ impl OutputFormat {
 
 /// Every output format the operation can write, in status order.
 pub const WRITABLE_FORMATS: &[&str] =
-    &["wav", "flac", "mp3", "mp2", "ogg", "opus", "m4a", "alac", "aiff"];
+    &["wav", "flac", "mp3", "mp2", "ogg", "opus", "m4a", "m4b", "alac", "aiff"];
 
 /// Every input format the operation reads, in status order.
 pub const READABLE_FORMATS: &[&str] = &[
@@ -141,6 +148,7 @@ pub const READABLE_FORMATS: &[&str] = &[
     "opus",
     "aiff",
     "m4a",
+    "m4b",
     "mp4",
     "mov",
     "mkv",
@@ -525,6 +533,24 @@ pub fn render_output(
     tags: &TrackTags,
     bitrate_kbps: u32,
 ) -> R<Vec<u8>> {
+    render_output_with_cover(format, track, tags, bitrate_kbps, None)
+}
+
+/// Render one decoded track into the bytes of the requested output format,
+/// with the picture the track carries written into the container.
+///
+/// The picture rides in the form the container names: an ID3 `APIC` frame for
+/// MP3, MP2 and the AIFF ID3 chunk, a FLAC `PICTURE` block, a Vorbis
+/// `METADATA_BLOCK_PICTURE` comment for Ogg and Opus, and a `covr` item for
+/// M4A. A WAV output carries no tag block and so no picture.
+pub fn render_output_with_cover(
+    format: OutputFormat,
+    track: &PcmTrack,
+    tags: &TrackTags,
+    bitrate_kbps: u32,
+    cover: Option<&CoverArt>,
+) -> R<Vec<u8>> {
+    let picture = cover.map(crate::cover_art::flac_picture_block);
     let bytes = match format {
         OutputFormat::Source => {
             return Err("The source format must be resolved before rendering".into());
@@ -534,42 +560,64 @@ pub fn render_output(
             // A request that carries no tag fields goes to the plain
             // writer; the commented writer only runs when there is
             // something to write.
-            if tags.is_empty() {
+            if tags.is_empty() && picture.is_none() {
                 flac::encode_flac(track)
             } else {
-                flac::encode_flac_with_comments(track, &tags.vorbis_comments())
+                flac::encode_flac_with_comments_and_picture(
+                    track,
+                    &tags.vorbis_comments(),
+                    picture.as_deref(),
+                )
             }
         }
         OutputFormat::Mp3 => {
             let frames = mpeg_audio::encode_mp3(track, bitrate_kbps)?;
-            Ok(super::tags::prepend_id3v2(frames, tags))
+            Ok(super::tags::prepend_id3v2_with_cover(
+                frames,
+                tags,
+                cover,
+            ))
         }
         OutputFormat::Mp2 => {
             let frames = mpeg_audio::encode_mp2(track, bitrate_kbps)?;
-            Ok(super::tags::prepend_id3v2(frames, tags))
+            Ok(super::tags::prepend_id3v2_with_cover(
+                frames,
+                tags,
+                cover,
+            ))
         }
         OutputFormat::Ogg => {
-            if tags.is_empty() {
+            let comments = comments_with_cover(tags, cover);
+            if comments.is_empty() {
                 ogg::encode_ogg_vorbis(std::slice::from_ref(track), bitrate_kbps)
             } else {
                 ogg::encode_ogg_vorbis_with_comments(
                     std::slice::from_ref(track),
                     bitrate_kbps,
-                    &tags.vorbis_comments(),
+                    &comments,
                 )
             }
         }
         OutputFormat::Opus => opus::encode_ogg_opus(
             std::slice::from_ref(track),
             bitrate_kbps,
-            &tags.vorbis_comments(),
+            &comments_with_cover(tags, cover),
         ),
-        OutputFormat::M4a => {
-            mp4_audio::write_m4a(track, tags, mp4_audio::M4aCodec::Aac, bitrate_kbps)
-        }
-        OutputFormat::Alac => {
-            mp4_audio::write_m4a(track, tags, mp4_audio::M4aCodec::Alac, bitrate_kbps)
-        }
+        OutputFormat::M4a => mp4_audio::write_m4a_with_cover(
+            track,
+            tags,
+            mp4_audio::M4aCodec::Aac,
+            bitrate_kbps,
+            cover,
+        ),
+        OutputFormat::Alac => mp4_audio::write_m4a_with_cover(
+            track,
+            tags,
+            mp4_audio::M4aCodec::Alac,
+            bitrate_kbps,
+            cover,
+        ),
+        OutputFormat::M4b => mp4_audio::write_m4b(track, tags, bitrate_kbps),
         OutputFormat::Aiff => {
             let depth = if track.float { 32 } else { track.bit_depth };
             if !track.float && depth > 24 {
@@ -578,7 +626,7 @@ pub fn render_output(
                 );
             }
             let encoded = aiff::encode_aiff(track, track.float)?;
-            match super::tags::build_id3v2(tags) {
+            match super::tags::build_id3v2_with_cover(tags, cover) {
                 Some(tag) => aiff::append_id3_chunk(encoded, &tag),
                 None => Ok(encoded),
             }
@@ -586,6 +634,16 @@ pub fn render_output(
     }?;
     verify_rendered(format, track, &bytes)?;
     Ok(bytes)
+}
+
+/// The Vorbis comment fields of a record, with the picture added as the
+/// `METADATA_BLOCK_PICTURE` comment when one is given.
+fn comments_with_cover(tags: &TrackTags, cover: Option<&CoverArt>) -> Vec<(String, String)> {
+    let mut comments = tags.vorbis_comments();
+    if let Some(art) = cover {
+        comments.push(crate::cover_art::ogg_picture_comment(art));
+    }
+    comments
 }
 
 /// Structurally verify one rendered buffer before it is written.
@@ -615,6 +673,13 @@ fn verify_rendered(format: OutputFormat, track: &PcmTrack, bytes: &[u8]) -> R<()
                 Ok(())
             } else {
                 Err("The rendered MP4 carries no ftyp box".into())
+            }
+        }
+        OutputFormat::M4b => {
+            if bytes.len() >= 12 && &bytes[4..8] == b"ftyp" && &bytes[8..12] == b"M4B " {
+                Ok(())
+            } else {
+                Err("The rendered M4B carries no M4B ftyp box".into())
             }
         }
         OutputFormat::Aiff => aiff::verify_aiff(bytes, track.float),

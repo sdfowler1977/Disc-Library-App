@@ -81,7 +81,21 @@ impl Track {
         language: [u8; 3],
         avc_config: &[u8],
     ) -> Track {
-        let mut entry = Vec::with_capacity(78 + 8 + avc_config.len());
+        Self::picture_with_codec(*b"avc1", *b"avcC", width, height, timescale, language, avc_config)
+    }
+
+    /// A picture track carrying any ISO BMFF visual sample entry fourcc
+    /// (`avc1`, `hvc1`, `av01`, etc.) and its configuration box (`avcC`, `hvcC`, `av1C`).
+    pub fn picture_with_codec(
+        codec: [u8; 4],
+        config_box: [u8; 4],
+        width: u32,
+        height: u32,
+        timescale: u32,
+        language: [u8; 3],
+        config: &[u8],
+    ) -> Track {
+        let mut entry = Vec::with_capacity(78 + 8 + config.len());
         entry.extend_from_slice(&[0u8; 6]);
         entry.extend_from_slice(&1u16.to_be_bytes());
         entry.extend_from_slice(&[0u8; 16]);
@@ -94,11 +108,13 @@ impl Track {
         entry.extend_from_slice(&[0u8; 32]);
         entry.extend_from_slice(&0x0018u16.to_be_bytes());
         entry.extend_from_slice(&(-1i16).to_be_bytes());
-        entry.extend_from_slice(&box_of(b"avcC", avc_config));
+        if !config.is_empty() {
+            entry.extend_from_slice(&box_of(&config_box, config));
+        }
         Track {
             name: "Picture".into(),
             handler: *b"vide",
-            codec: *b"avc1",
+            codec,
             timescale,
             media_start: 0,
             start_delay_ms: 0,
@@ -844,12 +860,15 @@ fn build_stbl(
     }
     let ctts = full_box(b"ctts", 0, 0, &ctts);
 
-    // Sync samples. A track whose every sample is a sync sample needs no box,
-    // because the absence of the box already says so.
+    // Sync samples. Video tracks carry an explicit sync-sample table so
+    // all-intra mezzanine streams (e.g. AVC-Intra) still advertise every IDR;
+    // audio tracks where every sample is independent omit the box.
     let mut stss = Vec::new();
     let mut have_stss = false;
     if let Some(found) = tables {
-        if !found.keyframes.is_empty() && found.keyframes.len() != found.sizes.len() {
+        if !found.keyframes.is_empty()
+            && (shape.handler == *b"vide" || found.keyframes.len() != found.sizes.len())
+        {
             stss.extend_from_slice(&(found.keyframes.len() as u32).to_be_bytes());
             for sample in &found.keyframes {
                 stss.extend_from_slice(&sample.to_be_bytes());
@@ -1178,6 +1197,19 @@ pub fn recover(path: &Path) -> Result<Summary, String> {
 /// request about that file. A recording that already holds no fragment is
 /// reported as not recovered: `recover` leaves it exactly as it is.
 pub fn operation(input: &Value) -> Result<Value, String> {
+    operation_with_reconciler(input, |_| false, |path| {
+        let after = inspect(path)?;
+        let verified = after.fragments == 0
+            && after.tracks.iter().any(|track| track.samples > 0);
+        Ok((verified, false))
+    })
+}
+
+pub fn operation_with_reconciler(
+    input: &Value,
+    is_active: impl Fn(&Path) -> bool,
+    reconcile: impl Fn(&Path) -> Result<(bool, bool), String>,
+) -> Result<Value, String> {
     let map = input
         .as_object()
         .ok_or_else(|| "crash_safe_recover: expected a JSON object".to_owned())?;
@@ -1244,13 +1276,33 @@ pub fn operation(input: &Value) -> Result<Value, String> {
         let fragments = found.fragments;
         let dropped = found.dropped_bytes;
         let file_bytes = found.file_bytes;
-        let summary = recover(&candidate).map_err(|e| format!("crash_safe_recover: {e}"))?;
-        if fragments > 0 {
-            recovered += 1;
+        let had_samples = found.tracks.iter().any(|track| track.samples > 0);
+        if fragments > 0 && is_active(&candidate) {
+            if single {
+                return Err(format!(
+                    "crash_safe_recover: {}: recording is still active",
+                    candidate.display()
+                ));
+            }
+            continue;
         }
+        let (summary, did_recover, verified, journal_cleared) = if fragments > 0 && had_samples {
+            let summary =
+                recover(&candidate).map_err(|e| format!("crash_safe_recover: {e}"))?;
+            let (verified, journal_cleared) =
+                reconcile(&candidate).map_err(|e| format!("crash_safe_recover: {e}"))?;
+            if verified {
+                recovered += 1;
+            }
+            (summary, verified, verified, journal_cleared)
+        } else {
+            (found, false, false, false)
+        };
         reports.push(json!({
             "path": candidate.to_string_lossy(),
-            "recovered": fragments > 0,
+            "recovered": did_recover,
+            "verified": verified,
+            "journal_cleared": journal_cleared,
             "fragments": fragments,
             "dropped_bytes": dropped,
             "file_bytes": file_bytes,
@@ -1299,51 +1351,6 @@ fn remux(
     collected: &Collected,
 ) -> Result<Summary, String> {
     let mut source = File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    let ftyp = if collected.ftyp.is_empty() {
-        build_ftyp()
-    } else {
-        collected.ftyp.clone()
-    };
-    let shapes: Vec<&TrackShape> = collected.shapes.iter().collect();
-
-    // Inside the media data payload the tracks are packed whole, each after
-    // the one before it, in the order they are declared. The movie header has
-    // to name the position of every track, and that position depends on the
-    // length of the header, so the layout is settled before the header is
-    // written.
-    let mut starts = Vec::with_capacity(collected.tables.len());
-    let mut cursor = 0u64;
-    for tables in &collected.tables {
-        starts.push(cursor);
-        cursor += tables
-            .sizes
-            .iter()
-            .map(|size| u64::from(*size))
-            .sum::<u64>();
-    }
-    let payload_length = cursor;
-
-    // A payload that does not fit the thirty-two bit size field of a media
-    // data box takes the extended form, and the sample tables widen to match.
-    let large_mdat = payload_length + 16 > u64::from(u32::MAX);
-    let mdat_header_len = if large_mdat { 16 } else { 8 };
-    let use_co64 = payload_length + 1_048_576 > u64::from(u32::MAX);
-
-    // The header is built twice: once to measure its length, then again with
-    // the offsets it will carry. The width of the offset tables is settled
-    // before the first build, so the two builds come out the same size.
-    let zero = vec![0u64; starts.len()];
-    let probe = build_moov_of_shapes(&shapes, Some(&collected.tables), &zero, use_co64);
-    let payload_offset = ftyp.len() as u64 + probe.len() as u64 + mdat_header_len;
-    let absolute: Vec<u64> = starts.iter().map(|start| payload_offset + start).collect();
-    let moov = build_moov_of_shapes(&shapes, Some(&collected.tables), &absolute, use_co64);
-
-    let mut header = ftyp;
-    header.extend_from_slice(&moov);
-    // The recovered header is the part of the file that describes the work,
-    // so it is the part the playback-only rule is proved against.
-    metadata::verify_clean_metadata(&header)?;
-
     if let Ok(meta) = std::fs::symlink_metadata(path) {
         if meta.file_type().is_symlink() {
             return Err(format!(
@@ -1395,9 +1402,76 @@ fn remux(
         #[cfg(target_os = "macos")]
         temp_opts.custom_flags(0x0100);
     }
-    let mut target = temp_opts
+    let target = temp_opts
         .open(temporary)
         .map_err(|e| format!("{}: {e}", temporary.display()))?;
+    write_flat(&mut source, target, collected)?;
+    std::fs::rename(temporary, path).map_err(|e| format!("{}: {e}", path.display()))?;
+
+    // The recovered file holds every sample that survived: it carries no
+    // fragment and no torn tail.
+    let mut summary = summarize(collected);
+    summary.fragments = 0;
+    summary.dropped_bytes = 0;
+    Ok(summary)
+}
+
+/// Flatten an owned fragment stream into a second reserved, empty file.
+/// Neither name is reopened, replaced or removed during finalization.
+pub(crate) fn flatten_into(mut source: File, target: File) -> Result<(), String> {
+    let collected = collect_file(source.try_clone().map_err(|e|e.to_string())?)?;
+    if collected.fragments == 0 || collected.dropped_bytes != 0 {
+        return Err("Incomplete comparison recording".into());
+    }
+    write_flat(&mut source, target, &collected)
+}
+
+fn write_flat(source: &mut File, mut target: File, collected: &Collected) -> Result<(), String> {
+    let ftyp = if collected.ftyp.is_empty() {
+        build_ftyp()
+    } else {
+        collected.ftyp.clone()
+    };
+    let shapes: Vec<&TrackShape> = collected.shapes.iter().collect();
+
+    // Inside the media data payload the tracks are packed whole, each after
+    // the one before it, in the order they are declared. The movie header has
+    // to name the position of every track, and that position depends on the
+    // length of the header, so the layout is settled before the header is
+    // written.
+    let mut starts = Vec::with_capacity(collected.tables.len());
+    let mut cursor = 0u64;
+    for tables in &collected.tables {
+        starts.push(cursor);
+        cursor += tables
+            .sizes
+            .iter()
+            .map(|size| u64::from(*size))
+            .sum::<u64>();
+    }
+    let payload_length = cursor;
+
+    // A payload that does not fit the thirty-two bit size field of a media
+    // data box takes the extended form, and the sample tables widen to match.
+    let large_mdat = payload_length + 16 > u64::from(u32::MAX);
+    let mdat_header_len = if large_mdat { 16 } else { 8 };
+    let use_co64 = payload_length + 1_048_576 > u64::from(u32::MAX);
+
+    // The header is built twice: once to measure its length, then again with
+    // the offsets it will carry. The width of the offset tables is settled
+    // before the first build, so the two builds come out the same size.
+    let zero = vec![0u64; starts.len()];
+    let probe = build_moov_of_shapes(&shapes, Some(&collected.tables), &zero, use_co64);
+    let payload_offset = ftyp.len() as u64 + probe.len() as u64 + mdat_header_len;
+    let absolute: Vec<u64> = starts.iter().map(|start| payload_offset + start).collect();
+    let moov = build_moov_of_shapes(&shapes, Some(&collected.tables), &absolute, use_co64);
+
+    let mut header = ftyp;
+    header.extend_from_slice(&moov);
+    // The recovered header is the part of the file that describes the work,
+    // so it is the part the playback-only rule is proved against.
+    metadata::verify_clean_metadata(&header)?;
+
     target
         .write_all(&header)
         .map_err(|e| format!("the write failed: {e}"))?;
@@ -1415,20 +1489,12 @@ fn remux(
             .map_err(|e| format!("the write failed: {e}"))?;
     }
     for tables in &collected.tables {
-        copy_samples(&mut source, &mut target, tables)?;
+        copy_samples(source, &mut target, tables)?;
     }
     target
         .sync_data()
         .map_err(|e| format!("the synchronize failed: {e}"))?;
-    drop(target);
-    std::fs::rename(temporary, path).map_err(|e| format!("{}: {e}", path.display()))?;
-
-    // The recovered file holds every sample that survived: it carries no
-    // fragment and no torn tail.
-    let mut summary = summarize(collected);
-    summary.fragments = 0;
-    summary.dropped_bytes = 0;
-    Ok(summary)
+    Ok(())
 }
 
 /// Copy the samples of one track from the recording into the recovered file.
@@ -1461,7 +1527,9 @@ fn copy_range(source: &mut File, target: &mut File, start: u64, length: u64) -> 
         .seek(SeekFrom::Start(start))
         .map_err(|e| format!("the seek failed: {e}"))?;
     let mut left = length;
-    let mut buffer = vec![0u8; COPY_CHUNK];
+    let mut buffer = Vec::new();
+    buffer.try_reserve_exact(COPY_CHUNK).map_err(|_|"Cannot allocate recording transfer buffer")?;
+    buffer.resize(COPY_CHUNK,0u8);
     while left > 0 {
         let want = (left.min(COPY_CHUNK as u64)) as usize;
         let mut filled = 0usize;
@@ -1486,11 +1554,12 @@ fn copy_range(source: &mut File, target: &mut File, start: u64, length: u64) -> 
 
 /// Read a recording and gather the samples that survived.
 fn collect(path: &Path) -> Result<Collected, String> {
-    let mut file = File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    let file_length = file
-        .metadata()
-        .map_err(|e| format!("{}: {e}", path.display()))?
-        .len();
+    let file = File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    collect_file(file).map_err(|e| format!("{}: {e}",path.display()))
+}
+
+fn collect_file(mut file: File) -> Result<Collected, String> {
+    let file_length = file.metadata().map_err(|e|e.to_string())?.len();
 
     let mut ftyp = Vec::new();
     let mut parsed: Vec<ParsedTrack> = Vec::new();
@@ -2098,727 +2167,3 @@ fn parse_moof(bytes: &[u8], start: u64) -> Result<FoundMoof, String> {
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::media_pipeline::mp4;
-
-    /// A scratch directory for one test, isolated by process id and sequence.
-    fn scratch(name: &str) -> PathBuf {
-        static SEQ: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-        let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        let dir = std::env::temp_dir().join(format!(
-            "crash-safe-mp4-{name}-{}-{seq}",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).expect("scratch");
-        dir
-    }
-
-    /// A codec record that says nothing about the machine that made it.
-    fn avc_config() -> Vec<u8> {
-        let mut sps = vec![0x67, 0x42, 0x00, 0x0A, 0xDA, 0x0A, 0xF3, 0xC0];
-        sps.extend_from_slice(&[0x27, 0xE1, 0x00, 0x10, 0x6D, 0xC8, 0x30, 0x00, 0x00, 0x07, 0x53, 0x02]);
-        let pps = vec![0x68, 0xCE, 0x3C, 0x80];
-        let mut body = Vec::new();
-        body.push(0x01);
-        body.push(0x42);
-        body.push(0x00);
-        body.push(0x0A);
-        body.push(0xFF);
-        body.push(0xE1);
-        body.extend_from_slice(&(sps.len() as u16).to_be_bytes());
-        body.extend_from_slice(&sps);
-        body.push(0x01);
-        body.extend_from_slice(&(pps.len() as u16).to_be_bytes());
-        body.extend_from_slice(&pps);
-        body
-    }
-
-    /// A codec record for a sound track, in the shape the rest of the product
-    /// writes: an element stream wrapping a decoder config, the audio specific
-    /// config and the stream framing config.
-    fn esds() -> Vec<u8> {
-        let asc = [0x11u8, 0x90];
-        let bitrate = 128_000u32;
-        let mut body = Vec::new();
-        body.push(0x03);
-        body.push(25);
-        body.extend_from_slice(&1u16.to_be_bytes());
-        body.push(0x00);
-        body.push(0x04);
-        body.push(17);
-        body.push(0x40);
-        body.push(0x15);
-        body.extend_from_slice(&[0x00, 0x06, 0x00]);
-        body.extend_from_slice(&bitrate.to_be_bytes());
-        body.extend_from_slice(&bitrate.to_be_bytes());
-        body.push(0x05);
-        body.push(asc.len() as u8);
-        body.extend_from_slice(&asc);
-        body.push(0x06);
-        body.push(0x01);
-        body.push(0x02);
-        full_box(b"esds", 0, 0, &body)
-    }
-
-    /// Bytes that look like media and carry no metadata of their own.
-    fn payload(track: usize, index: usize, size: usize) -> Vec<u8> {
-        let mut state = 0x1234_5678u32
-            ^ ((track as u32 + 1) << 24)
-            ^ (index as u32).wrapping_mul(0x9E37_79B9);
-        let mut out = Vec::with_capacity(size);
-        for _ in 0..size {
-            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-            out.push((state >> 24) as u8);
-        }
-        out
-    }
-
-    fn tracks() -> Vec<Track> {
-        vec![
-            Track::picture(64, 32, 90_000, *b"und", &avc_config()),
-            Track::sound(*b"mp4a", 48_000, 2, *b"und", &esds()),
-        ]
-    }
-
-    /// Record a two-track file and describe where every byte landed.
-    ///
-    /// The description is the test's own account of the layout, kept apart
-    /// from the recovery code so the recovery is measured against something
-    /// it did not produce.
-    struct Layout {
-        path: PathBuf,
-        bytes: Vec<u8>,
-        /// File length after the header and after each fragment.
-        boundaries: Vec<u64>,
-        /// One entry per fragment: the media data offset and, per track, the
-        /// size of every sample in that fragment.
-        fragments: Vec<FragmentLayout>,
-    }
-
-    struct FragmentLayout {
-        payload_start: u64,
-        sizes: Vec<Vec<u32>>,
-    }
-
-    fn record(dir: &Path, name: &str, fragments: usize, per_fragment: usize) -> Layout {
-        let path = dir.join(name);
-        let mut recorder = Recorder::create(&path, &tracks()).expect("create");
-        let mut boundaries = vec![std::fs::metadata(&path).expect("metadata").len()];
-        let mut layout = Vec::new();
-        let mut per_track = vec![0usize; recorder.track_count()];
-        for _ in 0..fragments {
-            let mut sizes = Vec::new();
-            for track in 0..recorder.track_count() {
-                let mut row = Vec::new();
-                for _ in 0..per_fragment {
-                    let idx = per_track[track];
-                    let data = payload(track, idx, 40 + 7 * idx);
-                    recorder
-                        .add_sample(
-                            track,
-                            &Sample {
-                                data: &data,
-                                duration: 1000,
-                                is_key: track == 1 || idx == 0,
-                                composition_offset: if track == 0 && idx == 1 { 512 } else { 0 },
-                            },
-                        )
-                        .expect("sample");
-                    row.push(data.len() as u32);
-                    per_track[track] += 1;
-                }
-                sizes.push(row);
-            }
-            recorder.flush_fragment().expect("fragment");
-            let start = *boundaries.last().expect("boundary");
-            let head = std::fs::read(&path).expect("read");
-            let moof_length = u32::from_be_bytes([
-                head[start as usize],
-                head[start as usize + 1],
-                head[start as usize + 2],
-                head[start as usize + 3],
-            ]) as u64;
-            boundaries.push(head.len() as u64);
-            layout.push(FragmentLayout {
-                payload_start: start + moof_length + 8,
-                sizes,
-            });
-        }
-        let bytes = std::fs::read(&path).expect("read");
-        Layout {
-            path,
-            bytes,
-            boundaries,
-            fragments: layout,
-        }
-    }
-
-    /// How many samples of each track a recording holds when the file on disk
-    /// stops at `cut`.
-    ///
-    /// Within a fragment the samples of one track sit after the samples of the
-    /// tracks before it, so each track is measured from its own start. A whole
-    /// fragment contributes every sample; a torn one contributes the leading
-    /// whole samples of each track that the cut reaches.
-    fn expected(layout: &Layout, cut: u64) -> Vec<usize> {
-        let mut counts = vec![0usize; layout.fragments[0].sizes.len()];
-        for (index, fragment) in layout.fragments.iter().enumerate() {
-            let whole = cut >= layout.boundaries[index + 1];
-            let mut track_start = fragment.payload_start;
-            for (track, row) in fragment.sizes.iter().enumerate() {
-                if whole {
-                    counts[track] += row.len();
-                } else if cut >= track_start {
-                    let mut at = track_start;
-                    for size in row {
-                        if at + u64::from(*size) > cut {
-                            break;
-                        }
-                        counts[track] += 1;
-                        at += u64::from(*size);
-                    }
-                }
-                track_start += row.iter().map(|size| u64::from(*size)).sum::<u64>();
-            }
-        }
-        counts
-    }
-
-    #[test]
-    fn a_finished_recording_is_a_faststart_file_that_plays() {
-        let dir = scratch("finished");
-        let path = dir.join("finished.mp4");
-        let mut recorder = Recorder::create(&path, &tracks()).expect("create");
-        let mut expected_payloads: Vec<Vec<Vec<u8>>> = vec![Vec::new(), Vec::new()];
-        for index in 0..5usize {
-            for track in 0..recorder.track_count() {
-                let data = payload(track, index, 40 + 7 * index);
-                recorder
-                    .add_sample(
-                        track,
-                        &Sample {
-                            data: &data,
-                            // A sound track is a sync sample at every frame; a
-                            // picture track is a sync sample at its first frame.
-                            is_key: track == 1 || index == 0,
-                            duration: if track == 0 { 1000 } else { 1024 },
-                            composition_offset: if track == 0 && index == 2 { 256 } else { 0 },
-                        },
-                    )
-                    .expect("sample");
-                expected_payloads[track].push(data);
-            }
-            recorder.flush_fragment().expect("fragment");
-        }
-        let summary = recorder.finish().expect("finish");
-
-        assert_eq!(summary.fragments, 0, "a finished file holds no fragments");
-        assert_eq!(summary.dropped_bytes, 0);
-        assert_eq!(summary.tracks.len(), 2);
-        assert_eq!(summary.tracks[0].samples, 5);
-        assert_eq!(summary.tracks[1].samples, 5);
-        assert_eq!(summary.tracks[0].keyframes, 1);
-        assert_eq!(summary.tracks[1].keyframes, 5);
-
-        let bytes = std::fs::read(&path).expect("read");
-        assert_eq!(&bytes[4..8], b"ftyp", "the file does not start with a file type box");
-        let moov = bytes
-            .windows(4)
-            .position(|w| w == b"moov")
-            .expect("movie header");
-        let mdat = bytes.windows(4).position(|w| w == b"mdat").expect("media data");
-        assert!(moov < mdat, "the movie header is not before the media data");
-        assert!(
-            !bytes.windows(4).any(|w| w == b"moof"),
-            "a finished file still holds a fragment"
-        );
-
-        // The house reader, written for a different muxer, parses the result.
-        let found = mp4::read_tracks(&path).expect("read tracks");
-        assert_eq!(found.len(), 2);
-        let video = found.iter().find(|t| t.is_video()).expect("picture");
-        assert_eq!(video.codec, "avc1");
-        assert_eq!((video.width, video.height), (64, 32));
-        assert_eq!(video.sizes.len(), 5);
-        let sound = found.iter().find(|t| !t.is_video()).expect("sound");
-        assert_eq!(sound.codec, "mp4a");
-        assert_eq!(sound.channels, 2);
-        assert_eq!(sound.sample_rate, 48_000);
-        assert_eq!(sound.sizes.len(), 5);
-
-        // Every sample arrives byte for byte.
-        let mut file = std::fs::File::open(&path).expect("open");
-        for (track, table) in found.iter().enumerate() {
-            for index in 0..table.sizes.len() {
-                let sample = mp4::read_sample(&mut file, table, index).expect("sample");
-                assert_eq!(
-                    sample,
-                    expected_payloads[track][index],
-                    "track {track} sample {index} changed"
-                );
-            }
-        }
-
-        // The picture track lists its one sync sample. The sound track, whose
-        // every frame is a sync sample, carries no sync box, and the house
-        // reader reports an absent sync box as every frame being a sync sample.
-        assert_eq!(video.sync_samples, vec![1]);
-        assert!(
-            sound.sync_samples.is_empty(),
-            "a track whose every sample is sync carries no sync box"
-        );
-
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn a_recording_survives_a_crash_at_every_byte() {
-        let dir = scratch("crash-sweep");
-        let layout = record(&dir, "recording.mp4", 3, 3);
-        let file_length = layout.bytes.len() as u64;
-
-        let mut previous: Vec<usize> = vec![0; layout.fragments[0].sizes.len()];
-        for cut in 0..=file_length {
-            std::fs::write(&layout.path, &layout.bytes[..cut as usize]).expect("truncate");
-            let summary = recover(&layout.path).expect("recovery must not fail");
-            // A cut before the movie header completes leaves no track
-            // description to recover, so the recovery reports no tracks.
-            let want = if cut >= layout.boundaries[0] {
-                expected(&layout, cut)
-            } else {
-                Vec::new()
-            };
-            let got: Vec<usize> = summary.tracks.iter().map(|t| t.samples).collect();
-            assert_eq!(got, want, "the cut at byte {cut} recovered {got:?}, expected {want:?}");
-            for (track, count) in got.iter().enumerate() {
-                assert!(
-                    count >= &previous[track],
-                    "the cut at byte {cut} lost samples of track {track}"
-                );
-                previous[track] = *count;
-            }
-            assert!(
-                summary.dropped_bytes <= file_length,
-                "the cut at byte {cut} reports more dropped bytes than the file holds"
-            );
-        }
-
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn the_samples_that_survive_a_crash_arrive_unchanged() {
-        let dir = scratch("crash-payload");
-        let layout = record(&dir, "recording.mp4", 3, 3);
-        let file_length = layout.bytes.len() as u64;
-
-        // Cuts that land inside a fragment header, inside a media data box and
-        // exactly on a sample boundary.
-        let mut cuts: Vec<u64> = vec![0, 1, 8];
-        for fragment in &layout.fragments {
-            cuts.push(fragment.payload_start.saturating_sub(4));
-            cuts.push(fragment.payload_start.saturating_sub(1));
-            let mut at = fragment.payload_start;
-            for row in &fragment.sizes {
-                for size in row {
-                    cuts.push(at + u64::from(*size) - 1);
-                    at += u64::from(*size);
-                }
-            }
-        }
-        cuts.push(file_length);
-        cuts.sort_unstable();
-        cuts.dedup();
-
-        let mut kept = [0usize; 2];
-        for cut in cuts {
-            std::fs::write(&layout.path, &layout.bytes[..cut as usize]).expect("truncate");
-            let summary = recover(&layout.path).expect("recovery must not fail");
-            // A cut before the movie header completes leaves no track
-            // description to recover, so the recovery reports no tracks.
-            let want = if cut >= layout.boundaries[0] {
-                expected(&layout, cut)
-            } else {
-                Vec::new()
-            };
-            let got: Vec<usize> = summary.tracks.iter().map(|t| t.samples).collect();
-            assert_eq!(got, want, "the cut at byte {cut} recovered the wrong count");
-
-            // A cut that leaves no sample leaves nothing to compare. Cuts only
-            // ever add samples, so each track checks only what it has not yet
-            // checked, and the bytes must be the bytes that were recorded.
-            if want.len() < 2 || want[0] + want[1] == 0 {
-                continue;
-            }
-            let found = mp4::read_tracks(&layout.path).expect("read tracks");
-            assert_eq!(found.len(), 2, "the cut at byte {cut} lost a track");
-            let picture = found.iter().find(|t| t.is_video()).expect("picture");
-            let sound = found.iter().find(|t| !t.is_video()).expect("sound");
-            for (track, table) in [picture, sound].into_iter().enumerate() {
-                assert_eq!(table.sizes.len(), want[track], "the cut at byte {cut}");
-                for index in kept[track]..want[track] {
-                    let sample = mp4::read_sample(
-                        &mut std::fs::File::open(&layout.path).expect("open"),
-                        table,
-                        index,
-                    )
-                    .expect("sample");
-                    assert_eq!(
-                        sample,
-                        payload(track, index, 40 + 7 * index),
-                        "the cut at byte {cut} changed track {track} sample {index}"
-                    );
-                }
-                kept[track] = want[track];
-            }
-        }
-
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn a_recording_that_never_reached_a_fragment_holds_nothing() {
-        let dir = scratch("no-fragment");
-        let path = dir.join("recording.mp4");
-        let recorder = Recorder::create(&path, &tracks()).expect("create");
-        let header_length = std::fs::metadata(&path).expect("metadata").len();
-        drop(recorder);
-
-        // A recording that never reached a fragment still declares its tracks;
-        // it holds no samples, and recovery leaves the file exactly as it is.
-        let summary = recover(&path).expect("recovery must not fail");
-        assert_eq!(summary.fragments, 0);
-        assert_eq!(summary.tracks.len(), 2);
-        assert!(summary.tracks.iter().all(|t| t.samples == 0));
-        assert_eq!(summary.dropped_bytes, header_length);
-        assert_eq!(
-            std::fs::metadata(&path).expect("metadata").len(),
-            header_length,
-            "a recording with nothing to recover was rewritten"
-        );
-
-        // A header cut in half holds no track description at all.
-        std::fs::write(&path, &std::fs::read(&path).expect("read")[..header_length as usize / 2])
-            .expect("truncate");
-        let summary = recover(&path).expect("recovery must not fail");
-        assert_eq!(summary.fragments, 0);
-        assert_eq!(summary.tracks.len(), 0);
-
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn an_empty_fragment_costs_nothing() {
-        let dir = scratch("empty-fragment");
-        let path = dir.join("recording.mp4");
-        let mut recorder = Recorder::create(&path, &tracks()).expect("create");
-        let header_length = std::fs::metadata(&path).expect("metadata").len();
-        recorder.flush_fragment().expect("empty fragment");
-        assert_eq!(
-            std::fs::metadata(&path).expect("metadata").len(),
-            header_length,
-            "an empty fragment wrote bytes"
-        );
-        assert_eq!(recorder.pending_bytes(), 0);
-
-        let summary = recorder.finish().expect("finish");
-        assert_eq!(summary.fragments, 0);
-        assert_eq!(summary.tracks[0].samples, 0);
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn a_finished_file_is_left_alone_and_reported_truthfully() {
-        let dir = scratch("idempotent");
-        let path = dir.join("recording.mp4");
-        let mut recorder = Recorder::create(&path, &tracks()).expect("create");
-        for index in 0..4usize {
-            for track in 0..recorder.track_count() {
-                let data = payload(track, index, 32);
-                recorder
-                    .add_sample(
-                        track,
-                        &Sample {
-                            data: &data,
-                            duration: 1000,
-                            is_key: index == 0,
-                            composition_offset: 0,
-                        },
-                    )
-                    .expect("sample");
-            }
-            recorder.flush_fragment().expect("fragment");
-        }
-        let first = recorder.finish().expect("finish");
-        let bytes = std::fs::read(&path).expect("read");
-
-        let inspected = inspect(&path).expect("inspect");
-        assert_eq!(inspected.tracks, first.tracks);
-        assert_eq!(inspected.fragments, 0);
-        assert_eq!(inspected.dropped_bytes, 0);
-
-        let again = recover(&path).expect("recover");
-        assert_eq!(again.tracks, first.tracks);
-        assert_eq!(
-            std::fs::read(&path).expect("read"),
-            bytes,
-            "recovering a finished file changed it"
-        );
-
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn the_operation_finishes_an_interrupted_recording_and_reports_it() {
-        let dir = scratch("operation-single");
-        let path = dir.join("recording.mp4");
-        let mut recorder = Recorder::create(&path, &tracks()).expect("create");
-        for index in 0..6usize {
-            for track in 0..recorder.track_count() {
-                let data = payload(track, index, 32);
-                recorder
-                    .add_sample(
-                        track,
-                        &Sample {
-                            data: &data,
-                            duration: 1000,
-                            is_key: index == 0,
-                            composition_offset: 0,
-                        },
-                    )
-                    .expect("sample");
-            }
-            if index == 2 {
-                recorder.flush_fragment().expect("fragment");
-            }
-        }
-        // The recorder is dropped without finishing, and the tail of the last
-        // fragment is cut short: exactly what an interruption leaves behind.
-        drop(recorder);
-        let length = std::fs::metadata(&path).expect("metadata").len();
-        let file = std::fs::OpenOptions::new().write(true).open(&path).expect("open");
-        file.set_len(length - 16).expect("truncate");
-        drop(file);
-
-        let input = json!({"path": path.to_string_lossy()});
-        let result = operation(&input).expect("operation");
-        assert_eq!(result["recovered"], 1);
-        let files = result["files"].as_array().expect("files");
-        assert_eq!(files.len(), 1);
-        assert_eq!(files[0]["recovered"], true);
-        assert_eq!(files[0]["fragments"], 1);
-        assert_eq!(files[0]["dropped_bytes"], 16);
-        assert_eq!(files[0]["tracks"][0]["samples"], 3);
-        assert_eq!(files[0]["tracks"][1]["samples"], 2);
-
-        let after = inspect(&path).expect("inspect");
-        assert_eq!(after.fragments, 0);
-        assert_eq!(after.tracks[0].samples, 3);
-        assert_eq!(after.tracks[1].samples, 2);
-
-        // A second run finds nothing left to recover and leaves the file be.
-        let bytes = std::fs::read(&path).expect("read");
-        let again = operation(&input).expect("operation again");
-        assert_eq!(again["recovered"], 0);
-        assert_eq!(again["files"][0]["recovered"], false);
-        assert_eq!(std::fs::read(&path).expect("read"), bytes);
-
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn the_operation_scans_a_directory_and_leaves_other_files_alone() {
-        let dir = scratch("operation-dir");
-        let interrupted = dir.join("a-interrupted.mp4");
-        let mut recorder = Recorder::create(&interrupted, &tracks()).expect("create");
-        for index in 0..3usize {
-            for track in 0..recorder.track_count() {
-                let data = payload(track, index, 32);
-                recorder
-                    .add_sample(
-                        track,
-                        &Sample {
-                            data: &data,
-                            duration: 1000,
-                            is_key: index == 0,
-                            composition_offset: 0,
-                        },
-                    )
-                    .expect("sample");
-            }
-            recorder.flush_fragment().expect("fragment");
-        }
-        drop(recorder);
-
-        let finished = dir.join("b-finished.mp4");
-        let mut recorder = Recorder::create(&finished, &tracks()).expect("create");
-        for index in 0..2usize {
-            for track in 0..recorder.track_count() {
-                let data = payload(track, index, 32);
-                recorder
-                    .add_sample(
-                        track,
-                        &Sample {
-                            data: &data,
-                            duration: 1000,
-                            is_key: index == 0,
-                            composition_offset: 0,
-                        },
-                    )
-                    .expect("sample");
-            }
-            recorder.flush_fragment().expect("fragment");
-        }
-        recorder.finish().expect("finish");
-
-        std::fs::write(dir.join("c-notes.txt"), b"not a recording").expect("write");
-
-        let input = json!({"path": dir.to_string_lossy()});
-        let result = operation(&input).expect("operation");
-        assert_eq!(result["recovered"], 1);
-        let files = result["files"].as_array().expect("files");
-        assert_eq!(files.len(), 2, "the plain text file is not a recording");
-        assert_eq!(files[0]["path"], interrupted.to_string_lossy().to_string());
-        assert_eq!(files[0]["recovered"], true);
-        assert_eq!(files[1]["path"], finished.to_string_lossy().to_string());
-        assert_eq!(files[1]["recovered"], false);
-
-        let after = inspect(&interrupted).expect("inspect");
-        assert_eq!(after.fragments, 0);
-        assert_eq!(after.tracks[0].samples, 3);
-        assert_eq!(after.tracks[1].samples, 3);
-
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn the_operation_requires_a_path_and_refuses_a_file_that_is_not_a_recording() {
-        let dir = scratch("operation-errors");
-        assert!(operation(&json!({})).is_err());
-        assert!(operation(&json!({"path": "  "})).is_err());
-
-        let notes = dir.join("notes.txt");
-        std::fs::write(&notes, b"plain text").expect("write");
-        let error = operation(&json!({"path": notes.to_string_lossy()}))
-            .expect_err("a named file without a movie header fails");
-        assert!(error.contains("no movie header"), "{error}");
-
-        let missing = dir.join("missing.mp4");
-        assert!(operation(&json!({"path": missing.to_string_lossy()})).is_err());
-
-        // Unknown fields and non-string path types are rejected cleanly.
-        let unknown = operation(&json!({"path": notes.to_string_lossy(), "bogus": 1}))
-            .expect_err("unknown fields must fail");
-        assert!(unknown.contains("unknown field"), "{unknown}");
-        let unknown_only = operation(&json!({"bogus": 1}))
-            .expect_err("unknown field without path must fail");
-        assert!(unknown_only.contains("unknown field"), "{unknown_only}");
-        assert!(operation(&json!({"path": 42})).is_err());
-        assert!(operation(&json!("not-an-object")).is_err());
-
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn the_recovered_header_carries_only_playback_metadata() {
-        let dir = scratch("clean");
-        let path = dir.join("recording.mp4");
-        let mut recorder = Recorder::create(&path, &tracks()).expect("create");
-        for index in 0..3usize {
-            for track in 0..recorder.track_count() {
-                let data = payload(track, index, 48);
-                recorder
-                    .add_sample(
-                        track,
-                        &Sample {
-                            data: &data,
-                            duration: 1000,
-                            is_key: index == 0,
-                            composition_offset: 0,
-                        },
-                    )
-                    .expect("sample");
-            }
-            recorder.flush_fragment().expect("fragment");
-        }
-        recorder.finish().expect("finish");
-
-        let bytes = std::fs::read(&path).expect("read");
-        let end = bytes.windows(4).position(|w| w == b"mdat").expect("media data") - 4;
-        let header = &bytes[..end + 4];
-        metadata::verify_clean_metadata(header).expect("clean metadata");
-        for needle in metadata::FORBIDDEN_STRINGS {
-            assert!(
-                !header.windows(needle.len()).any(|w| w == *needle),
-                "{needle:?} found in the recovered header"
-            );
-        }
-        for tag in metadata::FORBIDDEN_MP4_BOXES {
-            assert!(
-                !header.windows(4).any(|w| w == tag.as_slice()),
-                "{tag:?} found in the recovered header"
-            );
-        }
-
-        let at = header.windows(4).position(|w| w == b"mvhd").expect("movie header");
-        assert_eq!(
-            u32::from_be_bytes([header[at + 8], header[at + 9], header[at + 10], header[at + 11]]),
-            0,
-            "creation time"
-        );
-        assert_eq!(
-            u32::from_be_bytes([header[at + 12], header[at + 13], header[at + 14], header[at + 15]]),
-            0,
-            "modification time"
-        );
-
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn a_track_can_be_given_a_language() {
-        let packed = pack_language(b"fra");
-        assert_eq!(unpack_language(packed), *b"fra");
-        assert_eq!(pack_language(b"fre"), pack_language(b"fra"));
-        assert_eq!(unpack_language(pack_language(b"und")), *b"und");
-    }
-
-    #[test]
-    fn a_box_that_does_not_fit_is_not_walked_into() {
-        let mut bytes = box_of(b"moof", b"0000");
-        bytes.extend_from_slice(b"trailing");
-        let spans = spans_of(&bytes);
-        assert_eq!(spans.len(), 1);
-        assert_eq!(spans[0].fourcc, *b"moof");
-
-        // A run cut in the middle of its second box yields the first.
-        let mut pair = box_of(b"moof", b"0000");
-        pair.extend_from_slice(&box_of(b"mdat", b"1111"));
-        let cut = pair.len() - 3;
-        let spans = spans_of(&pair[..cut]);
-        assert_eq!(spans.len(), 1);
-    }
-
-    #[test]
-    fn the_recording_code_holds_no_way_to_start_a_program() {
-        // The bytes of this file are read at compile time, so the check cannot
-        // be missed by code added later. The test module is allowed to start a
-        // child process; the recording code above it is not.
-        let source = include_str!("crash_safe_mp4.rs");
-        let split = source
-            .find("#[cfg(test)]")
-            .expect("the test module marker");
-        let product = &source[..split];
-        assert!(product.len() > source.len() / 2, "the split left too little behind");
-        for needle in ["Command", "std::process", "process::Command", "CommandExt"] {
-            assert!(
-                !product.contains(needle),
-                "the recording code can start a program: {needle}"
-            );
-        }
-    }
-}

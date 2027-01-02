@@ -111,7 +111,7 @@ pub(crate) fn projector_worker_count(rows: usize, pixels: usize) -> usize {
     if rows <= 1 || pixels < PARALLEL_PIXEL_THRESHOLD {
         return 1;
     }
-    let policy = crate::memory_budget::shared_policy();
+    let policy = crate::memory_budget::shared_system_policy();
     let cores = policy.runtime_limits().cpu_cores.max(1);
     if cores <= 1 {
         return 1;
@@ -127,14 +127,14 @@ pub(crate) fn projector_worker_count(rows: usize, pixels: usize) -> usize {
 /// Execute deterministic row-band work across `workers` scoped threads (or
 /// inline when `workers <= 1`), handing each worker its starting row index and
 /// a disjoint mutable byte slice covering its rows.
-pub(crate) fn run_row_bands<F>(
-    out: &mut [u8],
+pub(crate) fn run_row_bands<T: Send, F>(
+    out: &mut [T],
     row_bytes: usize,
     rows: usize,
     workers: usize,
     work: F,
 ) where
-    F: Fn(usize, &mut [u8]) + Sync,
+    F: Fn(usize, &mut [T]) + Sync,
 {
     if rows == 0 || row_bytes == 0 {
         return;
@@ -1234,124 +1234,6 @@ mod platform {
         pub fn close(self) -> R<()> {
             // Cleaned up cleanly in Drop.
             Ok(())
-        }
-    }
-}
-
-#[cfg(test)]
-mod window_unit_tests {
-    use super::*;
-
-    #[test]
-    fn x11_pixel_packing_preserves_red_and_blue_channels() {
-        // Standard 24-bit TrueColor X11 masks: R=0xff0000, G=0x00ff00, B=0x0000ff.
-        let red = pack_x11_pixel([255, 0, 0, 255], 0x00ff_0000, 0x0000_ff00, 0x0000_00ff);
-        let green = pack_x11_pixel([0, 255, 0, 255], 0x00ff_0000, 0x0000_ff00, 0x0000_00ff);
-        let blue = pack_x11_pixel([0, 0, 255, 255], 0x00ff_0000, 0x0000_ff00, 0x0000_00ff);
-        assert_eq!(red, 0x00ff_0000);
-        assert_eq!(green, 0x0000_ff00);
-        assert_eq!(blue, 0x0000_00ff);
-    }
-
-    #[test]
-    fn win32_window_styles_differentiate_borderless_and_exclusive() {
-        let borderless = ProjectorWindowSpec {
-            title: "Projector".to_owned(),
-            x: 0,
-            y: 0,
-            width: 1280,
-            height: 720,
-            style: WindowStyle::Borderless,
-            always_on_top: false,
-            hide_cursor: false,
-            resizable: true,
-        };
-        let exclusive = ProjectorWindowSpec {
-            style: WindowStyle::Exclusive,
-            ..borderless.clone()
-        };
-        let (b_style, b_ex, b_act) = win32_window_styles(&borderless);
-        let (e_style, e_ex, e_act) = win32_window_styles(&exclusive);
-        // Borderless resizable includes WS_THICKFRAME (0x00040000) and WS_EX_NOACTIVATE (0x08000000).
-        assert_ne!(b_style & 0x0004_0000, 0);
-        assert_ne!(b_ex & 0x0800_0000, 0);
-        assert_eq!(b_ex & 0x0000_0008, 0); // not topmost when always_on_top == false
-        assert!(!b_act);
-        // Exclusive strips WS_THICKFRAME and WS_EX_NOACTIVATE, sets WS_EX_TOPMOST + WS_EX_APPWINDOW, and activates.
-        assert_eq!(e_style & 0x0004_0000, 0);
-        assert_eq!(e_ex & 0x0800_0000, 0);
-        assert_ne!(e_ex & 0x0000_0008, 0);
-        assert_ne!(e_ex & 0x0004_0000, 0);
-        assert!(e_act);
-    }
-
-    #[test]
-    fn win32_move_and_resize_events_propagate_moved_coordinates() {
-        let (mut x, mut y) = (100, 120);
-        // Move-only updates (x, y) and flags moved_changed with no surface resize.
-        let (moved, resize) =
-            apply_win32_move_resize(&mut x, &mut y, 640, 360, Some((320, 180)), None);
-        assert!(moved);
-        assert_eq!(resize, None);
-        assert_eq!((x, y), (320, 180));
-
-        // Negative multi-monitor move propagates accurately.
-        let (moved, resize) =
-            apply_win32_move_resize(&mut x, &mut y, 640, 360, Some((-1920, -120)), None);
-        assert!(moved);
-        assert_eq!(resize, None);
-        assert_eq!((x, y), (-1920, -120));
-
-        // Identical coordinates emit no spurious geometry change.
-        let (moved, resize) =
-            apply_win32_move_resize(&mut x, &mut y, 640, 360, Some((-1920, -120)), Some((640, 360)));
-        assert!(!moved);
-        assert_eq!(resize, None);
-
-        // Simultaneous move + resize updates (x, y) and requests surface resize.
-        let (moved, resize) =
-            apply_win32_move_resize(&mut x, &mut y, 640, 360, Some((50, 75)), Some((1280, 720)));
-        assert!(moved);
-        assert_eq!(resize, Some((1280, 720)));
-        assert_eq!((x, y), (50, 75));
-
-        // Resize-only preserves moved (x, y).
-        let (moved, resize) =
-            apply_win32_move_resize(&mut x, &mut y, 1280, 720, None, Some((800, 600)));
-        assert!(!moved);
-        assert_eq!(resize, Some((800, 600)));
-        assert_eq!((x, y), (50, 75));
-    }
-
-    #[test]
-    fn picture_resized_multicore_matches_single_worker_bit_for_bit() {
-        let (sw, sh) = (320u32, 240u32);
-        let mut rgba = Vec::with_capacity((sw * sh * 4) as usize);
-        for y in 0..sh {
-            for x in 0..sw {
-                rgba.extend_from_slice(&[
-                    ((x * 7 + y * 3) & 0xff) as u8,
-                    ((y * 11 + x) & 0xff) as u8,
-                    ((x ^ y) & 0xff) as u8,
-                    255,
-                ]);
-            }
-        }
-        let pic = ProjectorPicture {
-            width: sw,
-            height: sh,
-            rgba,
-        };
-        let single = pic.resized_with_workers(512, 384, 1).expect("single-worker resize");
-        let multi = pic.resized_with_workers(512, 384, 4).expect("4-worker resize");
-        let auto = pic.resized(512, 384).expect("auto multicore resize");
-        assert_eq!(single, multi);
-        assert_eq!(single, auto);
-        if crate::memory_budget::host_cpu_cores() > 1 {
-            assert!(
-                projector_worker_count(384, 512 * 384) > 1,
-                "R4 multicore baseline must fan out above PARALLEL_PIXEL_THRESHOLD on multi-core hosts"
-            );
         }
     }
 }

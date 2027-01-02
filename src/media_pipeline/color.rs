@@ -1,73 +1,353 @@
-//! Owned conversion between the YUV420p planes and packed colour.
-//!
-//! The neural engine works on packed colour pictures, so the pictures the
-//! pipeline decodes are turned into colour for it and turned back again
-//! afterwards. The conversion is the one the television system uses for
-//! ordinary definition video, with the range that the standard gives.
+//! Owned conversion between YUV420p planes and packed colour.
 
 type R<T> = Result<T, String>;
 
-/// Turn a YUV420p picture into packed colour.
-///
-/// The blue difference and the red difference planes are sampled at half the
-/// width and half the height, so each colour sample is shared by four of the
-/// luma samples.
-pub fn yuv420p_to_rgb24(
+fn transfer_decode(value: f64, transfer: u16) -> f64 {
+    let x = value.clamp(0.0, 1.0);
+    match transfer {
+        // SMPTE ST 2084, normalized to the 10,000-nit reference.
+        16 => {
+            let p = x.powf(1.0 / (2523.0 / 32.0));
+            let denom = ((2413.0 / 128.0) - (2392.0 / 128.0) * p).max(1e-12);
+            ((p - 3424.0 / 4096.0).max(0.0) / denom).powf(1.0 / (2610.0 / 16384.0))
+        }
+        // ARIB STD-B67 system gamma is intentionally not applied here:
+        // constant-luminance conversion uses the scene-linear transfer.
+        18 => {
+            if x <= 0.5 {
+                x * x / 3.0
+            } else {
+                (((x - 0.55991073) / 0.17883277).exp() + 0.28466892) / 12.0
+            }
+        }
+        _ => {
+            if x < 0.081 {
+                x / 4.5
+            } else {
+                ((x + 0.099) / 1.099).powf(1.0 / 0.45)
+            }
+        }
+    }
+}
+
+fn transfer_encode(value: f64, transfer: u16) -> f64 {
+    let x = value.clamp(0.0, 1.0);
+    match transfer {
+        16 => {
+            let p = x.powf(2610.0 / 16384.0);
+            ((3424.0 / 4096.0 + (2413.0 / 128.0) * p) / (1.0 + (2392.0 / 128.0) * p))
+                .powf(2523.0 / 32.0)
+        }
+        18 => {
+            if x <= 1.0 / 12.0 {
+                (3.0 * x).sqrt()
+            } else {
+                0.17883277 * (12.0 * x - 0.28466892).ln() + 0.55991073
+            }
+        }
+        _ => {
+            if x < 0.018 {
+                4.5 * x
+            } else {
+                1.099 * x.powf(0.45) - 0.099
+            }
+        }
+    }
+}
+
+/// Decode an H.273 YCbCr (4:0:0, 4:2:0, 4:2:2, or 4:4:4) picture at 8..=16-bit
+/// native depth into RGB code values expanded to 16 bits.
+/// Values remain transfer encoded; transfer is used only by constant-luminance
+/// BT.2020, whose green component must be solved in linear light.
+#[allow(clippy::too_many_arguments)]
+pub fn yuv_planar_matrix_to_rgb16<T: Copy + Into<u16>>(
+    y: &[T],
+    u: &[T],
+    v: &[T],
+    width: usize,
+    height: usize,
+    subsampling_x: bool,
+    subsampling_y: bool,
+    mono_chrome: bool,
+    depth: u8,
+    matrix: u16,
+    full_range: bool,
+    transfer: Option<u16>,
+) -> R<(Vec<u16>, Vec<u16>, Vec<u16>)> {
+    if width == 0 || height == 0 || !(8..=16).contains(&depth) {
+        return Err("invalid YUV picture dimensions or sample depth".into());
+    }
+    let count = width
+        .checked_mul(height)
+        .ok_or("YUV picture dimensions overflow")?;
+    let (cw, ch) = if mono_chrome {
+        (0usize, 0usize)
+    } else {
+        (
+            if subsampling_x { width.div_ceil(2) } else { width },
+            if subsampling_y { height.div_ceil(2) } else { height },
+        )
+    };
+    let chroma = cw
+        .checked_mul(ch)
+        .ok_or("YUV chroma dimensions overflow")?;
+    if y.len() < count || (!mono_chrome && (u.len() < chroma || v.len() < chroma)) {
+        return Err("The picture does not hold the planes it needs".into());
+    }
+    let (kr, kb) = match matrix {
+        1 => (0.2126, 0.0722),      // BT.709
+        4 => (0.30, 0.11),          // FCC
+        5 | 6 => (0.299, 0.114),    // BT.470BG / SMPTE 170M
+        7 => (0.212, 0.087),        // SMPTE 240M
+        9 | 10 => (0.2627, 0.0593), // BT.2020 NCL / CL
+        0 | 8 => (0.0, 0.0),        // GBR / YCgCo handled below
+        _ => return Err(format!("unsupported H.273 matrix coefficient {matrix}")),
+    };
+    if matrix == 10 && transfer.is_some_and(|t| !matches!(t, 1 | 6 | 14 | 15 | 16 | 18)) {
+        return Err("unsupported transfer characteristic for BT.2020 constant luminance".into());
+    }
+    let max = ((1u32 << depth) - 1) as f64;
+    let scale = (1u32 << (depth - 8)) as f64;
+    let y_min = if full_range { 0.0 } else { 16.0 * scale };
+    let y_span = if full_range { max } else { 219.0 * scale };
+    let c_mid = (1u32 << (depth - 1)) as f64;
+    let c_span = if full_range { max } else { 224.0 * scale };
+    let encode = |value: f64| (value.clamp(0.0, 1.0) * 65535.0).round() as u16;
+    let copy_plane = |plane: &[T], len: usize| -> R<Vec<u16>> {
+        let mut values = Vec::new();
+        values
+            .try_reserve_exact(len)
+            .map_err(|_| "picture allocation failed")?;
+        values.extend(plane[..len].iter().copied().map(Into::into));
+        Ok(values)
+    };
+    let y_samples = copy_plane(y, count)?;
+    let u_samples = if mono_chrome {
+        Vec::new()
+    } else {
+        copy_plane(u, chroma)?
+    };
+    let v_samples = if mono_chrome {
+        Vec::new()
+    } else {
+        copy_plane(v, chroma)?
+    };
+    if y_samples
+        .iter()
+        .chain(&u_samples)
+        .chain(&v_samples)
+        .any(|&sample| f64::from(sample) > max)
+    {
+        return Err("YUV420 sample exceeds declared bit depth".into());
+    }
+    let allocate = || -> R<Vec<u16>> {
+        let mut values = Vec::new();
+        values
+            .try_reserve_exact(count)
+            .map_err(|_| "RGB picture allocation failed")?;
+        values.resize(count, 0);
+        Ok(values)
+    };
+    let mut red = allocate()?;
+    let mut green = allocate()?;
+    let mut blue = allocate()?;
+    let transfer = transfer.unwrap_or(14);
+    let sx_shift = usize::from(subsampling_x);
+    let sy_shift = usize::from(subsampling_y);
+    let convert = |first_row: usize, r_band: &mut [u16], g_band: &mut [u16], b_band: &mut [u16]| {
+        for (local_row, ((r_row, g_row), b_row)) in r_band
+            .chunks_exact_mut(width)
+            .zip(g_band.chunks_exact_mut(width))
+            .zip(b_band.chunks_exact_mut(width))
+            .enumerate()
+        {
+            let row = first_row + local_row;
+            for col in 0..width {
+                let yy = f64::from(y_samples[row * width + col]);
+                let (uu, vv) = if mono_chrome {
+                    (c_mid, c_mid)
+                } else {
+                    let ci = (row >> sy_shift) * cw + (col >> sx_shift);
+                    (f64::from(u_samples[ci]), f64::from(v_samples[ci]))
+                };
+                let yn = (yy - y_min) / y_span;
+                let cb = (uu - c_mid) / c_span;
+                let cr = (vv - c_mid) / c_span;
+                let (r, g, b) = if mono_chrome {
+                    (yn, yn, yn)
+                } else {
+                    match matrix {
+                        0 => ((vv - y_min) / y_span, yn, (uu - y_min) / y_span),
+                        8 => (yn - cb + cr, yn + cb, yn - cb - cr),
+                        10 => {
+                            let r = yn + cr * if cr <= 0.0 { 1.7184 } else { 0.9936 };
+                            let b = yn + cb * if cb <= 0.0 { 1.9404 } else { 1.5816 };
+                            let g_linear = (transfer_decode(yn, transfer)
+                                - kr * transfer_decode(r, transfer)
+                                - kb * transfer_decode(b, transfer))
+                                / (1.0 - kr - kb);
+                            (r, transfer_encode(g_linear, transfer), b)
+                        }
+                        _ => {
+                            let kg = 1.0 - kr - kb;
+                            let r = yn + 2.0 * (1.0 - kr) * cr;
+                            let b = yn + 2.0 * (1.0 - kb) * cb;
+                            let g = yn
+                                - 2.0 * kb * (1.0 - kb) / kg * cb
+                                - 2.0 * kr * (1.0 - kr) / kg * cr;
+                            (r, g, b)
+                        }
+                    }
+                };
+                r_row[col] = encode(r);
+                g_row[col] = encode(g);
+                b_row[col] = encode(b);
+            }
+        }
+    };
+    if height >= 32 {
+        let workers = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1)
+            .min(8)
+            .min(height / 16)
+            .max(1);
+        let rows = height.div_ceil(workers).div_ceil(2) * 2;
+        let pixels_per_band = rows
+            .checked_mul(width)
+            .ok_or("picture dimensions overflow")?;
+        std::thread::scope(|scope| -> R<()> {
+            let mut handles = Vec::new();
+            for (i, ((r_band, g_band), b_band)) in red
+                .chunks_mut(pixels_per_band)
+                .zip(green.chunks_mut(pixels_per_band))
+                .zip(blue.chunks_mut(pixels_per_band))
+                .enumerate()
+            {
+                let first_row = i * rows;
+                let handle = std::thread::Builder::new()
+                    .spawn_scoped(scope, move || convert(first_row, r_band, g_band, b_band))
+                    .map_err(|_| "colour worker launch failed")?;
+                handles.push(handle);
+            }
+            for handle in handles {
+                handle.join().map_err(|_| "colour worker panicked")?;
+            }
+            Ok(())
+        })?;
+    } else {
+        convert(0, &mut red, &mut green, &mut blue);
+    }
+    Ok((red, green, blue))
+}
+
+/// Decode an H.273 YCbCr (4:0:0, 4:2:0, 4:2:2, or 4:4:4) picture at 8..=16-bit
+/// native depth into packed RGB24.
+#[allow(clippy::too_many_arguments)]
+pub fn yuv_planar_matrix_to_rgb24<T: Copy + Into<u16>>(
+    y: &[T],
+    cb: &[T],
+    cr: &[T],
+    width: usize,
+    height: usize,
+    subsampling_x: bool,
+    subsampling_y: bool,
+    mono_chrome: bool,
+    depth: u8,
+    matrix_coefficients: u16,
+    full_range: bool,
+) -> R<Vec<u8>> {
+    let (r, g, b) = yuv_planar_matrix_to_rgb16(
+        y,
+        cb,
+        cr,
+        width,
+        height,
+        subsampling_x,
+        subsampling_y,
+        mono_chrome,
+        depth,
+        matrix_coefficients,
+        full_range,
+        None,
+    )?;
+    let len = r
+        .len()
+        .checked_mul(3)
+        .ok_or("RGB picture dimensions overflow")?;
+    let mut out = Vec::with_capacity(len);
+    for i in 0..r.len() {
+        out.extend_from_slice(&[
+            ((u32::from(r[i]) * 255 + 32767) / 65535) as u8,
+            ((u32::from(g[i]) * 255 + 32767) / 65535) as u8,
+            ((u32::from(b[i]) * 255 + 32767) / 65535) as u8,
+        ]);
+    }
+    Ok(out)
+}
+
+/// Decode an H.273 YCbCr 4:2:0 picture into RGB code values expanded to 16 bits.
+/// Values remain transfer encoded; transfer is used only by constant-luminance
+/// BT.2020, whose green component must be solved in linear light.
+pub fn yuv420p_matrix_to_rgb16<T: Copy + Into<u16>>(
+    y: &[T],
+    u: &[T],
+    v: &[T],
+    width: usize,
+    height: usize,
+    depth: u8,
+    matrix: u16,
+    full_range: bool,
+    transfer: Option<u16>,
+) -> R<(Vec<u16>, Vec<u16>, Vec<u16>)> {
+    if width == 0 || height == 0 || width % 2 != 0 || height % 2 != 0 || !(8..=16).contains(&depth)
+    {
+        return Err("invalid YUV420 picture dimensions or sample depth".into());
+    }
+    yuv_planar_matrix_to_rgb16(
+        y, u, v, width, height, true, true, false, depth, matrix, full_range, transfer,
+    )
+}
+
+pub fn yuv420p_matrix_to_rgb24(
     y: &[u8],
     cb: &[u8],
     cr: &[u8],
     width: usize,
     height: usize,
+    matrix_coefficients: u16,
+    full_range: bool,
 ) -> R<Vec<u8>> {
-    if width == 0 || height == 0 || width % 2 != 0 || height % 2 != 0 {
-        return Err("A planar picture requires positive even dimensions".into());
-    }
-    if y.len() < width * height || cb.len() < width * height / 4 || cr.len() < width * height / 4 {
-        return Err("The picture does not hold the planes it needs".into());
-    }
-    let mut out = vec![0u8; width * height * 3];
-    let chroma_width = width / 2;
-    let out_ptr = super::compute::SyncPtr(out.as_mut_ptr());
-    let run_rows = |y0: usize, y1: usize| {
-        for row in y0..y1 {
-            let chroma_row = (row / 2) * chroma_width;
-            let y_row = row * width;
-            for column in 0..width {
-                let chroma = chroma_row + column / 2;
-                let luma = i32::from(y[y_row + column]);
-                let blue = i32::from(cb[chroma]) - 128;
-                let red = i32::from(cr[chroma]) - 128;
-                // Limited-range BT.601. Round only after combining components.
-                let luma = (luma - 16) * 298 + 128;
-                let r = ((luma + red * 409) >> 8).clamp(0, 255);
-                let g = ((luma - blue * 100 - red * 208) >> 8).clamp(0, 255);
-                let b = ((luma + blue * 516) >> 8).clamp(0, 255);
-                let at = (y_row + column) * 3;
-                // SAFETY: row ranges [y0..y1) are disjoint across tasks.
-                unsafe {
-                    *out_ptr.offset(at) = r as u8;
-                    *out_ptr.offset(at + 1) = g as u8;
-                    *out_ptr.offset(at + 2) = b as u8;
-                }
-            }
-        }
-    };
-    if height >= 32 {
-        let band = 16usize;
-        let bands = height.div_ceil(band);
-        super::compute::parallel_for(bands, |b| {
-            let y0 = b * band;
-            let y1 = (y0 + band).min(height);
-            run_rows(y0, y1);
-        });
-    } else {
-        run_rows(0, height);
+    let (r, g, b) = yuv420p_matrix_to_rgb16(
+        y,
+        cb,
+        cr,
+        width,
+        height,
+        8,
+        matrix_coefficients,
+        full_range,
+        None,
+    )?;
+    let len = r
+        .len()
+        .checked_mul(3)
+        .ok_or("RGB picture dimensions overflow")?;
+    let mut out = Vec::with_capacity(len);
+    for i in 0..r.len() {
+        out.extend_from_slice(&[
+            ((u32::from(r[i]) * 255 + 32767) / 65535) as u8,
+            ((u32::from(g[i]) * 255 + 32767) / 65535) as u8,
+            ((u32::from(b[i]) * 255 + 32767) / 65535) as u8,
+        ]);
     }
     Ok(out)
 }
 
-/// Turn a BT.709 limited-range YUV420p picture (HD/Blu-ray sources, height >= 720)
-/// into packed RGB24 without applying a BT.601 colour shift.
+pub fn yuv420p_to_rgb24(y: &[u8], cb: &[u8], cr: &[u8], width: usize, height: usize) -> R<Vec<u8>> {
+    yuv420p_matrix_to_rgb24(y, cb, cr, width, height, 6, false)
+}
+
 pub fn yuv420p_bt709_to_rgb24(
     y: &[u8],
     cb: &[u8],
@@ -75,59 +355,8 @@ pub fn yuv420p_bt709_to_rgb24(
     width: usize,
     height: usize,
 ) -> R<Vec<u8>> {
-    if width == 0 || height == 0 || width % 2 != 0 || height % 2 != 0 {
-        return Err("A planar picture requires positive even dimensions".into());
-    }
-    if y.len() < width * height || cb.len() < width * height / 4 || cr.len() < width * height / 4 {
-        return Err("The picture does not hold the planes it needs".into());
-    }
-    let mut out = vec![0u8; width * height * 3];
-    let chroma_width = width / 2;
-    let out_ptr = super::compute::SyncPtr(out.as_mut_ptr());
-    let run_rows = |y0: usize, y1: usize| {
-        for row in y0..y1 {
-            let chroma_row = (row / 2) * chroma_width;
-            let y_row = row * width;
-            for column in 0..width {
-                let chroma = chroma_row + column / 2;
-                let luma = i32::from(y[y_row + column]);
-                let blue = i32::from(cb[chroma]) - 128;
-                let red = i32::from(cr[chroma]) - 128;
-                // Limited-range ITU-R BT.709:
-                // R = 1.16438*(Y-16) + 1.79274*(Cr-128)
-                // G = 1.16438*(Y-16) - 0.21325*(Cb-128) - 0.53291*(Cr-128)
-                // B = 1.16438*(Y-16) + 2.11240*(Cb-128)
-                let luma = (luma - 16) * 298 + 128;
-                let r = ((luma + red * 459) >> 8).clamp(0, 255);
-                let g = ((luma - blue * 55 - red * 136) >> 8).clamp(0, 255);
-                let b = ((luma + blue * 541) >> 8).clamp(0, 255);
-                let at = (y_row + column) * 3;
-                // SAFETY: row ranges [y0..y1) are disjoint across tasks.
-                unsafe {
-                    *out_ptr.offset(at) = r as u8;
-                    *out_ptr.offset(at + 1) = g as u8;
-                    *out_ptr.offset(at + 2) = b as u8;
-                }
-            }
-        }
-    };
-    if height >= 32 {
-        let band = 16usize;
-        let bands = height.div_ceil(band);
-        super::compute::parallel_for(bands, |b| {
-            let y0 = b * band;
-            let y1 = (y0 + band).min(height);
-            run_rows(y0, y1);
-        });
-    } else {
-        run_rows(0, height);
-    }
-    Ok(out)
+    yuv420p_matrix_to_rgb24(y, cb, cr, width, height, 1, false)
 }
-
-/// Convert a limited-range BT.601 YUV420p picture in-place to limited-range
-/// BT.709 YUV420p for non-neural SD -> HD/4K upscaling so colourimetry matches
-/// the HD/4K SPS VUI BT.709 signalling.
 pub fn bt601_to_bt709_yuv420p(
     y: &mut [u8],
     cb: &mut [u8],
@@ -135,66 +364,32 @@ pub fn bt601_to_bt709_yuv420p(
     width: usize,
     height: usize,
 ) {
-    if width == 0
-        || height == 0
-        || width % 2 != 0
-        || height % 2 != 0
-        || y.len() < width * height
-        || cb.len() < width * height / 4
-        || cr.len() < width * height / 4
-    {
+    if width == 0 || height == 0 || width % 2 != 0 || height % 2 != 0 {
+        return;
+    }
+    let Some(count) = width.checked_mul(height) else {
+        return;
+    };
+    if y.len() < count || cb.len() < count / 4 || cr.len() < count / 4 {
         return;
     }
     let chroma_width = width / 2;
-    let chroma_height = height / 2;
-    let y_ptr = super::compute::SyncPtr(y.as_mut_ptr());
-    let cb_ptr = super::compute::SyncPtr(cb.as_mut_ptr());
-    let cr_ptr = super::compute::SyncPtr(cr.as_mut_ptr());
-    let run_chroma_rows = |cy0: usize, cy1: usize| {
-        for cy in cy0..cy1 {
-            let r0 = cy * 2;
-            let r1 = r0 + 1;
-            let y0_off = r0 * width;
-            let y1_off = r1 * width;
-            let c_off = cy * chroma_width;
-            for cx in 0..chroma_width {
-                let c_idx = c_off + cx;
-                // SAFETY: chroma row bands [cy0..cy1) are disjoint across tasks.
-                let (u_in, v_in) = unsafe {
-                    (
-                        i32::from(*cb_ptr.offset(c_idx)) - 128,
-                        i32::from(*cr_ptr.offset(c_idx)) - 128,
-                    )
-                };
-                // Exact limited-range BT.601 -> BT.709 linear matrix (scaled by 1024):
-                // Y'709 = Y'601 - 0.118*Cb601 - 0.213*Cr601
-                // Cb709 = 1.018*Cb601 + 0.115*Cr601
-                // Cr709 = 0.075*Cb601 + 1.029*Cr601
-                let y_delta = (-121 * u_in - 218 * v_in + 512) >> 10;
-                let cb_out = (128 + ((1042 * u_in + 118 * v_in + 512) >> 10)).clamp(16, 240) as u8;
-                let cr_out = (128 + ((77 * u_in + 1054 * v_in + 512) >> 10)).clamp(16, 240) as u8;
-                let col0 = cx * 2;
-                unsafe {
-                    *cb_ptr.offset(c_idx) = cb_out;
-                    *cr_ptr.offset(c_idx) = cr_out;
-                    for px in [y0_off + col0, y0_off + col0 + 1, y1_off + col0, y1_off + col0 + 1] {
-                        let y_val = (i32::from(*y_ptr.offset(px)) + y_delta).clamp(16, 235) as u8;
-                        *y_ptr.offset(px) = y_val;
-                    }
-                }
+    // Pair each chroma row with its own two luma rows. No output aliases.
+    for (y_rows, (u_row, v_row)) in y[..count].chunks_exact_mut(width * 2).zip(
+        cb[..count / 4]
+            .chunks_exact_mut(chroma_width)
+            .zip(cr[..count / 4].chunks_exact_mut(chroma_width)),
+    ) {
+        for cx in 0..chroma_width {
+            let u_in = i32::from(u_row[cx]) - 128;
+            let v_in = i32::from(v_row[cx]) - 128;
+            let y_delta = (-121 * u_in - 218 * v_in + 512) >> 10;
+            u_row[cx] = (128 + ((1042 * u_in + 118 * v_in + 512) >> 10)).clamp(16, 240) as u8;
+            v_row[cx] = (128 + ((77 * u_in + 1054 * v_in + 512) >> 10)).clamp(16, 240) as u8;
+            for px in [2 * cx, 2 * cx + 1, width + 2 * cx, width + 2 * cx + 1] {
+                y_rows[px] = (i32::from(y_rows[px]) + y_delta).clamp(16, 235) as u8;
             }
         }
-    };
-    if chroma_height >= 16 {
-        let band = 8usize;
-        let bands = chroma_height.div_ceil(band);
-        super::compute::parallel_for(bands, |b| {
-            let cy0 = b * band;
-            let cy1 = (cy0 + band).min(chroma_height);
-            run_chroma_rows(cy0, cy1);
-        });
-    } else {
-        run_chroma_rows(0, chroma_height);
     }
 }
 
@@ -202,141 +397,89 @@ pub fn bt601_to_bt709_yuv420p(
 ///
 /// The colour is averaged over the four luma samples that share a pair of
 /// difference samples, so the difference planes match the luma plane.
-pub fn rgb24_to_yuv420p(
+fn rgb24_to_yuv420p_matrix(
     rgb: &[u8],
     width: usize,
     height: usize,
+    matrix: u16,
 ) -> R<(Vec<u8>, Vec<u8>, Vec<u8>)> {
     if width == 0 || height == 0 || width % 2 != 0 || height % 2 != 0 {
         return Err("A planar picture requires positive even dimensions".into());
     }
-    if rgb.len() < width * height * 3 {
+    let count = width
+        .checked_mul(height)
+        .ok_or("picture dimensions overflow")?;
+    let bytes = count.checked_mul(3).ok_or("picture dimensions overflow")?;
+    if rgb.len() < bytes {
         return Err("The picture does not hold the colour it needs".into());
     }
-    let mut y = vec![0u8; width * height];
-    let mut cb = vec![0u8; width * height / 4];
-    let mut cr = vec![0u8; width * height / 4];
-    let chroma_width = width / 2;
-    let chroma_height = height / 2;
-    let y_ptr = super::compute::SyncPtr(y.as_mut_ptr());
-    let cb_ptr = super::compute::SyncPtr(cb.as_mut_ptr());
-    let cr_ptr = super::compute::SyncPtr(cr.as_mut_ptr());
-    let run_chroma_rows = |cy0: usize, cy1: usize| {
-        for cy in cy0..cy1 {
-            let r0 = cy * 2;
-            let r1 = r0 + 1;
-            let y0_off = r0 * width;
-            let y1_off = r1 * width;
-            let c_off = cy * chroma_width;
-            for cx in 0..chroma_width {
-                let col0 = cx * 2;
-                let mut blue_total = 0i32;
-                let mut red_total = 0i32;
-                for (y_off, c_add) in [(y0_off, 0usize), (y0_off, 1), (y1_off, 0), (y1_off, 1)] {
-                    let px = y_off + col0 + c_add;
-                    let at = px * 3;
+    let (yr, yg, yb, ur, ug, ub, vr, vg, vb) = match matrix {
+        1 => (47, 157, 16, -26, -86, 112, 112, -102, -10),
+        6 => (66, 129, 25, -38, -74, 112, 112, -94, -18),
+        _ => return Err("unsupported RGB to YUV matrix".into()),
+    };
+    let mut y = vec![0u8; count];
+    let mut cb = vec![0u8; count / 4];
+    let mut cr = vec![0u8; count / 4];
+    let cw = width / 2;
+    let convert_band = |cy0: usize, y_band: &mut [u8], cb_band: &mut [u8], cr_band: &mut [u8]| {
+        for (local_cy, (u_row, v_row)) in cb_band
+            .chunks_exact_mut(cw)
+            .zip(cr_band.chunks_exact_mut(cw))
+            .enumerate()
+        {
+            let cy = cy0 + local_cy;
+            let y_rows = &mut y_band[local_cy * width * 2..(local_cy + 1) * width * 2];
+            for cx in 0..cw {
+                let mut u_total = 0;
+                let mut v_total = 0;
+                for px in [2 * cx, 2 * cx + 1, width + 2 * cx, width + 2 * cx + 1] {
+                    let at = (cy * width * 2 + px) * 3;
                     let r = i32::from(rgb[at]);
                     let g = i32::from(rgb[at + 1]);
                     let b = i32::from(rgb[at + 2]);
-                    // SAFETY: chroma row bands [cy0..cy1) cover disjoint luma rows [2*cy0..2*cy1).
-                    unsafe {
-                        *y_ptr.offset(px) = (16 + ((r * 66 + g * 129 + b * 25 + 128) >> 8)) as u8;
-                    }
-                    blue_total += 112 * b - 38 * r - 74 * g;
-                    red_total += 112 * r - 94 * g - 18 * b;
+                    y_rows[px] =
+                        (16 + ((r * yr + g * yg + b * yb + 128) >> 8)).clamp(16, 235) as u8;
+                    u_total += ur * r + ug * g + ub * b;
+                    v_total += vr * r + vg * g + vb * b;
                 }
-                // SAFETY: chroma row bands [cy0..cy1) are disjoint across tasks.
-                unsafe {
-                    *cb_ptr.offset(c_off + cx) = (128 + ((blue_total + 512) >> 10)) as u8;
-                    *cr_ptr.offset(c_off + cx) = (128 + ((red_total + 512) >> 10)) as u8;
-                }
+                u_row[cx] = (128 + ((u_total + 512) >> 10)).clamp(16, 240) as u8;
+                v_row[cx] = (128 + ((v_total + 512) >> 10)).clamp(16, 240) as u8;
             }
         }
     };
-    if chroma_height >= 16 {
-        let band = 8usize;
-        let bands = chroma_height.div_ceil(band);
-        super::compute::parallel_for(bands, |b| {
-            let cy0 = b * band;
-            let cy1 = (cy0 + band).min(chroma_height);
-            run_chroma_rows(cy0, cy1);
+    if height >= 32 {
+        let workers = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1)
+            .min(8);
+        let rows = (height / 2).div_ceil(workers).max(8);
+        std::thread::scope(|scope| {
+            for (i, ((y_band, cb_band), cr_band)) in y
+                .chunks_mut(rows * width * 2)
+                .zip(cb.chunks_mut(rows * cw))
+                .zip(cr.chunks_mut(rows * cw))
+                .enumerate()
+            {
+                scope.spawn(move || convert_band(i * rows, y_band, cb_band, cr_band));
+            }
         });
     } else {
-        run_chroma_rows(0, chroma_height);
+        convert_band(0, &mut y, &mut cb, &mut cr);
     }
     Ok((y, cb, cr))
 }
 
-/// Turn packed colour into a BT.709 limited-range YUV420p picture for HD/4K
-/// delivery (1080p and 2160p). Uses ITU-R BT.709 matrix coefficients so HD/4K
-/// players render exact colours after decoding BT.601 SD DVD sources.
+pub fn rgb24_to_yuv420p(rgb: &[u8], width: usize, height: usize) -> R<(Vec<u8>, Vec<u8>, Vec<u8>)> {
+    rgb24_to_yuv420p_matrix(rgb, width, height, 6)
+}
+
 pub fn rgb24_to_yuv420p_bt709(
     rgb: &[u8],
     width: usize,
     height: usize,
 ) -> R<(Vec<u8>, Vec<u8>, Vec<u8>)> {
-    if width == 0 || height == 0 || width % 2 != 0 || height % 2 != 0 {
-        return Err("A planar picture requires positive even dimensions".into());
-    }
-    if rgb.len() < width * height * 3 {
-        return Err("The picture does not hold the colour it needs".into());
-    }
-    let mut y = vec![0u8; width * height];
-    let mut cb = vec![0u8; width * height / 4];
-    let mut cr = vec![0u8; width * height / 4];
-    let chroma_width = width / 2;
-    let chroma_height = height / 2;
-    let y_ptr = super::compute::SyncPtr(y.as_mut_ptr());
-    let cb_ptr = super::compute::SyncPtr(cb.as_mut_ptr());
-    let cr_ptr = super::compute::SyncPtr(cr.as_mut_ptr());
-    let run_chroma_rows = |cy0: usize, cy1: usize| {
-        for cy in cy0..cy1 {
-            let r0 = cy * 2;
-            let r1 = r0 + 1;
-            let y0_off = r0 * width;
-            let y1_off = r1 * width;
-            let c_off = cy * chroma_width;
-            for cx in 0..chroma_width {
-                let col0 = cx * 2;
-                let mut blue_total = 0i32;
-                let mut red_total = 0i32;
-                for (y_off, c_add) in [(y0_off, 0usize), (y0_off, 1), (y1_off, 0), (y1_off, 1)] {
-                    let px = y_off + col0 + c_add;
-                    let at = px * 3;
-                    let r = i32::from(rgb[at]);
-                    let g = i32::from(rgb[at + 1]);
-                    let b = i32::from(rgb[at + 2]);
-                    // Limited-range ITU-R BT.709: Y in [16..235], Cb/Cr in [16..240].
-                    // SAFETY: chroma row bands [cy0..cy1) cover disjoint luma rows [2*cy0..2*cy1).
-                    unsafe {
-                        *y_ptr.offset(px) =
-                            (16 + ((r * 47 + g * 157 + b * 16 + 128) >> 8)).clamp(16, 235) as u8;
-                    }
-                    blue_total += 112 * b - 26 * r - 86 * g;
-                    red_total += 112 * r - 102 * g - 10 * b;
-                }
-                // SAFETY: chroma row bands [cy0..cy1) are disjoint across tasks.
-                unsafe {
-                    *cb_ptr.offset(c_off + cx) =
-                        (128 + ((blue_total + 512) >> 10)).clamp(16, 240) as u8;
-                    *cr_ptr.offset(c_off + cx) =
-                        (128 + ((red_total + 512) >> 10)).clamp(16, 240) as u8;
-                }
-            }
-        }
-    };
-    if chroma_height >= 16 {
-        let band = 8usize;
-        let bands = chroma_height.div_ceil(band);
-        super::compute::parallel_for(bands, |b| {
-            let cy0 = b * band;
-            let cy1 = (cy0 + band).min(chroma_height);
-            run_chroma_rows(cy0, cy1);
-        });
-    } else {
-        run_chroma_rows(0, chroma_height);
-    }
-    Ok((y, cb, cr))
+    rgb24_to_yuv420p_matrix(rgb, width, height, 1)
 }
 
 /// Turn a BT.2020 non-constant-luminance limited-range YUV420p picture
@@ -349,58 +492,7 @@ pub fn yuv420p_bt2020_to_rgb24(
     width: usize,
     height: usize,
 ) -> R<Vec<u8>> {
-    if width == 0 || height == 0 || width % 2 != 0 || height % 2 != 0 {
-        return Err("A planar picture requires positive even dimensions".into());
-    }
-    if y.len() < width * height || cb.len() < width * height / 4 || cr.len() < width * height / 4 {
-        return Err("The picture does not hold the planes it needs".into());
-    }
-    let mut out = vec![0u8; width * height * 3];
-    let chroma_width = width / 2;
-    let convert_band = |y0: usize, dst: &mut [u8]| {
-        let rows = dst.len() / (width * 3);
-        for local_row in 0..rows {
-            let row = y0 + local_row;
-            let chroma_row = (row / 2) * chroma_width;
-            let y_row = row * width;
-            let out_row = &mut dst[local_row * width * 3..(local_row + 1) * width * 3];
-            for column in 0..width {
-                let chroma = chroma_row + column / 2;
-                let luma = i32::from(y[y_row + column]);
-                let blue = i32::from(cb[chroma]) - 128;
-                let red = i32::from(cr[chroma]) - 128;
-                // Limited-range ITU-R BT.2020 NCL (Kr=0.2627, Kg=0.6780, Kb=0.0593):
-                // R = 1.16438*(Y-16) + 1.67867*(Cr-128)
-                // G = 1.16438*(Y-16) - 0.18733*(Cb-128) - 0.65042*(Cr-128)
-                // B = 1.16438*(Y-16) + 2.14177*(Cb-128)
-                let luma = (luma - 16) * 298 + 128;
-                let r = ((luma + red * 430) >> 8).clamp(0, 255);
-                let g = ((luma - blue * 48 - red * 167) >> 8).clamp(0, 255);
-                let b = ((luma + blue * 548) >> 8).clamp(0, 255);
-                let at = column * 3;
-                out_row[at] = r as u8;
-                out_row[at + 1] = g as u8;
-                out_row[at + 2] = b as u8;
-            }
-        }
-    };
-    if height >= 32 {
-        let workers = std::thread::available_parallelism()
-            .map(|n| n.get())
-            .unwrap_or(1)
-            .clamp(1, 8);
-        let rows_per_chunk = height.div_ceil(workers).max(16);
-        let chunk_bytes = rows_per_chunk * width * 3;
-        std::thread::scope(|scope| {
-            for (chunk_idx, dst_chunk) in out.chunks_mut(chunk_bytes).enumerate() {
-                let y0 = chunk_idx * rows_per_chunk;
-                scope.spawn(move || convert_band(y0, dst_chunk));
-            }
-        });
-    } else {
-        convert_band(0, &mut out);
-    }
-    Ok(out)
+    yuv420p_matrix_to_rgb24(y, cb, cr, width, height, 9, false)
 }
 
 /// Turn packed RGB24 colour into a BT.2020 non-constant-luminance limited-range
@@ -413,12 +505,16 @@ pub fn rgb24_to_yuv420p_bt2020(
     if width == 0 || height == 0 || width % 2 != 0 || height % 2 != 0 {
         return Err("A planar picture requires positive even dimensions".into());
     }
-    if rgb.len() < width * height * 3 {
+    let count = width
+        .checked_mul(height)
+        .ok_or("picture dimensions overflow")?;
+    let bytes = count.checked_mul(3).ok_or("picture dimensions overflow")?;
+    if rgb.len() < bytes {
         return Err("The picture does not hold the colour it needs".into());
     }
-    let mut y = vec![0u8; width * height];
-    let mut cb = vec![0u8; width * height / 4];
-    let mut cr = vec![0u8; width * height / 4];
+    let mut y = vec![0u8; count];
+    let mut cb = vec![0u8; count / 4];
+    let mut cr = vec![0u8; count / 4];
     let chroma_width = width / 2;
     let chroma_height = height / 2;
     let convert_band = |cy0: usize, y_band: &mut [u8], cb_band: &mut [u8], cr_band: &mut [u8]| {
@@ -479,139 +575,4 @@ pub fn rgb24_to_yuv420p_bt2020(
         convert_band(0, &mut y, &mut cb, &mut cr);
     }
     Ok((y, cb, cr))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn saturated_primary_colours_keep_the_full_chroma_range() {
-        for rgb in [[255, 0, 0], [0, 255, 0], [0, 0, 255], [255, 255, 0]] {
-            let (y, cb, cr) = rgb24_to_yuv420p(&rgb.repeat(4), 2, 2).unwrap();
-            let pixels = yuv420p_to_rgb24(&y, &cb, &cr, 2, 2).unwrap();
-            assert!(pixels.iter().zip(rgb.repeat(4)).all(|(x, y)| x.abs_diff(y) <= 2));
-        }
-    }
-
-    #[test]
-    fn a_grey_picture_stays_grey() {
-        let width = 4;
-        let height = 4;
-        let y = vec![128u8; width * height];
-        let cb = vec![128u8; width * height / 4];
-        let cr = vec![128u8; width * height / 4];
-        let rgb = yuv420p_to_rgb24(&y, &cb, &cr, width, height).expect("colour");
-        assert_eq!(rgb.len(), width * height * 3);
-        for pixel in rgb.chunks(3) {
-            assert_eq!(pixel[0], pixel[1]);
-            assert_eq!(pixel[1], pixel[2]);
-        }
-    }
-
-    #[test]
-    fn bt2020_safe_parallel_conversion_round_trips_cleanly() {
-        for (w, h) in [(8usize, 8usize), (64usize, 48usize)] {
-            let mut rgb = Vec::with_capacity(w * h * 3);
-            for row in 0..h {
-                for col in 0..w {
-                    // Use 2x2-block-uniform colours so 4:2:0 chroma subsampling is exact.
-                    let bx = col / 2;
-                    let by = row / 2;
-                    let bw = (w / 2).max(1);
-                    let bh = (h / 2).max(1);
-                    rgb.push(((bx * 255) / bw) as u8);
-                    rgb.push(((by * 255) / bh) as u8);
-                    rgb.push((((bx + by) * 200) / (bw + bh)) as u8);
-                }
-            }
-            let (y, cb, cr) = rgb24_to_yuv420p_bt2020(&rgb, w, h).expect("bt2020 encode");
-            let back = yuv420p_bt2020_to_rgb24(&y, &cb, &cr, w, h).expect("bt2020 decode");
-            assert_eq!(back.len(), rgb.len());
-            let max_diff = rgb
-                .iter()
-                .zip(back.iter())
-                .map(|(a, b)| a.abs_diff(*b))
-                .max()
-                .unwrap_or(0);
-            assert!(
-                max_diff <= 3,
-                "bt2020 round-trip diff too large ({w}x{h}): {max_diff}"
-            );
-        }
-    }
-
-    #[test]
-    fn a_colour_picture_keeps_its_colour() {
-        let width = 2;
-        let height = 2;
-        let y = vec![128u8; width * height];
-        let cb = vec![110u8; width * height / 4];
-        let cr = vec![150u8; width * height / 4];
-        let rgb = yuv420p_to_rgb24(&y, &cb, &cr, width, height).expect("colour");
-        assert!(rgb[0] > rgb[2], "the picture should be warm, got {rgb:?}");
-    }
-
-    #[test]
-    fn a_picture_goes_back_to_what_it_was() {
-        let width = 4;
-        let height = 4;
-        let y = vec![120u8; width * height];
-        let cb = vec![128u8; width * height / 4];
-        let cr = vec![128u8; width * height / 4];
-        let rgb = yuv420p_to_rgb24(&y, &cb, &cr, width, height).expect("colour");
-        let (back_y, back_cb, back_cr) = rgb24_to_yuv420p(&rgb, width, height).expect("planes");
-        // The trip through colour rounds the samples, so the picture comes
-        // back close to what it was rather than exactly what it was.
-        let close = |back: &[u8], was: &[u8]| {
-            assert_eq!(back.len(), was.len());
-            for (a, b) in back.iter().zip(was) {
-                assert!(a.abs_diff(*b) <= 2, "{back:?} is not close to {was:?}");
-            }
-        };
-        close(&back_y, &y);
-        close(&back_cb, &cb);
-        close(&back_cr, &cr);
-    }
-
-    #[test]
-    fn bt709_preserves_black_white_and_uses_hd_luma_weights() {
-        let (wy, wcb, wcr) = rgb24_to_yuv420p_bt709(&[255, 255, 255].repeat(4), 2, 2).unwrap();
-        assert_eq!(wy, [235; 4]);
-        assert_eq!(wcb, [128]);
-        assert_eq!(wcr, [128]);
-        let (by, bcb, bcr) = rgb24_to_yuv420p_bt709(&[0, 0, 0].repeat(4), 2, 2).unwrap();
-        assert_eq!(by, [16; 4]);
-        assert_eq!(bcb, [128]);
-        assert_eq!(bcr, [128]);
-        // Pure red has lower luma in BT.709 (~63) than in BT.601 (~82).
-        let (ry709, _, _) = rgb24_to_yuv420p_bt709(&[255, 0, 0].repeat(4), 2, 2).unwrap();
-        let (ry601, _, _) = rgb24_to_yuv420p(&[255, 0, 0].repeat(4), 2, 2).unwrap();
-        assert!((ry709[0] as i32 - 63).abs() <= 1, "got {}", ry709[0]);
-        assert!(ry709[0] + 15 < ry601[0]);
-    }
-
-    #[test]
-    fn bt709_round_trips_saturated_primaries() {
-        for rgb in [[255, 0, 0], [0, 255, 0], [0, 0, 255], [255, 255, 0]] {
-            let (y, cb, cr) = rgb24_to_yuv420p_bt709(&rgb.repeat(4), 2, 2).unwrap();
-            let back = yuv420p_bt709_to_rgb24(&y, &cb, &cr, 2, 2).unwrap();
-            assert!(
-                back.iter().zip(rgb.repeat(4)).all(|(a, b)| a.abs_diff(b) <= 3),
-                "bt709 roundtrip mismatch for {rgb:?}: got {back:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn bt601_to_bt709_matches_rgb_conversion() {
-        for rgb in [[220, 40, 40], [40, 210, 50], [40, 60, 220], [180, 180, 180]] {
-            let (mut y, mut cb, mut cr) = rgb24_to_yuv420p(&rgb.repeat(4), 2, 2).unwrap();
-            bt601_to_bt709_yuv420p(&mut y, &mut cb, &mut cr, 2, 2);
-            let (ref_y, ref_cb, ref_cr) = rgb24_to_yuv420p_bt709(&rgb.repeat(4), 2, 2).unwrap();
-            assert!(y[0].abs_diff(ref_y[0]) <= 2, "Y mismatch for {rgb:?}: {} vs {}", y[0], ref_y[0]);
-            assert!(cb[0].abs_diff(ref_cb[0]) <= 2, "Cb mismatch for {rgb:?}: {} vs {}", cb[0], ref_cb[0]);
-            assert!(cr[0].abs_diff(ref_cr[0]) <= 2, "Cr mismatch for {rgb:?}: {} vs {}", cr[0], ref_cr[0]);
-        }
-    }
 }

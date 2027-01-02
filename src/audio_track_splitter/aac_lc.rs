@@ -219,25 +219,31 @@ fn mdct_2048_sine(prev: &[f64; 1024], cur: &[f64; 1024]) -> [f64; 1024] {
     out
 }
 
+// The 32 kHz table has the most bands. The stream's actual sample rate
+// determines the band boundaries used for both quantization and coding.
+const LONG_BANDS: usize = SWB_OFFSET_1024_32.len() - 1;
+
 struct QuantizedChannel {
+    bands: &'static [usize],
     max_sfb: usize,
     global_gain: u8,
-    sfb_cb: [u8; 49],
-    sfb_sf: [u8; 49],
+    sfb_cb: [u8; LONG_BANDS],
+    sfb_sf: [u8; LONG_BANDS],
     quants: [i32; 1024],
 }
 
-fn quantize_channel(mdct: &[f64; 1024], target_bits: usize) -> QuantizedChannel {
+fn quantize_channel(mdct: &[f64; 1024], target_bits: usize, bands: &'static [usize]) -> QuantizedChannel {
     let mut peak = 0.0f64;
     for &x in mdct.iter() {
         peak = peak.max(x.abs());
     }
     if peak < 1e-3 {
         return QuantizedChannel {
+            bands,
             max_sfb: 0,
             global_gain: 0,
-            sfb_cb: [0; 49],
-            sfb_sf: [0; 49],
+            sfb_cb: [0; LONG_BANDS],
+            sfb_sf: [0; LONG_BANDS],
             quants: [0; 1024],
         };
     }
@@ -256,23 +262,23 @@ fn quantize_channel(mdct: &[f64; 1024], target_bits: usize) -> QuantizedChannel 
 
     let mut base_sf = start_sf;
     let mut best = QuantizedChannel {
+        bands,
         max_sfb: 0,
         global_gain: base_sf.clamp(0, 255) as u8,
-        sfb_cb: [0; 49],
-        sfb_sf: [0; 49],
+        sfb_cb: [0; LONG_BANDS],
+        sfb_sf: [0; LONG_BANDS],
         quants: [0; 1024],
     };
 
     for _iter in 0..6 {
         let mut quants = [0i32; 1024];
-        let mut sfb_cb = [0u8; 49];
-        let mut sfb_sf = [0u8; 49];
+        let mut sfb_cb = [0u8; LONG_BANDS];
+        let mut sfb_sf = [0u8; LONG_BANDS];
         let mut max_sfb = 0usize;
         let mut est_bits = 48usize;
 
-        for sfb in 0..49 {
-            let start = SWB_OFFSET_1024_48[sfb];
-            let end = SWB_OFFSET_1024_48[sfb + 1];
+        for (sfb, band) in bands.windows(2).enumerate() {
+            let (start, end) = (band[0], band[1]);
             let mut band_peak = 0.0f64;
             for &x in &mdct[start..end] {
                 band_peak = band_peak.max(x.abs());
@@ -326,6 +332,7 @@ fn quantize_channel(mdct: &[f64; 1024], target_bits: usize) -> QuantizedChannel 
             .unwrap_or(base_sf.clamp(0, 255) as u8);
 
         best = QuantizedChannel {
+            bands,
             max_sfb,
             global_gain: first_sf,
             sfb_cb,
@@ -346,7 +353,7 @@ fn write_ics_info(bw: &mut AacBitWriter, max_sfb: usize) {
     bw.write_bit(false); // ics_reserved_bit
     bw.write_bits(0, 2); // window_sequence = ONLY_LONG_SEQUENCE
     bw.write_bit(false); // window_shape = sine (0)
-    bw.write_bits((max_sfb.min(49)) as u32, 6);
+    bw.write_bits(max_sfb as u32, 6);
     bw.write_bit(false); // predictor_data_present = 0
 }
 
@@ -404,8 +411,8 @@ fn write_ics(bw: &mut AacBitWriter, qc: &QuantizedChannel, common_window: bool, 
     // 4. spectral_data (Codebook 11)
     for sfb in 0..max_sfb {
         if qc.sfb_cb[sfb] == 11 {
-            let start = SWB_OFFSET_1024_48[sfb];
-            let end = SWB_OFFSET_1024_48[sfb + 1];
+            let start = qc.bands[sfb];
+            let end = qc.bands[sfb + 1];
             let mut k = start;
             while k < end {
                 let x = qc.quants[k];
@@ -472,6 +479,7 @@ pub(crate) fn encode_aac_lc_frame(
     let total_frame_bits = ((bitrate_kbps as usize) * 1000 * 1024) / sr;
     let per_ch_bits = total_frame_bits / channels.max(1);
 
+    let bands = swb_tables_for_rate(sample_rate).0;
     let mut qcs = Vec::with_capacity(channels);
     for c in 0..channels {
         let mut cur = [0.0f64; 1024];
@@ -480,7 +488,7 @@ pub(crate) fn encode_aac_lc_frame(
         }
         let mdct = mdct_2048_sine(&prev_pcm[c], &cur);
         prev_pcm[c] = cur;
-        qcs.push(quantize_channel(&mdct, per_ch_bits));
+        qcs.push(quantize_channel(&mdct, per_ch_bits, bands));
     }
 
     let mut bw = AacBitWriter::new();
@@ -503,94 +511,6 @@ pub(crate) fn encode_aac_lc_frame(
     bw.into_bytes()
 }
 
-#[cfg(test)]
-mod tests {
-    use crate::audio_track_splitter::aac::{AacEncoder, AacEncoderConfig, AacPcmStream};
-
-    #[test]
-    fn aac_lc_encodes_audible_spectral_data_for_stereo_and_51() {
-        let sr = 48_000u32;
-        let samples = 4096usize;
-        let mut stereo = Vec::with_capacity(samples * 2);
-        for i in 0..samples {
-            let t = (i as f64) / f64::from(sr);
-            let l = (0.4 * (std::f64::consts::TAU * 440.0 * t).sin() * 32767.0) as i16;
-            let r = (0.4 * (std::f64::consts::TAU * 880.0 * t).sin() * 32767.0) as i16;
-            stereo.push(l);
-            stereo.push(r);
-        }
-        let mut enc = AacPcmStream::new(AacEncoder::with_config(AacEncoderConfig {
-            sample_rate: sr,
-            channels: 2,
-            bitrate_kbps: 192,
-        }));
-        let frames = enc.push(&stereo);
-        assert_eq!(frames.len(), 4);
-        assert!(frames[1].data.len() > 30, "expected real spectral data, got {} bytes", frames[1].data.len());
-
-        let mut ch6 = Vec::with_capacity(samples * 6);
-        for i in 0..samples {
-            let t = (i as f64) / f64::from(sr);
-            let s = (0.3 * (std::f64::consts::TAU * 500.0 * t).sin() * 32767.0) as i16;
-            for _ in 0..6 {
-                ch6.push(s);
-            }
-        }
-        let mut enc51 = AacPcmStream::new(AacEncoder::new(sr, 6, 384));
-        let f51 = enc51.push(&ch6);
-        assert_eq!(f51.len(), 4);
-        assert!(f51[1].data.len() > 60);
-    }
-
-    #[test]
-    fn aac_pcm_stream_pads_a_partial_tail_on_finish() {
-        // The M4A writer hands AacPcmStream whatever PCM a cut produced, so
-        // a track whose length is not a multiple of the frame size must still
-        // end on a complete frame: finish pads the partial tail and emits it.
-        let sr = 48_000u32;
-        let total = 4096 + 512;
-        let mut samples = Vec::with_capacity(total * 2);
-        for i in 0..total {
-            let t = (i as f64) / f64::from(sr);
-            let v = (0.5 * (std::f64::consts::TAU * 440.0 * t).sin() * 32767.0) as i16;
-            samples.push(v);
-            samples.push(v);
-        }
-        let mut enc = AacPcmStream::new(AacEncoder::new(sr, 2, 192));
-        let frames = enc.push(&samples);
-        assert_eq!(frames.len(), 4);
-        let tail = enc.finish();
-        assert_eq!(tail.len(), 1);
-        assert_eq!(tail[0].samples_per_channel, 1024);
-        assert!(enc.finish().is_empty());
-    }
-
-    #[test]
-    fn a_low_bitrate_is_not_silently_raised_to_the_old_floor() {
-        // A loud stereo tone pushes enough spectral energy that 32 kbps and
-        // 64 kbps must quantize differently. The old frame floor raised every
-        // bitrate below 64 kbps to 64, which made the two outputs identical.
-        let sr = 48_000u32;
-        let chunk: Vec<i16> = (0..1024)
-            .flat_map(|i| {
-                let t = (i as f64) / f64::from(sr);
-                let l = (0.9 * (std::f64::consts::TAU * 440.0 * t).sin() * 32767.0) as i16;
-                let r = (0.9 * (std::f64::consts::TAU * 880.0 * t).sin() * 32767.0) as i16;
-                [l, r]
-            })
-            .collect();
-        let frame = |kbps: u32| {
-            let mut prev = vec![[0.0f64; 1024]; 2];
-            super::encode_aac_lc_frame(&chunk, &mut prev, 2, sr, kbps)
-        };
-        let at_32 = frame(32);
-        let at_64 = frame(64);
-        assert!(!at_32.is_empty() && !at_64.is_empty());
-        assert_ne!(at_32, at_64, "32 kbps must encode differently than 64 kbps");
-        // Determinism control: identical state and settings reproduce identically.
-        assert_eq!(at_64, frame(64));
-    }
-}
 /// ISO/IEC 14496-3 Tables 4.111–4.122 long-window (1024-line) scale-factor band offsets.
 const SWB_OFFSET_1024_96: [usize; 42] = [
     0, 4, 8, 12, 16, 20, 24, 28, 32, 36, 40, 44, 48, 52, 56, 64, 72, 80, 88, 96, 108, 120, 132,
@@ -1805,22 +1725,253 @@ pub fn decode_audio(samples: &[Vec<u8>], channels: usize) -> Result<Vec<f32>, St
     decode_audio_with_rate(samples, channels, 48_000)
 }
 
+/// Stateful per-packet AAC-LC stream decoder that holds only channel IMDCT
+/// overlap state and a single reusable 1024-frame scratch buffer accounted
+/// through the R16 memory budget.
+pub struct AacStreamDecoder {
+    layout: &'static [usize],
+    channels: usize,
+    sample_rate: u32,
+    swb_long: &'static [usize],
+    swb_short: &'static [usize],
+    tns_max_long: usize,
+    tns_max_short: usize,
+    states: Vec<ChannelState>,
+    rng: u32,
+    scratch: Vec<f32>,
+    _lease: crate::memory_budget::BudgetLease,
+}
+
+impl AacStreamDecoder {
+    pub fn new(channels: usize, sample_rate: u32) -> Result<Self, String> {
+        let layout = aac_channel_layout(channels)?;
+        let (swb_long, swb_short, tns_max_long, tns_max_short) = swb_tables_for_rate(sample_rate);
+        let stride = 1024usize
+            .checked_mul(channels)
+            .ok_or("AAC frame stride overflow")?;
+        let state_bytes = (channels as u64)
+            .checked_mul(std::mem::size_of::<ChannelState>() as u64)
+            .ok_or("AAC state byte count overflow")?;
+        let scratch_bytes = (stride as u64)
+            .checked_mul(std::mem::size_of::<f32>() as u64)
+            .ok_or("AAC scratch byte count overflow")?;
+        let total_bytes = state_bytes
+            .checked_add(scratch_bytes)
+            .ok_or("AAC decoder memory accounting overflow")?;
+        let lease = crate::memory_budget::BudgetLease::reserve(
+            "mkv-audio-aac-decoder",
+            total_bytes,
+            false,
+        )?;
+        let mut states = Vec::new();
+        states
+            .try_reserve_exact(channels)
+            .map_err(|_| "Unable to allocate AAC channel state")?;
+        states.resize_with(channels, ChannelState::default);
+        let mut scratch = Vec::new();
+        scratch
+            .try_reserve_exact(stride)
+            .map_err(|_| "Unable to allocate AAC frame scratch")?;
+        scratch.resize(stride, 0.0);
+        Ok(Self {
+            layout,
+            channels,
+            sample_rate,
+            swb_long,
+            swb_short,
+            tns_max_long,
+            tns_max_short,
+            states,
+            rng: 0x1234_5678u32,
+            scratch,
+            _lease: lease,
+        })
+    }
+
+    pub fn sample_rate(&self) -> u32 {
+        self.sample_rate
+    }
+
+    pub fn channels(&self) -> usize {
+        self.channels
+    }
+
+    /// Decode one AAC-LC access unit into the reusable frame buffer and return
+    /// the number of decoded PCM sample frames (`1024`).
+    pub fn decode_packet_frame_count(&mut self, bytes: &[u8]) -> Result<u64, String> {
+        self.scratch.fill(0.0);
+        decode_aac_packet_into(
+            bytes,
+            self.layout,
+            self.channels,
+            self.swb_long,
+            self.swb_short,
+            self.tns_max_long,
+            self.tns_max_short,
+            &mut self.states,
+            &mut self.rng,
+            &mut self.scratch,
+        )?;
+        Ok(1024)
+    }
+}
+
+fn aac_channel_layout(channels: usize) -> Result<&'static [usize], String> {
+    match channels {
+        1 => Ok(&[0]),
+        2 => Ok(&[0, 1]),
+        3 => Ok(&[2, 0, 1]),
+        4 => Ok(&[2, 0, 1, 3]),
+        5 => Ok(&[2, 0, 1, 3, 4]),
+        6 => Ok(&[2, 0, 1, 4, 5, 3]),
+        7 => Ok(&[2, 0, 1, 4, 5, 6, 3]),
+        8 => Ok(&[2, 0, 1, 6, 7, 4, 5, 3]),
+        _ => Err("Unsupported AAC channel layout".into()),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn decode_aac_packet_into(
+    bytes: &[u8],
+    layout: &[usize],
+    channels: usize,
+    swb_long: &[usize],
+    swb_short: &[usize],
+    tns_max_long: usize,
+    tns_max_short: usize,
+    states: &mut [ChannelState],
+    rng: &mut u32,
+    frame_out: &mut [f32],
+) -> Result<(), String> {
+    let mut reader = AudioBits { bytes, bit: 0 };
+    let mut ch_idx = 0usize;
+    loop {
+        let element = reader.take(3)?;
+        match element {
+            7 => break,
+            6 => reader.skip_fill()?,
+            5 => reader.skip_pce()?,
+            4 => reader.skip_dse()?,
+            2 => skip_cce(&mut reader, swb_long, swb_short, rng)?,
+            0 | 3 => {
+                let _tag = reader.take(4)?;
+                let mut ch = read_ics(&mut reader, None, swb_long, swb_short, rng)?;
+                apply_tns(&mut ch, swb_long, swb_short, tns_max_long, tns_max_short);
+                let dst = *layout.get(ch_idx).ok_or("Excess AAC channels")?;
+                filterbank(&ch, &mut states[dst], &mut frame_out[dst..], channels);
+                ch_idx += 1;
+            }
+            1 => {
+                let _tag = reader.take(4)?;
+                let common = reader.take(1)? != 0;
+                let mut shared_info = None;
+                let mut ms_mode = 0u32;
+                let mut ms_used = [[false; 64]; 8];
+                if common {
+                    let info = read_ics_info(&mut reader, swb_long, swb_short)?;
+                    ms_mode = reader.take(2)?;
+                    if ms_mode == 1 {
+                        for (g, ms_row) in ms_used.iter_mut().enumerate().take(info.num_window_groups) {
+                            for slot in ms_row.iter_mut().take(info.max_sfb) {
+                                *slot = reader.take(1)? != 0;
+                            }
+                            let _ = g;
+                        }
+                    } else if ms_mode == 2 {
+                        for ms_row in ms_used.iter_mut().take(info.num_window_groups) {
+                            ms_row[..info.max_sfb].fill(true);
+                        }
+                    }
+                    shared_info = Some(info);
+                }
+                let mut left = read_ics(
+                    &mut reader,
+                    shared_info.as_ref(),
+                    swb_long,
+                    swb_short,
+                    rng,
+                )?;
+                let mut right = read_ics(
+                    &mut reader,
+                    shared_info.as_ref(),
+                    swb_long,
+                    swb_short,
+                    rng,
+                )?;
+
+                if common {
+                    let is_short = left.info.window_sequence == 2;
+                    let swb = if is_short { swb_short } else { swb_long };
+                    let win_size = if is_short { 128 } else { 1024 };
+                    let mut win_start = 0usize;
+                    for g in 0..left.info.num_window_groups {
+                        let glen = left.info.group_len[g];
+                        for sfb in 0..left.info.max_sfb {
+                            let rcb = right.sfb_cb[g][sfb];
+                            let lo = swb[sfb];
+                            let hi = swb[sfb + 1];
+                            if rcb == 14 || rcb == 15 {
+                                let sign = if (rcb == 15) ^ (ms_mode == 1 && ms_used[g][sfb]) {
+                                    -1.0
+                                } else {
+                                    1.0
+                                };
+                                let scale = sign
+                                    * 2.0f64.powf(-0.25 * f64::from(right.is_pos[g][sfb]));
+                                for w in 0..glen {
+                                    let base = (win_start + w) * win_size;
+                                    for k in lo..hi {
+                                        right.spec[base + k] = left.spec[base + k] * scale;
+                                    }
+                                }
+                            } else if ms_used[g][sfb]
+                                && left.sfb_cb[g][sfb] != 13
+                                && rcb != 13
+                            {
+                                for w in 0..glen {
+                                    let base = (win_start + w) * win_size;
+                                    for k in lo..hi {
+                                        let m = left.spec[base + k];
+                                        let s = right.spec[base + k];
+                                        left.spec[base + k] = m + s;
+                                        right.spec[base + k] = m - s;
+                                    }
+                                }
+                            }
+                        }
+                        win_start += glen;
+                    }
+                }
+
+                apply_tns(&mut left, swb_long, swb_short, tns_max_long, tns_max_short);
+                apply_tns(&mut right, swb_long, swb_short, tns_max_long, tns_max_short);
+                let dst_l = *layout.get(ch_idx).ok_or("Excess AAC channels")?;
+                let dst_r = *layout.get(ch_idx + 1).ok_or("Excess AAC channels")?;
+                filterbank(&left, &mut states[dst_l], &mut frame_out[dst_l..], channels);
+                filterbank(&right, &mut states[dst_r], &mut frame_out[dst_r..], channels);
+                ch_idx += 2;
+            }
+            other => return Err(format!("Unsupported AAC element {other}")),
+        }
+    }
+    if ch_idx != channels {
+        if ch_idx == 1 && channels == 2 {
+            for n in 0..1024 {
+                frame_out[n * 2 + 1] = frame_out[n * 2];
+            }
+        } else {
+            return Err("Incomplete AAC channel layout".into());
+        }
+    }
+    Ok(())
+}
+
 pub fn decode_audio_with_rate(
     samples: &[Vec<u8>],
     channels: usize,
     sample_rate: u32,
 ) -> Result<Vec<f32>, String> {
-    let layout: &[usize] = match channels {
-        1 => &[0],
-        2 => &[0, 1],
-        3 => &[2, 0, 1],
-        4 => &[2, 0, 1, 3],
-        5 => &[2, 0, 1, 3, 4],
-        6 => &[2, 0, 1, 4, 5, 3],
-        7 => &[2, 0, 1, 4, 5, 6, 3],
-        8 => &[2, 0, 1, 6, 7, 4, 5, 3],
-        _ => return Err("Unsupported AAC channel layout".into()),
-    };
+    let layout = aac_channel_layout(channels)?;
     if samples.is_empty() {
         return Err("Empty AAC track".into());
     }
@@ -1839,233 +1990,20 @@ pub fn decode_audio_with_rate(
         .map_err(|_| "Unable to allocate AAC samples")?;
 
     for bytes in samples {
-        let mut reader = AudioBits { bytes, bit: 0 };
         let offset = output.len();
         output.resize(offset + stride, 0.0);
-        let mut ch_idx = 0usize;
-        loop {
-            let element = reader.take(3)?;
-            match element {
-                7 => break,
-                6 => reader.skip_fill()?,
-                5 => reader.skip_pce()?,
-                4 => reader.skip_dse()?,
-                2 => skip_cce(&mut reader, swb_long, swb_short, &mut rng)?,
-                0 | 3 => {
-                    let _tag = reader.take(4)?;
-                    let mut ch = read_ics(&mut reader, None, swb_long, swb_short, &mut rng)?;
-                    apply_tns(&mut ch, swb_long, swb_short, tns_max_long, tns_max_short);
-                    let dst = *layout.get(ch_idx).ok_or("Excess AAC channels")?;
-                    filterbank(&ch, &mut states[dst], &mut output[offset + dst..], channels);
-                    ch_idx += 1;
-                }
-                1 => {
-                    let _tag = reader.take(4)?;
-                    let common = reader.take(1)? != 0;
-                    let mut shared_info = None;
-                    let mut ms_mode = 0u32;
-                    let mut ms_used = [[false; 64]; 8];
-                    if common {
-                        let info = read_ics_info(&mut reader, swb_long, swb_short)?;
-                        ms_mode = reader.take(2)?;
-                        if ms_mode == 1 {
-                            for (g, ms_row) in ms_used.iter_mut().enumerate().take(info.num_window_groups) {
-                                for slot in ms_row.iter_mut().take(info.max_sfb) {
-                                    *slot = reader.take(1)? != 0;
-                                }
-                                let _ = g;
-                            }
-                        } else if ms_mode == 2 {
-                            for ms_row in ms_used.iter_mut().take(info.num_window_groups) {
-                                ms_row[..info.max_sfb].fill(true);
-                            }
-                        }
-                        shared_info = Some(info);
-                    }
-                    let mut left = read_ics(
-                        &mut reader,
-                        shared_info.as_ref(),
-                        swb_long,
-                        swb_short,
-                        &mut rng,
-                    )?;
-                    let mut right = read_ics(
-                        &mut reader,
-                        shared_info.as_ref(),
-                        swb_long,
-                        swb_short,
-                        &mut rng,
-                    )?;
-
-                    if common {
-                        let is_short = left.info.window_sequence == 2;
-                        let swb = if is_short { swb_short } else { swb_long };
-                        let win_size = if is_short { 128 } else { 1024 };
-                        let mut win_start = 0usize;
-                        for g in 0..left.info.num_window_groups {
-                            let glen = left.info.group_len[g];
-                            for sfb in 0..left.info.max_sfb {
-                                let rcb = right.sfb_cb[g][sfb];
-                                let lo = swb[sfb];
-                                let hi = swb[sfb + 1];
-                                if rcb == 14 || rcb == 15 {
-                                    let sign = if (rcb == 15) ^ (ms_mode == 1 && ms_used[g][sfb]) {
-                                        -1.0
-                                    } else {
-                                        1.0
-                                    };
-                                    let scale = sign
-                                        * 2.0f64.powf(-0.25 * f64::from(right.is_pos[g][sfb]));
-                                    for w in 0..glen {
-                                        let base = (win_start + w) * win_size;
-                                        for k in lo..hi {
-                                            right.spec[base + k] = left.spec[base + k] * scale;
-                                        }
-                                    }
-                                } else if ms_used[g][sfb]
-                                    && left.sfb_cb[g][sfb] != 13
-                                    && rcb != 13
-                                {
-                                    for w in 0..glen {
-                                        let base = (win_start + w) * win_size;
-                                        for k in lo..hi {
-                                            let m = left.spec[base + k];
-                                            let s = right.spec[base + k];
-                                            left.spec[base + k] = m + s;
-                                            right.spec[base + k] = m - s;
-                                        }
-                                    }
-                                }
-                            }
-                            win_start += glen;
-                        }
-                    }
-
-                    apply_tns(&mut left, swb_long, swb_short, tns_max_long, tns_max_short);
-                    apply_tns(&mut right, swb_long, swb_short, tns_max_long, tns_max_short);
-                    let dst_l = *layout.get(ch_idx).ok_or("Excess AAC channels")?;
-                    let dst_r = *layout.get(ch_idx + 1).ok_or("Excess AAC channels")?;
-                    filterbank(&left, &mut states[dst_l], &mut output[offset + dst_l..], channels);
-                    filterbank(&right, &mut states[dst_r], &mut output[offset + dst_r..], channels);
-                    ch_idx += 2;
-                }
-                other => return Err(format!("Unsupported AAC element {other}")),
-            }
-        }
-        if ch_idx != channels {
-            if ch_idx == 1 && channels == 2 {
-                for n in 0..1024 {
-                    output[offset + n * 2 + 1] = output[offset + n * 2];
-                }
-            } else {
-                return Err("Incomplete AAC channel layout".into());
-            }
-        }
+        decode_aac_packet_into(
+            bytes,
+            layout,
+            channels,
+            swb_long,
+            swb_short,
+            tns_max_long,
+            tns_max_short,
+            &mut states,
+            &mut rng,
+            &mut output[offset..offset + stride],
+        )?;
     }
     Ok(output)
-}
-
-#[cfg(test)]
-#[test]
-fn audio_roundtrip_retains_signal_and_channel_order() {
-    for channels in [1, 2, 6] {
-        let mut history = vec![[0.0; 1024]; channels];
-        let input: Vec<i16> = (0..4096 * channels)
-            .map(|i| {
-                (12000.0 * ((i / channels) as f64 * (1 + i % channels) as f64 * 0.06).sin()) as i16
-            })
-            .collect();
-        let frames: Vec<_> = input
-            .chunks_exact(1024 * channels)
-            .map(|chunk| encode_aac_lc_frame(chunk, &mut history, channels, 48000, 256))
-            .collect();
-        let pcm = decode_audio(&frames, channels).unwrap();
-        assert_eq!(pcm.len(), input.len());
-        let error = pcm[1024 * channels..]
-            .iter()
-            .zip(&input)
-            .map(|(&a, &b)| (a - f32::from(b) / 32768.0).powi(2))
-            .sum::<f32>()
-            / (3072 * channels) as f32;
-        assert!(
-            error < 0.01,
-            "mean squared error {error}, {channels} channels"
-        );
-        assert!(decode_audio(&[vec![0]], channels).is_err());
-    }
-}
-
-#[cfg(test)]
-#[test]
-fn fill_element_preserves_following_audio_bits() {
-    let mut bits = AacBitWriter::new();
-    bits.write_bits(6, 3);
-    bits.write_bits(2, 4);
-    bits.write_bits(0xab, 8);
-    bits.write_bits(0xcd, 8);
-    bits.write_bits(7, 3);
-    let bytes = bits.into_bytes();
-    let mut reader = AudioBits { bytes: &bytes, bit: 0 };
-    assert_eq!(reader.take(3).unwrap(), 6);
-    reader.skip_fill().unwrap();
-    assert_eq!(reader.take(3).unwrap(), 7);
-
-    let mut truncated = AudioBits { bytes: &[0xff], bit: 3 };
-    assert!(truncated.skip_fill().is_err());
-
-    // Implicit SBR extension payloads (EXT_SBR_DATA = 0xD, EXT_SBR_DATA_CRC = 0xE) must be rejected.
-    for sbr_byte in [0xd0u32, 0xe0u32] {
-        let mut sbr = AacBitWriter::new();
-        sbr.write_bits(6, 3);
-        sbr.write_bits(2, 4);
-        sbr.write_bits(sbr_byte, 8);
-        sbr.write_bits(0x00, 8);
-        sbr.write_bits(7, 3);
-        let bytes = sbr.into_bytes();
-        let mut reader = AudioBits { bytes: &bytes, bit: 0 };
-        assert_eq!(reader.take(3).unwrap(), 6);
-        assert_eq!(
-            reader.skip_fill().unwrap_err(),
-            "Only AAC-LC audio is decodable"
-        );
-    }
-}
-
-#[cfg(test)]
-#[test]
-fn validate_aac_lc_config_accepts_lc_and_rejects_sbr_ps_and_main() {
-    // Plain 2-byte AAC-LC configs.
-    assert_eq!(validate_aac_lc_config(&[0x11, 0x90]).unwrap(), (48_000, 2));
-    assert_eq!(validate_aac_lc_config(&[0x11, 0x88]).unwrap(), (48_000, 1));
-    assert_eq!(validate_aac_lc_config(&[0x12, 0x10]).unwrap(), (44_100, 2));
-    assert_eq!(validate_aac_lc_config(&[0x12, 0x08]).unwrap(), (44_100, 1));
-    // AAC-LC with explicit backward-compatible extension declaring SBR absent (sbrPresentFlag=0).
-    assert_eq!(
-        validate_aac_lc_config(&[0x12, 0x10, 0x56, 0xe5, 0x00]).unwrap(),
-        (44_100, 2)
-    );
-    // Explicit hierarchical HE-AAC (AOT 5) and HE-AAC with PS (AOT 29) must be rejected.
-    assert_eq!(
-        validate_aac_lc_config(&[0x2b, 0x92, 0x08, 0x00]).unwrap_err(),
-        "Only AAC-LC audio is decodable"
-    );
-    assert_eq!(
-        validate_aac_lc_config(&[0xeb, 0x8a, 0x08, 0x00]).unwrap_err(),
-        "Only AAC-LC audio is decodable"
-    );
-    // Explicit backward-compatible SBR (0x2b7 + extAOT=5 + sbrPresentFlag=1) must be rejected,
-    // both with extensionFlag=0 and with extensionFlag=1 (which adds 1-bit extensionFlag3).
-    assert_eq!(
-        validate_aac_lc_config(&[0x13, 0x90, 0x56, 0xe5, 0xa0]).unwrap_err(),
-        "Only AAC-LC audio is decodable"
-    );
-    assert_eq!(
-        validate_aac_lc_config(&[0x13, 0x91, 0x2b, 0x72, 0xd0]).unwrap_err(),
-        "Only AAC-LC audio is decodable"
-    );
-    // AAC Main (AOT 1) must be rejected.
-    assert_eq!(
-        validate_aac_lc_config(&[0x0a, 0x10, 0x56, 0xe5, 0x00]).unwrap_err(),
-        "Only AAC-LC audio is decodable"
-    );
 }

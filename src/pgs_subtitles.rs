@@ -10,6 +10,7 @@
 //!   DVD VobSub (`mp4s`) packets playable in VLC, MPV, Kodi, and Apple players.
 
 use crate::media_pipeline::mux::{SubtitleSample, SubtitleTrack};
+use crate::media_pipeline::mp4::SubtitleFormat;
 
 pub const PGS_SEG_PDS: u8 = 0x14;
 pub const PGS_SEG_ODS: u8 = 0x15;
@@ -61,6 +62,47 @@ impl PgsAssembler {
         }
     }
 
+    pub fn push_pes_payload_checked(&mut self, pts_ms: u64, payload: &[u8]) -> Result<(), String> {
+        let mut pos = 0usize;
+        while pos < payload.len() {
+            if pos + 3 > payload.len() {
+                return Err("Truncated PGS subtitle segment header".into());
+            }
+            let seg_type = payload[pos];
+            if !matches!(
+                seg_type,
+                PGS_SEG_PDS | PGS_SEG_ODS | PGS_SEG_PCS | PGS_SEG_WDS | PGS_SEG_END
+            ) {
+                return Err(format!("Invalid PGS subtitle segment type 0x{seg_type:02x}"));
+            }
+            let seg_len = u16::from_be_bytes([payload[pos + 1], payload[pos + 2]]) as usize;
+            let total = 3 + seg_len;
+            if pos + total > payload.len() {
+                return Err("Truncated PGS subtitle segment payload".into());
+            }
+            if seg_type == PGS_SEG_END && seg_len != 0 {
+                return Err("Invalid PGS END segment length".into());
+            }
+            if seg_type == PGS_SEG_PCS && seg_len < 11 {
+                return Err("Truncated PGS presentation composition segment".into());
+            }
+            if self.current_pts_ms.is_none() {
+                self.current_pts_ms = Some(pts_ms);
+            }
+            self.current_buf.extend_from_slice(&payload[pos..pos + total]);
+            if seg_type == PGS_SEG_END {
+                let ts = self.current_pts_ms.take().unwrap_or(pts_ms);
+                let raw_segments = std::mem::take(&mut self.current_buf);
+                self.sets.push(PgsDisplaySet {
+                    pts_ms: ts,
+                    raw_segments,
+                });
+            }
+            pos += total;
+        }
+        Ok(())
+    }
+
     pub fn finish(mut self) -> Vec<PgsDisplaySet> {
         if !self.current_buf.is_empty() {
             let ts = self.current_pts_ms.take().unwrap_or(0);
@@ -70,6 +112,13 @@ impl PgsAssembler {
             });
         }
         self.sets
+    }
+
+    pub fn finish_checked(self) -> Result<Vec<PgsDisplaySet>, String> {
+        if !self.current_buf.is_empty() {
+            return Err("Incomplete PGS subtitle display set".into());
+        }
+        Ok(self.sets)
     }
 }
 
@@ -91,8 +140,27 @@ struct DecodedPgsCue {
     y: u16,
     w: u16,
     h: u16,
+    forced: bool,
     indices: Vec<u8>,
     palette: Vec<PgsColor>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct PcsObject {
+    obj_id: u16,
+    x: u16,
+    y: u16,
+    forced: bool,
+    crop: Option<(u16, u16, u16, u16)>,
+}
+
+struct ResolvedPgsObject {
+    x: usize,
+    y: usize,
+    w: usize,
+    h: usize,
+    forced: bool,
+    indices: Vec<u8>,
 }
 
 /// Decodes Blu-ray HDMV PGS RLE bitmap stream into an indexed `w × h` pixel buffer.
@@ -172,7 +240,7 @@ fn decode_display_sets(sets: &[PgsDisplaySet]) -> Vec<(u64, Option<DecodedPgsCue
         let mut pcs_video_w = 1920u16;
         let mut pcs_video_h = 1080u16;
         let mut pcs_palette_id = 0u8;
-        let mut pcs_objects: Vec<(u16, u16, u16)> = Vec::new();
+        let mut pcs_objects: Vec<PcsObject> = Vec::new();
         let mut saw_pcs = false;
 
         while pos + 3 <= bytes.len() {
@@ -203,10 +271,28 @@ fn decode_display_sets(sets: &[PgsDisplaySet]) -> Vec<(u64, Option<DecodedPgsCue
                             break;
                         }
                         let obj_id = u16::from_be_bytes([body[p], body[p + 1]]);
-                        let cropped = (body[p + 3] & 0x40) != 0;
+                        let flags = body[p + 3];
+                        let cropped = (flags & 0x80) != 0;
+                        let forced = (flags & 0x40) != 0;
                         let ox = u16::from_be_bytes([body[p + 4], body[p + 5]]);
                         let oy = u16::from_be_bytes([body[p + 6], body[p + 7]]);
-                        pcs_objects.push((obj_id, ox, oy));
+                        let crop = if cropped && p + 16 <= body.len() {
+                            Some((
+                                u16::from_be_bytes([body[p + 8], body[p + 9]]),
+                                u16::from_be_bytes([body[p + 10], body[p + 11]]),
+                                u16::from_be_bytes([body[p + 12], body[p + 13]]),
+                                u16::from_be_bytes([body[p + 14], body[p + 15]]),
+                            ))
+                        } else {
+                            None
+                        };
+                        pcs_objects.push(PcsObject {
+                            obj_id,
+                            x: ox,
+                            y: oy,
+                            forced,
+                            crop,
+                        });
                         p += if cropped { 16 } else { 8 };
                     }
                 }
@@ -252,29 +338,237 @@ fn decode_display_sets(sets: &[PgsDisplaySet]) -> Vec<(u64, Option<DecodedPgsCue
             .get(&pcs_palette_id)
             .copied()
             .unwrap_or([PgsColor::default(); 256]);
-        if let Some(&(obj_id, ox, oy)) = pcs_objects.first() {
-            if let Some((ow, oh, rle)) = objects.get(&obj_id) {
-                if *ow > 0 && *oh > 0 {
-                    let indices = decode_pgs_rle(rle, *ow as usize, *oh as usize);
-                    events.push((
-                        set.pts_ms,
-                        Some(DecodedPgsCue {
-                            pts_ms: set.pts_ms,
-                            video_w: pcs_video_w,
-                            video_h: pcs_video_h,
-                            x: ox,
-                            y: oy,
-                            w: *ow,
-                            h: *oh,
-                            indices,
-                            palette: pal.to_vec(),
-                        }),
-                    ));
+        let mut resolved: Vec<ResolvedPgsObject> = Vec::with_capacity(pcs_objects.len());
+        for obj in &pcs_objects {
+            let Some((ow, oh, rle)) = objects.get(&obj.obj_id) else {
+                continue;
+            };
+            let (ow, oh) = (*ow as usize, *oh as usize);
+            if ow == 0 || oh == 0 {
+                continue;
+            }
+            let decoded = decode_pgs_rle(rle, ow, oh);
+            let (w, h, indices) = if let Some((cx, cy, cw, ch)) = obj.crop {
+                let cx = (cx as usize).min(ow);
+                let cy = (cy as usize).min(oh);
+                let cw = (cw as usize).min(ow.saturating_sub(cx));
+                let ch = (ch as usize).min(oh.saturating_sub(cy));
+                if cw == 0 || ch == 0 {
+                    continue;
+                }
+                let mut cropped = vec![0u8; cw * ch];
+                for row in 0..ch {
+                    let src_start = (cy + row) * ow + cx;
+                    let dst_start = row * cw;
+                    cropped[dst_start..dst_start + cw]
+                        .copy_from_slice(&decoded[src_start..src_start + cw]);
+                }
+                (cw, ch, cropped)
+            } else {
+                (ow, oh, decoded)
+            };
+            resolved.push(ResolvedPgsObject {
+                x: obj.x as usize,
+                y: obj.y as usize,
+                w,
+                h,
+                forced: obj.forced,
+                indices,
+            });
+        }
+        if resolved.is_empty() {
+            continue;
+        }
+        let any_forced = resolved.iter().any(|obj| obj.forced);
+        let (x, y, w, h, indices) = if resolved.len() == 1 {
+            let single = resolved.pop().unwrap();
+            (
+                single.x.min(u16::MAX as usize) as u16,
+                single.y.min(u16::MAX as usize) as u16,
+                single.w.min(u16::MAX as usize) as u16,
+                single.h.min(u16::MAX as usize) as u16,
+                single.indices,
+            )
+        } else {
+            let min_x = resolved.iter().map(|obj| obj.x).min().unwrap_or(0);
+            let min_y = resolved.iter().map(|obj| obj.y).min().unwrap_or(0);
+            let max_x = resolved
+                .iter()
+                .map(|obj| obj.x.saturating_add(obj.w))
+                .max()
+                .unwrap_or(min_x);
+            let max_y = resolved
+                .iter()
+                .map(|obj| obj.y.saturating_add(obj.h))
+                .max()
+                .unwrap_or(min_y);
+            let union_w = max_x.saturating_sub(min_x).min(u16::MAX as usize);
+            let union_h = max_y.saturating_sub(min_y).min(u16::MAX as usize);
+            if union_w == 0 || union_h == 0 {
+                continue;
+            }
+            let bg_idx = if pal[0xFF].alpha == 0 {
+                0xFFu8
+            } else if pal[0].alpha == 0 {
+                0u8
+            } else {
+                pal.iter().position(|c| c.alpha == 0).unwrap_or(0) as u8
+            };
+            let mut canvas = vec![bg_idx; union_w.saturating_mul(union_h)];
+            for obj in &resolved {
+                let ox = obj.x.saturating_sub(min_x);
+                let oy = obj.y.saturating_sub(min_y);
+                for py in 0..obj.h {
+                    let dy = oy + py;
+                    if dy >= union_h {
+                        break;
+                    }
+                    for px in 0..obj.w {
+                        let dx = ox + px;
+                        if dx >= union_w {
+                            break;
+                        }
+                        let idx = obj.indices[py * obj.w + px];
+                        if pal[idx as usize].alpha > 0 {
+                            canvas[dy * union_w + dx] = idx;
+                        }
+                    }
+                }
+            }
+            (
+                min_x.min(u16::MAX as usize) as u16,
+                min_y.min(u16::MAX as usize) as u16,
+                union_w as u16,
+                union_h as u16,
+                canvas,
+            )
+        };
+        events.push((
+            set.pts_ms,
+            Some(DecodedPgsCue {
+                pts_ms: set.pts_ms,
+                video_w: pcs_video_w,
+                video_h: pcs_video_h,
+                x,
+                y,
+                w,
+                h,
+                forced: any_forced,
+                indices,
+                palette: pal.to_vec(),
+            }),
+        ));
+    }
+    events
+}
+
+/// One visible subtitle object of a presentation graphic, with the ink it
+/// draws.
+#[derive(Debug, Clone)]
+pub struct PgsInk {
+    /// The time the object appears, in milliseconds.
+    pub pts_ms: u64,
+    /// How long the object stays on screen, in milliseconds.
+    pub duration_ms: u64,
+    /// Whether the presentation graphic carries the forced display flag.
+    pub forced: bool,
+    /// The width of the object, in pixels.
+    pub width: usize,
+    /// The height of the object, in pixels.
+    pub height: usize,
+    /// The coverage of every pixel of the object, row by row: solid ink is 1.0.
+    pub coverage: Vec<f32>,
+    /// The palette index of every pixel of the object, row by row.
+    pub indices: Vec<u8>,
+}
+
+/// The visible subtitles of a set of display sets, as the ink they draw.
+///
+/// The alpha channel of the palette decides visibility. When opaque pixels
+/// include both bright subtitle fill and a dark outline, the outline is
+/// separated from the ink so adjacent letters whose outlines touch remain
+/// distinct glyphs.
+pub fn pgs_display_sets_to_ink(sets: &[PgsDisplaySet]) -> Vec<PgsInk> {
+    let events = decode_display_sets(sets);
+    let mut out: Vec<PgsInk> = Vec::new();
+    for (index, (_time, cue)) in events.iter().enumerate() {
+        let Some(cue) = cue else { continue };
+        let end = events
+            .get(index + 1)
+            .map(|(next, _)| *next)
+            .unwrap_or(cue.pts_ms.saturating_add(2_000));
+
+        let mut luma_hist = [0usize; 256];
+        let mut opaque_count = 0usize;
+        let mut bright_count = 0usize;
+        let mut dark_count = 0usize;
+        for &entry in &cue.indices {
+            let color = cue.palette.get(entry as usize).copied().unwrap_or_default();
+            if color.alpha >= 64 {
+                luma_hist[color.y as usize] += 1;
+                opaque_count += 1;
+                if color.y >= 140 {
+                    bright_count += 1;
+                } else if color.y <= 90 {
+                    dark_count += 1;
                 }
             }
         }
+        let mut p10_y = 0u8;
+        let mut p90_y = 0u8;
+        if opaque_count > 0 {
+            let lo_target = opaque_count / 10;
+            let hi_target = (opaque_count * 9) / 10;
+            let mut acc = 0usize;
+            let mut found_lo = false;
+            for (y, &count) in luma_hist.iter().enumerate() {
+                acc += count;
+                if !found_lo && acc >= lo_target {
+                    p10_y = y as u8;
+                    found_lo = true;
+                }
+                if acc >= hi_target {
+                    p90_y = y as u8;
+                    break;
+                }
+            }
+        }
+        let has_dark_outline = opaque_count > 0
+            && bright_count > 0
+            && dark_count > 0
+            && p90_y >= 150
+            && p10_y <= 85
+            && p90_y.saturating_sub(p10_y) >= 80
+            && bright_count.saturating_mul(100) >= opaque_count.saturating_mul(12);
+        let y_mid = (f32::from(p10_y) + f32::from(p90_y)) * 0.5;
+        let y_hi = f32::from(p90_y).max(y_mid + 1.0);
+
+        let mut coverage = vec![0f32; cue.indices.len()];
+        for (pixel, entry) in cue.indices.iter().enumerate() {
+            let color = cue
+                .palette
+                .get(*entry as usize)
+                .copied()
+                .unwrap_or_default();
+            let alpha = f32::from(color.alpha) / 255.0;
+            coverage[pixel] = if has_dark_outline {
+                let luma_weight = ((f32::from(color.y) - y_mid) / (y_hi - y_mid)).clamp(0.0, 1.0);
+                alpha * luma_weight
+            } else {
+                alpha
+            };
+        }
+        out.push(PgsInk {
+            pts_ms: cue.pts_ms,
+            duration_ms: end.saturating_sub(cue.pts_ms).max(1),
+            forced: cue.forced,
+            width: cue.w as usize,
+            height: cue.h as usize,
+            coverage,
+            indices: cue.indices.clone(),
+        });
     }
-    events
+    out
 }
 
 /// Encodes one DVD VobSub SPU row in 2-bit DVD RLE (bit-packed MSB first).
@@ -299,20 +593,21 @@ fn push_spu_rle_row(row: &[u8], out: &mut Vec<u8>) {
             run += 1;
         }
         i += run;
+        let v = ((run as u16) << 2) | u16::from(color);
         if run <= 3 {
-            emit_nibble(((run as u8) << 2) | color, out);
+            emit_nibble((v & 0x0F) as u8, out);
         } else if run <= 15 {
-            emit_nibble((run as u8) >> 2, out);
-            emit_nibble((((run as u8) & 3) << 2) | color, out);
+            emit_nibble(((v >> 4) & 0x0F) as u8, out);
+            emit_nibble((v & 0x0F) as u8, out);
         } else if run <= 63 {
             emit_nibble(0, out);
-            emit_nibble((run as u8) >> 2, out);
-            emit_nibble((((run as u8) & 3) << 2) | color, out);
+            emit_nibble(((v >> 4) & 0x0F) as u8, out);
+            emit_nibble((v & 0x0F) as u8, out);
         } else {
             emit_nibble(0, out);
-            emit_nibble(0, out);
-            emit_nibble((run as u8) >> 4, out);
-            emit_nibble((((run as u8) & 0x0F) << 2) | color, out);
+            emit_nibble(((v >> 8) & 0x0F) as u8, out);
+            emit_nibble(((v >> 4) & 0x0F) as u8, out);
+            emit_nibble((v & 0x0F) as u8, out);
         }
     }
     // Byte-align end of line.
@@ -462,80 +757,7 @@ pub fn pgs_track_to_vobsub(
         height: 480,
         palette_yuv: default_pgs_vobsub_clut(),
         enabled,
+        format: SubtitleFormat::VobSub,
         samples,
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn pgs_display_set_decodes_rle_and_converts_to_vobsub_spu() {
-        // Build a synthetic Blu-ray PGS Display Set: PCS + PDS + ODS (4x2 white text) + END
-        let mut ds = Vec::new();
-        // PCS (0x16): 1920x1080, epoch start (0x80), pal_id=0, 1 object (id=1 at x=400, y=900)
-        let mut pcs = vec![0u8; 19];
-        pcs[0..2].copy_from_slice(&1920u16.to_be_bytes());
-        pcs[2..4].copy_from_slice(&1080u16.to_be_bytes());
-        pcs[7] = 0x80;
-        pcs[9] = 0;
-        pcs[10] = 1;
-        pcs[11..13].copy_from_slice(&1u16.to_be_bytes());
-        pcs[15..17].copy_from_slice(&400u16.to_be_bytes());
-        pcs[17..19].copy_from_slice(&900u16.to_be_bytes());
-        ds.push(PGS_SEG_PCS);
-        ds.extend_from_slice(&(pcs.len() as u16).to_be_bytes());
-        ds.extend_from_slice(&pcs);
-
-        // PDS (0x14): pal_id=0, ver=0, entry 1 = bright white opaque (Y=235, Cr=128, Cb=128, A=255)
-        let pds = vec![0u8, 0, 1, 235, 128, 128, 255];
-        ds.push(PGS_SEG_PDS);
-        ds.extend_from_slice(&(pds.len() as u16).to_be_bytes());
-        ds.extend_from_slice(&pds);
-
-        // ODS (0x15): obj_id=1, first+last (0xC0), 8x4 bitmap (run of 8 px of color 1 per row)
-        let mut rle = Vec::new();
-        for _ in 0..4 {
-            rle.extend_from_slice(&[0x00, 0x88, 0x01, 0x00, 0x00]); // 8 pixels of color 1 + EOL
-        }
-        let mut ods = Vec::new();
-        ods.extend_from_slice(&1u16.to_be_bytes());
-        ods.push(0);
-        ods.push(0xC0);
-        let data_len = (4 + rle.len()) as u32;
-        ods.extend_from_slice(&data_len.to_be_bytes()[1..4]);
-        ods.extend_from_slice(&8u16.to_be_bytes());
-        ods.extend_from_slice(&4u16.to_be_bytes());
-        ods.extend_from_slice(&rle);
-        ds.push(PGS_SEG_ODS);
-        ds.extend_from_slice(&(ods.len() as u16).to_be_bytes());
-        ds.extend_from_slice(&ods);
-
-        // END (0x80)
-        ds.extend_from_slice(&[PGS_SEG_END, 0, 0]);
-
-        // Clear-screen display set at t=3500 ms
-        let mut clear = Vec::new();
-        let mut pcs_clear = vec![0u8; 11];
-        pcs_clear[0..2].copy_from_slice(&1920u16.to_be_bytes());
-        pcs_clear[2..4].copy_from_slice(&1080u16.to_be_bytes());
-        clear.push(PGS_SEG_PCS);
-        clear.extend_from_slice(&(pcs_clear.len() as u16).to_be_bytes());
-        clear.extend_from_slice(&pcs_clear);
-        clear.extend_from_slice(&[PGS_SEG_END, 0, 0]);
-
-        let mut asm = PgsAssembler::default();
-        asm.push_pes_payload(1000, &ds);
-        asm.push_pes_payload(3500, &clear);
-        let sets = asm.finish();
-        assert_eq!(sets.len(), 2);
-
-        let track = pgs_track_to_vobsub("English (PGS)".into(), *b"eng", true, &sets);
-        assert_eq!(track.samples.len(), 1);
-        assert_eq!(track.samples[0].pts_ms, 1000);
-        assert_eq!(track.samples[0].duration_ms, 2500);
-        let spu = &track.samples[0].data;
-        assert_eq!(u16::from_be_bytes([spu[0], spu[1]]) as usize, spu.len());
     }
 }

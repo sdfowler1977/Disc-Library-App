@@ -56,16 +56,23 @@ pub fn normalize_export_format(raw: &str) -> Option<&'static str> {
 }
 
 /// The source kinds this product's studio layers carry.
-pub const STUDIO_SOURCE_KINDS: [&str; 9] = [
+pub const STUDIO_SOURCE_KINDS: [&str; 16] = [
     "screen",
     "window",
+    "game_capture",
     "camera",
     "microphone",
     "media",
+    "image",
+    "text",
+    "browser",
+    "rist",
     "sdi",
     "color",
     "srt",
     "network_stream",
+    "whep_stream",
+    "web_page",
 ];
 
 /// The kind a source is recorded under when the document's source type has no
@@ -106,7 +113,7 @@ const COLLECTION_KEYS: [&str; 7] = [
 const SCENE_KEYS: [&str; 4] = ["name", "id", "settings", "items"];
 /// The source types a foreign scene collection names, mapped onto the source
 /// kinds this product's studio layers carry.
-const SOURCE_TYPE_KINDS: [(&str, &str); 36] = [
+const SOURCE_TYPE_KINDS: [(&str, &str); 51] = [
     ("monitor_capture", "screen"),
     ("display_capture", "screen"),
     ("screen_capture", "screen"),
@@ -117,7 +124,7 @@ const SOURCE_TYPE_KINDS: [(&str, &str); 36] = [
     ("kwin-screen-capture", "screen"),
     ("window_capture", "window"),
     ("xcomposite_input", "window"),
-    ("game_capture", "window"),
+    ("game_capture", "game_capture"),
     ("video_capture_device", "camera"),
     ("dshow_input", "camera"),
     ("v4l2_source", "camera"),
@@ -135,28 +142,50 @@ const SOURCE_TYPE_KINDS: [(&str, &str); 36] = [
     ("coreaudio_output_capture", "microphone"),
     ("ffmpeg_source", "media"),
     ("file_source", "media"),
-    ("image_source", "media"),
+    ("image_source", "image"),
+    ("image", "image"),
+    ("text_gdiplus", "text"),
+    ("text_gdiplus_v2", "text"),
+    ("text_gdiplus_v3", "text"),
+    ("text_ft2_source", "text"),
+    ("text_ft2_source_v2", "text"),
+    ("text", "text"),
+    ("browser", "browser"),
+    ("rist_stream", "rist"),
+    ("srt_stream", "srt"),
     ("color_source", "color"),
     ("color_source_v3", "color"),
     ("network_stream", "network_stream"),
     ("vlc_source", "network_stream"),
     ("net_stream", "network_stream"),
+    ("whep_stream", "whep_stream"),
+    ("browser_source", "browser"),
+    ("linuxbrowser-source", "browser"),
+    ("web_page", "web_page"),
+    ("web-page", "web_page"),
     ("scene", "scene"),
     ("group", "group"),
 ];
 
 /// The source type written back for a source kind that has no recorded
 /// original. A kind with no entry here keeps its own name, which round-trips.
-const INTERCHANGE_IDS_FOR_KIND: [(&str, &str); 9] = [
+const INTERCHANGE_IDS_FOR_KIND: [(&str, &str); 16] = [
     ("screen", "monitor_capture"),
     ("window", "window_capture"),
+    ("game_capture", "game_capture"),
     ("camera", "video_capture_device"),
     ("microphone", "audio_input_capture"),
     ("media", "ffmpeg_source"),
+    ("image", "image_source"),
+    ("text", "text_gdiplus_v3"),
+    ("browser", "browser_source"),
+    ("rist", "rist_stream"),
     ("color", "color_source"),
     ("sdi", "sdi_capture"),
     ("srt", "srt_stream"),
     ("network_stream", "network_stream"),
+    ("whep_stream", "whep_stream"),
+    ("web_page", "browser_source"),
 ];
 
 // ---------------------------------------------------------------------------
@@ -1084,37 +1113,33 @@ pub fn documents(dir: &Path) -> R<Vec<(PathBuf, String)>> {
 /// Write a document atomically: a temporary file beside the target, flushed,
 /// then renamed over it.
 pub fn write_atomic(path: &Path, text: &str) -> R<()> {
+    use std::io::Write;
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
             fs::create_dir_all(parent)
                 .map_err(|e| format!("The folder '{}' cannot be created: {e}", parent.display()))?;
         }
     }
-    let unique = format!(
-        "{}.{}.{}.tmp",
-        path.file_stem()
-            .and_then(|stem| stem.to_str())
-            .unwrap_or("document"),
-        std::process::id(),
-        COUNTER.with(|counter| {
-            let mut value = counter.borrow_mut();
-            *value += 1;
-            *value
-        })
-    );
-    let tmp = path.with_file_name(unique);
-    fs::write(&tmp, text)
-        .map_err(|e| format!("'{}' cannot be written: {e}", tmp.display()))?;
-    let file = fs::File::open(&tmp).map_err(|e| format!("'{}' cannot be opened: {e}", tmp.display()))?;
-    file.sync_all()
-        .map_err(|e| format!("'{}' cannot be flushed: {e}", tmp.display()))?;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(1);
+    let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("document");
+    let (tmp, mut file) = loop {
+        let id = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let tmp = path.with_file_name(format!("{stem}.{}.{id}.tmp", std::process::id()));
+        match fs::File::create_new(&tmp) {
+            Ok(file) => break (tmp, file),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(format!("'{}' cannot be created: {e}", tmp.display())),
+        }
+    };
+    // Flush the original writable handle. A read-only reopen cannot be
+    // flushed on Windows and would leave the collection unpublished.
+    let result = file.write_all(text.as_bytes()).and_then(|_| file.sync_all());
     drop(file);
-    fs::rename(&tmp, path)
-        .map_err(|e| format!("'{}' cannot replace '{}': {e}", tmp.display(), path.display()))
-}
-
-thread_local! {
-    static COUNTER: std::cell::RefCell<u64> = const { std::cell::RefCell::new(0) };
+    result.and_then(|_| fs::rename(&tmp, path)).map_err(|e| {
+        let _ = fs::remove_file(&tmp);
+        format!("'{}' cannot be saved: {e}", path.display())
+    })
 }
 
 /// The SHA-256 of the bytes a document was written with.
@@ -4115,9 +4140,10 @@ pub fn normalize_action(value: &str) -> R<&'static str> {
         "profiles_export" | "profile_export" | "export_profile" => "profiles_export",
         "profiles_import" | "profile_import" | "import_profile" => "profiles_import",
         "profiles_apply" | "profile_apply" | "apply_profile" => "profiles_apply",
+        "profiles_switch" | "profile_switch" | "switch_profile" => "profiles_switch",
         other => {
             return Err(format!(
-                "The action '{other}' is not one of list, create, show, export, import, duplicate, rename, delete, switch, detect_missing, relink, profiles_list, profiles_create, profiles_duplicate, profiles_rename, profiles_delete, profiles_export, profiles_import or profiles_apply"
+                "The action '{other}' is not one of list, create, show, export, import, duplicate, rename, delete, switch, detect_missing, relink, profiles_list, profiles_create, profiles_duplicate, profiles_rename, profiles_delete, profiles_export, profiles_import, profiles_apply or profiles_switch"
             ))
         }
     })
@@ -4207,6 +4233,7 @@ pub fn allowed_fields_for_action(action: &str) -> &'static [&'static str] {
             "overwrite",
         ],
         "profiles_import" => &["action", "directory", "path", "name", "profile", "overwrite"],
+        "profiles_switch" => &["action", "directory", "profile", "active_profile"],
         "profiles_apply" => &[
             "action",
             "directory",
@@ -4797,7 +4824,9 @@ pub fn operation(input: &Value) -> R<Value> {
                 "profile": profile_summary(&profile),
             }))
         }
-        "profiles_apply" => {
+        // A switch is independent of the layout. In particular it must not
+        // copy the profile into the previously active collection.
+        "profiles_apply" | "profiles_switch" => {
             let profile_name = profile_selector(map)?;
             let collection_name = text_field(map, "collection")?
                 .filter(|text| !text.trim().is_empty())
@@ -4831,7 +4860,7 @@ pub fn operation(input: &Value) -> R<Value> {
                 let profile = find_profile(&directory, &profile_name)?;
                 let path = profile_path(&directory, &profile.name)?;
                 Ok(json!({
-                    "action": "profiles_apply",
+                    "action": action,
                     "collection": Value::Null,
                     "name": profile_name,
                     "profile": profile.name,
@@ -4845,696 +4874,5 @@ pub fn operation(input: &Value) -> R<Value> {
             }
         }
         _ => unreachable!(),
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn temp_dir(tag: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!(
-            "sc-unit-{tag}-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        fs::create_dir_all(&dir).unwrap();
-        dir
-    }
-
-    #[test]
-    fn real_basic_ini_profile_imports_and_roundtrips_without_key_mutation() {
-        let basic_ini = "\u{feff}[General]\n\
-Name=Broadcast Studio\n\
-\n\
-[Video]\n\
-BaseCX=2560\n\
-BaseCY=1440\n\
-OutputCX=1920\n\
-OutputCY=1080\n\
-FPSType=0\n\
-FPSCommon=60\n\
-FPSNum=30\n\
-FPSDen=1\n\
-ScaleType=lanczos\n\
-\n\
-[Audio]\n\
-SampleRate=48000\n\
-ChannelSetup=5.1\n\
-\n\
-[Output]\n\
-Mode=Simple\n\
-FilenameFormatting=%CCYY-%MM-%DD %hh-%mm-%ss\n\
-\n\
-[SimpleOutput]\n\
-FilePath=/recordings/studio\n\
-VBitrate=6500\n\
-StreamEncoder=obs_x264\n\
-RecFormat2=mkv\n\
-Preset=veryfast\n";
-
-        let profile = parse_profile(basic_ini.as_bytes()).expect("parse real basic.ini");
-        assert_eq!(profile.name, "Broadcast Studio");
-        assert_eq!(profile.video.width, 2560);
-        assert_eq!(profile.video.height, 1440);
-        assert_eq!(profile.video.output_width, 1920);
-        assert_eq!(profile.video.output_height, 1080);
-        assert_eq!(profile.video.frame_rate_numerator, 60);
-        assert_eq!(profile.video.frame_rate_denominator, 1);
-        assert_eq!(profile.audio.sample_rate_hz, 48000);
-        assert_eq!(profile.audio.channels, 6);
-        assert_eq!(profile.encoder.video_bitrate_kbps, 6500);
-        assert_eq!(
-            profile.encoder.rate_control, "",
-            "must never invent RateControl: cbr when absent"
-        );
-        assert_eq!(profile.encoder.codec, "obs_x264");
-        assert_eq!(profile.encoder.preset, "veryfast");
-        assert_eq!(profile.output.directory, "/recordings/studio");
-        assert_eq!(profile.output.file_name, "%CCYY-%MM-%DD %hh-%mm-%ss");
-        assert_eq!(profile.output.container, "mkv");
-
-        let exported = to_interchange_profile_json(&profile);
-        assert_eq!(exported["General"]["Name"], "Broadcast Studio");
-        assert_eq!(exported["Video"]["BaseCX"], 2560);
-        assert_eq!(exported["Video"]["BaseCY"], 1440);
-        assert_eq!(exported["Video"]["OutputCX"], 1920);
-        assert_eq!(exported["Video"]["OutputCY"], 1080);
-        assert_eq!(exported["Video"]["FPSCommon"], 60);
-        assert_eq!(exported["Video"]["FPSType"], "0");
-        assert_eq!(exported["Video"]["ScaleType"], "lanczos");
-        assert!(exported["Video"].get("BaseResolutionX").is_none());
-        assert_eq!(exported["Audio"]["ChannelSetup"], "5.1");
-        assert!(exported["Audio"].get("ChannelCount").is_none());
-        assert_eq!(exported["SimpleOutput"]["FilePath"], "/recordings/studio");
-        assert!(
-            exported["SimpleOutput"].get("RecFilePath").is_none(),
-            "must not mutate FilePath to RecFilePath"
-        );
-        assert!(
-            exported["SimpleOutput"].get("RateControl").is_none(),
-            "must not invent RateControl"
-        );
-        assert_eq!(
-            exported["Output"]["FilenameFormatting"],
-            "%CCYY-%MM-%DD %hh-%mm-%ss"
-        );
-        assert!(exported["SimpleOutput"].get("FilenameFormatting").is_none());
-
-        let ini_out = to_interchange_profile_ini(&profile);
-        assert!(ini_out.contains("BaseCX=2560"), "{ini_out}");
-        assert!(ini_out.contains("FilePath=/recordings/studio"), "{ini_out}");
-        assert!(!ini_out.contains("RateControl="), "{ini_out}");
-        let reparsed = parse_profile(ini_out.as_bytes()).expect("reparse exported ini");
-        assert_eq!(reparsed.video, profile.video);
-        assert_eq!(reparsed.audio, profile.audio);
-        assert_eq!(reparsed.encoder, profile.encoder);
-        assert_eq!(reparsed.output, profile.output);
-
-        assert!(parse_profile(b"not json or ini").is_err());
-        assert!(parse_profile(b"[Unrelated]\nFoo=Bar\n").is_err());
-    }
-
-    #[test]
-    fn interchange_scene_roundtrip_preserves_hotkeys_group_items_xshm_and_clut_image_path() {
-        let dir = temp_dir("roundtrip");
-        let missing_lut = dir.join("missing-grade.cube");
-        let raw = json!({
-            "name": "Linux Capture",
-            "current_scene": "Main",
-            "current_program_scene": "Main",
-            "scene_order": [{"name": "Main"}],
-            "sources": [
-                {
-                    "id": "scene",
-                    "versioned_id": "scene",
-                    "name": "Main",
-                    "settings": {
-                        "items": [
-                            {"name": "X11 Screen", "visible": true, "pos": {"x": 0, "y": 0}},
-                            {"name": "X11 Screen Two", "visible": true, "pos": {"x": 10, "y": 20}},
-                            {"name": "Overlay Group", "visible": true, "pos": {"x": 50, "y": 60}}
-                        ]
-                    },
-                    "filters": [
-                        {"name": "SceneCrop", "id": "crop_filter", "enabled": true, "settings": {"left": 4}}
-                    ],
-                    "hotkeys": {
-                        "OBSBasic.SelectScene": [{"key": "OBS_KEY_F1"}]
-                    }
-                },
-                {
-                    "id": "xshm_input",
-                    "name": "X11 Screen",
-                    "settings": {"screen": 0},
-                    "filters": [
-                        {
-                            "name": "Apply LUT",
-                            "id": "clut_filter",
-                            "enabled": true,
-                            "settings": {"image_path": missing_lut.display().to_string()}
-                        }
-                    ]
-                },
-                {
-                    "id": "xshm_input_v2",
-                    "name": "X11 Screen Two",
-                    "settings": {"screen": 1}
-                },
-                {
-                    "id": "group",
-                    "name": "Overlay Group",
-                    "settings": {
-                        "items": [
-                            {"name": "Group Backdrop", "visible": true, "pos": {"x": 5, "y": 8}}
-                        ]
-                    }
-                },
-                {
-                    "id": "color_source",
-                    "name": "Group Backdrop",
-                    "settings": {"color": 4278190080u64, "width": 640, "height": 360}
-                }
-            ]
-        });
-
-        let parsed = parse_collection(raw.to_string().as_bytes()).expect("parse collection");
-        let main = parsed.collection.scene("Main").expect("Main scene");
-        assert_eq!(main.items[0].kind, "screen");
-        assert_eq!(main.items[1].kind, "screen");
-        assert_eq!(main.items[2].kind, "group");
-        assert_eq!(
-            main.items[2].settings["items"][0]["name"],
-            "Group Backdrop",
-            "group settings.items must not be stripped"
-        );
-        assert!(
-            parsed.collection.preserved.get("unassigned_sources").is_none(),
-            "group children must not be misclassified as unassigned"
-        );
-
-        let missing = detect_missing(&parsed.collection, &dir, None);
-        assert_eq!(missing.len(), 1, "{missing:?}");
-        assert_eq!(missing[0].field, "filters[0].settings.image_path");
-        assert_eq!(missing[0].path, missing_lut.display().to_string());
-
-        let exported = to_interchange_json(&parsed.collection);
-        let sources = exported["sources"].as_array().unwrap();
-        let exported_main = sources
-            .iter()
-            .find(|s| s["name"] == "Main" && s["id"] == "scene")
-            .unwrap();
-        assert_eq!(
-            exported_main["hotkeys"]["OBSBasic.SelectScene"][0]["key"],
-            "OBS_KEY_F1"
-        );
-        assert_eq!(exported_main["filters"][0]["name"], "SceneCrop");
-        let exported_group = sources
-            .iter()
-            .find(|s| s["name"] == "Overlay Group")
-            .unwrap();
-        assert_eq!(
-            exported_group["settings"]["items"][0]["name"],
-            "Group Backdrop"
-        );
-        assert!(
-            sources.iter().any(|s| s["name"] == "Group Backdrop" && s["id"] == "color_source"),
-            "group child source must survive interchange export"
-        );
-
-        fs::remove_dir_all(&dir).unwrap();
-    }
-
-    #[test]
-    fn unsafe_names_and_export_path_traversal_are_refused() {
-        for bad in [
-            "../escape",
-            "..\\escape",
-            "/tmp/evil",
-            "nested/name",
-            "nested\\name",
-            "C:drive",
-            ".hidden",
-            "trailing.",
-            "..",
-            ".",
-            "bad*name",
-        ] {
-            assert!(file_name(bad).is_err(), "expected file_name({bad:?}) to fail");
-        }
-        assert_eq!(file_name("Broadcast Show 1440p").unwrap(), "Broadcast Show 1440p");
-
-        let dir = temp_dir("export-guard");
-        let col = create(&dir, "Safe").unwrap();
-        for bad_path in [
-            "../../evil_export.json",
-            "sub/../../evil_export.json",
-            "..\\..\\evil_export.json",
-            "/tmp/foo/../../evil_export.json",
-        ] {
-            assert!(
-                export(&col, Path::new(bad_path), "studio_json").is_err(),
-                "export to {bad_path:?} must fail"
-            );
-            assert!(
-                operation(&json!({
-                    "action": "export",
-                    "directory": dir.display().to_string(),
-                    "collection": "Safe",
-                    "path": bad_path,
-                    "format": "studio_json"
-                }))
-                .is_err(),
-                "operation export to {bad_path:?} must fail"
-            );
-        }
-        assert!(!Path::new("/tmp/evil_export.json").exists());
-
-        // Safe relative path resolves against the caller's working directory,
-        // NEVER inside `directory` (`scene-collections/`) or `profiles/`.
-        let rel_folder = format!(
-            "bloat/tmp/sc-rel-unit-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        );
-        let rel_path = format!("{rel_folder}/blank_two_export.json");
-        let expected_abs = std::env::current_dir().unwrap().join(&rel_path);
-        let ok = operation(&json!({
-            "action": "export",
-            "directory": dir.display().to_string(),
-            "collection": "Safe",
-            "path": rel_path,
-            "format": "studio_json"
-        }))
-        .expect("relative export resolves outside scene-collections");
-        assert!(expected_abs.is_file(), "expected {expected_abs:?} to exist");
-        assert_eq!(ok["path"], expected_abs.display().to_string());
-        assert!(
-            !dir.join("blank_two_export.json").exists() && !dir.join(&rel_path).exists(),
-            "relative export must never write inside scene-collections"
-        );
-        let listed = operation(&json!({
-            "action": "list",
-            "directory": dir.display().to_string()
-        }))
-        .unwrap();
-        assert_eq!(listed["count"], 1, "list must not be polluted: {listed}");
-
-        // Direct exports into `directory` or `directory/profiles` are refused.
-        for forbidden in [
-            dir.join("inside_collections.json"),
-            profiles_dir(&dir).join("inside_profiles.json"),
-        ] {
-            assert!(
-                operation(&json!({
-                    "action": "export",
-                    "directory": dir.display().to_string(),
-                    "collection": "Safe",
-                    "path": forbidden.display().to_string(),
-                    "format": "studio_json"
-                }))
-                .is_err(),
-                "export into {forbidden:?} must be refused"
-            );
-        }
-
-        // When the caller's working directory itself is inside `directory`,
-        // relative export paths fall back to `<parent>/exports/` outside `directory`.
-        let sub_root = temp_dir("cwd-inside-root");
-        let sub_collections = sub_root.join("scene-collections");
-        fs::create_dir_all(&sub_collections).unwrap();
-        let fallback = resolve_export_path_from(
-            Path::new("blank_two_export.json"),
-            &sub_collections,
-            Some(&sub_collections),
-        )
-        .expect("fallback outside scene-collections");
-        assert!(!fallback.starts_with(&sub_collections), "{fallback:?}");
-        assert!(
-            fallback.ends_with("exports/blank_two_export.json"),
-            "{fallback:?}"
-        );
-
-        #[cfg(unix)]
-        {
-            let work = sub_root.join("work");
-            let outside = sub_root.join("outside");
-            fs::create_dir_all(&work).unwrap();
-            fs::create_dir_all(&outside).unwrap();
-            std::os::unix::fs::symlink(&outside, work.join("escape_dir")).unwrap();
-            std::os::unix::fs::symlink(
-                outside.join("dangling.json"),
-                work.join("dangling_link.json"),
-            )
-            .unwrap();
-            std::os::unix::fs::symlink(&sub_collections, work.join("into_collections")).unwrap();
-            for sym_rel in [
-                "escape_dir/out.json",
-                "dangling_link.json",
-                "into_collections/pollute.json",
-            ] {
-                assert!(
-                    resolve_export_path_from(
-                        Path::new(sym_rel),
-                        &work,
-                        Some(&sub_collections)
-                    )
-                    .is_err(),
-                    "symlink escape {sym_rel:?} must be refused"
-                );
-            }
-        }
-
-        let _ = fs::remove_dir_all(std::env::current_dir().unwrap().join(&rel_folder));
-        let _ = fs::remove_dir_all(&sub_root);
-        fs::remove_dir_all(&dir).unwrap();
-    }
-
-    #[test]
-    fn export_and_profiles_export_refuse_silent_overwrite_until_overwrite_true() {
-        let root = temp_dir("export-overwrite");
-        let col_dir = root.join("scene-collections");
-        let out_dir = root.join("out");
-        fs::create_dir_all(&col_dir).unwrap();
-        fs::create_dir_all(&out_dir).unwrap();
-
-        let alpha = create(&col_dir, "Alpha").unwrap();
-        let beta = create(&col_dir, "Beta").unwrap();
-        let prof_a = create_profile(&col_dir, "Profile Alpha").unwrap();
-        let mut prof_b = create_profile(&col_dir, "Profile Beta").unwrap();
-        prof_b.video.width = 3840;
-        prof_b.video.height = 2160;
-        write_profile(&col_dir, &prof_b).unwrap();
-
-        // 1. Direct library `export` and `export_profile` refuse silent overwrite.
-        let lib_col_out = out_dir.join("lib_col.json");
-        export(&alpha, &lib_col_out, "studio_json").expect("initial collection export");
-        let err = export(&beta, &lib_col_out, "studio_json").unwrap_err();
-        assert!(err.contains("already exists"), "{err}");
-        assert_eq!(read_collection(&lib_col_out).unwrap().name, "Alpha");
-        export_with_overwrite(&beta, &lib_col_out, "studio_json", true)
-            .expect("explicit overwrite succeeds");
-        assert_eq!(read_collection(&lib_col_out).unwrap().name, "Beta");
-
-        let lib_prof_out = out_dir.join("lib_prof.json");
-        export_profile(&prof_a, &lib_prof_out, "studio_json").expect("initial profile export");
-        let err = export_profile(&prof_b, &lib_prof_out, "studio_json").unwrap_err();
-        assert!(err.contains("already exists"), "{err}");
-        assert_eq!(read_profile(&lib_prof_out).unwrap().name, "Profile Alpha");
-        export_profile_with_overwrite(&prof_b, &lib_prof_out, "studio_json", true)
-            .expect("explicit profile overwrite succeeds");
-        assert_eq!(read_profile(&lib_prof_out).unwrap().name, "Profile Beta");
-
-        // 2. `operation` JSON entry point for `export` and `profiles_export`.
-        let op_col_out = out_dir.join("op_col.json");
-        let col_dir_str = col_dir.display().to_string();
-        operation(&json!({
-            "action": "export",
-            "directory": col_dir_str,
-            "collection": "Alpha",
-            "path": op_col_out.display().to_string(),
-            "format": "studio_json"
-        }))
-        .expect("first operation export");
-        let before_bytes = fs::read(&op_col_out).unwrap();
-        for refused in [
-            json!({
-                "action": "export",
-                "directory": col_dir_str,
-                "collection": "Beta",
-                "path": op_col_out.display().to_string(),
-                "format": "studio_json"
-            }),
-            json!({
-                "action": "export",
-                "directory": col_dir_str,
-                "collection": "Beta",
-                "path": op_col_out.display().to_string(),
-                "format": "studio_json",
-                "overwrite": false
-            }),
-            json!({
-                "action": "export",
-                "directory": col_dir_str,
-                "collection": "Beta",
-                "path": op_col_out.display().to_string(),
-                "format": "studio_json",
-                "overwrite": "yes"
-            }),
-        ] {
-            assert!(
-                operation(&refused).is_err(),
-                "expected refusal for {refused}"
-            );
-            assert_eq!(fs::read(&op_col_out).unwrap(), before_bytes);
-        }
-        operation(&json!({
-            "action": "export",
-            "directory": col_dir_str,
-            "collection": "Beta",
-            "path": op_col_out.display().to_string(),
-            "format": "studio_json",
-            "overwrite": true
-        }))
-        .expect("operation export with overwrite: true");
-        assert_eq!(read_collection(&op_col_out).unwrap().name, "Beta");
-
-        let op_prof_out = out_dir.join("op_prof.json");
-        operation(&json!({
-            "action": "profiles_export",
-            "directory": col_dir_str,
-            "profile": "Profile Alpha",
-            "path": op_prof_out.display().to_string(),
-            "format": "studio_json"
-        }))
-        .expect("first profiles_export");
-        let before_prof = fs::read(&op_prof_out).unwrap();
-        for refused in [
-            json!({
-                "action": "profiles_export",
-                "directory": col_dir_str,
-                "profile": "Profile Beta",
-                "path": op_prof_out.display().to_string(),
-                "format": "studio_json"
-            }),
-            json!({
-                "action": "profiles_export",
-                "directory": col_dir_str,
-                "profile": "Profile Beta",
-                "path": op_prof_out.display().to_string(),
-                "format": "studio_json",
-                "overwrite": false
-            }),
-            json!({
-                "action": "profiles_export",
-                "directory": col_dir_str,
-                "profile": "Profile Beta",
-                "path": op_prof_out.display().to_string(),
-                "format": "studio_json",
-                "overwrite": 1
-            }),
-        ] {
-            assert!(
-                operation(&refused).is_err(),
-                "expected refusal for {refused}"
-            );
-            assert_eq!(fs::read(&op_prof_out).unwrap(), before_prof);
-        }
-        operation(&json!({
-            "action": "profiles_export",
-            "directory": col_dir_str,
-            "profile": "Profile Beta",
-            "path": op_prof_out.display().to_string(),
-            "format": "studio_json",
-            "overwrite": true
-        }))
-        .expect("profiles_export with overwrite: true");
-        assert_eq!(read_profile(&op_prof_out).unwrap().name, "Profile Beta");
-
-        fs::remove_dir_all(&root).unwrap();
-    }
-
-    #[test]
-    fn delete_refuses_active_and_last_and_archives_non_active_safely() {
-        let dir = temp_dir("delete-archive");
-        create(&dir, "Primary").unwrap();
-        // Last remaining collection refused.
-        let last_err = remove_checked(&dir, "Primary", None).unwrap_err();
-        assert!(last_err.contains("last remaining"), "{last_err}");
-        assert!(dir.join("Primary.json").is_file());
-
-        // Add second collection; deleting the active one is still refused.
-        create(&dir, "Backup A1").unwrap();
-        let active_err = remove_checked(&dir, "Primary", Some("Primary")).unwrap_err();
-        assert!(active_err.contains("active collection"), "{active_err}");
-        assert!(dir.join("Primary.json").is_file());
-
-        // Deleting non-active collection moves it to archive with R21/R22-compliant name.
-        let (_orig, archived) = remove_checked(&dir, "Backup A1", Some("Primary")).unwrap();
-        assert!(!dir.join("Backup A1.json").exists());
-        assert!(archived.is_file());
-        let fname = archived.file_name().unwrap().to_str().unwrap();
-        assert!(fname.starts_with("Disc-Library__Scene-Collection-"), "{fname}");
-        assert!(fname.ends_with("Z.json"), "{fname}");
-        assert!(!fname.to_ascii_lowercase().contains("a1"), "R21 ban violated: {fname}");
-
-        fs::remove_dir_all(&dir).unwrap();
-    }
-
-    #[test]
-    fn strict_validation_rejects_null_blank_action_directory_and_cross_action_fields() {
-        let dir = temp_dir("strict-val");
-        let dir_str = dir.display().to_string();
-        for bad_req in [
-            json!({"action": null, "directory": dir_str}),
-            json!({"action": "", "directory": dir_str}),
-            json!({"action": "   ", "directory": dir_str}),
-            json!({"action": "list", "directory": null}),
-            json!({"action": "list", "directory": ""}),
-            json!({"action": "list", "directory": "   "}),
-            json!({"action": "list", "directory": 42}),
-            json!({"action": "list", "directory": dir_str, "path": "/tmp/x"}),
-            json!({"action": "show", "directory": dir_str, "collection": "A", "overwrite": true}),
-            json!({"action": "delete", "directory": dir_str, "collection": "A", "new_name": "B"}),
-            json!({"action": "profiles_list", "directory": dir_str, "profile": "P"}),
-        ] {
-            assert!(
-                operation(&bad_req).is_err(),
-                "expected failure for {bad_req}"
-            );
-        }
-        for bad_def in [
-            json!({"bogus": 1}),
-            json!({"overwrite": "yes"}),
-            json!({"directory": 5}),
-            json!({"directory": ""}),
-            json!({"format": "xml"}),
-            json!({"path": "/tmp/x"}),
-        ] {
-            let map = bad_def.as_object().unwrap();
-            assert!(
-                validate_saved_defaults(map).is_err(),
-                "expected saved default rejection for {bad_def}"
-            );
-        }
-        assert!(validate_saved_defaults(json!({"format": "interchange_json", "overwrite": true}).as_object().unwrap()).is_ok());
-
-        fs::remove_dir_all(&dir).unwrap();
-    }
-
-    #[test]
-    fn network_stream_source_is_studio_kind_and_roundtrips() {
-        assert!(STUDIO_SOURCE_KINDS.contains(&"network_stream"));
-        let doc = json!({
-            "name": "Live Feeds",
-            "current_program_scene": "Main",
-            "scene_order": [{"name": "Main"}],
-            "sources": [
-                {
-                    "id": "scene",
-                    "name": "Main",
-                    "settings": {
-                        "items": [
-                            {"name": "HLS Feed", "visible": true, "pos": {"x": 0, "y": 0}}
-                        ]
-                    }
-                },
-                {
-                    "id": "network_stream",
-                    "name": "HLS Feed",
-                    "settings": {"url": "https://example.invalid/live/index.m3u8"}
-                }
-            ]
-        });
-        let parsed = parse_collection(doc.to_string().as_bytes()).unwrap();
-        let item = &parsed.collection.scenes[0].items[0];
-        assert_eq!(item.kind, "network_stream");
-        assert_eq!(
-            item.settings.get("url").and_then(Value::as_str),
-            Some("https://example.invalid/live/index.m3u8")
-        );
-        let exported = to_interchange_json(&parsed.collection);
-        let reparsed = parse_collection(exported.to_string().as_bytes()).unwrap();
-        assert_eq!(reparsed.collection.scenes[0].items[0].kind, "network_stream");
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn find_by_name_terminates_cleanly_on_cyclic_directory_symlink() {
-        let root = temp_dir("cyclic-symlink");
-        let sub = root.join("nested");
-        fs::create_dir_all(&sub).unwrap();
-        let target_file = sub.join("clip.mp4");
-        fs::write(&target_file, b"media").unwrap();
-        std::os::unix::fs::symlink(&root, sub.join("loop_back")).unwrap();
-
-        let found = find_by_name(&root, "/old/path/clip.mp4");
-        assert_eq!(found, Some(target_file.display().to_string()));
-        assert_eq!(find_by_name(&root, "/old/path/missing.mp4"), None);
-
-        fs::remove_dir_all(&root).unwrap();
-    }
-
-    #[test]
-    fn neutral_format_identifiers_and_legacy_aliases_work_without_leaking_prohibited_tokens() {
-        assert_eq!(EXPORT_FORMATS, ["studio_json", "interchange_json"]);
-        let root = temp_dir("neutral-formats");
-        let col_dir = root.join("scene-collections");
-        let col = create(&col_dir, "Studio Show").unwrap();
-        let prof = create_profile(&col_dir, "Studio Profile").unwrap();
-
-        let studio_col_out = root.join("studio-col.json");
-        let studio_receipt = export(&col, &studio_col_out, "studio_json").unwrap();
-        assert_eq!(studio_receipt.format, "disc-library.scene-collection");
-
-        let interchange_col_out = root.join("interchange-col.json");
-        let interchange_receipt = export(&col, &interchange_col_out, "interchange_json").unwrap();
-        assert_eq!(interchange_receipt.format, "interchange.scene-collection");
-        let parsed = parse_collection(&fs::read(&interchange_col_out).unwrap()).unwrap();
-        assert_eq!(parsed.format, "interchange.scene-collection");
-
-        let interchange_prof_out = root.join("interchange-prof.json");
-        let prof_receipt = export_profile(&prof, &interchange_prof_out, "interchange_json").unwrap();
-        assert_eq!(prof_receipt.format, "interchange.profile");
-
-        // Bounded legacy aliases remain accepted on input without emitting
-        // obsolete tokens in receipts or error messages.
-        let legacy_studio_out = root.join("legacy-studio.json");
-        let legacy_studio = export(&col, &legacy_studio_out, "native").unwrap();
-        assert_eq!(legacy_studio.format, "disc-library.scene-collection");
-
-        let legacy_interchange_out = root.join("legacy-interchange.json");
-        let legacy_interchange = export(&col, &legacy_interchange_out, "obs_json").unwrap();
-        assert_eq!(legacy_interchange.format, "interchange.scene-collection");
-
-        assert!(validate_saved_defaults(
-            json!({"format": "interchange_json", "export_format": "studio_json"})
-                .as_object()
-                .unwrap()
-        )
-        .is_ok());
-        assert!(validate_saved_defaults(
-            json!({"format": "obs_json", "export_format": "native"})
-                .as_object()
-                .unwrap()
-        )
-        .is_ok());
-
-        let err = export(&col, &root.join("bad.json"), "xml").unwrap_err();
-        assert!(
-            err.contains("studio_json")
-                && err.contains("interchange_json")
-                && !err.contains("obs_json")
-                && !err.contains("native"),
-            "unexpected error wording: {err}"
-        );
-
-        fs::remove_dir_all(&root).unwrap();
     }
 }

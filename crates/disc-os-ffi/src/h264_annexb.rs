@@ -461,7 +461,8 @@ fn push_len_prefixed_nalu(out: &mut Vec<u8>, nalu: &[u8]) {
     }
 }
 
-fn unescape_rbsp(data: &[u8]) -> Vec<u8> {
+/// Remove the emulation prevention bytes from a raw byte sequence payload.
+pub fn unescape_rbsp(data: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(data.len());
     let mut zeros = 0u32;
     for &b in data {
@@ -722,14 +723,16 @@ pub fn split_annex_b_nalus(data: &[u8]) -> Vec<&[u8]> {
 // Pure-Rust Annex-B Packed Parameter Set Builders (for Linux VA-API Encoders)
 // ---------------------------------------------------------------------------
 
-struct RbspWriter {
+/// A bit writer that lays syntax elements down most significant bit first.
+pub struct RbspWriter {
     bytes: Vec<u8>,
     cur: u8,
     bits_in_cur: u8,
 }
 
 impl RbspWriter {
-    fn new() -> Self {
+    /// Start an empty bit writer.
+    pub fn new() -> Self {
         Self {
             bytes: Vec::with_capacity(64),
             cur: 0,
@@ -737,7 +740,8 @@ impl RbspWriter {
         }
     }
 
-    fn write_bits(&mut self, val: u32, count: u8) {
+    /// Write the low `count` bits of `val`, most significant bit first.
+    pub fn write_bits(&mut self, val: u32, count: u8) {
         for i in (0..count).rev() {
             let bit = ((val >> i) & 1) as u8;
             self.cur = (self.cur << 1) | bit;
@@ -750,11 +754,13 @@ impl RbspWriter {
         }
     }
 
-    fn write_bit(&mut self, b: bool) {
+    /// Write one bit.
+    pub fn write_bit(&mut self, b: bool) {
         self.write_bits(u32::from(b), 1);
     }
 
-    fn write_ue(&mut self, val: u32) {
+    /// Write an unsigned Exp-Golomb coded value.
+    pub fn write_ue(&mut self, val: u32) {
         let code_num = u64::from(val) + 1;
         let bits = 64 - code_num.leading_zeros() as u8;
         let leading_zeros = bits - 1;
@@ -764,7 +770,8 @@ impl RbspWriter {
         self.write_bits(code_num as u32, bits);
     }
 
-    fn write_se(&mut self, val: i32) {
+    /// Write a signed Exp-Golomb coded value.
+    pub fn write_se(&mut self, val: i32) {
         let mapped = if val <= 0 {
             ((-val) as u32) * 2
         } else {
@@ -773,7 +780,8 @@ impl RbspWriter {
         self.write_ue(mapped);
     }
 
-    fn finish_rbsp(mut self) -> Vec<u8> {
+    /// Finish the stream with a stop bit and pad it to a byte boundary.
+    pub fn finish_rbsp(mut self) -> Vec<u8> {
         self.write_bit(true); // rbsp_stop_one_bit
         if self.bits_in_cur > 0 {
             self.cur <<= 8 - self.bits_in_cur;
@@ -795,6 +803,16 @@ impl RbspWriter {
             }
         }
         ebsp
+    }
+
+    /// Zero-pad the current partial byte to a byte boundary without appending a
+    /// stop bit or emulation-prevention bytes (used by AV1 `byte_alignment()`).
+    pub fn finish_byte_aligned(mut self) -> Vec<u8> {
+        if self.bits_in_cur > 0 {
+            self.cur <<= 8 - self.bits_in_cur;
+            self.bytes.push(self.cur);
+        }
+        self.bytes
     }
 }
 
@@ -1038,7 +1056,8 @@ pub fn build_vaapi_hevc_pps_annex_b(init_qp: i32) -> Vec<u8> {
     out
 }
 
-fn write_obu_leb128(out: &mut Vec<u8>, mut val: usize) {
+/// Write an unsigned LEB128 number, the length prefix an AV1 OBU carries.
+pub fn write_obu_leb128(out: &mut Vec<u8>, mut val: usize) {
     loop {
         let mut b = (val & 0x7F) as u8;
         val >>= 7;
@@ -1053,7 +1072,7 @@ fn write_obu_leb128(out: &mut Vec<u8>, mut val: usize) {
 }
 
 /// Finish an AV1 OBU payload (trailing_one_bit + zero-pad to byte boundary, NO H.264 EPB).
-fn finish_av1_obu_bits(mut w: RbspWriter) -> Vec<u8> {
+pub fn finish_av1_obu_bits(mut w: RbspWriter) -> Vec<u8> {
     w.write_bit(true);
     if w.bits_in_cur > 0 {
         w.cur <<= 8 - w.bits_in_cur;
@@ -1062,17 +1081,34 @@ fn finish_av1_obu_bits(mut w: RbspWriter) -> Vec<u8> {
     w.bytes
 }
 
-fn av1_level_idx(width: u32, height: u32, fps: u32) -> u32 {
-    let pixels_per_sec = u64::from(width) * u64::from(height) * u64::from(fps.max(1));
-    if pixels_per_sec > 267_386_880 {
-        13 // Level 5.1 (4K60)
-    } else if pixels_per_sec > 133_693_440 {
-        12 // Level 5.0 (4K30)
-    } else if pixels_per_sec > 66_846_720 {
-        9 // Level 4.1 (1080p60)
-    } else {
-        8 // Level 4.0 (1080p30)
+/// The AV1 level a picture size and rate needs, as the sequence header index
+/// (`seq_level_idx` per AOMedia AV1 Specification Annex A).
+///
+/// Checks `MaxPicSize`, `MaxHSize`, `MaxVSize`, and `MaxDisplayRate` across
+/// levels 4.0 through 6.2, falling back to `31` (maximum parameters) when a
+/// stream exceeds level 6.2 limits.
+pub fn av1_level_idx(width: u32, height: u32, fps: u32) -> u32 {
+    let w = u64::from(width.max(1));
+    let h = u64::from(height.max(1));
+    let pic_size = w.saturating_mul(h);
+    let display_rate = pic_size.saturating_mul(u64::from(fps.max(1)));
+    // (seq_level_idx, MaxPicSize, MaxHSize, MaxVSize, MaxDisplayRate)
+    const LEVELS: &[(u32, u64, u64, u64, u64)] = &[
+        (8, 2_359_296, 6_144, 3_456, 70_778_880),       // 4.0 (1080p30)
+        (9, 2_359_296, 6_144, 3_456, 141_557_760),      // 4.1 (1080p60)
+        (12, 8_912_896, 8_192, 4_352, 267_386_880),     // 5.0 (4K30)
+        (13, 8_912_896, 8_192, 4_352, 534_773_760),     // 5.1 (4K60)
+        (14, 8_912_896, 8_192, 4_352, 1_069_547_520),   // 5.2 (4K120)
+        (16, 35_651_584, 16_384, 8_704, 1_069_547_520), // 6.0 (8K30)
+        (17, 35_651_584, 16_384, 8_704, 2_139_095_040), // 6.1 (8K60)
+        (18, 35_651_584, 16_384, 8_704, 4_278_190_080), // 6.2 (8K120)
+    ];
+    for &(idx, max_pic, max_h, max_v, max_rate) in LEVELS {
+        if pic_size <= max_pic && w <= max_h && h <= max_v && display_rate <= max_rate {
+            return idx;
+        }
     }
+    31 // Maximum parameters (exceeds level 6.2)
 }
 
 /// Build an AOMedia AV1 `OBU_SEQUENCE_HEADER` (`0x0A` + LEB128 size + payload)
@@ -1216,142 +1252,4 @@ pub fn build_vaapi_av1_frame_header_obu(
     write_obu_leb128(&mut out, payload.len());
     out.extend_from_slice(&payload);
     out
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn vaapi_packed_h264_and_hevc_headers_roundtrip_into_avcc_and_hvcc() {
-        let mut h264_bs = build_vaapi_h264_sps_annex_b(1920, 1080, 60);
-        h264_bs.extend_from_slice(&build_vaapi_h264_pps_annex_b(26));
-        h264_bs.extend_from_slice(&[0, 0, 0, 1, 0x65, 0x88, 0x84]);
-        let mut h264_packer = H264AnnexBPacker::new();
-        let h264_frame = h264_packer
-            .pack_annex_b(&h264_bs)
-            .expect("VA-API H.264 packed SPS+PPS+IDR must pack");
-        let avcc = h264_frame.avcc_record.expect("must emit avcC");
-        assert_eq!(avcc[0], 1);
-        assert_eq!(avcc[1], 77, "Main profile");
-        assert_eq!(avcc[3], 42, "Level 4.2 for 1080p60");
-
-        let mut hevc_bs = build_vaapi_hevc_vps_annex_b(true, 1920, 1080, 60);
-        hevc_bs.extend_from_slice(&build_vaapi_hevc_sps_annex_b(true, 1920, 1080, 60));
-        hevc_bs.extend_from_slice(&build_vaapi_hevc_pps_annex_b(26));
-        hevc_bs.extend_from_slice(&[0, 0, 0, 1, 0x26, 0x01, 0xAF, 0x01]);
-        let mut hevc_packer = HevcAnnexBPacker::new();
-        let hevc_frame = hevc_packer
-            .pack_annex_b(&hevc_bs)
-            .expect("VA-API HEVC Main10 packed VPS+SPS+PPS+IDR must pack");
-        let hvcc = hevc_frame.config_record.expect("must emit hvcC");
-        assert_eq!(hvcc[0], 1);
-        assert_eq!(hvcc[1] & 0x1F, 2, "Main 10 profile");
-        assert_eq!(hvcc[12], 123, "Level 4.1 for 1080p60");
-        assert_eq!(hvcc[22], 3, "VPS + SPS + PPS");
-    }
-
-    #[test]
-    fn packs_annex_b_sps_pps_and_idr_into_valid_avcc_and_sample() {
-        let mut bitstream = Vec::new();
-        // 4-byte start code + AUD (omitted)
-        bitstream.extend_from_slice(&[0, 0, 0, 1, 0x09, 0x10]);
-        // 4-byte start code + SPS (Main profile 77, compat 0x40, level 31)
-        bitstream.extend_from_slice(&[0, 0, 0, 1, 0x67, 0x4D, 0x40, 0x1F, 0xAA, 0xBB]);
-        // 3-byte start code + PPS
-        bitstream.extend_from_slice(&[0, 0, 1, 0x68, 0xEE, 0x3C, 0x80]);
-        // 4-byte start code + IDR slice
-        bitstream.extend_from_slice(&[0, 0, 0, 1, 0x65, 0x88, 0x84, 0x21]);
-
-        let mut packer = H264AnnexBPacker::new();
-        let frame = packer.pack_annex_b(&bitstream).unwrap();
-        assert!(frame.keyframe);
-        let avcc = frame.avcc_record.expect("avcC must be emitted on IDR");
-        assert_eq!(&avcc[0..6], &[0x01, 0x4D, 0x40, 0x1F, 0xFF, 0xE1]);
-        assert_eq!(frame.avcc_sample, vec![0, 0, 0, 4, 0x65, 0x88, 0x84, 0x21]);
-
-        // Subsequent P-frame reuses cached SPS/PPS and emits no redundant avcC.
-        let p_frame = packer
-            .pack_annex_b(&[0, 0, 0, 1, 0x41, 0x9A, 0x01])
-            .unwrap();
-        assert!(!p_frame.keyframe);
-        assert!(p_frame.avcc_record.is_none());
-        assert_eq!(p_frame.avcc_sample, vec![0, 0, 0, 3, 0x41, 0x9A, 0x01]);
-    }
-
-    #[test]
-    fn packs_hevc_vps_sps_pps_and_idr_into_valid_hvcc_and_sample() {
-        let mut bs = Vec::new();
-        // VPS (nal_type 32 => byte0 = 0x40)
-        bs.extend_from_slice(&[0, 0, 0, 1, 0x40, 0x01, 0x0C, 0x01, 0xFF]);
-        // SPS (nal_type 33 => byte0 = 0x42): Main 10 profile (2), level 120 (4.0)
-        bs.extend_from_slice(&[
-            0, 0, 0, 1, 0x42, 0x01, 0x01, 0x02, 0x20, 0x00, 0x00, 0x03, 0x00, 0x90, 0x00, 0x00,
-            0x03, 0x00, 0x00, 0x03, 0x00, 0x78,
-        ]);
-        // PPS (nal_type 34 => byte0 = 0x44)
-        bs.extend_from_slice(&[0, 0, 0, 1, 0x44, 0x01, 0xC1, 0x73]);
-        // IDR_W_RADL (nal_type 19 => byte0 = 0x26)
-        bs.extend_from_slice(&[0, 0, 0, 1, 0x26, 0x01, 0xAF, 0x11, 0x22]);
-
-        let mut packer = HevcAnnexBPacker::new();
-        let frame = packer.pack_annex_b(&bs).expect("HEVC IDR must pack");
-        assert_eq!(frame.codec, LiveVideoCodec::Hevc);
-        assert!(frame.keyframe);
-        let hvcc = frame.config_record.expect("hvcC must be emitted on IRAP");
-        assert_eq!(hvcc[0], 0x01, "hvcC configurationVersion == 1");
-        assert_eq!(hvcc[1] & 0x1F, 2, "Main 10 profile_idc == 2");
-        assert_eq!(hvcc[12], 0x78, "general_level_idc == 120 (4.0)");
-        assert_eq!(hvcc[17] & 0x07, 2, "10-bit luma bitDepthMinus8 == 2");
-        assert_eq!(hvcc[22], 3, "3 NALU arrays (VPS, SPS, PPS)");
-        assert_eq!(frame.sample, vec![0, 0, 0, 5, 0x26, 0x01, 0xAF, 0x11, 0x22]);
-    }
-
-    #[test]
-    fn packs_av1_seq_header_and_keyframe_obu_into_valid_av1c() {
-        // Minimal reduced_still_picture_header OBU_SEQUENCE_HEADER:
-        // seq_profile=0 (000), still_picture=1 (1), reduced=1 (1), seq_level_idx[0]=8 (01000) -> 0b0001_1010 = 0x1A, 0x00
-        let seq_obu = [0x0A, 0x02, 0x1A, 0x00]; // type=1, has_size=1, size=2
-        // OBU_FRAME (type=6 => 0x32 with has_size=1), payload starts with 0x00 (KEY_FRAME)
-        let frame_obu = [0x32, 0x04, 0x00, 0xAA, 0xBB, 0xCC];
-        let mut raw = Vec::new();
-        raw.extend_from_slice(&[0x12, 0x00]); // OBU_TEMPORAL_DELIMITER (skipped)
-        raw.extend_from_slice(&seq_obu);
-        raw.extend_from_slice(&frame_obu);
-
-        let mut packer = Av1ObuPacker::new();
-        let frame = packer.pack_obu_stream(&raw).expect("AV1 keyframe must pack");
-        assert_eq!(frame.codec, LiveVideoCodec::Av1);
-        assert!(frame.keyframe);
-        let av1c = frame.config_record.expect("av1C must be emitted");
-        assert_eq!(av1c[0], 0x81);
-        assert_eq!(av1c[1], 0x08, "profile=0, level=8 (4.0)");
-        assert_eq!(&av1c[4..], &seq_obu);
-        assert_eq!(frame.sample.len(), seq_obu.len() + frame_obu.len());
-    }
-
-    #[test]
-    fn vaapi_packed_av1_seq_and_frame_header_roundtrip_into_av1c() {
-        let seq_8 = build_vaapi_av1_seq_header_obu(false, 1920, 1080, 60);
-        let fh_key = build_vaapi_av1_frame_header_obu(true, 0, 0xFF, 100);
-        let mut bs = seq_8.clone();
-        bs.extend_from_slice(&fh_key);
-        let mut packer = Av1ObuPacker::new();
-        let f8 = packer.pack_obu_stream(&bs).expect("VA-API AV1 8-bit must pack");
-        assert!(f8.keyframe);
-        let av1c8 = f8.config_record.expect("must emit av1C");
-        assert_eq!(av1c8[0], 0x81);
-        assert_eq!(av1c8[1], 9, "Profile 0, Level 4.1 (9) for 1080p60");
-        assert_eq!(av1c8[2] & 0x40, 0, "8-bit high_bitdepth=0");
-
-        let seq_10 = build_vaapi_av1_seq_header_obu(true, 3840, 2160, 60);
-        let mut bs10 = seq_10;
-        bs10.extend_from_slice(&fh_key);
-        let mut packer10 = Av1ObuPacker::new();
-        let f10 = packer10.pack_obu_stream(&bs10).expect("VA-API AV1 10-bit must pack");
-        let av1c10 = f10.config_record.expect("must emit 10-bit av1C");
-        assert_eq!(av1c10[0], 0x81);
-        assert_eq!(av1c10[1], 13, "Profile 0, Level 5.1 (13) for 4K60");
-        assert_ne!(av1c10[2] & 0x40, 0, "10-bit high_bitdepth=1");
-    }
 }

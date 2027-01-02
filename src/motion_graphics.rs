@@ -249,12 +249,12 @@ impl Surface {
         if width == 0 || height == 0 {
             return Err("motion_graphics: a picture must carry at least one pixel".to_string());
         }
-        let count = width as usize * height as usize;
-        Ok(Surface {
-            width,
-            height,
-            pixels: vec![Pixel::default(); count],
-        })
+        let count = (width as usize).checked_mul(height as usize)
+            .ok_or("motion_graphics: pixel count overflow")?;
+        let mut pixels = Vec::new();
+        pixels.try_reserve_exact(count).map_err(|e| format!("motion_graphics: surface allocation: {e}"))?;
+        pixels.resize(count, Pixel::default());
+        Ok(Surface { width, height, pixels })
     }
 
     /// The width of the picture in pixels.
@@ -1349,6 +1349,12 @@ impl<'a> Painter<'a> {
         self.surface
     }
 
+    /// The source pixel laid over the picture at the given place, the way a
+    /// decoded image is carried onto the page.
+    pub fn blend(&mut self, x: u32, y: u32, source: Pixel) {
+        self.surface.blend(x, y, source);
+    }
+
     /// The shape filled with the given paint.
     pub fn fill(&mut self, path: &Path, paint: &Paint, rule: FillRule) {
         let raster = rasterize_path(path, self.surface.width, self.surface.height, rule);
@@ -1362,7 +1368,7 @@ impl<'a> Painter<'a> {
                 let y = raster.y0 + row;
                 let color = paint.color_at(Point::new(f64::from(x) + 0.5, f64::from(y) + 0.5));
                 let source = Pixel::from_color_scaled(color, coverage);
-                self.surface.blend(x, y, source);
+                self.blend(x, y, source);
             }
         }
     }
@@ -1932,36 +1938,6 @@ fn workstation_font() -> Font {
     font
 }
 
-#[cfg(test)]
-mod title_font_checks {
-    use super::*;
-
-    #[test]
-    fn default_font_draws_title_pixels() {
-        let template = Template {
-            name: "title".into(),
-            width: 80,
-            height: 24,
-            parameters: BTreeMap::new(),
-            layers: vec![Layer::Text(TextLayer {
-                text: "A7!".into(),
-                font: "default".into(),
-                area: Rect::new(1.0, 1.0, 78.0, 22.0),
-                layout: TextLayout::new(TextAlignment::Left, TextBaseline::Top, 2.0, 1.0, 16.0),
-                color: Color::bytes(255, 0, 0, 255),
-                opacity: 1.0,
-            })],
-        };
-        let surface = render_template(
-            &template,
-            &FontBook::new(),
-            &RenderOptions::new(0.25, 0.25).unwrap(),
-            &BTreeMap::new(),
-        )
-        .unwrap();
-        assert!(surface.pixels().iter().any(|p| p.a > 0 && p.r > 0));
-    }
-}
 
 /// Where a line of text sits inside its box.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

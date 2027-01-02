@@ -1070,7 +1070,7 @@ fn extract_ts_cea(
     pkt_size: usize,
     pkt_prefix: usize,
 ) -> R<Vec<RawCaptionFrame>> {
-    let policy = crate::memory_budget::shared_policy();
+    let policy = crate::memory_budget::shared_system_policy();
     let raw_chunk = crate::memory_budget::delivery_chunk_bytes(&policy, DEFAULT_TS_CHUNK_BYTES);
     let chunk_packets = (raw_chunk / pkt_size).max(64);
     let chunk_bytes = chunk_packets * pkt_size;
@@ -1321,7 +1321,7 @@ fn ts_table_sections(
 /// single sample buffer) and extract ATSC A/53 GA94 / DirecTV caption triplets
 /// from H.264 or HEVC SEI NAL units, respecting `ctts` composition timestamps.
 fn extract_mp4_cea(path: &Path) -> R<Vec<RawCaptionFrame>> {
-    let policy = crate::memory_budget::shared_policy();
+    let policy = crate::memory_budget::shared_system_policy();
     let max_sample_bytes: usize = if policy.bounded() {
         let quarter = (policy.system_ceiling() / 4).min(usize::MAX as u64) as usize;
         quarter.clamp(16 * 1024 * 1024, 256 * 1024 * 1024)
@@ -1545,7 +1545,7 @@ fn pes_pts(pes: &[u8]) -> Option<u64> {
 }
 
 /// Extract caption triplets from Annex B H.264 or HEVC SEI NAL units.
-fn extract_annexb_sei_triplets(stream: &[u8], is_hevc: bool) -> Vec<[u8; 3]> {
+pub(crate) fn extract_annexb_sei_triplets(stream: &[u8], is_hevc: bool) -> Vec<[u8; 3]> {
     let mut out = Vec::new();
     for nal in annexb_nal_units(stream) {
         extract_sei_nal_triplets(nal, is_hevc, &mut out);
@@ -1555,7 +1555,7 @@ fn extract_annexb_sei_triplets(stream: &[u8], is_hevc: bool) -> Vec<[u8; 3]> {
 
 /// Extract caption triplets from length-prefixed (AVCC / HVCC) MP4 samples
 /// without copying the whole picture into an Annex B buffer.
-fn extract_length_prefixed_sei_triplets(
+pub(crate) fn extract_length_prefixed_sei_triplets(
     sample: &[u8],
     length_size: usize,
     is_hevc: bool,

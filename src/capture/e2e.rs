@@ -539,7 +539,7 @@ fn run_basic(
     // The picture the capture took is presented through the viewport bridge,
     // so the crop the surface draws over it is measured on the real picture
     // and not on the source the picture was read from.
-    let mut bridge = crate::dazzle_viewport::ViewportBridge::new();
+    let mut bridge = crate::studio_viewport::ViewportBridge::new();
     if let Some(frame) = held.as_ref() {
         bridge.publish_capture(frame.clone());
     }
@@ -731,7 +731,7 @@ impl BasicRecorder {
             ));
             writer.set_video_config(encoder.avcc_record());
             self.clip = Some(InstantClip::new(
-                CaptureMode::Basic,
+                CaptureMode::Standard,
                 self.width,
                 self.height,
                 fps,
@@ -749,7 +749,8 @@ impl BasicRecorder {
         let writer = self.writer.as_mut().ok_or("The recorder holds no writer")?;
         writer.write_video_sample(&sample.avcc_sample, sample.keyframe)?;
         if let Some(clip) = self.clip.as_mut() {
-            clip.push_picture(self.pts_us / 1_000, &sample.avcc_sample, sample.keyframe)?;
+            // Replay-only errors are isolated so primary recording continues.
+            let _ = clip.push_picture(self.pts_us / 1_000, &sample.avcc_sample, sample.keyframe);
         }
         self.frames += 1;
         self.pts_us += 1_000_000 / u64::from(fps.max(1));
@@ -1033,7 +1034,8 @@ impl PacketSink for StudioSink {
         let writer = self.writer.as_mut().ok_or("The sink holds no writer")?;
         writer.write_video_sample(&sample.avcc_sample, sample.keyframe)?;
         if let Some(clip) = self.clip.as_mut() {
-            clip.push_picture(self.pts_us / 1_000, &sample.avcc_sample, sample.keyframe)?;
+            // Replay-only errors are isolated so primary recording continues.
+            let _ = clip.push_picture(self.pts_us / 1_000, &sample.avcc_sample, sample.keyframe);
         }
         self.pts_us += 33_333;
         self.stats.borrow_mut().frames += 1;
@@ -1421,285 +1423,5 @@ impl SourceSound {
             channels: self.channels,
             samples: self.samples[start..end].to_vec(),
         })
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::media_pipeline::mpeg2::{generate_mpeg2_clip, Mpeg2ClipSpec, VideoAspect};
-    use crate::media_pipeline::types::MemoryPolicy;
-
-    /// A scratch folder for one test.
-    fn scratch_dir(tag: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("disc-e2e-{}-{tag}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).expect("scratch dir");
-        dir
-    }
-
-    /// Write a saved video file whose picture moves, so the hands-free rules
-    /// see playing content and the shared upscaling hook has something to
-    /// resize. The file is written by the product's own writer and encoder,
-    /// so it is a real file the product reads back.
-    fn write_source(path: &Path, frames: usize, width: usize, height: usize) {
-        let topology = ComputeTopology::discover(MemoryPolicy::Standard, false);
-        let mut encoder =
-            RealH264Encoder::with_config(H264EncoderConfig::new(width, height, 25, 2_000));
-        let mut writer = Mp4Writer::create(
-            path,
-            width as u32,
-            height as u32,
-            25,
-            &MediaTags::default(),
-            &[],
-        )
-        .expect("writer");
-        writer.set_video_config(encoder.avcc_record());
-        for index in 0..frames {
-            let (y, u, v) = moving_planes(width, height, index);
-            let (sample, _) = encoder.encode_yuv420p(
-                &topology,
-                &y,
-                &u,
-                &v,
-                index as u64 * 40_000,
-                index % 25 == 0,
-            );
-            writer
-                .write_video_sample(&sample.avcc_sample, sample.keyframe)
-                .expect("video");
-        }
-        writer.finish().expect("finish");
-    }
-
-    /// The intra pictures of an MPEG-2 clip, without the predicted pictures
-    /// that only copy them. The result is a stream whose pictures keep
-    /// changing, which is what the hands-free rules look for.
-    fn moving_mpeg2_stream(spec: &Mpeg2ClipSpec) -> Vec<u8> {
-        let clip = generate_mpeg2_clip(spec);
-        let mut out = Vec::new();
-        let mut at = 0usize;
-        while let Some(found) = find_bytes(&clip[at..], b"\x00\x00\x01\xB3") {
-            let sequence = at + found;
-            // The intra picture opens at the first picture start code after
-            // the sequence header, and the predicted pictures follow it.
-            let Some(intra) = find_bytes(&clip[sequence..], b"\x00\x00\x01\x00") else {
-                break;
-            };
-            let intra = sequence + intra;
-            let predicted = find_bytes(&clip[intra + 4..], b"\x00\x00\x01\x00")
-                .map(|found| intra + 4 + found);
-            match predicted {
-                Some(predicted) => out.extend_from_slice(&clip[sequence..predicted]),
-                None => out.extend_from_slice(&clip[sequence..]),
-            }
-            at = sequence + 4;
-        }
-        out.extend_from_slice(b"\x00\x00\x01\xB7");
-        out
-    }
-
-    /// Where a run of bytes sits in another run of bytes.
-    fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
-        haystack
-            .windows(needle.len())
-            .position(|window| window == needle)
-    }
-
-    /// The planes of one picture of a moving checkerboard: every picture
-    /// differs from the one before it, so the picture looks like it plays.
-    fn moving_planes(width: usize, height: usize, index: usize) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
-        let shift = (index * 4) % (width * 2);
-        let mut y = vec![0u8; width * height];
-        for row in 0..height {
-            for column in 0..width {
-                let block = ((column + shift) / 8 + row / 8) % 2;
-                y[row * width + column] = if block == 0 { 220 } else { 40 };
-            }
-        }
-        let u = vec![128u8; (width / 2) * (height / 2)];
-        let v = vec![128u8; (width / 2) * (height / 2)];
-        (y, u, v)
-    }
-
-    #[test]
-    fn the_proof_runs_over_a_saved_file() {
-        let dir = scratch_dir("proof");
-        let source = dir.join("source.mp4");
-        write_source(&source, 60, 64, 48);
-        let out = dir.join("out");
-        let options = ProofOptions {
-            max_frames: 60,
-            upscale_target: Some(240),
-            silent_seconds: 2,
-        };
-        let receipt = run_proof(&source, &out, &options).expect("proof");
-
-        // The Basic mode found the picture, started on its own, cropped and
-        // stopped on its own.
-        assert!(
-            receipt.basic.auto_start.is_some(),
-            "the hands-free start must fire: {:?}",
-            receipt.basic.events
-        );
-        assert_eq!(receipt.basic.auto_stop, Some(StopReason::Silent));
-        assert!(receipt.basic.crop.is_some(), "the picture crop must be applied");
-        assert!(receipt.basic.frames_out > 0, "pictures must be recorded");
-        assert_eq!(receipt.basic.upscale, UpscalePlan::Bicubic);
-
-        // The Studio mode composited the same pictures.
-        assert!(receipt.studio.frames_out > 0, "pictures must be composited");
-
-        // Both files are written and pass the playback-only rule.
-        for name in ["basic.mp4", "studio.mp4"] {
-            let path = out.join(name);
-            assert!(path.exists(), "{name} must be written");
-            let bytes = std::fs::read(&path).expect("read");
-            metadata::verify_clean_metadata(&bytes).expect("clean metadata");
-        }
-        assert!(
-            receipt.passed(),
-            "every check must hold: {:?}",
-            receipt.failures()
-        );
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn the_receipt_names_what_both_modes_did() {
-        let dir = scratch_dir("receipt");
-        let source = dir.join("source.mp4");
-        write_source(&source, 20, 64, 48);
-        let out = dir.join("out");
-        let options = ProofOptions {
-            max_frames: 20,
-            upscale_target: Some(240),
-            silent_seconds: 1,
-        };
-        let receipt = run_proof(&source, &out, &options).expect("proof");
-        let json = receipt.to_json();
-        assert_eq!(json["result"], "pass");
-        assert_eq!(json["source"]["kind"], "mp4");
-        assert_eq!(json["source"]["width"], 64);
-        assert_eq!(json["source"]["height"], 48);
-        assert!(json["basic"]["auto_start"].is_number());
-        assert!(json["studio"]["output"]["metadata_clean"].as_bool() == Some(true));
-        // Both modes keep the recent window of what they recorded, and the
-        // receipt names the clip each one saved.
-        assert!(json["basic"]["clip"]["frames"].as_u64().unwrap_or(0) > 0);
-        assert!(json["studio"]["clip"]["frames"].as_u64().unwrap_or(0) > 0);
-        assert!(json["checks"].as_array().map(|c| c.len()) == Some(12));
-        let text = receipt.to_text();
-        assert!(text.contains("\"result\""), "the receipt must be printed as text");
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn the_proof_runs_over_an_mpeg2_file() {
-        let dir = scratch_dir("mpeg2");
-        let source = dir.join("source.mpg");
-        let clip = Mpeg2ClipSpec {
-            width: 160,
-            height: 120,
-            aspect: VideoAspect::Ratio4x3,
-            frame_count: 60,
-            telecined: false,
-            letterboxed: false,
-            luma_level: 120,
-        };
-        std::fs::write(&source, moving_mpeg2_stream(&clip)).expect("write");
-        let out = dir.join("out");
-        let options = ProofOptions {
-            max_frames: 60,
-            upscale_target: Some(240),
-            silent_seconds: 1,
-        };
-        let receipt = run_proof(&source, &out, &options).expect("proof");
-
-        // The MPEG-2 stream was read to its end, not only its first group.
-        assert_eq!(receipt.source_kind, "mpeg-2 stream");
-        assert!(
-            receipt.basic.source_frames >= 3,
-            "every intra picture must be read: {}",
-            receipt.basic.source_frames
-        );
-        assert!(
-            receipt.basic.auto_start.is_some(),
-            "the hands-free start must fire: {:?}",
-            receipt.basic.events
-        );
-        assert!(
-            receipt.passed(),
-            "every check must hold: {:?}",
-            receipt.failures()
-        );
-        for name in ["basic.mp4", "studio.mp4"] {
-            let path = out.join(name);
-            assert!(path.exists(), "{name} must be written");
-            let bytes = std::fs::read(&path).expect("read");
-            metadata::verify_clean_metadata(&bytes).expect("clean metadata");
-        }
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn a_source_that_is_not_a_video_is_refused() {
-        let dir = scratch_dir("refused");
-        let source = dir.join("notes.txt");
-        std::fs::write(&source, b"these are not pictures").expect("write");
-        let out = dir.join("out");
-        let problem = run_proof(&source, &out, &ProofOptions::default())
-            .expect_err("a text file is not a video");
-        assert!(
-            problem.contains("Unsupported source format"),
-            "the refusal must name the format: {problem}"
-        );
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn a_missing_source_is_refused() {
-        let dir = scratch_dir("missing");
-        let out = dir.join("out");
-        let problem = run_proof(&dir.join("gone.mp4"), &out, &ProofOptions::default())
-            .expect_err("the source does not exist");
-        assert!(problem.contains("does not exist"), "{problem}");
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn the_upscale_target_has_no_ceiling_and_odd_is_refused() {
-        let problem = plan_target(Some(241), 480).expect_err("241 is not even");
-        assert!(problem.contains("even number"), "{problem}");
-        assert!(plan_target(Some(241), 480).is_err());
-        assert!(plan_target(Some(5_001), 480).is_err());
-        // There is no floor and no ceiling: any positive even target works.
-        assert_eq!(plan_target(Some(4_000), 480).expect("4000 is fine"), Some(4_000));
-        assert_eq!(plan_target(Some(8_640), 480).expect("8640 is fine"), Some(8_640));
-        assert_eq!(plan_target(Some(720), 480).expect("720 is fine"), Some(720));
-    }
-
-    #[test]
-    fn the_default_target_is_larger_than_the_source() {
-        assert_eq!(plan_target(None, 480).expect("480"), Some(720));
-        assert_eq!(plan_target(None, 1_080).expect("1080"), None);
-        assert_eq!(plan_target(None, 0).expect("unknown"), None);
-    }
-
-    #[test]
-    fn the_picture_of_the_source_is_read_back() {
-        let dir = scratch_dir("decode");
-        let source = dir.join("source.mp4");
-        write_source(&source, 5, 64, 48);
-        let mut decoder = Decoder::open(&source, &SourceFileKind::Mp4).expect("open");
-        assert_eq!(decoder.fps(), 25);
-        let first = decoder.next_picture().expect("read").expect("a picture");
-        assert_eq!((first.width, first.height), (64, 48));
-        // The planes are a full picture, so the capture pipeline can take it.
-        let frame = first.to_frame(0).expect("frame");
-        assert_eq!((frame.width, frame.height), (64, 48));
-        assert_eq!(frame.bgra.len(), 64 * 48 * 4);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }

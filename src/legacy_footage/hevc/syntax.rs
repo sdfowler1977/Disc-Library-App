@@ -1,5 +1,7 @@
 //! ITU-T H.265 parameter set, short-term RPS, scaling list, and slice header parsing.
 
+#![allow(dead_code)]
+
 use super::tables::{
     DEFAULT_SCALING_LIST_INTER, DEFAULT_SCALING_LIST_INTRA, DIAG_SCAN_4X4_X, DIAG_SCAN_4X4_Y,
     DIAG_SCAN_8X8_X, DIAG_SCAN_8X8_Y,
@@ -8,9 +10,9 @@ use super::tables::{
 pub(super) type R<T> = Result<T, String>;
 
 /// Slice type constants matching ITU-T H.265 Table 7-7.
-pub(super) const SLICE_B: u8 = 0;
-pub(super) const SLICE_P: u8 = 1;
-pub(super) const SLICE_I: u8 = 2;
+pub(crate) const SLICE_B: u8 = 0;
+pub(crate) const SLICE_P: u8 = 1;
+pub(crate) const SLICE_I: u8 = 2;
 
 /// Bit-level reader over emulation-prevention-removed RBSP bytes.
 pub(super) struct RbspReader<'a> {
@@ -96,11 +98,11 @@ impl<'a> RbspReader<'a> {
 }
 
 #[derive(Clone)]
-pub(super) struct ScalingListData {
+pub(crate) struct ScalingListData {
     /// `[size_id 0..4][matrix_id 0..6]`: 16 entries for 4x4, 64 entries for 8x8/16x16/32x32 (raster).
-    pub(super) sl: [[[u8; 64]; 6]; 4],
+    pub(crate) sl: [[[u8; 64]; 6]; 4],
     /// DC coefficients for 16x16 (`[0]`) and 32x32 (`[1]`).
-    pub(super) sl_dc: [[u8; 6]; 2],
+    pub(crate) sl_dc: [[u8; 6]; 2],
 }
 
 impl ScalingListData {
@@ -111,7 +113,7 @@ impl ScalingListData {
         }
     }
 
-    pub(super) fn default_lists() -> Self {
+    pub(crate) fn default_lists() -> Self {
         let mut s = Self::flat_16();
         for size_id in 1..4 {
             for m in 0..3 {
@@ -156,9 +158,15 @@ impl ScalingListData {
                         let delta = r.se()?;
                         next_coef = (next_coef + delta).rem_euclid(256);
                         let (x, y) = if size_id == 0 {
-                            (usize::from(DIAG_SCAN_4X4_X[i]), usize::from(DIAG_SCAN_4X4_Y[i]))
+                            (
+                                usize::from(DIAG_SCAN_4X4_X[i]),
+                                usize::from(DIAG_SCAN_4X4_Y[i]),
+                            )
                         } else {
-                            (usize::from(DIAG_SCAN_8X8_X[i]), usize::from(DIAG_SCAN_8X8_Y[i]))
+                            (
+                                usize::from(DIAG_SCAN_8X8_X[i]),
+                                usize::from(DIAG_SCAN_8X8_Y[i]),
+                            )
                         };
                         let stride = if size_id == 0 { 4 } else { 8 };
                         s.sl[size_id][matrix_id][y * stride + x] = next_coef as u8;
@@ -172,11 +180,14 @@ impl ScalingListData {
 }
 
 #[derive(Clone, Default)]
-pub(super) struct ShortTermRps {
-    pub(super) delta_poc_s0: Vec<i32>,
-    pub(super) used_s0: Vec<bool>,
-    pub(super) delta_poc_s1: Vec<i32>,
-    pub(super) used_s1: Vec<bool>,
+pub(crate) struct ShortTermRps {
+    pub(crate) delta_poc_s0: Vec<i32>,
+    pub(crate) used_s0: Vec<bool>,
+    pub(crate) delta_poc_s1: Vec<i32>,
+    pub(crate) used_s1: Vec<bool>,
+    /// Number of delta POCs in the referenced SPS RPS entry when inter-RPS
+    /// prediction was used (`ucNumDeltaPocsOfRefRpsIdx` in DXVA HEVC).
+    pub(crate) ref_rps_num_delta_pocs: u8,
 }
 
 impl ShortTermRps {
@@ -271,6 +282,7 @@ impl ShortTermRps {
                 used_s0: s0_u,
                 delta_poc_s1: s1_dp,
                 used_s1: s1_u,
+                ref_rps_num_delta_pocs: ref_total.min(255) as u8,
             })
         } else {
             let num_neg = r.ue()? as usize;
@@ -301,99 +313,109 @@ impl ShortTermRps {
                 used_s0: s0_u,
                 delta_poc_s1: s1_dp,
                 used_s1: s1_u,
+                ref_rps_num_delta_pocs: 0,
             })
         }
     }
 }
 
 #[derive(Clone)]
-pub(super) struct HevcSps {
-    pub(super) sps_id: u32,
-    pub(super) width: usize,
-    pub(super) height: usize,
-    pub(super) crop_left: usize,
-    pub(super) crop_right: usize,
-    pub(super) crop_top: usize,
-    pub(super) crop_bottom: usize,
-    pub(super) log2_max_poc_lsb: u8,
-    pub(super) max_num_reorder_pics: usize,
-    pub(super) log2_min_cb_size: u8,
-    pub(super) log2_ctb_size: u8,
-    pub(super) log2_min_tb_size: u8,
-    pub(super) log2_max_tb_size: u8,
-    pub(super) max_tb_depth_inter: u8,
-    pub(super) max_tb_depth_intra: u8,
-    pub(super) scaling_list_enabled: bool,
-    pub(super) scaling_list: ScalingListData,
-    pub(super) amp_enabled: bool,
-    pub(super) sao_enabled: bool,
-    pub(super) pcm_enabled: bool,
-    pub(super) pcm_bit_depth_luma: u8,
-    pub(super) pcm_bit_depth_chroma: u8,
-    pub(super) log2_min_pcm_cb_size: u8,
-    pub(super) log2_max_pcm_cb_size: u8,
-    pub(super) pcm_loop_filter_disabled: bool,
-    pub(super) st_rps: Vec<ShortTermRps>,
-    pub(super) lt_ref_pics_present: bool,
-    pub(super) lt_ref_pic_poc_lsb_sps: Vec<u32>,
-    pub(super) used_by_curr_pic_lt_sps: Vec<bool>,
-    pub(super) temporal_mvp_enabled: bool,
-    pub(super) strong_intra_smoothing_enabled: bool,
-    pub(super) frame_rate: Option<(u32, u32)>,
-    pub(super) ctb_width: usize,
-    pub(super) ctb_height: usize,
-    pub(super) min_cb_width: usize,
-    pub(super) min_cb_height: usize,
+pub(crate) struct HevcSps {
+    pub(crate) sps_id: u32,
+    pub(crate) chroma_format_idc: u8,
+    pub(crate) bit_depth_luma_minus8: u8,
+    pub(crate) bit_depth_chroma_minus8: u8,
+    pub(crate) sps_max_dec_pic_buffering_minus1: u8,
+    pub(crate) width: usize,
+    pub(crate) height: usize,
+    pub(crate) bit_depth: u8,
+    pub(crate) color: (Option<u16>, Option<u16>, Option<u16>, Option<bool>),
+    pub(crate) crop_left: usize,
+    pub(crate) crop_right: usize,
+    pub(crate) crop_top: usize,
+    pub(crate) crop_bottom: usize,
+    pub(crate) log2_max_poc_lsb: u8,
+    pub(crate) max_num_reorder_pics: usize,
+    pub(crate) log2_min_cb_size: u8,
+    pub(crate) log2_ctb_size: u8,
+    pub(crate) log2_min_tb_size: u8,
+    pub(crate) log2_max_tb_size: u8,
+    pub(crate) max_tb_depth_inter: u8,
+    pub(crate) max_tb_depth_intra: u8,
+    pub(crate) scaling_list_enabled: bool,
+    pub(crate) scaling_list: ScalingListData,
+    pub(crate) amp_enabled: bool,
+    pub(crate) sao_enabled: bool,
+    pub(crate) pcm_enabled: bool,
+    pub(crate) pcm_bit_depth_luma: u8,
+    pub(crate) pcm_bit_depth_chroma: u8,
+    pub(crate) log2_min_pcm_cb_size: u8,
+    pub(crate) log2_max_pcm_cb_size: u8,
+    pub(crate) pcm_loop_filter_disabled: bool,
+    pub(crate) st_rps: Vec<ShortTermRps>,
+    pub(crate) lt_ref_pics_present: bool,
+    pub(crate) lt_ref_pic_poc_lsb_sps: Vec<u32>,
+    pub(crate) used_by_curr_pic_lt_sps: Vec<bool>,
+    pub(crate) temporal_mvp_enabled: bool,
+    pub(crate) strong_intra_smoothing_enabled: bool,
+    pub(crate) frame_rate: Option<(u32, u32)>,
+    pub(crate) ctb_width: usize,
+    pub(crate) ctb_height: usize,
+    pub(crate) min_cb_width: usize,
+    pub(crate) min_cb_height: usize,
 }
 
 #[derive(Clone)]
-pub(super) struct HevcPps {
-    pub(super) pps_id: u32,
-    pub(super) sps_id: u32,
-    pub(super) dependent_slices_enabled: bool,
-    pub(super) output_flag_present: bool,
-    pub(super) num_extra_slice_header_bits: u8,
-    pub(super) sign_data_hiding_enabled: bool,
-    pub(super) cabac_init_present: bool,
-    pub(super) num_ref_idx_l0_default_active: usize,
-    pub(super) num_ref_idx_l1_default_active: usize,
-    pub(super) init_qp_minus26: i32,
-    pub(super) constrained_intra_pred: bool,
-    pub(super) transform_skip_enabled: bool,
-    pub(super) cu_qp_delta_enabled: bool,
-    pub(super) diff_cu_qp_delta_depth: u8,
-    pub(super) cb_qp_offset: i32,
-    pub(super) cr_qp_offset: i32,
-    pub(super) slice_chroma_qp_offsets_present: bool,
-    pub(super) weighted_pred: bool,
-    pub(super) weighted_bipred: bool,
-    pub(super) transquant_bypass_enabled: bool,
-    pub(super) tiles_enabled: bool,
-    pub(super) entropy_coding_sync_enabled: bool,
-    pub(super) tile_col_bd: Vec<usize>,
-    pub(super) tile_row_bd: Vec<usize>,
-    pub(super) loop_filter_across_tiles_enabled: bool,
-    pub(super) loop_filter_across_slices_enabled: bool,
-    pub(super) deblocking_override_enabled: bool,
-    pub(super) deblocking_disabled: bool,
-    pub(super) beta_offset_div2: i32,
-    pub(super) tc_offset_div2: i32,
-    pub(super) scaling_list_present: bool,
-    pub(super) scaling_list: ScalingListData,
-    pub(super) lists_modification_present: bool,
-    pub(super) log2_parallel_merge_level: u8,
-    pub(super) slice_header_extension_present: bool,
+pub(crate) struct HevcPps {
+    pub(crate) pps_id: u32,
+    pub(crate) sps_id: u32,
+    pub(crate) dependent_slices_enabled: bool,
+    pub(crate) output_flag_present: bool,
+    pub(crate) num_extra_slice_header_bits: u8,
+    pub(crate) sign_data_hiding_enabled: bool,
+    pub(crate) cabac_init_present: bool,
+    pub(crate) num_ref_idx_l0_default_active: usize,
+    pub(crate) num_ref_idx_l1_default_active: usize,
+    pub(crate) init_qp_minus26: i32,
+    pub(crate) constrained_intra_pred: bool,
+    pub(crate) transform_skip_enabled: bool,
+    pub(crate) cu_qp_delta_enabled: bool,
+    pub(crate) diff_cu_qp_delta_depth: u8,
+    pub(crate) cb_qp_offset: i32,
+    pub(crate) cr_qp_offset: i32,
+    pub(crate) slice_chroma_qp_offsets_present: bool,
+    pub(crate) weighted_pred: bool,
+    pub(crate) weighted_bipred: bool,
+    pub(crate) transquant_bypass_enabled: bool,
+    pub(crate) tiles_enabled: bool,
+    pub(crate) entropy_coding_sync_enabled: bool,
+    pub(crate) uniform_spacing_flag: bool,
+    pub(crate) tile_col_widths: Vec<u16>,
+    pub(crate) tile_row_heights: Vec<u16>,
+    pub(crate) tile_col_bd: Vec<usize>,
+    pub(crate) tile_row_bd: Vec<usize>,
+    pub(crate) loop_filter_across_tiles_enabled: bool,
+    pub(crate) loop_filter_across_slices_enabled: bool,
+    pub(crate) deblocking_override_enabled: bool,
+    pub(crate) deblocking_disabled: bool,
+    pub(crate) beta_offset_div2: i32,
+    pub(crate) tc_offset_div2: i32,
+    pub(crate) scaling_list_present: bool,
+    pub(crate) scaling_list: ScalingListData,
+    pub(crate) lists_modification_present: bool,
+    pub(crate) log2_parallel_merge_level: u8,
+    pub(crate) slice_header_extension_present: bool,
 }
 
 #[derive(Clone, Copy, Default)]
-pub(super) struct WeightParam {
+pub(crate) struct WeightParam {
     pub(super) weighted: bool,
     pub(super) weight: i32,
     pub(super) offset: i32,
 }
 
 #[derive(Clone, Default)]
-pub(super) struct PredWeightTable {
+pub(crate) struct PredWeightTable {
     pub(super) luma_log2_denom: u8,
     pub(super) chroma_log2_denom: u8,
     pub(super) luma: [[WeightParam; 16]; 2],
@@ -401,41 +423,42 @@ pub(super) struct PredWeightTable {
 }
 
 #[derive(Clone)]
-pub(super) struct SliceHeader {
-    pub(super) nal_unit_type: u8,
-    pub(super) temporal_id: u8,
-    pub(super) first_slice_in_pic: bool,
-    pub(super) dependent_slice: bool,
-    pub(super) pps_id: u32,
-    pub(super) slice_segment_addr: usize,
-    pub(super) slice_addr: usize,
-    pub(super) slice_type: u8,
-    pub(super) pic_output_flag: bool,
-    pub(super) poc_lsb: u32,
-    pub(super) st_rps: ShortTermRps,
-    pub(super) lt_pocs: Vec<(u32, bool, Option<u32>)>, // (lsb, used_by_curr, delta_msb_cycle)
-    pub(super) temporal_mvp_enabled: bool,
-    pub(super) sao_luma_flag: bool,
-    pub(super) sao_chroma_flag: bool,
-    pub(super) num_ref_idx_l0_active: usize,
-    pub(super) num_ref_idx_l1_active: usize,
-    pub(super) list_mod_l0: Option<Vec<usize>>,
-    pub(super) list_mod_l1: Option<Vec<usize>>,
-    pub(super) mvd_l1_zero_flag: bool,
-    pub(super) cabac_init_flag: bool,
-    pub(super) collocated_from_l0: bool,
-    pub(super) collocated_ref_idx: usize,
-    pub(super) pred_weight: PredWeightTable,
-    pub(super) max_num_merge_cand: usize,
-    pub(super) slice_qp_y: i32,
-    pub(super) slice_cb_qp_offset: i32,
-    pub(super) slice_cr_qp_offset: i32,
-    pub(super) deblocking_disabled: bool,
-    pub(super) beta_offset_div2: i32,
-    pub(super) tc_offset_div2: i32,
-    pub(super) loop_filter_across_slices: bool,
-    pub(super) entry_point_offsets: Vec<usize>,
-    pub(super) payload_byte_offset: usize,
+pub(crate) struct SliceHeader {
+    pub(crate) nal_unit_type: u8,
+    pub(crate) temporal_id: u8,
+    pub(crate) first_slice_in_pic: bool,
+    pub(crate) dependent_slice: bool,
+    pub(crate) pps_id: u32,
+    pub(crate) slice_segment_addr: usize,
+    pub(crate) slice_addr: usize,
+    pub(crate) slice_type: u8,
+    pub(crate) pic_output_flag: bool,
+    pub(crate) poc_lsb: u32,
+    pub(crate) st_rps: ShortTermRps,
+    pub(crate) st_rps_bits_in_slice: u16,
+    pub(crate) lt_pocs: Vec<(u32, bool, Option<u32>)>, // (lsb, used_by_curr, delta_msb_cycle)
+    pub(crate) temporal_mvp_enabled: bool,
+    pub(crate) sao_luma_flag: bool,
+    pub(crate) sao_chroma_flag: bool,
+    pub(crate) num_ref_idx_l0_active: usize,
+    pub(crate) num_ref_idx_l1_active: usize,
+    pub(crate) list_mod_l0: Option<Vec<usize>>,
+    pub(crate) list_mod_l1: Option<Vec<usize>>,
+    pub(crate) mvd_l1_zero_flag: bool,
+    pub(crate) cabac_init_flag: bool,
+    pub(crate) collocated_from_l0: bool,
+    pub(crate) collocated_ref_idx: usize,
+    pub(crate) pred_weight: PredWeightTable,
+    pub(crate) max_num_merge_cand: usize,
+    pub(crate) slice_qp_y: i32,
+    pub(crate) slice_cb_qp_offset: i32,
+    pub(crate) slice_cr_qp_offset: i32,
+    pub(crate) deblocking_disabled: bool,
+    pub(crate) beta_offset_div2: i32,
+    pub(crate) tc_offset_div2: i32,
+    pub(crate) loop_filter_across_slices: bool,
+    pub(crate) entry_point_offsets: Vec<usize>,
+    pub(crate) payload_byte_offset: usize,
 }
 
 fn skip_ptl(r: &mut RbspReader<'_>, max_sub_layers_minus1: u8) -> R<u8> {
@@ -477,13 +500,15 @@ fn reduce_ratio(num: u64, den: u64) -> Option<(u32, u32)> {
         a = b;
         b = t;
     }
-    Some((
-        u32::try_from(num / a).ok()?,
-        u32::try_from(den / a).ok()?,
-    ))
+    Some((u32::try_from(num / a).ok()?, u32::try_from(den / a).ok()?))
 }
 
-fn parse_vui_frame_rate(r: &mut RbspReader<'_>) -> R<Option<(u32, u32)>> {
+fn parse_vui_frame_rate(
+    r: &mut RbspReader<'_>,
+) -> R<(
+    Option<(u32, u32)>,
+    (Option<u16>, Option<u16>, Option<u16>, Option<bool>),
+)> {
     if r.bit()? {
         let aspect_idc = r.bits(8)?;
         if aspect_idc == 255 {
@@ -493,10 +518,14 @@ fn parse_vui_frame_rate(r: &mut RbspReader<'_>) -> R<Option<(u32, u32)>> {
     if r.bit()? {
         r.skip(1)?;
     }
+    let mut color = (None, None, None, None);
     if r.bit()? {
-        r.skip(4)?;
+        r.skip(3)?;
+        color.3 = Some(r.bit()?);
         if r.bit()? {
-            r.skip(24)?;
+            color.0 = Some(r.bits(8)? as u16);
+            color.1 = Some(r.bits(8)? as u16);
+            color.2 = Some(r.bits(8)? as u16);
         }
     }
     if r.bit()? {
@@ -516,12 +545,21 @@ fn parse_vui_frame_rate(r: &mut RbspReader<'_>) -> R<Option<(u32, u32)>> {
         let poc_prop = r.bit()?;
         let ticks_per_pic = if poc_prop { u64::from(r.ue()?) + 1 } else { 1 };
         let units = num_units.saturating_mul(ticks_per_pic);
-        return Ok(reduce_ratio(time_scale, units));
+        return Ok((reduce_ratio(time_scale, units), color));
     }
-    Ok(None)
+    Ok((None, color))
 }
 
 pub(super) fn parse_sps(rbsp: &[u8]) -> R<HevcSps> {
+    parse_sps_with_max_depth(rbsp, 12)
+}
+
+/// Parse an HEVC SPS supporting 8-bit Main, 10-bit Main 10, and 12-bit 4:2:0 profiles.
+pub(crate) fn parse_sps_any_depth(rbsp: &[u8]) -> R<HevcSps> {
+    parse_sps_with_max_depth(rbsp, 12)
+}
+
+fn parse_sps_with_max_depth(rbsp: &[u8], max_bit_depth: u8) -> R<HevcSps> {
     let mut r = RbspReader::new(rbsp);
     let _vps_id = r.bits(4)?;
     let max_sub_layers_minus1 = r.bits(3)? as u8;
@@ -539,8 +577,10 @@ pub(super) fn parse_sps(rbsp: &[u8]) -> R<HevcSps> {
     }
     let width = r.ue()? as usize;
     let height = r.ue()? as usize;
-    if width == 0 || height == 0 || width > 8192 || height > 4320 {
-        return Err(format!("HEVC SPS dimensions {width}x{height} out of bounds"));
+    if width == 0 || height == 0 || width.checked_mul(height).is_none() {
+        return Err(format!(
+            "HEVC SPS dimensions {width}x{height} out of bounds"
+        ));
     }
     let (crop_left, crop_right, crop_top, crop_bottom) = if r.bit()? {
         let l = (r.ue()? as usize) * 2;
@@ -556,11 +596,14 @@ pub(super) fn parse_sps(rbsp: &[u8]) -> R<HevcSps> {
     };
     let bit_depth_luma_minus8 = r.ue()?;
     let bit_depth_chroma_minus8 = r.ue()?;
-    if bit_depth_luma_minus8 != 0 || bit_depth_chroma_minus8 != 0 {
+    let luma_bits = bit_depth_luma_minus8 + 8;
+    let chroma_bits = bit_depth_chroma_minus8 + 8;
+    if bit_depth_luma_minus8 > 4
+        || bit_depth_chroma_minus8 != bit_depth_luma_minus8
+        || luma_bits > u32::from(max_bit_depth)
+    {
         return Err(format!(
-            "HEVC Main 8-bit decoder does not support bit depth {}/{}",
-            bit_depth_luma_minus8 + 8,
-            bit_depth_chroma_minus8 + 8
+            "HEVC decoder (max {max_bit_depth}-bit) does not support bit depth {luma_bits}/{chroma_bits}"
         ));
     }
     let log2_max_poc_lsb = (r.ue()? + 4) as u8;
@@ -573,9 +616,10 @@ pub(super) fn parse_sps(rbsp: &[u8]) -> R<HevcSps> {
     } else {
         usize::from(max_sub_layers_minus1)
     };
+    let mut sps_max_dec_pic_buffering_minus1 = 0u8;
     let mut max_num_reorder_pics = 0usize;
     for _ in start_layer..=usize::from(max_sub_layers_minus1) {
-        let _max_dpb = r.ue()?;
+        sps_max_dec_pic_buffering_minus1 = r.ue()?.min(15) as u8;
         max_num_reorder_pics = r.ue()? as usize;
         let _max_latency = r.ue()?;
     }
@@ -606,17 +650,25 @@ pub(super) fn parse_sps(rbsp: &[u8]) -> R<HevcSps> {
     let amp_enabled = r.bit()?;
     let sao_enabled = r.bit()?;
     let pcm_enabled = r.bit()?;
-    let (pcm_bit_depth_luma, pcm_bit_depth_chroma, log2_min_pcm_cb_size, log2_max_pcm_cb_size, pcm_loop_filter_disabled) =
-        if pcm_enabled {
-            let bd_y = r.bits(4)? as u8 + 1;
-            let bd_c = r.bits(4)? as u8 + 1;
-            let min_p = r.ue()? as u8 + 3;
-            let diff_p = r.ue()? as u8;
-            let lf_dis = r.bit()?;
-            (bd_y, bd_c, min_p, min_p + diff_p, lf_dis)
-        } else {
-            (8, 8, 3, 3, false)
-        };
+    let (
+        pcm_bit_depth_luma,
+        pcm_bit_depth_chroma,
+        log2_min_pcm_cb_size,
+        log2_max_pcm_cb_size,
+        pcm_loop_filter_disabled,
+    ) = if pcm_enabled {
+        let bd_y = r.bits(4)? as u8 + 1;
+        let bd_c = r.bits(4)? as u8 + 1;
+        if bd_y > (8 + bit_depth_luma_minus8) as u8 || bd_c > (8 + bit_depth_chroma_minus8) as u8 {
+            return Err("HEVC PCM bit depth exceeds sequence bit depth".into());
+        }
+        let min_p = r.ue()? as u8 + 3;
+        let diff_p = r.ue()? as u8;
+        let lf_dis = r.bit()?;
+        (bd_y, bd_c, min_p, min_p + diff_p, lf_dis)
+    } else {
+        (8, 8, 3, 3, false)
+    };
     let num_st_rps = r.ue()? as usize;
     if num_st_rps > 64 {
         return Err("HEVC num_short_term_ref_pic_sets exceeds 64".to_owned());
@@ -638,10 +690,10 @@ pub(super) fn parse_sps(rbsp: &[u8]) -> R<HevcSps> {
     }
     let temporal_mvp_enabled = r.bit()?;
     let strong_intra_smoothing_enabled = r.bit()?;
-    let frame_rate = if r.bit()? {
+    let (frame_rate, color) = if r.bit()? {
         parse_vui_frame_rate(&mut r)?
     } else {
-        None
+        (None, (None, None, None, None))
     };
 
     let ctb_size = 1usize << log2_ctb_size;
@@ -652,8 +704,14 @@ pub(super) fn parse_sps(rbsp: &[u8]) -> R<HevcSps> {
 
     Ok(HevcSps {
         sps_id,
+        chroma_format_idc: chroma_format_idc as u8,
+        bit_depth_luma_minus8: bit_depth_luma_minus8 as u8,
+        bit_depth_chroma_minus8: bit_depth_chroma_minus8 as u8,
+        sps_max_dec_pic_buffering_minus1,
         width,
         height,
+        bit_depth: (8 + bit_depth_luma_minus8) as u8,
+        color,
         crop_left,
         crop_right,
         crop_top,
@@ -690,7 +748,7 @@ pub(super) fn parse_sps(rbsp: &[u8]) -> R<HevcSps> {
     })
 }
 
-pub(super) fn parse_pps(rbsp: &[u8], sps_map: &[Option<HevcSps>]) -> R<HevcPps> {
+pub(crate) fn parse_pps(rbsp: &[u8], sps_map: &[Option<HevcSps>]) -> R<HevcPps> {
     let mut r = RbspReader::new(rbsp);
     let pps_id = r.ue()?;
     let sps_id = r.ue()?;
@@ -712,7 +770,11 @@ pub(super) fn parse_pps(rbsp: &[u8], sps_map: &[Option<HevcSps>]) -> R<HevcPps> 
     let constrained_intra_pred = r.bit()?;
     let transform_skip_enabled = r.bit()?;
     let cu_qp_delta_enabled = r.bit()?;
-    let diff_cu_qp_delta_depth = if cu_qp_delta_enabled { r.ue()? as u8 } else { 0 };
+    let diff_cu_qp_delta_depth = if cu_qp_delta_enabled {
+        r.ue()? as u8
+    } else {
+        0
+    };
     let cb_qp_offset = r.se()?;
     let cr_qp_offset = r.se()?;
     let slice_chroma_qp_offsets_present = r.bit()?;
@@ -722,7 +784,7 @@ pub(super) fn parse_pps(rbsp: &[u8], sps_map: &[Option<HevcSps>]) -> R<HevcPps> 
     let tiles_enabled = r.bit()?;
     let entropy_coding_sync_enabled = r.bit()?;
 
-    let (tile_col_bd, tile_row_bd, loop_filter_across_tiles_enabled) = if tiles_enabled {
+    let (uniform_spacing_flag, tile_col_widths, tile_row_heights, tile_col_bd, tile_row_bd, loop_filter_across_tiles_enabled) = if tiles_enabled {
         let num_cols = r.ue()? as usize + 1;
         let num_rows = r.ue()? as usize + 1;
         let uniform = r.bit()?;
@@ -751,6 +813,8 @@ pub(super) fn parse_pps(rbsp: &[u8], sps_map: &[Option<HevcSps>]) -> R<HevcPps> 
             }
             row_h[num_rows - 1] = sps.ctb_height.saturating_sub(sum_r);
         }
+        let col_w_u16: Vec<u16> = col_w.iter().map(|&w| w.min(u16::MAX as usize) as u16).collect();
+        let row_h_u16: Vec<u16> = row_h.iter().map(|&h| h.min(u16::MAX as usize) as u16).collect();
         let mut cbd = Vec::with_capacity(num_cols + 1);
         cbd.push(0);
         for w in col_w {
@@ -762,9 +826,16 @@ pub(super) fn parse_pps(rbsp: &[u8], sps_map: &[Option<HevcSps>]) -> R<HevcPps> 
             rbd.push(rbd.last().copied().unwrap_or(0) + h);
         }
         let lf_tiles = r.bit()?;
-        (cbd, rbd, lf_tiles)
+        (uniform, col_w_u16, row_h_u16, cbd, rbd, lf_tiles)
     } else {
-        (vec![0, sps.ctb_width], vec![0, sps.ctb_height], true)
+        (
+            true,
+            vec![sps.ctb_width.min(u16::MAX as usize) as u16],
+            vec![sps.ctb_height.min(u16::MAX as usize) as u16],
+            vec![0, sps.ctb_width],
+            vec![0, sps.ctb_height],
+            true,
+        )
     };
 
     let loop_filter_across_slices_enabled = r.bit()?;
@@ -813,6 +884,9 @@ pub(super) fn parse_pps(rbsp: &[u8], sps_map: &[Option<HevcSps>]) -> R<HevcPps> 
         transquant_bypass_enabled,
         tiles_enabled,
         entropy_coding_sync_enabled,
+        uniform_spacing_flag,
+        tile_col_widths,
+        tile_row_heights,
         tile_col_bd,
         tile_row_bd,
         loop_filter_across_tiles_enabled,
@@ -905,7 +979,7 @@ fn parse_pred_weight_table(
     Ok(t)
 }
 
-pub(super) fn parse_slice_header(
+pub(crate) fn parse_slice_header(
     rbsp: &[u8],
     nal_unit_type: u8,
     temporal_id: u8,
@@ -967,13 +1041,17 @@ pub(super) fn parse_slice_header(
         let is_idr = nal_unit_type == 19 || nal_unit_type == 20;
         let mut poc_lsb = 0u32;
         let mut st_rps = ShortTermRps::default();
+        let mut st_rps_bits_in_slice = 0u16;
         let mut lt_pocs = Vec::new();
         let mut temporal_mvp_enabled = false;
         if !is_idr {
             poc_lsb = r.bits(usize::from(sps.log2_max_poc_lsb))?;
             let st_rps_sps_flag = r.bit()?;
             st_rps = if !st_rps_sps_flag {
-                ShortTermRps::parse(&mut r, sps.st_rps.len(), sps.st_rps.len(), &sps.st_rps)?
+                let rps_start = r.bit_pos;
+                let parsed = ShortTermRps::parse(&mut r, sps.st_rps.len(), sps.st_rps.len(), &sps.st_rps)?;
+                st_rps_bits_in_slice = (r.bit_pos.saturating_sub(rps_start)).min(u16::MAX as usize) as u16;
+                parsed
             } else {
                 let idx = if sps.st_rps.len() > 1 {
                     r.bits(ceil_log2(sps.st_rps.len()))? as usize
@@ -1002,7 +1080,10 @@ pub(super) fn parse_slice_header(
                         };
                         (
                             sps.lt_ref_pic_poc_lsb_sps.get(idx).copied().unwrap_or(0),
-                            sps.used_by_curr_pic_lt_sps.get(idx).copied().unwrap_or(false),
+                            sps.used_by_curr_pic_lt_sps
+                                .get(idx)
+                                .copied()
+                                .unwrap_or(false),
                         )
                     } else {
                         let lsb = r.bits(usize::from(sps.log2_max_poc_lsb))?;
@@ -1127,6 +1208,7 @@ pub(super) fn parse_slice_header(
             pic_output_flag,
             poc_lsb,
             st_rps,
+            st_rps_bits_in_slice,
             lt_pocs,
             temporal_mvp_enabled,
             sao_luma_flag,
@@ -1162,7 +1244,8 @@ pub(super) fn parse_slice_header(
             }
             hdr.entry_point_offsets.reserve(num_ep);
             for _ in 0..num_ep {
-                hdr.entry_point_offsets.push(r.bits(offset_len)? as usize + 1);
+                hdr.entry_point_offsets
+                    .push(r.bits(offset_len)? as usize + 1);
             }
         }
     }

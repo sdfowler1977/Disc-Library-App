@@ -286,6 +286,8 @@ impl Job {
                         audio_out: None,
                         pad: None,
                         neural: None,
+                        reframe: None,
+                        picture_hook: None,
                         progress: &mut progress,
                     };
                     crate::media_pipeline::remux(&mut request).map_err(|e| {

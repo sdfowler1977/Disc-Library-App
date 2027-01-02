@@ -153,6 +153,9 @@ pub struct Metrics {
     pub chroma_misalignment_before: f64,
     /// The same after the pass.
     pub chroma_misalignment_after: f64,
+    /// Mean match confidence of the measurement that drove the correction,
+    /// from 0 to 1.
+    pub confidence: f64,
     /// Field strips the luma correction pass used.
     pub strips: usize,
 }
@@ -290,17 +293,33 @@ fn matched_step_core(
         }
         cost[index] = total as f64 / (to - from) as f64;
     }
-    let mut best = limit;
     let mut best_cost = f64::INFINITY;
     let mut mean_cost = 0f64;
-    for (index, &value) in cost.iter().enumerate() {
+    for &value in cost.iter() {
         mean_cost += value;
         if value < best_cost {
             best_cost = value;
-            best = index;
         }
     }
     mean_cost /= span as f64;
+    // A plateau of equal minima carries no evidence of a preferred shift. A
+    // featureless segment produces one, and an argmin that ran to the
+    // leftmost extreme would read a search-limit step out of a segment that
+    // carries no time-base error of its own, then integrate that noise down
+    // the picture into a bend the line does not have. Among the shifts tied
+    // at the lowest cost, prefer the one closest to zero.
+    let mut best = limit;
+    let mut best_dist = limit + 1;
+    for (index, &value) in cost.iter().enumerate() {
+        if value > best_cost + 1e-9 {
+            continue;
+        }
+        let dist = (index as i64 - limit as i64).unsigned_abs() as usize;
+        if dist < best_dist {
+            best = index;
+            best_dist = dist;
+        }
+    }
     let (left, middle, right) = (
         cost[best.saturating_sub(1)],
         cost[best],
@@ -893,6 +912,13 @@ pub fn refine(
     );
 
     let measurement = measure(luma, width, height, settings);
+    // The report carries how much the measurement that drove the correction
+    // was trusted: the mean match margin over every line.
+    let confidence = if measurement.confidence.is_empty() {
+        0.0
+    } else {
+        measurement.confidence.iter().sum::<f64>() / measurement.confidence.len() as f64
+    };
     let jitter_before = std_dev(&measurement.line_offsets);
     let peak_before = measurement
         .line_offsets
@@ -959,6 +985,7 @@ pub fn refine(
             jitter_peak_after: peak_after,
             chroma_misalignment_before: mis_before,
             chroma_misalignment_after: mis_after,
+            confidence,
             strips,
         },
     }

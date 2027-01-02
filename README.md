@@ -1,21 +1,243 @@
 # Disc Library
 
-Pure-Rust, zero-third-party-binary optical disc intake (DVD-Video & Blu-ray AACS/BD+), universal file & Hi-Res audio converter, unified multi-architecture AI video super-resolution (Hexagon NPU / DirectML / CUDA / CPU), and OBS/Audials-exceeding dual-mode live capture & broadcast studio engine for **Windows (ARM64 & x64)** and **Linux (x86_64 & ARM64)**.
+Self-contained Rust desktop and command-line application for optical disc archival, media conversion, video and tape restoration, internet radio and podcast recording, and live broadcast capture on Linux (`x86_64`, `aarch64`) and Windows (`x86_64`, `aarch64`).
 
-> **Master Architecture, Completed Progress & Agent Handoff:** See **[BUILD_PLAN.md](BUILD_PLAN.md)** before making architectural changes or starting new features.
+Disc Library ships as standalone binaries (`disc-library`, `disc-node`, and `disc-client`) with no external media toolchains or third-party runtime binaries required. Hardware accelerators and OS audio/video interfaces are discovered dynamically at runtime with multicore CPU fallback.
 
-## Highlights
+## Capabilities
 
-- **Optical Disc & Damaged-DVD Recovery**: Pure-Rust SCSI MMC 16× pipelined DVD extraction, Blu-ray AACS/BD+ decryption (`KEYDB.cfg` Manager UI + `--aacs-status`/`--aacs-import` + volume ID), lossless MKV/MP4 preservation with PGS & selectable DVD VobSub (`mp4s`) subtitles, multi-track preferred-language audio (never defaults to commentary), adaptive progressive-aware BWDIF + zero-drift mixed-cadence `120,000 Hz` NTSC timing, pure-Rust bidirectional optical-flow AI missing-frame gap repair, automatic clean-title delivery to the Movies library, and lossless in-place MP4 title editing (`--set-title`).
-- **Unified Multi-Architecture AI Super-Resolution (`--vsr-status`)**: One pure-Rust causal VSR runtime powering Disc, File Converter, Basic Capture, Pro Studio, and `disc-node` workers across `SRVGGNetCompact` (fused 34-layer FP16 QNN HTP / DirectML / CUDA PTX + Temporal Neural VSR @ ~49 fps on Snapdragon X Elite), `RecurrentMultiFrame` (`npu-sr` class), `DeformableMamba` (BasicVSR++/MambaVSR class), and `StreamingDiffusion` (FlashVSR/InfVSR/STAR 480p→4K class). Dynamic Windows ML QNN EP discovery picks up OS-installed `v73`/`v79`/`v81` runtimes automatically with zero bundled DLLs.
-- **Universal File & Hi-Res Audio Converter (`--convert`)**: Bidirectional `.mp4`/`.mkv`/`.mov`/`.m2ts`/`.ts` conversion & AI upscaling with chapter preservation, pure-Rust RFC 9639 compressed lossless FLAC (16/24-bit), Hi-Res WAV, AAC-LC `.m4a`, `.ac3`, `.srt` export, chapter-split albums, EBU R128 mastering, and 5-stage `RestorationRack` audio cleanup.
-- **Dual-Mode Live Capture, Direct Stream Ingest & Broadcast Studio**:
-  - **Capture & Virtual Camera**: Windows **Zero-Copy D3D11 WGC → `ID3D11VideoProcessor` → HW MFT/SinkWriter** (`151.1 fps @ 1080p` zero-copy GPU VRAM H.264 on Snapdragon X Elite) + **Windows Virtual Camera In-Process COM `IMFMediaSource` DLL (`disc_vcam_source.dll` + `--vcam-register`/`--vcam-status`)**; Linux native **Wayland PipeWire ScreenCast** (`xdg-desktop-portal` D-Bus + `libpipewire-0.3.so.0`) + X11 + `v4l2loopback` + HiDPI GTK3/Cairo GUI parity with cross-platform mouse-wheel scrolling.
-  - **Audio & Multi-Track Replay**: Windows WASAPI Desktop Loopback + Mic and Linux PipeWire/PulseAudio (`libpulse-simple.so.0`) + ALSA (`libasound.so.2`) live dual-track capture with streaming-safe 5-stage `RestorationRack`, ITU-R BS.1770-4 K-weighted LUFS metering, and **6-track Multi-Track Studio Replay Buffer** (`Program Mix`, `Microphone`, `VOD Clean`, `Desktop Audio` saved in one selectable ISO BMFF MP4).
-  - **Live Hardware Multi-Codec Encoding**: Windows Media Foundation Hardware **H.264 / HEVC (8&10-bit) / AV1** MFT (`145–226 fps` H.264, `101–154 fps` HW AV1 @ 1080p on Snapdragon X Elite), Linux dynamic NVIDIA **NVENC v12.0** (H.264/HEVC/AV1), **Linux Vulkan Video (`VK_KHR_video_encode_h264`/`h265`)**, and **Linux VA-API** (`libva.so.2`/`libva-drm.so.2` H.264/HEVC/AV1) with automatic zero-drop pure-Rust parallel CABAC fallback.
-  - **Broadcast Protocols & Direct Stream Ingest (`--stream-ingest` + Desktop GUI + Studio Network Source)**: OS-native TLS 1.2/1.3 (`TlsStream`), Adobe RTMP 1.0 / RTMPS / **Enhanced RTMP v2 (`hvc1` / `av01`)** + AAC-LC, SRT, pure-Rust **WHIP (RFC 9725)** WebRTC sub-second ingest with **H.264 / HEVC (RFC 7798) / AV1 OBU RTP**, full-band 48 kHz stereo **Opus (RFC 6716 CELT)** + PCMU fallback, **RFC 3711 SRTCP** + **RTCP NACK/PLI/FIR/REMB/TWCC** live congestion control, simultaneous multi-destination simulcast, and pure-Rust **Direct Stream Capture Engine** (**HLS** AES-128-CBC + discontinuity episode auto-split, **MPEG-DASH**, **RTSP/RTP**, **MPEG-TS** HTTP/UDP + DRM Black-Frame Guard + Movies/TV organizer) wired into the `[Stream URL]` GUI and Studio `SourceKind::NetworkStream`.
-  - **Hardware Verification & Packaging**: Built-in pure-Rust **`--hw-verify`** live hardware matrix & micro-benchmark harness, turnkey **QNAP QTS/QuTS hero QPKG** (`packaging/qnap/`), and modernized **Linux x86_64 & aarch64 (DGX Spark / dual-RTX)** systemd packaging (`packaging/linux/`, `Install Linux.sh`).
+- **Optical Disc Archival & Recovery**: Direct optical drive inspection and reading for DVD-Video and Blu-ray discs, key database management, lossless MP4/MKV preservation with selectable audio and subtitle tracks, adaptive deinterlacing, missing-frame gap repair, chapter extraction, and disc mastering.
+- **Media & Audio Conversion**: In-process conversion across MP4, M4V, MOV, MKV, M2TS, TS, MPG, VOB, AVI, WMV, FLAC, WAV, M4A, AC-3, MP3, Ogg, AIFF, Sun/NeXT AU (`.au`/`.snd`, including G.711 mu-law/A-law, linear PCM, IEEE float, and G.726/G.722 ADPCM), image sequences, and subtitle tracks. Includes delivery presets, anamorphic pixel aspect ratio preservation, CFR cadence enforcement, CBR, 1-pass/2-pass VBR, CRF, CQP, All-Intra mezzanine output, EBU R128 loudness mastering, lip-sync correction, silence splitting, commercial break analysis, and audio restoration.
+- **Video Enhancement & Analog Tape Restoration**: Multicore CPU and hardware-accelerated upscaling, interlaced field handling, chroma alignment, temporal denoising, faded color restoration, dropout and hum cleanup, and keyframe/generation-loss repair.
+- **Internet Radio & Podcast Recording**: Station directory and `.m3u`/`.m3u8`/`.pls` playlist import, live stream recording with metadata track splitting, wishlists, scheduled captures, and RSS/Atom podcast downloads.
+- **Live Capture & Broadcast Studio**: Standard and Professional studio modes with per-application and per-window audio routing, live LUFS loudness metering, multi-track mixing, scenes and transitions, video/audio filters, replay clip buffers, hotkeys, MIDI control, crash-safe hybrid MP4 recording, virtual camera output, and native RTMP/RTMPS, SRT, RIST, WHIP/WHEP, HLS, DASH, RTSP, and MPEG-TS streaming.
+- **Library Catalog & Credits Search**: Local library indexing with actor/director tag search and concurrent multi-source online metadata fetching.
+- **Native Desktop UI & Headless Automation**: Direct native GUI on Windows (Win32) and Linux (X11/Wayland) with full CLI parity and local JSON-RPC, MCP, ACP, and A2A automation interfaces.
 
-## Quick Build & Verification
+## Installation
 
-See **[Build.md](Build.md)** for full Windows ARM64/x64 and Linux x86_64/ARM64 build, cross-check, and test instructions.
+### Prerequisites
+
+- **Rust**: Stable Rust toolchain (2021 edition). Crate dependencies are bundled in `crates/sources/` and configured in `.cargo/config.toml` for offline, reproducible builds.
+- **Linux**: Standard C linker (`cc`) and standard desktop/media system libraries present on the target system.
+- **Windows**: MSVC build tools and Windows SDK.
+
+### Build from Source
+
+```sh
+# Build release binaries (disc-library, disc-node, disc-client)
+cargo build --release --bins
+```
+
+On Windows, to also build the optional virtual camera COM provider DLL:
+
+```powershell
+cargo build --release --manifest-path crates/disc-vcam-source/Cargo.toml
+```
+
+### Optional Hexagon V73 CDSP Signal Kernel
+
+`crates/disc-os-ffi/dsp/` contains the freestanding Rust Hexagon V73 arithmetic kernel (`src/lib.rs`), its minimal FastRPC and optional-queue C ABI shim (`signal.c`, `signal.h`), and the prebuilt `disc_signal.so` shared object (staged beside the Windows ARM64 executable by `src/build.rs` and loaded via `crates/disc-os-ffi/src/signal.rs` when present in the device CDSP search path). FastRPC methods 0/1 open and close the module; methods 2/3 run the 16-byte request contract on row-major FP16 buffers for separable scale-1 (`[1, 6, 1] / 8`) and scale-2 phase filtering (output clamped to `[0, 1]`); method 4 runs zero-padded FP32 3x3 cross-correlation convolution on CHW input, OIHW weights, and CHW output. To regenerate `disc_signal.so` offline, build `crates/disc-os-ffi/dsp/Cargo.toml` for `hexagon-unknown-none-elf` with `RUSTC_BOOTSTRAP=1 RUSTFLAGS='-C target-cpu=hexagonv73'` and `-Z build-std=core --release --offline`, compile `signal.c` with `clang --target=hexagon -mcpu=hexagonv73 -mhvx -mhvx-length=128b -O2 -ffreestanding -fPIC -ffunction-sections -fdata-sections -fvisibility=hidden`, and link both with `rust-lld -flavor gnu -shared --gc-sections --strip-all --exclude-libs ALL -T crates/disc-os-ffi/dsp/sections.ld`.
+
+### Linux Release Package & Installer
+
+Stage a verified Linux release bundle with checksums, desktop entry, and systemd user service:
+
+```sh
+./packaging/linux/build-release.sh
+```
+
+Then install from the staged output directory (`target/linux-release-<arch>/`):
+
+```sh
+./install-linux.sh
+```
+
+To manage the optional background worker service (`disc-node`):
+
+```sh
+systemctl --user daemon-reload
+systemctl --user enable --now disc-library-node
+systemctl --user status disc-library-node
+```
+
+### QNAP NAS Worker Package
+
+```sh
+./packaging/qnap/build-qpkg.sh
+```
+
+## Usage
+
+### Desktop Application
+
+Launch the desktop GUI directly:
+
+```sh
+disc-library
+```
+
+### Command-Line Interface
+
+```sh
+# Inspect hardware capabilities and run a quick encoder/VSR check
+disc-library --hw-verify --quick
+
+# List optical drives and inspect a mounted disc
+disc-library --drives
+disc-library --scan /media/disc
+
+# Probe media tracks and container metadata
+disc-library --probe movie.mp4
+
+# Convert media files
+disc-library --convert input.mkv output.mp4
+
+# Import Sun/NeXT AU audio files (PCM, float, G.711, G.726/G.722 ADPCM)
+disc-library --au-import '{"source":"greeting.au","output":"greeting.wav","bitrate_kbps":0}'
+
+# Browse, plan, and export delivery presets
+disc-library --delivery-presets '{"action":"list"}'
+disc-library --delivery-presets '{"action":"plan","preset":"vod-upload-1080p","duration_seconds":60}'
+disc-library --delivery-presets '{"action":"export","output":"presets.json"}'
+
+# Query multiple metadata sources concurrently for actor/director credits
+disc-library --actor-director-tag-search '{"action":"online_search","director":"Denis Villeneuve","metadata_sources":["catalog_a","catalog_b"],"source_workers":4}'
+
+# Preview or run verified copy repair on damaged files or disc folders
+disc-library --verified-copy-repair '{"source":"damaged.m2v","copies":["copy-a.m2v","copy-b.m2v"],"output":"repaired.m2v","action":"repair"}'
+
+# Capture live HLS, DASH, RTSP, or MPEG-TS streams
+disc-library --stream-ingest https://example.invalid/live.m3u8 --out ./captures --title "Live Event"
+
+# Record internet radio or manage podcast subscriptions
+disc-library --radio-podcast --help
+
+# Inspect, query, or update settings
+disc-library --settings-describe
+disc-library --settings-get audio.source_filters_json
+disc-library --settings-set watch_state.threshold_percent=92.5
+disc-library --export settings-backup.txt
+
+# Validate embedded UI widget declarations
+disc-library --widget-diagnostics
+
+# Full command reference
+disc-library --help
+```
+
+### Sun/NeXT AU Audio Import
+
+Open **Operations → AU import**, select a Sun/NeXT `.au` or `.snd` file and choose an output path, or run `--au-import` on the command line (and `au_import` over JSON-RPC/MCP). The decoder detects files by the `.snd` magic regardless of filename or extension, preserves the declared sample rate and channel count, carries any annotation `title` to the output track, and writes to any published audio or video container format (`wav`, `flac`, `alac`, `m4a`, `mp4`, `mov`, `mp3`, `mp2`, `aac`, `ac3`, `aiff`, `aifc`, `ogg`, or `opus`).
+
+Supported encodings:
+
+| Encoding | Code | Reported bit depth |
+| --- | ---: | ---: |
+| 8-bit ISDN mu-law (G.711) | 1 | 16 |
+| 8-bit signed linear PCM | 2 | 8 |
+| 16-bit signed big-endian linear PCM | 3 | 16 |
+| 24-bit signed big-endian linear PCM | 4 | 24 |
+| 32-bit signed big-endian linear PCM | 5 | 32 |
+| 32-bit big-endian IEEE float | 6 | 32 |
+| 64-bit big-endian IEEE float | 7 | 64 |
+| G.726 4-bit ADPCM | 23 | 16 |
+| G.722 64 kbit/s sub-band ADPCM | 24 | 16 |
+| G.726 3-bit ADPCM | 25 | 16 |
+| G.726 5-bit ADPCM | 26 | 16 |
+| 8-bit ISDN A-law (G.711) | 27 | 16 |
+| G.726 2-bit ADPCM (`7262` private tag) | `0x37323632` | 16 |
+
+The ADPCM family (codes 23–26 and `0x37323632`) is mono and expands in pure Rust to 16-bit linear PCM (G.726 2/3/4/5-bit LSB-first codewords and G.722 64 kbit/s dual-band adaptive predictor with 12-tap QMF synthesis). Float64 sources retain exact 64-bit samples through writers that support them.
+
+Request fields: `source` (required), `output` (required), `track` (default `0`; single-track only), `format` (default `auto`), `bitrate_kbps` (default `0`), `workers` (default `0` for automatic multicore chunked decoding; ADPCM decodes sequentially on one core), `resource_mode` (`auto`, `standard`, `performance`, or `yolo`), and `overwrite` (default `false`). The import report records `decode_workers_used` for the measured AU decode stage (`1` for sequential ADPCM regardless of payload size) and `workers_used` for peak worker participation across the full import job (decode plus output encoding). Standing preferences can be set via `au_import.*` settings (e.g., `--settings-set au_import.workers=4`); explicit request fields override saved defaults. Malformed, truncated, misaligned, or unsupported inputs return scoped errors, self-replacement (`output` equal to `source`) is refused, and symlinked output ancestors are rejected before decoding starts.
+
+### Delivery Presets
+
+Choose **Operations → Delivery presets** or run `--delivery-presets` on the command line (and `delivery_presets` over JSON-RPC/MCP) to browse, customize, and validate delivery target presets without altering existing playback delivery profiles (`delivery_profiles`).
+
+Built-in presets cover archival mastering (`archival-master`), broadcast mastering (`broadcast-mastering`), web streaming (`web-streaming`), VOD upload (`vod-upload-1080p`), live broadcast (`live-broadcast-1080p60`), mobile playback (`mobile-playback`), optical disc targets (`optical-dvd`, `optical-bluray`), and editing intermediate (`editing-intermediate`).
+
+Supported actions are `list`, `catalog`, `plan`, `add`, `replace`, `remove`, `import`, and `export`. `plan` estimates total, video, and audio byte sizes and reports target compatibility checks (including DVD and HD/UHD Blu-ray picture, bitrate, and GOP limits) without clamping override values. Write actions (`add`, `replace`, `remove`, `import`) persist the updated catalog in `delivery_presets.catalog`, while `delivery_presets.overrides` and `delivery_presets` store optional default override tokens and request defaults.
+
+### Concurrent Online Metadata Fetching
+
+In **Operations → Actor & director tag search**, choose **Online search** or enable `online` on **Search** to query multiple configured metadata sources in parallel. Pass `metadata_sources` as a JSON array or a comma-, semicolon-, pipe-, or newline-separated list of source names or explicit URLs. Set `source_workers` to `0` for automatic multicore worker selection, or pass any positive count to run that many worker threads across the requested sources (`--settings-set library.credits.source_workers=4`).
+
+The served `actor_director_tag_search` RPC/MCP operation accepts the same `metadata_sources` and `source_workers` fields and supports cancellation while streaming responses. Worker count resolution follows explicit `source_workers`, then explicit `workers`, then `library.credits.source_workers`, then automatic multicore sizing. Results are assembled in deterministic source and record order, per-source failures (including worker-thread panics) are isolated in `source_errors` with `online_status` set to `"partial"` when any source succeeds, `online_search` reports that all metadata sources failed together with each source's error when every targeted source fails, and in-flight metadata memory is accounted against the shared resident memory budget. Local library files remain untouched unless credits are explicitly applied.
+
+### NFO Sidecar XML Validation
+
+When `include_nfo` is enabled in `library_search` or `actor_director_tag_search` (across the desktop UI, CLI, and JSON-RPC/MCP), sibling `<stem>.nfo` and single-movie folder `movie.nfo` credit sidecars are streamed and strictly validated against W3C XML 1.0 (Fifth Edition). In accordance with XML 1.0 Section 4.1 (`[66] CharRef`), hexadecimal numeric character references require a lowercase `x` prefix, so uppercase `&#X...;` references are rejected (for example, `&#x41;` is valid and `&#X41;` is invalid; hexadecimal digits `0-9`, `a-f`, and `A-F` after `&#x` remain accepted). Any malformed NFO sidecar is reported as a scoped entry in `nfo_errors`—including the complete offending character reference and reason—without blocking valid sibling NFO files or other library results.
+
+### Audio Stem Separation and Voice Isolation
+
+In **Operations → Audio Stem Separation**, split mixed audio into complementary stems or run the streaming live voice-isolate filter (`--audio-stem-separation` on CLI, `audio_stem_separation` over JSON-RPC/MCP) without external models or third-party runtime tools.
+
+- **Four-stem mode (`stem_mode: "four_stem"`, default)**: separates `vocals`, `music`, `drums`, and `residual` with complementary masks summing to one at every time-frequency bin.
+- **Five-stem mode (`stem_mode: "five_stem"`)**: separates `vocals`, `instrumental` (exact vocal complement), `drums`, `bass` (configurable `bass_band_low_hz` / `bass_band_high_hz`), and `other`.
+- **Repetition-based background separation (`repetition_separation: true`)**: autocorrelation of the spectrogram magnitude envelope (`repetition_max_lag`, `repetition_weight`) identifies periodic background beds and drum loops and reports the detected period and mean similarity.
+- **Live voice isolation (`action: "voice_isolate"`)**: block-streaming STFT filter with padded overlap-add synthesis and bounded memory leases.
+- **Truthful receipts and informational reconstruction**: `analyze`, `separate`, and `voice_isolate` report written-file `peak`, `rms`, `unclipped_peak`, `clipped`, and `clipped_samples`. `analyze` and `separate` also report whole-signal informational `reconstruction` cover metrics (`max_abs_error`, `relative_rms_error`, `within_tolerance`) without blocking output.
+
+```sh
+disc-library --audio-stem-separation '{"action":"analyze","input":"mix.wav","stem_mode":"five_stem","repetition_separation":true}'
+disc-library --audio-stem-separation '{"action":"separate","input":"mix.wav","output_dir":"stems","stem_mode":"five_stem","repetition_separation":true}'
+disc-library --audio-stem-separation '{"action":"voice_isolate","input":"mix.wav","output_dir":"vocals"}'
+disc-library --settings-set audio_stem_separation.stem_mode=five_stem
+```
+
+### Copy Repair
+
+Open **Operations → Copy repair** (or **Verified copy repair**), or run `--copy-repair` / `--verified-copy-repair` on the command line (and `copy_repair` / `verified_copy_repair` over JSON-RPC/MCP) to recover damaged media files or disc folders from user-selected candidate copies. Both routes share the same verification engine (`src/copy_repair.rs`) and never overwrite a differing region without explicit proof:
+
+- **`source_digest`**: Whole-file SHA-256 verification against `expected_sha256` or `<source>.sha256` (**NIST FIPS 180-4** §1, §6.2). If the source already matches its expected digest, every comparison block is reported `intact` and no candidate may overwrite it; a candidate's own `.sha256` sidecar is never trusted.
+- **`consensus`**: Strict multi-copy majority voting requiring at least two distinct physical candidate files (deduplicated by OS file identity so hard links, symlinks, and path aliases cannot double-vote) that agree on a replacement block digest and strictly outvote both the source and every competing value with no ties.
+- **`media_decode`**: For MPEG-2 streams (`.mpg`, `.mpeg`, `.m2v`, `.m2p`, `.mpv`, `.vob`, `.evo`), per-region verification through the built-in **ISO/IEC 13818-2** resilient decoder; an already cleanly playable source is left untouched, and single-copy replacements are accepted only when they strictly improve measured decode integrity with zero regressions.
+
+Block-size and execution parameters (`copy_repair.*` settings or request fields):
+
+- **`block_size`**: Comparison block size in bytes — defaults to `2048` bytes (the optical disc logical sector size defined by **ECMA-119 (5th ed.) / ISO/IEC 9660:2023 §7.1.2**), minimum `1` byte (smallest positive integer partition size), with no upper cap.
+- **`min_match_percent`**: `51`–`100`% (default `51`%, smallest whole percentage strictly greater than `50%`).
+- **`workers`**: `0` for automatic multicore sizing by `resource_mode` (`standard`: `(cores / 2).max(2).min(cores)`, `performance`: `cores.saturating_sub(1).max(1)`, `yolo`: `cores`), or any explicit count `>= 1` honoured verbatim without an upper cap.
+- Streaming I/O follows the active `resource_mode` budget (`auto`, `standard`, `performance`, or `yolo`), and `.sha256` sidecar files stream through Rust's standard `std::io::BufReader` with UTF-8 validation through EOF. When `action` is `repair` and zero repairable regions can be verified, the operation fails truthfully without creating or modifying the output.
+
+In the Operations panel, both `copy_repair` and `verified_copy_repair` render paginated reports showing the headline summary (`repaired`, `intact`, `unrecoverable` of `total`, bytes recovered, and repaired file count for folders), source and output paths, a `Settings:` line reporting `comparison block <N> B`, minimum match percentage, worker count, and resource mode, warnings/notes and media verification metrics, candidate copy stats, and per-region proof details.
+
+### Headless Server & Automation (MCP / ACP / A2A)
+
+Start the local headless server (default port `18767` for desktop service, `18768` for `disc-node` worker):
+
+```sh
+disc-library --serve
+```
+
+The server binds to loopback by default and exposes Streamable HTTP JSON-RPC 2.0 at `/mcp` with bearer authentication. Keep `.peer` credential files private and never expose the service ports publicly.
+
+Use `disc-client` with a private `.peer` file (line 1: `host:port`, line 2: bearer token):
+
+```sh
+disc-client /path/to/worker.peer list
+disc-client /path/to/worker.peer call list_upscalers '{}'
+disc-client --discover
+```
+
+JSON-RPC / MCP clients initialize with `initialize` + `notifications/initialized`, carry the returned `Mcp-Session-Id` header, discover operations via `tools/list`, invoke operations via `tools/call`, and optionally subscribe to `movie://queue` or `studio://events` via `resources/subscribe`.
+
+## Verification
+
+Run the repository quality gates:
+
+```sh
+cargo test --test quality_gates
+```
+
+## Repository Layout
+
+- `src/` — Application, CLI, desktop GUI, media engines, embedded UI assets (`src/ui_assets/`), runtime lookup tables (`src/data/`), build script (`src/build.rs`), and quality gates (`src/quality_gates.rs`).
+- `crates/` — Isolated OS FFI crate (`disc-os-ffi`), Windows virtual camera source (`disc-vcam-source`), and bundled crate archives (`crates/sources/`).
+- `packaging/` — Linux installer and systemd unit (`packaging/linux/`), QNAP NAS packaging (`packaging/qnap/`), and Windows icon/resource definitions (`packaging/windows/`).
+
+## License
+
+See [LICENSE](LICENSE).

@@ -1,4 +1,4 @@
-//! Pure-Rust Premiere-grade lossless audio resynchronization & GCC-PHAT
+//! Pure-Rust broadcast-grade lossless audio resynchronization & GCC-PHAT
 //! waveform cross-correlation auto-sync engine.
 //!
 //! Capabilities (100% pure Rust, zero third-party binaries or crates):
@@ -12,7 +12,7 @@
 //!      losslessly via high-precision 120,000 Hz `stts` video duration scaling.
 //!    - Preserves H.264 video bit-for-bit, chapters, playback title, and VobSub
 //!      subtitles with atomic crash-safe replacement.
-//! 2. **Premiere-style waveform auto-sync (`estimate_sync_against_reference` &
+//! 2. **Waveform cross-correlation auto-sync (`estimate_sync_against_reference` &
 //!    `auto_resync_mp4_from_reference`)**:
 //!    - Decodes short mono 2,000 Hz analysis windows from both target and
 //!      reference (`.mp4`, `.mpg`/`.vob`, `.ac3`, `.wav`) at multiple timeline
@@ -324,11 +324,8 @@ pub fn resync_mp4_audio(
     opts: &ResyncOptions,
     mut progress: impl FnMut(f32) -> R<()>,
 ) -> R<ResyncReport> {
-    if !opts.video_speed_ratio.is_finite() || !(0.5..=2.0).contains(&opts.video_speed_ratio) {
-        return Err("Video speed ratio must be between 0.5 and 2.0".into());
-    }
-    if opts.offset_ms.abs() > 3_600_000 {
-        return Err("Audio offset exceeds ±1 hour limit".into());
+    if !opts.video_speed_ratio.is_finite() || opts.video_speed_ratio <= 0.0 {
+        return Err("Video speed ratio must be positive and finite".into());
     }
 
     let tracks = mp4::read_tracks(input)?;
@@ -734,16 +731,34 @@ fn fft_inplace(re: &mut [f64], im: &mut [f64], inverse: bool) {
 ///   `reference` -> delay `target` audio by `+lag`.
 /// - Negative `lag_samples` means `target` audio occurs LATE relative to
 ///   `reference` -> advance `target` audio by `-|lag|`.
-pub fn gcc_phat_lag(target: &[f64], reference: &[f64], max_lag: usize) -> (f64, f64) {
+pub fn try_gcc_phat_lag(
+    target: &[f64],
+    reference: &[f64],
+    max_lag: usize,
+) -> Result<(f64, f64), String> {
     let n_in = target.len().min(reference.len());
     if n_in < 32 {
-        return (0.0, 0.0);
+        return Ok((0.0, 0.0));
     }
-    let fft_len = (target.len() + reference.len()).next_power_of_two().max(64);
-    let mut ref_re = vec![0.0f64; fft_len];
-    let mut ref_im = vec![0.0f64; fft_len];
-    let mut tgt_re = vec![0.0f64; fft_len];
-    let mut tgt_im = vec![0.0f64; fft_len];
+    let total_len = target
+        .len()
+        .checked_add(reference.len())
+        .ok_or("Audio correlation window overflows addressable length")?;
+    let fft_len = total_len
+        .checked_next_power_of_two()
+        .ok_or("Audio correlation FFT size overflows addressable length")?
+        .max(64);
+    let alloc_zeroed = |len: usize| -> Result<Vec<f64>, String> {
+        let mut buf = Vec::new();
+        buf.try_reserve_exact(len)
+            .map_err(|_| format!("Cannot allocate audio correlation buffer ({len} samples)"))?;
+        buf.resize(len, 0.0);
+        Ok(buf)
+    };
+    let mut ref_re = alloc_zeroed(fft_len)?;
+    let mut ref_im = alloc_zeroed(fft_len)?;
+    let mut tgt_re = alloc_zeroed(fft_len)?;
+    let mut tgt_im = alloc_zeroed(fft_len)?;
 
     let ref_mean = reference.iter().sum::<f64>() / reference.len() as f64;
     let tgt_mean = target.iter().sum::<f64>() / target.len() as f64;
@@ -762,9 +777,11 @@ pub fn gcc_phat_lag(target: &[f64], reference: &[f64], max_lag: usize) -> (f64, 
     fft_inplace(&mut tgt_re, &mut tgt_im, false);
 
     // Cross-power spectrum R(f) = Ref(f) * conj(Tgt(f)) with PHAT whitening.
-    let mut mags = Vec::with_capacity(fft_len);
-    let mut prod_re = vec![0.0f64; fft_len];
-    let mut prod_im = vec![0.0f64; fft_len];
+    let mut mags = Vec::new();
+    mags.try_reserve_exact(fft_len)
+        .map_err(|_| format!("Cannot allocate audio correlation magnitudes ({fft_len} samples)"))?;
+    let mut prod_re = alloc_zeroed(fft_len)?;
+    let mut prod_im = alloc_zeroed(fft_len)?;
     let mut mag_sum = 0.0f64;
     for i in 0..fft_len {
         let xr = ref_re[i] * tgt_re[i] + ref_im[i] * tgt_im[i];
@@ -784,7 +801,12 @@ pub fn gcc_phat_lag(target: &[f64], reference: &[f64], max_lag: usize) -> (f64, 
 
     fft_inplace(&mut prod_re, &mut prod_im, true);
 
-    let limit = max_lag.min(fft_len / 2 - 1);
+    // Restrict the search to nonzero-overlap linear cross-correlation lags
+    // bounded by `max_lag`. Because `fft_len >= target.len() + reference.len()`,
+    // positive lags `0..=pos_limit` and negative lags `-neg_limit..=-1` map to
+    // strictly disjoint bins without circular aliasing.
+    let neg_limit = max_lag.min(target.len().saturating_sub(1));
+    let pos_limit = max_lag.min(reference.len().saturating_sub(1));
     let sample_at_lag = |lag: isize| -> f64 {
         let idx = if lag >= 0 {
             lag as usize
@@ -798,7 +820,7 @@ pub fn gcc_phat_lag(target: &[f64], reference: &[f64], max_lag: usize) -> (f64, 
     let mut best_val = f64::NEG_INFINITY;
     let mut sum_sq = 0.0f64;
     let mut count = 0usize;
-    for lag in -(limit as isize)..=(limit as isize) {
+    for lag in -(neg_limit as isize)..=(pos_limit as isize) {
         let v = sample_at_lag(lag);
         if v > best_val {
             best_val = v;
@@ -811,7 +833,7 @@ pub fn gcc_phat_lag(target: &[f64], reference: &[f64], max_lag: usize) -> (f64, 
     let confidence = best_val / rms;
 
     // 3-point parabolic sub-sample refinement around the peak.
-    let refined = if best_lag.unsigned_abs() < limit {
+    let refined = if best_lag > -(neg_limit as isize) && best_lag < (pos_limit as isize) {
         let y_l = sample_at_lag(best_lag - 1);
         let y_c = best_val;
         let y_r = sample_at_lag(best_lag + 1);
@@ -825,7 +847,11 @@ pub fn gcc_phat_lag(target: &[f64], reference: &[f64], max_lag: usize) -> (f64, 
     } else {
         best_lag as f64
     };
-    (refined, confidence)
+    Ok((refined, confidence))
+}
+
+pub fn gcc_phat_lag(target: &[f64], reference: &[f64], max_lag: usize) -> (f64, f64) {
+    try_gcc_phat_lag(target, reference, max_lag).unwrap_or((0.0, 0.0))
 }
 
 /// Downsample mono PCM from `src_rate` to `CORR_RATE_HZ` (2,000 Hz) via
@@ -868,13 +894,63 @@ fn decode_corr_window(path: &Path, start_sec: f64, window_sec: f64) -> R<(Vec<f6
     if ext == "wav" {
         return decode_wav_corr_window(path, start_sec, window_sec);
     }
+    if ext == "flac" {
+        let mut reader = std::io::BufReader::with_capacity(
+            64 * 1024,
+            std::fs::File::open(path)
+                .map_err(|e| format!("Cannot read FLAC '{}': {e}", path.display()))?,
+        );
+        let header = crate::audio_codecs::flac::read_flac_header(&mut reader)?;
+        let ch = header.info.channels.max(1);
+        let sr = header.info.sample_rate.max(1);
+        let start_frame = (start_sec.max(0.0) * f64::from(sr)).floor() as u64;
+        let max_frames = (window_sec * f64::from(sr)).ceil() as u64;
+        let end_frame = start_frame.saturating_add(max_frames);
+        let known_total = header.info.total_samples;
+        let mut mono = Vec::with_capacity(max_frames.min(1_048_576) as usize);
+        let mut cursor = 0u64;
+        let decoded_frames = crate::audio_codecs::flac::decode_flac_frames_streaming(
+            &mut reader,
+            &header,
+            |_| Ok(()),
+            |block| {
+                let block_frames = (block.len() / ch) as u64;
+                let block_end = cursor.saturating_add(block_frames);
+                if block_end > start_frame && cursor < end_frame {
+                    let lo = start_frame.saturating_sub(cursor) as usize;
+                    let hi = (end_frame.min(block_end) - cursor) as usize;
+                    for frame in lo..hi {
+                        let mut sum = 0.0f64;
+                        for c in 0..ch {
+                            sum += f64::from(block[frame * ch + c]);
+                        }
+                        mono.push(sum / ch as f64);
+                    }
+                }
+                cursor = block_end;
+                Ok(known_total == 0 || cursor < end_frame)
+            },
+        )?;
+        let total_frames = if known_total > 0 {
+            known_total
+        } else {
+            decoded_frames
+        };
+        if total_frames == 0 {
+            return Err("FLAC file holds no audio samples".into());
+        }
+        let total_dur_sec = total_frames as f64 / f64::from(sr);
+        return Ok((downsample_mono_for_corr(&mono, sr), total_dur_sec));
+    }
     if ext == "ac3" {
         let raw = std::fs::read(path)
             .map_err(|e| format!("Cannot read AC-3 '{}': {e}", path.display()))?;
         return decode_ac3_bytes_window(&raw, start_sec, window_sec);
     }
     let kind = source::detect(path).ok();
-    if matches!(kind, Some(source::SourceKind::Mp4)) || matches!(ext.as_str(), "mp4" | "m4v" | "mov") {
+    if matches!(kind, Some(source::SourceKind::Mp4))
+        || matches!(ext.as_str(), "mp4" | "m4v" | "mov" | "m4a")
+    {
         return decode_mp4_corr_window(path, start_sec, window_sec);
     }
     if matches!(kind, Some(source::SourceKind::ProgramStream))
@@ -884,7 +960,7 @@ fn decode_corr_window(path: &Path, start_sec: f64, window_sec: f64) -> R<(Vec<f6
         return decode_ac3_bytes_window(&synced.bytes, start_sec, window_sec);
     }
     Err(format!(
-        "Unsupported audio reference format '{}' (supported: .mp4, .mpg, .vob, .ac3, .wav)",
+        "Unsupported audio reference format '{}' (supported: .mp4, .mov, .m4a, .mpg, .vob, .ac3, .wav, .flac)",
         path.display()
     ))
 }
@@ -896,7 +972,10 @@ fn decode_mp4_corr_window(path: &Path, start_sec: f64, window_sec: f64) -> R<(Ve
         .find(|t| t.is_audio())
         .ok_or_else(|| format!("No audio track in '{}'", path.display()))?;
     let sr = audio.timescale.max(audio.sample_rate).max(1);
-    let spf = if audio.is_ac3 {
+    let pcm = matches!(audio.codec.as_str(), "sowt" | "twos" | "in24");
+    let spf = if pcm {
+        audio.sample_delta.max(1)
+    } else if audio.is_ac3 {
         1536u32
     } else {
         audio.sample_delta.max(1024)
@@ -923,9 +1002,28 @@ fn decode_mp4_corr_window(path: &Path, start_sec: f64, window_sec: f64) -> R<(Ve
     } else {
         0
     };
-    let mut mono = vec![0.0f64; lead_zero_samples];
+    let max_samples = (window_sec * f64::from(sr)).round() as usize;
+    let mut mono = vec![0.0f64; lead_zero_samples.min(max_samples)];
 
-    if audio.is_ac3 {
+    if pcm {
+        let start = first_sample.min(audio.sizes.len());
+        let end = start.saturating_add(need_frames).min(audio.sizes.len());
+        let raw = mp4::read_sample_range(&mut file, audio, start..end)?;
+        let width = if audio.codec == "in24" { 3 } else { 2 };
+        let channels = usize::from(audio.channels.max(1));
+        for frame in raw.chunks_exact(channels * width) {
+            let sum: f64 = frame.chunks_exact(width).map(|c| {
+                let value = match (width, audio.pcm_little_endian) {
+                    (3, true) => i32::from_le_bytes([0, c[0], c[1], c[2]]),
+                    (3, false) => i32::from_be_bytes([c[0], c[1], c[2], 0]),
+                    (_, true) => i32::from_le_bytes([0, 0, c[0], c[1]]),
+                    (_, false) => i32::from_be_bytes([c[0], c[1], 0, 0]),
+                };
+                f64::from(value) / 2147483648.
+            }).sum();
+            mono.push(sum / channels as f64);
+        }
+    } else if audio.is_ac3 {
         let end_sample = (first_sample + need_frames).min(audio.sizes.len());
         let mut raw = Vec::new();
         let mut buf = Vec::new();
@@ -973,7 +1071,6 @@ fn decode_mp4_corr_window(path: &Path, start_sec: f64, window_sec: f64) -> R<(Ve
         ));
     }
 
-    let max_samples = (window_sec * f64::from(sr)).round() as usize;
     if mono.len() > max_samples {
         mono.truncate(max_samples);
     }
@@ -1063,7 +1160,7 @@ fn decode_wav_corr_window(path: &Path, start_sec: f64, window_sec: f64) -> R<(Ve
     Ok((downsample_mono_for_corr(&mono, sr), total_dur_sec))
 }
 
-/// Measure Premiere-style GCC-PHAT waveform cross-correlation offset and linear
+/// Measure GCC-PHAT waveform cross-correlation offset and linear
 /// drift between `target` and `reference` across up to 3 timeline checkpoints.
 pub fn estimate_sync_against_reference(target: &Path, reference: &Path) -> R<AutoSyncEstimate> {
     let (_, tgt_dur) = decode_corr_window(target, 0.0, 1.0)?;
@@ -1183,7 +1280,7 @@ pub fn estimate_sync_against_reference(target: &Path, reference: &Path) -> R<Aut
     })
 }
 
-/// Premiere-style 1-click auto-resync: estimate exact offset & drift against a
+/// One-click waveform auto-resync: estimate exact offset & drift against a
 /// reference via GCC-PHAT cross-correlation, then optionally apply losslessly.
 pub fn auto_resync_mp4_from_reference(
     target: &Path,
@@ -1206,280 +1303,4 @@ pub fn auto_resync_mp4_from_reference(
     };
     let report = resync_mp4_audio(target, output, &opts, |p| progress(0.35 + p * 0.65))?;
     Ok((estimate, Some(report)))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::media_pipeline::compute::ComputeTopology;
-    use crate::media_pipeline::h264::{H264EncoderConfig, RealH264Encoder};
-    use crate::media_pipeline::types::{MarkerKind, MarkerSpan, MemoryPolicy};
-
-    fn make_test_mp4(path: &Path, video_frames: usize, ac3_frames: &[Vec<u8>]) {
-        let topo = ComputeTopology::discover(MemoryPolicy::Standard, false);
-        let (w, h) = (64usize, 48usize);
-        let mut enc = RealH264Encoder::with_config(H264EncoderConfig::new(w, h, 25, 600));
-        let mut writer = Mp4Writer::create(
-            path,
-            w as u32,
-            h as u32,
-            25,
-            &MediaTags {
-                title: "Sync Test Movie".into(),
-                ..MediaTags::default()
-            },
-            &[MarkerSpan {
-                start_ms: 0,
-                end_ms: 1000,
-                kind: MarkerKind::Chapter,
-                label: "Opening".into(),
-            }],
-        )
-        .unwrap();
-        writer.set_video_config(enc.avcc_record());
-        let y = vec![96u8; w * h];
-        let uv = vec![128u8; (w / 2) * (h / 2)];
-        for i in 0..video_frames {
-            let (s, _) = enc.encode_yuv420p(&topo, &y, &uv, &uv, i as u64 * 40_000, i == 0);
-            writer.write_video_sample(&s.avcc_sample, s.keyframe).unwrap();
-        }
-        let track = writer.add_audio(AudioTrackSpec::ac3(
-            "Original Dolby Digital",
-            *b"eng",
-            48_000,
-            2,
-        ));
-        for frame in ac3_frames {
-            writer.set_audio_frame_samples(track, 1536);
-            writer.write_audio_sample(track, frame).unwrap();
-        }
-        writer.finish().unwrap();
-    }
-
-    fn write_wav_mono_48k(path: &Path, samples: &[i16]) {
-        let data_bytes = (samples.len() * 2) as u32;
-        let mut out = Vec::with_capacity(44 + data_bytes as usize);
-        out.extend_from_slice(b"RIFF");
-        out.extend_from_slice(&(36 + data_bytes).to_le_bytes());
-        out.extend_from_slice(b"WAVE");
-        out.extend_from_slice(b"fmt ");
-        out.extend_from_slice(&16u32.to_le_bytes());
-        out.extend_from_slice(&1u16.to_le_bytes()); // PCM
-        out.extend_from_slice(&1u16.to_le_bytes()); // mono
-        out.extend_from_slice(&48_000u32.to_le_bytes());
-        out.extend_from_slice(&(48_000u32 * 2).to_le_bytes());
-        out.extend_from_slice(&2u16.to_le_bytes());
-        out.extend_from_slice(&16u16.to_le_bytes());
-        out.extend_from_slice(b"data");
-        out.extend_from_slice(&data_bytes.to_le_bytes());
-        for &s in samples {
-            out.extend_from_slice(&s.to_le_bytes());
-        }
-        std::fs::write(path, out).unwrap();
-    }
-
-    #[test]
-    fn gcc_phat_recovers_exact_positive_and_negative_lags_and_rejects_noise() {
-        // Deterministic broadband pseudo-speech signal at 2,000 Hz (4 seconds = 8000 samples).
-        let n = 8_000usize;
-        let mut state = 0x1234_5678_9ABC_DEF0u64;
-        let mut next_f = || -> f64 {
-            state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
-            let bits = (state >> 40) as i32 - (1 << 23);
-            f64::from(bits) / f64::from(1 << 23)
-        };
-        let mut base = vec![0.0f64; n];
-        for i in 0..n {
-            // Burst envelopes mimicking dialogue transients.
-            let env = if (i / 400) % 2 == 0 { 0.8 } else { 0.1 };
-            base[i] = next_f() * env;
-        }
-
-        // Case 1: target is 312 ms (624 samples) EARLY relative to reference.
-        let shift = 624usize;
-        let mut reference = vec![0.0f64; n];
-        reference[shift..].copy_from_slice(&base[..n - shift]);
-        let (lag, conf) = gcc_phat_lag(&base, &reference, 2_000);
-        assert!(conf > 15.0, "expected strong confidence, got {conf}");
-        assert!(
-            (lag - shift as f64).abs() < 0.5,
-            "expected +{shift} samples (+312 ms), got {lag}"
-        );
-
-        // Case 2: target is 248 ms (496 samples) LATE relative to reference.
-        let shift_neg = 496usize;
-        let mut target_late = vec![0.0f64; n];
-        target_late[shift_neg..].copy_from_slice(&base[..n - shift_neg]);
-        let (lag_neg, conf_neg) = gcc_phat_lag(&target_late, &base, 2_000);
-        assert!(conf_neg > 15.0, "expected strong confidence, got {conf_neg}");
-        assert!(
-            (lag_neg + shift_neg as f64).abs() < 0.5,
-            "expected -{shift_neg} samples (-248 ms), got {lag_neg}"
-        );
-
-        // Case 3: uncorrelated signal produces low confidence.
-        let noise: Vec<f64> = (0..n).map(|_| next_f()).collect();
-        let (_, conf_noise) = gcc_phat_lag(&base, &noise, 2_000);
-        assert!(conf_noise < 5.0, "noise should not match strongly: {conf_noise}");
-    }
-
-    #[test]
-    fn lossless_mp4_resync_handles_positive_delay_negative_advance_and_speed_drift() {
-        let dir = crate::media_pipeline::scratch_dir("disc-resync", "lossless");
-        let src = dir.join("movie.mp4");
-        let delayed = dir.join("delayed.mp4");
-        let advanced = dir.join("advanced.mp4");
-        let retimed = dir.join("retimed.mp4");
-
-        let raw_ac3 = ac3::generate_ac3_stream(30, ac3::Ac3Role::Main);
-        let frames = ac3::split_syncframes(&raw_ac3).frames;
-        make_test_mp4(&src, 25, &frames);
-        let orig_video_hash = crate::media_pipeline::analysis::video_track_digest(&src).unwrap();
-
-        // 1. Positive +325 ms delay -> 10 silent AC-3 frames (320 ms) + 5 ms elst empty edit.
-        let rep = resync_mp4_audio(
-            &src,
-            &delayed,
-            &ResyncOptions {
-                offset_ms: 325,
-                video_speed_ratio: 1.0,
-                audio_track: None,
-            },
-            |_| Ok(()),
-        )
-        .unwrap();
-        assert_eq!(rep.silent_ac3_frames_added, 10);
-        assert_eq!(rep.elst_lead_ms, 5);
-        assert_eq!(
-            crate::media_pipeline::analysis::video_track_digest(&delayed).unwrap(),
-            orig_video_hash,
-            "video must be copied bit-for-bit without re-encoding"
-        );
-        assert_eq!(mp4::read_mp4_title(&delayed).unwrap().as_deref(), Some("Sync Test Movie"));
-        assert_eq!(mp4::read_chapters(&delayed).unwrap().len(), 1);
-        let tracks = mp4::read_tracks(&delayed).unwrap();
-        let a = tracks.iter().find(|t| t.is_audio()).unwrap();
-        assert_eq!(a.sizes.len(), 40); // 10 silent + 30 original
-        assert_eq!(a.start_delay_ms, 5);
-
-        // 2. Negative -150 ms advance -> drops 4 frames (128 ms) + 22 ms media_start (1056 ticks).
-        let rep_adv = resync_mp4_audio(
-            &src,
-            &advanced,
-            &ResyncOptions {
-                offset_ms: -150,
-                video_speed_ratio: 1.0,
-                audio_track: None,
-            },
-            |_| Ok(()),
-        )
-        .unwrap();
-        assert_eq!(rep_adv.leading_frames_trimmed, 4);
-        assert_eq!(rep_adv.elst_media_start_ticks, 1056);
-        assert_eq!(
-            crate::media_pipeline::analysis::video_track_digest(&advanced).unwrap(),
-            orig_video_hash
-        );
-        let a_adv = mp4::read_tracks(&advanced)
-            .unwrap()
-            .into_iter()
-            .find(|t| t.is_audio())
-            .unwrap();
-        assert_eq!(a_adv.sizes.len(), 26);
-        assert_eq!(a_adv.media_start, 1056);
-
-        // 3. Lossless video clock speed ratio (1.05x slows video from 1000 ms -> 1050 ms).
-        let rep_spd = resync_mp4_audio(
-            &src,
-            &retimed,
-            &ResyncOptions {
-                offset_ms: 0,
-                video_speed_ratio: 1.05,
-                audio_track: None,
-            },
-            |_| Ok(()),
-        )
-        .unwrap();
-        assert_eq!(
-            crate::media_pipeline::analysis::video_track_digest(&retimed).unwrap(),
-            orig_video_hash
-        );
-        assert!(
-            rep_spd.video_duration_ms.abs_diff(1050) <= 2,
-            "expected ~1050 ms retimed video, got {} ms",
-            rep_spd.video_duration_ms
-        );
-
-        let _ = std::fs::remove_dir_all(dir);
-    }
-
-    #[test]
-    fn premiere_style_auto_resync_detects_and_fixes_mp4_offset_against_reference() {
-        let dir = crate::media_pipeline::scratch_dir("disc-resync", "auto-gcc");
-        let target = dir.join("out_of_sync.mp4");
-        let fixed = dir.join("fixed.mp4");
-        let reference_wav = dir.join("reference.wav");
-
-        // Build a 120-frame (~3.84 s) AC-3 track whose pattern varies per frame
-        // (alternating silent blocks + main/commentary tones) so GCC-PHAT has
-        // crisp unambiguous transients.
-        let silent = ac3::build_silent_frame(48_000, 2, 192).unwrap();
-        let main_raw = ac3::generate_ac3_stream(40, ac3::Ac3Role::Main);
-        let main_frames = ac3::split_syncframes(&main_raw).frames;
-        let comm_raw = ac3::generate_ac3_stream(40, ac3::Ac3Role::Commentary);
-        let comm_frames = ac3::split_syncframes(&comm_raw).frames;
-
-        let mut target_frames = Vec::new();
-        for i in 0..120usize {
-            match i {
-                10..=15 => target_frames.push(main_frames[i - 10].clone()),
-                28..=34 => target_frames.push(comm_frames[i - 28].clone()),
-                50..=58 => target_frames.push(main_frames[i - 40].clone()),
-                75..=82 => target_frames.push(comm_frames[i - 65].clone()),
-                _ => target_frames.push(silent.clone()),
-            }
-        }
-        make_test_mp4(&target, 96, &target_frames);
-
-        // Reference WAV is the EXACT same audio shifted +384 ms (12 AC-3 frames
-        // = 18,432 samples at 48 kHz) later, meaning `target` plays 384 ms EARLY!
-        let mut target_ac3_bytes = Vec::new();
-        for f in &target_frames {
-            target_ac3_bytes.extend_from_slice(f);
-        }
-        let pcm = ac3::decode_pcm(&target_ac3_bytes).unwrap();
-        let n = pcm.planes[0].len();
-        let shift_samples = 12 * 1536usize; // +384 ms at 48 kHz
-        let mut ref_mono = vec![0i16; n];
-        for i in shift_samples..n {
-            let avg = (i32::from(pcm.planes[0][i - shift_samples])
-                + i32::from(pcm.planes[1][i - shift_samples]))
-                / 2;
-            ref_mono[i] = avg as i16;
-        }
-        write_wav_mono_48k(&reference_wav, &ref_mono);
-
-        // Run 1-click GCC-PHAT auto-sync + lossless MP4 rewrite.
-        let (est, rep_opt) =
-            auto_resync_mp4_from_reference(&target, &reference_wav, &fixed, true, |_| Ok(()))
-                .expect("auto resync");
-        assert!(
-            est.offset_ms.abs_diff(384) <= 12,
-            "expected ~+384 ms detected offset, got {} ms (conf {:.1})",
-            est.offset_ms,
-            est.confidence
-        );
-        let rep = rep_opt.expect("applied report");
-        assert!(rep.silent_ac3_frames_added >= 11);
-
-        // Re-measure the fixed MP4 against the exact same reference: lag must now be ~0 ms!
-        let verify_est = estimate_sync_against_reference(&fixed, &reference_wav).unwrap();
-        assert!(
-            verify_est.offset_ms.abs() <= 16,
-            "fixed MP4 must be locked within ±16 ms, got {} ms",
-            verify_est.offset_ms
-        );
-
-        let _ = std::fs::remove_dir_all(dir);
-    }
 }

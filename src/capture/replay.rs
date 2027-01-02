@@ -11,7 +11,8 @@
 //! its file with the product's own MP4 writer, so a saved clip carries the
 //! same playback-only metadata as every other file the product writes.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use super::frame::R;
 use crate::media_pipeline::mp4::Mp4Writer;
@@ -21,6 +22,133 @@ use crate::replay_buffer::{
     CaptureMode, FlushedClip, PacketKind, ReplayBuffer, ReplayConfig, ReplayPacket,
     DEFAULT_BUDGET_BYTES,
 };
+
+struct StagingFileGuard {
+    path: PathBuf,
+    armed: bool,
+}
+
+impl StagingFileGuard {
+    fn new(path: PathBuf) -> Self {
+        Self { path, armed: true }
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for StagingFileGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+}
+
+fn non_sequential_staging_tag(salt: u64) -> String {
+    const ALPHABET: &[u8] = b"bcdfghjkmnpqrstwxyz";
+    static MIX: AtomicU64 = AtomicU64::new(0x9E37_79B9_7F4A_7C15);
+    let prev = MIX.fetch_add(0xBF58_476D_1CE4_E5B9, Ordering::Relaxed);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0);
+    let mut state = nanos
+        ^ prev.rotate_left(17)
+        ^ u64::from(std::process::id()).wrapping_mul(0x94D0_49BB_1331_11EB)
+        ^ salt.wrapping_mul(0xD6E8_FEB8_6659_FD93);
+    let mut out = String::with_capacity(6);
+    for _ in 0..6 {
+        state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^= z >> 31;
+        out.push(ALPHABET[(z as usize) % ALPHABET.len()] as char);
+    }
+    out
+}
+
+fn create_sibling_staging_file(
+    parent: &Path,
+    target: &Path,
+) -> std::io::Result<(std::fs::File, StagingFileGuard)> {
+    static SALT: AtomicU64 = AtomicU64::new(1);
+    let stem: String = target
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "clip".to_string())
+        .trim_start_matches('.')
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+        .take(48)
+        .collect();
+    let prefix = if stem.is_empty() { "clip" } else { stem.as_str() };
+    let ext = if target
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("mov"))
+    {
+        "mov"
+    } else {
+        "mp4"
+    };
+    for attempt in 0..32u64 {
+        let salt = SALT
+            .fetch_add(1, Ordering::Relaxed)
+            .wrapping_mul(31)
+            .wrapping_add(attempt);
+        let nonce = non_sequential_staging_tag(salt);
+        let candidate = parent.join(format!(".{prefix}.{nonce}.staging.{ext}"));
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(file) => return Ok((file, StagingFileGuard::new(candidate))),
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(err),
+        }
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        format!(
+            "Cannot allocate a unique replay clip staging file in {}",
+            parent.display()
+        ),
+    ))
+}
+
+fn publish_staged_clip_no_replace_with<M, L>(
+    staging: &mut StagingFileGuard,
+    destination: &Path,
+    try_atomic_move: M,
+    try_hard_link: L,
+) -> std::io::Result<()>
+where
+    M: FnOnce(&Path, &Path) -> std::io::Result<()>,
+    L: FnOnce(&Path, &Path) -> std::io::Result<()>,
+{
+    match try_atomic_move(staging.path(), destination) {
+        Ok(()) => {
+            staging.disarm();
+            Ok(())
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => Err(err),
+        Err(err) if err.kind() == std::io::ErrorKind::Unsupported => {
+            try_hard_link(staging.path(), destination)?;
+            let _ = std::fs::remove_file(staging.path());
+            staging.disarm();
+            Ok(())
+        }
+        Err(err) => Err(err),
+    }
+}
 
 /// How far back the instant clip reaches: the last thirty seconds.
 pub const CLIP_WINDOW_MS: u64 = 30_000;
@@ -44,6 +172,7 @@ pub struct InstantClip {
     fps: u32,
     window_ms: u64,
     end_ms: u64,
+    yolo: bool,
 }
 
 impl InstantClip {
@@ -54,7 +183,7 @@ impl InstantClip {
     /// configuration record of the encoder that is writing the capture, so
     /// the clip the window becomes can be decoded on its own.
     pub fn new(mode: CaptureMode, width: u32, height: u32, fps: u32, avcc: Vec<u8>) -> Self {
-        let policy = memory_budget::shared_policy();
+        let policy = memory_budget::shared_system_policy();
         Self::with_policy(mode, width, height, fps, avcc, &policy)
     }
 
@@ -93,6 +222,7 @@ impl InstantClip {
             fps: fps.max(1),
             window_ms: CLIP_WINDOW_MS,
             end_ms: 0,
+            yolo: policy.mode.is_yolo(),
         }
     }
 
@@ -138,100 +268,103 @@ impl InstantClip {
 
     /// Hand the recent window over as a file of its own.
     ///
-    /// The window is cut at the newest picture the ring holds and at the key
-    /// frame that opens it, so the file starts where a player can start
-    /// decoding. A window that holds no picture writes no file, and the
-    /// receipt says so rather than claiming a clip that is not there.
+    /// The window is snapshotted at the newest picture the ring holds and at
+    /// the key frame that opens it, written to a private sibling staging file,
+    /// synced, and published to `target` atomically without replacing or
+    /// deleting an existing file before any packets are removed from the ring.
+    /// A window that holds no picture writes no file, and a write, collision,
+    /// or publication failure leaves both any existing file at `target` and
+    /// the ring completely intact so the save can be retried to a free path.
     pub fn save(&mut self, target: &Path, title: &str) -> R<FlushedClip> {
-        let clip = self
-            .ring
-            .flush(self.end_ms, self.window_ms)
-            .map_err(|e| e.to_string())?;
-        if clip.packets.is_empty() {
-            return Ok(clip);
-        }
-        let tags = MediaTags {
-            title: title.to_string(),
-            ..MediaTags::default()
-        };
-        let mut writer =
-            Mp4Writer::create(target, self.width, self.height, self.fps, &tags, &[])?;
-        for packet in &clip.packets {
-            match packet.kind {
-                PacketKind::Config => writer.set_video_config(packet.bytes.clone()),
-                PacketKind::KeyFrame | PacketKind::DeltaFrame => writer
-                    .write_video_sample(&packet.bytes, packet.kind == PacketKind::KeyFrame)?,
-                PacketKind::Audio | PacketKind::AudioAux(_) => {}
+        self.save_with_publisher(
+            target,
+            title,
+            disc_os_ffi::fs::atomic_move_no_replace,
+            |src, dst| std::fs::hard_link(src, dst),
+        )
+    }
+
+    fn save_with_publisher<M, L>(
+        &mut self,
+        target: &Path,
+        title: &str,
+        try_atomic_move: M,
+        try_hard_link: L,
+    ) -> R<FlushedClip>
+    where
+        M: FnOnce(&Path, &Path) -> std::io::Result<()>,
+        L: FnOnce(&Path, &Path) -> std::io::Result<()>,
+    {
+        let width = self.width;
+        let height = self.height;
+        let fps = self.fps;
+        let yolo = self.yolo;
+        let title = title.to_string();
+        self.ring.flush_after(self.end_ms, self.window_ms, |clip| {
+            if clip.packets.is_empty() {
+                return Ok(());
             }
-        }
-        writer.finish()?;
-        Ok(clip)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::media_pipeline::mp4::read_tracks;
-    use crate::replay_buffer::CaptureMode;
-
-    /// One AVCC sample carrying a single production NAL unit, so the
-    /// writer's own playback-only rule accepts the picture.
-    fn sample(nal_type: u8) -> Vec<u8> {
-        vec![0, 0, 0, 2, nal_type, 0x80]
-    }
-
-    fn scratch(tag: &str) -> std::path::PathBuf {
-        let stamp = std::time::SystemTime::now()
-            .duration_since(std::time::SystemTime::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0);
-        let dir = std::env::temp_dir().join(format!("capture-replay-{stamp}-{tag}"));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).expect("scratch");
-        dir
-    }
-
-    #[test]
-    fn a_window_that_holds_nothing_saves_no_clip() {
-        let dir = scratch("empty");
-        let mut clip = InstantClip::new(CaptureMode::Basic, 64, 64, 25, vec![1, 2, 3]);
-        assert_eq!(clip.window().packet_count, 0);
-        let receipt = clip
-            .save(&dir.join("clip.mp4"), "Clip")
-            .expect("an empty window is answered honestly");
-        assert_eq!(receipt.packet_count, 0);
-        assert!(!dir.join("clip.mp4").exists());
-    }
-
-    #[test]
-    fn the_recent_window_is_saved_as_a_playable_clip() {
-        let dir = scratch("saved");
-        // The configuration record and three pictures: a key frame that opens
-        // the window and the differences that follow it.
-        let mut clip = InstantClip::new(CaptureMode::Professional, 64, 64, 25, vec![0x01, 0x42, 0xFF]);
-        clip.push_picture(0, &sample(5), true).expect("the picture is kept");
-        clip.push_picture(40, &sample(1), false)
-            .expect("the difference is kept");
-        clip.push_picture(80, &sample(1), false)
-            .expect("the difference is kept");
-        let held = clip.window();
-        assert_eq!(held.mode, CaptureMode::Professional);
-        assert_eq!(held.packet_count, 4);
-        assert!(held.starts_at_keyframe);
-
-        let target = dir.join("clip.mp4");
-        let receipt = clip.save(&target, "Clip").expect("the clip is saved");
-        assert!(target.is_file());
-        assert_eq!(receipt.mode, CaptureMode::Professional);
-        assert_eq!(receipt.packet_count, 4);
-        assert_eq!(receipt.video_packet_count, 3);
-        assert!(receipt.starts_at_keyframe);
-        assert!(!receipt.front_trimmed);
-        assert_eq!(receipt.duration_ms, 80);
-
-        let tracks = read_tracks(&target).expect("the clip is read back");
-        assert_eq!(tracks.len(), 1);
-        assert!(tracks[0].is_video());
+            match std::fs::symlink_metadata(target) {
+                Ok(meta) if meta.is_dir() => {
+                    return Err(format!(
+                        "Cannot save replay clip: target {} is a directory",
+                        target.display()
+                    ));
+                }
+                Ok(_) => {
+                    return Err(format!(
+                        "Cannot save replay clip: target {} already exists",
+                        target.display()
+                    ));
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(err) => {
+                    return Err(format!(
+                        "Cannot inspect replay clip target {}: {err}",
+                        target.display()
+                    ));
+                }
+            }
+            let parent = match target.parent() {
+                Some(p) if !p.as_os_str().is_empty() => p,
+                _ => Path::new("."),
+            };
+            let (file, mut staging) = create_sibling_staging_file(parent, target)
+                .map_err(|e| format!("Cannot create replay clip staging file: {e}"))?;
+            let tags = MediaTags {
+                title,
+                ..MediaTags::default()
+            };
+            let mut writer =
+                Mp4Writer::create_with_file(staging.path(), file, width, height, fps, &tags, &[])?;
+            writer.set_yolo(yolo)?;
+            for packet in &clip.packets {
+                match packet.kind {
+                    PacketKind::Config => writer.set_video_config(packet.bytes.clone()),
+                    PacketKind::KeyFrame | PacketKind::DeltaFrame => writer
+                        .write_video_sample(&packet.bytes, packet.kind == PacketKind::KeyFrame)?,
+                    PacketKind::Audio | PacketKind::AudioAux(_) => {}
+                }
+            }
+            writer.finish()?;
+            std::fs::OpenOptions::new()
+                .write(true)
+                .open(staging.path())
+                .and_then(|f| f.sync_data())
+                .map_err(|e| {
+                    format!(
+                        "Cannot sync replay clip staging file {}: {e}",
+                        staging.path().display()
+                    )
+                })?;
+            publish_staged_clip_no_replace_with(
+                &mut staging,
+                target,
+                try_atomic_move,
+                try_hard_link,
+            )
+            .map_err(|e| format!("Cannot publish replay clip to {}: {e}", target.display()))?;
+            Ok(())
+        })
     }
 }

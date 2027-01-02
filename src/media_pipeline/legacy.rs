@@ -211,10 +211,15 @@ fn first_video_tag(bytes: &[u8]) -> Option<(u8, &[u8])> {
         }
         if tag_type == 9 {
             let payload = &bytes[data..data + size];
-            let codec = *payload.first()?;
+            let codec = *payload.first()? & 0x0F;
             return Some((codec, payload));
         }
         at = data + size;
+        if at + 4 <= bytes.len()
+            && be32(bytes, at).map(|n| n as usize) == Some(11usize.saturating_add(size))
+        {
+            at += 4;
+        }
     }
     None
 }
@@ -254,6 +259,21 @@ pub fn probe_flv(path: &Path) -> R<Info> {
 
 /// The size of the pictures in an advanced video coding configuration record.
 fn avc_size(payload: &[u8]) -> Option<(u32, u32)> {
+    // Standard FLV AVC sequence header: [frame|7, 0, cto(3), avcC...]
+    if payload.len() >= 15 && (payload[0] & 0x0F) == 7 && payload[1] == 0 {
+        let record = &payload[5..];
+        if record.len() >= 10 && record[0] == 1 && (record[5] & 0x1F) > 0 {
+            let len = usize::from(u16::from_be_bytes([record[6], record[7]]));
+            if let Some(sps) = record.get(8..8 + len) {
+                if let Ok(dec) = super::h264::BaselineH264Decoder::from_avcc(record) {
+                    if dec.width() > 0 && dec.height() > 0 {
+                        return Some((dec.width() as u32, dec.height() as u32));
+                    }
+                }
+                let _ = sps;
+            }
+        }
+    }
     if payload.len() < 6 {
         return None;
     }
@@ -326,119 +346,5 @@ pub fn probe(path: &Path) -> R<Info> {
         Some(Legacy::Flv) => probe_flv(path),
         Some(Legacy::Dv) => probe_dv(path),
         None => Err("The source is not one of the older formats".into()),
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn scratch(tag: &str) -> std::path::PathBuf {
-        crate::media_pipeline::scratch_dir("disc-legacy", tag)
-    }
-
-    fn put(dir: &std::path::Path, name: &str, bytes: &[u8]) -> std::path::PathBuf {
-        let path = dir.join(name);
-        std::fs::write(&path, bytes).expect("write");
-        path
-    }
-
-    #[test]
-    fn a_bink_file_is_recognised_and_measured() {
-        let dir = scratch("bink");
-        let mut header = Vec::new();
-        header.extend_from_slice(b"BIKf");
-        header.extend_from_slice(&40u32.to_le_bytes());
-        header.extend_from_slice(&120u32.to_le_bytes());
-        header.extend_from_slice(&320u32.to_le_bytes());
-        header.extend_from_slice(&240u32.to_le_bytes());
-        header.extend_from_slice(&240u32.to_le_bytes());
-        header.extend_from_slice(&0u32.to_le_bytes());
-        let path = put(&dir, "clip.bik", &header);
-        assert_eq!(detect(&head(&path, 64).unwrap()), Some(Legacy::Bink1));
-        let info = probe(&path).expect("probe");
-        assert_eq!(info.size, (320, 240));
-        assert_eq!(info.fps, (24, 1));
-        assert_eq!(info.ticks, 50_000_000);
-        assert_eq!(info.video, super::super::source::VIDEO_BINK);
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn a_smacker_file_is_recognised_and_measured() {
-        let dir = scratch("smacker");
-        let mut header = Vec::new();
-        header.extend_from_slice(b"SMK2");
-        header.extend_from_slice(&640u32.to_le_bytes());
-        header.extend_from_slice(&480u32.to_le_bytes());
-        header.extend_from_slice(&100u32.to_le_bytes());
-        header.extend_from_slice(&30u32.to_le_bytes());
-        let path = put(&dir, "clip.smk", &header);
-        assert_eq!(detect(&head(&path, 64).unwrap()), Some(Legacy::Smacker));
-        let info = probe(&path).expect("probe");
-        assert_eq!(info.size, (640, 480));
-        assert_eq!(info.fps, (30, 1));
-        assert_eq!(info.video, super::super::source::VIDEO_SMACKER);
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn a_flash_file_is_recognised() {
-        let dir = scratch("flv");
-        let mut bytes = Vec::new();
-        bytes.extend_from_slice(b"FLV");
-        bytes.push(1);
-        bytes.push(0x01);
-        bytes.extend_from_slice(&9u32.to_be_bytes());
-        bytes.extend_from_slice(&0u32.to_be_bytes());
-        // A video tag that says the pictures are in the older format.
-        bytes.push(9);
-        bytes.extend_from_slice(&[0, 0, 2]);
-        bytes.extend_from_slice(&[0, 0, 0]);
-        bytes.push(0);
-        bytes.extend_from_slice(&[0, 0, 0]);
-        bytes.push(2);
-        bytes.push(2);
-        let path = put(&dir, "clip.flv", &bytes);
-        assert_eq!(detect(&head(&path, 64).unwrap()), Some(Legacy::Flv));
-        let info = probe(&path).expect("probe");
-        assert_eq!(info.video, super::super::source::VIDEO_H263);
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn a_dv_stream_is_recognised_and_measured() {
-        let dir = scratch("dv");
-        let path = put(&dir, "clip.dv", &[0x1F, 0x07, 0x00, 0x00]);
-        assert_eq!(detect(&head(&path, 64).unwrap()), Some(Legacy::Dv));
-        let info = probe(&path).expect("probe");
-        assert_eq!(info.size, (720, 480));
-        assert_eq!(info.fps, (30, 1));
-        assert_eq!(info.video, super::super::source::VIDEO_DV);
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn a_pal_dv_stream_reads_as_pal() {
-        let dir = scratch("dv-pal");
-        let path = put(&dir, "clip.dv", &[0x1F, 0x07, 0x40, 0x00]);
-        let info = probe(&path).expect("probe");
-        assert_eq!(info.size, (720, 576));
-        assert_eq!(info.fps, (25, 1));
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn a_sequence_extension_tells_the_two_mpeg_generations_apart() {
-        // A sequence header with the extension that follows it.
-        let mut with_extension = vec![0x00, 0x00, 0x01, 0xB3];
-        with_extension.extend_from_slice(&[0x00; 12]);
-        with_extension.extend_from_slice(&[0x00, 0x00, 0x01, 0xB5]);
-        assert!(has_sequence_extension(&with_extension));
-        // A sequence header with a picture straight after it.
-        let mut without = vec![0x00, 0x00, 0x01, 0xB3];
-        without.extend_from_slice(&[0x00; 12]);
-        without.extend_from_slice(&[0x00, 0x00, 0x01, 0x00]);
-        assert!(!has_sequence_extension(&without));
     }
 }

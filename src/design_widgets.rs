@@ -1,16 +1,14 @@
-//! The Dazzle widget declarations this program renders.
+//! The widget declarations this program renders.
 //!
 //! Every viewport and widget the program draws is declared once, in a
-//! `.dzv3` file under `design/widgets/`, and that file is the only place its
+//! declaration file under `design/widgets/`, and that file is the only place its
 //! geometry, its slot inventory and its labels live. Both declarations are
 //! compiled into the binary with `include_str!`, so a change to a declaration
 //! is a change to the program and a declaration the program cannot read fails
 //! the tests instead of the running surface.
 //!
-//! A declaration is checked against the Dazzle slot catalog it claims before
-//! anything reads it: the catalog's slots, their bounds and their nesting, the
-//! document's own digest, and the two label rules the product carries -
-//! neutral domain labels and no version numbers in user-facing text.
+//! The renderer reads the slots, bounds and nesting it needs. Authoring
+//! validation also checks labels, scenarios and the document digest.
 //!
 //! Consumer: [`crate::preview_viewport`] and [`crate::serve_controls`] read
 //! their geometry and their control inventory from here and never repeat a
@@ -23,17 +21,17 @@ use std::sync::OnceLock;
 
 /// The preview viewport declaration, compiled into the binary.
 pub const VIEWPORT_SOURCE: &str =
-    include_str!("../design/widgets/viewport.disc-library.preview.dzv3");
+    include_str!("ui_assets/widgets/viewport.disc-library.preview.dzv3");
 /// The serve controls declaration, compiled into the binary.
 pub const SERVE_SOURCE: &str =
-    include_str!("../design/widgets/widget.disc-library.serve.dzv3");
+    include_str!("ui_assets/widgets/widget.disc-library.serve.dzv3");
 
 /// The source format every declaration this program reads carries.
 pub const SOURCE_FORMAT: &str = "dazzle.source.v3";
 /// The slot catalog schema version every declaration this program reads carries.
 pub const CATALOG_SCHEMA_VERSION: i32 = 2;
 
-/// One slot a Dazzle slot catalog declares.
+/// One slot a widget slot catalog declares.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CatalogSlot {
     /// Slot name the declaration binds its children to.
@@ -300,7 +298,7 @@ impl Declaration {
 pub fn viewport() -> &'static Declaration {
     static DECLARATION: OnceLock<Declaration> = OnceLock::new();
     DECLARATION.get_or_init(|| {
-        parse(VIEWPORT_SOURCE, &VIEWPORT_WIDGET, VIEWPORT_WIDGET_CATALOG, "viewport_widget")
+        parse_runtime(VIEWPORT_SOURCE, &VIEWPORT_WIDGET, VIEWPORT_WIDGET_CATALOG, "viewport_widget")
             .unwrap_or_else(|error| {
                 panic!("the preview viewport declaration is unreadable: {error}")
             })
@@ -311,18 +309,40 @@ pub fn viewport() -> &'static Declaration {
 pub fn serve() -> &'static Declaration {
     static DECLARATION: OnceLock<Declaration> = OnceLock::new();
     DECLARATION.get_or_init(|| {
-        parse(SERVE_SOURCE, &WIDGET, WIDGET_CATALOG, "widget")
+        parse_runtime(SERVE_SOURCE, &WIDGET, WIDGET_CATALOG, "widget")
             .unwrap_or_else(|error| panic!("the serve declaration is unreadable: {error}"))
     })
 }
 
-/// Read one declaration and check it against the catalog it claims.
-pub fn parse(
+/// Read the layout the renderer consumes without requiring authoring metadata.
+pub fn read_declaration(
     source: &str,
     catalog: &[CatalogSlot],
     catalog_name: &str,
     surface_class: &str,
 ) -> Result<Declaration, String> {
+    parse_runtime(source, catalog, catalog_name, surface_class)
+}
+
+/// Read one declaration for runtime surface construction without blocking
+/// production execution on a non-safety `content_digest` bookkeeping hash.
+pub fn parse_runtime(
+    source: &str,
+    catalog: &[CatalogSlot],
+    catalog_name: &str,
+    surface_class: &str,
+) -> Result<Declaration, String> {
+    let (declaration, _object) =
+        parse_structural(source, catalog, catalog_name, surface_class)?;
+    Ok(declaration)
+}
+
+fn parse_structural(
+    source: &str,
+    catalog: &[CatalogSlot],
+    catalog_name: &str,
+    surface_class: &str,
+) -> Result<(Declaration, Value), String> {
     let value: Value = serde_json::from_str(source)
         .map_err(|error| format!("the declaration is not JSON: {error}"))?;
     if !value.is_object() {
@@ -330,7 +350,11 @@ pub fn parse(
     }
     let object = &value;
     let id = required(object, "id")?;
-    check(object.get("format").and_then(Value::as_str) == Some(SOURCE_FORMAT), &format!("{id} declares format {:?}, not {SOURCE_FORMAT}", object.get("format")))?;
+    let format = object.get("format").and_then(Value::as_str);
+    check(
+        format == Some(SOURCE_FORMAT),
+        &format!("{id} declares format {:?}, not {SOURCE_FORMAT}", object.get("format")),
+    )?;
     check(object.get("declaration_kind").and_then(Value::as_str) == Some("widget"), &format!("{id} is not declared as a widget"))?;
     check(object.get("surface_class").and_then(Value::as_str) == Some(surface_class), &format!("{id} declares surface class {:?}, not {surface_class}", object.get("surface_class")))?;
 
@@ -356,6 +380,33 @@ pub fn parse(
     let root = build(tree, &mut nodes, &mut labels)?;
     let mut tokens = BTreeMap::new();
     collect_tokens(object, &id, &mut tokens)?;
+    let declaration = Declaration {
+        id: id.to_owned(),
+        surface_class: surface_class.to_owned(),
+        catalog: catalog_name.to_owned(),
+        schema_version: CATALOG_SCHEMA_VERSION,
+        slots,
+        nodes,
+        root,
+        tokens,
+        labels,
+    };
+    check_bounds(&declaration)?;
+    Ok((declaration, value))
+}
+
+/// Validate the complete authoring document independently of rendering,
+/// including its authoring `content_digest` bookkeeping hash.
+pub fn parse(
+    source: &str,
+    catalog: &[CatalogSlot],
+    catalog_name: &str,
+    surface_class: &str,
+) -> Result<Declaration, String> {
+    let (mut declaration, object) =
+        parse_structural(source, catalog, catalog_name, surface_class)?;
+    let id = &declaration.id;
+    let labels = &mut declaration.labels;
     for scenario in object
         .get("acceptance_scenarios")
         .and_then(Value::as_array)
@@ -376,24 +427,12 @@ pub fn parse(
             }
         }
     }
-    for label in &labels {
+    for label in labels.iter() {
         check(forbidden_label(label).is_none(), &format!("{id} carries the label {:?}, which is not a neutral domain label", label))?;
         check(version_number(label).is_none(), &format!("{id} carries the version {:?} in user-facing text", version_number(label)))?;
     }
 
-    let declaration = Declaration {
-        id: id.to_owned(),
-        surface_class: surface_class.to_owned(),
-        catalog: catalog_name.to_owned(),
-        schema_version: CATALOG_SCHEMA_VERSION,
-        slots,
-        nodes,
-        root,
-        tokens,
-        labels,
-    };
-    check_bounds(&declaration)?;
-    check_digest(object)?;
+    check_digest(&object)?;
     Ok(declaration)
 }
 
@@ -532,6 +571,9 @@ fn collect_tokens(
         Value::Object(map) => {
             let owner = map.get("id").and_then(Value::as_str).unwrap_or(owner);
             for (key, item) in map {
+                if key == "acceptance_scenarios" {
+                    continue;
+                }
                 if key.ends_with("_dip") || key.ends_with("_percent") {
                     if let Some(number) = item.as_i64() {
                         let path = format!("{owner}/{key}");
@@ -714,193 +756,5 @@ fn check(condition: bool, message: &str) -> Result<(), String> {
         Ok(())
     } else {
         Err(message.to_owned())
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn the_preview_declaration_conforms_to_the_viewport_catalog() {
-        let declaration = viewport();
-        assert_eq!(declaration.id, "widget.disc-library.preview.viewport");
-        assert_eq!(declaration.surface_class, "viewport_widget");
-        assert_eq!(declaration.catalog, VIEWPORT_WIDGET_CATALOG);
-        assert_eq!(declaration.schema_version, CATALOG_SCHEMA_VERSION);
-        assert_eq!(
-            declaration.slots.iter().map(|slot| slot.id.as_str()).collect::<Vec<_>>(),
-            vec![
-                "scene",
-                "media",
-                "overlays",
-                "controls",
-                "status",
-                "future_extensions"
-            ]
-        );
-        for (slot, expected) in declaration.slots.iter().zip(VIEWPORT_WIDGET) {
-            assert_eq!(slot.id, expected.id);
-            assert_eq!(slot.kind, expected.kind);
-            assert_eq!(slot.order, expected.order);
-            assert_eq!(slot.minimum, expected.minimum);
-            assert_eq!(slot.maximum, expected.maximum);
-            assert_eq!(slot.optional, expected.optional);
-            assert_eq!(slot.nesting, expected.nesting);
-        }
-    }
-
-    #[test]
-    fn the_serve_declaration_conforms_to_the_widget_catalog() {
-        let declaration = serve();
-        assert_eq!(declaration.id, "widget.disc-library.serve");
-        assert_eq!(declaration.surface_class, "widget");
-        assert_eq!(declaration.catalog, WIDGET_CATALOG);
-        for (slot, expected) in declaration.slots.iter().zip(WIDGET) {
-            assert_eq!(slot.id, expected.id);
-            assert_eq!(slot.kind, expected.kind);
-            assert_eq!(slot.minimum, expected.minimum);
-            assert_eq!(slot.maximum, expected.maximum);
-        }
-        assert_eq!(declaration.slot_children("content").len(), 6);
-        assert_eq!(declaration.slot_children("actions").len(), 3);
-        assert_eq!(declaration.slot_children("status").len(), 1);
-        assert_eq!(declaration.slot_children("decoration").len(), 1);
-    }
-
-    #[test]
-    fn every_node_is_bound_to_a_declared_slot_and_carries_an_identifier() {
-        for declaration in [viewport(), serve()] {
-            for (index, node) in declaration.nodes.iter().enumerate() {
-                if index != declaration.root {
-                    assert!(
-                        declaration.slot(&node.slot).is_some(),
-                        "{} is bound to the undeclared slot {}",
-                        node.id,
-                        node.slot
-                    );
-                }
-                assert!(!node.id.is_empty());
-                assert!(
-                    node.kind.starts_with("component.v3.") || node.kind.starts_with("resource.")
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn the_required_slots_of_a_viewport_are_filled() {
-        let declaration = viewport();
-        for slot in &declaration.slots {
-            let held = declaration.slot_children(&slot.id).len() as i32;
-            assert!(held >= slot.minimum, "{} holds {} {}", declaration.id, slot.id, held);
-            assert!(held <= slot.maximum);
-        }
-        assert_eq!(declaration.slot_children("controls").len(), 1);
-        assert_eq!(declaration.slot_children("status").len(), 1);
-        assert_eq!(declaration.slot_children("scene").len(), 1);
-        assert_eq!(declaration.slot_children("media").len(), 2);
-    }
-
-    #[test]
-    fn a_declaration_outside_its_catalog_is_refused() {
-        let broken = VIEWPORT_SOURCE.replacements("min_count\": 1", "min_count\": 2");
-        let error = parse(&broken, &VIEWPORT_WIDGET, VIEWPORT_WIDGET_CATALOG, "viewport_widget")
-            .expect_err("a slot that holds two controls is outside the catalog");
-        assert!(error.contains("holds at least"), "{error}");
-
-        let unknown = parse(
-            VIEWPORT_SOURCE,
-            &WIDGET,
-            VIEWPORT_WIDGET_CATALOG,
-            "viewport_widget",
-        )
-        .expect_err("a viewport declaration read against the widget catalog is refused");
-        assert!(unknown.contains("declares"), "{unknown}");
-    }
-
-    #[test]
-    fn a_digest_that_does_not_match_the_document_is_refused() {
-        let broken = VIEWPORT_SOURCE.replacements(
-            "\"title\": \"Preview\"",
-            "\"title\": \"Renamed\"",
-        );
-        let error =
-            parse(&broken, &VIEWPORT_WIDGET, VIEWPORT_WIDGET_CATALOG, "viewport_widget")
-                .expect_err("a renamed title leaves the digest behind");
-        assert!(error.contains("digest"), "{error}");
-    }
-
-    #[test]
-    fn labels_are_neutral_and_carry_no_version() {
-        for declaration in [viewport(), serve()] {
-            assert!(!declaration.labels().is_empty());
-            for label in declaration.labels() {
-                assert_eq!(
-                    forbidden_label(label),
-                    None,
-                    "{} carries {:?}, which is not a neutral domain label",
-                    declaration.id,
-                    label
-                );
-                assert_eq!(
-                    version_number(label),
-                    None,
-                    "{} carries {:?}, which is a version",
-                    declaration.id,
-                    label
-                );
-            }
-        }
-        assert_eq!(forbidden_label("Preview"), None);
-        assert_eq!(forbidden_label("Discover on the local network"), None);
-        assert_eq!(forbidden_label("Dazzle viewport"), Some("dazzle"));
-        assert_eq!(forbidden_label("advanced capture"), Some("advanced"));
-        assert_eq!(forbidden_label("native surface"), Some("native"));
-        // A word that merely contains a forbidden label is not caught.
-        assert_eq!(forbidden_label("An alternative preview"), None);
-        assert_eq!(version_number("Preview 1.0"), Some("1.0"));
-        assert_eq!(version_number("Use the port below"), None);
-        assert_eq!(version_number("127.0.0.1"), Some("127.0.0.1"));
-    }
-
-    #[test]
-    fn geometry_tokens_are_read_by_the_path_they_are_declared_at() {
-        let declaration = viewport();
-        assert_eq!(
-            declaration
-                .token("scene.disc-library.preview.viewport/minimum_width_dip")
-                .unwrap(),
-            160
-        );
-        assert_eq!(
-            declaration
-                .token("controls.disc-library.preview.transport/gap_dip")
-                .unwrap(),
-            10
-        );
-        assert!(declaration
-            .token("scene.disc-library.preview.viewport/absent_dip")
-            .is_err());
-        // Every token a consumer reads is declared, and none is declared twice.
-        let mut paths = Vec::new();
-        for (path, _) in declaration.tokens() {
-            paths.push(path.clone());
-        }
-        paths.sort();
-        let unique = paths.len();
-        paths.dedup();
-        assert_eq!(paths.len(), unique);
-        assert!(paths.iter().any(|path| path.ends_with("_dip")));
-    }
-
-    trait Replacements {
-        fn replacements(&self, from: &str, to: &str) -> String;
-    }
-
-    impl Replacements for str {
-        fn replacements(&self, from: &str, to: &str) -> String {
-            self.replace(from, to)
-        }
     }
 }

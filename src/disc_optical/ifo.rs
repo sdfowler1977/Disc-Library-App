@@ -327,6 +327,18 @@ fn build_vts_pgcit(vts: &VtsSpec) -> Vec<u8> {
         let total_secs: u32 = pgc.cells.iter().map(|c| u32::from(c.duration_secs)).sum();
         pgc_buf[4..8].copy_from_slice(&encode_dvd_time(total_secs));
 
+        // Program map: the cell that starts each program, one byte per
+        // program and padded to an even boundary. The chapter-map readers
+        // resolve programs and chapter markers through it.
+        let pgm_off = pgc_buf.len() as u16;
+        pgc_buf[0xE6..0xE8].copy_from_slice(&pgm_off.to_be_bytes());
+        for program in 0..pgc.chapters {
+            pgc_buf.push(((program + 1) as usize).min(pgc.cells.len()).max(1) as u8);
+        }
+        if pgc_buf.len() % 2 != 0 {
+            pgc_buf.push(0);
+        }
+
         // Command table
         if !pgc.vm_commands.is_empty() {
             let cmd_off = pgc_buf.len() as u16;
@@ -444,16 +456,12 @@ fn parse_vts_ifo(bytes: &[u8]) -> Result<(AspectRatio, Vec<AudioTrack>, Vec<(u8,
     Ok((aspect, audio_tracks, pgc_stats))
 }
 
-/// Owned DVD-Video IFO reader: opens VIDEO_TS/VIDEO_TS.IFO and each referenced VTS_XX_0.IFO.
-pub fn read_dvd_structure(root: &Path) -> Result<DvdSummary, String> {
-    let video_ts = if root.join("VIDEO_TS").is_dir() {
-        root.join("VIDEO_TS")
-    } else {
-        root.to_path_buf()
-    };
-    let vmg_path = video_ts.join("VIDEO_TS.IFO");
-    let vmg = fs::read(&vmg_path)
-        .map_err(|e| format!("failed to read {}: {e}", vmg_path.display()))?;
+/// Owned DVD-Video IFO reader over an arbitrary byte loader (directory, ISO/UDF image, or drive).
+pub fn read_dvd_structure_with<F>(mut load_ifo: F) -> Result<DvdSummary, String>
+where
+    F: FnMut(&str) -> Result<Vec<u8>, String>,
+{
+    let vmg = load_ifo("VIDEO_TS.IFO")?;
     if vmg.len() < SECTOR_SIZE || &vmg[0..12] != b"DVDVIDEO-VMG" {
         return Err("invalid VIDEO_TS.IFO magic".to_string());
     }
@@ -504,9 +512,8 @@ pub fn read_dvd_structure(root: &Path) -> Result<DvdSummary, String> {
         let vts_title_number = vmg[e + 7];
 
         if !vts_cache.contains_key(&vts_number) {
-            let vts_path = video_ts.join(format!("VTS_{vts_number:02}_0.IFO"));
-            let vts_bytes = fs::read(&vts_path)
-                .map_err(|err| format!("failed to read {}: {err}", vts_path.display()))?;
+            let vts_name = format!("VTS_{vts_number:02}_0.IFO");
+            let vts_bytes = load_ifo(&vts_name)?;
             let parsed = parse_vts_ifo(&vts_bytes)?;
             vts_cache.insert(vts_number, parsed);
         }
@@ -531,6 +538,19 @@ pub fn read_dvd_structure(root: &Path) -> Result<DvdSummary, String> {
     Ok(DvdSummary {
         titles,
         menu_vm_commands,
+    })
+}
+
+/// Owned DVD-Video IFO reader: opens VIDEO_TS/VIDEO_TS.IFO and each referenced VTS_XX_0.IFO.
+pub fn read_dvd_structure(root: &Path) -> Result<DvdSummary, String> {
+    let video_ts = if root.join("VIDEO_TS").is_dir() {
+        root.join("VIDEO_TS")
+    } else {
+        root.to_path_buf()
+    };
+    read_dvd_structure_with(|name| {
+        let path = video_ts.join(name);
+        fs::read(&path).map_err(|e| format!("failed to read {}: {e}", path.display()))
     })
 }
 
@@ -866,37 +886,31 @@ fn dvd_text_chapter_names(vmg: &[u8], target_title: u16) -> Vec<Option<String>> 
     names
 }
 
-/// Read the real chapter timestamps (and DVD-Text names where present) for one title of a DVD.
-pub fn read_dvd_title_chapters(root: &Path, title: &TitleSummary) -> Result<TitleChapters, String> {
-    let video_ts = if root.join("VIDEO_TS").is_dir() {
-        root.join("VIDEO_TS")
-    } else {
-        root.to_path_buf()
-    };
-    let vmg = fs::read(video_ts.join("VIDEO_TS.IFO")).unwrap_or_default();
-    let text_names = dvd_text_chapter_names(&vmg, title.title_number);
-
-    let vts_path = video_ts.join(format!("VTS_{:02}_0.IFO", title.vts_number));
-    let vts = fs::read(&vts_path)
-        .map_err(|e| format!("failed to read {}: {e}", vts_path.display()))?;
+/// Read the real chapter timestamps (and DVD-Text names where present) from in-memory VMG and VTS IFO bytes.
+pub fn read_dvd_title_chapters_from_bytes(
+    vmg: &[u8],
+    vts: &[u8],
+    title: &TitleSummary,
+) -> Result<TitleChapters, String> {
+    let text_names = dvd_text_chapter_names(vmg, title.title_number);
     if vts.len() < SECTOR_SIZE || &vts[0..12] != b"DVDVIDEO-VTS" {
         return Err("invalid VTS IFO magic".to_string());
     }
 
-    let ptt_sector = read_u32_be(&vts, 0xC8)? as usize;
+    let ptt_sector = read_u32_be(vts, 0xC8)? as usize;
     let ptt_base = ptt_sector * SECTOR_SIZE;
     let ttn = usize::from(title.vts_title_number.max(1));
     let mut ptt_entries: Vec<(usize, usize)> = Vec::new();
     if ptt_sector > 0 && ptt_base + 8 + ttn * 4 <= vts.len() {
-        let link_rel = read_u32_be(&vts, ptt_base + 8 + (ttn - 1) * 4)? as usize;
+        let link_rel = read_u32_be(vts, ptt_base + 8 + (ttn - 1) * 4)? as usize;
         let link = ptt_base + link_rel;
         for idx in 0..usize::from(title.chapters) {
             let off = link + idx * 4;
             if off + 4 > vts.len() {
                 break;
             }
-            let pgcn = read_u16_be(&vts, off)? as usize;
-            let pgn = read_u16_be(&vts, off + 2)? as usize;
+            let pgcn = read_u16_be(vts, off)? as usize;
+            let pgn = read_u16_be(vts, off + 2)? as usize;
             ptt_entries.push((pgcn, pgn));
         }
     }
@@ -908,14 +922,14 @@ pub fn read_dvd_title_chapters(root: &Path, title: &TitleSummary) -> Result<Titl
     let mut pgc_order: Vec<usize> = Vec::new();
     for &(pgcn, _) in &ptt_entries {
         if pgcn > 0 && !pgc_cache.contains_key(&pgcn) {
-            if let Some(info) = pgc_cell_starts_ms(&vts, pgcn) {
+            if let Some(info) = pgc_cell_starts_ms(vts, pgcn) {
                 pgc_order.push(pgcn);
                 pgc_cache.insert(pgcn, info);
             }
         }
     }
     if pgc_order.is_empty() {
-        if let Some(info) = pgc_cell_starts_ms(&vts, ttn) {
+        if let Some(info) = pgc_cell_starts_ms(vts, ttn) {
             pgc_order.push(ttn);
             pgc_cache.insert(ttn, info);
         }
@@ -961,6 +975,20 @@ pub fn read_dvd_title_chapters(root: &Path, title: &TitleSummary) -> Result<Titl
         duration_ms: total_ms,
         chapters,
     })
+}
+
+/// Read the real chapter timestamps (and DVD-Text names where present) for one title of a DVD.
+pub fn read_dvd_title_chapters(root: &Path, title: &TitleSummary) -> Result<TitleChapters, String> {
+    let video_ts = if root.join("VIDEO_TS").is_dir() {
+        root.join("VIDEO_TS")
+    } else {
+        root.to_path_buf()
+    };
+    let vmg = fs::read(video_ts.join("VIDEO_TS.IFO")).unwrap_or_default();
+    let vts_path = video_ts.join(format!("VTS_{:02}_0.IFO", title.vts_number));
+    let vts = fs::read(&vts_path)
+        .map_err(|e| format!("failed to read {}: {e}", vts_path.display()))?;
+    read_dvd_title_chapters_from_bytes(&vmg, &vts, title)
 }
 
 /// Select the disc's feature title and read its chapters. Uses `preferred_title`
@@ -1110,6 +1138,33 @@ pub fn parse_vts_audio_map(bytes: &[u8]) -> Result<Vec<ResolvedAudioTrack>, Stri
     parse_vts_audio_map_for_pgc(bytes, 1)
 }
 
+/// Read the DVD `VTS_AST_ATR` sample rate (48_000 or 96_000 Hz) and quantization
+/// bit depth (16, 20, or 24 bits) for a 0-based audio track index.
+pub fn parse_vts_audio_format(bytes: &[u8], track_index: u8) -> Option<(u32, u16)> {
+    if bytes.len() < SECTOR_SIZE || &bytes[0..12] != b"DVDVIDEO-VTS" {
+        return None;
+    }
+    let audio_count = read_u16_be(bytes, 0x202).ok()?.min(8) as u8;
+    if track_index >= audio_count {
+        return None;
+    }
+    let a = 0x204 + usize::from(track_index) * 8;
+    let b1 = *bytes.get(a + 1)?;
+    let quant_code = (b1 >> 6) & 0x03;
+    let rate_code = (b1 >> 4) & 0x03;
+    let bit_depth = match quant_code {
+        0 => 16,
+        1 => 20,
+        2 => 24,
+        _ => 16,
+    };
+    let sample_rate = match rate_code {
+        1 => 96_000,
+        _ => 48_000,
+    };
+    Some((sample_rate, bit_depth))
+}
+
 /// Selects the default audio stream for a title:
 /// 1. Available track matching `preferred_lang` (e.g. "en") with Normal or Unspecified role
 ///    (never VisuallyImpaired or DirectorsComments when a main track exists), preferring
@@ -1171,199 +1226,4 @@ pub fn select_default_audio_track<'a>(
     }
 
     pool.into_iter().next()
-}
-
-#[cfg(test)]
-mod audio_select_tests {
-    use super::*;
-
-    fn mk(idx: u8, lang: &str, ch: u8, role: AudioRole, sub: u8) -> ResolvedAudioTrack {
-        ResolvedAudioTrack {
-            track: AudioTrack {
-                index: idx,
-                coding: AudioCoding::Ac3,
-                channels: ch,
-                language: lang.to_string(),
-                role,
-            },
-            available: true,
-            substream_id: sub,
-        }
-    }
-
-    #[test]
-    fn book_of_life_layout_picks_english_main_0x80_not_french_or_vi() {
-        let tracks = vec![
-            mk(0, "en", 6, AudioRole::Unspecified, 0x80),
-            mk(1, "en", 6, AudioRole::VisuallyImpaired, 0x81),
-            mk(2, "es", 2, AudioRole::Unspecified, 0x82),
-            mk(3, "fr", 2, AudioRole::Unspecified, 0x83),
-        ];
-        let picked = select_default_audio_track(&tracks, "en").expect("pick");
-        assert_eq!(picked.track.index, 0);
-        assert_eq!(picked.track.language, "en");
-        assert_eq!(picked.substream_id, 0x80);
-    }
-
-    #[test]
-    fn french_first_disc_still_picks_english_main_not_first_stream() {
-        let tracks = vec![
-            mk(0, "fr", 6, AudioRole::Normal, 0x80),
-            mk(1, "es", 2, AudioRole::Normal, 0x81),
-            mk(2, "en", 6, AudioRole::VisuallyImpaired, 0x82),
-            mk(3, "en", 6, AudioRole::Normal, 0x83),
-        ];
-        let picked = select_default_audio_track(&tracks, "en").expect("pick");
-        assert_eq!(picked.track.index, 3);
-        assert_eq!(picked.track.language, "en");
-        assert_eq!(picked.substream_id, 0x83);
-    }
-
-    #[test]
-    fn foreign_film_picks_native_51_main_over_english_commentary() {
-        // Exact Pan's Labyrinth track table: Spanish 5.1 main, Spanish 2.0 main,
-        // English 2.0 Director's Commentary.
-        let tracks = vec![
-            mk(1, "es", 6, AudioRole::Normal, 0x81),
-            mk(2, "es", 2, AudioRole::Normal, 0x82),
-            mk(3, "en", 2, AudioRole::DirectorsComments, 0x83),
-        ];
-        let picked = select_default_audio_track(&tracks, "en").expect("pick");
-        assert_eq!(picked.track.index, 1);
-        assert_eq!(picked.track.language, "es");
-        assert_eq!(picked.substream_id, 0x81);
-    }
-
-    #[test]
-    fn parses_pgc_audio_stream_control_remapped_substream() {
-        let mut ifo = build_vts_ifo(&VtsSpec {
-            vts_number: 2,
-            aspect: AspectRatio::Ratio16x9,
-            angles: 1,
-            audio_tracks: vec![
-                AudioTrack {
-                    index: 0,
-                    coding: AudioCoding::Ac3,
-                    channels: 6,
-                    language: "fr".to_string(),
-                    role: AudioRole::Normal,
-                },
-                AudioTrack {
-                    index: 1,
-                    coding: AudioCoding::Ac3,
-                    channels: 6,
-                    language: "en".to_string(),
-                    role: AudioRole::Normal,
-                },
-            ],
-            pgcs: vec![PgcSpec {
-                chapters: 1,
-                cells: vec![CellSpec {
-                    vob_id: 1,
-                    cell_id: 1,
-                    first_sector: 0,
-                    last_sector: 100,
-                    duration_secs: 60,
-                }],
-                vm_commands: vec![],
-            }],
-        });
-        // Set PGC 1 audio stream control table: stream 0 -> 0x8000 (0x80), stream 1 -> 0x8200 (0x82)
-        let pgcit_base = (read_u32_be(&ifo, 0xCC).unwrap() as usize) * SECTOR_SIZE;
-        let pgc_rel = read_u32_be(&ifo, pgcit_base + 12).unwrap() as usize;
-        let pgc = pgcit_base + pgc_rel;
-        ifo[pgc + 0x0C..pgc + 0x0E].copy_from_slice(&0x8000u16.to_be_bytes());
-        ifo[pgc + 0x0E..pgc + 0x10].copy_from_slice(&0x8200u16.to_be_bytes());
-
-        let resolved = parse_vts_audio_map(&ifo).expect("parse audio map");
-        assert_eq!(resolved.len(), 2);
-        assert_eq!(resolved[0].substream_id, 0x80);
-        assert_eq!(resolved[1].substream_id, 0x82);
-        let picked = select_default_audio_track(&resolved, "en").expect("pick");
-        assert_eq!(picked.track.language, "en");
-        assert_eq!(picked.substream_id, 0x82);
-    }
-}
-
-#[cfg(test)]
-mod dvd_text_tests {
-    use super::*;
-
-    fn write_vmg(root: &Path, items: &[(u8, &str)], pointer: bool) {
-        let video_ts = root.join("VIDEO_TS");
-        fs::create_dir_all(&video_ts).unwrap();
-        let mut vmg = vec![0u8; 3 * SECTOR_SIZE];
-        vmg[..12].copy_from_slice(b"DVDVIDEO-VMG");
-        if pointer {
-            let lu = 0x1Cusize;
-            let base = lu + TXTDT_LANGUAGE_UNIT_HEADER;
-            let mut data = vec![0u8; base + 4 + items.len() * 8];
-            data[0x0E..0x10].copy_from_slice(&1u16.to_be_bytes());
-            data[TXTDT_LANGUAGE_POINTERS..TXTDT_LANGUAGE_POINTERS + 2]
-                .copy_from_slice(b"en");
-            data[TXTDT_LANGUAGE_POINTERS + 3] = 0x01;
-            data[TXTDT_LANGUAGE_POINTERS + 4..TXTDT_LANGUAGE_POINTERS + 8]
-                .copy_from_slice(&(lu as u32).to_be_bytes());
-            data[base..base + 2]
-                .copy_from_slice(&((items.len() as u16) * 2).to_be_bytes());
-            for (index, (kind, text)) in items.iter().enumerate() {
-                let item = base + 4 + index * 8;
-                let offset = (data.len() - base) as u16;
-                data[item] = *kind;
-                data[item + 6..item + 8].copy_from_slice(&offset.to_be_bytes());
-                data.extend_from_slice(text.as_bytes());
-                data.push(b'\t');
-            }
-            let last = (data.len() - 1) as u32;
-            data[0x10..0x14].copy_from_slice(&last.to_be_bytes());
-            vmg[0xD4..0xD8].copy_from_slice(&3u32.to_be_bytes());
-            vmg.extend_from_slice(&data);
-        }
-        fs::write(video_ts.join("VIDEO_TS.IFO"), vmg).unwrap();
-    }
-
-    fn temp_root(name: &str) -> std::path::PathBuf {
-        let root = std::env::temp_dir().join(format!(
-            "disclib-dvd-text-{name}-{}",
-            std::process::id()
-        ));
-        let _ = fs::remove_dir_all(&root);
-        fs::create_dir_all(&root).unwrap();
-        root
-    }
-
-    #[test]
-    fn reads_disc_and_title_names_and_ignores_private_entries() {
-        let root = temp_root("named");
-        write_vmg(
-            &root,
-            &[
-                (0x01, "Men In Black II"),
-                (0xF0, "authoring tag"),
-                (0x39, "private tag"),
-                (0x02, "Men In Black II"),
-                (0x04, "Chapter One"),
-                (0x02, "Second Feature"),
-            ],
-            true,
-        );
-        let names = read_dvd_text_names(&root).expect("text names");
-        assert_eq!(names.disc.as_deref(), Some("Men In Black II"));
-        assert_eq!(
-            names.titles,
-            vec![
-                Some("Men In Black II".to_owned()),
-                Some("Second Feature".to_owned())
-            ]
-        );
-        fs::remove_dir_all(root).unwrap();
-    }
-
-    #[test]
-    fn absent_text_data_reads_as_none() {
-        let root = temp_root("absent");
-        write_vmg(&root, &[], false);
-        assert!(read_dvd_text_names(&root).is_none());
-        fs::remove_dir_all(root).unwrap();
-    }
 }

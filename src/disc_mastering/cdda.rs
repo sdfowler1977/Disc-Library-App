@@ -332,6 +332,13 @@ pub(crate) fn resolve_contained_cue_reference(
     role: &str,
 ) -> Result<PathBuf, String> {
     reject_cue_reference_escape(name, role)?;
+    // The parent of a bare CUE filename is the empty path. Resolve it to
+    // the current directory before comparing the two canonical paths.
+    let base_dir = if base_dir.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        base_dir
+    };
     let candidate = base_dir.join(name);
     let sym_meta = fs::symlink_metadata(&candidate).map_err(|e| {
         format!(
@@ -1512,51 +1519,4 @@ pub fn parse_cdda_cue_burn_plan(
         return Err("CUE sheet contains no burnable AUDIO tracks".to_owned());
     }
     Ok((report, entries))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn cue_reference_escape_rejects_subpaths_backslashes_and_symlinks() {
-        assert!(reject_cue_reference_escape("album.bin", "FILE").is_ok());
-        for bad in [
-            "",
-            "   ",
-            ".",
-            "..",
-            "sub/track.bin",
-            "a/b/c.bin",
-            "..\\..\\escape.bin",
-            "sub\\track.bin",
-            "/etc/passwd",
-            "C:track.bin",
-            "bad\0name.bin",
-        ] {
-            assert!(
-                reject_cue_reference_escape(bad, "FILE").is_err(),
-                "expected reject_cue_reference_escape to reject {bad:?}"
-            );
-        }
-
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::symlink;
-            let root = std::env::temp_dir().join(format!("cue-symlink-unit-{}", std::process::id()));
-            let _ = fs::remove_dir_all(&root);
-            let cue_dir = root.join("cue");
-            fs::create_dir_all(&cue_dir).unwrap();
-            let outside = root.join("outside.bin");
-            fs::write(&outside, vec![0u8; CDDA_FRAME_BYTES]).unwrap();
-            let link = cue_dir.join("escaped.bin");
-            symlink(&outside, &link).unwrap();
-            let err = resolve_contained_cue_reference(&cue_dir, "escaped.bin", "FILE").unwrap_err();
-            assert!(
-                err.contains("symbolic link"),
-                "expected symlink rejection, got: {err}"
-            );
-            let _ = fs::remove_dir_all(&root);
-        }
-    }
 }

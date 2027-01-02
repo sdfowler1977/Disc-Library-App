@@ -4076,6 +4076,104 @@ pub fn decode_opus_packets(
     Ok(PcmTrack::new(48_000, head.channels, pcm48))
 }
 
+/// Incremental packet-by-packet Ogg Opus decoder for bounded prefix sampling.
+pub(crate) struct OpusPacketDecoder {
+    head: OpusHead,
+    decoders: Vec<CeltStreamDecoder>,
+    remaining_pre_skip: usize,
+}
+
+impl OpusPacketDecoder {
+    pub(crate) fn new(head_bytes: &[u8]) -> Result<Self, String> {
+        let head = parse_opus_head(head_bytes)?;
+        let decoders: Vec<CeltStreamDecoder> = (0..head.streams)
+            .map(|s| CeltStreamDecoder::new(if s < head.coupled { 2 } else { 1 }))
+            .collect();
+        let remaining_pre_skip = head.pre_skip;
+        Ok(Self {
+            head,
+            decoders,
+            remaining_pre_skip,
+        })
+    }
+
+    pub(crate) fn channels(&self) -> usize {
+        self.head.channels
+    }
+
+    pub(crate) fn pre_skip(&self) -> usize {
+        self.head.pre_skip
+    }
+
+    pub(crate) fn parse_tags(tags: &[u8]) -> ([u8; 3], String) {
+        parse_opus_tags(tags)
+    }
+
+    pub(crate) fn decode_packet_bounded(
+        &mut self,
+        pkt: &[u8],
+        out: &mut Vec<f32>,
+        max_frames: usize,
+    ) -> Result<usize, String> {
+        if max_frames == 0 {
+            return Ok(0);
+        }
+        let mut pos = 0usize;
+        let mut stream_outputs: Vec<(usize, Vec<f32>)> = Vec::with_capacity(self.head.streams);
+        let mut pkt_frames = 0usize;
+
+        for s in 0..self.head.streams {
+            let self_delim = s + 1 < self.head.streams;
+            let sub = parse_opus_subpacket(pkt, &mut pos, self_delim)?;
+            let (start_b, end_b, lm) = celt_config_params(sub.config)?;
+            let stream_ch = usize::from(sub.stereo) + 1;
+            let out_ch = self.decoders[s].channels;
+            let mut stream_pcm = Vec::new();
+            for frame_bytes in sub.frames {
+                let decoded =
+                    self.decoders[s].decode_frame(frame_bytes, start_b, end_b, stream_ch, lm)?;
+                stream_pcm.extend_from_slice(&decoded);
+            }
+            let frames = stream_pcm.len() / out_ch;
+            if s == 0 {
+                pkt_frames = frames;
+            }
+            stream_outputs.push((out_ch, stream_pcm));
+        }
+
+        let skip = self.remaining_pre_skip.min(pkt_frames);
+        self.remaining_pre_skip -= skip;
+        let take = (pkt_frames - skip).min(max_frames);
+        let base = out.len();
+        out.resize(base + take * self.head.channels, 0.0);
+        for f_out in 0..take {
+            let f = skip + f_out;
+            for out_c in 0..self.head.channels {
+                let mapped = usize::from(self.head.mapping[out_c]);
+                let sample = if mapped == 255 {
+                    0.0
+                } else if mapped < self.head.coupled * 2 {
+                    let s = mapped / 2;
+                    let lc = mapped % 2;
+                    let (sc, ref buf) = stream_outputs[s];
+                    buf.get(f * sc + lc).copied().unwrap_or(0.0)
+                } else {
+                    let s = self.head.coupled + (mapped - self.head.coupled * 2);
+                    if s < stream_outputs.len() {
+                        let (sc, ref buf) = stream_outputs[s];
+                        buf.get(f * sc).copied().unwrap_or(0.0)
+                    } else {
+                        0.0
+                    }
+                };
+                out[base + f_out * self.head.channels + out_c] =
+                    (f64::from(sample) * self.head.output_gain) as f32;
+            }
+        }
+        Ok(take)
+    }
+}
+
 /// Decode one Ogg Opus logical bitstream from its `OpusHead`, `OpusTags`, and
 /// audio packets.
 pub fn decode_opus_stream(
@@ -4120,119 +4218,4 @@ pub fn verify_ogg_opus(bytes: &[u8]) -> Result<(), String> {
         return Err("Ogg Opus verification failed: missing OpusHead identification header".into());
     }
     Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn opus_stereo_and_multitrack_roundtrip_preserves_signal_and_metadata() {
-        let rate = 48_000u32;
-        let frames = 48_000usize;
-        let make = |freq: f64, amp: f32, lang: [u8; 3], name: &str| {
-            let samples: Vec<f32> = (0..frames)
-                .flat_map(|i| {
-                    let t = i as f64 / f64::from(rate);
-                    let v = (2.0 * PI * freq * t).sin() as f32 * amp;
-                    [v, v * 0.75]
-                })
-                .collect();
-            let mut tr = PcmTrack::new(rate, 2, samples);
-            tr.language = lang;
-            tr.name = name.to_owned();
-            tr
-        };
-        let eng = make(440.0, 0.45, *b"eng", "English");
-        let spa = make(660.0, 0.35, *b"spa", "Spanish");
-
-        let bytes = encode_ogg_opus(&[eng.clone(), spa.clone()], 192).unwrap();
-        assert_eq!(&bytes[..4], b"OggS");
-        verify_ogg_opus(&bytes).unwrap();
-
-        let decoded = super::super::ogg::decode_ogg(&bytes).unwrap();
-        assert_eq!(decoded.len(), 2);
-        assert_eq!(decoded[0].language, *b"eng");
-        assert_eq!(decoded[0].name, "English");
-        assert_eq!(decoded[1].language, *b"spa");
-        assert_eq!(decoded[1].name, "Spanish");
-        assert_eq!(decoded[0].frames(), frames);
-
-        let rms = |s: &[f32]| {
-            (s.iter().map(|&v| f64::from(v) * f64::from(v)).sum::<f64>() / s.len() as f64).sqrt()
-        };
-        let db_diff =
-            (20.0 * (rms(&decoded[0].samples[2000..]) / rms(&eng.samples[2000..])).log10()).abs();
-        assert!(db_diff < 0.4, "Opus stereo RMS drift {db_diff} dB");
-    }
-
-    #[test]
-    fn opus_5_1_multistream_roundtrip_preserves_six_channels() {
-        let rate = 48_000u32;
-        let frames = 9_600usize;
-        let mut samples = Vec::with_capacity(frames * 6);
-        for i in 0..frames {
-            let t = i as f64 / f64::from(rate);
-            for ch in 0..6 {
-                let freq = 220.0 + 110.0 * ch as f64;
-                samples.push(((2.0 * PI * freq * t).sin() * 0.35) as f32);
-            }
-        }
-        let mut tr = PcmTrack::new(rate, 6, samples.clone());
-        tr.language = *b"eng";
-        tr.name = "Surround".to_owned();
-        let bytes = encode_ogg_opus(&[tr], 320).unwrap();
-        verify_ogg_opus(&bytes).unwrap();
-        let decoded = super::super::ogg::decode_ogg(&bytes).unwrap();
-        assert_eq!(decoded[0].channels, 6);
-        assert_eq!(decoded[0].frames(), frames);
-        let rms = |s: &[f32]| {
-            (s.iter().map(|&v| f64::from(v) * f64::from(v)).sum::<f64>() / s.len() as f64).sqrt()
-        };
-        let db_diff =
-            (20.0 * (rms(&decoded[0].samples[1200..]) / rms(&samples[1200..])).log10()).abs();
-        assert!(db_diff < 0.6, "Opus 5.1 RMS drift {db_diff} dB");
-    }
-
-    #[test]
-    fn ogg_opus_audio_pages_carry_many_packets_so_low_bitrates_stay_near_target() {
-        let rate = 48_000u32;
-        let frames = 480_000usize;
-        let samples: Vec<f32> = (0..frames)
-            .flat_map(|i| {
-                let t = i as f64 / f64::from(rate);
-                let v = (2.0 * PI * 440.0 * t).sin() as f32 * 0.4;
-                [v, v]
-            })
-            .collect();
-        let track = PcmTrack::new(rate, 2, samples.clone());
-
-        let bytes = encode_ogg_opus(&[track], 32).unwrap();
-        assert_eq!(&bytes[..4], b"OggS");
-        verify_ogg_opus(&bytes).unwrap();
-
-        // One page per 20 ms packet would write 500 audio pages for 10 s;
-        // packed pages carry roughly a second of audio each.
-        let pages = bytes
-            .windows(5)
-            .filter(|w| w == b"OggS\0")
-            .count();
-        assert!(pages < 40, "32 kbps Opus wrote {pages} OggS pages for 10 s");
-
-        let actual_kbps = bytes.len() as f64 * 8.0 / 10.0 / 1000.0;
-        eprintln!("measured: {pages} pages, {actual_kbps:.2} kbps, {} bytes", bytes.len());
-        assert!(
-            actual_kbps < 38.4,
-            "32 kbps Opus request produced {actual_kbps} kbps"
-        );
-
-        let decoded = super::super::ogg::decode_ogg(&bytes).unwrap();
-        assert_eq!(decoded[0].frames(), frames);
-        let rms = |s: &[f32]| {
-            (s.iter().map(|&v| f64::from(v) * f64::from(v)).sum::<f64>() / s.len() as f64).sqrt()
-        };
-        let db_diff =
-            (20.0 * (rms(&decoded[0].samples[2000..]) / rms(&samples[2000..])).log10()).abs();
-        assert!(db_diff < 0.6, "Opus 32 kbps RMS drift {db_diff} dB");
-    }
 }

@@ -1,6 +1,6 @@
 //! Direct3D command submission and tensor transfers for one DirectML tile.
 
-use super::{adapters, graph, half, Device};
+use super::{adapters, graph, half, interpolation, Device, ResampleKernel};
 use core::ffi::c_void;
 use core::mem::transmute;
 use core::ptr::{null, null_mut};
@@ -78,12 +78,12 @@ const BINDING_ID: Guid = Guid(
 unsafe extern "system" {
     fn CreateEventW(attributes: Raw, manual: i32, initial: i32, name: *const u16) -> Raw;
     fn WaitForSingleObject(handle: Raw, millis: u32) -> u32;
-    fn CloseHandle(handle: isize) -> i32;
     fn GlobalMemoryStatusEx(status: *mut MemoryStatus) -> i32;
     fn GetCurrentProcess() -> Raw;
     fn LoadLibraryExW(name: *const u16, file: Raw, flags: u32) -> Raw;
     fn FreeLibrary(module: Raw) -> i32;
 }
+use crate::win_kernel::CloseHandle;
 
 #[link(name = "psapi")]
 unsafe extern "system" {
@@ -141,11 +141,15 @@ fn resident_bytes() -> Option<u64> {
 
 static RESERVED_BYTES: AtomicU64 = AtomicU64::new(0);
 
-struct Reservation(u64);
+struct Reservation {
+    bytes: u64,
+    projected: u64,
+    guards: Vec<super::GraphReservation>,
+}
 
 impl Drop for Reservation {
     fn drop(&mut self) {
-        RESERVED_BYTES.fetch_sub(self.0, Ordering::AcqRel);
+        RESERVED_BYTES.fetch_sub(self.bytes, Ordering::AcqRel);
     }
 }
 
@@ -164,6 +168,10 @@ impl Drop for Com {
 
 struct CachedGraph {
     npu: bool,
+    device_name: String,
+    device_id: String,
+    dedicated_bytes: Option<u64>,
+    unified: bool,
     d3d: Com,
     graph: graph::CompiledGraph,
     persistent: Option<Com>,
@@ -179,8 +187,20 @@ unsafe impl Sync for CachedGraph {}
 
 #[derive(Default)]
 struct GraphCache {
-    entries: HashMap<(bool, String, u32, u32, u32, u32, u32), Arc<CachedGraph>>,
+    entries: HashMap<(bool, String, u32, u32, u32, u32, u32, u8), Arc<CachedGraph>>,
     clock: u64,
+    mode: Option<super::ComputeMemoryMode>,
+    policy_epoch: u64,
+}
+
+fn kernel_tag(kernel: Option<ResampleKernel>) -> u8 {
+    match kernel {
+        None => 0,
+        Some(ResampleKernel::Nearest) => 1,
+        Some(ResampleKernel::Bilinear) => 2,
+        Some(ResampleKernel::Bicubic) => 3,
+        Some(ResampleKernel::Lanczos3) => 4,
+    }
 }
 
 static GRAPHS: OnceLock<Mutex<GraphCache>> = OnceLock::new();
@@ -189,20 +209,122 @@ fn graphs() -> &'static Mutex<GraphCache> {
     GRAPHS.get_or_init(|| Mutex::new(GraphCache::default()))
 }
 
-fn reserve(cache: &mut GraphCache, bytes: u64) -> Result<Reservation, String> {
+fn mode_budget(total: u64, mode: super::ComputeMemoryMode) -> u64 {
+    match mode {
+        super::ComputeMemoryMode::Standard => total / 2,
+        super::ComputeMemoryMode::Performance | super::ComputeMemoryMode::Yolo => total,
+    }
+}
+
+fn ledger_device_id(id: &str) -> String {
+    format!("gpu:{id}")
+}
+
+
+fn reconcile_mode(cache: &mut GraphCache) {
+    let mode = super::JOB_MEMORY_MODE.with(std::cell::Cell::get);
+    let epoch = super::graph_policy_epoch();
+    if cache.mode != Some(mode) || cache.policy_epoch != epoch {
+        cache.entries.clear();
+        cache.mode = Some(mode);
+        cache.policy_epoch = epoch;
+    }
+}
+
+fn reserve(
+    cache: &mut GraphCache,
+    bytes: u64,
+    id: &str,
+    dedicated: Option<u64>,
+    unified: bool,
+) -> Result<Reservation, String> {
+    reserve_pools(cache, bytes, 0, id, dedicated, unified)
+}
+
+/// Upload and readback heaps draw on system RAM even on a discrete adapter.
+/// Only the default heap and operator scratch use device-local memory.
+fn physical_charges(device: u64, staging: u64, unified: bool) -> Result<(u64, u64), String> {
+    if unified {
+        Ok((
+            0,
+            device
+                .checked_add(staging)
+                .ok_or("shared graph storage overflow")?,
+        ))
+    } else {
+        Ok((device, staging))
+    }
+}
+
+fn reserve_pools(
+    cache: &mut GraphCache,
+    device: u64,
+    staging: u64,
+    id: &str,
+    dedicated: Option<u64>,
+    unified: bool,
+) -> Result<Reservation, String> {
+    if !unified && dedicated.unwrap_or_default() == 0 {
+        return Err("adapter memory backing or capacity is unknown".into());
+    }
+    let (local, host) = physical_charges(device, staging, unified)?;
+    let projected = local.checked_add(host).ok_or("graph storage overflow")?;
+    let ledger_id = ledger_device_id(id);
     loop {
-        let status =
-            memory_status().ok_or("system memory capacity unavailable; use CPU fallback")?;
-        let resident =
-            resident_bytes().ok_or("process memory usage unavailable; use CPU fallback")?;
-        let budget = status.total_physical / 2;
-        let reserved = RESERVED_BYTES.load(Ordering::Acquire);
-        let fits = resident.saturating_add(reserved).saturating_add(bytes) <= budget
-            && bytes <= status.available_physical;
-        if fits {
-            RESERVED_BYTES.fetch_add(bytes, Ordering::AcqRel);
-            return Ok(Reservation(bytes));
-        }
+        let reason = match super::reserve_graph_memory(
+            &ledger_id,
+            dedicated.unwrap_or(0),
+            local,
+            host,
+        ) {
+            Ok(Some(guard)) => {
+                return Ok(Reservation {
+                    bytes: 0,
+                    projected,
+                    guards: vec![guard],
+                });
+            }
+            Ok(None) => {
+                let mode = super::JOB_MEMORY_MODE.with(std::cell::Cell::get);
+                if !unified && local > mode_budget(dedicated.unwrap_or_default(), mode) {
+                    return Err("compute allocation exceeds local memory allowance".into());
+                }
+                if host == 0 {
+                    return Ok(Reservation {
+                        bytes: 0,
+                        projected,
+                        guards: Vec::new(),
+                    });
+                }
+                let status = memory_status()
+                    .ok_or("system memory capacity unavailable; use CPU fallback")?;
+                let resident =
+                    resident_bytes().ok_or("process memory usage unavailable; use CPU fallback")?;
+                let budget = mode_budget(status.total_physical, mode);
+                let reserved = RESERVED_BYTES.load(Ordering::Acquire);
+                let next = reserved
+                    .checked_add(host)
+                    .ok_or("host reservation overflow")?;
+                if (mode == super::ComputeMemoryMode::Yolo
+                    || resident.saturating_add(next) <= budget)
+                    && next <= status.available_physical
+                {
+                    if RESERVED_BYTES
+                        .compare_exchange(reserved, next, Ordering::AcqRel, Ordering::Acquire)
+                        .is_ok()
+                    {
+                        return Ok(Reservation {
+                            bytes: host,
+                            projected,
+                            guards: Vec::new(),
+                        });
+                    }
+                    continue;
+                }
+                format!("compute allocation exceeds measured {mode:?} memory headroom; use CPU fallback")
+            }
+            Err(error) => error,
+        };
         let oldest = cache
             .entries
             .iter()
@@ -213,10 +335,7 @@ fn reserve(cache: &mut GraphCache, bytes: u64) -> Result<Reservation, String> {
             Some(key) => {
                 cache.entries.remove(&key);
             }
-            None => return Err(
-                "compute allocation exceeds measured Standard memory headroom; use CPU fallback"
-                    .into(),
-            ),
+            None => return Err(reason),
         }
     }
 }
@@ -225,26 +344,42 @@ fn expand_reservation(
     cache: &mut GraphCache,
     reservation: &mut Reservation,
     desired: u64,
+    id: &str,
+    dedicated: Option<u64>,
+    unified: bool,
 ) -> Result<(), String> {
-    if desired <= reservation.0 {
+    if desired <= reservation.projected {
         return Ok(());
     }
-    let extra = reserve(cache, desired - reservation.0)?;
-    reservation.0 = desired;
-    core::mem::forget(extra);
+    let mut extra = reserve(
+        cache,
+        desired - reservation.projected,
+        id,
+        dedicated,
+        unified,
+    )?;
+    reservation.bytes = reservation.bytes.saturating_add(extra.bytes);
+    reservation.projected = desired;
+    reservation.guards.append(&mut extra.guards);
+    extra.bytes = 0;
     Ok(())
 }
 
-fn projected_graph_bytes(width: u32, height: u32, scale: u32) -> Result<u64, String> {
+fn projected_graph_bytes(width: u32, height: u32, scale: u32, kernel: ResampleKernel) -> Result<u64, String> {
     let pixels = u64::from(width)
         .checked_mul(u64::from(height))
         .ok_or("tile dimensions overflow")?;
     let output = pixels
         .checked_mul(u64::from(scale).pow(2))
         .ok_or("output dimensions overflow")?;
+    let ksize = if scale == 2 {
+        (interpolation::kernel_radius(kernel) * 2 + 1) as u64
+    } else {
+        3
+    };
     pixels
         .checked_add(output)
-        .and_then(|sum| sum.checked_add(u64::from(scale).pow(2) * if scale == 2 { 25 } else { 9 }))
+        .and_then(|sum| sum.checked_add(u64::from(scale).pow(2) * ksize * ksize))
         .and_then(|sum| sum.checked_mul(2))
         .ok_or_else(|| "compute tensor projection overflow".into())
 }
@@ -849,10 +984,10 @@ unsafe fn submit(
             let wait: unsafe extern "system" fn(Raw, u64, Raw) -> i32 = transmute(method(fence, 9));
             let result = status(wait(fence, value, event), "SetEventOnCompletion");
             if result.is_ok() && WaitForSingleObject(event, 30_000) != 0 {
-                CloseHandle(event as isize);
+                CloseHandle(event);
                 return Err("compute command fence timed out or failed".into());
             }
-            CloseHandle(event as isize);
+            CloseHandle(event);
             result?;
         }
         if completed(fence) == u64::MAX {
@@ -905,7 +1040,13 @@ unsafe fn readback(resource: Raw, count: usize) -> Result<Vec<f32>, String> {
     }
     let lut = half::from_f16_lut();
     let src = core::slice::from_raw_parts(mapped as *const u16, count);
-    let mut values = Vec::with_capacity(count);
+    let mut values = Vec::new();
+    if values.try_reserve_exact(count).is_err() {
+        let unmap: unsafe extern "system" fn(Raw, u32, *const c_void) =
+            transmute(method(resource, 9));
+        unmap(resource, 0, null());
+        return Err("DirectML readback host allocation failed".into());
+    }
     for &value in src {
         values.push(lut[usize::from(value)]);
     }
@@ -921,14 +1062,29 @@ pub(super) fn dispatch(
     height: usize,
     scale: usize,
 ) -> Result<Vec<f32>, String> {
+    dispatch_kernel(npu, ResampleKernel::Bicubic, pixels, width, height, scale).map(|(v, _)| v)
+}
+
+pub(super) fn dispatch_kernel(
+    npu: bool,
+    kernel: ResampleKernel,
+    pixels: &[f32],
+    width: usize,
+    height: usize,
+    scale: usize,
+) -> Result<(Vec<f32>, String), String> {
     if scale == 1 {
-        return dispatch_inner(npu, pixels, width, height, 1, 1, 1, None);
+        let (values, dev_name) =
+            dispatch_inner(npu, pixels, width, height, 1, 1, 1, None, Some(kernel))?;
+        return Ok((values, format!("DirectML ({dev_name})")));
     }
     if scale != 2 {
-        return Err("device bicubic kernel supports scale two only".into());
+        return Err("device resampling kernel supports scale 1 or 2 only".into());
     }
-    let padded_width = width.checked_add(4).ok_or("padded width overflow")?;
-    let padded_height = height.checked_add(4).ok_or("padded height overflow")?;
+    let radius = interpolation::kernel_radius(kernel);
+    let pad = radius.checked_mul(2).ok_or("padded border overflow")?;
+    let padded_width = width.checked_add(pad).ok_or("padded width overflow")?;
+    let padded_height = height.checked_add(pad).ok_or("padded height overflow")?;
     let count = padded_width
         .checked_mul(padded_height)
         .ok_or("padded tile overflow")?;
@@ -937,13 +1093,23 @@ pub(super) fn dispatch(
         .try_reserve_exact(count)
         .map_err(|_| "padded tile allocation failed")?;
     for y in 0..padded_height {
-        let source_y = y.saturating_sub(2).min(height - 1);
+        let source_y = y.saturating_sub(radius).min(height - 1);
         for x in 0..padded_width {
-            let source_x = x.saturating_sub(2).min(width - 1);
+            let source_x = x.saturating_sub(radius).min(width - 1);
             padded.push(pixels[source_y * width + source_x]);
         }
     }
-    let output = dispatch_inner(npu, &padded, padded_width, padded_height, 1, 4, 2, None)?;
+    let (output, dev_name) = dispatch_inner(
+        npu,
+        &padded,
+        padded_width,
+        padded_height,
+        1,
+        4,
+        2,
+        None,
+        Some(kernel),
+    )?;
     let stride = padded_width
         .checked_mul(2)
         .ok_or("device output stride overflow")?;
@@ -951,6 +1117,7 @@ pub(super) fn dispatch(
     let out_height = height
         .checked_mul(2)
         .ok_or("device output height overflow")?;
+    let crop_off = radius.checked_mul(2).ok_or("device crop offset overflow")?;
     let mut cropped = Vec::new();
     cropped
         .try_reserve_exact(
@@ -960,9 +1127,9 @@ pub(super) fn dispatch(
         )
         .map_err(|_| "device output allocation failed")?;
     for y in 0..out_height {
-        let start = (y + 4)
+        let start = (y + crop_off)
             .checked_mul(stride)
-            .and_then(|n| n.checked_add(4))
+            .and_then(|n| n.checked_add(crop_off))
             .ok_or("device crop overflow")?;
         cropped.extend_from_slice(
             output
@@ -970,7 +1137,7 @@ pub(super) fn dispatch(
                 .ok_or("device crop out of bounds")?,
         );
     }
-    Ok(cropped)
+    Ok((cropped, format!("DirectML ({dev_name})")))
 }
 
 pub(super) fn convolve(
@@ -999,7 +1166,9 @@ pub(super) fn convolve(
         output_channels,
         1,
         Some(weights),
+        None,
     )
+    .map(|(v, _)| v)
 }
 
 fn dispatch_inner(
@@ -1011,7 +1180,8 @@ fn dispatch_inner(
     output_channels: usize,
     scale: usize,
     weights: Option<&[f32]>,
-) -> Result<Vec<f32>, String> {
+    resample_kernel: Option<ResampleKernel>,
+) -> Result<(Vec<f32>, String), String> {
     let width_u32 = u32::try_from(width).map_err(|_| "tile width exceeds device limits")?;
     let height_u32 = u32::try_from(height).map_err(|_| "tile height exceeds device limits")?;
     let output_count = width
@@ -1028,7 +1198,9 @@ fn dispatch_inner(
         u32::try_from(input_channels).map_err(|_| "input channels exceed device limits")?;
     let out_u32 =
         u32::try_from(output_channels).map_err(|_| "output channels exceed device limits")?;
-    let device_key = super::JOB_DEVICE.with_borrow(|choice| choice.clone()).unwrap_or_default();
+    let selected = adapters::select(npu)?;
+    let device_key = format!("gpu:{}", selected.id);
+    let ktag = kernel_tag(if weights.is_some() { None } else { resample_kernel });
     let key = (
         npu,
         device_key,
@@ -1037,9 +1209,11 @@ fn dispatch_inner(
         in_u32,
         out_u32,
         if weights.is_some() { 0 } else { scale as u32 },
+        ktag,
     );
     let (cached, _operation_reservation) = {
         let mut cache = graphs().lock().map_err(|_| "compute cache state failed")?;
+        reconcile_mode(&mut cache);
         cache.clock = cache.clock.wrapping_add(1);
         let now = cache.clock;
         if !cache.entries.contains_key(&key) {
@@ -1054,21 +1228,32 @@ fn dispatch_inner(
                     .and_then(|v| v.checked_mul(2))
                     .ok_or("compute tensor projection overflow")?
             } else {
-                projected_graph_bytes(width_u32, height_u32, scale as u32)?
+                projected_graph_bytes(
+                    width_u32,
+                    height_u32,
+                    scale as u32,
+                    resample_kernel.unwrap_or(ResampleKernel::Bicubic),
+                )?
             };
-            let reservation = reserve(&mut cache, projected)?;
-            let device = adapters::select(npu)?;
-            if device.npu != npu {
+            let reservation = reserve(
+                &mut cache,
+                projected,
+                &selected.id,
+                selected.dedicated_bytes,
+                selected.unified,
+            )?;
+            if selected.npu != npu {
                 return Err("selected compute adapter does not match requested engine".into());
             }
             let graph = prepare(
-                &device,
+                &selected,
                 width_u32,
                 height_u32,
                 scale as u32,
                 in_u32,
                 out_u32,
                 weights.is_some(),
+                resample_kernel.unwrap_or(ResampleKernel::Bicubic),
                 reservation,
                 &mut cache,
             )?;
@@ -1089,9 +1274,20 @@ fn dispatch_inner(
             .saturating_add(cached.graph.filter_bytes)
             .saturating_add(cached.graph.output_bytes);
         let operation_bytes = tensor_bytes
-            .saturating_mul(2)
-            .saturating_add(properties.temporary_bytes);
-        let operation_reservation = Arc::new(reserve(&mut cache, operation_bytes)?);
+            .checked_add(properties.temporary_bytes)
+            .ok_or("graph scratch size overflow")?;
+        let staging = tensor_bytes
+            .checked_add(cached.graph.input_bytes)
+            .and_then(|n| n.checked_add(cached.graph.filter_bytes))
+            .ok_or("graph staging size overflow")?;
+        let operation_reservation = Arc::new(reserve_pools(
+            &mut cache,
+            operation_bytes,
+            staging,
+            &cached.device_id,
+            cached.dedicated_bytes,
+            cached.unified,
+        )?);
         (cached, operation_reservation)
     };
     let shared_allowed = unsafe { coherent_memory(cached.d3d.0) };
@@ -1114,6 +1310,7 @@ fn dispatch_inner(
         other => other,
     };
     if result.is_err() {
+        super::invalidate_probe();
         if let Ok(mut cache) = graphs().lock() {
             if cache
                 .entries
@@ -1124,7 +1321,7 @@ fn dispatch_inner(
             }
         }
     }
-    result
+    result.map(|values| (values, cached.device_name.clone()))
 }
 
 fn prepare(
@@ -1135,6 +1332,7 @@ fn prepare(
     input_channels: u32,
     output_channels: u32,
     learned: bool,
+    resample_kernel: ResampleKernel,
     mut reservation: Reservation,
     cache: &mut GraphCache,
 ) -> Result<CachedGraph, String> {
@@ -1142,7 +1340,7 @@ fn prepare(
     let graph = if learned {
         graph::compile_convolution(d3d.0, width, height, input_channels, output_channels)?
     } else {
-        graph::compile(d3d.0, width, height, scale)?
+        graph::compile_kernel(d3d.0, width, height, scale, resample_kernel)?
     };
     let exec_props = unsafe { binding_properties(graph.compiled) };
     let cache_bytes = graph
@@ -1151,7 +1349,14 @@ fn prepare(
         .saturating_add(graph.output_bytes)
         .saturating_add(exec_props.persistent_bytes)
         .saturating_add(exec_props.temporary_bytes);
-    expand_reservation(cache, &mut reservation, cache_bytes)?;
+    expand_reservation(
+        cache,
+        &mut reservation,
+        cache_bytes,
+        &device.id,
+        device.dedicated_bytes,
+        device.unified,
+    )?;
     // SAFETY: Every interface remains live until the initialization fence
     // completes. Persistent storage stays owned by the returned cache entry.
     let (persistent, reservation) = unsafe {
@@ -1162,6 +1367,9 @@ fn prepare(
             cache,
             &mut reservation,
             cache_bytes.saturating_add(init_props.temporary_bytes),
+            &device.id,
+            device.dedicated_bytes,
+            device.unified,
         )?;
         let reservation = Arc::new(reservation);
         let persistent = if exec_props.persistent_bytes > 0 {
@@ -1223,6 +1431,10 @@ fn prepare(
     };
     Ok(CachedGraph {
         npu: device.npu,
+        device_name: device.name.clone(),
+        device_id: device.id.clone(),
+        dedicated_bytes: device.dedicated_bytes,
+        unified: device.unified,
         d3d,
         graph,
         persistent,
@@ -1297,17 +1509,20 @@ fn execute(
         } else {
             Some(create_buffer(d3d.0, 3, graph.output_bytes, 0x400, 0)?)
         };
-        let input_values: Vec<u16> = pixels.iter().map(|&value| half::to_f16(value)).collect();
+        let pack = |values: &[f32]| -> Result<Vec<u16>, String> {
+            let mut packed = Vec::new();
+            packed
+                .try_reserve_exact(values.len())
+                .map_err(|_| "graph staging allocation failed")?;
+            packed.extend(values.iter().copied().map(half::to_f16));
+            Ok(packed)
+        };
+        let input_values = pack(pixels)?;
         upload(
             upload_pixels.as_ref().map_or(input.0, |item| item.0),
             &input_values,
         )?;
-        let filter_values = weights.map(|values| {
-            values
-                .iter()
-                .map(|&value| half::to_f16(value))
-                .collect::<Vec<_>>()
-        });
+        let filter_values = weights.map(pack).transpose()?;
         upload(
             upload_filters.as_ref().map_or(filters.0, |item| item.0),
             filter_values.as_deref().unwrap_or(&graph.filters),
@@ -1445,6 +1660,9 @@ struct ModelExecState {
 unsafe impl Send for ModelExecState {}
 
 struct CachedModelGraph {
+    device_id: String,
+    dedicated_bytes: Option<u64>,
+    unified: bool,
     d3d: Com,
     graph: graph::CompiledModelGraph,
     persistent: Option<Com>,
@@ -1460,12 +1678,50 @@ unsafe impl Sync for CachedModelGraph {}
 struct ModelGraphCache {
     entries: HashMap<(String, u32, u32, [u64; 2]), Arc<CachedModelGraph>>,
     clock: u64,
+    mode: Option<super::ComputeMemoryMode>,
+    policy_epoch: u64,
 }
 
 static MODEL_GRAPHS: OnceLock<Mutex<ModelGraphCache>> = OnceLock::new();
 
 fn model_graphs() -> &'static Mutex<ModelGraphCache> {
     MODEL_GRAPHS.get_or_init(|| Mutex::new(ModelGraphCache::default()))
+}
+
+/// A tighter limit can prevent admission before the next graph lookup.
+/// Release idle entries even when the next job is CPU-only. Keep driver
+/// destruction off the Settings thread and outside both cache locks.
+pub(super) fn retire_stale_graphs() {
+    use std::sync::atomic::AtomicBool;
+    static ACTIVE: AtomicBool = AtomicBool::new(false);
+    if (GRAPHS.get().is_none() && MODEL_GRAPHS.get().is_none())
+        || ACTIVE.swap(true, Ordering::AcqRel)
+    {
+        return;
+    }
+    let worker = std::thread::Builder::new().spawn(|| loop {
+        let epoch = super::graph_policy_epoch();
+        if let Some(lock) = MODEL_GRAPHS.get() {
+            let mut cache = lock.lock().unwrap_or_else(|e| e.into_inner());
+            let stale = super::take_stale_cache(cache.policy_epoch, epoch, &mut cache.entries);
+            drop(cache);
+            drop(stale);
+        }
+        if let Some(lock) = GRAPHS.get() {
+            let mut cache = lock.lock().unwrap_or_else(|e| e.into_inner());
+            let stale = super::take_stale_cache(cache.policy_epoch, epoch, &mut cache.entries);
+            drop(cache);
+            drop(stale);
+        }
+        ACTIVE.store(false, Ordering::Release);
+        if super::graph_policy_epoch() == epoch || ACTIVE.swap(true, Ordering::AcqRel) {
+            break;
+        }
+    });
+    if worker.is_err() {
+        // Every lookup still synchronously reconciles the cache generation.
+        ACTIVE.store(false, Ordering::Release);
+    }
 }
 
 unsafe fn bind_model_initializer(
@@ -1517,7 +1773,14 @@ fn prepare_model(
         .saturating_add(exec_props.persistent_bytes)
         .saturating_add(exec_props.temporary_bytes)
         .saturating_add(weights_bytes);
-    expand_reservation(cache, &mut reservation, cache_bytes)?;
+    expand_reservation(
+        cache,
+        &mut reservation,
+        cache_bytes,
+        &device.id,
+        device.dedicated_bytes,
+        device.unified,
+    )?;
 
     let (persistent, reservation) = unsafe {
         let initializer = create_initializer(compiled_model.dml_device, compiled_model.compiled)?;
@@ -1526,6 +1789,9 @@ fn prepare_model(
             cache,
             &mut reservation,
             cache_bytes.saturating_add(init_props.temporary_bytes),
+            &device.id,
+            device.dedicated_bytes,
+            device.unified,
         )?;
         let reservation = Arc::new(reservation);
 
@@ -1629,6 +1895,9 @@ fn prepare_model(
     };
 
     Ok(CachedModelGraph {
+        device_id: device.id.clone(),
+        dedicated_bytes: device.dedicated_bytes,
+        unified: device.unified,
         d3d,
         graph: compiled_model,
         persistent,
@@ -1915,9 +2184,8 @@ pub(super) fn convolve_model(
         .checked_mul(height)
         .and_then(|c| c.checked_mul(output_channels))
         .ok_or("DirectML model output overflow")?;
-    let device_key = super::JOB_DEVICE
-        .with_borrow(|choice| choice.clone())
-        .unwrap_or_default();
+    let selected = adapters::select(false)?;
+    let device_key = format!("gpu:{}", selected.id);
     let key = (device_key, width_u32, height_u32, model_key);
 
     let (cached, _operation_reservation) = {
@@ -1927,6 +2195,14 @@ pub(super) fn convolve_model(
         let mut gcache = graphs()
             .lock()
             .map_err(|_| "DirectML compute cache lock poisoned")?;
+        reconcile_mode(&mut gcache);
+        let mode = super::JOB_MEMORY_MODE.with(std::cell::Cell::get);
+        let epoch = super::graph_policy_epoch();
+        if mcache.mode != Some(mode) || mcache.policy_epoch != epoch {
+            mcache.entries.clear();
+            mcache.mode = Some(mode);
+            mcache.policy_epoch = epoch;
+        }
         mcache.clock = mcache.clock.wrapping_add(1);
         let now = mcache.clock;
         if !mcache.entries.contains_key(&key) {
@@ -1948,9 +2224,21 @@ pub(super) fn convolve_model(
             let projected = u64::try_from(pixels.len() + output_count)
                 .map_err(|_| "DirectML model projection overflow")?
                 .saturating_mul(2);
-            let reservation = reserve(&mut gcache, projected)?;
-            let device = adapters::select(false)?;
-            let prepared = prepare_model(&device, width_u32, height_u32, layers, reservation, &mut gcache)?;
+            let reservation = reserve(
+                &mut gcache,
+                projected,
+                &selected.id,
+                selected.dedicated_bytes,
+                selected.unified,
+            )?;
+            let prepared = prepare_model(
+                &selected,
+                width_u32,
+                height_u32,
+                layers,
+                reservation,
+                &mut gcache,
+            )?;
             prepared.last_used.store(now, Ordering::Relaxed);
             mcache.entries.insert(key.clone(), Arc::new(prepared));
         }
@@ -1967,16 +2255,29 @@ pub(super) fn convolve_model(
             .map(|guard| guard.is_some())
             .unwrap_or(false);
         let op_res = if has_exec {
-            Arc::new(Reservation(0))
+            Arc::new(Reservation {
+                bytes: 0,
+                projected: 0,
+                guards: Vec::new(),
+            })
         } else {
             let properties = unsafe { binding_properties(cached.graph.compiled) };
-            let op_bytes = cached
+            let staging = cached
                 .graph
                 .input_bytes
-                .saturating_add(cached.graph.output_bytes)
-                .saturating_mul(2)
-                .saturating_add(properties.temporary_bytes);
-            Arc::new(reserve(&mut gcache, op_bytes)?)
+                .checked_add(cached.graph.output_bytes)
+                .ok_or("model staging size overflow")?;
+            let op_bytes = staging
+                .checked_add(properties.temporary_bytes)
+                .ok_or("model scratch size overflow")?;
+            Arc::new(reserve_pools(
+                &mut gcache,
+                op_bytes,
+                staging,
+                &cached.device_id,
+                cached.dedicated_bytes,
+                cached.unified,
+            )?)
         };
         (cached, op_res)
     };
@@ -1999,6 +2300,7 @@ pub(super) fn convolve_model(
         other => other,
     };
     if result.is_err() {
+        super::invalidate_probe();
         if let Ok(mut mcache) = model_graphs().lock() {
             if mcache
                 .entries

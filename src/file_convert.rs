@@ -1,15 +1,18 @@
 //! Pure-Rust universal File & Audio Conversion + Mastering Engine for the File Library.
 //!
-//! Exceeds the Audials One feature floor in 100% pure Rust with zero external binaries:
+//! Complete universal media & audio mastering engine in 100% pure Rust with zero external binaries:
 //! - Video container conversion & AI restoration/upscaling (`.mp4`, `.m4v`, `.mov`, `.mkv`)
 //!   from `.mp4`, `.m4v`, `.mov`, `.mkv`, `.m2ts`, `.ts`, `.mpg`, `.mpeg`, `.vob`, `.m2v`
 //!   with bit-exact lossless remuxing, `ParallelNeuralPool` AI upscaling, HDR/10-bit EBML
 //!   preservation, Blu-ray PGS -> VobSub subtitle preservation, and never-downgrade floor.
 //! - Hi-Res Lossless & Lossy Audio extraction/conversion (`.flac`, `.wav`, `.m4a`, `.ac3`)
-//!   from any supported video OR audio source (`.wav`, `.flac`, `.ac3`, `.m4a`):
+//!   from any supported video OR audio source (`.wav`, `.flac`, `.au`/`.snd`, `.ac3`, `.m4a`):
 //!   - Genuine RFC 9639 Fixed-LPC (orders 0..=4) + Mid-Side Stereo + Rice/Rice2 compressed
 //!     FLAC encoder & decoder with RFC 1321 STREAMINFO MD5, CRC-8, and CRC-16 (16-bit & 24-bit).
 //!   - 16-bit & 24-bit Hi-Res RIFF WAVE reader & writer (plus 32-bit float WAV input).
+//!   - Sun/NeXT AU (`.au`/`.snd`) G.711 mu-law, A-law, linear PCM, float and
+//!     G.726/G.722 ADPCM decoding,
+//!     detected by content, preserving sample rate, channels and sample fidelity.
 //!   - ITU-R BS.1770 / EBU R128 loudness mastering + 4x oversampled true-peak look-ahead
 //!     limiting via `crate::audio_mastering`.
 //!   - Per-track audio selection and batch folder conversion.
@@ -18,6 +21,12 @@ use crate::audio_mastering::{MasteringRequest, Soundtrack};
 use crate::disc::R;
 use crate::media_pipeline::{self, aac, aac_lc, ac3, mkv, mp2, mp4, profile, ps, source};
 use crate::quality::Quality;
+use crate::conversion_resources::{self, Profile};
+use crate::media_pipeline::compute::ConversionSchedule;
+use disc_library::audio_codecs::au;
+use disc_library::audio_codecs::flac::Md5;
+use disc_library::audio_codecs::ircam;
+mod pcm;
 use std::fs::{self, File};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -68,8 +77,99 @@ impl AudioRestorePreset {
     }
 }
 
+/// Premiere-compatible video export and rate-control settings for file conversion.
+///
+/// Every setting is optional with clean defaults so callers that omit export
+/// controls keep the standard conversion behavior, while callers that specify
+/// rate-control, mezzanine intraframe, CFR, hardware acceleration, or audio
+/// resync execute those exact settings end-to-end.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct VideoExportSettings {
+    pub chapters: Option<(crate::autopilot::Chaptering, u16)>,
+    /// Video codec: `"h264"`, `"h264_intra"` (all-intra mezzanine), `"hevc"`, or `"av1"`.
+    pub video_codec: Option<String>,
+    /// Rate control mode: `"vbr"` / `"vbr_1pass"`, `"vbr_2pass"`, `"cbr"`, `"cqp"`, `"crf"`.
+    pub rate_control: Option<String>,
+    /// Target average video bitrate in kbps.
+    pub target_bitrate_kbps: Option<u32>,
+    /// Maximum peak video bitrate in kbps (VBR 1-pass / 2-pass / CRF VBV ceiling).
+    pub max_bitrate_kbps: Option<u32>,
+    /// Encoding pass count (`1` or `2`; `2` runs Pass-1 complexity analysis + Pass-2 allocation).
+    pub passes: Option<u8>,
+    /// Constant Rate Factor (`0.0..=51.0`) when `rate_control == "crf"`.
+    pub crf: Option<f32>,
+    /// Constant Quantizer (`0..=51`) when `rate_control == "cqp"`.
+    pub cqp: Option<u8>,
+    /// Target constant frame rate as exact rational `(num, den)`.
+    pub frame_rate: Option<(u32, u32)>,
+    /// Enforce constant frame rate (CFR) `stts` timing and cadence resampling.
+    pub constant_frame_rate: bool,
+    /// Optional explicit hardware encoder preference (`Some(true)` = prefer HW with
+    /// truthful CPU fallback for H.264; `Some(false)` = force multicore CPU).
+    pub hardware_encoder: Option<bool>,
+    /// Optional GOP keyframe interval in frames (`Some(1)` forces all-intra).
+    pub keyframe_interval: Option<u32>,
+    /// Optional Premiere-style lossless audio resync offset in milliseconds.
+    pub audio_resync_ms: Option<i64>,
+    /// Optional lossless video clock speed ratio (`1.0` = unchanged, e.g. `1.001` for 24->23.976).
+    pub audio_speed_ratio: Option<f64>,
+    /// Optional reference audio/media path for GCC-PHAT waveform auto-resync.
+    pub audio_sync_reference: Option<PathBuf>,
+}
+
+impl VideoExportSettings {
+    /// Returns true when any explicit export control requires the export pipeline
+    /// rather than a bare passthrough remux.
+    pub fn has_explicit_controls(&self) -> bool {
+        self.video_codec.is_some()
+            || self.rate_control.is_some()
+            || self.target_bitrate_kbps.is_some()
+            || self.max_bitrate_kbps.is_some()
+            || self.passes.is_some()
+            || self.crf.is_some()
+            || self.cqp.is_some()
+            || self.frame_rate.is_some()
+            || self.constant_frame_rate
+            || self.hardware_encoder.is_some()
+            || self.keyframe_interval.is_some()
+            || self.audio_resync_ms.is_some_and(|v| v != 0)
+            || self.audio_speed_ratio.is_some_and(|r| (r - 1.0).abs() > 1e-6)
+            || self.audio_sync_reference.is_some()
+    }
+}
+
+/// Truthful execution receipt describing what the encoder actually executed
+/// (never planning telemetry pretending to be encoded output).
+#[derive(Debug, Clone, Default)]
+pub struct ConvertExecutionReceipt {
+    pub summary: String,
+    pub video_codec: String,
+    pub rate_control: String,
+    pub passes_executed: u8,
+    pub target_bitrate_kbps: u32,
+    pub max_bitrate_kbps: Option<u32>,
+    pub crf: Option<f32>,
+    pub cqp: Option<u8>,
+    pub constant_frame_rate: bool,
+    pub frame_rate_num: u32,
+    pub frame_rate_den: u32,
+    pub all_intra: bool,
+    pub encoder_backend: String,
+    pub hardware_encoder_requested: bool,
+    pub hardware_encoder_used: bool,
+    pub fallback_to_cpu: bool,
+    pub fallback_reason: Option<String>,
+    pub frames_encoded: u64,
+    pub workers_used: Option<usize>,
+    pub audio_resync_applied: bool,
+    pub audio_resync_offset_ms: i64,
+    pub audio_speed_ratio: f64,
+}
+
 #[derive(Debug, Clone)]
 pub struct ConvertRequest {
+    /// Frozen when the command or UI submits a job, including a whole folder.
+    pub resources: crate::memory_budget::BudgetConfig,
     pub source: PathBuf,
     pub output: PathBuf,
     /// Target height floor (`0` = keep native resolution; never downscales higher-res sources
@@ -84,6 +184,11 @@ pub struct ConvertRequest {
     pub upscale_mode: Option<String>,
     /// Output AAC-LC audio bitrate in kbps for `.m4a` output (default 256).
     pub audio_bitrate_kbps: u32,
+    /// Requested AAC output layout (1, 2, or 6 channels); None preserves a
+    /// supported source layout, with stereo fallback for other layouts.
+    pub audio_channels: Option<u16>,
+    /// Requested AAC sample rate; None preserves a supported source rate.
+    pub audio_sample_rate_hz: Option<u32>,
     /// PCM bit depth for `.wav` and `.flac` output (`16` or `24`, default `16`).
     pub bit_depth: u16,
     /// Optional 0-based audio track index for multi-track sources (`None` = first track).
@@ -98,11 +203,15 @@ pub struct ConvertRequest {
     pub split_chapters: bool,
     /// Metadata tags embedded into FLAC (`VORBIS_COMMENT`), WAV (`LIST/INFO`), and M4A.
     pub tags: AudioTags,
+    /// Premiere-compatible video export, rate-control, CFR, mezzanine, hardware
+    /// acceleration, and lossless audio resync settings.
+    pub export: VideoExportSettings,
 }
 
 impl ConvertRequest {
     pub fn new(source: PathBuf, output: PathBuf) -> Self {
         Self {
+            resources: crate::memory_budget::shared_config(),
             source,
             output,
             height: 0,
@@ -112,12 +221,15 @@ impl ConvertRequest {
             lossless: false,
             upscale_mode: None,
             audio_bitrate_kbps: 256,
+            audio_channels: None,
+            audio_sample_rate_hz: None,
             bit_depth: 16,
             audio_track: None,
             loudness_lufs: None,
             audio_restore: AudioRestorePreset::Off,
             split_chapters: false,
             tags: AudioTags::default(),
+            export: VideoExportSettings::default(),
         }
     }
 }
@@ -209,6 +321,15 @@ pub struct BatchConvertReport {
     pub failed: usize,
     pub outputs: Vec<PathBuf>,
     pub errors: Vec<String>,
+    pub parallel_files: usize,
+    /// The audio and video save locations in force during the run, `null`
+    /// when the operator has not configured that location.
+    pub audio_directory: Option<String>,
+    pub video_directory: Option<String>,
+    /// The save-location routing of every completed output, in batch order:
+    /// the requested path, the destination it received, the output kind,
+    /// the rule that decided it, and whether a collision forced a free name.
+    pub routes: Vec<serde_json::Value>,
 }
 
 /// Returns true if a file extension is recognized as a convertible video or audio input.
@@ -233,8 +354,12 @@ pub fn is_convertible_input(path: &Path) -> bool {
             | "m2v"
             | "wav"
             | "flac"
+            | "au"
+            | "snd"
             | "m4a"
             | "ac3"
+            | "sf"
+            | "pvf"
     )
 }
 
@@ -268,42 +393,202 @@ pub fn convert_batch(
         ));
     }
     let total = files.len();
-    let mut report = BatchConvertReport::default();
-    for (idx, src) in files.iter().enumerate() {
-        let stem = src
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .unwrap_or("converted");
-        let mut out = dst_dir.join(format!("{stem}.{}", format.extension()));
-        if out == *src {
-            out = dst_dir.join(format!("{stem}-converted.{}", format.extension()));
+    let mut planned_outputs =
+        crate::conversion_profiles::batch_output_paths(&files, dst_dir, format.extension());
+    // Avoid overwriting the source file when converting in-place (comparing
+    // case-insensitively so Windows/macOS and mixed-case names never collide),
+    // and ensure fallback `-converted` names stay unique case-insensitively.
+    let same_dir = fs::canonicalize(src_dir).ok() == fs::canonicalize(dst_dir).ok();
+    let mut used_lower: std::collections::HashSet<String> = planned_outputs
+        .iter()
+        .filter_map(|p| p.file_name().map(|n| n.to_string_lossy().to_lowercase()))
+        .collect();
+    for (src, out) in files.iter().zip(planned_outputs.iter_mut()) {
+        let same_name = same_dir
+            && src
+                .file_name()
+                .zip(out.file_name())
+                .is_some_and(|(a, b)| {
+                    a.to_string_lossy().to_lowercase() == b.to_string_lossy().to_lowercase()
+                });
+        if *out == *src || same_name {
+            let base_stem = out
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("converted")
+                .to_owned();
+            let ext = format.extension();
+            let mut candidate = format!("{base_stem}-converted.{ext}");
+            let mut n = 2usize;
+            while used_lower.contains(&candidate.to_lowercase()) {
+                candidate = format!("{base_stem}-converted-{n}.{ext}");
+                n += 1;
+            }
+            used_lower.insert(candidate.to_lowercase());
+            *out = dst_dir.join(candidate);
         }
+    }
+
+    let mut report = BatchConvertReport::default();
+    // Route every planned output through the configured save locations: an
+    // audio-only output goes to the audio save location and a video output
+    // to the video save location. When neither location is configured the
+    // destination folder stays the default, and a routed destination that
+    // already exists is never silently replaced.
+    let save_locations = crate::save_locations::SaveLocations::load()?;
+    report.audio_directory = save_locations
+        .audio_dir
+        .as_ref()
+        .map(|dir| dir.display().to_string());
+    report.video_directory = save_locations
+        .video_dir
+        .as_ref()
+        .map(|dir| dir.display().to_string());
+    let mut reservations: Vec<PathBuf> = Vec::new();
+    let mut planned_routes: Vec<serde_json::Value> = Vec::with_capacity(total);
+    for out in planned_outputs.iter_mut() {
+        let requested = out.clone();
+        let plan = crate::save_locations::route(out, false, &save_locations)?;
+        let destination = match plan.rule {
+            crate::save_locations::DestinationRule::AudioSaveLocation
+            | crate::save_locations::DestinationRule::VideoSaveLocation => {
+                // Two outputs of one batch can route onto the same name;
+                // keep every routed destination unique before any file is
+                // written, without replacing anything that already exists.
+                crate::save_locations::reserve_in_use(&plan.destination, &mut reservations)
+            }
+            _ => plan.destination.clone(),
+        };
+        let renamed = destination.file_name() != requested.file_name();
+        let explanation = if destination != plan.destination {
+            format!(
+                "{} collides with another output in this batch in the {} save location, so the output is saved as {} instead of being silently overwritten",
+                requested
+                    .file_name()
+                    .unwrap_or_default()
+                    .to_string_lossy(),
+                plan.kind.label(),
+                destination.display()
+            )
+        } else {
+            plan.explanation
+        };
+        planned_routes.push(serde_json::json!({
+            "requested": requested.display().to_string(),
+            "destination": destination.display().to_string(),
+            "kind": plan.kind.label(),
+            "rule": plan.rule.label(),
+            "renamed": renamed,
+            "explanation": explanation,
+        }));
+        *out = destination;
+    }
+    let mut requests = Vec::with_capacity(total);
+    let mut destinations = std::collections::BTreeSet::new();
+    let mut independent = !template.split_chapters && !same_dir;
+    for (src, out) in files.iter().zip(planned_outputs.into_iter()) {
         let mut req = template.clone();
         req.source = src.clone();
-        req.output = out.clone();
-        let file_label = src
-            .file_name()
-            .and_then(|s| s.to_str())
-            .unwrap_or("file")
-            .to_owned();
-        let base = idx as f32 / total as f32;
-        let span = 1.0 / total as f32;
-        progress(base, format!("({}/{total}) {file_label}", idx + 1))?;
-        match convert_file(&req, |f| {
-            progress(
-                (base + f * span).clamp(0.0, 1.0),
-                format!("({}/{total}) {file_label} · {:.0}%", idx + 1, f * 100.0),
-            )
-        }) {
-            Ok(_) => {
-                report.converted += 1;
-                report.outputs.push(out);
+        independent &= destinations.insert(out.to_string_lossy().to_lowercase());
+        req.output = out;
+        requests.push(req);
+    }
+
+    let mut start = 0;
+    while start < total {
+        let profile = Profile::current(template.resources);
+        let width = if !independent || profile.mode == crate::memory_budget::ResourceMode::Standard
+        {
+            1
+        } else {
+            profile.workers.min(total - start)
+        };
+        let mut count = 0;
+        let mut demand = 0u64;
+        for req in requests[start..].iter().take(width) {
+            let len = req.source.metadata().map_or(0, |m| m.len());
+            demand = demand
+                .saturating_add(len.saturating_mul(4))
+                .saturating_add(2 << 20);
+            if count > 0 && !profile.mode.is_yolo() && demand > profile.headroom {
+                break;
             }
-            Err(err) => {
-                report.failed += 1;
-                report.errors.push(format!("{file_label}: {err}"));
+            count += 1;
+        }
+        let group = &requests[start..start + count];
+        report.parallel_files = report.parallel_files.max(count);
+        let label = |i: usize| {
+            group[i]
+                .source
+                .file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+        };
+        progress(
+            start as f32 / total as f32,
+            format!("({}/{total}) {}", start + 1, label(0)),
+        )?;
+        // Keep the UI callback on its owning thread. The bounded channel
+        // propagates cancellation to active codecs without starting a new
+        // group, and joins preserve the directory's deterministic order.
+        let results = std::thread::scope(|scope| -> R<Vec<R<()>>> {
+            let (tx, rx) = std::sync::mpsc::sync_channel(count);
+            let mut handles = Vec::new();
+            for (index, req) in group.iter().enumerate() {
+                let mut local = profile;
+                local.device_start = index;
+                local.workers =
+                    (profile.workers / count + usize::from(index < profile.workers % count)).max(1);
+                let sender = tx.clone();
+                handles.push(
+                    std::thread::Builder::new()
+                        .spawn_scoped(scope, move || {
+                            let outcome = convert_scheduled(req, local, |f| {
+                                sender
+                                    .send((index, f))
+                                    .map_err(|_| "Conversion cancelled".to_owned())
+                            })
+                            .map(|_| ());
+                            disc_library::job_notifications::conversion(&req.source, &outcome);
+                            outcome
+                        })
+                        .map_err(|e| format!("Start conversion: {e}"))?,
+                );
+            }
+            drop(tx);
+            let mut fractions = vec![0.0f32; count];
+            for (index, f) in rx {
+                fractions[index] = fractions[index].max(f.clamp(0.0, 1.0));
+                let aggregate = (start as f32 + fractions.iter().sum::<f32>()) / total as f32;
+                progress(
+                    aggregate,
+                    format!(
+                        "({}/{total}) {} · {:.0}%",
+                        start + index + 1,
+                        label(index),
+                        f * 100.0
+                    ),
+                )?;
+            }
+            handles
+                .into_iter()
+                .map(|h| h.join().map_err(|_| "Conversion worker stopped".to_owned()))
+                .collect()
+        })?;
+        for (index, result) in results.into_iter().enumerate() {
+            match result {
+                Ok(()) => {
+                    report.converted += 1;
+                    report.outputs.push(group[index].output.clone());
+                    report.routes.push(planned_routes[start + index].clone());
+                }
+                Err(err) => {
+                    report.failed += 1;
+                    report.errors.push(format!("{}: {err}", label(index)));
+                }
             }
         }
+        start += count;
     }
     progress(
         1.0,
@@ -319,8 +604,198 @@ pub fn convert_batch(
 /// `.wav`, `.flac`, `.m4a`, or `.ac3` completely in-process in pure Rust.
 pub fn convert_file(
     req: &ConvertRequest,
-    mut progress: impl FnMut(f32) -> R<()>,
+    progress: impl FnMut(f32) -> R<()>,
 ) -> R<String> {
+    let outcome = convert_file_with_receipt(req, progress).map(|receipt| receipt.summary);
+    disc_library::job_notifications::conversion(&req.source, &outcome);
+    outcome
+}
+
+/// Converts any supported local media file and returns a structured, truthful
+/// [`ConvertExecutionReceipt`] recording the exact encoder, codec, rate-control
+/// mode, pass count, bitrate targets, CFR timing, hardware dispatch/fallback,
+/// and Premiere-style audio resync actually executed.
+pub fn convert_file_with_receipt(
+    req: &ConvertRequest,
+    progress: impl FnMut(f32) -> R<()>,
+) -> R<ConvertExecutionReceipt> {
+    convert_scheduled(req, Profile::current(req.resources), progress).map(|(receipt, _)| receipt)
+}
+
+pub fn convert_measured(
+    req: &ConvertRequest,
+    progress: impl FnMut(f32) -> R<()>,
+) -> R<(String, serde_json::Value)> {
+    let outcome = convert_scheduled(req, Profile::current(req.resources), progress)
+        .map(|(receipt, resources)| (receipt.summary, resources));
+    disc_library::job_notifications::conversion(&req.source, &outcome);
+    outcome
+}
+
+fn convert_scheduled(
+    req: &ConvertRequest,
+    profile: Profile,
+    mut progress: impl FnMut(f32) -> R<()>,
+) -> R<(ConvertExecutionReceipt, serde_json::Value)> {
+    use std::io::Read;
+    if !req.source.is_file() {
+        return Err(format!("Source file does not exist: {}", req.source.display()));
+    }
+    let fmt = TargetFormat::from_path(&req.output)?;
+    let mut input = File::open(&req.source)
+        .map_err(|e| format!("Open source {}: {e}", req.source.display()))?;
+    let bytes = input.metadata().map_err(|e| e.to_string())?.len();
+    let mut head = [0; 42];
+    let n = input.read(&mut head).map_err(|e| e.to_string())?;
+    drop(input);
+    let wave = is_wav_header(&head[..n]);
+    let streaming = wave
+        && matches!(fmt, TargetFormat::Wav | TargetFormat::Flac)
+        && req.audio_restore == AudioRestorePreset::Off
+        && req.loudness_lufs.is_none();
+    let pcm = if wave {
+        bytes.saturating_mul(2)
+    } else {
+        conversion_resources::flac_pcm_bytes(&head[..n])
+    };
+    let fixed = if streaming || fmt == TargetFormat::Srt {
+        0
+    } else if fmt.is_audio_only() {
+        // Whole-program filters hold planar processing and limiter history.
+        let copies = if req.loudness_lufs.is_some() || req.audio_restore != AudioRestorePreset::Off
+        {
+            16
+        } else {
+            3
+        };
+        if head[4..8] == *b"ftyp" {
+            // MP4 sample tables address the selected track directly.
+            0
+        } else {
+            bytes
+                .saturating_mul(2)
+                .saturating_add(pcm.saturating_mul(copies))
+        }
+    } else if head.starts_with(&[0x1a, 0x45, 0xdf, 0xa3]) && fmt != TargetFormat::Mkv {
+        bytes.saturating_mul(2)
+    } else {
+        0
+    };
+    let stream = streaming
+        .then(|| pcm::Wave::open(&req.source))
+        .transpose()?;
+    let tasks = stream.as_ref().map_or(usize::MAX, |w| {
+        w.samples.div_ceil(4096 * usize::from(w.channels))
+    });
+    let job = profile.admit(fixed, tasks, bytes)?;
+    progress(0.0)?;
+    let receipt = job.schedule.run(|| {
+        // Stage in the same filesystem so refusal, cancellation and codec
+        // errors never replace an existing destination with a partial file.
+        // Chapter exports have individual filenames under the album folder.
+        if req.split_chapters
+            && !wave
+            && matches!(
+                fmt,
+                TargetFormat::Flac | TargetFormat::Wav | TargetFormat::M4a
+            )
+            && read_source_chapters(&req.source).len() >= 2
+        {
+            return convert_inner(req, &job, progress);
+        }
+        let parent = req
+            .output
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        fs::create_dir_all(parent).map_err(|e| format!("Create output directory: {e}"))?;
+        let mut nonce = [0; 16];
+        getrandom::fill(&mut nonce).map_err(|e| format!("Conversion staging: {e}"))?;
+        let dir = parent.join(format!(".conversion-{:032x}", u128::from_ne_bytes(nonce)));
+        fs::create_dir(&dir).map_err(|e| format!("Create conversion directory: {e}"))?;
+        let mut staged = req.clone();
+        staged.output = dir.join(req.output.file_name().ok_or("Missing output name")?);
+        let result = if let Some(wave) = stream {
+            stream_wave(&staged, wave, fmt, progress).map(|summary| ConvertExecutionReceipt {
+                summary,
+                video_codec: "none".into(),
+                rate_control: "audio".into(),
+                passes_executed: 1,
+                target_bitrate_kbps: req.audio_bitrate_kbps,
+                encoder_backend: format!("Pure-Rust {} Audio Encoder", fmt.label()),
+                audio_speed_ratio: 1.0,
+                ..Default::default()
+            })
+        } else {
+            convert_inner(&staged, &job, progress)
+        }
+        .and_then(|receipt| {
+            fs::rename(&staged.output, &req.output)
+                .map_err(|e| format!("Publish conversion: {e}"))?;
+            Ok(receipt)
+        });
+        if result.is_err() {
+            let _ = fs::remove_file(&staged.output);
+        }
+        let _ = fs::remove_dir(&dir);
+        result
+    })?;
+    // Keep the published path in the review queue. The temporary conversion
+    // directory no longer exists when the user requests another measurement.
+    let job_name = if req.tags.title.trim().is_empty() {
+        req.source.file_stem().and_then(|stem| stem.to_str()).unwrap_or("conversion")
+    } else {
+        req.tags.title.trim()
+    };
+    crate::post_save_verification::verify_after_save(
+        &req.output,
+        crate::post_save_verification::Reference::Media(&req.source),
+        job_name,
+    );
+    Ok((receipt, job.receipt()))
+}
+
+fn stream_wave(
+    req: &ConvertRequest,
+    mut wave: pcm::Wave,
+    fmt: TargetFormat,
+    progress: impl FnMut(f32) -> R<()>,
+) -> R<String> {
+    let (sr, ch, bits) = (wave.rate, wave.channels, req.bit_depth);
+    let tags = (!req.tags.is_empty()).then_some(&req.tags);
+    if fmt == TargetFormat::Wav {
+        write_wav_input(
+            &req.output,
+            sr,
+            ch,
+            bits,
+            pcm::Input::Wave(&mut wave),
+            tags,
+            progress,
+        )?;
+        return Ok(format!("WAV PCM {bits}-bit · {sr} Hz · {ch} ch"));
+    }
+    let mut out = File::create(&req.output).map_err(|e| format!("Create FLAC: {e}"))?;
+    let size = write_flac_input(
+        &mut out,
+        sr,
+        ch,
+        bits,
+        pcm::Input::Wave(&mut wave),
+        tags,
+        progress,
+    )?;
+    let ratio = size as f64 * 100.0 / (wave.samples * usize::from(bits / 8)).max(1) as f64;
+    Ok(format!(
+        "FLAC Lossless {bits}-bit · {sr} Hz · {ch} ch · {ratio:.0}% size"
+    ))
+}
+
+fn convert_inner(
+    req: &ConvertRequest,
+    job: &conversion_resources::Job,
+    mut progress: impl FnMut(f32) -> R<()>,
+) -> R<ConvertExecutionReceipt> {
     if !req.source.is_file() {
         return Err(format!("Source file does not exist: {}", req.source.display()));
     }
@@ -331,10 +806,29 @@ pub fn convert_file(
     }
     let fmt = TargetFormat::from_path(&req.output)?;
     if fmt == TargetFormat::Srt {
-        return extract_subtitles_srt(&req.source, &req.output, req.audio_track, progress);
+        let summary = extract_subtitles_srt(&req.source, &req.output, req.audio_track, progress)?;
+        return Ok(ConvertExecutionReceipt {
+            summary,
+            video_codec: "none".into(),
+            rate_control: "subtitle".into(),
+            passes_executed: 1,
+            encoder_backend: "Pure-Rust Subtitle Extractor".into(),
+            audio_speed_ratio: 1.0,
+            ..Default::default()
+        });
     }
     if fmt.is_audio_only() {
-        return convert_audio_only(req, fmt, progress);
+        let summary = convert_audio_only(req, fmt, job, progress)?;
+        return Ok(ConvertExecutionReceipt {
+            summary,
+            video_codec: "none".into(),
+            rate_control: "audio".into(),
+            passes_executed: 1,
+            target_bitrate_kbps: req.audio_bitrate_kbps,
+            encoder_backend: format!("Pure-Rust {} Audio Encoder", fmt.label()),
+            audio_speed_ratio: 1.0,
+            ..Default::default()
+        });
     }
 
     let info = source::probe(&req.source)?;
@@ -344,22 +838,33 @@ pub fn convert_file(
         req.height
     } else {
         let (sw, sh) = (info.size.0 & !1, info.size.1 & !1);
-        match media_pipeline::target_size(info.size, req.height) {
+        match media_pipeline::target_size_with_par(info.size, info.par, req.height) {
             Ok((tw, th)) if tw < sw || th < sh || (tw == sw && th == sh) => 0,
             _ => req.height,
         }
     };
 
+    // Execute the full Premiere-compatible export pipeline whenever explicit
+    // codec, rate-control, 2-pass, CFR, mezzanine, hardware-encoder, or audio
+    // resync controls are requested (and lossless remux is not forced).
+    if !req.lossless && req.export.has_explicit_controls() {
+        return encode_video_with_export_settings(req, fmt, &info, eff_height, progress);
+    }
+
     let needs_reencode = !req.lossless && (eff_height > 0 || req.quality.cleanup() || req.detail);
 
     // 1. Fast bit-exact lossless container remux whenever no scaling or cleanup is needed.
     if !needs_reencode {
-        let title = req
-            .source
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .unwrap_or("")
-            .to_owned();
+        let title = if !req.tags.title.trim().is_empty() {
+            req.tags.title.clone()
+        } else {
+            req.source
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("")
+                .to_owned()
+        };
+        let mut cancelled = None;
         let mut remux_req = media_pipeline::EncodeRequest {
             source: &req.source,
             output: &req.output,
@@ -381,10 +886,25 @@ pub fn convert_file(
             audio_stream: None,
             audio_out: None,
             neural: None,
-            progress: &mut progress,
+            reframe: None,
+            picture_hook: None,
+            progress: &mut |fraction| progress(fraction).inspect_err(|e| cancelled = Some(e.clone())),
         };
         if let Ok(desc) = media_pipeline::remux(&mut remux_req) {
-            return Ok(desc);
+            return Ok(ConvertExecutionReceipt {
+                summary: desc,
+                video_codec: "passthrough".into(),
+                rate_control: "remux".into(),
+                passes_executed: 1,
+                frame_rate_num: info.fps.0.max(1),
+                frame_rate_den: info.fps.1.max(1),
+                encoder_backend: "Pure-Rust Lossless Remuxer".into(),
+                audio_speed_ratio: 1.0,
+                ..Default::default()
+            });
+        }
+        if let Some(reason) = cancelled {
+            return Err(reason);
         }
         if req.lossless {
             return Err("Lossless remux is not compatible between these codecs and container; rerun without --lossless to transcode".into());
@@ -393,6 +913,12 @@ pub fn convert_file(
 
     // 2. Full AI-enhanced transcode / upscale via quality::encode_with_upscale_mode
     //    (ParallelNeuralPool + never-downgrade resolution floor + 8K bitrate tier).
+    let (w, h) = media_pipeline::target_size_with_par(info.size, info.par, eff_height)?;
+    // Reference pictures, reconstruction, scale planes, and independent
+    // entropy-coding scratch. Never reduce resolution or alter the slice map.
+    let pixels = u64::from(w.max(info.size.0)) * u64::from(h.max(info.size.1));
+    let slices = (h / 128).max(1).min(crate::memory_budget::host_cpu_cores() as u32);
+    job.ensure(pixels.saturating_mul(48 + 12 * u64::from(slices)))?;
     let out_is_mkv = fmt == TargetFormat::Mkv;
     let stage_mp4 = if out_is_mkv {
         req.output.with_extension("convert-stage.mp4")
@@ -407,6 +933,8 @@ pub fn convert_file(
         video: info.video,
         audio: info.audio,
     };
+    let out_h = if eff_height > 0 { eff_height } else { info.size.1 & !1 };
+    let target_kbps = req.quality.kbps(out_h, false);
     let transcode_res = (|| -> R<String> {
         let mut p1 = |f: f32| progress(if out_is_mkv { f * 0.9 } else { f });
         let desc = crate::quality::encode_with_upscale_mode(
@@ -420,12 +948,15 @@ pub fn convert_file(
             &mut p1,
         )?;
         if out_is_mkv {
-            let title = req
-                .source
-                .file_stem()
-                .and_then(|s| s.to_str())
-                .unwrap_or("")
-                .to_owned();
+            let title = if !req.tags.title.trim().is_empty() {
+                req.tags.title.clone()
+            } else {
+                req.source
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("")
+                    .to_owned()
+            };
             let (frames, _) = mkv::remux_mp4_to_mkv(
                 &stage_mp4,
                 &req.output,
@@ -441,11 +972,696 @@ pub fn convert_file(
     if out_is_mkv {
         let _ = fs::remove_file(&stage_mp4);
     }
-    transcode_res
+    let summary = transcode_res?;
+    Ok(ConvertExecutionReceipt {
+        summary,
+        video_codec: "h264".into(),
+        rate_control: "vbr".into(),
+        passes_executed: 1,
+        target_bitrate_kbps: target_kbps,
+        frame_rate_num: info.fps.0.max(1),
+        frame_rate_den: info.fps.1.max(1),
+        encoder_backend: "Pure-Rust Multicore CABAC H.264".into(),
+        audio_speed_ratio: 1.0,
+        ..Default::default()
+    })
+}
+
+/// Normalize a requested video codec key into `(canonical_name, live_codec, all_intra)`.
+fn parse_export_video_codec(
+    raw: Option<&str>,
+) -> R<(String, disc_os_ffi::h264_annexb::LiveVideoCodec, bool)> {
+    use disc_os_ffi::h264_annexb::LiveVideoCodec;
+    let key = raw.unwrap_or("h264").trim().to_ascii_lowercase();
+    match key.as_str() {
+        "" | "h264" | "h.264" | "avc" | "avc1" => Ok(("h264".into(), LiveVideoCodec::H264, false)),
+        "h264_intra" | "mezzanine" | "intra" | "all_intra" | "all-intra" | "avc_intra" => {
+            Ok(("h264_intra".into(), LiveVideoCodec::H264, true))
+        }
+        "hevc" | "h265" | "h.265" | "hvc1" => Ok(("hevc".into(), LiveVideoCodec::Hevc, false)),
+        "av1" | "av01" => Ok(("av1".into(), LiveVideoCodec::Av1, false)),
+        other => Err(format!(
+            "Unsupported export video codec {other:?}. Use h264, h264_intra (mezzanine), hevc, or av1"
+        )),
+    }
+}
+
+/// Normalize a requested rate-control mode into `(canonical_label, RateControlMode, passes)`.
+fn parse_export_rate_control(
+    exp: &VideoExportSettings,
+) -> R<(String, media_pipeline::h264::RateControlMode, u8)> {
+    use media_pipeline::h264::RateControlMode;
+    let raw = exp
+        .rate_control
+        .as_deref()
+        .unwrap_or(if exp.passes == Some(2) {
+            "vbr_2pass"
+        } else if exp.crf.is_some() {
+            "crf"
+        } else if exp.cqp.is_some() {
+            "cqp"
+        } else {
+            "vbr"
+        })
+        .trim()
+        .to_ascii_lowercase();
+    match raw.as_str() {
+        "" | "vbr" | "vbr_1pass" | "vbr1" => {
+            if exp.passes == Some(2) {
+                Ok(("vbr_2pass".into(), RateControlMode::Vbr2Pass, 2))
+            } else {
+                Ok(("vbr_1pass".into(), RateControlMode::Vbr, 1))
+            }
+        }
+        "vbr_2pass" | "vbr2" | "2pass" | "two_pass" => {
+            Ok(("vbr_2pass".into(), RateControlMode::Vbr2Pass, 2))
+        }
+        "cbr" | "constant" => Ok(("cbr".into(), RateControlMode::Cbr, 1)),
+        "cqp" | "qp" => {
+            let qp = exp.cqp.unwrap_or(18);
+            if qp > 51 {
+                return Err("CQP must be between 0 and 51".into());
+            }
+            Ok(("cqp".into(), RateControlMode::Cqp { qp }, 1))
+        }
+        "crf" => {
+            let crf = exp.crf.unwrap_or(18.0);
+            if !crf.is_finite() || !(0.0..=51.0).contains(&crf) {
+                return Err(format!("CRF value {crf} must be between 0.0 and 51.0"));
+            }
+            let crf_tenths = (crf * 10.0).round() as u16;
+            Ok(("crf".into(), RateControlMode::CrfTenths { crf_tenths }, 1))
+        }
+        other => Err(format!(
+            "Unsupported rate_control {other:?}. Use vbr_1pass, vbr_2pass, cbr, cqp, or crf"
+        )),
+    }
+}
+
+/// Chapter times use the output cadence. Borrow the decoded planes by
+/// transferring their buffers to the scene detector and back without copies.
+fn export_chapters(
+    policy: Option<(crate::autopilot::Chaptering, u16)>,
+    frames: &mut [(Vec<u8>, Vec<u8>, Vec<u8>)],
+    width: u32,
+    height: u32,
+    timestamp: impl Fn(usize) -> u64,
+) -> R<Vec<media_pipeline::types::MarkerSpan>> {
+    use crate::autopilot::Chaptering;
+    use crate::scene_chapters::{shot_boundaries, ChapterSettings};
+    use media_pipeline::types::{MarkerKind, MarkerSpan};
+    let duration = timestamp(frames.len());
+    let starts = match policy {
+        None | Some((Chaptering::None, _)) => return Ok(Vec::new()),
+        Some((Chaptering::Fixed, 0)) => return Err("Chapter interval must be positive".into()),
+        Some((Chaptering::Fixed, minutes)) => {
+            (0..duration).step_by(usize::from(minutes) * 60_000).collect::<Vec<_>>()
+        }
+        Some((Chaptering::Scene, _)) => {
+            let pictures: Vec<_> = frames.iter_mut().map(|frame| {
+                let (luma, cb, cr) = std::mem::take(frame);
+                crate::scene_qc::Picture { width, height, luma, cb, cr }
+            }).collect();
+            let cuts = shot_boundaries(&pictures, &ChapterSettings::default());
+            for (frame, picture) in frames.iter_mut().zip(pictures) {
+                *frame = (picture.luma, picture.cb, picture.cr);
+            }
+            let mut starts = vec![0];
+            starts.extend(cuts.iter().map(|cut| timestamp(cut.frame as usize)).filter(|&t| t < duration));
+            starts.dedup();
+            starts
+        }
+    };
+    // The chapter count in the container's chpl atom is a single byte.
+    if starts.len() > usize::from(u8::MAX) {
+        return Err("The chapter list exceeds the container's one-byte chapter count".into());
+    }
+    Ok(starts.iter().enumerate().map(|(i, &start_ms)| MarkerSpan {
+        start_ms,
+        end_ms: starts.get(i + 1).copied().unwrap_or(duration),
+        kind: MarkerKind::Chapter,
+        label: format!("Chapter {}", i + 1),
+    }).collect())
+}
+
+/// Execute the full Premiere-compatible video export pipeline:
+/// VBR 1-pass / 2-pass with target & max bitrate, CRF, CQP, CBR, CFR cadence
+/// pacing, edit-ready All-Intra mezzanine, hardware encoder dispatch with
+/// truthful multicore CPU fallback, and Premiere-style lossless audio resync.
+fn encode_video_with_export_settings(
+    req: &ConvertRequest,
+    fmt: TargetFormat,
+    info: &source::Info,
+    eff_height: u32,
+    mut progress: impl FnMut(f32) -> R<()>,
+) -> R<ConvertExecutionReceipt> {
+    use crate::screen_capture::studio::recorder::LiveVideoEncoder;
+    use disc_os_ffi::h264_annexb::LiveVideoCodec;
+    use media_pipeline::h264::{analyze_frame_pass1, frame_complexity_luma, solve_two_pass_plan, H264EncoderConfig, RealH264Encoder};
+
+    let (codec_name, live_codec, all_intra) =
+        parse_export_video_codec(req.export.video_codec.as_deref())?;
+    let (rc_name, rc_mode, passes) = parse_export_rate_control(&req.export)?;
+
+    if let (Some(target), Some(max)) = (req.export.target_bitrate_kbps, req.export.max_bitrate_kbps)
+    {
+        if target == 0 || max == 0 {
+            return Err("Target and max video bitrates must be greater than zero".into());
+        }
+        if max < target {
+            return Err(format!(
+                "max_bitrate_kbps ({max}) must be greater than or equal to target_bitrate_kbps ({target})"
+            ));
+        }
+    }
+
+    let clip = crate::footage::read(&req.source)?;
+    if clip.frames.is_empty() || clip.width < 16 || clip.height < 16 {
+        return Err("The source file contains no decodable video frames".into());
+    }
+
+    let (target_w, target_h) = if eff_height == 0 {
+        ((clip.width as u32) & !1, (clip.height as u32) & !1)
+    } else {
+        media_pipeline::target_size_with_par(
+            (clip.width as u32, clip.height as u32),
+            info.par,
+            eff_height,
+        )?
+    };
+    let (src_fps_num, src_fps_den) = if clip.fps.0 > 0 && clip.fps.1 > 0 {
+        clip.fps
+    } else if info.fps.0 > 0 && info.fps.1 > 0 {
+        info.fps
+    } else {
+        (30, 1)
+    };
+    let (out_fps_num, out_fps_den) = match req.export.frame_rate {
+        Some((n, d)) if n > 0 && d > 0 => (n, d),
+        Some(_) => return Err("Export frame_rate numerator and denominator must be positive".into()),
+        None => (src_fps_num, src_fps_den),
+    };
+    let fps_rounded = ((u64::from(out_fps_num) + u64::from(out_fps_den) / 2)
+        / u64::from(out_fps_den.max(1)))
+    .max(1) as u32;
+
+    let default_target_kbps = if all_intra {
+        req.quality.kbps(target_h, false).saturating_mul(2).max(20_000)
+    } else {
+        req.quality.kbps(target_h, false)
+    };
+    let target_kbps = req
+        .export
+        .target_bitrate_kbps
+        .filter(|&v| v > 0)
+        .unwrap_or(default_target_kbps);
+    let max_kbps = req.export.max_bitrate_kbps.map(|m| m.max(target_kbps));
+    let gop_frames = if all_intra {
+        1
+    } else {
+        req.export
+            .keyframe_interval
+            .filter(|&g| g > 0)
+            .unwrap_or(fps_rounded.saturating_mul(2).max(1))
+    };
+
+    // Exact rational CFR cadence resampling: map output frame indices onto
+    // source frames when target CFR differs from source frame rate.
+    let src_count = clip.frames.len();
+    let count = (src_count as u128 * u128::from(src_fps_den) * u128::from(out_fps_num))
+        / (u128::from(src_fps_num) * u128::from(out_fps_den));
+    let out_count = usize::try_from(count.max(1)).map_err(|_| "Output frame count overflow")?;
+    let pixels = u64::from(target_w) * u64::from(target_h);
+    let frame_bytes = pixels.checked_add(pixels / 2)
+        .and_then(|n| n.checked_add(std::mem::size_of::<[Vec<u8>; 3]>() as u64))
+        .and_then(|n| n.checked_mul(out_count as u64))
+        .ok_or("Output frame storage exceeds addressable memory")?;
+    let yolo = crate::memory_budget::shared_config().mode.is_yolo();
+    let _frames = crate::memory_budget::BudgetLease::reserve("export pictures", frame_bytes, yolo)?;
+
+    // Prepare YUV420p frames (with optional cleanup & rescaling).
+    let cleanup_cfg = if req.quality.cleanup() {
+        media_pipeline::cleanup::Cleanup::from_settings(req.quality.texture(), 0)
+    } else {
+        media_pipeline::cleanup::Cleanup::default()
+    };
+    let mut temporal_state = media_pipeline::cleanup::TemporalState::default();
+    let scale_topo = media_pipeline::active_topology(false);
+    let resampler = if req.quality.grain() {
+        media_pipeline::scale::Resampler::Bicubic
+    } else {
+        media_pipeline::scale::Resampler::Lanczos
+    };
+    let need_scale = clip.width != target_w as usize || clip.height != target_h as usize;
+
+    let mut yuv_frames: Vec<(Vec<u8>, Vec<u8>, Vec<u8>)> = Vec::new();
+    yuv_frames.try_reserve_exact(out_count)
+        .map_err(|e| format!("Cannot reserve export frames: {e}"))?;
+    for idx in 0..out_count {
+        let source_index = (idx as u128 * u128::from(out_fps_den) * u128::from(src_fps_num))
+            / (u128::from(out_fps_num) * u128::from(src_fps_den));
+        let src_i = source_index.min((src_count - 1) as u128) as usize;
+        let (mut y, mut u, mut v) =
+            media_pipeline::color::rgb24_to_yuv420p(&clip.frames[src_i], clip.width, clip.height)?;
+        if !cleanup_cfg.is_empty() {
+            let cleaned = media_pipeline::cleanup::clean(
+                &cleanup_cfg,
+                &y,
+                &u,
+                &v,
+                clip.width,
+                clip.height,
+                &mut temporal_state,
+            );
+            y = cleaned.luma;
+            u = cleaned.cb;
+            v = cleaned.cr;
+        }
+        if need_scale {
+            let (sy, su, sv) = media_pipeline::scale::rescale_yuv420p(
+                &scale_topo,
+                resampler,
+                &y,
+                &u,
+                &v,
+                clip.width,
+                clip.height,
+                target_w as usize,
+                target_h as usize,
+            );
+            y = sy;
+            u = su;
+            v = sv;
+        }
+        yuv_frames.push((y, u, v));
+        progress(0.25 * (idx + 1) as f32 / out_count as f32)?;
+    }
+
+    let timestamp = |i: usize, scale: u64| -> u64 {
+        (i as u128 * u128::from(scale) * u128::from(out_fps_den) / u128::from(out_fps_num))
+            .min(u128::from(u64::MAX)) as u64
+    };
+    let mut workers_used = None;
+    let pass_stats = if passes == 2 {
+        let indices: Vec<_> = (0..yuv_frames.len()).collect();
+        let (stats, receipt) = media_pipeline::compute::parallel_map(
+            &scale_topo, "export picture analysis", &indices, |&i| {
+                let y = &yuv_frames[i].0;
+                let prev = i.checked_sub(1).map(|p| yuv_frames[p].0.as_slice());
+                let mut stat = analyze_frame_pass1(
+                    y, prev, target_w as usize, target_h as usize, i as u64,
+                    timestamp(i, 1_000_000), i % gop_frames as usize == 0,
+                    (i % gop_frames as usize) as u32, gop_frames, false,
+                );
+                // Include the block-local texture estimate alongside motion and scene cuts.
+                stat.combined_complexity *= frame_complexity_luma(y, target_w as usize, target_h as usize);
+                stat
+            },
+        );
+        workers_used = Some(receipt.threads);
+        progress(0.35)?;
+        Some(stats)
+    } else {
+        None
+    };
+    let out_is_mkv = fmt == TargetFormat::Mkv;
+    let stage_mp4 = if out_is_mkv {
+        req.output.with_extension("convert-stage.mp4")
+    } else {
+        req.output.clone()
+    };
+
+    let title = if !req.tags.title.trim().is_empty() {
+        req.tags.title.clone()
+    } else {
+        req.source
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_owned()
+    };
+    let tags = media_pipeline::metadata::playback_tags(&media_pipeline::MediaTags {
+        title: title.clone(),
+        ..Default::default()
+    });
+    let chapters = export_chapters(req.export.chapters, &mut yuv_frames, target_w, target_h,
+        |i| timestamp(i, 1_000))?;
+    let mut writer = mp4::Mp4Writer::create(
+        &stage_mp4,
+        target_w,
+        target_h,
+        fps_rounded,
+        &tags,
+        &chapters,
+    )?;
+    writer.set_yolo(yolo)?;
+    if fmt == TargetFormat::Mov {
+        writer.set_brand(mp4::Mp4Brand::QuickTime);
+    }
+    writer.set_picture_rate(out_fps_num, out_fps_den)?;
+
+    // Determine whether hardware encoder dispatch should be attempted.
+    // Hardware encoders handle H.264/HEVC/AV1 1-pass; 2-pass VBR, CRF, CQP,
+    // and All-Intra mezzanine run on the deterministic multicore software
+    // H.264 engine unless HEVC/AV1 explicitly requires a hardware encoder.
+    let hw_requested = req.export.hardware_encoder.unwrap_or(false)
+        || matches!(live_codec, LiveVideoCodec::Hevc | LiveVideoCodec::Av1);
+    let sw_required_for_mode = live_codec == LiveVideoCodec::H264
+        && (all_intra
+            || passes == 2
+            || matches!(
+                rc_mode,
+                media_pipeline::h264::RateControlMode::Crf { .. }
+                    | media_pipeline::h264::RateControlMode::CrfTenths { .. }
+                    | media_pipeline::h264::RateControlMode::Cqp { .. }
+            ));
+
+    if live_codec != LiveVideoCodec::H264 && (passes != 1 || !matches!(rc_mode, media_pipeline::h264::RateControlMode::Vbr | media_pipeline::h264::RateControlMode::Cbr)) {
+        return Err(format!("{} hardware export does not implement {rc_name}", live_codec.label()));
+    }
+    let topology = media_pipeline::active_topology(hw_requested && !sw_required_for_mode);
+    let mut encoder_backend = String::new();
+    let mut hardware_used = false;
+    let mut fallback_to_cpu = false;
+    let mut fallback_reason: Option<String> = None;
+    let mut frames_encoded = 0u64;
+
+    let try_hw = hw_requested && !sw_required_for_mode;
+    let mut used_hw_path = false;
+    if try_hw {
+        match LiveVideoEncoder::open_strict_codec(
+            target_w as usize,
+            target_h as usize,
+            fps_rounded,
+            target_kbps,
+            gop_frames,
+            crate::screen_capture::config::EncoderPreference::Auto,
+            live_codec,
+            topology.default_workers.max(1),
+        ) {
+            Ok(mut live_enc) if live_enc.is_hardware() => {
+                hardware_used = true;
+                encoder_backend = live_enc.label();
+                let (fourcc, cfg_fourcc) = match live_enc.codec() {
+                    LiveVideoCodec::H264 => (*b"avc1", *b"avcC"),
+                    LiveVideoCodec::Hevc => (*b"hvc1", *b"hvcC"),
+                    LiveVideoCodec::Av1 => (*b"av01", *b"av1C"),
+                };
+                let mut config_set = false;
+                let mut scratch_buf = Vec::new();
+                let mut hw_packets = Vec::new();
+                let mut hw_err: Option<String> = None;
+                for (i, (y, u, v)) in yuv_frames.iter().enumerate() {
+                    let pts_ms = timestamp(i, 1_000);
+                    let force_key = all_intra || i == 0 || (i as u32 % gop_frames == 0);
+                    match live_enc.encode_i420(
+                        &topology,
+                        y,
+                        u,
+                        v,
+                        &mut scratch_buf,
+                        fps_rounded,
+                        pts_ms,
+                        force_key,
+                    ) {
+                        Ok(pkts) => hw_packets.extend(pkts),
+                        Err(e) => {
+                            hw_err = Some(e);
+                            break;
+                        }
+                    }
+                    progress(0.35 + 0.45 * (i + 1) as f32 / yuv_frames.len().max(1) as f32)?;
+                }
+                if hw_err.is_none() {
+                    hw_packets.extend(live_enc.flush_frames());
+                }
+                if let Some(err) = hw_err {
+                    if live_codec != LiveVideoCodec::H264 {
+                        let _ = fs::remove_file(&stage_mp4);
+                        return Err(format!("{} hardware export failed: {err}", live_codec.label()));
+                    }
+                    hardware_used = false;
+                    fallback_to_cpu = true;
+                    fallback_reason = Some(format!("Hardware encoder runtime fallback: {err}"));
+                } else if hw_packets.is_empty() {
+                    if live_codec != LiveVideoCodec::H264 {
+                        let _ = fs::remove_file(&stage_mp4);
+                        return Err(format!("{} hardware encoder produced zero frames", live_codec.label()));
+                    }
+                    hardware_used = false;
+                    fallback_to_cpu = true;
+                    fallback_reason = Some("Hardware encoder returned 0 frames; fell back to multicore CPU".into());
+                } else {
+                    for pkt in &hw_packets {
+                        if !config_set {
+                            if let Some(ref cfg) = pkt.config_record {
+                                writer.set_video_codec(fourcc, cfg_fourcc, cfg.clone());
+                                config_set = true;
+                            }
+                        }
+                        writer.write_video_sample(&pkt.sample, pkt.keyframe)?;
+                        frames_encoded += 1;
+                    }
+                    used_hw_path = true;
+                }
+            }
+            Ok(_sw) => {
+                if live_codec != LiveVideoCodec::H264 {
+                    let _ = fs::remove_file(&stage_mp4);
+                    return Err(format!(
+                        "{} export requires a compatible host hardware encoder",
+                        live_codec.label()
+                    ));
+                }
+                fallback_to_cpu = hw_requested;
+                fallback_reason = Some(
+                    "No compatible hardware video encoder available; executed on multicore CPU"
+                        .into(),
+                );
+            }
+            Err(err) => {
+                if live_codec != LiveVideoCodec::H264 {
+                    let _ = fs::remove_file(&stage_mp4);
+                    return Err(format!(
+                        "{} export refused (no compatible hardware encoder): {err}",
+                        live_codec.label()
+                    ));
+                }
+                fallback_to_cpu = hw_requested;
+                fallback_reason = Some(format!(
+                    "Hardware video encoder unavailable ({err}); executed on multicore CPU"
+                ));
+            }
+        }
+    } else if hw_requested && sw_required_for_mode {
+        fallback_to_cpu = true;
+        fallback_reason = Some(format!(
+            "Mode '{rc_name}' / codec '{codec_name}' executed on deterministic multicore CPU encoder"
+        ));
+    }
+
+    if !used_hw_path {
+        let mut enc_cfg =
+            H264EncoderConfig::new_rational(target_w as usize, target_h as usize, out_fps_num, out_fps_den, target_kbps);
+        enc_cfg.rate_control = rc_mode;
+        enc_cfg.max_bitrate_kbps = max_kbps;
+        enc_cfg.keyframe_interval = gop_frames;
+        enc_cfg.all_intra = all_intra;
+        if all_intra {
+            enc_cfg.b_frames = 0;
+            enc_cfg.qp_min = 4;
+        }
+        let plan = pass_stats.as_ref().map(|stats| solve_two_pass_plan(
+            stats, f64::from(out_fps_num) / f64::from(out_fps_den), target_kbps,
+            max_kbps, None, enc_cfg.qp_min, enc_cfg.qp_max,
+        ));
+        let mut encoder = RealH264Encoder::with_config(enc_cfg);
+        if let Some(plan) = plan {
+            encoder.set_two_pass_plan(plan);
+        }
+        encoder.mv_track_threads = topology.default_workers.max(1);
+        writer.set_video_config(encoder.avcc_record());
+        encoder_backend = if all_intra {
+            "Pure-Rust Multicore CABAC H.264 All-Intra Mezzanine".into()
+        } else if passes == 2 {
+            "Pure-Rust Multicore CABAC H.264 (2-Pass VBR)".into()
+        } else {
+            format!("Pure-Rust Multicore CABAC H.264 ({})", rc_name.to_ascii_uppercase())
+        };
+        for (i, (y, u, v)) in yuv_frames.iter().enumerate() {
+            let force_key = all_intra || i % gop_frames as usize == 0;
+            let (sample, receipt) = encoder.encode_yuv420p_checked(
+                &topology, y, u, v, timestamp(i, 1_000_000), force_key,
+            )?;
+            workers_used = Some(receipt.threads.max(workers_used.unwrap_or(0)));
+            writer.write_video_sample(&sample.avcc_sample, sample.keyframe)?;
+            frames_encoded += 1;
+            progress(0.35 + 0.45 * (i + 1) as f32 / yuv_frames.len().max(1) as f32)?;
+        }
+    }
+
+    // Carry audio tracks in preferred language order (English non-commentary first).
+    let mut audio_order: Vec<usize> = (0..clip.audio.len()).collect();
+    audio_order.sort_by_key(|&i| {
+        let tr = &clip.audio[i];
+        let is_eng = tr.language.eq_ignore_ascii_case(b"eng");
+        let is_comm = tr.name.to_ascii_lowercase().contains("commentary");
+        if is_eng && !is_comm {
+            0u8
+        } else if is_eng {
+            1u8
+        } else {
+            2u8
+        }
+    });
+    for &src_idx in &audio_order {
+        let sound = &clip.audio[src_idx];
+        if !matches!(sound.channels, 1 | 2 | 6) || sound.sample_rate == 0 || sound.samples.is_empty()
+        {
+            continue;
+        }
+        let out_rate = if matches!(
+            sound.sample_rate,
+            32_000 | 44_100 | 48_000 | 64_000 | 88_200 | 96_000
+        ) {
+            sound.sample_rate
+        } else {
+            48_000
+        };
+        let aac_enc = aac::AacEncoder::new(
+            out_rate,
+            sound.channels as u16,
+            req.audio_bitrate_kbps.max(96),
+        );
+        let track_idx = writer.add_audio(mp4::AudioTrackSpec::aac(
+            if sound.name.is_empty() { "Audio" } else { &sound.name },
+            sound.language,
+            aac_enc.sample_rate,
+            aac_enc.channels,
+            aac_enc.audio_specific_config(),
+        ));
+        let mut pcm: Vec<i16> = sound
+            .samples
+            .iter()
+            .map(|s| (s.clamp(-1.0, 1.0) * 32767.0).round() as i16)
+            .collect();
+        if aac_enc.sample_rate != sound.sample_rate {
+            pcm = aac::resample_pcm_i16(&pcm, sound.channels, sound.sample_rate, aac_enc.sample_rate);
+        }
+        let frame_len = 1024 * sound.channels;
+        if pcm.len() % frame_len != 0 {
+            pcm.resize(pcm.len().div_ceil(frame_len) * frame_len, 0);
+        }
+        for sample in aac_enc.encode_pcm(&pcm, 0) {
+            writer.set_audio_frame_samples(track_idx, sample.samples_per_channel);
+            writer.write_audio_sample(track_idx, &sample.data)?;
+        }
+    }
+
+    writer.finish()?;
+
+    // Premiere-style lossless audio resync post-pass when requested on MP4/MOV with audio.
+    let mut audio_resync_applied = false;
+    let mut audio_resync_offset_ms = req.export.audio_resync_ms.unwrap_or(0);
+    let mut audio_speed_ratio = req.export.audio_speed_ratio.unwrap_or(1.0);
+    let wants_resync = req.export.audio_sync_reference.is_some()
+        || audio_resync_offset_ms != 0
+        || (audio_speed_ratio - 1.0).abs() > 1e-6;
+    if wants_resync && (clip.audio.is_empty() || live_codec != LiveVideoCodec::H264) {
+        return Err("Audio resync requires an audio track and H.264 video".into());
+    }
+    if wants_resync {
+        if let Some(ref ref_path) = req.export.audio_sync_reference {
+            let (est, rep) = media_pipeline::audio_sync::auto_resync_mp4_from_reference(
+                &stage_mp4,
+                ref_path,
+                &stage_mp4,
+                true,
+                |f| progress(0.82 + f * 0.08),
+            )?;
+            audio_resync_applied = rep.is_some();
+            audio_resync_offset_ms = est.offset_ms;
+            audio_speed_ratio = rep
+                .as_ref()
+                .map_or(est.recommended_video_speed_ratio, |r| r.video_speed_ratio);
+        } else {
+            let rep = media_pipeline::audio_sync::resync_mp4_audio(
+                &stage_mp4,
+                &stage_mp4,
+                &media_pipeline::audio_sync::ResyncOptions {
+                    offset_ms: audio_resync_offset_ms,
+                    video_speed_ratio: audio_speed_ratio,
+                    audio_track: req.audio_track,
+                },
+                |f| progress(0.82 + f * 0.08),
+            )?;
+            audio_resync_applied = true;
+            audio_resync_offset_ms = rep.offset_ms;
+            audio_speed_ratio = rep.video_speed_ratio;
+        }
+    }
+
+    if out_is_mkv {
+        let mkv_res = mkv::remux_mp4_to_mkv(
+            &stage_mp4,
+            &req.output,
+            &title,
+            &profile::Colour::default(),
+            |f| progress(0.9 + f * 0.1),
+        );
+        let _ = fs::remove_file(&stage_mp4);
+        mkv_res?;
+    } else {
+        progress(1.0)?;
+    }
+
+    let summary = format!(
+        "{target_w} × {target_h}  ·  {}  ·  {} ({}-pass)  ·  {} kbps{}  ·  {}/{} CFR  ·  {} frames  ·  {}",
+        codec_name.to_ascii_uppercase(),
+        rc_name.to_ascii_uppercase(),
+        passes,
+        target_kbps,
+        max_kbps.map(|m| format!(" / max {m} kbps")).unwrap_or_default(),
+        out_fps_num,
+        out_fps_den,
+        frames_encoded,
+        encoder_backend
+    );
+
+    Ok(ConvertExecutionReceipt {
+        summary,
+        video_codec: codec_name,
+        rate_control: rc_name,
+        passes_executed: passes,
+        target_bitrate_kbps: target_kbps,
+        max_bitrate_kbps: max_kbps,
+        crf: match rc_mode {
+            media_pipeline::h264::RateControlMode::CrfTenths { crf_tenths } => Some(f32::from(crf_tenths) / 10.0),
+            _ => None,
+        },
+        cqp: match rc_mode {
+            media_pipeline::h264::RateControlMode::Cqp { qp } => Some(qp),
+            _ => None,
+        },
+        constant_frame_rate: req.export.constant_frame_rate || req.export.frame_rate.is_some(),
+        frame_rate_num: out_fps_num,
+        frame_rate_den: out_fps_den,
+        all_intra,
+        encoder_backend,
+        hardware_encoder_requested: hw_requested,
+        hardware_encoder_used: hardware_used,
+        fallback_to_cpu,
+        fallback_reason,
+        frames_encoded,
+        workers_used,
+        audio_resync_applied,
+        audio_resync_offset_ms,
+        audio_speed_ratio,
+    })
 }
 
 // ---------------------------------------------------------------------------
-// Pure-Rust Audio Extraction, Decoding & Mastering (WAV / FLAC / M4A / AC-3)
+// Pure-Rust Audio Extraction, Decoding & Mastering (WAV / FLAC / AU / M4A / AC-3)
 // ---------------------------------------------------------------------------
 
 enum ExtractedAudio {
@@ -463,6 +1679,26 @@ enum ExtractedAudio {
         bit_depth: u16,
         samples: Vec<i32>,
     },
+    /// Normalized float samples at full scale 1.0, for sources whose native
+    /// representation is float (IRCAM 32-bit float) or exceeds the integer
+    /// path's 24-bit range (IRCAM 32-bit PCM).
+    Float {
+        sample_rate: u32,
+        channels: u16,
+        samples: Vec<f32>,
+    },
+}
+
+/// Inspect the selected source soundtrack using the same extraction path as
+/// conversion, so delivery selection reflects the track actually encoded.
+pub fn source_audio_channels(path: &Path, track_index: Option<usize>) -> R<u16> {
+    let extracted = extract_audio_track(path, track_index, None)?;
+    Ok(match extracted {
+        ExtractedAudio::Aac { channels, .. }
+        | ExtractedAudio::Pcm { channels, .. }
+        | ExtractedAudio::Float { channels, .. } => channels,
+        other => decode_audio(other)?.channels,
+    })
 }
 
 fn is_wav_header(head: &[u8]) -> bool {
@@ -473,7 +1709,11 @@ fn is_flac_header(head: &[u8]) -> bool {
     head.len() >= 4 && &head[0..4] == b"fLaC"
 }
 
-fn extract_audio_track(path: &Path, track_index: Option<usize>) -> R<ExtractedAudio> {
+fn extract_audio_track(
+    path: &Path,
+    track_index: Option<usize>,
+    job: Option<&conversion_resources::Job>,
+) -> R<ExtractedAudio> {
     let head = {
         let mut buf = [0u8; 16];
         let mut f = File::open(path).map_err(|e| format!("Open {}: {e}", path.display()))?;
@@ -490,8 +1730,8 @@ fn extract_audio_track(path: &Path, track_index: Option<usize>) -> R<ExtractedAu
         });
     }
     if is_flac_header(&head) {
-        let bytes = fs::read(path).map_err(|e| format!("Read FLAC {}: {e}", path.display()))?;
-        let (sr, ch, bps, samples) = decode_flac(&bytes)?;
+        let bytes = conversion_resources::read(path)?;
+        let (sr, ch, bps, samples) = decode_flac_inner(&bytes, job)?;
         return Ok(ExtractedAudio::Pcm {
             sample_rate: sr,
             channels: ch,
@@ -499,11 +1739,103 @@ fn extract_audio_track(path: &Path, track_index: Option<usize>) -> R<ExtractedAu
             samples,
         });
     }
+    if ircam::looks_like_ircam(&head) {
+        let bytes = conversion_resources::read(path)?;
+        let (track, header) = ircam::decode_ircam_with_header(&bytes)?;
+        let channels = u16::try_from(header.channels).unwrap_or(1);
+        let job_bytes = (track.samples.len() * 4) as u64;
+        if let Some(job) = job {
+            job.ensure(job_bytes)?;
+        }
+        // 16-bit PCM and G.711 expand to the exact native 16-bit integer
+        // range; float and 32-bit PCM keep the pipeline's float
+        // representation so no precision is invented or dropped early.
+        return Ok(match header.encoding {
+            ircam::IrcamEncoding::Pcm16 | ircam::IrcamEncoding::MuLaw | ircam::IrcamEncoding::Alaw => {
+                ExtractedAudio::Pcm {
+                    sample_rate: header.sample_rate,
+                    channels,
+                    bit_depth: 16,
+                    samples: track
+                        .samples
+                        .iter()
+                        .map(|&s| (s * 32_768.0).round() as i32)
+                        .collect(),
+                }
+            }
+            ircam::IrcamEncoding::Pcm32 | ircam::IrcamEncoding::Float32 => ExtractedAudio::Float {
+                sample_rate: header.sample_rate,
+                channels,
+                samples: track.samples,
+            },
+        });
+    }
+    if disc_library::audio_codecs::pvf::looks_like_pvf(&head) {
+        let bytes = conversion_resources::read(path)?;
+        let pcm = disc_library::audio_codecs::pvf::decode_pvf_pcm(&bytes)?;
+        if let Some(job) = job {
+            job.ensure(pcm.samples.len() as u64 * 4)?;
+        }
+        // 8-bit samples expand to left-aligned 16-bit integers, 16-bit
+        // samples pass through at their native width, and 32-bit samples
+        // fold into the pipeline's 24-bit ceiling by rounding — the same
+        // treatment the WAV reader gives 32-bit float sources.
+        let channels = u16::try_from(pcm.channels).unwrap_or(1);
+        let samples = match pcm.bits {
+            8 => pcm.samples.iter().map(|&v| v << 8).collect(),
+            16 => pcm.samples,
+            _ => pcm
+                .samples
+                .iter()
+                .map(|&v| {
+                    (f64::from(v) / 256.0)
+                        .round()
+                        .clamp(-8_388_608.0, 8_388_607.0) as i32
+                })
+                .collect(),
+        };
+        return Ok(ExtractedAudio::Pcm {
+            sample_rate: pcm.sample_rate,
+            channels,
+            bit_depth: if pcm.bits == 32 { 24 } else { 16 },
+            samples,
+        });
+    }
+    // A Sun/NeXT AU file is recognized by its content, exactly like the
+    // library import path, so `--convert` accepts `.au` and `.snd` sources.
+    if au::looks_like_au(&head) {
+        let bytes = conversion_resources::read(path)?;
+        let header = au::parse(&bytes)?;
+        let frames = header.frames().saturating_mul(usize::from(header.channels));
+        if let Some(job) = job {
+            job.ensure(frames.saturating_mul(8) as u64)?;
+        }
+        // Quantize the codec's normalized samples onto the pipeline grid that
+        // carries their full fidelity. Every AU encoding round-trips exactly
+        // through its own scale, so integer sources stay bit-exact and float
+        // sources land on the same 24-bit grid the 32-bit float WAV path uses.
+        let bits = au::conversion_bit_depth(header.encoding);
+        let (scale, low, high) = if bits == 24 {
+            (8_388_608.0f64, -8_388_608.0f64, 8_388_607.0f64)
+        } else {
+            (32_768.0f64, -32_768.0f64, 32_767.0f64)
+        };
+        let samples = au::decode_range(&bytes, &header, 0, header.data_size as usize)?
+            .into_iter()
+            .map(|s| (f64::from(s) * scale).round().clamp(low, high) as i32)
+            .collect();
+        return Ok(ExtractedAudio::Pcm {
+            sample_rate: header.sample_rate,
+            channels: header.channels as u16,
+            bit_depth: bits,
+            samples,
+        });
+    }
 
     let wanted = track_index.unwrap_or(0);
     match source::detect(path)? {
         source::SourceKind::Ac3Elementary => {
-            Ok(ExtractedAudio::Ac3(fs::read(path).map_err(|e| e.to_string())?))
+            Ok(ExtractedAudio::Ac3(conversion_resources::read(path)?))
         }
         source::SourceKind::ProgramStream => {
             let info = ps::PsDemuxer::probe(path)?;
@@ -557,24 +1889,27 @@ fn extract_audio_track(path: &Path, track_index: Option<usize>) -> R<ExtractedAu
                     audio_tracks.len()
                 )
             })?;
-            let mut file = File::open(path).map_err(|e| e.to_string())?;
-            if audio.is_ac3 {
+            let payload = audio.sizes.iter().map(|&n| u64::from(n)).sum::<u64>();
+            let metadata = tracks.iter().map(|t| t.sizes.len() as u64 * 64).sum::<u64>();
+            if let Some(job) = job {
+                job.ensure(metadata.saturating_add(payload.saturating_mul(2)))?;
+            }
+            let packets = (0..audio.sizes.len()).map(|i| (audio, i, ()));
+            if audio.is_ac3 || matches!(audio.codec.as_str(), ".mp2" | ".mp3") {
                 let mut raw = Vec::new();
-                for i in 0..audio.sizes.len() {
-                    raw.extend_from_slice(&mp4::read_sample(&mut file, audio, i)?);
-                }
-                Ok(ExtractedAudio::Ac3(raw))
-            } else if matches!(audio.codec.as_str(), ".mp2" | ".mp3") {
-                let mut raw = Vec::new();
-                for i in 0..audio.sizes.len() {
-                    raw.extend_from_slice(&mp4::read_sample(&mut file, audio, i)?);
-                }
-                Ok(ExtractedAudio::Mp2(raw))
+                raw.try_reserve_exact(usize::try_from(payload).map_err(|_| "Audio track too large")?)
+                    .map_err(|e| format!("Audio track buffer: {e}"))?;
+                mp4::visit_samples(path, packets, |(), sample| {
+                    raw.extend_from_slice(&sample);
+                    Ok(())
+                })?;
+                Ok(if audio.is_ac3 { ExtractedAudio::Ac3(raw) } else { ExtractedAudio::Mp2(raw) })
             } else {
                 let mut samples = Vec::with_capacity(audio.sizes.len());
-                for i in 0..audio.sizes.len() {
-                    samples.push(mp4::read_sample(&mut file, audio, i)?);
-                }
+                mp4::visit_samples(path, packets, |(), sample| {
+                    samples.push(sample);
+                    Ok(())
+                })?;
                 Ok(ExtractedAudio::Aac {
                     samples,
                     sample_rate: audio.sample_rate.max(48_000),
@@ -637,7 +1972,7 @@ fn extract_audio_track(path: &Path, track_index: Option<usize>) -> R<ExtractedAu
                 for blk in demux.blocks.iter().filter(|b| b.track_number == tnum) {
                     stream.extend_from_slice(&blk.data);
                 }
-                let (fsr, fch, fbps, fsamples) = decode_flac(&stream)?;
+                let (fsr, fch, fbps, fsamples) = decode_flac_inner(&stream, job)?;
                 Ok(ExtractedAudio::Pcm {
                     sample_rate: fsr,
                     channels: fch,
@@ -651,7 +1986,7 @@ fn extract_audio_track(path: &Path, track_index: Option<usize>) -> R<ExtractedAu
             }
         }
         source::SourceKind::TransportStream => {
-            let bytes = fs::read(path).map_err(|e| e.to_string())?;
+            let bytes = conversion_resources::read(path)?;
             let tracks = media_pipeline::transport::demux(&bytes)?;
             let audio_tracks: Vec<_> = tracks
                 .into_iter()
@@ -719,7 +2054,7 @@ struct DecodedPcm {
     float_samples: Vec<f32>,
 }
 
-fn decode_audio(audio: &ExtractedAudio) -> R<DecodedPcm> {
+fn decode_audio(audio: ExtractedAudio) -> R<DecodedPcm> {
     match audio {
         ExtractedAudio::Pcm {
             sample_rate,
@@ -727,19 +2062,19 @@ fn decode_audio(audio: &ExtractedAudio) -> R<DecodedPcm> {
             bit_depth,
             samples,
         } => {
-            let bits = if *bit_depth >= 20 { 24u16 } else { 16u16 };
+            let bits = if bit_depth >= 20 { 24u16 } else { 16u16 };
             let scale = if bits == 24 { 8_388_608.0f32 } else { 32_768.0f32 };
             let float_samples: Vec<f32> = samples.iter().map(|&s| (s as f32) / scale).collect();
             Ok(DecodedPcm {
-                sample_rate: (*sample_rate).max(1),
-                channels: (*channels).max(1),
+                sample_rate: sample_rate.max(1),
+                channels: channels.max(1),
                 native_bits: bits,
-                native_i32: Some(samples.clone()),
+                native_i32: Some(samples),
                 float_samples,
             })
         }
         ExtractedAudio::Ac3(raw) => {
-            let pcm = ac3::decode_pcm(raw)?;
+            let pcm = ac3::decode_pcm(&raw)?.into_wave();
             let ch = pcm.channels.max(1);
             let samples_per_ch = pcm.planes.first().map(|p| p.len()).unwrap_or(0);
             let mut native = Vec::with_capacity(samples_per_ch * ch);
@@ -760,7 +2095,7 @@ fn decode_audio(audio: &ExtractedAudio) -> R<DecodedPcm> {
             })
         }
         ExtractedAudio::Mp2(raw) => {
-            let pcm = mp2::decode_pcm(raw)?;
+            let pcm = mp2::decode_pcm(&raw)?;
             Ok(DecodedPcm {
                 sample_rate: pcm.sample_rate.max(1),
                 channels: pcm.channels.max(1) as u16,
@@ -775,15 +2110,26 @@ fn decode_audio(audio: &ExtractedAudio) -> R<DecodedPcm> {
             channels,
             ..
         } => {
-            let f32s = aac_lc::decode_audio_with_rate(samples, *channels as usize, *sample_rate)?;
+            let f32s = aac_lc::decode_audio_with_rate(&samples, channels as usize, sample_rate)?;
             Ok(DecodedPcm {
-                sample_rate: (*sample_rate).max(1),
-                channels: (*channels).max(1),
+                sample_rate: sample_rate.max(1),
+                channels: channels.max(1),
                 native_bits: 24,
                 native_i32: None,
                 float_samples: f32s,
             })
         }
+        ExtractedAudio::Float {
+            sample_rate,
+            channels,
+            samples,
+        } => Ok(DecodedPcm {
+            sample_rate: sample_rate.max(1),
+            channels: channels.max(1),
+            native_bits: 24,
+            native_i32: None,
+            float_samples: samples,
+        }),
     }
 }
 
@@ -902,10 +2248,6 @@ fn quantize_f32_to_pcm(samples: &[f32], bits: u16) -> Vec<i32> {
     let mut out = Vec::with_capacity(samples.len());
     // Deterministic Lehmer PRNG for subtle 1-LSB TPDF dither on 16-bit down-quantization.
     let mut rng = 0x5EED_CAFE_u64;
-    let mut next_u = || -> f64 {
-        rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
-        ((rng >> 33) as f64) / ((1u64 << 31) as f64)
-    };
     if bits == 24 {
         const MIN24: f64 = -8_388_608.0;
         const MAX24: f64 = 8_388_607.0;
@@ -914,14 +2256,8 @@ fn quantize_f32_to_pcm(samples: &[f32], bits: u16) -> Vec<i32> {
             out.push(v);
         }
     } else {
-        const MIN16: f64 = -32_768.0;
-        const MAX16: f64 = 32_767.0;
         for &s in samples {
-            let tpdf = (next_u() - next_u()) * 0.5;
-            let v = (f64::from(s) * 32_768.0 + tpdf)
-                .round()
-                .clamp(MIN16, MAX16) as i32;
-            out.push(v);
+            out.push(pcm::dither(s, &mut rng));
         }
     }
     out
@@ -992,6 +2328,26 @@ pub fn write_wav_with_tags(
     pcm: &[i32],
     tags: Option<&AudioTags>,
 ) -> R<()> {
+    write_wav_input(
+        path,
+        sample_rate,
+        channels,
+        bit_depth,
+        pcm::Input::Slice(pcm),
+        tags,
+        |_| Ok(()),
+    )
+}
+
+fn write_wav_input(
+    path: &Path,
+    sample_rate: u32,
+    channels: u16,
+    bit_depth: u16,
+    mut pcm: pcm::Input<'_>,
+    tags: Option<&AudioTags>,
+    progress: impl FnMut(f32) -> R<()>,
+) -> R<()> {
     let bps = if bit_depth >= 24 { 24u16 } else { 16u16 };
     let bytes_per_sample = usize::from(bps / 8);
     let data_bytes = u32::try_from(pcm.len() * bytes_per_sample)
@@ -1011,29 +2367,29 @@ pub fn write_wav_with_tags(
     f.write_all(&riff_size.to_le_bytes())
         .map_err(|e| e.to_string())?;
     f.write_all(b"WAVEfmt ").map_err(|e| e.to_string())?;
-    f.write_all(&16u32.to_le_bytes()).map_err(|e| e.to_string())?;
-    f.write_all(&1u16.to_le_bytes()).map_err(|e| e.to_string())?; // PCM
-    f.write_all(&channels.to_le_bytes()).map_err(|e| e.to_string())?;
-    f.write_all(&sample_rate.to_le_bytes()).map_err(|e| e.to_string())?;
-    f.write_all(&byte_rate.to_le_bytes()).map_err(|e| e.to_string())?;
-    f.write_all(&block_align.to_le_bytes()).map_err(|e| e.to_string())?;
+    f.write_all(&16u32.to_le_bytes())
+        .map_err(|e| e.to_string())?;
+    f.write_all(&1u16.to_le_bytes())
+        .map_err(|e| e.to_string())?; // PCM
+    f.write_all(&channels.to_le_bytes())
+        .map_err(|e| e.to_string())?;
+    f.write_all(&sample_rate.to_le_bytes())
+        .map_err(|e| e.to_string())?;
+    f.write_all(&byte_rate.to_le_bytes())
+        .map_err(|e| e.to_string())?;
+    f.write_all(&block_align.to_le_bytes())
+        .map_err(|e| e.to_string())?;
     f.write_all(&bps.to_le_bytes()).map_err(|e| e.to_string())?;
     f.write_all(b"data").map_err(|e| e.to_string())?;
-    f.write_all(&data_bytes.to_le_bytes()).map_err(|e| e.to_string())?;
-    let mut raw = Vec::with_capacity(pcm.len() * bytes_per_sample);
-    if bps == 24 {
-        for &s in pcm {
-            let v = s.clamp(-8_388_608, 8_388_607);
-            let b = v.to_le_bytes();
-            raw.extend_from_slice(&b[0..3]);
-        }
-    } else {
-        for &s in pcm {
-            let v = s.clamp(-32_768, 32_767) as i16;
-            raw.extend_from_slice(&v.to_le_bytes());
-        }
-    }
-    f.write_all(&raw).map_err(|e| e.to_string())?;
+    f.write_all(&data_bytes.to_le_bytes())
+        .map_err(|e| e.to_string())?;
+    pcm.blocks(
+        bps,
+        4096 * usize::from(channels).max(1),
+        |_, samples| pcm::packed(samples, bps),
+        |_, bytes| conversion_resources::write(&mut f, bytes),
+        progress,
+    )?;
     if data_pad == 1 {
         f.write_all(&[0u8]).map_err(|e| e.to_string())?;
     }
@@ -1044,79 +2400,56 @@ pub fn write_wav_with_tags(
     Ok(())
 }
 
-/// Pure-Rust RIFF WAVE reader supporting 16-bit PCM, 24-bit Hi-Res PCM, and 32-bit IEEE float.
+/// Header metadata read from a RIFF WAVE file, including full
+/// `WAVEFORMATEXTENSIBLE` fields (`wValidBitsPerSample`, `dwChannelMask`,
+/// and validated `SubFormat` GUID).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WavProbeInfo {
+    pub sample_rate: u32,
+    pub channels: u16,
+    pub container_bits: u16,
+    pub valid_bits: u16,
+    pub channel_mask: u32,
+    pub is_float: bool,
+    pub frames: u64,
+}
+
+/// Inspects a RIFF WAVE header (`WAVEFORMATEX` and full `WAVEFORMATEXTENSIBLE`)
+/// without decoding sample frames.
+pub fn probe_wav_info(path: &Path) -> R<WavProbeInfo> {
+    let wave = pcm::Wave::open(path)?;
+    Ok(WavProbeInfo {
+        sample_rate: wave.rate,
+        channels: wave.channels,
+        container_bits: wave.container_bits,
+        valid_bits: wave.valid_bits,
+        channel_mask: wave.channel_mask,
+        is_float: wave.is_float,
+        frames: (wave.samples / usize::from(wave.channels)) as u64,
+    })
+}
+
+/// Pure-Rust RIFF WAVE reader supporting 8-bit unsigned PCM (`WAVEFORMATEX`),
+/// 16-bit PCM, 24-bit and 32-bit integer PCM, and 32-bit IEEE 754 float across
+/// both `WAVEFORMATEX` and full `WAVEFORMATEXTENSIBLE` headers.
 pub fn read_wav(path: &Path) -> R<(u32, u16, u16, Vec<i32>)> {
-    let bytes = fs::read(path).map_err(|e| format!("Read WAV {}: {e}", path.display()))?;
-    if bytes.len() < 44 || &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"WAVE" {
-        return Err("Invalid RIFF WAVE header".into());
-    }
-    let mut pos = 12usize;
-    let mut fmt_tag = 0u16;
-    let mut channels = 0u16;
-    let mut sample_rate = 0u32;
-    let mut bits_per_sample = 0u16;
-    let mut data_slice: Option<&[u8]> = None;
-    while pos + 8 <= bytes.len() {
-        let id = &bytes[pos..pos + 4];
-        let sz = u32::from_le_bytes([bytes[pos + 4], bytes[pos + 5], bytes[pos + 6], bytes[pos + 7]])
-            as usize;
-        pos += 8;
-        let end = pos.saturating_add(sz).min(bytes.len());
-        if id == b"fmt " && end - pos >= 16 {
-            fmt_tag = u16::from_le_bytes([bytes[pos], bytes[pos + 1]]);
-            channels = u16::from_le_bytes([bytes[pos + 2], bytes[pos + 3]]);
-            sample_rate = u32::from_le_bytes([
-                bytes[pos + 4],
-                bytes[pos + 5],
-                bytes[pos + 6],
-                bytes[pos + 7],
-            ]);
-            bits_per_sample = u16::from_le_bytes([bytes[pos + 14], bytes[pos + 15]]);
-            if fmt_tag == 0xFFFE && end - pos >= 26 {
-                fmt_tag = u16::from_le_bytes([bytes[pos + 24], bytes[pos + 25]]);
-            }
-        } else if id == b"data" {
-            data_slice = Some(&bytes[pos..end]);
-            break;
-        }
-        pos = end + (sz & 1);
-    }
-    let data = data_slice.ok_or("WAV file has no data chunk")?;
-    if channels == 0 || sample_rate == 0 {
-        return Err("WAV file has incomplete fmt chunk".into());
-    }
-    match (fmt_tag, bits_per_sample) {
-        (1, 16) => {
-            let mut out = Vec::with_capacity(data.len() / 2);
-            for chunk in data.chunks_exact(2) {
-                out.push(i32::from(i16::from_le_bytes([chunk[0], chunk[1]])));
-            }
-            Ok((sample_rate, channels, 16, out))
-        }
-        (1, 24) => {
-            let mut out = Vec::with_capacity(data.len() / 3);
-            for chunk in data.chunks_exact(3) {
-                let sign = if (chunk[2] & 0x80) != 0 { 0xFF } else { 0x00 };
-                out.push(i32::from_le_bytes([chunk[0], chunk[1], chunk[2], sign]));
-            }
-            Ok((sample_rate, channels, 24, out))
-        }
-        (3, 32) => {
-            let mut out = Vec::with_capacity(data.len() / 4);
-            for chunk in data.chunks_exact(4) {
-                let f = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
-                out.push(
-                    (f64::from(f) * 8_388_608.0)
-                        .round()
-                        .clamp(-8_388_608.0, 8_388_607.0) as i32,
-                );
-            }
-            Ok((sample_rate, channels, 24, out))
-        }
-        _ => Err(format!(
-            "Unsupported WAV format tag {fmt_tag} ({bits_per_sample}-bit)"
-        )),
-    }
+    let mut wave = pcm::Wave::open(path)?;
+    // Widen 8-bit unsigned PCM losslessly to signed 16-bit PCM (v << 8),
+    // matching the 16/24-bit signed PCM internal pipeline (RFC 9639 frame
+    // header sample-size codes 0x04 and 0x06).
+    let out_bits = if wave.bits < 16 {
+        16
+    } else if wave.valid_bits <= 16 && wave.bits == 24 {
+        16
+    } else {
+        wave.bits
+    };
+    Ok((
+        wave.rate,
+        wave.channels,
+        out_bits,
+        wave.read(wave.samples, out_bits)?,
+    ))
 }
 
 // ---------------------------------------------------------------------------
@@ -1317,67 +2650,12 @@ fn flac_crc16(data: &[u8]) -> u16 {
 }
 
 /// Pure-Rust RFC 1321 MD5 digest for FLAC STREAMINFO unencoded-PCM verification.
-fn rfc1321_md5(data: &[u8]) -> [u8; 16] {
-    const S: [u32; 64] = [
-        7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 5, 9, 14, 20, 5, 9, 14, 20,
-        5, 9, 14, 20, 5, 9, 14, 20, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23,
-        6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21,
-    ];
-    const K: [u32; 64] = [
-        0xd76aa478, 0xe8c7b756, 0x242070db, 0xc1bdceee, 0xf57c0faf, 0x4787c62a, 0xa8304613,
-        0xfd469501, 0x698098d8, 0x8b44f7af, 0xffff5bb1, 0x895cd7be, 0x6b901122, 0xfd987193,
-        0xa679438e, 0x49b40821, 0xf61e2562, 0xc040b340, 0x265e5a51, 0xe9b6c7aa, 0xd62f105d,
-        0x02441453, 0xd8a1e681, 0xe7d3fbc8, 0x21e1cde6, 0xc33707d6, 0xf4d50d87, 0x455a14ed,
-        0xa9e3e905, 0xfcefa3f8, 0x676f02d9, 0x8d2a4c8a, 0xfffa3942, 0x8771f681, 0x6d9d6122,
-        0xfde5380c, 0xa4beea44, 0x4bdecfa9, 0xf6bb4b60, 0xbebfbc70, 0x289b7ec6, 0xeaa127fa,
-        0xd4ef3085, 0x04881d05, 0xd9d4d039, 0xe6db99e5, 0x1fa27cf8, 0xc4ac5665, 0xf4292244,
-        0x432aff97, 0xab9423a7, 0xfc93a039, 0x655b59c3, 0x8f0ccc92, 0xffeff47d, 0x85845dd1,
-        0x6fa87e4f, 0xfe2ce6e0, 0xa3014314, 0x4e0811a1, 0xf7537e82, 0xbd3af235, 0x2ad7d2bb,
-        0xeb86d391,
-    ];
-    let mut a0 = 0x67452301u32;
-    let mut b0 = 0xefcdab89u32;
-    let mut c0 = 0x98badcfeu32;
-    let mut d0 = 0x10325476u32;
-    let bit_len = (data.len() as u64).wrapping_mul(8);
-    let mut padded = Vec::with_capacity(data.len() + 72);
-    padded.extend_from_slice(data);
-    padded.push(0x80);
-    while (padded.len() % 64) != 56 {
-        padded.push(0);
+fn pcm_digest(pcm: &[i32], bits: u16) -> [u8; 16] {
+    let mut digest = Md5::new();
+    for block in pcm.chunks(4096) {
+        digest.update(&pcm::packed(block, bits));
     }
-    padded.extend_from_slice(&bit_len.to_le_bytes());
-    for chunk in padded.chunks_exact(64) {
-        let mut m = [0u32; 16];
-        for (i, w) in chunk.chunks_exact(4).enumerate() {
-            m[i] = u32::from_le_bytes([w[0], w[1], w[2], w[3]]);
-        }
-        let (mut a, mut b, mut c, mut d) = (a0, b0, c0, d0);
-        for i in 0..64 {
-            let (f, g) = match i {
-                0..=15 => ((b & c) | ((!b) & d), i),
-                16..=31 => ((d & b) | ((!d) & c), (5 * i + 1) % 16),
-                32..=47 => (b ^ c ^ d, (3 * i + 5) % 16),
-                _ => (c ^ (b | (!d)), (7 * i) % 16),
-            };
-            let tmp = d;
-            d = c;
-            c = b;
-            let sum = a.wrapping_add(f).wrapping_add(K[i]).wrapping_add(m[g]);
-            b = b.wrapping_add(sum.rotate_left(S[i]));
-            a = tmp;
-        }
-        a0 = a0.wrapping_add(a);
-        b0 = b0.wrapping_add(b);
-        c0 = c0.wrapping_add(c);
-        d0 = d0.wrapping_add(d);
-    }
-    let mut digest = [0u8; 16];
-    digest[0..4].copy_from_slice(&a0.to_le_bytes());
-    digest[4..8].copy_from_slice(&b0.to_le_bytes());
-    digest[8..12].copy_from_slice(&c0.to_le_bytes());
-    digest[12..16].copy_from_slice(&d0.to_le_bytes());
-    digest
+    digest.finalize()
 }
 
 fn push_utf8_coded_u64(out: &mut Vec<u8>, v: u64) {
@@ -1734,10 +3012,9 @@ fn build_vorbis_comment_payload(tags: &AudioTags) -> Vec<u8> {
     if fields.is_empty() {
         return Vec::new();
     }
-    let vendor = b"Disc Library";
     let mut payload = Vec::new();
-    payload.extend_from_slice(&(vendor.len() as u32).to_le_bytes());
-    payload.extend_from_slice(vendor);
+    // Vorbis comments require a vendor length. Leave the vendor empty.
+    payload.extend_from_slice(&0u32.to_le_bytes());
     payload.extend_from_slice(&(fields.len() as u32).to_le_bytes());
     for f in fields {
         let fb = f.as_bytes();
@@ -1769,6 +3046,28 @@ pub fn encode_flac_bytes_with_tags(
     pcm: &[i32],
     tags: Option<&AudioTags>,
 ) -> R<Vec<u8>> {
+    let mut out = std::io::Cursor::new(Vec::new());
+    write_flac_input(
+        &mut out,
+        sample_rate,
+        channels,
+        bit_depth,
+        pcm::Input::Slice(pcm),
+        tags,
+        |_| Ok(()),
+    )?;
+    Ok(out.into_inner())
+}
+
+fn write_flac_input(
+    writer: &mut (impl Write + std::io::Seek),
+    sample_rate: u32,
+    channels: u16,
+    bit_depth: u16,
+    mut pcm: pcm::Input<'_>,
+    tags: Option<&AudioTags>,
+    progress: impl FnMut(f32) -> R<()>,
+) -> R<usize> {
     let ch = (channels as usize).clamp(1, 8);
     let bps = if bit_depth >= 24 { 24u16 } else { 16u16 };
     let total_samples = (pcm.len() / ch) as u64;
@@ -1789,88 +3088,12 @@ pub fn encode_flac_bytes_with_tags(
         _ => 0x0A,
     };
 
-    // Compute RFC 9639 STREAMINFO MD5 over unencoded interleaved little-endian PCM bytes.
-    let raw_bytes_per_sample = usize::from(bps / 8);
-    let mut raw_le = Vec::with_capacity(pcm.len() * raw_bytes_per_sample);
-    if bps == 24 {
-        for &s in pcm {
-            let b = s.clamp(-8_388_608, 8_388_607).to_le_bytes();
-            raw_le.extend_from_slice(&b[0..3]);
-        }
-    } else {
-        for &s in pcm {
-            raw_le.extend_from_slice(&(s.clamp(-32_768, 32_767) as i16).to_le_bytes());
-        }
-    }
-    let md5 = rfc1321_md5(&raw_le);
-
-    let mut frames_buf = Vec::with_capacity(raw_le.len() / 2 + 4096);
+    let mut digest = Md5::new();
     let mut min_frame_size = u32::MAX;
     let mut max_frame_size = 0u32;
-    let mut frame_num = 0u64;
-    let mut sample_idx = 0usize;
-
-    while sample_idx < total_samples as usize {
-        let n = (total_samples as usize - sample_idx).min(block_size);
-        let mut chans: Vec<Vec<i32>> = (0..ch).map(|_| Vec::with_capacity(n)).collect();
-        for k in 0..n {
-            for c in 0..ch {
-                chans[c].push(pcm[(sample_idx + k) * ch + c]);
-            }
-        }
-        let indep_bps = vec![u32::from(bps); ch];
-        let mut best_frame = build_flac_frame(
-            frame_num,
-            sample_rate,
-            sr_code,
-            bps,
-            (ch - 1) as u8,
-            &chans,
-            &indep_bps,
-        );
-
-        // For stereo, also try Mid-Side decorrelation (assignment 0x0A) and keep strictly smaller.
-        if ch == 2 {
-            let mut mid = Vec::with_capacity(n);
-            let mut side = Vec::with_capacity(n);
-            for k in 0..n {
-                let l = chans[0][k];
-                let r = chans[1][k];
-                mid.push((l + r) >> 1);
-                side.push(l - r);
-            }
-            let ms_frame = build_flac_frame(
-                frame_num,
-                sample_rate,
-                sr_code,
-                bps,
-                0x0A,
-                &[mid, side],
-                &[u32::from(bps), u32::from(bps) + 1],
-            );
-            if ms_frame.len() < best_frame.len() {
-                best_frame = ms_frame;
-            }
-        }
-
-        let flen = best_frame.len() as u32;
-        if flen < min_frame_size {
-            min_frame_size = flen;
-        }
-        if flen > max_frame_size {
-            max_frame_size = flen;
-        }
-        frames_buf.extend_from_slice(&best_frame);
-        sample_idx += n;
-        frame_num += 1;
-    }
-
-    if min_frame_size == u32::MAX {
-        min_frame_size = 0;
-    }
     let vc_payload = tags.map(build_vorbis_comment_payload).unwrap_or_default();
     let has_vc = !vc_payload.is_empty() && vc_payload.len() < 0xFF_FFFF;
-    let mut out = Vec::with_capacity(42 + vc_payload.len() + 4 + frames_buf.len());
+    let mut out = Vec::with_capacity(42 + vc_payload.len() + 4);
     out.extend_from_slice(b"fLaC");
     // Block 0 = STREAMINFO (last-block flag 0x80 only when no VORBIS_COMMENT follows)
     out.extend_from_slice(&[if has_vc { 0x00 } else { 0x80 }, 0x00, 0x00, 34]);
@@ -1878,8 +3101,6 @@ pub fn encode_flac_bytes_with_tags(
     let eff_min_bs = (total_samples as usize).clamp(16, block_size) as u16;
     si[0..2].copy_from_slice(&eff_min_bs.to_be_bytes());
     si[2..4].copy_from_slice(&(block_size as u16).to_be_bytes());
-    si[4..7].copy_from_slice(&min_frame_size.to_be_bytes()[1..4]);
-    si[7..10].copy_from_slice(&max_frame_size.to_be_bytes()[1..4]);
     let sr20 = sample_rate & 0xF_FFFF;
     let bps_m1 = (bps - 1) as u8; // 15 (0b01111) or 23 (0b10111)
     si[10] = (sr20 >> 12) as u8;
@@ -1887,15 +3108,84 @@ pub fn encode_flac_bytes_with_tags(
     si[12] = (((sr20 & 0x0F) as u8) << 4) | (((ch as u8 - 1) & 7) << 1) | ((bps_m1 >> 4) & 1);
     si[13] = ((bps_m1 & 0x0F) << 4) | (((total_samples >> 32) & 0x0F) as u8);
     si[14..18].copy_from_slice(&(total_samples as u32).to_be_bytes());
-    si[18..34].copy_from_slice(&md5);
     out.extend_from_slice(&si);
     if has_vc {
         let len_b = (vc_payload.len() as u32).to_be_bytes();
         out.extend_from_slice(&[0x84, len_b[1], len_b[2], len_b[3]]); // LAST | VORBIS_COMMENT (4)
         out.extend_from_slice(&vc_payload);
     }
-    out.extend_from_slice(&frames_buf);
-    Ok(out)
+    conversion_resources::write(writer, &out)?;
+    let mut written = out.len();
+    pcm.blocks(
+        bps,
+        block_size * ch,
+        |index, samples| {
+            let frame_num = index as u64;
+            let n = samples.len() / ch;
+            let mut chans: Vec<Vec<i32>> = (0..ch).map(|_| Vec::with_capacity(n)).collect();
+            for k in 0..n {
+                for c in 0..ch {
+                    chans[c].push(samples[k * ch + c]);
+                }
+            }
+            let indep_bps = vec![u32::from(bps); ch];
+            let mut best_frame = build_flac_frame(
+                frame_num,
+                sample_rate,
+                sr_code,
+                bps,
+                (ch - 1) as u8,
+                &chans,
+                &indep_bps,
+            );
+
+            // For stereo, also try Mid-Side decorrelation (assignment 0x0A) and keep strictly smaller.
+            if ch == 2 {
+                let mut mid = Vec::with_capacity(n);
+                let mut side = Vec::with_capacity(n);
+                for k in 0..n {
+                    let l = chans[0][k];
+                    let r = chans[1][k];
+                    mid.push((l + r) >> 1);
+                    side.push(l - r);
+                }
+                let ms_frame = build_flac_frame(
+                    frame_num,
+                    sample_rate,
+                    sr_code,
+                    bps,
+                    0x0A,
+                    &[mid, side],
+                    &[u32::from(bps), u32::from(bps) + 1],
+                );
+                if ms_frame.len() < best_frame.len() {
+                    best_frame = ms_frame;
+                }
+            }
+
+            best_frame
+        },
+        |samples, frame| {
+            digest.update(&pcm::packed(samples, bps));
+            min_frame_size = min_frame_size.min(frame.len() as u32);
+            max_frame_size = max_frame_size.max(frame.len() as u32);
+            written += frame.len();
+            conversion_resources::write(writer, frame)
+        },
+        progress,
+    )?;
+    // Backpatch STREAMINFO once the ordered frames and checksum are complete.
+    if max_frame_size > 0 {
+        si[4..7].copy_from_slice(&min_frame_size.to_be_bytes()[1..4]);
+        si[7..10].copy_from_slice(&max_frame_size.to_be_bytes()[1..4]);
+    }
+    si[18..34].copy_from_slice(&digest.finalize());
+    writer
+        .seek(std::io::SeekFrom::Start(8))
+        .map_err(|e| e.to_string())?;
+    writer.write_all(&si).map_err(|e| e.to_string())?;
+    writer.flush().map_err(|e| e.to_string())?;
+    Ok(written)
 }
 
 pub fn write_flac_with_tags(
@@ -1906,14 +3196,25 @@ pub fn write_flac_with_tags(
     pcm: &[i32],
     tags: Option<&AudioTags>,
 ) -> R<usize> {
-    let bytes = encode_flac_bytes_with_tags(sample_rate, channels, bit_depth, pcm, tags)?;
-    fs::write(path, &bytes).map_err(|e| format!("Write FLAC {}: {e}", path.display()))?;
-    Ok(bytes.len())
+    let mut out = File::create(path).map_err(|e| format!("Create FLAC {}: {e}", path.display()))?;
+    write_flac_input(
+        &mut out,
+        sample_rate,
+        channels,
+        bit_depth,
+        pcm::Input::Slice(pcm),
+        tags,
+        |_| Ok(()),
+    )
 }
 
 /// Pure-Rust RFC 9639 FLAC decoder supporting CONSTANT, VERBATIM, FIXED (0..=4),
 /// and generic LPC (1..=32) subframes with RICE/RICE2 residuals and stereo decorrelation.
 pub fn decode_flac(bytes: &[u8]) -> R<(u32, u16, u16, Vec<i32>)> {
+    decode_flac_inner(bytes, None)
+}
+
+fn decode_flac_inner(bytes: &[u8], job: Option<&conversion_resources::Job>) -> R<(u32, u16, u16, Vec<i32>)> {
     if bytes.len() < 42 || &bytes[0..4] != b"fLaC" {
         return Err("Invalid FLAC stream marker".into());
     }
@@ -1958,7 +3259,9 @@ pub fn decode_flac(bytes: &[u8]) -> R<(u32, u16, u16, Vec<i32>)> {
         return Err("FLAC missing valid STREAMINFO".into());
     }
 
-    let mut out = Vec::with_capacity((total_samples as usize).saturating_mul(usize::from(stream_ch)));
+    // An unknown or malformed STREAMINFO count is not an allocation order.
+    let mut out = Vec::new();
+    let declared = total_samples.saturating_mul(u64::from(stream_ch));
     while pos + 6 < bytes.len() {
         let frame_start = pos;
         if bytes[pos] != 0xFF || (bytes[pos + 1] & 0xFC) != 0xF8 {
@@ -2049,6 +3352,18 @@ pub fn decode_flac(bytes: &[u8]) -> R<(u32, u16, u16, Vec<i32>)> {
             _ => return Err("Invalid FLAC channel assignment".into()),
         };
 
+        let next = out.len().checked_add(block_size * n_ch).ok_or("FLAC sample count overflow")?;
+        if declared != 0 && next as u64 > declared {
+            return Err("FLAC sample count exceeds STREAMINFO".into());
+        }
+        if next > out.capacity() {
+            let target = next.max(out.capacity().saturating_mul(2));
+            let target = if declared == 0 { target } else { target.min(declared as usize) };
+            if let Some(job) = job {
+                job.ensure((bytes.len() as u64).saturating_add((target as u64).saturating_mul(8)))?;
+            }
+            out.try_reserve_exact(target - out.len()).map_err(|e| format!("FLAC samples: {e}"))?;
+        }
         let mut br = BitReader::new(&bytes[pos..]);
         let mut decoded_ch: Vec<Vec<i32>> = Vec::with_capacity(n_ch);
         for c in 0..n_ch {
@@ -2113,17 +3428,7 @@ pub fn decode_flac(bytes: &[u8]) -> R<(u32, u16, u16, Vec<i32>)> {
 
     // Verify STREAMINFO MD5 when present (non-zero).
     if expected_md5.iter().any(|&b| b != 0) && matches!(stream_bps, 16 | 24) {
-        let mut raw_le = Vec::with_capacity(out.len() * usize::from(stream_bps / 8));
-        if stream_bps == 24 {
-            for &s in &out {
-                raw_le.extend_from_slice(&s.to_le_bytes()[0..3]);
-            }
-        } else {
-            for &s in &out {
-                raw_le.extend_from_slice(&(s as i16).to_le_bytes());
-            }
-        }
-        if rfc1321_md5(&raw_le) != expected_md5 {
+        if pcm_digest(&out, stream_bps) != expected_md5 {
             return Err("FLAC decoded PCM failed STREAMINFO MD5 integrity check".into());
         }
     }
@@ -2357,7 +3662,7 @@ fn extract_subtitles_srt(
     Ok(format!("SRT Subtitles · {} cue(s) extracted", cues.len()))
 }
 
-fn read_source_chapters(path: &Path) -> Vec<media_pipeline::types::MarkerSpan> {
+pub(crate) fn read_source_chapters(path: &Path) -> Vec<media_pipeline::types::MarkerSpan> {
     match source::detect(path) {
         Ok(source::SourceKind::Mp4) => mp4::read_chapters(path).unwrap_or_default(),
         Ok(source::SourceKind::Matroska) => mkv::read_mkv_media(path)
@@ -2384,33 +3689,180 @@ fn sanitize_filename_component(name: &str) -> String {
     }
 }
 
+/// Fold one interleaved multichannel PCM frame into normalized stereo `(L, R)`
+/// in `f64` using standard WAVEFORMATEXTENSIBLE / FLAC / BS.1770 channel order:
+/// - 3ch: FL, FR, C
+/// - 4ch: FL, FR, SL, SR
+/// - 5ch: FL, FR, C, SL, SR
+/// - 6ch: FL, FR, C, LFE, SL, SR
+/// - 7ch: FL, FR, C, LFE, BC, SL, SR
+/// - 8ch+: FL, FR, C, LFE, SL, SR, SBL, SBR [, extra...]
+fn fold_frame_to_stereo_f64(fr: &[i16]) -> (f64, f64) {
+    const HALF_POWER: f64 = std::f64::consts::FRAC_1_SQRT_2;
+    const LFE_WEIGHT: f64 = 0.5;
+    const BACK_CENTER_WEIGHT: f64 = 0.5;
+
+    let s = |i: usize| f64::from(fr[i]);
+    match fr.len() {
+        0 => (0.0, 0.0),
+        1 => (s(0), s(0)),
+        2 => (s(0), s(1)),
+        3 => {
+            let norm = 1.0 + HALF_POWER;
+            (
+                (s(0) + HALF_POWER * s(2)) / norm,
+                (s(1) + HALF_POWER * s(2)) / norm,
+            )
+        }
+        4 => {
+            let norm = 1.0 + HALF_POWER;
+            (
+                (s(0) + HALF_POWER * s(2)) / norm,
+                (s(1) + HALF_POWER * s(3)) / norm,
+            )
+        }
+        5 => {
+            let norm = 1.0 + 2.0 * HALF_POWER;
+            (
+                (s(0) + HALF_POWER * s(2) + HALF_POWER * s(3)) / norm,
+                (s(1) + HALF_POWER * s(2) + HALF_POWER * s(4)) / norm,
+            )
+        }
+        6 => {
+            let norm = 1.0 + 2.0 * HALF_POWER + LFE_WEIGHT;
+            (
+                (s(0) + HALF_POWER * s(2) + LFE_WEIGHT * s(3) + HALF_POWER * s(4)) / norm,
+                (s(1) + HALF_POWER * s(2) + LFE_WEIGHT * s(3) + HALF_POWER * s(5)) / norm,
+            )
+        }
+        7 => {
+            let norm = 1.0 + 2.0 * HALF_POWER + LFE_WEIGHT + BACK_CENTER_WEIGHT;
+            (
+                (s(0)
+                    + HALF_POWER * s(2)
+                    + LFE_WEIGHT * s(3)
+                    + BACK_CENTER_WEIGHT * s(4)
+                    + HALF_POWER * s(5))
+                    / norm,
+                (s(1)
+                    + HALF_POWER * s(2)
+                    + LFE_WEIGHT * s(3)
+                    + BACK_CENTER_WEIGHT * s(4)
+                    + HALF_POWER * s(6))
+                    / norm,
+            )
+        }
+        n => {
+            let mut l = s(0)
+                + HALF_POWER * s(2)
+                + LFE_WEIGHT * s(3)
+                + HALF_POWER * s(4)
+                + HALF_POWER * s(6);
+            let mut r = s(1)
+                + HALF_POWER * s(2)
+                + LFE_WEIGHT * s(3)
+                + HALF_POWER * s(5)
+                + HALF_POWER * s(7);
+            let mut norm_l = 1.0 + 3.0 * HALF_POWER + LFE_WEIGHT;
+            let mut norm_r = 1.0 + 3.0 * HALF_POWER + LFE_WEIGHT;
+            for idx in 8..n {
+                if idx % 2 == 0 {
+                    l += HALF_POWER * s(idx);
+                    norm_l += HALF_POWER;
+                } else {
+                    r += HALF_POWER * s(idx);
+                    norm_r += HALF_POWER;
+                }
+            }
+            (l / norm_l, r / norm_r)
+        }
+    }
+}
+
+/// Fold a 6+ channel PCM frame into 5.1 (FL, FR, C, LFE, SL, SR) without
+/// dropping back-center or back-surround channels.
+fn fold_frame_to_surround5_i16(fr: &[i16]) -> [i16; 6] {
+    const HALF_POWER: f64 = std::f64::consts::FRAC_1_SQRT_2;
+    let clamp_i16 = |v: f64| v.round().clamp(-32_768.0, 32_767.0) as i16;
+    let s = |i: usize| f64::from(fr[i]);
+    match fr.len() {
+        6 => [fr[0], fr[1], fr[2], fr[3], fr[4], fr[5]],
+        7 => {
+            let norm = 1.0 + HALF_POWER;
+            [
+                fr[0],
+                fr[1],
+                fr[2],
+                fr[3],
+                clamp_i16((s(5) + HALF_POWER * s(4)) / norm),
+                clamp_i16((s(6) + HALF_POWER * s(4)) / norm),
+            ]
+        }
+        n => {
+            let mut sl = s(4) + HALF_POWER * s(6);
+            let mut sr = s(5) + HALF_POWER * s(7);
+            let mut norm_sl = 1.0 + HALF_POWER;
+            let mut norm_sr = 1.0 + HALF_POWER;
+            for idx in 8..n {
+                if idx % 2 == 0 {
+                    sl += HALF_POWER * s(idx);
+                    norm_sl += HALF_POWER;
+                } else {
+                    sr += HALF_POWER * s(idx);
+                    norm_sr += HALF_POWER;
+                }
+            }
+            [
+                fr[0],
+                fr[1],
+                fr[2],
+                fr[3],
+                clamp_i16(sl / norm_sl),
+                clamp_i16(sr / norm_sr),
+            ]
+        }
+    }
+}
+
 fn write_m4a_from_pcm(
     path: &Path,
     src_sr: u32,
     src_ch: u16,
     pcm32: &[i32],
     bitrate_kbps: u32,
+    target_channels: Option<u16>,
+    target_sample_rate: Option<u32>,
     tags: &AudioTags,
-) -> R<usize> {
-    let mut pcm: Vec<i16> = pcm32
-        .iter()
-        .map(|&s| s.clamp(-32_768, 32_767) as i16)
-        .collect();
-    let out_ch = if src_ch == 1 { 1u16 } else { 2u16 };
-    let out_sr = if matches!(src_sr, 32_000 | 44_100 | 48_000) {
+) -> R<(usize, u32, u16)> {
+    let out_ch = target_channels.unwrap_or_else(|| if matches!(src_ch, 1 | 2 | 6) { src_ch } else { 2 });
+    if !matches!(out_ch, 1 | 2 | 6) || (out_ch == 6 && src_ch < 6) {
+        return Err(format!("Unsupported AAC output layout: {src_ch} source channels to {out_ch} channels"));
+    }
+    let mut pcm: Vec<i16> = pcm32.iter().map(|&s| s.clamp(-32_768, 32_767) as i16).collect();
+    let out_sr = if let Some(rate) = target_sample_rate {
+        if !matches!(rate, 32_000 | 44_100 | 48_000) {
+            return Err(format!("Unsupported AAC sample rate: {rate}"));
+        }
+        rate
+    } else if matches!(src_sr, 32_000 | 44_100 | 48_000) {
         src_sr
     } else {
         48_000
     };
     if src_ch != out_ch {
         let sc = usize::from(src_ch).max(1);
+        let clamp_i16 = |v: f64| v.round().clamp(-32_768.0, 32_767.0) as i16;
         let mut down = Vec::with_capacity((pcm.len() / sc) * usize::from(out_ch));
         for fr in pcm.chunks_exact(sc) {
-            if out_ch == 2 {
-                down.push(fr[0]);
-                down.push(*fr.get(1).unwrap_or(&fr[0]));
+            if out_ch == 6 {
+                down.extend_from_slice(&fold_frame_to_surround5_i16(fr));
             } else {
-                down.push(fr[0]);
+                let (left, right) = fold_frame_to_stereo_f64(fr);
+                if out_ch == 2 {
+                    down.extend_from_slice(&[clamp_i16(left), clamp_i16(right)]);
+                } else {
+                    down.push(clamp_i16((left + right) * 0.5));
+                }
             }
         }
         pcm = down;
@@ -2422,7 +3874,7 @@ fn write_m4a_from_pcm(
     if pcm.len() % frame_len != 0 {
         pcm.resize(pcm.len().div_ceil(frame_len) * frame_len, 0);
     }
-    let enc = aac::AacEncoder::new(out_sr, out_ch, bitrate_kbps.max(128));
+    let enc = aac::AacEncoder::new(out_sr, out_ch, bitrate_kbps);
     let asc = enc.audio_specific_config();
     let encoded: Vec<Vec<u8>> = enc
         .encode_pcm(&pcm, 0)
@@ -2436,50 +3888,54 @@ fn write_m4a_from_pcm(
     };
     let mut writer = mp4::Mp4Writer::create(
         path,
-        16,
-        16,
+        0,
+        0,
         1,
         &media_pipeline::metadata::playback_tags(&mtags),
         &[],
     )?;
+    writer.set_brand(mp4::Mp4Brand::M4a);
     let aidx = writer.add_audio(mp4::AudioTrackSpec::aac("Audio", *b"eng", out_sr, out_ch, asc));
     for s in &encoded {
         writer.set_audio_frame_samples(aidx, 1024);
         writer.write_audio_sample(aidx, s)?;
     }
     writer.finish()?;
-    Ok(encoded.len())
-}
-
-fn effective_tags(req: &ConvertRequest) -> AudioTags {
-    let mut t = req.tags.clone();
-    if t.title.trim().is_empty() {
-        t.title = req
-            .source
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .unwrap_or("")
-            .to_owned();
-    }
-    t
+    Ok((encoded.len(), out_sr, out_ch))
 }
 
 fn convert_audio_only(
     req: &ConvertRequest,
     fmt: TargetFormat,
+    job: &conversion_resources::Job,
     mut progress: impl FnMut(f32) -> R<()>,
 ) -> R<String> {
     progress(0.1)?;
-    let extracted = extract_audio_track(&req.source, req.audio_track)?;
+    let extracted = extract_audio_track(&req.source, req.audio_track, Some(job))?;
+    let samples = match &extracted {
+        ExtractedAudio::Pcm { samples, .. } => samples.len() as u64,
+        ExtractedAudio::Float { samples, .. } => samples.len() as u64,
+        ExtractedAudio::Aac { samples, channels, .. } => samples.len() as u64 * u64::from(*channels) * 1024,
+        ExtractedAudio::Ac3(raw) if fmt == TargetFormat::Ac3 => raw.len() as u64,
+        ExtractedAudio::Ac3(raw) | ExtractedAudio::Mp2(raw) => raw.len() as u64 * 16,
+    };
+    let bytes_per_sample = if req.loudness_lufs.is_some() || req.audio_restore != AudioRestorePreset::Off {
+        64
+    } else if fmt == TargetFormat::Ac3 || (fmt == TargetFormat::M4a && matches!(extracted, ExtractedAudio::Aac { .. })) {
+        1
+    } else {
+        16
+    };
+    job.ensure(samples.saturating_mul(bytes_per_sample))?;
     progress(0.35)?;
-    let base_tags = effective_tags(req);
+    let base_tags = req.tags.clone();
 
     // Chapter-split album export: split soundtrack into one tagged audio track per chapter!
     if req.split_chapters && matches!(fmt, TargetFormat::Flac | TargetFormat::Wav | TargetFormat::M4a)
     {
         let chapters = read_source_chapters(&req.source);
         if chapters.len() >= 2 {
-            let decoded = decode_audio(&extracted)?;
+            let decoded = decode_audio(extracted)?;
             let target_bits = if fmt == TargetFormat::M4a {
                 16
             } else {
@@ -2538,7 +3994,7 @@ fn convert_audio_only(
                         write_wav_with_tags(&track_path, sr, ch, bits, slice, Some(&ctags))?;
                     }
                     TargetFormat::M4a => {
-                        write_m4a_from_pcm(&track_path, sr, ch, slice, req.audio_bitrate_kbps, &ctags)?;
+                        write_m4a_from_pcm(&track_path, sr, ch, slice, req.audio_bitrate_kbps, req.audio_channels, req.audio_sample_rate_hz, &ctags)?;
                     }
                     _ => unreachable!(),
                 }
@@ -2555,22 +4011,43 @@ fn convert_audio_only(
     }
 
     match fmt {
-        TargetFormat::Ac3 => match extracted {
-            ExtractedAudio::Ac3(raw) => {
-                fs::write(&req.output, &raw).map_err(|e| format!("Write AC-3: {e}"))?;
-                progress(1.0)?;
-                Ok(format!(
-                    "Dolby Digital AC-3 extracted ({} KB)",
-                    raw.len() / 1024
-                ))
+        TargetFormat::Ac3 => {
+            let (stream, method) = match extracted {
+                ExtractedAudio::Ac3(raw)
+                    if req.loudness_lufs.is_none()
+                        && req.audio_restore == AudioRestorePreset::Off => (raw, "extracted"),
+                audio => {
+                    let decoded = decode_audio(audio)?;
+                    let (rate, channels, samples) = if req.loudness_lufs.is_some()
+                        || req.audio_restore != AudioRestorePreset::Off
+                    {
+                        let (rate, channels, _, pcm, _) =
+                            finalize_pcm(decoded, 24, req.loudness_lufs, req.audio_restore)?;
+                        let samples = pcm.into_iter().map(|s| s as f32 / 8_388_608.0).collect();
+                        (rate, channels, samples)
+                    } else {
+                        (decoded.sample_rate, decoded.channels, decoded.float_samples)
+                    };
+                    progress(0.6)?;
+                    let channels = usize::from(channels);
+                    let bitrate = ac3::resolve_bitrate_kbps(channels, req.audio_bitrate_kbps);
+                    (ac3::encode_pcm(&samples, channels, rate, bitrate)?, "encoded")
+                }
+            };
+            let check = ac3::validate_stream(&stream)?;
+            if check.crc_errors != 0 {
+                return Err(format!("AC-3 integrity errors in {} frames", check.crc_errors));
             }
-            _ => Err(
-                "Source audio is not Dolby Digital AC-3; convert to .flac, .wav, or .m4a instead"
-                    .into(),
-            ),
-        },
+            let mut file = File::create(&req.output).map_err(|e| format!("Write AC-3: {e}"))?;
+            conversion_resources::write(&mut file, &stream)?;
+            progress(1.0)?;
+            Ok(format!(
+                "AC-3 {method} ({} frames, {} kbps)",
+                check.frames, check.bit_rate_kbps
+            ))
+        }
         TargetFormat::Wav => {
-            let decoded = decode_audio(&extracted)?;
+            let decoded = decode_audio(extracted)?;
             progress(0.6)?;
             let (sr, ch, bits, pcm, master_note) =
                 finalize_pcm(decoded, req.bit_depth, req.loudness_lufs, req.audio_restore)?;
@@ -2584,7 +4061,7 @@ fn convert_audio_only(
             Ok(format!("WAV PCM {bits}-bit · {sr} Hz · {ch} ch{extra}"))
         }
         TargetFormat::Flac => {
-            let decoded = decode_audio(&extracted)?;
+            let decoded = decode_audio(extracted)?;
             progress(0.55)?;
             let (sr, ch, bits, pcm, master_note) =
                 finalize_pcm(decoded, req.bit_depth, req.loudness_lufs, req.audio_restore)?;
@@ -2603,35 +4080,28 @@ fn convert_audio_only(
         }
         TargetFormat::M4a => {
             let (frames_count, sr, ch, master_note) = match extracted {
-                ExtractedAudio::Aac {
-                    samples,
-                    sample_rate,
-                    channels,
-                    asc,
-                } if req.loudness_lufs.is_none()
-                    && req.audio_restore == AudioRestorePreset::Off =>
-                {
+                ExtractedAudio::Aac { samples, sample_rate, channels, asc }
+                    if req.audio_channels.is_none()
+                        && req.audio_sample_rate_hz.is_none()
+                        && req.loudness_lufs.is_none()
+                        && req.audio_restore == AudioRestorePreset::Off => {
                     progress(0.8)?;
                     let mtags = media_pipeline::MediaTags {
                         title: base_tags.title.clone(),
-                        show: (!base_tags.album.trim().is_empty())
-                            .then(|| base_tags.album.clone()),
+                        show: (!base_tags.album.trim().is_empty()).then(|| base_tags.album.clone()),
                         ..Default::default()
                     };
                     let mut writer = mp4::Mp4Writer::create(
                         &req.output,
-                        16,
-                        16,
+                        0,
+                        0,
                         1,
                         &media_pipeline::metadata::playback_tags(&mtags),
                         &[],
                     )?;
+                    writer.set_brand(mp4::Mp4Brand::M4a);
                     let aidx = writer.add_audio(mp4::AudioTrackSpec::aac(
-                        "Audio",
-                        *b"eng",
-                        sample_rate,
-                        channels,
-                        asc,
+                        "Audio", *b"eng", sample_rate, channels, asc,
                     ));
                     for s in &samples {
                         writer.set_audio_frame_samples(aidx, 1024);
@@ -2641,19 +4111,21 @@ fn convert_audio_only(
                     (samples.len(), sample_rate, channels, None)
                 }
                 other => {
-                    let decoded = decode_audio(&other)?;
+                    let decoded = decode_audio(other)?;
                     let (src_sr, src_ch, _bits, pcm32, mnote) =
                         finalize_pcm(decoded, 16, req.loudness_lufs, req.audio_restore)?;
                     progress(0.8)?;
-                    let n = write_m4a_from_pcm(
+                    let (n, out_sr, out_ch) = write_m4a_from_pcm(
                         &req.output,
                         src_sr,
                         src_ch,
                         &pcm32,
                         req.audio_bitrate_kbps,
+                        req.audio_channels,
+                        req.audio_sample_rate_hz,
                         &base_tags,
                     )?;
-                    (n, src_sr, if src_ch == 1 { 1 } else { 2 }, mnote)
+                    (n, out_sr, out_ch, mnote)
                 }
             };
             progress(1.0)?;
@@ -2665,466 +4137,5 @@ fn convert_audio_only(
             ))
         }
         _ => unreachable!(),
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::media_pipeline::h264::{H264EncoderConfig, RealH264Encoder};
-
-    fn make_sample_mp4(dir: &Path, name: &str) -> PathBuf {
-        let path = dir.join(name);
-        let mut enc = RealH264Encoder::with_config(H264EncoderConfig::new(64, 48, 24, 500));
-        let mut writer = mp4::Mp4Writer::create(
-            &path,
-            64,
-            48,
-            24,
-            &media_pipeline::metadata::playback_tags(&media_pipeline::MediaTags::default()),
-            &[],
-        )
-        .unwrap();
-        writer.set_video_config(enc.avcc_record());
-        let aidx0 = writer.add_audio(mp4::AudioTrackSpec::ac3("Main", *b"spa", 48_000, 2));
-        let aidx1 = writer.add_audio(mp4::AudioTrackSpec::ac3("Commentary", *b"eng", 48_000, 2));
-        let topo = media_pipeline::compute::ComputeTopology::discover(
-            media_pipeline::types::MemoryPolicy::Standard,
-            false,
-        );
-        let ac3_main = ac3::split_syncframes(&ac3::generate_ac3_stream(4, ac3::Ac3Role::Main)).frames;
-        let ac3_comm =
-            ac3::split_syncframes(&ac3::generate_ac3_stream(4, ac3::Ac3Role::Commentary)).frames;
-        for i in 0..4u64 {
-            let y = vec![(64 + i * 20) as u8; 64 * 48];
-            let c = vec![128u8; 64 * 48 / 4];
-            let (s, _) = enc.encode_yuv420p(&topo, &y, &c, &c, i * 41_667, i == 0);
-            writer.write_video_sample(&s.avcc_sample, s.keyframe).unwrap();
-            if let Some(af) = ac3_main.get(i as usize) {
-                writer.set_audio_frame_samples(aidx0, 1536);
-                writer.write_audio_sample(aidx0, af).unwrap();
-            }
-            if let Some(af) = ac3_comm.get(i as usize) {
-                writer.set_audio_frame_samples(aidx1, 1536);
-                writer.write_audio_sample(aidx1, af).unwrap();
-            }
-        }
-        writer.finish().unwrap();
-        path
-    }
-
-    #[test]
-    fn file_convert_is_pure_rust_with_no_external_process_calls() {
-        let src = include_str!("file_convert.rs");
-        let prod = src.split("#[cfg(test)]").next().unwrap_or(src);
-        for forbidden in ["std::process", "process::Command", "CommandExt"] {
-            assert!(
-                !prod.contains(forbidden),
-                "file_convert.rs must never spawn external binaries: {forbidden}"
-            );
-        }
-    }
-
-    #[test]
-    fn cli_convert_handles_single_file_and_batch_folder() {
-        let _env_lock = crate::overrides::test_env_lock();
-        let _data = crate::overrides::TestDataDir::new("cli-convert-e2e");
-        let dir = media_pipeline::scratch_dir("file-convert", "cli-e2e");
-        let wav_in = dir.join("tone.wav");
-        let mut pcm = Vec::with_capacity(4800 * 2);
-        for i in 0..4800usize {
-            let s = ((i as f64 * 0.05).sin() * 12000.0).round() as i32;
-            pcm.push(s);
-            pcm.push(s);
-        }
-        write_wav(&wav_in, 48_000, 2, 16, &pcm).unwrap();
-        let flac_out = dir.join("tone.flac");
-        let argv = vec![
-            "disc-library".to_owned(),
-            "--convert".to_owned(),
-            wav_in.display().to_string(),
-            flac_out.display().to_string(),
-            "--bit-depth".to_owned(),
-            "24".to_owned(),
-        ];
-        let msg = crate::command::cli(&argv).expect("CLI --convert single file");
-        assert!(msg.contains("FLAC Lossless 24-bit"), "{msg}");
-        assert!(flac_out.is_file());
-
-        let batch_out = dir.join("out_dir");
-        let argv_batch = vec![
-            "disc-library".to_owned(),
-            "--convert".to_owned(),
-            dir.display().to_string(),
-            batch_out.display().to_string(),
-            "--format".to_owned(),
-            "wav".to_owned(),
-        ];
-        let bmsg = crate::command::cli(&argv_batch).expect("CLI --convert batch folder");
-        let v: serde_json::Value = serde_json::from_str(&bmsg).unwrap();
-        assert_eq!(v["converted"], serde_json::json!(2));
-        assert_eq!(v["failed"], serde_json::json!(0));
-
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn flac_fixed_lpc_mid_side_rice_is_bit_exact_and_compresses_16_and_24_bit() {
-        // Generate 0.5 s of smooth correlated stereo harmonics (24,000 frames @ 48 kHz)
-        let sr = 48_000u32;
-        let frames = 12_000usize;
-        let mut pcm16 = Vec::with_capacity(frames * 2);
-        let mut pcm24 = Vec::with_capacity(frames * 2);
-        for i in 0..frames {
-            let t = i as f64 / f64::from(sr);
-            let base = 0.45 * (2.0 * std::f64::consts::PI * 440.0 * t).sin()
-                + 0.25 * (2.0 * std::f64::consts::PI * 880.0 * t).sin();
-            let diff = 0.04 * (2.0 * std::f64::consts::PI * 660.0 * t).cos();
-            let l = (base + diff).clamp(-0.99, 0.99);
-            let r = (base - diff).clamp(-0.99, 0.99);
-            pcm16.push((l * 32_767.0).round() as i32);
-            pcm16.push((r * 32_767.0).round() as i32);
-            pcm24.push((l * 8_388_607.0).round() as i32);
-            pcm24.push((r * 8_388_607.0).round() as i32);
-        }
-
-        // 16-bit compressed FLAC roundtrip + MD5 verification + real compression!
-        let enc16 = encode_flac_bytes(sr, 2, 16, &pcm16).expect("encode 16-bit FLAC");
-        let raw16_len = pcm16.len() * 2;
-        assert!(
-            enc16.len() * 100 < raw16_len * 65,
-            "16-bit FLAC must actually compress via Fixed-LPC/Mid-Side/Rice: {} vs {} bytes",
-            enc16.len(),
-            raw16_len
-        );
-        let (dsr16, dch16, dbps16, dec16) = decode_flac(&enc16).expect("decode 16-bit FLAC");
-        assert_eq!((dsr16, dch16, dbps16), (sr, 2, 16));
-        assert_eq!(dec16, pcm16, "16-bit FLAC must be 100% bit-exact lossless");
-
-        // 24-bit Hi-Res compressed FLAC roundtrip + MD5 verification + real compression!
-        let enc24 = encode_flac_bytes(sr, 2, 24, &pcm24).expect("encode 24-bit FLAC");
-        let raw24_len = pcm24.len() * 3;
-        assert!(
-            enc24.len() * 100 < raw24_len * 75,
-            "24-bit Hi-Res FLAC must actually compress: {} vs {} bytes",
-            enc24.len(),
-            raw24_len
-        );
-        let (dsr24, dch24, dbps24, dec24) = decode_flac(&enc24).expect("decode 24-bit FLAC");
-        assert_eq!((dsr24, dch24, dbps24), (sr, 2, 24));
-        assert_eq!(dec24, pcm24, "24-bit FLAC must be 100% bit-exact lossless");
-    }
-
-    #[test]
-    fn wav_flac_audio_conversion_24bit_and_ebu_r128_loudness_mastering_e2e() {
-        let dir = media_pipeline::scratch_dir("file-convert", "audio-mastering");
-        let sr = 48_000u32;
-        // 1.5 s quiet stereo tone (~ -30 LUFS) -> master to -16.0 LUFS with -1.0 dBTP limiter
-        let frames = 72_000usize;
-        let mut quiet_pcm24 = Vec::with_capacity(frames * 2);
-        for i in 0..frames {
-            let t = i as f64 / f64::from(sr);
-            let s = 0.04 * (2.0 * std::f64::consts::PI * 1000.0 * t).sin();
-            let v = (s * 8_388_607.0).round() as i32;
-            quiet_pcm24.push(v);
-            quiet_pcm24.push(v);
-        }
-        let wav_in = dir.join("quiet24.wav");
-        write_wav(&wav_in, sr, 2, 24, &quiet_pcm24).expect("write 24-bit WAV");
-
-        // WAV 24-bit -> FLAC 24-bit bit-exact passthrough
-        let flac_24 = dir.join("bitexact24.flac");
-        let mut req_exact = ConvertRequest::new(wav_in.clone(), flac_24.clone());
-        req_exact.bit_depth = 24;
-        convert_file(&req_exact, |_| Ok(())).expect("WAV 24 -> FLAC 24");
-        let (_, _, bps_out, dec_out) = decode_flac(&fs::read(&flac_24).unwrap()).unwrap();
-        assert_eq!(bps_out, 24);
-        assert_eq!(dec_out, quiet_pcm24);
-
-        // FLAC 24-bit -> mastered 24-bit WAV @ -16.0 LUFS EBU R128
-        let wav_mastered = dir.join("mastered24.wav");
-        let mut req_master = ConvertRequest::new(flac_24.clone(), wav_mastered.clone());
-        req_master.bit_depth = 24;
-        req_master.loudness_lufs = Some(-16.0);
-        let summary = convert_file(&req_master, |_| Ok(())).expect("FLAC 24 -> mastered WAV 24");
-        assert!(summary.contains("EBU R128"), "summary missing EBU R128: {summary}");
-        let (msr, mch, mbps, mpcm) = read_wav(&wav_mastered).expect("read mastered 24-bit WAV");
-        assert_eq!((msr, mch, mbps), (sr, 2, 24));
-        let floats: Vec<f32> = mpcm.iter().map(|&s| s as f32 / 8_388_608.0).collect();
-        let report = crate::audio_mastering::measure(&Soundtrack::new(msr, usize::from(mch), floats));
-        let lufs = report.integrated.expect("measured integrated loudness");
-        assert!(
-            (lufs - (-16.0)).abs() < 0.8,
-            "expected ~ -16.0 LUFS after mastering, got {lufs:.2}"
-        );
-        assert!(
-            report.max_true_peak <= -0.8,
-            "expected true peak <= -0.8 dBTP, got {:.2}",
-            report.max_true_peak
-        );
-
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn universal_file_converter_handles_mp4_mkv_mov_wav_flac_m4a_ac3_multitrack_and_batch() {
-        let _env_lock = crate::overrides::test_env_lock();
-        let _data = crate::overrides::TestDataDir::new("file-convert-all-formats");
-        let dir = media_pipeline::scratch_dir("file-convert", "all-formats");
-        let src_mp4 = make_sample_mp4(&dir, "input.mp4");
-
-        // 1. MP4 -> MKV (lossless)
-        let mkv_out = dir.join("out.mkv");
-        let mut req = ConvertRequest::new(src_mp4.clone(), mkv_out.clone());
-        req.lossless = true;
-        convert_file(&req, |_| Ok(())).expect("MP4 -> MKV lossless");
-        let mkv_prof = profile::profile(&mkv_out).unwrap();
-        assert_eq!((mkv_prof.width, mkv_prof.height), (64, 48));
-        assert_eq!(mkv_prof.video, "h264");
-        assert_eq!(mkv_prof.audio, "ac3");
-
-        // 2. MKV -> MP4 (lossless)
-        let mp4_roundtrip = dir.join("roundtrip.mp4");
-        let mut req2 = ConvertRequest::new(mkv_out.clone(), mp4_roundtrip.clone());
-        req2.lossless = true;
-        convert_file(&req2, |_| Ok(())).expect("MKV -> MP4 lossless");
-        assert_eq!(media_pipeline::analysis::count_pictures(&mp4_roundtrip).unwrap(), 4);
-
-        // 3. MKV -> MOV (lossless QuickTime container)
-        let mov_out = dir.join("out.mov");
-        let mut req_mov = ConvertRequest::new(mkv_out.clone(), mov_out.clone());
-        req_mov.lossless = true;
-        convert_file(&req_mov, |_| Ok(())).expect("MKV -> MOV lossless");
-        assert_eq!(media_pipeline::analysis::count_pictures(&mov_out).unwrap(), 4);
-
-        // 4. MKV -> WAV (pure-Rust AC-3 -> 16-bit PCM RIFF WAVE)
-        let wav_out = dir.join("out.wav");
-        convert_file(&ConvertRequest::new(mkv_out.clone(), wav_out.clone()), |_| Ok(()))
-            .expect("MKV -> WAV");
-        let (wsr, wch, wbps, wpcm) = read_wav(&wav_out).unwrap();
-        assert_eq!((wsr, wch, wbps), (48_000, 2, 16));
-        assert!(!wpcm.is_empty());
-
-        // 5. MKV -> FLAC (compressed RFC 9639 lossless FLAC with MD5 + decode verification)
-        let flac_out = dir.join("out.flac");
-        convert_file(&ConvertRequest::new(mkv_out.clone(), flac_out.clone()), |_| Ok(()))
-            .expect("MKV -> FLAC");
-        let (fsr, fch, fbps, fpcm) = decode_flac(&fs::read(&flac_out).unwrap()).unwrap();
-        assert_eq!((fsr, fch, fbps), (48_000, 2, 16));
-        assert_eq!(fpcm, wpcm, "FLAC and WAV extracted from the same track must be bit-exact identical");
-
-        // 6. Multi-track selection: extract track 2 (English Commentary) vs track 1 (Spanish Main)
-        let ac3_t0 = dir.join("track0.ac3");
-        let ac3_t1 = dir.join("track1.ac3");
-        let mut r0 = ConvertRequest::new(src_mp4.clone(), ac3_t0.clone());
-        r0.audio_track = Some(0);
-        let mut r1 = ConvertRequest::new(src_mp4.clone(), ac3_t1.clone());
-        r1.audio_track = Some(1);
-        convert_file(&r0, |_| Ok(())).expect("Track 0 AC-3");
-        convert_file(&r1, |_| Ok(())).expect("Track 1 AC-3");
-        let b0 = fs::read(&ac3_t0).unwrap();
-        let b1 = fs::read(&ac3_t1).unwrap();
-        assert_eq!(&b0[0..2], &[0x0B, 0x77]);
-        assert_eq!(&b1[0..2], &[0x0B, 0x77]);
-        assert_ne!(b0, b1, "Track 0 (Main) and Track 1 (Commentary) must differ");
-
-        // 7. MKV -> M4A (pure-Rust AC-3 -> AAC-LC)
-        let m4a_out = dir.join("out.m4a");
-        convert_file(&ConvertRequest::new(mkv_out.clone(), m4a_out.clone()), |_| Ok(()))
-            .expect("MKV -> M4A");
-        let m4a_tracks = mp4::read_tracks(&m4a_out).unwrap();
-        assert!(m4a_tracks.iter().any(|t| t.is_audio() && t.codec == "mp4a"));
-
-        // 8. MKV -> upscaled 96p MP4 (explicit fast mode so unit test stays fast & NPU-free!)
-        let up_mp4 = dir.join("upscaled.mp4");
-        let mut req_up = ConvertRequest::new(mkv_out.clone(), up_mp4.clone());
-        req_up.height = 96;
-        req_up.upscale_mode = Some("fast".into());
-        convert_file(&req_up, |_| Ok(())).expect("MKV -> 96p upscaled MP4");
-        let up_prof = profile::profile(&up_mp4).unwrap();
-        assert_eq!(up_prof.height, 96);
-        assert_eq!(media_pipeline::analysis::count_pictures(&up_mp4).unwrap(), 4);
-
-        // 9. Batch folder conversion: convert folder of clips to compressed FLAC
-        let batch_in = dir.join("batch_in");
-        let batch_out = dir.join("batch_out");
-        fs::create_dir_all(&batch_in).unwrap();
-        fs::copy(&src_mp4, batch_in.join("clip_a.mp4")).unwrap();
-        fs::copy(&mkv_out, batch_in.join("clip_b.mkv")).unwrap();
-        let tmpl = ConvertRequest::new(PathBuf::new(), PathBuf::new());
-        let report = convert_batch(&batch_in, &batch_out, TargetFormat::Flac, &tmpl, |_, _| Ok(()))
-            .expect("batch folder convert");
-        assert_eq!(report.converted, 2);
-        assert_eq!(report.failed, 0);
-        assert!(batch_out.join("clip_a.flac").is_file());
-        assert!(batch_out.join("clip_b.flac").is_file());
-
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn chapters_roundtrip_mp4_mkv_and_chapter_split_flac_tags_and_srt_and_audio_restore_e2e() {
-        let dir = media_pipeline::scratch_dir("file-convert", "chapters-tags-restore");
-        let ch_mp4 = dir.join("concert.mp4");
-        let chapters = vec![
-            media_pipeline::types::MarkerSpan {
-                start_ms: 0,
-                end_ms: 60,
-                kind: media_pipeline::types::MarkerKind::Chapter,
-                label: "Overture".into(),
-            },
-            media_pipeline::types::MarkerSpan {
-                start_ms: 60,
-                end_ms: 128,
-                kind: media_pipeline::types::MarkerKind::Chapter,
-                label: "Finale".into(),
-            },
-        ];
-        let mut enc = RealH264Encoder::with_config(H264EncoderConfig::new(64, 48, 24, 500));
-        let mut writer = mp4::Mp4Writer::create(
-            &ch_mp4,
-            64,
-            48,
-            24,
-            &media_pipeline::metadata::playback_tags(&media_pipeline::MediaTags {
-                title: "Live Concert".into(),
-                ..Default::default()
-            }),
-            &chapters,
-        )
-        .unwrap();
-        writer.set_video_config(enc.avcc_record());
-        let aidx = writer.add_audio(mp4::AudioTrackSpec::ac3("Main", *b"eng", 48_000, 2));
-        let topo = media_pipeline::compute::ComputeTopology::discover(
-            media_pipeline::types::MemoryPolicy::Standard,
-            false,
-        );
-        let ac3_frames = ac3::split_syncframes(&ac3::generate_ac3_stream(4, ac3::Ac3Role::Main)).frames;
-        for i in 0..4u64 {
-            let y = vec![(80 + i * 15) as u8; 64 * 48];
-            let c = vec![128u8; 64 * 48 / 4];
-            let (s, _) = enc.encode_yuv420p(&topo, &y, &c, &c, i * 41_667, i == 0);
-            writer.write_video_sample(&s.avcc_sample, s.keyframe).unwrap();
-            if let Some(af) = ac3_frames.get(i as usize) {
-                writer.set_audio_frame_samples(aidx, 1536);
-                writer.write_audio_sample(aidx, af).unwrap();
-            }
-        }
-        writer.finish().unwrap();
-
-        // 1. Bidirectional Chapters: MP4 -> MKV -> MP4 preserves exact chapter names & timestamps!
-        let ch_mkv = dir.join("concert.mkv");
-        let mut req_mkv = ConvertRequest::new(ch_mp4.clone(), ch_mkv.clone());
-        req_mkv.lossless = true;
-        convert_file(&req_mkv, |_| Ok(())).expect("MP4 -> MKV chapters");
-        let demuxed = mkv::read_mkv_media(&ch_mkv).expect("demux MKV chapters");
-        assert_eq!(demuxed.chapters.len(), 2);
-        assert_eq!(demuxed.chapters[0].label, "Overture");
-        assert_eq!(demuxed.chapters[1].label, "Finale");
-        assert_eq!(demuxed.chapters[1].start_ms, 60);
-
-        let ch_mp4_rt = dir.join("concert_rt.mp4");
-        let mut req_rt = ConvertRequest::new(ch_mkv.clone(), ch_mp4_rt.clone());
-        req_rt.lossless = true;
-        convert_file(&req_rt, |_| Ok(())).expect("MKV -> MP4 chapters");
-        let rt_chapters = mp4::read_chapters(&ch_mp4_rt).expect("read MP4 chapters");
-        assert_eq!(rt_chapters.len(), 2);
-        assert_eq!(rt_chapters[0].label, "Overture");
-        assert_eq!(rt_chapters[1].label, "Finale");
-
-        // 2. Chapter-Split 24-bit FLAC Album Export with VORBIS_COMMENT metadata!
-        let album_out = dir.join("album.flac");
-        let mut req_split = ConvertRequest::new(ch_mkv.clone(), album_out);
-        req_split.split_chapters = true;
-        req_split.bit_depth = 24;
-        req_split.tags = AudioTags {
-            artist: "Orchestra".into(),
-            album: "Live Concert".into(),
-            year: "2026".into(),
-            ..Default::default()
-        };
-        let split_msg = convert_file(&req_split, |_| Ok(())).expect("chapter split FLAC");
-        assert!(split_msg.contains("Split 2 chapter track(s)"), "{split_msg}");
-        let t1 = dir.join("album").join("01 - Overture.flac");
-        let t2 = dir.join("album").join("02 - Finale.flac");
-        assert!(t1.is_file() && t2.is_file());
-        let t1_bytes = fs::read(&t1).unwrap();
-        assert!(t1_bytes.windows(14).any(|w| w == b"TITLE=Overture"));
-        assert!(t1_bytes.windows(16).any(|w| w == b"ARTIST=Orchestra"));
-        let (_, _, bps1, dec1) = decode_flac(&t1_bytes).expect("decode tagged 24-bit FLAC");
-        assert_eq!(bps1, 24);
-        assert!(!dec1.is_empty());
-
-        // 3. 5-Stage Pure-Rust Audio Restoration (Vinyl/Tape click + hum + Wiener denoise) + WAV LIST/INFO!
-        let noisy_wav = dir.join("noisy_vinyl.wav");
-        let sr = 48_000u32;
-        let frames = 24_000usize;
-        let mut noisy = Vec::with_capacity(frames * 2);
-        for i in 0..frames {
-            let t = i as f64 / f64::from(sr);
-            let mut s = 0.25 * (2.0 * std::f64::consts::PI * 440.0 * t).sin()
-                + 0.08 * (2.0 * std::f64::consts::PI * 60.0 * t).sin();
-            if i == 8000 || i == 16000 {
-                s = 0.95; // vinyl click impulse
-            }
-            let v = (s * 32_767.0).round() as i32;
-            noisy.push(v);
-            noisy.push(v);
-        }
-        write_wav(&noisy_wav, sr, 2, 16, &noisy).unwrap();
-        let clean_wav = dir.join("restored.wav");
-        let mut req_rest = ConvertRequest::new(noisy_wav, clean_wav.clone());
-        req_rest.audio_restore = AudioRestorePreset::VinylTape;
-        req_rest.loudness_lufs = Some(-16.0);
-        req_rest.tags.title = "Restored Master".into();
-        let rest_msg = convert_file(&req_rest, |_| Ok(())).expect("5-stage audio restore");
-        assert!(rest_msg.contains("Restored"), "{rest_msg}");
-        assert!(rest_msg.contains("EBU R128"), "{rest_msg}");
-        let raw_clean = fs::read(&clean_wav).unwrap();
-        assert!(raw_clean.windows(4).any(|w| w == b"INFO"));
-        assert!(raw_clean.windows(15).any(|w| w == b"Restored Master"));
-
-        // 4. Embedded Matroska S_TEXT/UTF8 -> SRT subtitle extraction!
-        let sub_mkv = dir.join("subtitled.mkv");
-        let specs = vec![
-            mkv::MkvTrackSpec {
-                track_number: 1,
-                codec_id: "V_MPEG4/ISO/AVC".into(),
-                codec_private: enc.avcc_record(),
-                language: *b"und",
-                name: "Video".into(),
-                default_track: true,
-                kind: mkv::MkvTrackKind::Video {
-                    width: 64,
-                    height: 48,
-                    default_duration_ns: 41_666_666,
-                    colour: profile::Colour::default(),
-                    bits_per_channel: 8,
-                },
-            },
-            mkv::MkvTrackSpec {
-                track_number: 2,
-                codec_id: "S_TEXT/UTF8".into(),
-                codec_private: Vec::new(),
-                language: *b"eng",
-                name: "English".into(),
-                default_track: true,
-                kind: mkv::MkvTrackKind::Subtitle,
-            },
-        ];
-        let mut mw = mkv::MkvWriter::create(&sub_mkv, "Sub Test", &specs).unwrap();
-        mw.write_block(1, 0, true, &[0, 0, 0, 2, 0x65, 0x88]).unwrap();
-        mw.write_block(2, 1_500, true, b"Hello pure-Rust subtitles!").unwrap();
-        mw.finish(Some(5_000)).unwrap();
-
-        let srt_out = dir.join("subs.srt");
-        let srt_msg = convert_file(&ConvertRequest::new(sub_mkv, srt_out.clone()), |_| Ok(()))
-            .expect("MKV -> SRT");
-        assert!(srt_msg.contains("1 cue(s)"), "{srt_msg}");
-        let srt_txt = fs::read_to_string(&srt_out).unwrap();
-        assert!(srt_txt.contains("00:00:01,500 -->"), "{srt_txt}");
-        assert!(srt_txt.contains("Hello pure-Rust subtitles!"), "{srt_txt}");
-
-        let _ = fs::remove_dir_all(&dir);
     }
 }

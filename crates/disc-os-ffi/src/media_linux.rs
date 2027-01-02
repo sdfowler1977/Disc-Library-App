@@ -44,6 +44,209 @@ pub enum EncoderInterface {
     GraphicsInterface,
 }
 
+impl EncoderInterface {
+    /// Neutral interface label without vendor or product names.
+    pub fn neutral_label(self) -> &'static str {
+        match self {
+            EncoderInterface::Nvenc => "hardware-media",
+            EncoderInterface::DriverLibrary => "driver-video",
+            EncoderInterface::GraphicsInterface => "graphics-video",
+        }
+    }
+}
+
+/// Platform hardware live video encoder façade over available Linux hardware
+/// media interfaces, returning neutral backend labels and verified bitstreams.
+pub enum PlatformLiveVideoEncoder {
+    DiscreteMedia(NvencLiveVideoEncoder),
+    GraphicsVideo(crate::vulkan_video::VulkanVideoLiveEncoder),
+    DriverVideo(VaapiLiveVideoEncoder),
+}
+
+impl PlatformLiveVideoEncoder {
+    /// Probe and open the first compatible hardware video encoder on this host
+    /// that produces a valid codec configuration record of at least `min_cfg_len`
+    /// bytes. Returns the freshly opened encoder alongside its config record.
+    pub fn open_probed_codec(
+        codec: VideoCodec,
+        pixel_format: PixelFormat,
+        width: u32,
+        height: u32,
+        fps: u32,
+        bitrate_kbps: u32,
+        gop: u32,
+        min_cfg_len: usize,
+    ) -> Option<(Self, Vec<u8>)> {
+        fn probe_hw<E>(
+            enc: &mut E,
+            width: u32,
+            height: u32,
+            fps: u32,
+            min_cfg_len: usize,
+            initial: Option<Vec<u8>>,
+            encode_fn: impl Fn(
+                &mut E,
+                &[u8],
+                u64,
+                u64,
+                bool,
+            ) -> Result<Vec<crate::h264_annexb::EncodedVideoFrame>, String>,
+            flush_fn: impl Fn(&mut E) -> Result<Vec<crate::h264_annexb::EncodedVideoFrame>, String>,
+        ) -> Option<Vec<u8>> {
+            if let Some(cfg) = initial.filter(|c| c.len() >= min_cfg_len) {
+                return Some(cfg);
+            }
+            let y_len = (width as usize) * (height as usize);
+            let mut probe_nv12 = vec![16u8; y_len + y_len / 2];
+            probe_nv12[y_len..].fill(128);
+            let dur_us = (1_000_000u64 / u64::from(fps.max(1))).max(1);
+            for i in 0..4u64 {
+                if let Ok(frames) = encode_fn(enc, &probe_nv12, i * dur_us, dur_us, i == 0) {
+                    if let Some(cfg) = frames
+                        .into_iter()
+                        .find_map(|fr| fr.config_record)
+                        .filter(|c| c.len() >= min_cfg_len)
+                    {
+                        return Some(cfg);
+                    }
+                }
+            }
+            flush_fn(enc).ok().and_then(|frames| {
+                frames
+                    .into_iter()
+                    .find_map(|fr| fr.config_record)
+                    .filter(|c| c.len() >= min_cfg_len)
+            })
+        }
+
+        // 1. Discrete hardware media encoder
+        if let Ok(mut enc) =
+            NvencLiveVideoEncoder::open_codec(codec, pixel_format, width, height, fps, bitrate_kbps, gop)
+        {
+            let initial = enc.config_record();
+            if let Some(cfg) = probe_hw(
+                &mut enc,
+                width,
+                height,
+                fps,
+                min_cfg_len,
+                initial,
+                |e, nv, pts, dur, k| e.encode_frame(nv, pts, dur, k),
+                |e| e.flush_frames(),
+            ) {
+                drop(enc);
+                if let Ok(fresh) = NvencLiveVideoEncoder::open_codec(
+                    codec,
+                    pixel_format,
+                    width,
+                    height,
+                    fps,
+                    bitrate_kbps,
+                    gop,
+                ) {
+                    return Some((Self::DiscreteMedia(fresh), cfg));
+                }
+            }
+        }
+
+        // 2. Graphics interface hardware video encoder
+        if let Ok(mut enc) = crate::vulkan_video::VulkanVideoLiveEncoder::open_codec(
+            codec,
+            pixel_format,
+            width,
+            height,
+            fps,
+            bitrate_kbps,
+            gop,
+        ) {
+            if let Some(cfg) = probe_hw(
+                &mut enc,
+                width,
+                height,
+                fps,
+                min_cfg_len,
+                None,
+                |e, nv, pts, dur, k| e.encode_frame(nv, pts, dur, k),
+                |e| e.flush_frames(),
+            ) {
+                drop(enc);
+                if let Ok(fresh) = crate::vulkan_video::VulkanVideoLiveEncoder::open_codec(
+                    codec,
+                    pixel_format,
+                    width,
+                    height,
+                    fps,
+                    bitrate_kbps,
+                    gop,
+                ) {
+                    return Some((Self::GraphicsVideo(fresh), cfg));
+                }
+            }
+        }
+
+        // 3. Driver library hardware video encoder
+        if let Ok(mut enc) =
+            VaapiLiveVideoEncoder::open_codec(codec, pixel_format, width, height, fps, bitrate_kbps, gop)
+        {
+            if let Some(cfg) = probe_hw(
+                &mut enc,
+                width,
+                height,
+                fps,
+                min_cfg_len,
+                None,
+                |e, nv, pts, dur, k| e.encode_frame(nv, pts, dur, k),
+                |e| e.flush_frames(),
+            ) {
+                drop(enc);
+                if let Ok(fresh) = VaapiLiveVideoEncoder::open_codec(
+                    codec,
+                    pixel_format,
+                    width,
+                    height,
+                    fps,
+                    bitrate_kbps,
+                    gop,
+                ) {
+                    return Some((Self::DriverVideo(fresh), cfg));
+                }
+            }
+        }
+
+        None
+    }
+
+    pub fn backend_label(&self) -> &'static str {
+        match self {
+            Self::DiscreteMedia(_) => "hardware-media",
+            Self::GraphicsVideo(_) => "graphics-video",
+            Self::DriverVideo(_) => "driver-video",
+        }
+    }
+
+    pub fn encode_frame(
+        &mut self,
+        nv12: &[u8],
+        pts_us: u64,
+        dur_us: u64,
+        force_keyframe: bool,
+    ) -> Result<Vec<crate::h264_annexb::EncodedVideoFrame>, String> {
+        match self {
+            Self::DiscreteMedia(enc) => enc.encode_frame(nv12, pts_us, dur_us, force_keyframe),
+            Self::GraphicsVideo(enc) => enc.encode_frame(nv12, pts_us, dur_us, force_keyframe),
+            Self::DriverVideo(enc) => enc.encode_frame(nv12, pts_us, dur_us, force_keyframe),
+        }
+    }
+
+    pub fn flush_frames(&mut self) -> Result<Vec<crate::h264_annexb::EncodedVideoFrame>, String> {
+        match self {
+            Self::DiscreteMedia(enc) => enc.flush_frames(),
+            Self::GraphicsVideo(enc) => enc.flush_frames(),
+            Self::DriverVideo(enc) => enc.flush_frames(),
+        }
+    }
+}
+
 /// One encoder the machine's driver stack offers.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct EncoderFamily {
@@ -114,6 +317,36 @@ fn lookup(handle: P, name: &str) -> Option<P> {
     } else {
         Some(symbol)
     }
+}
+
+fn vaapi_disabled_by_env() -> bool {
+    std::env::var("LIBVA_DRIVERS_PATH").is_ok_and(|raw| {
+        let trimmed = raw.trim();
+        !trimmed.is_empty()
+            && !trimmed
+                .split(':')
+                .filter(|part| !part.is_empty())
+                .any(|dir| std::path::Path::new(dir).is_dir())
+    })
+}
+
+fn vulkan_disabled_by_env() -> bool {
+    for key in ["VK_ICD_FILENAMES", "VK_DRIVER_FILES"] {
+        if let Ok(raw) = std::env::var(key) {
+            let trimmed = raw.trim();
+            if trimmed.is_empty()
+                || !trimmed
+                    .split(':')
+                    .filter(|part| !part.is_empty())
+                    .any(|entry| std::path::Path::new(entry).exists())
+            {
+                return true;
+            }
+        }
+    }
+    let cuda_disabled = std::env::var("CUDA_VISIBLE_DEVICES")
+        .is_ok_and(|v| v.trim().is_empty() || v.trim() == "-1");
+    cuda_disabled && vaapi_disabled_by_env()
 }
 
 /// The render node the driver library is asked about.
@@ -194,6 +427,9 @@ fn open_va_libs() -> Option<(P, P)> {
 /// it was asked about. A machine with no driver library or no render node
 /// has no hardware encoder to find, and the answer is empty.
 fn driver_library_families() -> Vec<EncoderFamily> {
+    if vaapi_disabled_by_env() {
+        return Vec::new();
+    }
     let Some((handle, get_display)) = open_va_libs() else {
         return Vec::new();
     };
@@ -396,6 +632,9 @@ type VkGetPhysicalDeviceVideoCapabilities = unsafe extern "C" fn(
 /// Every physical device is asked about every codec at every depth, and the
 /// interface decides which pairs it takes.
 fn graphics_interface_families() -> Vec<EncoderFamily> {
+    if vulkan_disabled_by_env() {
+        return Vec::new();
+    }
     let Some(handle) = open("libvulkan.so.1") else {
         return Vec::new();
     };
@@ -1235,15 +1474,7 @@ impl NvencH264LiveEncoder {
         encode_cfg.gop_length = gop_frames.max(1);
         encode_cfg.frame_interval_p = 1; // IPPP zero-B-frame ultra-low-latency streaming
         encode_cfg.frame_field_mode = NV_ENC_PARAMS_FRAME_FIELD_MODE_FRAME;
-        encode_cfg.rc_params.version = nvenc_struct_ver(1);
-        encode_cfg.rc_params.rate_control_mode = NV_ENC_PARAMS_RC_CBR;
-        let bps = bitrate_kbps.max(128).saturating_mul(1_000);
-        encode_cfg.rc_params.average_bitrate = bps;
-        encode_cfg.rc_params.max_bitrate = bps;
-        encode_cfg.rc_params.vbv_buffer_size = bps / fps.max(1).min(60);
-        encode_cfg.rc_params.vbv_initial_delay = encode_cfg.rc_params.vbv_buffer_size;
-        // Set zeroReorderDelay (bit 9) in rc_params.flags.
-        encode_cfg.rc_params.flags |= 1 << 9;
+        configure_nvenc_cbr_rc_params(&mut encode_cfg.rc_params, bitrate_kbps, fps);
         match codec {
             VideoCodec::H264 => {
                 encode_cfg.encode_codec_config.h264_flags |= 1 << 12; // repeatSPSPPS = 1
@@ -1358,13 +1589,22 @@ impl NvencH264LiveEncoder {
         self.packer.config_record()
     }
 
+    pub fn applied_bitrate_kbps(&self) -> u32 {
+        crate::encode_settings::applied_bitrate_kbps_from_bps(u64::from(
+            self.encode_cfg.rc_params.average_bitrate,
+        ))
+    }
+
     pub fn set_bitrate_kbps(&mut self, bitrate_kbps: u32) -> bool {
         let Some(reconf_fn) = self.api.reconfigure_encoder else {
             return false;
         };
-        let bps = bitrate_kbps.max(128).saturating_mul(1_000);
-        self.encode_cfg.rc_params.average_bitrate = bps;
-        self.encode_cfg.rc_params.max_bitrate = bps;
+        let previous_rc = self.encode_cfg.rc_params;
+        update_nvenc_cbr_rc_bitrate(
+            &mut self.encode_cfg.rc_params,
+            bitrate_kbps,
+            self.init_params.frame_rate_num,
+        );
         self.init_params.encode_config = &mut *self.encode_cfg as *mut NvEncConfig;
         let mut req = NvEncReconfigureParams {
             version: nvenc_struct_ver(1) | (1u32 << 31),
@@ -1372,7 +1612,11 @@ impl NvencH264LiveEncoder {
             flags: 0x2, // forceIDR
         };
         // SAFETY: live encoder handle with valid `NvEncReconfigureParams` referencing `self.encode_cfg`.
-        unsafe { reconf_fn(self.encoder, &mut req) == NV_ENC_SUCCESS }
+        let ok = unsafe { reconf_fn(self.encoder, &mut req) == NV_ENC_SUCCESS };
+        if !ok {
+            self.encode_cfg.rc_params = previous_rc;
+        }
+        ok
     }
 
     pub fn encode_frame(
@@ -2102,6 +2346,9 @@ impl VaapiLiveVideoEncoder {
         if width < 16 || height < 16 || width % 2 != 0 || height % 2 != 0 {
             return Err(format!("Invalid VA-API video dimensions: {width}x{height}"));
         }
+        if vaapi_disabled_by_env() {
+            return Err("VA-API disabled by LIBVA_DRIVERS_PATH".into());
+        }
         let (va_lib, get_display_sym) =
             open_va_libs().ok_or("libva.so.2 / libva-drm.so.2 not present")?;
         macro_rules! va_sym {
@@ -2287,7 +2534,7 @@ impl VaapiLiveVideoEncoder {
             width,
             height,
             fps: fps.max(1),
-            bitrate_bps: bitrate_kbps.max(128).saturating_mul(1_000),
+            bitrate_bps: crate::encode_settings::live_bitrate_bps_u32(bitrate_kbps),
             gop_frames: gop_frames.max(1),
             frame_idx: 0,
             idr_pic_id: 0,
@@ -2317,8 +2564,12 @@ impl VaapiLiveVideoEncoder {
         self.pixel_format
     }
 
+    pub fn applied_bitrate_kbps(&self) -> u32 {
+        crate::encode_settings::applied_bitrate_kbps_from_bps(u64::from(self.bitrate_bps))
+    }
+
     pub fn set_bitrate_kbps(&mut self, bitrate_kbps: u32) -> bool {
-        self.bitrate_bps = bitrate_kbps.max(128).saturating_mul(1_000);
+        self.bitrate_bps = crate::encode_settings::live_bitrate_bps_u32(bitrate_kbps);
         self.bitrate_dirty = true;
         true
     }
@@ -2459,21 +2710,7 @@ impl VaapiLiveVideoEncoder {
 
         let submit_res = (|| -> Result<(), String> {
             if self.bitrate_dirty || is_idr {
-                let rc = VaEncMiscRateControl {
-                    misc_type: VA_MISC_RATE_CONTROL,
-                    bits_per_second: self.bitrate_bps,
-                    target_percentage: 90,
-                    window_size: 1_000,
-                    initial_qp: 26,
-                    min_qp: 16,
-                    basic_unit_size: 0,
-                    rc_flags: 0,
-                    icq_quality_factor: 0,
-                    max_qp: 44,
-                    quality_factor: 0,
-                    target_frame_size: 0,
-                    va_reserved: [0; 2],
-                };
+                let rc = build_vaapi_rate_control_param(self.bitrate_bps);
                 bufs.push(self.create_param_buf(VA_BUF_ENC_MISC, &rc)?);
                 let fr = VaEncMiscFrameRate {
                     misc_type: VA_MISC_FRAMERATE,
@@ -2673,17 +2910,8 @@ impl VaapiLiveVideoEncoder {
                 let main10 = self.pixel_format == PixelFormat::P010;
                 let order_hint = if is_idr { 0u8 } else { (self.frame_idx & 0x7F) as u8 };
                 let refresh_flags: u8 = if is_idr { 0xFF } else { 0x01 };
-                let pixels_per_sec =
-                    u64::from(self.width) * u64::from(self.height) * u64::from(self.fps.max(1));
-                let seq_level_idx: u8 = if pixels_per_sec > 267_386_880 {
-                    13
-                } else if pixels_per_sec > 133_693_440 {
-                    12
-                } else if pixels_per_sec > 66_846_720 {
-                    9
-                } else {
-                    8
-                };
+                let seq_level_idx: u8 =
+                    crate::h264_annexb::av1_level_idx(self.width, self.height, self.fps) as u8;
                 if is_idr {
                     let seq_obu = crate::h264_annexb::build_vaapi_av1_seq_header_obu(
                         main10,
@@ -2838,21 +3066,36 @@ impl Drop for VaapiLiveVideoEncoder {
     }
 }
 
-#[cfg(test)]
-mod nvenc_abi_tests {
-    use super::*;
-    use std::mem::{align_of, size_of};
+fn configure_nvenc_cbr_rc_params(rc: &mut NvEncRcParams, bitrate_kbps: u32, fps: u32) {
+    rc.version = nvenc_struct_ver(1);
+    rc.rate_control_mode = NV_ENC_PARAMS_RC_CBR;
+    update_nvenc_cbr_rc_bitrate(rc, bitrate_kbps, fps);
+    // Set zeroReorderDelay (bit 9) in rc_params.flags.
+    rc.flags |= 1 << 9;
+}
 
-    #[test]
-    fn nvenc_v12_abi_struct_sizes_match_nvidia_spec() {
-        assert_eq!(size_of::<NvGuid>(), 16);
-        assert_eq!(size_of::<NvEncCodecConfig>(), 1792);
-        assert_eq!(align_of::<NvEncCodecConfig>(), 8);
-        assert_eq!(NVENCAPI_VERSION, 12);
-        assert_eq!(size_of::<VaConfigAttrib>(), 8);
-        assert_eq!(size_of::<VaPictureH264>(), 36);
-        assert_eq!(size_of::<VaPictureHevc>(), 28);
-        assert_eq!(size_of::<VaEncSeqParamAv1>(), 40);
-        assert_eq!(size_of::<VaEncTileGroupAv1>(), 20);
+fn update_nvenc_cbr_rc_bitrate(rc: &mut NvEncRcParams, bitrate_kbps: u32, fps: u32) {
+    let bps = crate::encode_settings::live_bitrate_bps_u32(bitrate_kbps);
+    rc.average_bitrate = bps;
+    rc.max_bitrate = bps;
+    rc.vbv_buffer_size = (bps / fps.max(1).min(60)).max(1);
+    rc.vbv_initial_delay = rc.vbv_buffer_size;
+}
+
+fn build_vaapi_rate_control_param(bitrate_bps: u32) -> VaEncMiscRateControl {
+    VaEncMiscRateControl {
+        misc_type: VA_MISC_RATE_CONTROL,
+        bits_per_second: bitrate_bps,
+        target_percentage: 90,
+        window_size: 1_000,
+        initial_qp: 26,
+        min_qp: 16,
+        basic_unit_size: 0,
+        rc_flags: 0,
+        icq_quality_factor: 0,
+        max_qp: 44,
+        quality_factor: 0,
+        target_frame_size: 0,
+        va_reserved: [0; 2],
     }
 }

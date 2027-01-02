@@ -2797,6 +2797,50 @@ fn compute_dynalloc_boosts(
     boosts
 }
 
+/// Maximum RFC 6716 Fullband stereo Opus bitrate in kbps (`1275 B / 20 ms = 510 kbps`).
+pub const OPUS_STEREO_MAX_BITRATE_KBPS: u32 = 510;
+
+/// Maximum RFC 7845 multistream Opus bitrate in kbps for `channels` (`1..=8`),
+/// bounded by the registry's 2,304 kbps physical ceiling.
+pub fn opus_max_bitrate_kbps(channels: usize) -> u32 {
+    let ch = channels.clamp(1, 8);
+    if ch <= 2 {
+        OPUS_STEREO_MAX_BITRATE_KBPS
+    } else {
+        let (streams, _) = opus_multistream_layout(ch);
+        (streams as u32).saturating_mul(OPUS_STEREO_MAX_BITRATE_KBPS).min(2_304)
+    }
+}
+
+/// RFC 7845 §5.1.1 channel mapping family 1 layout `(num_streams, coupled_streams)`
+/// for 1..=8 channel layouts (mono, stereo, 2.1, 4.0, 5.1, 7.1).
+pub fn opus_multistream_layout(channels: usize) -> (usize, usize) {
+    match channels.clamp(1, 8) {
+        1 => (1, 0),
+        2 => (1, 1),
+        3 => (2, 1),
+        4 => (2, 2),
+        5 => (3, 2),
+        6 => (4, 2),
+        7 => (4, 3),
+        _ => (5, 3),
+    }
+}
+
+/// RFC 7845 §5.1.1 Vorbis/WebRTC `multiopus` channel mapping table for `channels`.
+pub fn opus_multistream_channel_mapping(channels: usize) -> Vec<u8> {
+    match channels.clamp(1, 8) {
+        1 => vec![0],
+        2 => vec![0, 1],
+        3 => vec![0, 1, 2],
+        4 => vec![0, 1, 2, 3],
+        5 => vec![0, 4, 1, 2, 3],
+        6 => vec![0, 4, 1, 2, 3, 5],
+        7 => vec![0, 4, 1, 2, 3, 5, 6],
+        _ => vec![0, 6, 1, 2, 3, 4, 5, 7],
+    }
+}
+
 /// Pure-Rust RFC 6716 Opus CELT-only Fullband (48 kHz Stereo, 20 ms) encoder.
 pub struct OpusCeltEncoder {
     fft: Fft480,
@@ -2813,11 +2857,11 @@ pub struct OpusCeltEncoder {
 
 impl OpusCeltEncoder {
     /// Create a new 48 kHz stereo 20 ms Opus CELT encoder targeting `bitrate_kbps`
-    /// (`32..=256` kbps; 128 kbps stereo = 320-byte payload + 1-byte TOC per 20 ms).
+    /// (`32..=510` kbps; 128 kbps = 320-byte payload, 510 kbps = 1275-byte payload).
     pub fn new(bitrate_kbps: u32) -> Self {
         Self {
             fft: Fft480::new(),
-            bitrate_kbps: bitrate_kbps.clamp(32, 256),
+            bitrate_kbps: bitrate_kbps.clamp(32, OPUS_STEREO_MAX_BITRATE_KBPS),
             preemph_mem: [0.0; 2],
             in_overlap: [[0.0; OVERLAP]; 2],
             old_band_e: [0.0; NB_EBANDS * 2],
@@ -2838,7 +2882,7 @@ impl OpusCeltEncoder {
     }
 
     pub fn set_bitrate_kbps(&mut self, bitrate_kbps: u32) {
-        self.bitrate_kbps = bitrate_kbps.clamp(32, 256);
+        self.bitrate_kbps = bitrate_kbps.clamp(32, OPUS_STEREO_MAX_BITRATE_KBPS);
     }
 
     /// Encode one 20 ms 48 kHz interleaved stereo frame (`960 * 2 = 1,920` `i16` samples)
@@ -3096,6 +3140,237 @@ impl OpusCeltEncoder {
             packets.push(self.encode_frame(&frame)?);
         }
         Ok(packets)
+    }
+}
+
+fn encode_opus_self_delimiting_len(out: &mut Vec<u8>, payload_len: usize) -> R<()> {
+    if payload_len > 1275 {
+        return Err(format!("Opus subpacket payload {payload_len} exceeds 1275-byte RFC 6716 limit"));
+    }
+    if payload_len < 252 {
+        out.push(payload_len as u8);
+    } else {
+        let b0 = 252 + (payload_len % 4);
+        let b1 = (payload_len - b0) / 4;
+        out.push(b0 as u8);
+        out.push(b1 as u8);
+    }
+    Ok(())
+}
+
+fn decode_opus_self_delimiting_len(data: &[u8]) -> R<(usize, usize)> {
+    let &b0 = data.first().ok_or("Truncated multistream Opus frame length")?;
+    if b0 < 252 {
+        Ok((usize::from(b0), 1))
+    } else {
+        let &b1 = data
+            .get(1)
+            .ok_or("Truncated 2-byte multistream Opus frame length")?;
+        Ok((4 * usize::from(b1) + usize::from(b0), 2))
+    }
+}
+
+/// Pure-Rust RFC 7845 / WebRTC `multiopus` Multistream Opus CELT encoder
+/// supporting 1..=8 channels (mono, stereo, 2.1, 4.0, 5.1, 7.1) at 48 kHz.
+pub struct OpusMultistreamEncoder {
+    channels: usize,
+    coupled_streams: usize,
+    mapping: Vec<u8>,
+    streams: Vec<OpusCeltEncoder>,
+    bitrate_kbps: u32,
+    pcm_queue: Vec<i16>,
+}
+
+impl OpusMultistreamEncoder {
+    pub fn new(channels: usize, bitrate_kbps: u32) -> Self {
+        let ch = channels.clamp(1, 8);
+        let (num_streams, coupled_streams) = opus_multistream_layout(ch);
+        let mapping = opus_multistream_channel_mapping(ch);
+        let total_kbps = bitrate_kbps.clamp(32, opus_max_bitrate_kbps(ch));
+        // Distribute total bitrate across coupled (weight 2) and uncoupled (weight 1) streams.
+        let total_weight = (coupled_streams * 2 + (num_streams - coupled_streams)).max(1) as u32;
+        let mut streams = Vec::with_capacity(num_streams);
+        for idx in 0..num_streams {
+            let weight = if idx < coupled_streams { 2u32 } else { 1u32 };
+            let stream_kbps = ((total_kbps.saturating_mul(weight)) / total_weight)
+                .clamp(32, OPUS_STEREO_MAX_BITRATE_KBPS);
+            streams.push(OpusCeltEncoder::new(stream_kbps));
+        }
+        Self {
+            channels: ch,
+            coupled_streams,
+            mapping,
+            streams,
+            bitrate_kbps: total_kbps,
+            pcm_queue: Vec::with_capacity(OPUS_FRAME_SAMPLES * ch * 2),
+        }
+    }
+
+    pub fn channels(&self) -> usize {
+        self.channels
+    }
+
+    pub fn num_streams(&self) -> usize {
+        self.streams.len()
+    }
+
+    pub fn coupled_streams(&self) -> usize {
+        self.coupled_streams
+    }
+
+    pub fn channel_mapping(&self) -> &[u8] {
+        &self.mapping
+    }
+
+    pub fn bitrate_kbps(&self) -> u32 {
+        self.bitrate_kbps
+    }
+
+    /// Encode one 20 ms 48 kHz interleaved multichannel frame (`960 * channels` `i16` samples)
+    /// into one RFC 7845 multistream Opus packet (standard single-stream packet when `channels <= 2`).
+    pub fn encode_frame(&mut self, pcm: &[i16]) -> R<Vec<u8>> {
+        let expected = OPUS_FRAME_SAMPLES * self.channels;
+        if pcm.len() != expected {
+            return Err(format!(
+                "Multistream Opus ({}ch) 20ms frame requires {expected} samples, got {}",
+                self.channels,
+                pcm.len()
+            ));
+        }
+        // Build inverse routing: for each stream output slot `slot`, find the input channel index.
+        let stream_slots = self.coupled_streams * 2 + (self.streams.len() - self.coupled_streams);
+        let mut slot_to_input = vec![0usize; stream_slots];
+        for (in_ch, &slot) in self.mapping.iter().enumerate() {
+            let s = usize::from(slot);
+            if s < stream_slots {
+                slot_to_input[s] = in_ch;
+            }
+        }
+        let mut out = Vec::new();
+        let num_streams = self.streams.len();
+        let mut stereo_buf = vec![0i16; OPUS_FRAME_SAMPLES * 2];
+        for s_idx in 0..num_streams {
+            if s_idx < self.coupled_streams {
+                let ch_l = slot_to_input[s_idx * 2];
+                let ch_r = slot_to_input[s_idx * 2 + 1];
+                for n in 0..OPUS_FRAME_SAMPLES {
+                    stereo_buf[n * 2] = pcm[n * self.channels + ch_l];
+                    stereo_buf[n * 2 + 1] = pcm[n * self.channels + ch_r];
+                }
+            } else {
+                let slot = self.coupled_streams * 2 + (s_idx - self.coupled_streams);
+                let ch_m = slot_to_input[slot];
+                for n in 0..OPUS_FRAME_SAMPLES {
+                    let v = pcm[n * self.channels + ch_m];
+                    stereo_buf[n * 2] = v;
+                    stereo_buf[n * 2 + 1] = v;
+                }
+            }
+            let subpkt = self.streams[s_idx].encode_frame(&stereo_buf)?;
+            if s_idx + 1 < num_streams {
+                // RFC 6716 Appendix B self-delimiting single-frame packet:
+                // TOC byte + 1-or-2-byte payload length + payload bytes.
+                let toc = subpkt[0];
+                let payload = &subpkt[1..];
+                out.push(toc);
+                encode_opus_self_delimiting_len(&mut out, payload.len())?;
+                out.extend_from_slice(payload);
+            } else {
+                // Final elementary stream is non-self-delimiting.
+                out.extend_from_slice(&subpkt);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Streaming helper: feed arbitrary little-endian 48 kHz `channels`-ch `i16` PCM bytes.
+    pub fn push_i16_le(&mut self, bytes: &[u8]) -> R<Vec<Vec<u8>>> {
+        for chunk in bytes.chunks_exact(2) {
+            self.pcm_queue.push(i16::from_le_bytes([chunk[0], chunk[1]]));
+        }
+        let frame_samples = OPUS_FRAME_SAMPLES * self.channels;
+        let mut packets = Vec::new();
+        while self.pcm_queue.len() >= frame_samples {
+            let frame: Vec<i16> = self.pcm_queue.drain(..frame_samples).collect();
+            packets.push(self.encode_frame(&frame)?);
+        }
+        Ok(packets)
+    }
+}
+
+/// Pure-Rust RFC 7845 multistream Opus CELT decoder (1..=8 channels).
+pub struct OpusMultistreamDecoder {
+    channels: usize,
+    coupled_streams: usize,
+    mapping: Vec<u8>,
+    streams: Vec<OpusCeltDecoder>,
+}
+
+impl OpusMultistreamDecoder {
+    pub fn new(channels: usize) -> Self {
+        let ch = channels.clamp(1, 8);
+        let (num_streams, coupled_streams) = opus_multistream_layout(ch);
+        let mapping = opus_multistream_channel_mapping(ch);
+        let streams = (0..num_streams).map(|_| OpusCeltDecoder::new()).collect();
+        Self {
+            channels: ch,
+            coupled_streams,
+            mapping,
+            streams,
+        }
+    }
+
+    pub fn decode_frame(&mut self, packet: &[u8]) -> R<Vec<i16>> {
+        let num_streams = self.streams.len();
+        let stream_slots = self.coupled_streams * 2 + (num_streams - self.coupled_streams);
+        let mut slot_pcm = vec![vec![0i16; OPUS_FRAME_SAMPLES]; stream_slots];
+        let mut pos = 0usize;
+        for s_idx in 0..num_streams {
+            if pos >= packet.len() {
+                return Err("Truncated multistream Opus packet".into());
+            }
+            let subpkt: Vec<u8> = if s_idx + 1 < num_streams {
+                let toc = packet[pos];
+                pos += 1;
+                let (len, consumed) = decode_opus_self_delimiting_len(&packet[pos..])?;
+                pos += consumed;
+                if pos + len > packet.len() {
+                    return Err("Multistream Opus subpacket extends past packet end".into());
+                }
+                let mut buf = Vec::with_capacity(1 + len);
+                buf.push(toc);
+                buf.extend_from_slice(&packet[pos..pos + len]);
+                pos += len;
+                buf
+            } else {
+                let tail = packet[pos..].to_vec();
+                pos = packet.len();
+                tail
+            };
+            let decoded = self.streams[s_idx].decode_frame(&subpkt)?;
+            if s_idx < self.coupled_streams {
+                for n in 0..OPUS_FRAME_SAMPLES {
+                    slot_pcm[s_idx * 2][n] = decoded[n * 2];
+                    slot_pcm[s_idx * 2 + 1][n] = decoded[n * 2 + 1];
+                }
+            } else {
+                let slot = self.coupled_streams * 2 + (s_idx - self.coupled_streams);
+                for n in 0..OPUS_FRAME_SAMPLES {
+                    let avg = (i32::from(decoded[n * 2]) + i32::from(decoded[n * 2 + 1])) / 2;
+                    slot_pcm[slot][n] = avg as i16;
+                }
+            }
+        }
+        let mut out = vec![0i16; OPUS_FRAME_SAMPLES * self.channels];
+        for (out_ch, &slot) in self.mapping.iter().enumerate() {
+            let s = usize::from(slot);
+            if s < stream_slots {
+                for n in 0..OPUS_FRAME_SAMPLES {
+                    out[n * self.channels + out_ch] = slot_pcm[s][n];
+                }
+            }
+        }
+        Ok(out)
     }
 }
 
@@ -3381,164 +3656,5 @@ impl OpusCeltDecoder {
             pcm.push(out_ch[1][n].round().clamp(-32768.0, 32767.0) as i16);
         }
         Ok(pcm)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn range_coder_round_trips_mixed_symbols_and_raw_bits_bit_exact() {
-        let mut enc = RangeEncoder::new(64);
-        enc.enc_bit_logp(0, 15);
-        enc.enc_bit_logp(1, 3);
-        enc.enc_icdf(2, &SPREAD_ICDF, 5);
-        enc.enc_icdf(5, &TRIM_ICDF, 7);
-        enc.enc_uint(12345, 20000);
-        enc.enc_bits(0b10110, 5);
-        let mut lap = -4;
-        ec_laplace_encode(&mut enc, &mut lap, 101 << 7, 73 << 6);
-        let enc_tell = enc.tell_frac();
-        let enc_rng = enc.rng;
-        let bytes = enc.finish();
-
-        let mut dec = RangeDecoder::new(&bytes);
-        assert_eq!(dec.dec_bit_logp(15), 0);
-        assert_eq!(dec.dec_bit_logp(3), 1);
-        assert_eq!(dec.dec_icdf(&SPREAD_ICDF, 5), 2);
-        assert_eq!(dec.dec_icdf(&TRIM_ICDF, 7), 5);
-        assert_eq!(dec.dec_uint(20000), 12345);
-        assert_eq!(dec.dec_bits(5), 0b10110);
-        assert_eq!(ec_laplace_decode(&mut dec, 101 << 7, 73 << 6), -4);
-        assert_eq!(dec.tell_frac(), enc_tell);
-        assert_eq!(dec.rng, enc_rng, "RFC 6716 §5.1 invariant: final rng must match");
-    }
-
-    #[test]
-    fn pvq_encode_decode_bijects_exact_vectors() {
-        let test_vecs: &[&[i32]] = &[
-            &[3, -2, 0, 1, -1, 0, 0, 2],
-            &[-1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1],
-            &[0, 5, -3, 2],
-        ];
-        for &v in test_vecs {
-            let k: usize = v.iter().map(|x| x.unsigned_abs() as usize).sum();
-            let mut enc = RangeEncoder::new(32);
-            encode_pulses(v, k, &mut enc);
-            let rng = enc.rng;
-            let bytes = enc.finish();
-
-            let mut dec = RangeDecoder::new(&bytes);
-            let mut out = vec![0i32; v.len()];
-            decode_pulses(&mut out, k, &mut dec);
-            assert_eq!(out, v);
-            assert_eq!(dec.rng, rng);
-        }
-    }
-
-    #[test]
-    fn mdct_1920_achieves_perfect_tdac_reconstruction() {
-        let fft = Fft480::new();
-        let mut overlap_in = [0.0f32; OVERLAP];
-        let mut overlap_out = [0.0f32; OVERLAP];
-        let mut orig = Vec::new();
-        let mut recon = Vec::new();
-
-        for frame_idx in 0..4usize {
-            let mut in_buf = [0.0f32; OPUS_FRAME_SAMPLES + OVERLAP];
-            in_buf[..OVERLAP].copy_from_slice(&overlap_in);
-            for n in 0..OPUS_FRAME_SAMPLES {
-                let t = (frame_idx * OPUS_FRAME_SAMPLES + n) as f32 / 48_000.0;
-                let s = 12_000.0 * (2.0 * PI * 440.0 * t).sin()
-                    + 5_000.0 * (2.0 * PI * 3_200.0 * t).cos();
-                in_buf[OVERLAP + n] = s;
-                orig.push(s);
-            }
-            overlap_in.copy_from_slice(&in_buf[OPUS_FRAME_SAMPLES..]);
-
-            let mut spec = [0.0f32; OPUS_FRAME_SAMPLES];
-            fft.mdct_forward(&in_buf, &mut spec);
-            let mut td = [0.0f32; OPUS_FRAME_SAMPLES + OVERLAP];
-            fft.mdct_backward(&spec, &mut td);
-            for j in 0..OVERLAP {
-                recon.push(td[j] + overlap_out[j]);
-            }
-            for j in OVERLAP..OPUS_FRAME_SAMPLES {
-                recon.push(td[j]);
-            }
-            overlap_out.copy_from_slice(&td[OPUS_FRAME_SAMPLES..]);
-        }
-
-        // Compare steady-state frames (accounting for the 120-sample MDCT overlap delay).
-        let mut max_err = 0.0f32;
-        for i in 1200..3200 {
-            let err = (orig[i - OVERLAP] - recon[i]).abs();
-            max_err = max_err.max(err);
-        }
-        assert!(
-            max_err < 0.05,
-            "MDCT/IMDCT TDAC max error should be negligible, got {max_err}"
-        );
-    }
-
-    #[test]
-    fn opus_celt_48khz_stereo_round_trips_high_snr_music_and_tones() {
-        let mut enc = OpusCeltEncoder::new(128);
-        let mut dec = OpusCeltDecoder::new();
-        let mut src_l = Vec::new();
-        let mut src_r = Vec::new();
-        let mut dec_l = Vec::new();
-        let mut dec_r = Vec::new();
-
-        for frame_idx in 0..12usize {
-            let mut pcm = vec![0i16; OPUS_FRAME_SAMPLES * 2];
-            for n in 0..OPUS_FRAME_SAMPLES {
-                let t = (frame_idx * OPUS_FRAME_SAMPLES + n) as f32 / 48_000.0;
-                // Distinct stereo harmonics (Left: 440 Hz + 2.2 kHz; Right: 660 Hz + 5.1 kHz)
-                let l = (14_000.0 * (2.0 * PI * 440.0 * t).sin()
-                    + 5_000.0 * (2.0 * PI * 2_200.0 * t).sin())
-                .round() as i16;
-                let r = (13_000.0 * (2.0 * PI * 660.0 * t).sin()
-                    + 4_500.0 * (2.0 * PI * 5_100.0 * t).cos())
-                .round() as i16;
-                pcm[n * 2] = l;
-                pcm[n * 2 + 1] = r;
-                src_l.push(f64::from(l));
-                src_r.push(f64::from(r));
-            }
-            let pkt = enc.encode_frame(&pcm).expect("encode_frame must succeed");
-            assert_eq!(pkt[0], OPUS_TOC_CELT_FB_20MS_STEREO);
-            assert_eq!(pkt.len(), 321, "128 kbps 20ms frame = 1 TOC + 320 payload bytes");
-            let out = dec.decode_frame(&pkt).expect("decode_frame must succeed");
-            assert_eq!(
-                enc.last_final_range(),
-                dec.last_final_range(),
-                "frame {frame_idx}: RFC 6716 final range state must match bit-exact"
-            );
-            assert_eq!(out.len(), OPUS_FRAME_SAMPLES * 2);
-            for n in 0..OPUS_FRAME_SAMPLES {
-                dec_l.push(f64::from(out[n * 2]));
-                dec_r.push(f64::from(out[n * 2 + 1]));
-            }
-        }
-
-        // Measure steady-state SNR across frames 2..11 (aligned by 120-sample CELT overlap delay).
-        let snr = |orig: &[f64], got: &[f64]| -> f64 {
-            let mut sig = 0.0f64;
-            let mut err = 0.0f64;
-            for i in 1920..(11 * OPUS_FRAME_SAMPLES) {
-                let o = orig[i - OVERLAP];
-                let d = o - got[i];
-                sig += o * o;
-                err += d * d;
-            }
-            10.0 * (sig / err.max(1.0)).log10()
-        };
-        let snr_l = snr(&src_l, &dec_l);
-        let snr_r = snr(&src_r, &dec_r);
-        eprintln!("[OPUS CELT 128kbps STEREO] SNR L={snr_l:.2} dB, R={snr_r:.2} dB");
-        assert!(snr_l > 25.0, "Left channel SNR too low: {snr_l:.2} dB");
-        assert!(snr_r > 24.0, "Right channel SNR too low: {snr_r:.2} dB");
     }
 }

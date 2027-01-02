@@ -32,7 +32,92 @@
 //!
 //! Pure policy and accounting: no rendering, no unsafe.
 
+use std::cell::Cell;
 use std::sync::{Mutex, OnceLock};
+use std::sync::atomic::{AtomicU64, AtomicU8, AtomicUsize, Ordering};
+
+static BUDGET_CONFIG_EPOCH: AtomicU64 = AtomicU64::new(0);
+static SHARED_RESOURCE_MODE: AtomicU8 = AtomicU8::new(0);
+/// Runtime-configured `compute.parallel_encodes` override (`0` = automatic
+/// mode-proportional concurrency; `> 0` = explicitly requested worker count).
+static SHARED_PARALLEL_ENCODES: AtomicUsize = AtomicUsize::new(0);
+/// Runtime-configured `compute.io_chunk_bytes` override (`0` = automatic
+/// mode-derived chunk size; `> 0` = explicitly requested chunk size in bytes).
+static SHARED_IO_CHUNK_BYTES: AtomicUsize = AtomicUsize::new(0);
+
+thread_local! {
+    /// Optional per-request `BudgetConfig` override scoped strictly to the
+    /// current thread. Never mutates process-wide shared state or affects
+    /// concurrent requests on other threads.
+    static LOCAL_BUDGET_CONFIG: Cell<Option<BudgetConfig>> = const { Cell::new(None) };
+}
+
+/// RAII guard that binds a per-request [`BudgetConfig`] override to the
+/// current thread and restores any previous thread-local override on drop.
+///
+/// Unlike [`apply_shared_config`], this leaves process-wide shared config,
+/// compute memory mode, policy epoch, and residency ledger policy untouched so
+/// overlapping requests on other threads stay completely isolated.
+pub struct LocalBudgetGuard {
+    previous: Option<BudgetConfig>,
+}
+
+impl Drop for LocalBudgetGuard {
+    fn drop(&mut self) {
+        LOCAL_BUDGET_CONFIG.with(|cell| cell.set(self.previous));
+    }
+}
+
+/// Bind `config` as the active budget configuration for the current thread
+/// until the returned [`LocalBudgetGuard`] is dropped.
+pub fn enter_local_config(config: BudgetConfig) -> LocalBudgetGuard {
+    let previous = LOCAL_BUDGET_CONFIG.with(|cell| cell.replace(Some(config)));
+    LocalBudgetGuard { previous }
+}
+
+/// Return any per-request budget configuration override active on the current
+/// thread.
+pub fn local_config() -> Option<BudgetConfig> {
+    LOCAL_BUDGET_CONFIG.with(|cell| cell.get())
+}
+
+/// Return the effective budget configuration for the current thread: any
+/// thread-local per-request override takes precedence over [`shared_config`].
+pub fn effective_config() -> BudgetConfig {
+    local_config().unwrap_or_else(shared_config)
+}
+
+fn encode_resource_mode(mode: ResourceMode) -> u8 {
+    match mode {
+        ResourceMode::Standard => 0,
+        ResourceMode::Performance => 1,
+        ResourceMode::Yolo => 2,
+    }
+}
+
+fn decode_resource_mode(raw: u8) -> ResourceMode {
+    match raw {
+        1 => ResourceMode::Performance,
+        2 => ResourceMode::Yolo,
+        _ => ResourceMode::Standard,
+    }
+}
+
+/// Active resource mode for the current thread: returns any thread-local
+/// per-request override first, otherwise reads the process-wide mode lock-free
+/// for hot compute dispatch paths such as the multicore CPU pool.
+pub fn shared_mode() -> ResourceMode {
+    if let Some(local) = local_config() {
+        return local.mode;
+    }
+    decode_resource_mode(SHARED_RESOURCE_MODE.load(Ordering::Acquire))
+}
+
+/// Changes whenever the active memory configuration is replaced. Long-lived
+/// caches must reacquire admission after observing a different epoch.
+pub fn budget_config_epoch() -> u64 {
+    BUDGET_CONFIG_EPOCH.load(Ordering::Acquire)
+}
 
 /// The ceiling value that means the program imposes no limit. It stands in
 /// for a budget that was never bounded: nothing was measured and nothing
@@ -247,13 +332,69 @@ impl MemoryCapacity {
     }
 }
 
-/// Measure system memory from the platform. Accelerator fields stay zero
-/// until the compute topology layer reports device memory; until then the
-/// system budget governs residency alone. A platform that cannot report
-/// yields an unmeasured capacity, and an automatic ceiling carries no
-/// invented limit.
-pub fn measure() -> MemoryCapacity {
+/// Measure host system RAM only (`/proc/meminfo` on Linux,
+/// `GlobalMemoryStatusEx` on Windows). Never touches GPU, NPU, CUDA, or
+/// DXCore drivers, so CPU-only and UI paint paths stay non-blocking and free
+/// of accelerator side effects.
+pub fn measure_system() -> MemoryCapacity {
     measure_platform()
+}
+
+/// Measure host system RAM and merge any already-cached accelerator snapshot
+/// without initiating a new hardware or driver probe. Intended for
+/// non-blocking GUI paint paths.
+pub fn measure_cached() -> MemoryCapacity {
+    let mut capacity = measure_platform();
+    if let Some(report) = disc_os_ffi::accel::cached_accelerators() {
+        measure_accelerators_from(&mut capacity, &report);
+    }
+    capacity
+}
+
+/// Measure system memory and accelerator memory from the platform. The
+/// accelerator figures are the device-local memory the operating system's
+/// accelerator report measures (fingerprint-cached and context-free). A
+/// platform that cannot report yields an unmeasured capacity, and an
+/// automatic ceiling carries no invented limit.
+pub fn measure() -> MemoryCapacity {
+    let mut capacity = measure_platform();
+    let report = disc_os_ffi::accel::accelerators();
+    measure_accelerators_from(&mut capacity, &report);
+    capacity
+}
+
+/// Fill the accelerator figures from an operating system accelerator report.
+/// Device-local memory of non-unified accelerators is summed into
+/// `accelerator_total`; measured free VRAM is summed into
+/// `accelerator_available` (never fabricated from total when unmeasured). A
+/// coherent (unified) device draws from system RAM, which is counted once, so
+/// its bytes are not added a second time; `capacity.unified` is true only
+/// when every reported accelerator is unified.
+pub fn measure_accelerators_from(
+    capacity: &mut MemoryCapacity,
+    report: &[disc_os_ffi::accel::Accelerator],
+) {
+    let mut total: u64 = 0;
+    let mut available: u64 = 0;
+    let mut coherent = !report.is_empty();
+    for accelerator in report {
+        coherent &= matches!(
+            accelerator.backing,
+            disc_os_ffi::accel::MemoryBacking::System
+        );
+        if matches!(
+            accelerator.backing,
+            disc_os_ffi::accel::MemoryBacking::Device
+        ) {
+            total = total.saturating_add(accelerator.device_bytes);
+            available = available.saturating_add(
+                accelerator.available_bytes.min(accelerator.device_bytes),
+            );
+        }
+    }
+    capacity.accelerator_total = total;
+    capacity.accelerator_available = available.min(total);
+    capacity.unified = coherent;
 }
 
 #[cfg(target_os = "linux")]
@@ -375,30 +516,19 @@ impl BudgetPolicy {
         self.ceiling.source()
     }
 
-    /// The resident system-memory ceiling for the active mode. In YOLO mode
-    /// all software memory ceilings are lifted (`UNBOUNDED_CEILING`). In
-    /// Standard and Performance modes, a configured ceiling is the budget,
-    /// exactly; an automatic ceiling keeps residency within half of the
-    /// measured usable capacity in Standard or raises it toward the measured
-    /// usable maximum in Performance while the reservation stays intact. A
-    /// host that cannot report its memory carries no ceiling rather than an
-    /// invented one.
+    /// User limits may tighten the measured allowance. A legacy uncapped
+    /// setting removes the user limit while retaining the active mode.
     pub fn system_ceiling(&self) -> u64 {
         if self.mode.is_yolo() {
             return UNBOUNDED_CEILING;
         }
-        match self.ceiling {
-            Ceiling::Bytes(bytes) => bytes,
-            Ceiling::Uncapped => UNBOUNDED_CEILING,
-            Ceiling::Auto => {
-                let total = self.capacity.system_total;
-                if total == 0 {
-                    UNBOUNDED_CEILING
-                } else {
-                    share(self.mode, self.reserve, total)
-                }
-            }
-        }
+        let total = self.capacity.system_total;
+        let allowance = if total == 0 {
+            UNBOUNDED_CEILING
+        } else {
+            share(self.mode, self.reserve, total)
+        };
+        self.ceiling.bytes().unwrap_or(UNBOUNDED_CEILING).min(allowance)
     }
 
     /// Whether the ceiling in force bounds the resident system memory at all.
@@ -425,16 +555,13 @@ impl BudgetPolicy {
         if self.mode.is_yolo() {
             return self.capacity;
         }
-        match self.ceiling {
-            Ceiling::Bytes(bytes) => MemoryCapacity::new(
-                bytes,
-                self.capacity.system_available,
-                self.capacity.accelerator_total,
-                self.capacity.accelerator_available,
-                self.capacity.unified,
-            ),
-            Ceiling::Auto | Ceiling::Uncapped => self.capacity,
+        let mut capacity = self.capacity;
+        if matches!(self.ceiling, Ceiling::Bytes(_))
+            || (self.capacity.system_total != 0 && self.ceiling == Ceiling::Uncapped)
+        {
+            capacity.system_total = self.system_ceiling();
         }
+        capacity
     }
 
     /// The resident accelerator-memory ceiling for the active mode. In YOLO
@@ -445,6 +572,24 @@ impl BudgetPolicy {
             return UNBOUNDED_CEILING;
         }
         share(self.mode, self.reserve, self.capacity.accelerator_total)
+    }
+
+    /// The mode-governed memory ceiling for a single device reporting
+    /// `device_bytes` of usable capacity:
+    /// - Standard: 50% (`device_bytes / 2`)
+    /// - Performance: `device_bytes.saturating_sub(self.reserve).max(device_bytes / 2)`
+    /// - YOLO: full measured `device_bytes`
+    pub fn device_ceiling(&self, device_bytes: u64) -> u64 {
+        if device_bytes == 0 {
+            return 0;
+        }
+        match self.mode {
+            ResourceMode::Standard => device_bytes / 2,
+            ResourceMode::Performance => device_bytes
+                .saturating_sub(self.reserve)
+                .max(device_bytes / 2),
+            ResourceMode::Yolo => device_bytes,
+        }
     }
 
     /// The ceiling covering both resources. In YOLO mode all software caps
@@ -464,13 +609,19 @@ impl BudgetPolicy {
     }
 
     /// Effective runtime worker, queue, replay-ring, and I/O limits derived
-    /// from this policy.
+    /// from this policy and any active runtime `compute.parallel_encodes`
+    /// override.
     pub fn runtime_limits(&self) -> RuntimeLimits {
         let cpu_cores = host_cpu_cores();
         let yolo = self.mode.is_yolo();
-        let parallel_encodes = match self.mode {
-            ResourceMode::Standard | ResourceMode::Performance => 2,
-            ResourceMode::Yolo => cpu_cores,
+        let parallel_encodes = match shared_parallel_encodes() {
+            Some(configured) => configured.max(1),
+            None => auto_parallel_encodes(self.mode, cpu_cores),
+        };
+        let io_chunk_bytes = if yolo {
+            delivery_chunk_bytes(self, shared_io_chunk_bytes().unwrap_or(1 << 20))
+        } else {
+            shared_io_chunk_bytes().unwrap_or_else(|| delivery_chunk_bytes(self, 1 << 20))
         };
         RuntimeLimits {
             mode: self.mode,
@@ -478,11 +629,70 @@ impl BudgetPolicy {
             parallel_encodes,
             queue_memory_capped: self.bounded(),
             replay_ring_bytes: capture_ring_budget(self, 256 << 20),
-            io_chunk_bytes: delivery_chunk_bytes(self, 1 << 20),
+            io_chunk_bytes,
             io_sync_each_chunk: !yolo,
             accelerators_uncapped: yolo,
             software_caps_lifted: yolo,
         }
+    }
+}
+
+/// Automatic worker count for `mode` on a host exposing `cpu_cores` usable
+/// cores when no explicit `compute.parallel_encodes` override is set:
+/// - `Standard`: proportional 50% of measured usable cores (minimum 2 when
+///   more than one core is available, 1 on a single-core host)
+/// - `Performance` / `Yolo`: all measured usable CPU cores
+pub fn auto_parallel_encodes(mode: ResourceMode, cpu_cores: usize) -> usize {
+    let cores = cpu_cores.max(1);
+    match mode {
+        ResourceMode::Standard => {
+            if cores <= 1 {
+                1
+            } else {
+                (cores / 2).max(2).min(cores)
+            }
+        }
+        ResourceMode::Performance | ResourceMode::Yolo => cores,
+    }
+}
+
+/// Active runtime `compute.parallel_encodes` override, or `None` when
+/// automatic mode-proportional scaling applies.
+pub fn shared_parallel_encodes() -> Option<usize> {
+    match SHARED_PARALLEL_ENCODES.load(Ordering::Acquire) {
+        0 => None,
+        n => Some(n),
+    }
+}
+
+/// Replace the active runtime `compute.parallel_encodes` override (`None` or
+/// `Some(0)` restores automatic mode-proportional scaling) and return the
+/// previous override.
+pub fn set_shared_parallel_encodes(count: Option<usize>) -> Option<usize> {
+    let raw = count.unwrap_or(0);
+    match SHARED_PARALLEL_ENCODES.swap(raw, Ordering::AcqRel) {
+        0 => None,
+        n => Some(n),
+    }
+}
+
+/// Active runtime `compute.io_chunk_bytes` override, or `None` when
+/// automatic mode-derived I/O chunk sizing applies.
+pub fn shared_io_chunk_bytes() -> Option<usize> {
+    match SHARED_IO_CHUNK_BYTES.load(Ordering::Acquire) {
+        0 => None,
+        n => Some(n),
+    }
+}
+
+/// Replace the active runtime `compute.io_chunk_bytes` override (`None` or
+/// `Some(0)` restores automatic mode-derived I/O chunk sizing) and return the
+/// previous override.
+pub fn set_shared_io_chunk_bytes(bytes: Option<usize>) -> Option<usize> {
+    let raw = bytes.unwrap_or(0);
+    match SHARED_IO_CHUNK_BYTES.swap(raw, Ordering::AcqRel) {
+        0 => None,
+        n => Some(n),
     }
 }
 
@@ -554,25 +764,87 @@ pub fn shared_config() -> BudgetConfig {
 /// configuration that was in force.
 pub fn set_shared_config(config: BudgetConfig) -> BudgetConfig {
     let mut cell = shared_config_cell().lock().unwrap_or_else(|e| e.into_inner());
-    std::mem::replace(&mut *cell, config)
+    let previous = std::mem::replace(&mut *cell, config);
+    SHARED_RESOURCE_MODE.store(encode_resource_mode(config.mode), Ordering::Release);
+    disc_os_ffi::compute::set_shared_memory_mode(match config.mode {
+        ResourceMode::Standard => disc_os_ffi::compute::ComputeMemoryMode::Standard,
+        ResourceMode::Performance => disc_os_ffi::compute::ComputeMemoryMode::Performance,
+        ResourceMode::Yolo => disc_os_ffi::compute::ComputeMemoryMode::Yolo,
+    });
+    if previous != config {
+        let epoch = BUDGET_CONFIG_EPOCH.fetch_add(1, Ordering::AcqRel) + 1;
+        drop(cell);
+        disc_os_ffi::compute::set_graph_policy_epoch(epoch);
+    }
+    previous
 }
 
-/// The policy for a run under the active shared configuration: the
-/// configured mode, ceiling and reservation over a fresh measurement of the
-/// host.
+/// The policy for a run under the active configuration (honoring any
+/// thread-local per-request override before falling back to the process-wide
+/// shared configuration): the configured mode, ceiling and reservation over a
+/// fresh measurement of the host (system + fingerprint-cached context-free
+/// accelerator capacity).
 pub fn shared_policy() -> BudgetPolicy {
-    shared_config().to_policy(measure())
+    ensure_graph_reservation();
+    effective_config().to_policy(measure())
+}
+
+fn graph_reservation(
+    id: &str,
+    total: u64,
+    local: u64,
+    host: u64,
+) -> Result<Box<dyn Send + Sync>, String> {
+    let policy = effective_config().to_policy(measure_cached());
+    let (host, local) = if total == 0 {
+        (
+            host.checked_add(local)
+                .ok_or("shared memory accounting overflow")?,
+            None,
+        )
+    } else {
+        (host, Some((id, local, total)))
+    };
+    reserve_dispatch(&policy, host, local).map(|lease| Box::new(lease) as Box<dyn Send + Sync>)
+}
+
+fn ensure_graph_reservation() {
+    static REGISTERED: OnceLock<()> = OnceLock::new();
+    REGISTERED.get_or_init(|| {
+        let _ = disc_os_ffi::compute::register_graph_reservation(graph_reservation);
+        disc_os_ffi::compute::set_graph_policy_epoch(budget_config_epoch());
+    });
+}
+
+/// The policy for CPU-only / system-memory-only workflows under the active
+/// configuration (honoring any thread-local per-request override before
+/// falling back to the process-wide shared configuration). Reads only host
+/// system RAM without touching any GPU/NPU/CUDA/DXCore driver.
+pub fn shared_system_policy() -> BudgetPolicy {
+    ensure_graph_reservation();
+    effective_config().to_policy(measure_system())
 }
 
 /// The policy for a run under the shared configuration: the configured
 /// ceiling and reservation over a fresh measurement of the host, under the
 /// named resource mode.
 pub fn policy_for(mode: ResourceMode) -> BudgetPolicy {
+    ensure_graph_reservation();
     let shared = shared_config();
     let mut config = BudgetConfig::new(mode);
     config.ceiling = shared.ceiling;
     config.reserve = shared.reserve;
     config.to_policy(measure())
+}
+
+/// System-memory-only policy under the named resource mode (never probes
+/// accelerators).
+pub fn system_policy_for(mode: ResourceMode) -> BudgetPolicy {
+    let shared = shared_config();
+    let mut config = BudgetConfig::new(mode);
+    config.ceiling = shared.ceiling;
+    config.reserve = shared.reserve;
+    config.to_policy(measure_system())
 }
 
 /// The byte budget for a rolling capture ring under `policy`, using
@@ -588,10 +860,10 @@ pub fn capture_ring_budget(policy: &BudgetPolicy, default_budget: u64) -> u64 {
     }
     let default_budget = default_budget.max(1);
     match policy.ceiling {
-        Ceiling::Bytes(bytes) => bytes.max(1),
+        Ceiling::Bytes(_) => policy.system_ceiling().max(1),
         Ceiling::Uncapped => match policy.mode {
-            ResourceMode::Standard => default_budget,
-            ResourceMode::Performance => default_budget.saturating_mul(2),
+            ResourceMode::Standard => default_budget.min(policy.system_ceiling()),
+            ResourceMode::Performance => default_budget.saturating_mul(2).min(policy.system_ceiling()),
             ResourceMode::Yolo => UNBOUNDED_CEILING,
         },
         Ceiling::Auto => {
@@ -629,43 +901,188 @@ pub fn delivery_chunk_bytes(policy: &BudgetPolicy, default_chunk: usize) -> usiz
 /// program currently has resident, so the telemetry reports the process
 /// rather than a single run.
 pub fn shared_ledger() -> &'static Mutex<ResidencyLedger> {
-    static LEDGER: OnceLock<Mutex<ResidencyLedger>> = OnceLock::new();
-    LEDGER.get_or_init(|| {
+    shared_ledger_cell().get_or_init(|| {
         Mutex::new(ResidencyLedger::new(
-            shared_config().to_policy(measure()),
+            shared_config().to_policy(measure_cached()),
         ))
     })
 }
 
+fn shared_ledger_cell() -> &'static OnceLock<Mutex<ResidencyLedger>> {
+    static LEDGER: OnceLock<Mutex<ResidencyLedger>> = OnceLock::new();
+    &LEDGER
+}
+
+/// Process-wide test synchronization lock for tests across modules and
+/// targets that mutate the shared R16 budget configuration or assert on exact
+/// shared residency-ledger totals and entries under default parallel execution.
+///
+/// Lock hierarchy: tests that also mutate environment variables via
+/// `overrides::test_env_lock()` must acquire `test_env_lock()` BEFORE calling
+/// `shared_budget_test_lock()` or [`SharedBudgetTestGuard::lock`].
+#[doc(hidden)]
+pub fn shared_budget_test_lock() -> std::sync::MutexGuard<'static, ()> {
+    static TEST_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+    TEST_LOCK
+        .get_or_init(|| Mutex::new(()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+}
+
+/// RAII test guard that serializes access to the process-wide R16 memory
+/// budget via [`shared_budget_test_lock`], snapshots the active shared
+/// configuration and `parallel_encodes` override after acquiring the lock, and
+/// restores both on drop while still holding the lock.
+#[doc(hidden)]
+pub struct SharedBudgetTestGuard {
+    previous_config: BudgetConfig,
+    previous_parallel_encodes: Option<usize>,
+    _lock: std::sync::MutexGuard<'static, ()>,
+}
+
+impl SharedBudgetTestGuard {
+    pub fn lock() -> Self {
+        let lock = shared_budget_test_lock();
+        Self {
+            previous_config: shared_config(),
+            previous_parallel_encodes: shared_parallel_encodes(),
+            _lock: lock,
+        }
+    }
+}
+
+impl Drop for SharedBudgetTestGuard {
+    fn drop(&mut self) {
+        set_shared_parallel_encodes(self.previous_parallel_encodes);
+        let _ = apply_shared_config(self.previous_config);
+    }
+}
+
 fn merged_host_capacity(current: MemoryCapacity, fresh: MemoryCapacity) -> MemoryCapacity {
-    MemoryCapacity {
-        system_total: fresh.system_total,
-        system_available: fresh.system_available,
+    if fresh.accelerator_total > 0 {
+        MemoryCapacity {
+            system_total: fresh.system_total,
+            system_available: fresh.system_available,
+            accelerator_total: fresh.accelerator_total,
+            accelerator_available: if fresh.accelerator_available > 0 {
+                fresh.accelerator_available
+            } else {
+                current.accelerator_available.min(fresh.accelerator_total)
+            },
+            unified: fresh.unified,
+        }
+    } else if fresh.unified {
+        // Pure coherent/UMA host: keep `unified = true` so physical memory is
+        // counted once against the system ceiling while preserving any live OS
+        // video-memory budget/headroom registered via DXGI QueryVideoMemoryInfo.
+        MemoryCapacity {
+            system_total: fresh.system_total,
+            system_available: fresh.system_available,
+            accelerator_total: current.accelerator_total,
+            accelerator_available: current.accelerator_available,
+            unified: true,
+        }
+    } else {
+        // `fresh` reported neither discrete VRAM nor full-host unification
+        // (for example, a heterogeneous SoC with an NPU whose backing DXCore
+        // reports as Unknown): preserve any live adapter capacity registered
+        // via DXGI QueryVideoMemoryInfo instead of zeroing the ceiling.
+        MemoryCapacity {
+            system_total: fresh.system_total,
+            system_available: fresh.system_available,
+            accelerator_total: current.accelerator_total,
+            accelerator_available: current.accelerator_available,
+            unified: current.unified,
+        }
+    }
+}
+
+fn merged_cached_host_capacity(
+    current: MemoryCapacity,
+    fresh_system: MemoryCapacity,
+    cached_accelerators: Option<&[disc_os_ffi::accel::Accelerator]>,
+) -> MemoryCapacity {
+    let mut capacity = MemoryCapacity {
+        system_total: fresh_system.system_total,
+        system_available: fresh_system.system_available,
         accelerator_total: current.accelerator_total,
         accelerator_available: current.accelerator_available,
         unified: current.unified,
+    };
+    if let Some(report) = cached_accelerators {
+        measure_accelerators_from(&mut capacity, report);
     }
+    capacity
 }
 
 /// Apply a configuration to the running program's budget: the mode, the
 /// ceiling and the reservation go into force over a fresh measurement of
 /// host memory, and the new ceilings are enforced once.
 pub fn apply_shared_config(config: BudgetConfig) -> ModeReport {
+    ensure_graph_reservation();
     set_shared_config(config);
-    let fresh = measure();
+    let fresh = measure_cached();
     let mut ledger = shared_ledger().lock().unwrap_or_else(|e| e.into_inner());
     let capacity = merged_host_capacity(ledger.capacity(), fresh);
     let policy = config.to_policy(capacity);
     ledger.apply(policy)
 }
 
+/// Non-blocking telemetry for GUI paint paths. Refreshes host system RAM and
+/// merges any already-cached accelerator snapshot without initiating a
+/// synchronous GPU/NPU/DXCore/CUDA hardware probe.
+pub fn cached_shared_status() -> BudgetStatus {
+    let fresh_system = measure_system();
+    let cached_accels = disc_os_ffi::accel::cached_accelerators();
+    let mut ledger = shared_ledger().lock().unwrap_or_else(|e| e.into_inner());
+    let merged = merged_cached_host_capacity(
+        ledger.capacity(),
+        fresh_system,
+        cached_accels.as_deref(),
+    );
+    ledger.refresh_host_capacity(merged);
+    ledger.status()
+}
+
+/// Return the last published residency snapshot without initializing the
+/// ledger or measuring hardware. A cold UI read can display an unavailable
+/// state until a production operation publishes one.
+pub fn published_shared_status() -> Option<BudgetStatus> {
+    // The shared ledger is intentionally not initialized on this path.
+    shared_ledger_cell()
+        .get()
+        .map(|ledger| ledger.lock().unwrap_or_else(|e| e.into_inner()).status())
+}
+
 /// The telemetry for the running program's budget, re-measuring host memory
-/// on every call so reported totals and availability stay current.
+/// on every call so reported totals and availability stay current. When a
+/// thread-local per-request override is active, evaluates status against that
+/// local policy without mutating the shared ledger's policy.
 pub fn shared_status() -> BudgetStatus {
     let fresh = measure();
     let mut ledger = shared_ledger().lock().unwrap_or_else(|e| e.into_inner());
     ledger.refresh_host_capacity(fresh);
-    ledger.status()
+    if let Some(local) = local_config() {
+        let local_policy = local.to_policy(ledger.capacity());
+        ledger.status_for(&local_policy)
+    } else {
+        ledger.status()
+    }
+}
+
+fn effective_ledger_policy(ledger: &ResidencyLedger) -> BudgetPolicy {
+    match local_config() {
+        Some(local) => {
+            let mut cap = ledger.capacity();
+            let fresh = measure_system();
+            if fresh.system_total > 0 {
+                cap.system_total = fresh.system_total;
+                cap.system_available = fresh.system_available;
+            }
+            local.to_policy(cap)
+        }
+        None => *ledger.policy(),
+    }
 }
 
 /// Change the reservation the running program keeps and report what the new
@@ -675,7 +1092,7 @@ pub fn set_shared_reserve(reserve: u64) -> ModeReport {
     let mut config = shared_config();
     config.reserve = Some(reserve);
     set_shared_config(config);
-    let fresh = measure();
+    let fresh = measure_cached();
     let mut ledger = shared_ledger().lock().unwrap_or_else(|e| e.into_inner());
     ledger.refresh_host_capacity(fresh);
     ledger.set_reserve(reserve)
@@ -689,7 +1106,7 @@ pub fn set_shared_ceiling(ceiling: Ceiling) -> ModeReport {
     let mut config = shared_config();
     config.ceiling = ceiling;
     set_shared_config(config);
-    let fresh = measure();
+    let fresh = measure_cached();
     let mut ledger = shared_ledger().lock().unwrap_or_else(|e| e.into_inner());
     ledger.refresh_host_capacity(fresh);
     ledger.set_ceiling(ceiling)
@@ -701,6 +1118,442 @@ pub fn set_shared_ceiling(ceiling: Ceiling) -> ModeReport {
 pub fn touch_shared(name: &str) -> bool {
     let mut ledger = shared_ledger().lock().unwrap_or_else(|e| e.into_inner());
     ledger.touch(name)
+}
+
+/// Register measured accelerator memory capacity and whether accelerator
+/// memory shares one coherent/unified physical pool with system RAM.
+///
+/// Unified/coherent memory is counted once against the shared pool ceiling
+/// rather than independently as CPU and GPU memory (R16 / R20).
+pub fn register_shared_accelerator_capacity(
+    accelerator_total: u64,
+    accelerator_available: u64,
+    unified: bool,
+) {
+    let fresh = measure();
+    let mut ledger = shared_ledger().lock().unwrap_or_else(|e| e.into_inner());
+    let mut capacity = merged_host_capacity(ledger.capacity(), fresh);
+    capacity.accelerator_total = accelerator_total;
+    capacity.accelerator_available = accelerator_available;
+    capacity.unified = unified;
+    let mut policy = *ledger.policy();
+    policy.capacity = capacity;
+    ledger.policy = policy;
+}
+
+/// Register measured accelerator memory capacity together with the live
+/// OS-reported total process accelerator residency (e.g. DXGI
+/// `QueryVideoMemoryInfo::CurrentUsage`) so untracked GPU allocations held by
+/// this process count toward the R16 Standard 50% ceiling without
+/// double-counting modules already tracked in the ledger.
+pub fn register_shared_accelerator_usage(
+    accelerator_total: u64,
+    accelerator_available: u64,
+    process_usage_bytes: u64,
+    unified: bool,
+) {
+    let fresh = measure();
+    let mut ledger = shared_ledger().lock().unwrap_or_else(|e| e.into_inner());
+    let mut capacity = merged_host_capacity(ledger.capacity(), fresh);
+    capacity.accelerator_total = accelerator_total;
+    capacity.accelerator_available = accelerator_available;
+    capacity.unified = unified;
+    let mut policy = *ledger.policy();
+    policy.capacity = capacity;
+    ledger.policy = policy;
+    ledger.set_observed_accelerator_usage(process_usage_bytes);
+}
+
+/// RAII system-memory reservation pinned in the shared R16 residency ledger
+/// and released automatically when the owning allocation drops.
+///
+/// In YOLO mode (either global `ResourceMode::Yolo` or per-operation `yolo`),
+/// software budget caps are lifted so no ledger ceiling is imposed.
+#[derive(Debug, Default)]
+pub struct BudgetLease {
+    name: String,
+    bytes: u64,
+}
+
+impl BudgetLease {
+    /// An empty reservation holding zero bytes.
+    pub fn empty() -> Self {
+        Self {
+            name: String::new(),
+            bytes: 0,
+        }
+    }
+
+    /// Reserve `bytes` of resident system memory under `scope` unless
+    /// `bytes == 0` or YOLO mode is active.
+    pub fn reserve(scope: &str, bytes: u64, yolo: bool) -> Result<Self, String> {
+        let mut lease = Self::empty();
+        lease.resize(scope, bytes, yolo)?;
+        Ok(lease)
+    }
+
+    /// Bytes currently held in the shared ledger by this reservation.
+    pub fn reserved_bytes(&self) -> u64 {
+        self.bytes
+    }
+
+    /// Update this reservation to match an allocation's actual live byte
+    /// capacity.
+    ///
+    /// Passing `0` or running in YOLO mode releases any active reservation.
+    /// If an increase exceeds the active budget, the prior reservation stays
+    /// intact and a truthful error is returned.
+    pub fn resize(&mut self, scope: &str, bytes: u64, yolo: bool) -> Result<(), String> {
+        if bytes == 0 || yolo || effective_config().mode.is_yolo() {
+            self.release();
+            return Ok(());
+        }
+        if !self.name.is_empty() && self.bytes == bytes {
+            return Ok(());
+        }
+        let name = if self.name.is_empty() {
+            static LEASE_SEQ: AtomicU64 = AtomicU64::new(1);
+            let id = LEASE_SEQ.fetch_add(1, Ordering::Relaxed);
+            format!("{scope}:{id}")
+        } else {
+            self.name.clone()
+        };
+        let fresh = measure_system();
+        let mut ledger = shared_ledger().lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(local) = local_config() {
+            let mut cap = ledger.capacity();
+            if fresh.system_total > 0 {
+                cap.system_total = fresh.system_total;
+                cap.system_available = fresh.system_available;
+            }
+            let local_policy = local.to_policy(cap);
+            if local_policy.mode.is_yolo() {
+                drop(ledger);
+                self.release();
+                return Ok(());
+            }
+            ledger
+                .load_under_policy(&local_policy, &name, bytes, 0)
+                .map_err(|failure| {
+                    format!(
+                        "{scope} needs {} bytes of resident memory and the active memory budget allows {}",
+                        failure.system_bytes, failure.ceiling
+                    )
+                })?;
+            ledger.pin(&name);
+            self.name = name;
+            self.bytes = bytes;
+            return Ok(());
+        }
+        if ledger.policy().mode.is_yolo() {
+            drop(ledger);
+            self.release();
+            return Ok(());
+        }
+        ledger.refresh_host_capacity(fresh);
+        ledger.load(&name, bytes, 0).map_err(|failure| {
+            format!(
+                "{scope} needs {} bytes of resident memory and the active memory budget allows {}",
+                failure.system_bytes, failure.ceiling
+            )
+        })?;
+        ledger.pin(&name);
+        self.name = name;
+        self.bytes = bytes;
+        Ok(())
+    }
+
+    /// Release this reservation from the shared ledger immediately.
+    pub fn release(&mut self) {
+        if !self.name.is_empty() {
+            let name = std::mem::take(&mut self.name);
+            let _ = unload_shared(&name);
+        }
+        self.bytes = 0;
+    }
+}
+
+impl Drop for BudgetLease {
+    fn drop(&mut self) {
+        self.release();
+    }
+}
+
+/// A heap vector paired with an R16 [`BudgetLease`] tracking its actual live
+/// capacity (`vec.capacity() * size_of::<T>()`).
+///
+/// `vec` is declared before `lease` so the heap allocation is always freed
+/// before its ledger reservation is released. In YOLO mode software budget
+/// caps remain uncapped while fallible reservation still guards against OOM.
+#[derive(Debug)]
+pub struct AccountedVec<T> {
+    vec: Vec<T>,
+    lease: BudgetLease,
+    scope: &'static str,
+    yolo: bool,
+}
+
+impl<T> AccountedVec<T> {
+    /// Creates an empty vector with zero reserved bytes.
+    pub fn new(scope: &'static str, yolo: bool) -> Self {
+        Self {
+            vec: Vec::new(),
+            lease: BudgetLease::empty(),
+            scope,
+            yolo,
+        }
+    }
+
+    /// Allocates an empty vector with exact initial capacity `cap`, reserving
+    /// estimated bytes up front and syncing the lease to the allocator's
+    /// actual live capacity immediately afterward.
+    pub fn try_with_exact_capacity(
+        cap: usize,
+        scope: &'static str,
+        what: &str,
+        yolo: bool,
+    ) -> Result<Self, String> {
+        let elem_bytes = std::mem::size_of::<T>() as u64;
+        let requested_bytes = (cap as u64)
+            .checked_mul(elem_bytes)
+            .ok_or_else(|| format!("Byte count for {what} overflows memory accounting"))?;
+        let mut lease = BudgetLease::reserve(scope, requested_bytes, yolo)?;
+        let mut vec = Vec::new();
+        vec.try_reserve_exact(cap)
+            .map_err(|error| format!("Could not allocate {what}: {error}"))?;
+        let live_bytes = (vec.capacity() as u64)
+            .checked_mul(elem_bytes)
+            .ok_or_else(|| format!("Live capacity for {what} overflows memory accounting"))?;
+        lease.resize(scope, live_bytes, yolo)?;
+        Ok(Self {
+            vec,
+            lease,
+            scope,
+            yolo,
+        })
+    }
+
+    /// Wraps an already-allocated vector and reservation, syncing the lease to
+    /// the vector's exact live capacity.
+    pub fn from_parts(
+        vec: Vec<T>,
+        mut lease: BudgetLease,
+        scope: &'static str,
+        yolo: bool,
+    ) -> Result<Self, String> {
+        let elem_bytes = std::mem::size_of::<T>() as u64;
+        let live_bytes = (vec.capacity() as u64)
+            .checked_mul(elem_bytes)
+            .ok_or("Vector live capacity overflows memory accounting")?;
+        lease.resize(scope, live_bytes, yolo)?;
+        Ok(Self {
+            vec,
+            lease,
+            scope,
+            yolo,
+        })
+    }
+
+    /// Updates the YOLO policy for this vector, immediately releasing or
+    /// syncing its reservation to match current live capacity.
+    pub fn set_yolo(&mut self, yolo: bool) -> Result<(), String> {
+        self.yolo = yolo;
+        let elem_bytes = std::mem::size_of::<T>() as u64;
+        let live_bytes = (self.vec.capacity() as u64)
+            .checked_mul(elem_bytes)
+            .ok_or("Vector live capacity overflows memory accounting")?;
+        self.lease.resize(self.scope, live_bytes, self.yolo)
+    }
+
+    /// Ensures capacity for at least `additional` more elements, accounting
+    /// for the resulting live allocation before committing it.
+    pub fn try_reserve_exact(&mut self, additional: usize, what: &str) -> Result<(), String> {
+        let needed = self
+            .vec
+            .len()
+            .checked_add(additional)
+            .ok_or_else(|| format!("Capacity for {what} overflows address space"))?;
+        if needed <= self.vec.capacity() {
+            return Ok(());
+        }
+        let elem_bytes = std::mem::size_of::<T>() as u64;
+        let prev_live_bytes = (self.vec.capacity() as u64)
+            .checked_mul(elem_bytes)
+            .ok_or_else(|| format!("Capacity for {what} overflows memory accounting"))?;
+        let est_bytes = (needed as u64)
+            .checked_mul(elem_bytes)
+            .ok_or_else(|| format!("Byte count for {what} overflows memory accounting"))?;
+        self.lease.resize(self.scope, est_bytes, self.yolo)?;
+        if let Err(error) = self.vec.try_reserve_exact(additional) {
+            let _ = self.lease.resize(self.scope, prev_live_bytes, self.yolo);
+            return Err(format!("Could not allocate {what}: {error}"));
+        }
+        let live_bytes = (self.vec.capacity() as u64)
+            .checked_mul(elem_bytes)
+            .ok_or_else(|| format!("Live capacity for {what} overflows memory accounting"))?;
+        self.lease.resize(self.scope, live_bytes, self.yolo)
+    }
+
+    /// Pushes one element, reserving and syncing live capacity whenever the
+    /// underlying buffer has to grow.
+    pub fn push(&mut self, value: T) -> Result<(), String> {
+        if self.vec.len() == self.vec.capacity() {
+            let elem_bytes = std::mem::size_of::<T>() as u64;
+            let next_cap = self
+                .vec
+                .capacity()
+                .checked_mul(2)
+                .unwrap_or_else(|| self.vec.len().saturating_add(1))
+                .max(self.vec.len().saturating_add(1));
+            let est_bytes = (next_cap as u64)
+                .checked_mul(elem_bytes)
+                .ok_or("Vector growth overflows memory accounting")?;
+            let prev_live_bytes = (self.vec.capacity() as u64)
+                .checked_mul(elem_bytes)
+                .ok_or("Vector capacity overflows memory accounting")?;
+            self.lease.resize(self.scope, est_bytes, self.yolo)?;
+            if let Err(error) = self.vec.try_reserve(1) {
+                let _ = self.lease.resize(self.scope, prev_live_bytes, self.yolo);
+                return Err(format!("Could not grow accounted buffer: {error}"));
+            }
+            self.vec.push(value);
+            let live_bytes = (self.vec.capacity() as u64)
+                .checked_mul(elem_bytes)
+                .ok_or("Vector live capacity overflows memory accounting")?;
+            self.lease.resize(self.scope, live_bytes, self.yolo)?;
+        } else {
+            self.vec.push(value);
+        }
+        Ok(())
+    }
+
+    /// Pops the last element without shrinking capacity.
+    pub fn pop(&mut self) -> Option<T> {
+        self.vec.pop()
+    }
+
+    /// Frees the backing buffer and releases its memory-budget reservation.
+    pub fn clear_and_release(&mut self) {
+        self.vec = Vec::new();
+        self.lease.release();
+    }
+
+    /// Number of initialized elements.
+    pub fn len(&self) -> usize {
+        self.vec.len()
+    }
+
+    /// True when the vector has no elements.
+    pub fn is_empty(&self) -> bool {
+        self.vec.is_empty()
+    }
+
+    /// Live allocated element capacity.
+    pub fn capacity(&self) -> usize {
+        self.vec.capacity()
+    }
+
+    /// Bytes currently reserved in the shared ledger for this vector.
+    pub fn reserved_bytes(&self) -> u64 {
+        self.lease.reserved_bytes()
+    }
+
+    /// Shared slice view of the elements.
+    pub fn as_slice(&self) -> &[T] {
+        &self.vec
+    }
+
+    /// Mutable slice view of the elements.
+    pub fn as_mut_slice(&mut self) -> &mut [T] {
+        &mut self.vec
+    }
+
+    /// Transfers ownership of the backing `Vec` and its active `BudgetLease`.
+    pub fn into_parts(self) -> (Vec<T>, BudgetLease) {
+        (self.vec, self.lease)
+    }
+}
+
+impl<T: Copy> AccountedVec<T> {
+    /// Appends every element of `slice`, reserving growth capacity up front.
+    pub fn extend_from_slice(&mut self, slice: &[T]) -> Result<(), String> {
+        if slice.is_empty() {
+            return Ok(());
+        }
+        let needed = self
+            .vec
+            .len()
+            .checked_add(slice.len())
+            .ok_or("Accounted buffer append overflows address space")?;
+        if needed > self.vec.capacity() {
+            let elem_bytes = std::mem::size_of::<T>() as u64;
+            let next_cap = self
+                .vec
+                .capacity()
+                .checked_mul(2)
+                .unwrap_or(needed)
+                .max(needed);
+            let prev_live_bytes = (self.vec.capacity() as u64)
+                .checked_mul(elem_bytes)
+                .ok_or("Vector capacity overflows memory accounting")?;
+            let est_bytes = (next_cap as u64)
+                .checked_mul(elem_bytes)
+                .ok_or("Vector growth overflows memory accounting")?;
+            self.lease.resize(self.scope, est_bytes, self.yolo)?;
+            if let Err(error) = self.vec.try_reserve(slice.len()) {
+                let _ = self.lease.resize(self.scope, prev_live_bytes, self.yolo);
+                return Err(format!("Could not grow accounted buffer: {error}"));
+            }
+            self.vec.extend_from_slice(slice);
+            let live_bytes = (self.vec.capacity() as u64)
+                .checked_mul(elem_bytes)
+                .ok_or("Vector live capacity overflows memory accounting")?;
+            self.lease.resize(self.scope, live_bytes, self.yolo)?;
+        } else {
+            self.vec.extend_from_slice(slice);
+        }
+        Ok(())
+    }
+
+    /// Appends `count` copies of `value` with upfront capacity reservation.
+    pub fn extend_repeat_n(&mut self, value: T, count: usize, what: &str) -> Result<(), String> {
+        if count == 0 {
+            return Ok(());
+        }
+        self.try_reserve_exact(count, what)?;
+        self.vec.extend(std::iter::repeat_n(value, count));
+        Ok(())
+    }
+
+    /// Resizes the vector to `len` elements filled with `value`.
+    pub fn resize_filled(&mut self, len: usize, value: T, what: &str) -> Result<(), String> {
+        if len > self.vec.len() {
+            self.try_reserve_exact(len - self.vec.len(), what)?;
+        }
+        self.vec.resize(len, value);
+        Ok(())
+    }
+}
+
+impl<T: Ord> AccountedVec<T> {
+    /// Sorts elements in place without extra heap allocation.
+    pub fn sort_unstable(&mut self) {
+        self.vec.sort_unstable();
+    }
+}
+
+impl<T> std::ops::Deref for AccountedVec<T> {
+    type Target = [T];
+
+    fn deref(&self) -> &[T] {
+        &self.vec
+    }
+}
+
+impl<T> std::ops::DerefMut for AccountedVec<T> {
+    fn deref_mut(&mut self) -> &mut [T] {
+        &mut self.vec
+    }
 }
 
 /// Load a module on demand against the running program's budget.
@@ -715,11 +1568,62 @@ pub fn load_shared(
     ledger.load(name, system_bytes, accelerator_bytes)
 }
 
+/// Resize an already-loaded module's tracked reservation against the running
+/// program's budget (or load it if absent), enforcing active ceilings on any
+/// growth.
+pub fn resize_shared(
+    name: &str,
+    system_bytes: u64,
+    accelerator_bytes: u64,
+) -> Result<LoadReport, LoadFailure> {
+    let fresh = measure();
+    let mut ledger = shared_ledger().lock().unwrap_or_else(|e| e.into_inner());
+    ledger.refresh_host_capacity(fresh);
+    ledger.resize(name, system_bytes, accelerator_bytes)
+}
+
 /// Release a module from the running program's budget. The answer says
 /// whether the module was resident.
 pub fn unload_shared(name: &str) -> bool {
     let mut ledger = shared_ledger().lock().unwrap_or_else(|e| e.into_inner());
     ledger.unload(name)
+}
+
+/// Working buffers are pinned while their owner is using them. Treating
+/// them as LRU modules would let a concurrent load evict a live allocation.
+#[derive(Debug)]
+pub struct WorkingSet(u64);
+
+impl WorkingSet {
+    pub fn reserve(bytes: usize) -> Result<Self, String> {
+        let bytes = u64::try_from(bytes).map_err(|_| "Working set size overflow")?;
+        let fresh = measure();
+        let mut ledger = shared_ledger().lock().unwrap_or_else(|e| e.into_inner());
+        ledger.refresh_host_capacity(fresh);
+        if bytes > ledger.headroom_system() {
+            return Err(format!(
+                "Memory budget has {} bytes available, requested {bytes}",
+                ledger.headroom_system()
+            ));
+        }
+        // A physical allocation cannot be backed even in uncapped mode
+        // when it exceeds all remaining usable memory.
+        if fresh.system_available != 0 && bytes > fresh.system_available {
+            return Err(format!("Insufficient available memory for {bytes} bytes"));
+        }
+        ledger.working_bytes = ledger
+            .working_bytes
+            .checked_add(bytes)
+            .ok_or("Working set size overflow")?;
+        Ok(Self(bytes))
+    }
+}
+
+impl Drop for WorkingSet {
+    fn drop(&mut self) {
+        let mut ledger = shared_ledger().lock().unwrap_or_else(|e| e.into_inner());
+        ledger.working_bytes = ledger.working_bytes.saturating_sub(self.0);
+    }
 }
 
 /// Which budget bound a load that did not fit.
@@ -855,21 +1759,527 @@ pub struct BudgetStatus {
     pub last_mode: Option<ModeReport>,
 }
 
+impl BudgetStatus {
+    /// An unmeasured cold UI state, without initializing the ledger or
+    /// discovering any device. No measured capacity is invented.
+    pub fn pending() -> Self {
+        ResidencyLedger::new(BudgetPolicy::new(
+            ResourceMode::Standard,
+            MemoryCapacity::unmeasured(),
+        ))
+        .status()
+    }
+}
+
 /// The on-demand residency ledger: which modules are loaded, how much each
 /// holds, and the enforcement that keeps the total under the policy's
 /// ceilings in either mode.
 #[derive(Clone, Debug)]
 pub struct ResidencyLedger {
+    working_bytes: u64,
     policy: BudgetPolicy,
     entries: Vec<Entry>,
+    /// Live OS-reported process accelerator residency outside ledger-tracked
+    /// modules (e.g. swapchains, runtime heaps, or driver allocations reported
+    /// by DXGI `QueryVideoMemoryInfo::CurrentUsage`), so total resident
+    /// accelerator memory never silently crosses the R16 Standard 50% ceiling.
+    external_accelerator_bytes: u64,
     tick: u64,
     order: u64,
     last_load: Option<LoadReport>,
     last_mode: Option<ModeReport>,
+    dispatches: Vec<DispatchReservation>,
+    next_dispatch: u64,
+}
+
+#[derive(Clone, Debug)]
+struct DispatchReservation {
+    id: u64,
+    host: u64,
+    local: Option<(String, u64, u64)>,
+}
+
+/// A reservation for buffers held by a running operation. Dropping it releases
+/// the accounting after the caller has released its buffers.
+pub struct DispatchLease {
+    id: u64,
+    host_bytes: u64,
+}
+
+impl DispatchLease {
+    /// Bytes currently accounted for in this reservation.
+    pub fn host_bytes(&self) -> u64 {
+        self.host_bytes
+    }
+
+    /// Atomically adjust this live reservation's host memory bytes against
+    /// `policy` and the current process configuration without releasing and
+    /// re-acquiring the slot.
+    pub fn resize(&mut self, policy: &BudgetPolicy, host_bytes: u64) -> Result<(), String> {
+        if host_bytes > self.host_bytes {
+            self.reserve_more_host(policy, host_bytes - self.host_bytes)?;
+        } else {
+            self.release_host(self.host_bytes - host_bytes);
+        }
+        Ok(())
+    }
+
+    /// Atomically increase this lease's host-memory reservation against the
+    /// shared ledger using the same ceiling and availability checks as
+    /// [`reserve_dispatch`].
+    pub fn reserve_more_host(
+        &mut self,
+        policy: &BudgetPolicy,
+        added_bytes: u64,
+    ) -> Result<(), String> {
+        if added_bytes == 0 {
+            return Ok(());
+        }
+        let mut ledger = shared_ledger().lock().unwrap_or_else(|e| e.into_inner());
+        let live = effective_config().to_policy(policy.capacity);
+        ledger.reserve_host_delta(self.id, policy, &live, added_bytes)?;
+        self.host_bytes += added_bytes;
+        Ok(())
+    }
+
+    /// Release `released_bytes` from this lease's active host-memory
+    /// reservation without dropping the lease.
+    pub fn release_host(&mut self, released_bytes: u64) {
+        if released_bytes == 0 {
+            return;
+        }
+        let mut ledger = shared_ledger().lock().unwrap_or_else(|e| e.into_inner());
+        ledger.release_host_delta(self.id, released_bytes);
+        self.host_bytes = self.host_bytes.saturating_sub(released_bytes);
+    }
+}
+
+impl Drop for DispatchLease {
+    fn drop(&mut self) {
+        let mut ledger = shared_ledger().lock().unwrap_or_else(|e| e.into_inner());
+        ledger.dispatches.retain(|entry| entry.id != self.id);
+    }
+}
+
+/// Total host bytes currently reserved across all active leases in the shared
+/// ledger.
+pub fn shared_dispatch_host_bytes() -> u64 {
+    shared_ledger()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .dispatch_host_bytes()
+}
+
+/// RAII reservation of host system memory against the process-wide shared R16
+/// memory ledger. Dropping the lease immediately releases its reserved bytes.
+#[derive(Debug)]
+pub struct HostMemoryLease {
+    id: u64,
+    bytes: u64,
+}
+
+impl HostMemoryLease {
+    /// An empty zero-byte reservation that occupies no ledger entry.
+    pub fn empty() -> Self {
+        Self { id: 0, bytes: 0 }
+    }
+
+    /// Number of host bytes currently held by this reservation.
+    pub fn bytes(&self) -> u64 {
+        self.bytes
+    }
+
+    /// Reduce this live reservation to `new_bytes` (or release it completely
+    /// when `new_bytes == 0`), immediately returning headroom to concurrent
+    /// operations.
+    pub fn shrink(&mut self, new_bytes: u64) {
+        if self.id == 0 || new_bytes >= self.bytes {
+            return;
+        }
+        let mut ledger = shared_ledger().lock().unwrap_or_else(|e| e.into_inner());
+        if new_bytes == 0 {
+            ledger.dispatches.retain(|entry| entry.id != self.id);
+            self.id = 0;
+            self.bytes = 0;
+        } else if let Some(entry) = ledger.dispatches.iter_mut().find(|e| e.id == self.id) {
+            entry.host = new_bytes;
+            self.bytes = new_bytes;
+        }
+    }
+
+    /// Atomically update this live lease to record `new_bytes` in the shared
+    /// ledger (releasing the entry when `new_bytes == 0`) without refusing an
+    /// already-allocated buffer.
+    pub fn set_recorded_bytes(&mut self, new_bytes: u64) {
+        if new_bytes == self.bytes {
+            return;
+        }
+        if new_bytes < self.bytes {
+            self.shrink(new_bytes);
+            return;
+        }
+        let mut ledger = shared_ledger().lock().unwrap_or_else(|e| e.into_inner());
+        if self.id == 0 {
+            if ledger.dispatches.try_reserve(1).is_err() {
+                return;
+            }
+            let Some(id) = ledger.next_dispatch.checked_add(1) else {
+                return;
+            };
+            ledger.next_dispatch = id;
+            ledger.dispatches.push(DispatchReservation {
+                id,
+                host: new_bytes,
+                local: None,
+            });
+            self.id = id;
+            self.bytes = new_bytes;
+        } else if let Some(entry) = ledger.dispatches.iter_mut().find(|e| e.id == self.id) {
+            entry.host = new_bytes;
+            self.bytes = new_bytes;
+        }
+    }
+
+    /// Atomically grow this live reservation by `additional_bytes` after
+    /// verifying that `additional_bytes + unreserved_resident` fits within
+    /// the remaining R16 headroom (lifted in YOLO mode).
+    pub fn expand(&mut self, additional_bytes: u64, unreserved_resident: u64) -> Result<(), String> {
+        if additional_bytes == 0 {
+            return Ok(());
+        }
+        let needed = additional_bytes
+            .checked_add(unreserved_resident)
+            .ok_or("Picture size overflow")?;
+        let next_total = self
+            .bytes
+            .checked_add(additional_bytes)
+            .ok_or("Picture size overflow")?;
+        let mut ledger = shared_ledger().lock().unwrap_or_else(|e| e.into_inner());
+        let policy = effective_ledger_policy(&ledger);
+        let headroom = ledger.headroom_system_for(&policy);
+        if !policy.mode.is_yolo() && needed > headroom {
+            return Err(format!(
+                "Preview needs {needed} bytes, exceeding the available memory budget ({headroom} bytes in {} mode)",
+                policy.mode.label()
+            ));
+        }
+        if self.id == 0 {
+            ledger
+                .dispatches
+                .try_reserve(1)
+                .map_err(|_| "dispatch reservation storage unavailable")?;
+            ledger.next_dispatch = ledger
+                .next_dispatch
+                .checked_add(1)
+                .ok_or("dispatch identifier overflow")?;
+            let id = ledger.next_dispatch;
+            ledger.dispatches.push(DispatchReservation {
+                id,
+                host: next_total,
+                local: None,
+            });
+            self.id = id;
+            self.bytes = next_total;
+        } else if let Some(entry) = ledger.dispatches.iter_mut().find(|e| e.id == self.id) {
+            entry.host = next_total;
+            self.bytes = next_total;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for HostMemoryLease {
+    fn drop(&mut self) {
+        if self.id != 0 {
+            let mut ledger = shared_ledger().lock().unwrap_or_else(|e| e.into_inner());
+            ledger.dispatches.retain(|entry| entry.id != self.id);
+        }
+    }
+}
+
+/// Atomically check the active R16 host memory headroom (accounting for all
+/// resident modules and every concurrent live reservation) and reserve `bytes`
+/// for the lifetime of the returned [`HostMemoryLease`].
+///
+/// `unreserved_resident` accounts for any additional caller-held bytes not
+/// already backed by a live lease. In YOLO mode software ceiling refusals are
+/// lifted while the reservation is still recorded truthfully in the ledger.
+pub fn reserve_host_memory(
+    bytes: u64,
+    unreserved_resident: u64,
+) -> Result<HostMemoryLease, String> {
+    let needed = bytes
+        .checked_add(unreserved_resident)
+        .ok_or("Picture size overflow")?;
+    let mut ledger = shared_ledger().lock().unwrap_or_else(|e| e.into_inner());
+    let policy = effective_ledger_policy(&ledger);
+    let headroom = ledger.headroom_system_for(&policy);
+    if !policy.mode.is_yolo() && needed > headroom {
+        return Err(format!(
+            "Preview needs {needed} bytes, exceeding the available memory budget ({headroom} bytes in {} mode)",
+            policy.mode.label()
+        ));
+    }
+    if bytes == 0 {
+        return Ok(HostMemoryLease::empty());
+    }
+    ledger
+        .dispatches
+        .try_reserve(1)
+        .map_err(|_| "dispatch reservation storage unavailable")?;
+    ledger.next_dispatch = ledger
+        .next_dispatch
+        .checked_add(1)
+        .ok_or("dispatch identifier overflow")?;
+    let id = ledger.next_dispatch;
+    ledger.dispatches.push(DispatchReservation {
+        id,
+        host: bytes,
+        local: None,
+    });
+    Ok(HostMemoryLease { id, bytes })
+}
+
+/// Atomically size and reserve a streaming chunk buffer under the shared R16
+/// ledger lock so concurrent operations cannot race on remaining headroom.
+///
+/// Returns `(lease, granted_bytes)` where `granted_bytes` is a multiple of
+/// `align_bytes` and at least `min_bytes`. In YOLO mode software ceiling caps
+/// are lifted and `preferred_bytes` is granted directly.
+pub fn reserve_host_chunk(
+    preferred_bytes: u64,
+    min_bytes: u64,
+    align_bytes: u64,
+    unreserved_resident: u64,
+) -> Result<(HostMemoryLease, u64), String> {
+    let align = align_bytes.max(1);
+    if preferred_bytes < min_bytes {
+        return Err(format!(
+            "Requested decode chunk size ({preferred_bytes} bytes) is smaller than the minimum {min_bytes} bytes"
+        ));
+    }
+    let mut ledger = shared_ledger().lock().unwrap_or_else(|e| e.into_inner());
+    let policy = effective_ledger_policy(&ledger);
+    let granted = if policy.mode.is_yolo() {
+        let aligned = (preferred_bytes / align).saturating_mul(align);
+        aligned.max(min_bytes)
+    } else {
+        let headroom = ledger.headroom_system_for(&policy);
+        let min_needed = unreserved_resident
+            .checked_add(min_bytes)
+            .ok_or("Picture size overflow")?;
+        if min_needed > headroom {
+            return Err(format!(
+                "Preview needs {min_needed} bytes, exceeding the available memory budget ({headroom} bytes in {} mode)",
+                policy.mode.label()
+            ));
+        }
+        let rem = headroom - unreserved_resident;
+        let capped = preferred_bytes.min(rem);
+        let aligned = (capped / align).saturating_mul(align);
+        if aligned < min_bytes {
+            return Err(format!(
+                "Preview needs {min_needed} bytes, exceeding the available memory budget ({headroom} bytes in {} mode)",
+                policy.mode.label()
+            ));
+        }
+        aligned
+    };
+    if granted == 0 {
+        return Ok((HostMemoryLease::empty(), 0));
+    }
+    ledger
+        .dispatches
+        .try_reserve(1)
+        .map_err(|_| "dispatch reservation storage unavailable")?;
+    ledger.next_dispatch = ledger
+        .next_dispatch
+        .checked_add(1)
+        .ok_or("dispatch identifier overflow")?;
+    let id = ledger.next_dispatch;
+    ledger.dispatches.push(DispatchReservation {
+        id,
+        host: granted,
+        local: None,
+    });
+    Ok((HostMemoryLease { id, bytes: granted }, granted))
+}
+
+/// Record an already-allocated host buffer (such as an infallible clone) in
+/// the shared ledger so concurrent headroom checks see it until it drops.
+pub fn record_host_memory(bytes: u64) -> HostMemoryLease {
+    if bytes == 0 {
+        return HostMemoryLease::empty();
+    }
+    let mut ledger = shared_ledger().lock().unwrap_or_else(|e| e.into_inner());
+    if ledger.dispatches.try_reserve(1).is_err() {
+        return HostMemoryLease::empty();
+    }
+    let Some(id) = ledger.next_dispatch.checked_add(1) else {
+        return HostMemoryLease::empty();
+    };
+    ledger.next_dispatch = id;
+    ledger.dispatches.push(DispatchReservation {
+        id,
+        host: bytes,
+        local: None,
+    });
+    HostMemoryLease { id, bytes }
+}
+
+/// Total host bytes currently held by live dispatch and preview reservations.
+pub fn shared_reserved_host_bytes() -> u64 {
+    let ledger = shared_ledger().lock().unwrap_or_else(|e| e.into_inner());
+    ledger
+        .dispatches
+        .iter()
+        .fold(0u64, |sum, entry| sum.saturating_add(entry.host))
+}
+
+/// Reserve a complete operation against resident modules and other running
+/// operations. Shared physical memory belongs in `host_bytes`; a separate
+/// local heap supplies its stable ID, request bytes and measured heap size.
+pub fn reserve_dispatch(
+    policy: &BudgetPolicy,
+    host_bytes: u64,
+    local: Option<(&str, u64, u64)>,
+) -> Result<DispatchLease, String> {
+    let mut ledger = shared_ledger().lock().unwrap_or_else(|e| e.into_inner());
+    // A job can outlive a change of mode. Its next tile must satisfy
+    // both its original plan and the current active configuration.
+    let live = effective_config().to_policy(policy.capacity);
+    let id = ledger.reserve_with_limits(policy, &live, host_bytes, local)?;
+    Ok(DispatchLease { id, host_bytes })
+}
+
+impl ResidencyLedger {
+
+    fn check_host_reservation(
+        &self,
+        policy: &BudgetPolicy,
+        live: &BudgetPolicy,
+        added_bytes: u64,
+    ) -> Result<(), String> {
+        let resident_host = self
+            .resident_system()
+            .checked_add(if self.policy.capacity.unified {
+                self.resident_accelerator()
+            } else {
+                0
+            })
+            .ok_or("host memory accounting overflow")?;
+        let host_used = self
+            .dispatches
+            .iter()
+            .try_fold(resident_host, |sum, r| sum.checked_add(r.host))
+            .and_then(|n| n.checked_add(added_bytes))
+            .ok_or("host memory accounting overflow")?;
+        let host_limit = policy.system_ceiling().min(live.system_ceiling());
+        if host_used > host_limit {
+            return Err(format!(
+                "host memory ceiling exceeded: {host_used} > {host_limit}"
+            ));
+        }
+        // Resident modules are already reflected in the OS availability
+        // reading. Concurrent reservations may still be waiting to allocate.
+        let outstanding = host_used - resident_host;
+        if added_bytes != 0
+            && policy.capacity.system_available != 0
+            && outstanding > policy.capacity.system_available
+        {
+            return Err("host allocation exceeds currently available memory".into());
+        }
+        Ok(())
+    }
+
+    fn reserve_host_delta(
+        &mut self,
+        id: u64,
+        policy: &BudgetPolicy,
+        live: &BudgetPolicy,
+        added_bytes: u64,
+    ) -> Result<(), String> {
+        if added_bytes == 0 {
+            return Ok(());
+        }
+        self.check_host_reservation(policy, live, added_bytes)?;
+        let entry = self
+            .dispatches
+            .iter_mut()
+            .find(|entry| entry.id == id)
+            .ok_or("dispatch reservation is no longer active")?;
+        entry.host = entry
+            .host
+            .checked_add(added_bytes)
+            .ok_or("host memory accounting overflow")?;
+        Ok(())
+    }
+
+    fn release_host_delta(&mut self, id: u64, released_bytes: u64) {
+        if released_bytes == 0 {
+            return;
+        }
+        if let Some(entry) = self.dispatches.iter_mut().find(|entry| entry.id == id) {
+            entry.host = entry.host.saturating_sub(released_bytes);
+        }
+    }
+
+    fn reserve_with_limits(
+        &mut self,
+        policy: &BudgetPolicy,
+        live: &BudgetPolicy,
+        host_bytes: u64,
+        local: Option<(&str, u64, u64)>,
+    ) -> Result<u64, String> {
+        self.check_host_reservation(policy, live, host_bytes)?;
+        if let Some((id, bytes, total)) = local {
+            if id.is_empty() || total == 0 {
+                return Err("local heap identity or capacity unmeasured".into());
+            }
+            let occupied = self
+                .dispatches
+                .iter()
+                .filter_map(|r| r.local.as_ref())
+                .filter(|(name, _, _)| name == id)
+                .try_fold(0u64, |sum, (_, n, _)| sum.checked_add(*n))
+                .ok_or("local memory accounting overflow")?;
+            let total = self
+                .dispatches
+                .iter()
+                .filter_map(|r| r.local.as_ref())
+                .filter(|(name, _, _)| name == id)
+                .fold(total, |minimum, (_, _, measured)| minimum.min(*measured));
+            let used = occupied
+                .checked_add(self.resident_accelerator())
+                .and_then(|n| n.checked_add(bytes))
+                .ok_or("local memory accounting overflow")?;
+            let limit = policy.device_ceiling(total).min(live.device_ceiling(total));
+            if used > limit {
+                return Err(format!("local memory ceiling exceeded: {used} > {limit}"));
+            }
+        }
+        self.dispatches
+            .try_reserve(1)
+            .map_err(|_| "dispatch reservation storage unavailable")?;
+        self.next_dispatch = self
+            .next_dispatch
+            .checked_add(1)
+            .ok_or("dispatch identifier overflow")?;
+        let id = self.next_dispatch;
+        self.dispatches.push(DispatchReservation {
+            id,
+            host: host_bytes,
+            local: local.map(|(name, bytes, total)| (name.to_owned(), bytes, total)),
+        });
+        Ok(id)
+    }
+
 }
 
 #[derive(Clone, Debug)]
 struct Entry {
+    // Live operation buffers cannot be freed by dropping a cache entry.
+    pinned: bool,
     name: String,
     system_bytes: u64,
     accelerator_bytes: u64,
@@ -881,13 +2291,31 @@ impl ResidencyLedger {
     /// Build an empty ledger under a policy.
     pub fn new(policy: BudgetPolicy) -> Self {
         Self {
+            working_bytes: 0,
             policy,
             entries: Vec::new(),
+            external_accelerator_bytes: 0,
             tick: 0,
             order: 0,
             last_load: None,
             last_mode: None,
+            dispatches: Vec::new(),
+            next_dispatch: 0,
         }
+    }
+
+    /// Record the live OS-reported total accelerator residency for this
+    /// process. Only the portion exceeding already-tracked ledger modules is
+    /// added as baseline external residency so tracked pools are never
+    /// double-counted.
+    pub fn set_observed_accelerator_usage(&mut self, total_process_usage: u64) {
+        let tracked = self.resident_accelerator_modules();
+        self.external_accelerator_bytes = total_process_usage.saturating_sub(tracked);
+    }
+
+    /// Baseline untracked process accelerator residency seeded from the OS.
+    pub fn external_accelerator_bytes(&self) -> u64 {
+        self.external_accelerator_bytes
     }
 
     /// The policy in force.
@@ -925,15 +2353,15 @@ impl ResidencyLedger {
     }
 
     /// Replace the resident system-memory ceiling and enforce it. A
-    /// configured ceiling is the budget, exactly.
+    /// configured ceiling cannot raise the Standard limit.
     pub fn set_ceiling(&mut self, ceiling: Ceiling) -> ModeReport {
         let mut policy = self.policy;
         policy.ceiling = ceiling;
         self.apply(policy)
     }
 
-    /// Refresh the host's measured system memory figures without replacing
-    /// any accelerator capacities or recording a synthetic mode-change report.
+    /// Refresh the host's measured system and accelerator memory figures
+    /// without recording a synthetic mode-change report.
     pub fn refresh_host_capacity(&mut self, fresh: MemoryCapacity) {
         self.policy.capacity = merged_host_capacity(self.policy.capacity, fresh);
     }
@@ -955,13 +2383,18 @@ impl ResidencyLedger {
         accelerator_bytes: u64,
     ) -> Result<LoadReport, LoadFailure> {
         self.tick += 1;
-        if let Some(entry) = self.entries.iter_mut().find(|e| e.name == name) {
-            entry.last_used = self.tick;
-            let report = self.report(name, Vec::new());
-            self.last_load = Some(report.clone());
-            return Ok(report);
-        }
         let snapshot = self.entries.clone();
+        if let Some(index) = self.entries.iter().position(|e| e.name == name) {
+            if self.entries[index].system_bytes == system_bytes
+                && self.entries[index].accelerator_bytes == accelerator_bytes
+            {
+                self.entries[index].last_used = self.tick;
+                let report = self.report(name, Vec::new());
+                self.last_load = Some(report.clone());
+                return Ok(report);
+            }
+            self.entries.remove(index);
+        }
         let mut evicted = Vec::new();
         while !self.fits(system_bytes, accelerator_bytes) {
             match self.evict_lru() {
@@ -972,6 +2405,7 @@ impl ResidencyLedger {
         if self.fits(system_bytes, accelerator_bytes) {
             self.order += 1;
             self.entries.push(Entry {
+                pinned: false,
                 name: name.to_owned(),
                 system_bytes,
                 accelerator_bytes,
@@ -991,8 +2425,68 @@ impl ResidencyLedger {
                 binding,
                 ceiling,
                 resident,
+                evicted: Vec::new(),
+            })
+        }
+    }
+
+    /// Resize an already-resident module's tracked system/accelerator memory
+    /// footprint (or load it if not yet present), enforcing active ceilings
+    /// and evicting other LRU modules if needed. Restores the prior snapshot
+    /// atomically if the resized module cannot fit.
+    pub fn resize(
+        &mut self,
+        name: &str,
+        system_bytes: u64,
+        accelerator_bytes: u64,
+    ) -> Result<LoadReport, LoadFailure> {
+        let Some(pos) = self.entries.iter().position(|e| e.name == name) else {
+            return self.load(name, system_bytes, accelerator_bytes);
+        };
+        self.tick += 1;
+        let snapshot = self.entries.clone();
+        let existing_order = self.entries[pos].order;
+        let existing_pinned = self.entries[pos].pinned;
+        self.entries.remove(pos);
+        let mut evicted = Vec::new();
+        while !self.fits(system_bytes, accelerator_bytes) {
+            match self.evict_lru() {
+                Some(victim) => evicted.push(victim),
+                None => break,
+            }
+        }
+        if self.fits(system_bytes, accelerator_bytes) {
+            self.entries.push(Entry {
+                pinned: existing_pinned,
+                name: name.to_owned(),
+                system_bytes,
+                accelerator_bytes,
+                last_used: self.tick,
+                order: existing_order,
+            });
+            let report = self.report(name, evicted);
+            self.last_load = Some(report.clone());
+            Ok(report)
+        } else {
+            self.entries = snapshot;
+            let (binding, ceiling, resident) = self.binding_state(system_bytes);
+            Err(LoadFailure {
+                name: name.to_owned(),
+                system_bytes,
+                accelerator_bytes,
+                binding,
+                ceiling,
+                resident,
                 evicted,
             })
+        }
+    }
+
+    /// Keep the allocation charged for its owner's lifetime, including when
+    /// another request loads a module or lowers the ceiling.
+    pub fn pin(&mut self, name: &str) {
+        if let Some(entry) = self.entries.iter_mut().find(|entry| entry.name == name) {
+            entry.pinned = true;
         }
     }
 
@@ -1018,12 +2512,23 @@ impl ResidencyLedger {
 
     /// Resident system memory.
     pub fn resident_system(&self) -> u64 {
-        self.entries.iter().map(|e| e.system_bytes).sum()
+        self.entries
+            .iter()
+            .fold(self.working_bytes, |sum, entry| {
+                sum.saturating_add(entry.system_bytes)
+            })
     }
 
-    /// Resident accelerator memory.
-    pub fn resident_accelerator(&self) -> u64 {
+    /// Resident accelerator memory held by ledger-tracked modules alone.
+    fn resident_accelerator_modules(&self) -> u64 {
         self.entries.iter().map(|e| e.accelerator_bytes).sum()
+    }
+
+    /// Total resident accelerator memory (ledger-tracked modules plus
+    /// OS-observed baseline process accelerator usage).
+    pub fn resident_accelerator(&self) -> u64 {
+        self.resident_accelerator_modules()
+            .saturating_add(self.external_accelerator_bytes)
     }
 
     /// Total resident memory across both resources.
@@ -1032,32 +2537,128 @@ impl ResidencyLedger {
             .saturating_add(self.resident_accelerator())
     }
 
+    /// Total host bytes currently reserved by active operation leases.
+    pub fn dispatch_host_bytes(&self) -> u64 {
+        self.dispatches
+            .iter()
+            .fold(0u64, |sum, entry| sum.saturating_add(entry.host))
+    }
+
+    /// Load a module entry checked against a specific per-request `policy`
+    /// without mutating `self.policy` or evicting unrelated process-wide
+    /// entries.
+    fn load_under_policy(
+        &mut self,
+        policy: &BudgetPolicy,
+        name: &str,
+        system_bytes: u64,
+        accelerator_bytes: u64,
+    ) -> Result<LoadReport, LoadFailure> {
+        self.tick += 1;
+        let snapshot = self.entries.clone();
+        if let Some(index) = self.entries.iter().position(|e| e.name == name) {
+            if self.entries[index].system_bytes == system_bytes
+                && self.entries[index].accelerator_bytes == accelerator_bytes
+            {
+                self.entries[index].last_used = self.tick;
+                return Ok(self.report_for(policy, name, Vec::new()));
+            }
+            self.entries.remove(index);
+        }
+        if self.fits_for(policy, system_bytes, accelerator_bytes) {
+            self.order += 1;
+            self.entries.push(Entry {
+                pinned: false,
+                name: name.to_owned(),
+                system_bytes,
+                accelerator_bytes,
+                last_used: self.tick,
+                order: self.order,
+            });
+            Ok(self.report_for(policy, name, Vec::new()))
+        } else {
+            self.entries = snapshot;
+            let (binding, ceiling, resident) = self.binding_state_for(policy, system_bytes);
+            Err(LoadFailure {
+                name: name.to_owned(),
+                system_bytes,
+                accelerator_bytes,
+                binding,
+                ceiling,
+                resident,
+                evicted: Vec::new(),
+            })
+        }
+    }
+
+    /// System headroom under `policy`. On a coherent pool this describes the
+    /// one pool.
+    fn headroom_system_for(&self, policy: &BudgetPolicy) -> u64 {
+        let dispatch_host = self.dispatch_host_bytes();
+        if policy.capacity.unified {
+            policy
+                .combined_ceiling()
+                .saturating_sub(self.resident_total().saturating_add(dispatch_host))
+        } else {
+            policy
+                .system_ceiling()
+                .saturating_sub(self.resident_system().saturating_add(dispatch_host))
+        }
+    }
+
     /// System headroom under the ceiling. On a coherent pool this describes
     /// the one pool.
     pub fn headroom_system(&self) -> u64 {
-        if self.policy.capacity.unified {
-            self.policy
-                .combined_ceiling()
-                .saturating_sub(self.resident_total())
-        } else {
-            self.policy
-                .system_ceiling()
-                .saturating_sub(self.resident_system())
+        self.headroom_system_for(&self.policy)
+    }
+
+    /// Maximum total system bytes available to a pinned reservation that
+    /// currently holds `current_reserved` bytes, accounting for remaining
+    /// headroom plus any unpinned modules that could be evicted to make room.
+    /// In YOLO mode all software ceilings are lifted (`UNBOUNDED_CEILING`).
+    pub fn available_system_for_pinned(&self, current_reserved: u64) -> u64 {
+        if self.policy.mode.is_yolo() {
+            return UNBOUNDED_CEILING;
         }
+        let unpinned: u64 = self
+            .entries
+            .iter()
+            .filter(|entry| !entry.pinned)
+            .map(|entry| entry.system_bytes)
+            .sum();
+        let ceiling = if self.policy.capacity.unified {
+            self.policy.combined_ceiling()
+        } else {
+            self.policy.system_ceiling()
+        };
+        self.headroom_system()
+            .saturating_add(current_reserved)
+            .saturating_add(unpinned)
+            .min(ceiling)
+    }
+
+    /// Accelerator headroom under `policy`.
+    fn headroom_accelerator_for(&self, policy: &BudgetPolicy) -> u64 {
+        if policy.capacity.unified {
+            return self.headroom_system_for(policy);
+        }
+        policy
+            .accelerator_ceiling()
+            .saturating_sub(self.resident_accelerator())
+            .saturating_sub(self.local_reserved())
     }
 
     /// Accelerator headroom under its ceiling. On a coherent pool this
     /// describes the one pool.
     pub fn headroom_accelerator(&self) -> u64 {
-        if self.policy.capacity.unified {
-            self.policy
-                .combined_ceiling()
-                .saturating_sub(self.resident_total())
-        } else {
-            self.policy
-                .accelerator_ceiling()
-                .saturating_sub(self.resident_accelerator())
-        }
+        self.headroom_accelerator_for(&self.policy)
+    }
+
+    fn local_reserved(&self) -> u64 {
+        self.dispatches
+            .iter()
+            .filter_map(|entry| entry.local.as_ref())
+            .fold(0u64, |total, (_, bytes, _)| total.saturating_add(*bytes))
     }
 
     /// The resident modules in load order, for the diagnostics view.
@@ -1072,12 +2673,9 @@ impl ResidencyLedger {
             .collect()
     }
 
-    /// The telemetry the memory-budget surfaces report: the budget in force,
-    /// the residency under it and the outcomes it produced. Measured fields
-    /// always report the host's own reading; a configured ceiling is reported
-    /// separately in `ceiling` and `system_ceiling`.
-    pub fn status(&self) -> BudgetStatus {
-        let policy = &self.policy;
+    /// The telemetry evaluated against a specific `policy` without mutating
+    /// `self.policy`.
+    fn status_for(&self, policy: &BudgetPolicy) -> BudgetStatus {
         let measured = policy.capacity;
         BudgetStatus {
             mode: policy.mode,
@@ -1097,37 +2695,82 @@ impl ResidencyLedger {
             resident_system: self.resident_system(),
             resident_accelerator: self.resident_accelerator(),
             resident_total: self.resident_total(),
-            headroom_system: self.headroom_system(),
-            headroom_accelerator: self.headroom_accelerator(),
-            over_budget: self.over_budget(),
+            headroom_system: self.headroom_system_for(policy),
+            headroom_accelerator: self.headroom_accelerator_for(policy),
+            over_budget: self.over_budget_for(policy),
             modules: self.resident_modules(),
             last_load: self.last_load.clone(),
             last_mode: self.last_mode.clone(),
         }
     }
 
-    /// Whether a load would fit under the current ceilings.
-    fn fits(&self, system_bytes: u64, accelerator_bytes: u64) -> bool {
-        if self.policy.capacity.unified {
-            self.resident_total()
-                .saturating_add(system_bytes)
-                .saturating_add(accelerator_bytes)
-                <= self.policy.combined_ceiling()
+    /// The telemetry the memory-budget surfaces report: the budget in force,
+    /// the residency under it and the outcomes it produced. Measured fields
+    /// always report the host's own reading; a configured ceiling is reported
+    /// separately in `ceiling` and `system_ceiling`.
+    pub fn status(&self) -> BudgetStatus {
+        self.status_for(&self.policy)
+    }
+
+    /// Whether a load would fit under `policy`.
+    fn fits_for(&self, policy: &BudgetPolicy, system_bytes: u64, accelerator_bytes: u64) -> bool {
+        if self.local_over_budget_for(policy, accelerator_bytes) {
+            return false;
+        }
+        if policy.capacity.unified {
+            system_bytes
+                .checked_add(accelerator_bytes)
+                .is_some_and(|total| total <= self.headroom_system_for(policy))
         } else {
-            self.resident_system().saturating_add(system_bytes) <= self.policy.system_ceiling()
-                && self.resident_accelerator().saturating_add(accelerator_bytes)
-                    <= self.policy.accelerator_ceiling()
+            system_bytes <= self.headroom_system_for(policy)
+                && accelerator_bytes <= self.headroom_accelerator_for(policy)
         }
     }
 
-    /// Whether any ceiling is exceeded right now.
-    fn over_budget(&self) -> bool {
-        if self.policy.capacity.unified {
-            self.resident_total() > self.policy.combined_ceiling()
-        } else {
-            self.resident_system() > self.policy.system_ceiling()
-                || self.resident_accelerator() > self.policy.accelerator_ceiling()
+    /// Whether a load would fit under the current ceilings.
+    fn fits(&self, system_bytes: u64, accelerator_bytes: u64) -> bool {
+        self.fits_for(&self.policy, system_bytes, accelerator_bytes)
+    }
+
+    fn over_budget_for(&self, policy: &BudgetPolicy) -> bool {
+        let dispatch_host = self
+            .dispatches
+            .iter()
+            .fold(0u64, |sum, entry| sum.saturating_add(entry.host));
+        if self.local_over_budget_for(policy, 0) {
+            return true;
         }
+        if policy.capacity.unified {
+            self.resident_total().saturating_add(dispatch_host) > policy.combined_ceiling()
+        } else {
+            self.resident_system().saturating_add(dispatch_host) > policy.system_ceiling()
+                || self
+                    .resident_accelerator()
+                    .saturating_add(self.local_reserved())
+                    > policy.accelerator_ceiling()
+        }
+    }
+
+    fn over_budget(&self) -> bool {
+        self.over_budget_for(&self.policy)
+    }
+
+    fn local_over_budget_for(&self, policy: &BudgetPolicy, added_resident: u64) -> bool {
+        self.dispatches
+            .iter()
+            .filter_map(|entry| entry.local.as_ref())
+            .any(|(id, _, total)| {
+                let used = self
+                    .dispatches
+                    .iter()
+                    .filter_map(|entry| entry.local.as_ref())
+                    .filter(|(other, _, _)| other == id)
+                    .fold(
+                        self.resident_accelerator().saturating_add(added_resident),
+                        |sum, (_, bytes, _)| sum.saturating_add(*bytes),
+                    );
+                used > policy.device_ceiling(*total)
+            })
     }
 
     /// Evict least recently used modules until the budget holds. Ties on
@@ -1158,589 +2801,65 @@ impl ResidencyLedger {
     }
 
     fn evict_lru(&mut self) -> Option<String> {
-        if self.entries.is_empty() {
-            return None;
-        }
-        let mut oldest = 0;
-        for i in 1..self.entries.len() {
-            if (self.entries[i].last_used, self.entries[i].order)
-                < (self.entries[oldest].last_used, self.entries[oldest].order)
-            {
-                oldest = i;
-            }
-        }
+        let oldest = self.entries.iter().enumerate()
+            .filter(|(_, entry)| !entry.pinned)
+            .min_by_key(|(_, entry)| (entry.last_used, entry.order))?.0;
         Some(self.entries.remove(oldest).name)
+    }
+
+    fn binding_state_for(
+        &self,
+        policy: &BudgetPolicy,
+        system_bytes: u64,
+    ) -> (BudgetBinding, u64, u64) {
+        if policy.capacity.unified {
+            return (
+                BudgetBinding::Unified,
+                policy.combined_ceiling(),
+                self.resident_total(),
+            );
+        }
+        let system = policy.system_ceiling();
+        if self
+            .resident_system()
+            .saturating_add(
+                self.dispatches
+                    .iter()
+                    .map(|r| r.host)
+                    .fold(0u64, u64::saturating_add),
+            )
+            .saturating_add(system_bytes)
+            > system
+        {
+            (BudgetBinding::System, system, self.resident_system())
+        } else {
+            (
+                BudgetBinding::Accelerator,
+                policy.accelerator_ceiling(),
+                self.resident_accelerator(),
+            )
+        }
     }
 
     /// Which budget binds a request that does not fit, and the state of that
     /// budget. A load failed, so if the system budget is not the one the
     /// request exceeds, the accelerator budget is.
     fn binding_state(&self, system_bytes: u64) -> (BudgetBinding, u64, u64) {
-        if self.policy.capacity.unified {
-            return (
-                BudgetBinding::Unified,
-                self.policy.combined_ceiling(),
-                self.resident_total(),
-            );
-        }
-        let system = self.policy.system_ceiling();
-        if self.resident_system().saturating_add(system_bytes) > system {
-            (BudgetBinding::System, system, self.resident_system())
-        } else {
-            (
-                BudgetBinding::Accelerator,
-                self.policy.accelerator_ceiling(),
-                self.resident_accelerator(),
-            )
-        }
+        self.binding_state_for(&self.policy, system_bytes)
     }
 
-    fn report(&self, name: &str, evicted: Vec<String>) -> LoadReport {
+    fn report_for(&self, policy: &BudgetPolicy, name: &str, evicted: Vec<String>) -> LoadReport {
         LoadReport {
             name: name.to_owned(),
             resident_system: self.resident_system(),
             resident_accelerator: self.resident_accelerator(),
-            headroom_system: self.headroom_system(),
-            headroom_accelerator: self.headroom_accelerator(),
+            headroom_system: self.headroom_system_for(policy),
+            headroom_accelerator: self.headroom_accelerator_for(policy),
             evicted,
         }
     }
-}
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    const GIB: u64 = 1 << 30;
-
-    fn capacity(system_total: u64) -> MemoryCapacity {
-        MemoryCapacity::new(system_total, system_total / 2, 0, 0, false)
-    }
-
-    #[test]
-    fn standard_ceiling_is_half_of_measured_capacity() {
-        for (total_gib, ceiling_gib) in [(32, 16), (64, 32), (12, 6)] {
-            let policy = BudgetPolicy::new(ResourceMode::Standard, capacity(total_gib * GIB));
-            assert_eq!(policy.system_ceiling(), ceiling_gib * GIB);
-        }
-        // An odd size halves with integer division.
-        let policy = BudgetPolicy::new(ResourceMode::Standard, capacity(1 * GIB));
-        assert_eq!(policy.system_ceiling(), 512 * 1024 * 1024);
-        // The R16 example: a 32 GB minimum system carries a 16 GB ceiling.
-        let policy = BudgetPolicy::new(ResourceMode::Standard, capacity(32 * GIB));
-        assert_eq!(policy.system_ceiling(), 16 * GIB);
-        // The accelerator budget follows the same rule on its own capacity.
-        let cap = MemoryCapacity::new(32 * GIB, 16 * GIB, 8 * GIB, 4 * GIB, false);
-        let policy = BudgetPolicy::new(ResourceMode::Standard, cap);
-        assert_eq!(policy.accelerator_ceiling(), 4 * GIB);
-    }
-
-    #[test]
-    fn performance_raises_toward_measured_maximum_with_reservation() {
-        let cap = capacity(32 * GIB);
-        let policy = BudgetPolicy::new(ResourceMode::Performance, cap);
-        // 32 GB minus the 2 GB default reservation.
-        assert_eq!(policy.system_ceiling(), 30 * GIB);
-        let policy = BudgetPolicy::with_reserve(ResourceMode::Performance, cap, 4 * GIB);
-        assert_eq!(policy.system_ceiling(), 28 * GIB);
-        // Performance never falls below Standard, whatever the reservation.
-        for total in [1, 8, 32, 128, 1024] {
-            for reserve in [0, 1, 2, 8, 64] {
-                let cap = capacity(total * GIB);
-                let standard = BudgetPolicy::with_reserve(ResourceMode::Standard, cap, reserve * GIB);
-                let performance = BudgetPolicy::with_reserve(ResourceMode::Performance, cap, reserve * GIB);
-                assert!(
-                    performance.system_ceiling() >= standard.system_ceiling(),
-                    "{total} GB reserve {reserve} GB: {} < {}",
-                    performance.system_ceiling(),
-                    standard.system_ceiling()
-                );
-            }
-        }
-        // A reservation larger than the whole system leaves the Standard half.
-        let cap = capacity(1 * GIB);
-        let performance = BudgetPolicy::with_reserve(ResourceMode::Performance, cap, 64 * GIB);
-        assert_eq!(performance.system_ceiling(), 512 * 1024 * 1024);
-    }
-
-    #[test]
-    fn an_unmeasured_host_carries_no_invented_ceiling() {
-        // Nothing was measured and nothing was configured, so the budget
-        // imposes no ceiling of its own.
-        let policy = BudgetPolicy::new(ResourceMode::Standard, MemoryCapacity::unmeasured());
-        assert_eq!(policy.system_ceiling(), UNBOUNDED_CEILING);
-        assert!(!policy.bounded());
-        let policy = BudgetPolicy::new(ResourceMode::Performance, MemoryCapacity::unmeasured());
-        assert_eq!(policy.system_ceiling(), UNBOUNDED_CEILING);
-        // An unmeasured accelerator carries no budget in either mode.
-        assert_eq!(policy.accelerator_ceiling(), 0);
-        // Nothing fits into an unbounded ceiling by accident: every load
-        // succeeds, because nothing bounds it.
-        let mut ledger = ResidencyLedger::new(policy);
-        assert!(ledger.load("whole-film", 512 * GIB, 0).is_ok());
-        assert_eq!(ledger.resident_system(), 512 * GIB);
-    }
-
-    #[test]
-    fn a_configured_ceiling_is_the_budget_exactly() {
-        let cap = capacity(64 * GIB);
-        // The configured number is the ceiling, with no share of the host
-        // layered on top of it.
-        let policy = BudgetPolicy::with_ceiling(
-            ResourceMode::Standard,
-            cap,
-            DEFAULT_RESERVE_BYTES,
-            Ceiling::Bytes(8 * GIB),
-        );
-        assert_eq!(policy.system_ceiling(), 8 * GIB);
-        assert_eq!(policy.ceiling_source(), CeilingSource::Configured);
-        // The effective capacity follows the ceiling.
-        let effective = policy.effective_capacity();
-        assert_eq!(effective.system_total, 8 * GIB);
-        assert_eq!(effective.system_available, 32 * GIB);
-        // A configured ceiling above the host's memory is honoured as
-        // given; the host does not get to lower the user's budget.
-        let policy = BudgetPolicy::with_ceiling(
-            ResourceMode::Performance,
-            cap,
-            DEFAULT_RESERVE_BYTES,
-            Ceiling::Bytes(96 * GIB),
-        );
-        assert_eq!(policy.system_ceiling(), 96 * GIB);
-        // An unbounded ceiling imposes no limit at all.
-        let policy = BudgetPolicy::with_ceiling(
-            ResourceMode::Standard,
-            cap,
-            DEFAULT_RESERVE_BYTES,
-            Ceiling::Uncapped,
-        );
-        assert_eq!(policy.system_ceiling(), UNBOUNDED_CEILING);
-        assert!(!policy.bounded());
-    }
-
-    #[test]
-    fn the_configuration_produces_the_policy_in_force() {
-        let config = BudgetConfig {
-            mode: ResourceMode::Performance,
-            ceiling: Ceiling::Bytes(6 * GIB),
-            reserve: Some(1 * GIB),
-        };
-        let policy = config.to_policy(capacity(32 * GIB));
-        assert_eq!(policy.mode, ResourceMode::Performance);
-        assert_eq!(policy.reserve, 1 * GIB);
-        assert_eq!(policy.system_ceiling(), 6 * GIB);
-        // A configuration with no reservation uses the default one.
-        let policy = BudgetConfig::new(ResourceMode::Standard).to_policy(capacity(32 * GIB));
-        assert_eq!(policy.reserve, DEFAULT_RESERVE_BYTES);
-        assert_eq!(policy.system_ceiling(), 16 * GIB);
-        assert_eq!(policy.ceiling_source(), CeilingSource::Auto);
-    }
-
-    #[test]
-    fn the_status_reports_the_budget_and_its_outcomes() {
-        let mut ledger = ResidencyLedger::new(BudgetPolicy::new(
-            ResourceMode::Standard,
-            capacity(32 * GIB),
-        ));
-        let report = ledger.load("decode-engine", 8 * GIB, 0).unwrap();
-        assert_eq!(report.name, "decode-engine");
-        assert_eq!(report.resident_accelerator, 0);
-        assert_eq!(report.headroom_accelerator, 0);
-        let status = ledger.status();
-        assert_eq!(status.mode, ResourceMode::Standard);
-        assert_eq!(status.ceiling_source, CeilingSource::Auto);
-        assert_eq!(status.system_ceiling, 16 * GIB);
-        assert_eq!(status.resident_system, 8 * GIB);
-        assert_eq!(status.resident_total, 8 * GIB);
-        assert_eq!(status.headroom_system, 8 * GIB);
-        assert!(!status.over_budget);
-        assert_eq!(status.modules.len(), 1);
-        let last = status.last_load.expect("the load is reported");
-        assert_eq!(last.name, "decode-engine");
-        // A mode change is reported with what it released and what it left.
-        let mode = ledger.set_mode(ResourceMode::Performance);
-        assert_eq!(mode.mode, ResourceMode::Performance);
-        assert_eq!(mode.resident_system, 8 * GIB);
-        assert_eq!(mode.resident_accelerator, 0);
-        assert_eq!(mode.ceiling_system, 30 * GIB);
-        assert_eq!(mode.ceiling_accelerator, 0);
-        let status = ledger.status();
-        let last = status.last_mode.expect("the mode change is reported");
-        assert_eq!(last.mode, ResourceMode::Performance);
-        assert_eq!(last.ceiling_system, 30 * GIB);
-    }
-
-    #[test]
-    fn a_lower_ceiling_evicts_resident_modules() {
-        let mut ledger = ResidencyLedger::new(BudgetPolicy::new(
-            ResourceMode::Standard,
-            capacity(32 * GIB),
-        ));
-        assert!(ledger.load("alpha", 8 * GIB, 0).is_ok());
-        assert!(ledger.load("bravo", 8 * GIB, 0).is_ok());
-        let report = ledger.set_ceiling(Ceiling::Bytes(12 * GIB));
-        assert_eq!(report.ceiling_system, 12 * GIB);
-        assert_eq!(report.evicted, vec!["alpha".to_owned()]);
-        assert_eq!(ledger.resident_system(), 8 * GIB);
-        assert_eq!(ledger.status().system_ceiling, 12 * GIB);
-    }
-
-    #[test]
-    fn unified_memory_counts_once() {
-        // One coherent 32 GB pool: the Standard budget is 16 GB for the whole
-        // pool, not 16 GB of system plus 16 GB of accelerator.
-        let unified = MemoryCapacity::new(32 * GIB, 16 * GIB, 32 * GIB, 16 * GIB, true);
-        let policy = BudgetPolicy::new(ResourceMode::Standard, unified);
-        assert_eq!(policy.combined_ceiling(), 16 * GIB);
-        let mut ledger = ResidencyLedger::new(policy);
-        assert!(ledger
-            .load("decode-engine", 10 * GIB, 0)
-            .is_ok());
-        // 10 GB system plus 8 GB accelerator is 18 GB over one 16 GB pool:
-        // the load evicts what is there and counts the bytes once.
-        let report = ledger.load("gpu-buffer", 0, 8 * GIB).unwrap();
-        assert_eq!(report.evicted, vec!["decode-engine".to_owned()]);
-        assert_eq!(ledger.resident_total(), 8 * GIB);
-        assert_eq!(report.headroom_system, 8 * GIB);
-        assert_eq!(report.headroom_accelerator, 8 * GIB);
-        // The same figures on separate resources: two independent budgets,
-        // both loads fit without eviction.
-        let separate = MemoryCapacity::new(32 * GIB, 16 * GIB, 32 * GIB, 16 * GIB, false);
-        let mut ledger = ResidencyLedger::new(BudgetPolicy::new(ResourceMode::Standard, separate));
-        assert!(ledger.load("decode-engine", 10 * GIB, 0).is_ok());
-        let report = ledger.load("gpu-buffer", 0, 8 * GIB).unwrap();
-        assert!(report.evicted.is_empty());
-        assert_eq!(ledger.resident_system(), 10 * GIB);
-        assert_eq!(ledger.resident_accelerator(), 8 * GIB);
-        // A combined load still respects the single-pool ceiling.
-        let mut ledger = ResidencyLedger::new(BudgetPolicy::new(ResourceMode::Standard, unified));
-        let failure = ledger.load("whole-pipeline", 12 * GIB, 6 * GIB).unwrap_err();
-        assert_eq!(failure.binding, BudgetBinding::Unified);
-        assert_eq!(failure.ceiling, 16 * GIB);
-        assert_eq!(failure.resident, 0);
-    }
-
-    #[test]
-    fn ledger_enforces_standard_budget_and_evicts_least_recently_used() {
-        let mut ledger = ResidencyLedger::new(BudgetPolicy::new(ResourceMode::Standard, capacity(32 * GIB)));
-        assert!(ledger.load("alpha", 8 * GIB, 0).is_ok());
-        assert!(ledger.load("bravo", 8 * GIB, 0).is_ok());
-        // Exactly at the 16 GB ceiling.
-        assert_eq!(ledger.resident_system(), 16 * GIB);
-        assert_eq!(ledger.headroom_system(), 0);
-        // One more gigabyte evicts the least recently used module.
-        let report = ledger.load("charlie", 1 * GIB, 0).unwrap();
-        assert_eq!(report.evicted, vec!["alpha".to_owned()]);
-        assert_eq!(ledger.resident_system(), 9 * GIB);
-        assert_eq!(ledger.headroom_system(), 7 * GIB);
-        // Touching a module protects it from eviction.
-        assert!(ledger.touch("bravo"));
-        let report = ledger.load("delta", 8 * GIB, 0).unwrap();
-        assert_eq!(report.evicted, vec!["charlie".to_owned()]);
-        assert_eq!(ledger.resident_system(), 16 * GIB);
-        assert!(!ledger.touch("missing"));
-    }
-
-    #[test]
-    fn oversized_module_fails_atomically() {
-        let mut ledger = ResidencyLedger::new(BudgetPolicy::new(ResourceMode::Standard, capacity(32 * GIB)));
-        assert!(ledger.load("alpha", 8 * GIB, 0).is_ok());
-        assert!(ledger.load("bravo", 8 * GIB, 0).is_ok());
-        assert!(ledger.load("charlie", 1 * GIB, 0).is_ok());
-        // 20 GB cannot fit a 16 GB ceiling even with everything evicted.
-        let failure = ledger.load("whole-film", 20 * GIB, 0).unwrap_err();
-        assert_eq!(failure.name, "whole-film");
-        assert_eq!(failure.system_bytes, 20 * GIB);
-        assert_eq!(failure.binding, BudgetBinding::System);
-        assert_eq!(failure.ceiling, 16 * GIB);
-        assert_eq!(failure.resident, 9 * GIB);
-        assert_eq!(failure.evicted, vec!["bravo".to_owned(), "charlie".to_owned()]);
-        // The failed attempt disturbed nothing.
-        assert_eq!(ledger.resident_system(), 9 * GIB);
-        let names: Vec<String> = ledger.resident_modules().into_iter().map(|r| r.name).collect();
-        assert_eq!(names, vec!["bravo".to_owned(), "charlie".to_owned()]);
-        // The budget still works afterwards.
-        assert!(ledger.load("small", 4 * GIB, 0).is_ok());
-        assert_eq!(ledger.resident_system(), 13 * GIB);
-    }
-
-    #[test]
-    fn performance_budget_admits_more_and_switching_back_enforces() {
-        let mut ledger = ResidencyLedger::new(BudgetPolicy::new(ResourceMode::Performance, capacity(32 * GIB)));
-        assert!(ledger.load("alpha", 8 * GIB, 0).is_ok());
-        assert!(ledger.load("bravo", 8 * GIB, 0).is_ok());
-        assert!(ledger.load("charlie", 8 * GIB, 0).is_ok());
-        assert_eq!(ledger.resident_system(), 24 * GIB);
-        // 32 GB exceeds the 30 GB Performance ceiling: the oldest goes.
-        let report = ledger.load("delta", 8 * GIB, 0).unwrap();
-        assert_eq!(report.evicted, vec!["alpha".to_owned()]);
-        assert_eq!(ledger.resident_system(), 24 * GIB);
-        // Switching back to Standard enforces the 16 GB ceiling.
-        let mode = ledger.set_mode(ResourceMode::Standard);
-        assert_eq!(mode.mode, ResourceMode::Standard);
-        assert_eq!(mode.evicted, vec!["bravo".to_owned()]);
-        assert_eq!(mode.resident_system, 16 * GIB);
-        assert_eq!(mode.ceiling_system, 16 * GIB);
-        let names: Vec<String> = ledger.resident_modules().into_iter().map(|r| r.name).collect();
-        assert_eq!(names, vec!["charlie".to_owned(), "delta".to_owned()]);
-    }
-
-    #[test]
-    fn on_demand_cycle_restores_headroom() {
-        let cap = MemoryCapacity::new(32 * GIB, 16 * GIB, 8 * GIB, 4 * GIB, false);
-        let mut ledger = ResidencyLedger::new(BudgetPolicy::new(ResourceMode::Standard, cap));
-        let report = ledger.load("module", 4 * GIB, 2 * GIB).unwrap();
-        assert_eq!(report.resident_system, 4 * GIB);
-        assert_eq!(report.resident_accelerator, 2 * GIB);
-        assert_eq!(report.headroom_system, 12 * GIB);
-        assert_eq!(report.headroom_accelerator, 2 * GIB);
-        // Reloading a resident module refreshes it instead of counting twice.
-        let report = ledger.load("module", 4 * GIB, 2 * GIB).unwrap();
-        assert!(report.evicted.is_empty());
-        assert_eq!(ledger.resident_total(), 6 * GIB);
-        // Unloading restores the headroom.
-        assert!(ledger.unload("module"));
-        assert!(!ledger.unload("module"));
-        assert_eq!(ledger.resident_total(), 0);
-        assert_eq!(ledger.headroom_system(), 16 * GIB);
-        assert_eq!(ledger.headroom_accelerator(), 4 * GIB);
-    }
-
-    #[test]
-    fn zero_footprint_module_loads() {
-        let mut ledger = ResidencyLedger::new(BudgetPolicy::new(ResourceMode::Standard, capacity(32 * GIB)));
-        let report = ledger.load("pure-computation", 0, 0).unwrap();
-        assert_eq!(report.resident_system, 0);
-        assert_eq!(report.resident_accelerator, 0);
-        assert_eq!(ledger.resident_modules().len(), 1);
-        // It still participates in the order and can be released.
-        assert!(ledger.unload("pure-computation"));
-    }
-
-    #[test]
-    fn mode_parse_and_label() {
-        assert_eq!(ResourceMode::parse("standard"), Some(ResourceMode::Standard));
-        assert_eq!(ResourceMode::parse("STANDARD"), Some(ResourceMode::Standard));
-        assert_eq!(ResourceMode::parse("  performance "), Some(ResourceMode::Performance));
-        assert_eq!(ResourceMode::parse("PERFORMANCE"), Some(ResourceMode::Performance));
-        assert_eq!(ResourceMode::parse(" YOLO "), Some(ResourceMode::Yolo));
-        assert_eq!(ResourceMode::parse(""), None);
-        assert_eq!(ResourceMode::parse("economy"), None);
-        assert_eq!(ResourceMode::parse_strict("standard"), Some(ResourceMode::Standard));
-        assert_eq!(ResourceMode::parse_strict("performance"), Some(ResourceMode::Performance));
-        assert_eq!(ResourceMode::parse_strict("yolo"), Some(ResourceMode::Yolo));
-        assert_eq!(ResourceMode::parse_strict("YOLO"), None);
-        assert_eq!(ResourceMode::parse_strict("Standard"), None);
-        assert_eq!(ResourceMode::parse_strict(" yolo "), None);
-        assert_eq!(ResourceMode::default(), ResourceMode::Standard);
-        assert_eq!(ResourceMode::Standard.label(), "Standard");
-        assert_eq!(ResourceMode::Performance.label(), "Performance");
-        assert_eq!(ResourceMode::Yolo.label(), "YOLO");
-    }
-
-    #[test]
-    fn accelerator_budget_enforced_separately() {
-        let cap = MemoryCapacity::new(32 * GIB, 16 * GIB, 8 * GIB, 4 * GIB, false);
-        let mut ledger = ResidencyLedger::new(BudgetPolicy::new(ResourceMode::Standard, cap));
-        // 5 GB of accelerator memory exceeds the 4 GB Standard ceiling.
-        let failure = ledger.load("gpu-stage", 0, 5 * GIB).unwrap_err();
-        assert_eq!(failure.binding, BudgetBinding::Accelerator);
-        assert_eq!(failure.ceiling, 4 * GIB);
-        assert_eq!(failure.resident, 0);
-        // 4 GB fits and leaves the system budget untouched.
-        assert!(ledger.load("gpu-stage", 0, 4 * GIB).is_ok());
-        assert!(ledger.load("cpu-stage", 16 * GIB, 0).is_ok());
-        assert_eq!(ledger.resident_system(), 16 * GIB);
-        assert_eq!(ledger.resident_accelerator(), 4 * GIB);
-    }
-
-    #[test]
-    fn no_accelerator_budget_when_unmeasured() {
-        for mode in [ResourceMode::Standard, ResourceMode::Performance] {
-            let mut ledger = ResidencyLedger::new(BudgetPolicy::new(mode, capacity(32 * GIB)));
-            let failure = ledger.load("gpu-stage", 0, 1 * GIB).unwrap_err();
-            assert_eq!(failure.binding, BudgetBinding::Accelerator);
-            assert_eq!(failure.ceiling, 0);
-        }
-    }
-
-    #[test]
-    fn capacity_and_reserve_changes_enforce() {
-        let mut ledger = ResidencyLedger::new(BudgetPolicy::new(ResourceMode::Standard, capacity(32 * GIB)));
-        assert!(ledger.load("alpha", 8 * GIB, 0).is_ok());
-        assert!(ledger.load("bravo", 8 * GIB, 0).is_ok());
-        // A smaller measured system evicts down to the new half.
-        let report = ledger.set_capacity(capacity(16 * GIB));
-        assert_eq!(report.evicted, vec!["alpha".to_owned()]);
-        assert_eq!(report.resident_system, 8 * GIB);
-        assert_eq!(report.ceiling_system, 8 * GIB);
-        // A larger reservation in Performance lowers the ceiling to Standard.
-        let mut ledger = ResidencyLedger::new(BudgetPolicy::new(ResourceMode::Performance, capacity(32 * GIB)));
-        assert!(ledger.load("alpha", 20 * GIB, 0).is_ok());
-        let report = ledger.set_reserve(20 * GIB);
-        assert_eq!(report.ceiling_system, 16 * GIB);
-        assert_eq!(report.evicted, vec!["alpha".to_owned()]);
-        // Removing the reservation again raises the ceiling; nothing to evict.
-        let report = ledger.set_reserve(0);
-        assert!(report.evicted.is_empty());
-        assert_eq!(report.ceiling_system, 32 * GIB);
-    }
-
-    #[test]
-    fn saturating_arithmetic_holds_under_extreme_figures() {
-        let cap = MemoryCapacity::new(u64::MAX, u64::MAX, u64::MAX, u64::MAX, false);
-        let policy = BudgetPolicy::new(ResourceMode::Standard, cap);
-        assert_eq!(policy.system_ceiling(), u64::MAX / 2);
-        let policy = BudgetPolicy::new(ResourceMode::Performance, cap);
-        assert_eq!(policy.system_ceiling(), u64::MAX - DEFAULT_RESERVE_BYTES);
-        let half = u64::MAX / 2;
-        let mut ledger = ResidencyLedger::new(BudgetPolicy::new(ResourceMode::Standard, cap));
-        assert!(ledger.load("huge", half, 0).is_ok());
-        assert_eq!(ledger.resident_system(), half);
-        // One byte past half the maximum-width ceiling fails cleanly and
-        // leaves the resident module in place.
-        let failure = ledger.load("huger", half + 1, 0).unwrap_err();
-        assert_eq!(failure.ceiling, half);
-        assert_eq!(ledger.resident_system(), half);
-    }
-
-    #[test]
-    fn measure_reports_platform_memory() {
-        let measured = measure();
-        assert!(measured.system_total > 0, "platform memory unmeasured");
-        assert!(measured.system_available <= measured.system_total);
-        // Accelerator discovery belongs to the compute topology layer.
-        assert_eq!(measured.accelerator_total, 0);
-        assert!(!measured.unified);
-    }
-
-    #[test]
-    fn meminfo_parser_handles_real_layout_and_bad_input() {
-        let text = "MemTotal:       131760328 kB\n\
-                    MemFree:         1234567 kB\n\
-                    MemAvailable:    98765432 kB\n\
-                    SwapCached:            0 kB\n";
-        assert_eq!(
-            parse_meminfo(text),
-            Some((131760328 * 1024, 98765432 * 1024))
-        );
-        // A missing figure means unmeasured.
-        assert_eq!(parse_meminfo("MemTotal:  1000 kB\n"), None);
-        assert_eq!(parse_meminfo("MemAvailable: 1000 kB\n"), None);
-        assert_eq!(parse_meminfo(""), None);
-        // Malformed values mean unmeasured.
-        assert_eq!(parse_meminfo("MemTotal: abc kB\nMemAvailable: 5 kB\n"), None);
-        // Whitespace and extra fields are tolerated.
-        assert_eq!(
-            parse_meminfo("MemAvailable:512 kB\nMemTotal:1024 kB\nHugePages_Total: 0\n"),
-            Some((1024 * 1024, 512 * 1024))
-        );
-    }
-
-    #[test]
-    fn status_keeps_host_measured_total_separate_from_configured_ceiling() {
-        let host = MemoryCapacity::new(64 * GIB, 40 * GIB, 0, 0, false);
-        let policy = BudgetPolicy::with_ceiling(
-            ResourceMode::Standard,
-            host,
-            DEFAULT_RESERVE_BYTES,
-            Ceiling::Bytes(1 * GIB),
-        );
-        let ledger = ResidencyLedger::new(policy);
-        let status = ledger.status();
-        assert_eq!(status.measured_system_total, 64 * GIB);
-        assert_eq!(status.measured_system_available, 40 * GIB);
-        assert_eq!(status.ceiling, Ceiling::Bytes(1 * GIB));
-        assert_eq!(status.system_ceiling, 1 * GIB);
-        assert_eq!(status.ceiling_source, CeilingSource::Configured);
-    }
-
-    #[test]
-    fn capture_ring_budget_tracks_mode_and_configured_ceiling() {
-        let host = capacity(32 * GIB);
-        let default_ring = 256u64 << 20;
-        let standard = BudgetPolicy::new(ResourceMode::Standard, host);
-        assert_eq!(capture_ring_budget(&standard, default_ring), default_ring);
-        let performance = BudgetPolicy::new(ResourceMode::Performance, host);
-        assert_eq!(capture_ring_budget(&performance, default_ring), 30 * GIB);
-        let capped = BudgetPolicy::with_ceiling(
-            ResourceMode::Standard,
-            host,
-            DEFAULT_RESERVE_BYTES,
-            Ceiling::Bytes(4 * 1024 * 1024),
-        );
-        assert_eq!(capture_ring_budget(&capped, default_ring), 4 * 1024 * 1024);
-        let tiny_host = capacity(128 << 20);
-        let tiny_standard = BudgetPolicy::new(ResourceMode::Standard, tiny_host);
-        assert_eq!(capture_ring_budget(&tiny_standard, default_ring), 64 << 20);
-        let yolo = BudgetPolicy::new(ResourceMode::Yolo, tiny_host);
-        assert_eq!(capture_ring_budget(&yolo, default_ring), UNBOUNDED_CEILING);
-    }
-
-    #[test]
-    fn yolo_mode_lifts_all_ceilings_and_runtime_caps_and_standard_restores_half() {
-        assert_eq!(ResourceMode::parse("yolo"), Some(ResourceMode::Yolo));
-        assert_eq!(ResourceMode::parse("  YOLO "), Some(ResourceMode::Yolo));
-        assert_eq!(ResourceMode::Yolo.label(), "YOLO");
-        assert_eq!(ResourceMode::Yolo.key(), "yolo");
-        assert!(ResourceMode::Yolo.is_yolo());
-        assert!(!ResourceMode::Standard.is_yolo());
-        assert!(!ResourceMode::Performance.is_yolo());
-        assert!(ResourceMode::Standard.rank() < ResourceMode::Performance.rank());
-        assert!(ResourceMode::Performance.rank() < ResourceMode::Yolo.rank());
-
-        let host = MemoryCapacity::new(32 * GIB, 20 * GIB, 8 * GIB, 6 * GIB, false);
-        // Even with an explicit 1-byte ceiling and 4 GiB reserve configured,
-        // YOLO lifts all software memory ceilings and software reserve.
-        let yolo_policy = BudgetPolicy::with_ceiling(
-            ResourceMode::Yolo,
-            host,
-            4 * GIB,
-            Ceiling::Bytes(1),
-        );
-        assert_eq!(yolo_policy.system_ceiling(), UNBOUNDED_CEILING);
-        assert_eq!(yolo_policy.accelerator_ceiling(), UNBOUNDED_CEILING);
-        assert_eq!(yolo_policy.combined_ceiling(), UNBOUNDED_CEILING);
-        assert!(!yolo_policy.bounded());
-        assert_eq!(yolo_policy.effective_reserve(), 0);
-        assert_eq!(yolo_policy.effective_capacity(), host);
-
-        let std_limits = BudgetPolicy::new(ResourceMode::Standard, host).runtime_limits();
-        let yolo_limits = yolo_policy.runtime_limits();
-        assert_eq!(std_limits.mode, ResourceMode::Standard);
-        assert!(std_limits.queue_memory_capped);
-        assert!(!std_limits.software_caps_lifted);
-        assert!(!std_limits.accelerators_uncapped);
-        assert!(std_limits.io_sync_each_chunk);
-        assert_eq!(std_limits.io_chunk_bytes, 1 << 20);
-        assert_eq!(std_limits.parallel_encodes, 2);
-
-        assert_eq!(yolo_limits.mode, ResourceMode::Yolo);
-        assert!(!yolo_limits.queue_memory_capped);
-        assert!(yolo_limits.software_caps_lifted);
-        assert!(yolo_limits.accelerators_uncapped);
-        assert!(!yolo_limits.io_sync_each_chunk);
-        assert_eq!(yolo_limits.io_chunk_bytes, YOLO_DELIVERY_CHUNK_BYTES);
-        assert_eq!(yolo_limits.replay_ring_bytes, UNBOUNDED_CEILING);
-        assert_eq!(yolo_limits.parallel_encodes, host_cpu_cores());
-        assert_eq!(delivery_chunk_bytes(&yolo_policy, 1 << 20), YOLO_DELIVERY_CHUNK_BYTES);
-
-        // Ledger in YOLO admits workloads exceeding physical RAM & VRAM without eviction,
-        // and switching back to Standard immediately restores the 50% cap and evicts LRU.
-        let mut ledger = ResidencyLedger::new(BudgetPolicy::new(ResourceMode::Yolo, host));
-        let r1 = ledger.load("decode-huge", 28 * GIB, 10 * GIB).unwrap();
-        assert!(r1.evicted.is_empty());
-        let r2 = ledger.load("upscale-huge", 20 * GIB, 6 * GIB).unwrap();
-        assert!(r2.evicted.is_empty());
-        assert_eq!(ledger.resident_system(), 48 * GIB);
-        assert_eq!(ledger.resident_accelerator(), 16 * GIB);
-        assert!(!ledger.status().over_budget);
-
-        let back = ledger.set_mode(ResourceMode::Standard);
-        assert_eq!(back.mode, ResourceMode::Standard);
-        assert_eq!(back.ceiling_system, 16 * GIB);
-        assert_eq!(back.ceiling_accelerator, 4 * GIB);
-        assert_eq!(back.evicted, vec!["decode-huge".to_owned(), "upscale-huge".to_owned()]);
-        assert_eq!(ledger.resident_total(), 0);
+    fn report(&self, name: &str, evicted: Vec<String>) -> LoadReport {
+        self.report_for(&self.policy, name, evicted)
     }
 }

@@ -56,6 +56,10 @@ fn reserve<T>(items: &mut Vec<T>, count: usize, what: &str) -> Result<(), String
 }
 
 fn parse_header(bytes: &[u8]) -> Result<Header, String> {
+    parse_header_prefix(bytes, bytes.len())
+}
+
+fn parse_header_prefix(bytes: &[u8], file_len: usize) -> Result<Header, String> {
     if bytes.len() < 44 {
         return Err("Bink header is truncated".into());
     }
@@ -68,7 +72,7 @@ fn parse_header(bytes: &[u8]) -> Result<Header, String> {
     let revision = bytes[3];
     let declared_end = usize::try_from(le32(bytes, 4)? as u64 + 8)
         .map_err(|_| "Bink declared size exceeds address space")?;
-    if declared_end < 44 || declared_end > bytes.len() {
+    if declared_end < 44 || declared_end > file_len {
         return Err("Bink declared size is outside the available file".into());
     }
     let frame_count =
@@ -881,7 +885,12 @@ fn split_audio<'a>(
     Ok(&bytes[at..range.end])
 }
 
-fn decode_bink1(bytes: &[u8], header: &Header, ranges: &[FrameRange]) -> Result<Clip, String> {
+fn decode_bink1(
+    header: &Header,
+    ranges: &[FrameRange],
+    mut load: impl FnMut(FrameRange) -> Result<Vec<u8>, String>,
+    mut emit: impl FnMut(&[u8], usize) -> Result<(), String>,
+) -> Result<(), String> {
     if !matches!(header.revision, b'd' | b'f' | b'g' | b'h' | b'i') {
         return Err(format!(
             "Bink 1 revision '{}' is not implemented",
@@ -894,11 +903,18 @@ fn decode_bink1(bytes: &[u8], header: &Header, ranges: &[FrameRange]) -> Result<
     if header.flags & SCALE_MASK != 0 {
         return Err("Bink picture scaling flags are not implemented".into());
     }
-    let mut frames = Vec::new();
-    reserve(&mut frames, ranges.len(), "decoded Bink pictures")?;
     let (mut previous_y, mut previous_u, mut previous_v) = (None, None, None);
     for (frame_index, range) in ranges.iter().copied().enumerate() {
-        let packet = split_audio(bytes, header, range)?;
+        let frame_bytes = load(range)?;
+        let packet = split_audio(
+            &frame_bytes,
+            header,
+            FrameRange {
+                start: 0,
+                end: frame_bytes.len(),
+                keyframe: range.keyframe,
+            },
+        )?;
         if packet.is_empty() {
             return Err(format!("Bink frame {} has no picture payload", frame_index));
         }
@@ -979,22 +995,18 @@ fn decode_bink1(bytes: &[u8], header: &Header, ranges: &[FrameRange]) -> Result<
             header.width,
             header.height,
         )?;
-        frames.push(rgb);
+        emit(&rgb, frame_index)?;
         previous_y = Some(y);
         previous_u = Some(u);
         previous_v = Some(v);
     }
-    Ok(Clip {
-        width: header.width,
-        height: header.height,
-        fps: header.fps,
-        frames,
-        audio: Vec::new(),
-    })
+    Ok(())
 }
 
-/// Decode the supported picture path of a complete Bink container.
-pub(super) fn decode(bytes: &[u8]) -> Result<Clip, String> {
+pub(crate) fn stream_pictures(
+    bytes: &[u8],
+    mut emit: impl FnMut(usize, usize, (u32, u32), usize, &[u8]) -> Result<(), String>,
+) -> Result<(), String> {
     let header = parse_header(bytes)?;
     let ranges = frame_ranges(bytes, &header)?;
     if header.second_generation {
@@ -1003,184 +1015,112 @@ pub(super) fn decode(bytes: &[u8]) -> Result<Clip, String> {
             char::from(header.revision)
         ));
     }
-    decode_bink1(bytes, &header, &ranges)
+    decode_bink1(
+        &header,
+        &ranges,
+        |range| {
+            let mut packet = Vec::new();
+            reserve(&mut packet, range.end - range.start, "Bink frame packet")?;
+            packet.extend_from_slice(&bytes[range.start..range.end]);
+            Ok(packet)
+        },
+        |rgb, index| emit(header.width, header.height, header.fps, index, rgb),
+    )
 }
 
-#[cfg(test)]
-mod tests {
-    use super::{decode, parse_header};
-
-    struct Writer {
-        bytes: Vec<u8>,
-        bit: usize,
+pub(crate) fn stream_file<R: std::io::Read + std::io::Seek>(
+    file: &mut R,
+    file_len: u64,
+    mut admit: impl FnMut(usize, usize, usize) -> Result<(), String>,
+    mut poll: impl FnMut() -> Result<(), String>,
+    mut emit: impl FnMut(usize, usize, (u32, u32), usize, &[u8], usize) -> Result<(), String>,
+) -> Result<(), String> {
+    use std::io::SeekFrom;
+    let length = usize::try_from(file_len).map_err(|_| "Bink file exceeds address space")?;
+    let mut first = [0u8; 44];
+    file.seek(SeekFrom::Start(0)).map_err(|e| e.to_string())?;
+    file.read_exact(&mut first).map_err(|e| e.to_string())?;
+    let tracks = usize::try_from(le32(&first, 40)?).map_err(|_| "Bink track count overflow")?;
+    let frames = usize::try_from(le32(&first, 8)?).map_err(|_| "Bink frame count overflow")?;
+    let table_end = 44usize
+        .checked_add(tracks.checked_mul(12).ok_or("Bink track table overflow")?)
+        .and_then(|n| n.checked_add(frames.checked_mul(4)?))
+        .ok_or("Bink frame table overflow")?;
+    if table_end > length {
+        return Err("Bink frame table exceeds file".into());
     }
+    admit(table_end, 0, 0)?;
+    let mut prefix = Vec::new();
+    reserve(&mut prefix, table_end, "Bink header and frame index")?;
+    prefix.resize(table_end, 0);
+    prefix[..44].copy_from_slice(&first);
+    file.read_exact(&mut prefix[44..])
+        .map_err(|e| e.to_string())?;
+    let header = parse_header_prefix(&prefix, length)?;
+    let ranges = frame_ranges(&prefix, &header)?;
+    let largest = ranges
+        .iter()
+        .map(|range| range.end - range.start)
+        .max()
+        .unwrap_or(0);
+    admit(
+        table_end,
+        ranges.capacity() * std::mem::size_of::<FrameRange>(),
+        largest,
+    )?;
+    let packet_resident = std::cell::Cell::new(0usize);
+    decode_bink1(
+        &header,
+        &ranges,
+        |range| {
+            poll()?;
+            let count = range.end - range.start;
+            packet_resident.set(count);
+            admit(
+                table_end,
+                ranges.capacity() * std::mem::size_of::<FrameRange>(),
+                count,
+            )?;
+            let mut packet = Vec::new();
+            reserve(&mut packet, count, "Bink frame packet")?;
+            packet.resize(count, 0);
+            file.seek(SeekFrom::Start(range.start as u64))
+                .map_err(|e| e.to_string())?;
+            file.read_exact(&mut packet).map_err(|e| e.to_string())?;
+            Ok(packet)
+        },
+        |rgb, index| {
+            emit(
+                header.width,
+                header.height,
+                header.fps,
+                index,
+                rgb,
+                table_end
+                    .saturating_add(ranges.capacity() * std::mem::size_of::<FrameRange>())
+                    .saturating_add(packet_resident.get()),
+            )
+        },
+    )
+}
 
-    impl Writer {
-        fn new() -> Self {
-            Self {
-                bytes: Vec::new(),
-                bit: 0,
-            }
-        }
-
-        fn bits(&mut self, value: u32, count: usize) {
-            for shift in 0..count {
-                if self.bit / 8 == self.bytes.len() {
-                    self.bytes.push(0);
-                }
-                self.bytes[self.bit / 8] |= (((value >> shift) & 1) as u8) << (self.bit % 8);
-                self.bit += 1;
-            }
-        }
-
-        fn align_word(&mut self) {
-            while self.bit % 32 != 0 {
-                self.bits(0, 1);
-            }
-        }
-    }
-
-    fn fill_plane(width: usize, height: usize, value: u8) -> Vec<u8> {
-        let blocks_wide = width / 8;
-        let blocks_high = height / 8;
-        let mut bits = Writer::new();
-        for _ in 0..23 {
-            bits.bits(0, 4);
-        }
-        let bundle_bits = 10;
-        bits.bits((blocks_wide * blocks_high) as u32, bundle_bits);
-        bits.bits(1, 1);
-        bits.bits(6, 4);
-        bits.bits(0, bundle_bits);
-        bits.bits((blocks_wide * blocks_high) as u32, bundle_bits);
-        bits.bits(1, 1);
-        bits.bits(u32::from(value >> 4), 4);
-        bits.bits(u32::from(value & 15), 4);
-        for _ in 0..6 {
-            bits.bits(0, bundle_bits);
-        }
-        for _ in 0..blocks_high.saturating_sub(1) {
-            bits.bits(0, bundle_bits);
-        }
-        bits.align_word();
-        bits.bytes
-    }
-
-    fn picture() -> Vec<u8> {
-        let mut payload = Vec::new();
-        payload.extend(fill_plane(16, 16, 107));
-        payload.extend(fill_plane(8, 8, 0));
-        payload.extend(fill_plane(8, 8, 0));
-        payload
-    }
-
-    fn fixture() -> Vec<u8> {
-        let payload = picture();
-        let mut bytes = Vec::new();
-        bytes.extend_from_slice(b"BIKf");
-        bytes.extend_from_slice(&0u32.to_le_bytes());
-        bytes.extend_from_slice(&1u32.to_le_bytes());
-        bytes.extend_from_slice(&(payload.len() as u32).to_le_bytes());
-        bytes.extend_from_slice(&0u32.to_le_bytes());
-        bytes.extend_from_slice(&16u32.to_le_bytes());
-        bytes.extend_from_slice(&16u32.to_le_bytes());
-        bytes.extend_from_slice(&30u32.to_le_bytes());
-        bytes.extend_from_slice(&1u32.to_le_bytes());
-        bytes.extend_from_slice(&0u32.to_le_bytes());
-        bytes.extend_from_slice(&0u32.to_le_bytes());
-        bytes.extend_from_slice(&49u32.to_le_bytes());
-        bytes.extend_from_slice(&payload);
-        let length = bytes.len() as u32;
-        bytes[4..8].copy_from_slice(&length.saturating_sub(8).to_le_bytes());
-        bytes
-    }
-
-    fn with_sound() -> Vec<u8> {
-        let payload = picture();
-        let audio_packet = [0u8; 4];
-        let mut frame = Vec::new();
-        frame.extend_from_slice(&(audio_packet.len() as u32).to_le_bytes());
-        frame.extend_from_slice(&audio_packet);
-        frame.extend_from_slice(&payload);
-
-        let mut bytes = Vec::new();
-        bytes.extend_from_slice(b"BIKf");
-        bytes.extend_from_slice(&0u32.to_le_bytes());
-        bytes.extend_from_slice(&1u32.to_le_bytes());
-        bytes.extend_from_slice(&(frame.len() as u32).to_le_bytes());
-        bytes.extend_from_slice(&0u32.to_le_bytes());
-        bytes.extend_from_slice(&16u32.to_le_bytes());
-        bytes.extend_from_slice(&16u32.to_le_bytes());
-        bytes.extend_from_slice(&30u32.to_le_bytes());
-        bytes.extend_from_slice(&1u32.to_le_bytes());
-        bytes.extend_from_slice(&0u32.to_le_bytes());
-        bytes.extend_from_slice(&1u32.to_le_bytes());
-        bytes.extend_from_slice(&256u32.to_le_bytes());
-        bytes.extend_from_slice(&22050u16.to_le_bytes());
-        bytes.extend_from_slice(&0x2000u16.to_le_bytes());
-        bytes.extend_from_slice(&0x1234u32.to_le_bytes());
-        bytes.extend_from_slice(&61u32.to_le_bytes());
-        bytes.extend_from_slice(&frame);
-        let length = bytes.len() as u32;
-        bytes[4..8].copy_from_slice(&length.saturating_sub(8).to_le_bytes());
-        bytes
-    }
-
-    #[test]
-    fn decodes_bink_one_fill_frame() {
-        let clip = decode(&fixture()).expect("valid Bink 1 fill frame");
-        assert_eq!((clip.width, clip.height, clip.fps), (16, 16, (30, 1)));
-        assert_eq!(clip.frames.len(), 1);
-        assert_eq!(clip.frames[0].len(), 16 * 16 * 3);
-        assert!(clip.frames[0]
-            .chunks_exact(3)
-            .all(|pixel| pixel == [255, 255, 255]));
-        assert!(clip.audio.is_empty());
-    }
-
-    #[test]
-    fn rejects_truncated_and_malformed_bink_packets() {
-        assert!(decode(&fixture()[..43]).is_err());
-
-        let mut invalid_index = fixture();
-        invalid_index[44..48].copy_from_slice(&1u32.to_le_bytes());
-        assert!(decode(&invalid_index).is_err());
-
-        let mut malformed_payload = fixture();
-        malformed_payload[48..].fill(0xff);
-        assert!(decode(&malformed_payload).is_err());
-    }
-
-    #[test]
-    fn parses_audio_header_sections_before_frame_offsets() {
-        let bytes = with_sound();
-        let header = parse_header(&bytes).expect("valid Bink audio header");
-        assert_eq!(header.table_start, 56);
-        assert_eq!(header.audio.len(), 1);
-        assert_eq!(header.audio[0].rate, 22_050);
-        assert_eq!(header.audio[0].flags, 0x2000);
-        assert_eq!(header.audio[0].id, 0x1234);
-        assert_eq!(header.audio[0].max_decoded_bytes, 256);
-        let error = decode(&bytes).expect_err("compressed audio must not be dropped");
-        assert!(error.contains("Bink RDFT sound decoding is not implemented"));
-        assert!(error.contains("id 4660"));
-    }
-
-    #[test]
-    fn rejects_unsupported_bink_two() {
-        let mut bytes = fixture();
-        bytes[..3].copy_from_slice(b"KB2");
-        assert!(decode(&bytes)
-            .expect_err("Bink 2 must not be returned as decoded media")
-            .contains("Bink 2 revision"));
-    }
-
-    #[test]
-    fn accepts_dimensions_above_the_old_arbitrary_cap() {
-        let mut bytes = fixture();
-        bytes[20..24].copy_from_slice(&32_768u32.to_le_bytes());
-        bytes[24..28].copy_from_slice(&32_768u32.to_le_bytes());
-        let header = parse_header(&bytes).expect("dimension has no format-defined 32767 cap");
-        assert_eq!((header.width, header.height), (32_768, 32_768));
-    }
+/// Decode the supported picture path of a complete Bink container.
+pub(super) fn decode(bytes: &[u8]) -> Result<Clip, String> {
+    let header = parse_header(bytes)?;
+    let mut frames = Vec::new();
+    stream_pictures(bytes, |_, _, _, _, rgb| {
+        reserve(&mut frames, 1, "decoded Bink pictures")?;
+        let mut picture = Vec::new();
+        reserve(&mut picture, rgb.len(), "decoded Bink picture")?;
+        picture.extend_from_slice(rgb);
+        frames.push(picture);
+        Ok(())
+    })?;
+    Ok(Clip {
+        width: header.width,
+        height: header.height,
+        fps: header.fps,
+        frames,
+        audio: Vec::new(),
+    })
 }

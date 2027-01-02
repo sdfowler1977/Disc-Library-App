@@ -1,2 +1,37 @@
+# Build outputs and caches
 target/
+.lane-target/
+.lane-scratch/
+.base-scratch/
+
+# Lane scratch, job-local tests, and logs
 bloat/
+
+# Agent metadata and local scratch
+.qwen/
+.claude/
+.cursor/
+.codex/
+.windsurf/
+.agent/
+
+# Disallowed doc trees, test trees, examples, and stale root artifacts
+docs/
+design/
+tests/
+examples/
+tools/
+integrations/
+Linux*.md
+BUILD_PLAN.md
+Build.md
+Node.md
+Protocol.md
+UPSTREAM_*.md
+/master
+/vhs
+/Install Linux.sh
+/catalog.tsv
+/specials.tsv
+/disc-library-node.service
+*.before-0.4.41

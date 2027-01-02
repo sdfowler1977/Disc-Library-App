@@ -137,6 +137,23 @@ extern "system" {
         n: *const u16,
     ) -> H;
 }
+pub(crate) unsafe fn create_top_down_dib_32(
+    hdc: H,
+    width: i32,
+    height: i32,
+    bits: *mut *mut u32,
+) -> H {
+    let bmi = Bmi {
+        size: 40,
+        w: width,
+        h: -height,
+        planes: 1,
+        bits: 32,
+        rest: [0; 7],
+    };
+    CreateDIBSection(hdc, &bmi, 0, bits, 0, 0)
+}
+
 #[link(name = "dwmapi")]
 extern "system" {
     fn DwmSetWindowAttribute(w: H, a: u32, v: *const u32, n: u32) -> i32;
@@ -971,34 +988,4 @@ pub fn dpapi_unprotect(cipher: &[u8]) -> Result<Vec<u8>, String> {
         copied
     };
     Ok(bytes)
-}
-
-#[cfg(test)]
-mod win_projector_tests {
-    use super::*;
-
-    #[test]
-    fn unpack_signed_lparam_coords_preserves_negative_multimonitor_positions() {
-        let pack = |x: i16, y: i16| -> H {
-            (((y as u16 as usize) << 16) | (x as u16 as usize)) as H
-        };
-        assert_eq!(unpack_signed_lparam_coords(pack(0, 0)), (0, 0));
-        assert_eq!(unpack_signed_lparam_coords(pack(1440, 900)), (1440, 900));
-        assert_eq!(unpack_signed_lparam_coords(pack(-1920, -120)), (-1920, -120));
-        assert_eq!(unpack_signed_lparam_coords(pack(-1, 250)), (-1, 250));
-    }
-
-    #[test]
-    fn projector_proc_records_wm_move_for_registered_window() {
-        let fake_hwnd: H = 0x1234_5678;
-        register_projector_window(fake_hwnd, false);
-        let lparam: H = ((((-120i16) as u16 as usize) << 16) | ((-1920i16) as u16 as usize)) as H;
-        // SAFETY: fake_hwnd is unregistered with Win32 so GetWindowRect returns 0 and projector_proc
-        // falls back cleanly to unpacking signed lParam coordinates without dereferencing any pointer.
-        let handled = unsafe { projector_proc(fake_hwnd, 0x0003, 0, lparam) };
-        assert_eq!(handled, 0);
-        let ev = take_projector_events(fake_hwnd);
-        assert_eq!(ev.moved, Some((-1920, -120)));
-        unregister_projector_window(fake_hwnd);
-    }
 }

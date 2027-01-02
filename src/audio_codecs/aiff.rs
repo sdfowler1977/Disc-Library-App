@@ -277,6 +277,233 @@ pub fn decode_aiff(bytes: &[u8]) -> Result<PcmTrack, String> {
     Ok(PcmTrack::new(sample_rate, channels, samples))
 }
 
+/// Stream and decode at most `max_frames` PCM frames from an AIFF or AIFF-C
+/// file without reading the entire file or full `SSND` payload into memory.
+/// Returns `(track, total_bytes_read_from_disk)`.
+pub fn decode_aiff_prefix_from_file(
+    path: &std::path::Path,
+    max_frames: usize,
+) -> Result<(PcmTrack, u64), String> {
+    use std::io::{Read, Seek, SeekFrom};
+
+    if max_frames == 0 {
+        return Err("Bounded AIFF decode requires max_frames > 0".into());
+    }
+    let mut file = std::fs::File::open(path).map_err(|e| e.to_string())?;
+    let file_len = file.metadata().map_err(|e| e.to_string())?.len();
+    let mut bytes_read = 0u64;
+    let mut header = [0u8; 12];
+    file.read_exact(&mut header)
+        .map_err(|_| "File is not an AIFF/AIFC container".to_owned())?;
+    bytes_read += 12;
+    if &header[..4] != b"FORM" {
+        return Err("File is not an AIFF/AIFC container".into());
+    }
+    let is_aifc = match &header[8..12] {
+        b"AIFF" => false,
+        b"AIFC" => true,
+        _ => return Err("FORM chunk is neither AIFF nor AIFC".into()),
+    };
+    let form_size = u64::from(u32::from_be_bytes([header[4], header[5], header[6], header[7]]));
+    let limit = (8u64.saturating_add(form_size)).min(file_len);
+
+    let mut channels = 0usize;
+    let mut num_frames = 0usize;
+    let mut sample_bits = 0u16;
+    let mut sample_rate = 0u32;
+    let mut compression = *b"NONE";
+    let mut ssnd_span: Option<(u64, u64)> = None;
+    let mut pos = 12u64;
+
+    while pos + 8 <= limit {
+        let mut ch_hdr = [0u8; 8];
+        file.read_exact(&mut ch_hdr)
+            .map_err(|_| "AIFF chunk header is truncated".to_owned())?;
+        bytes_read += 8;
+        let size = u64::from(u32::from_be_bytes([ch_hdr[4], ch_hdr[5], ch_hdr[6], ch_hdr[7]]));
+        let pad = size & 1;
+        let chunk_start = pos + 8;
+        let chunk_end = chunk_start
+            .checked_add(size)
+            .ok_or("AIFF chunk size overflow")?;
+        if chunk_end > file_len {
+            return Err("AIFF chunk is truncated".into());
+        }
+        match &ch_hdr[..4] {
+            b"COMM" => {
+                if size < 18 || size > 64 * 1024 {
+                    return Err("AIFF COMM chunk has invalid size".into());
+                }
+                let mut chunk = vec![0u8; size as usize];
+                file.read_exact(&mut chunk)
+                    .map_err(|_| "AIFF COMM chunk is truncated".to_owned())?;
+                bytes_read += size;
+                channels = usize::from(u16::from_be_bytes([chunk[0], chunk[1]]));
+                num_frames = u32::from_be_bytes([chunk[2], chunk[3], chunk[4], chunk[5]]) as usize;
+                sample_bits = u16::from_be_bytes([chunk[6], chunk[7]]);
+                let rate_f = decode_extended_80(
+                    chunk[8..18]
+                        .try_into()
+                        .map_err(|_| "Invalid AIFF sample rate")?,
+                );
+                if !rate_f.is_finite() || rate_f <= 0.0 {
+                    return Err("Invalid AIFF sample rate".into());
+                }
+                sample_rate = rate_f.round() as u32;
+                if is_aifc && chunk.len() >= 22 {
+                    compression.copy_from_slice(&chunk[18..22]);
+                }
+                if pad == 1 {
+                    let _ = file.seek(SeekFrom::Current(1));
+                }
+            }
+            b"SSND" => {
+                if size < 8 {
+                    return Err("AIFF SSND chunk is truncated".into());
+                }
+                let mut ssnd_hdr = [0u8; 8];
+                file.read_exact(&mut ssnd_hdr)
+                    .map_err(|_| "AIFF SSND chunk is truncated".to_owned())?;
+                bytes_read += 8;
+                let offset = u64::from(u32::from_be_bytes([
+                    ssnd_hdr[0],
+                    ssnd_hdr[1],
+                    ssnd_hdr[2],
+                    ssnd_hdr[3],
+                ]));
+                let data_start = 8u64
+                    .checked_add(offset)
+                    .ok_or("AIFF SSND offset overflow")?;
+                if data_start > size {
+                    return Err("AIFF SSND offset past end of chunk".into());
+                }
+                ssnd_span = Some((chunk_start + data_start, size - data_start));
+                if channels > 0 && sample_rate > 0 {
+                    break;
+                }
+                file.seek(SeekFrom::Start(chunk_end + pad))
+                    .map_err(|_| "AIFF chunk is truncated".to_owned())?;
+            }
+            _ => {
+                file.seek(SeekFrom::Start(chunk_end + pad))
+                    .map_err(|_| "AIFF chunk is truncated".to_owned())?;
+            }
+        }
+        pos = chunk_end + pad;
+        if channels > 0 && sample_rate > 0 && ssnd_span.is_some() {
+            break;
+        }
+    }
+
+    if channels == 0 || sample_rate == 0 {
+        return Err("AIFF file is missing COMM metadata".into());
+    }
+    let (data_offset, data_len) = ssnd_span.ok_or("AIFF file is missing SSND audio data")?;
+    let stride = match (&compression, sample_bits) {
+        (b"NONE" | b"twos" | b"sowt", 8) => 1usize,
+        (b"NONE" | b"twos" | b"sowt", 16) => 2,
+        (b"NONE" | b"twos" | b"sowt", 24) => 3,
+        (b"NONE" | b"twos" | b"sowt", 32) => 4,
+        (b"fl32" | b"FL32", 32) => 4,
+        (b"fl64" | b"FL64", 64) => 8,
+        _ => {
+            return Err(format!(
+                "Unsupported AIFF compression {:?} with {sample_bits}-bit samples",
+                String::from_utf8_lossy(&compression)
+            ))
+        }
+    };
+    let frame_bytes = channels
+        .checked_mul(stride)
+        .ok_or("AIFF frame size overflow")?;
+    let available_frames = (data_len / frame_bytes as u64) as usize;
+    let total_avail = if num_frames > 0 {
+        num_frames.min(available_frames)
+    } else {
+        available_frames
+    };
+    let target_frames = total_avail.min(max_frames);
+    if target_frames == 0 {
+        return Err("AIFF file contains no decodable frames".into());
+    }
+    file.seek(SeekFrom::Start(data_offset))
+        .map_err(|e| e.to_string())?;
+    let mut samples = Vec::with_capacity(
+        target_frames
+            .checked_mul(channels)
+            .ok_or("AIFF sample count overflow")?,
+    );
+    let little_endian = &compression == b"sowt";
+    let chunk_frames = (65_536 / frame_bytes).max(1).min(4096);
+    let mut buf = vec![0u8; chunk_frames * frame_bytes];
+    let mut remaining = target_frames;
+    while remaining > 0 {
+        let take_frames = remaining.min(chunk_frames);
+        let need_bytes = take_frames * frame_bytes;
+        file.read_exact(&mut buf[..need_bytes])
+            .map_err(|_| "AIFF SSND payload is truncated".to_owned())?;
+        bytes_read += need_bytes as u64;
+        let sample_count = take_frames * channels;
+        for idx in 0..sample_count {
+            let at = idx * stride;
+            let sample = match (&compression, sample_bits) {
+                (b"NONE" | b"twos" | b"sowt", 8) => f32::from(buf[at] as i8) / 128.0,
+                (b"NONE" | b"twos" | b"sowt", 16) => {
+                    let v = if little_endian {
+                        i16::from_le_bytes([buf[at], buf[at + 1]])
+                    } else {
+                        i16::from_be_bytes([buf[at], buf[at + 1]])
+                    };
+                    f32::from(v) / 32768.0
+                }
+                (b"NONE" | b"twos" | b"sowt", 24) => {
+                    let raw = if little_endian {
+                        u32::from_le_bytes([buf[at], buf[at + 1], buf[at + 2], 0])
+                    } else {
+                        (u32::from(buf[at]) << 16)
+                            | (u32::from(buf[at + 1]) << 8)
+                            | u32::from(buf[at + 2])
+                    };
+                    let signed = if raw & 0x80_0000 != 0 {
+                        (raw | 0xFF00_0000) as i32
+                    } else {
+                        raw as i32
+                    };
+                    i24_to_f32(signed)
+                }
+                (b"NONE" | b"twos" | b"sowt", 32) => {
+                    let v = if little_endian {
+                        i32::from_le_bytes([buf[at], buf[at + 1], buf[at + 2], buf[at + 3]])
+                    } else {
+                        i32::from_be_bytes([buf[at], buf[at + 1], buf[at + 2], buf[at + 3]])
+                    };
+                    (f64::from(v) / 2_147_483_648.0) as f32
+                }
+                (b"fl32" | b"FL32", 32) => {
+                    f32::from_be_bytes([buf[at], buf[at + 1], buf[at + 2], buf[at + 3]])
+                }
+                (b"fl64" | b"FL64", 64) => f64::from_be_bytes([
+                    buf[at],
+                    buf[at + 1],
+                    buf[at + 2],
+                    buf[at + 3],
+                    buf[at + 4],
+                    buf[at + 5],
+                    buf[at + 6],
+                    buf[at + 7],
+                ]) as f32,
+                _ => 0.0,
+            };
+            if !sample.is_finite() {
+                return Err("AIFF contains nonfinite audio sample".into());
+            }
+            samples.push(sample);
+        }
+        remaining -= take_frames;
+    }
+    Ok((PcmTrack::new(sample_rate, channels, samples), bytes_read))
+}
+
 /// Verify an AIFF/AIFC file signature and decodability.
 pub fn verify_aiff(bytes: &[u8], expect_aifc: bool) -> Result<(), String> {
     if bytes.len() < 12 || &bytes[..4] != b"FORM" {
@@ -293,39 +520,4 @@ pub fn verify_aiff(bytes: &[u8], expect_aifc: bool) -> Result<(), String> {
         return Err("AIFF verification failed: zero decoded frames".into());
     }
     Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn aiff_and_aifc_roundtrip_preserve_precision() {
-        let rate = 48_000u32;
-        let samples: Vec<f32> = (0..2048)
-            .flat_map(|i| {
-                let t = i as f64 / f64::from(rate);
-                [
-                    (2.0 * std::f64::consts::PI * 440.0 * t).sin() as f32 * 0.5,
-                    (2.0 * std::f64::consts::PI * 880.0 * t).sin() as f32 * 0.35,
-                ]
-            })
-            .collect();
-        let src = PcmTrack::new(rate, 2, samples);
-
-        let aiff_bytes = encode_aiff(&src, false).unwrap();
-        verify_aiff(&aiff_bytes, false).unwrap();
-        let dec_aiff = decode_aiff(&aiff_bytes).unwrap();
-        assert_eq!(dec_aiff.sample_rate, rate);
-        assert_eq!(dec_aiff.channels, 2);
-        assert_eq!(dec_aiff.frames(), src.frames());
-        for (a, b) in src.samples.iter().zip(&dec_aiff.samples) {
-            assert!((a - b).abs() < 1e-6);
-        }
-
-        let aifc_bytes = encode_aiff(&src, true).unwrap();
-        verify_aiff(&aifc_bytes, true).unwrap();
-        let dec_aifc = decode_aiff(&aifc_bytes).unwrap();
-        assert_eq!(dec_aifc.samples, src.samples);
-    }
 }

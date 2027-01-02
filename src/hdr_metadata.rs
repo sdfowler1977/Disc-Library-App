@@ -1,0 +1,999 @@
+//! The high dynamic range signalling a movie carries.
+//!
+//! A picture tells a player three things about the light it holds: the
+//! colour it was graded in, the light of the display it was mastered on, and
+//! the light the picture itself reaches. The first travels in the colour
+//! description of the visual sample entry, the second in the mastering
+//! display colour volume, and the third in the content light level. A
+//! dual-layer high dynamic range picture adds its own configuration records,
+//! and a picture whose light moves from frame to frame carries the dynamic
+//! metadata of the high dynamic range volume it was mastered in.
+//!
+//! Every box and every message here is read and written by this module in
+//! plain safe Rust, with no dependency outside the tree:
+//!
+//! - the colour description (`colr`) in both its `nclx` and its `nclc` form;
+//! - the mastering display colour volume (`mdcv`);
+//! - the content light level (`clli`);
+//! - the HDR configuration and extension configuration records (`dvcC` and
+//!   `dvvC`), carried across byte for byte;
+//! - the dynamic metadata of a high dynamic range picture, which travels in
+//!   the bitstream inside a standard ITU-T T.35 user data registration
+//!   (SMPTE ST 2094-40).
+//!
+//! Only the numbers a player needs are read and written. No watermark, no
+//! location, no date and no name of an encoder ever enters a file through
+//! this module.
+
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+
+/// The result of an operation that can fail.
+pub type R<T> = Result<T, String>;
+
+// ---------------------------------------------------------------------------
+// The colour description
+// ---------------------------------------------------------------------------
+
+/// The colour description of a picture.
+///
+/// The description names the primaries the picture was graded in, the
+/// transfer function it was graded with, the matrix its colour was built
+/// with and the range it carries.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ColourInformation {
+    /// The primaries the picture was graded in.
+    pub primaries: u16,
+    /// The transfer function the picture was graded with.
+    pub transfer: u16,
+    /// The matrix the picture's colour was built with.
+    pub matrix: u16,
+    /// Whether the picture carries the full range.
+    pub full_range: bool,
+    /// Whether the description named the range at all.
+    ///
+    /// The `nclc` form names the primaries, the transfer and the matrix and
+    /// says nothing about the range; the `nclx` form names the range too.
+    pub ranged: bool,
+}
+
+impl ColourInformation {
+    /// The name of the primaries.
+    pub fn primaries_name(&self) -> Option<String> {
+        crate::media_pipeline::profile::primaries_name(self.primaries)
+    }
+
+    /// The name of the transfer function.
+    pub fn transfer_name(&self) -> Option<String> {
+        crate::media_pipeline::profile::transfer_name(self.transfer)
+    }
+
+    /// The name of the matrix.
+    pub fn matrix_name(&self) -> Option<String> {
+        crate::media_pipeline::profile::matrix_name(self.matrix)
+    }
+
+    /// Whether the description names a high dynamic range picture.
+    ///
+    /// A picture is high dynamic range when its transfer function is an HDR
+    /// transfer characteristic: the perceptual quantiser (PQ, ITU-T H.273
+    /// code 16) or hybrid log-gamma (HLG, ITU-T H.273 code 18). Wide-gamut
+    /// primaries or matrix coefficients (such as BT.2020 code 9 with SDR
+    /// transfer 14 or 15 per ITU-T H.Sup19 §7.2.4) do not by themselves make
+    /// a picture high dynamic range.
+    pub fn is_high_dynamic_range(&self) -> bool {
+        matches!(self.transfer, 16 | 18)
+    }
+}
+
+/// Read the colour description out of the body of a `colr` box.
+pub fn parse_colour(body: &[u8]) -> Option<ColourInformation> {
+    if body.len() < 10 {
+        return None;
+    }
+    let primaries = u16::from_be_bytes([body[4], body[5]]);
+    let transfer = u16::from_be_bytes([body[6], body[7]]);
+    let matrix = u16::from_be_bytes([body[8], body[9]]);
+    match &body[0..4] {
+        b"nclx" if body.len() >= 11 => Some(ColourInformation {
+            primaries,
+            transfer,
+            matrix,
+            full_range: body[10] & 0x80 != 0,
+            ranged: true,
+        }),
+        b"nclc" => Some(ColourInformation {
+            primaries,
+            transfer,
+            matrix,
+            full_range: false,
+            ranged: false,
+        }),
+        _ => None,
+    }
+}
+
+/// Build the body of a `colr` box that carries the description.
+pub fn colour_body(colour: &ColourInformation) -> Vec<u8> {
+    let mut body = Vec::with_capacity(11);
+    if colour.ranged {
+        body.extend_from_slice(b"nclx");
+        body.extend_from_slice(&colour.primaries.to_be_bytes());
+        body.extend_from_slice(&colour.transfer.to_be_bytes());
+        body.extend_from_slice(&colour.matrix.to_be_bytes());
+        body.push(if colour.full_range { 0x80 } else { 0x00 });
+    } else {
+        body.extend_from_slice(b"nclc");
+        body.extend_from_slice(&colour.primaries.to_be_bytes());
+        body.extend_from_slice(&colour.transfer.to_be_bytes());
+        body.extend_from_slice(&colour.matrix.to_be_bytes());
+    }
+    body
+}
+
+// ---------------------------------------------------------------------------
+// The mastering display colour volume
+// ---------------------------------------------------------------------------
+
+/// The colour volume of the display a picture was mastered on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MasteringDisplay {
+    /// The chromaticity of the red, green and blue primaries of the display.
+    pub display_primaries: [(u16, u16); 3],
+    /// The chromaticity of the white point of the display.
+    pub white_point: (u16, u16),
+    /// The highest light of the display, in units of 0.0001 cd/m²
+    /// (ten-thousandths of a candela per square metre, per ITU-T H.274 §8.9.2).
+    pub max_luminance: u32,
+    /// The lowest light of the display, in units of 0.0001 cd/m²
+    /// (ten-thousandths of a candela per square metre, per ITU-T H.274 §8.9.2).
+    pub min_luminance: u32,
+}
+
+/// Mastering display luminance raw code scale: 10,000 units per 1 cd/m²
+/// (0.0001 cd/m² per unit, per ITU-T H.274 §8.9.2 / SMPTE ST 2086).
+pub const MASTERING_LUMINANCE_UNITS_PER_CD_M2: u64 = 10_000;
+
+/// Format a raw mastering display luminance value (in 0.0001 cd/m² units) as an
+/// exact decimal candela-per-square-metre string without trailing fractional
+/// zeroes.
+pub fn format_mastering_luminance_cd_m2(raw_ten_thousandths: u64) -> String {
+    let whole = raw_ten_thousandths / MASTERING_LUMINANCE_UNITS_PER_CD_M2;
+    let frac = raw_ten_thousandths % MASTERING_LUMINANCE_UNITS_PER_CD_M2;
+    if frac == 0 {
+        format!("{whole}")
+    } else {
+        let mut frac_str = format!("{frac:04}");
+        while frac_str.ends_with('0') {
+            frac_str.pop();
+        }
+        format!("{whole}.{frac_str}")
+    }
+}
+
+impl MasteringDisplay {
+    /// The highest light of the display, in candelas per square metre (cd/m²).
+    pub fn max_luminance_cd_m2(&self) -> f64 {
+        f64::from(self.max_luminance) / MASTERING_LUMINANCE_UNITS_PER_CD_M2 as f64
+    }
+
+    /// The lowest light of the display, in candelas per square metre (cd/m²).
+    pub fn min_luminance_cd_m2(&self) -> f64 {
+        f64::from(self.min_luminance) / MASTERING_LUMINANCE_UNITS_PER_CD_M2 as f64
+    }
+}
+
+/// Read the mastering display colour volume out of the body of an `mdcv` box.
+pub fn parse_mastering(body: &[u8]) -> Option<MasteringDisplay> {
+    if body.len() < 24 {
+        return None;
+    }
+    let mut display_primaries = [(0u16, 0u16); 3];
+    for (index, slot) in display_primaries.iter_mut().enumerate() {
+        let at = index * 4;
+        *slot = (
+            u16::from_be_bytes([body[at], body[at + 1]]),
+            u16::from_be_bytes([body[at + 2], body[at + 3]]),
+        );
+    }
+    Some(MasteringDisplay {
+        display_primaries,
+        white_point: (
+            u16::from_be_bytes([body[12], body[13]]),
+            u16::from_be_bytes([body[14], body[15]]),
+        ),
+        max_luminance: u32::from_be_bytes([body[16], body[17], body[18], body[19]]),
+        min_luminance: u32::from_be_bytes([body[20], body[21], body[22], body[23]]),
+    })
+}
+
+/// Build the body of an `mdcv` box that carries the colour volume.
+pub fn mastering_body(mastering: &MasteringDisplay) -> Vec<u8> {
+    let mut body = Vec::with_capacity(24);
+    for (x, y) in mastering.display_primaries {
+        body.extend_from_slice(&x.to_be_bytes());
+        body.extend_from_slice(&y.to_be_bytes());
+    }
+    body.extend_from_slice(&mastering.white_point.0.to_be_bytes());
+    body.extend_from_slice(&mastering.white_point.1.to_be_bytes());
+    body.extend_from_slice(&mastering.max_luminance.to_be_bytes());
+    body.extend_from_slice(&mastering.min_luminance.to_be_bytes());
+    body
+}
+
+// ---------------------------------------------------------------------------
+// The content light level
+// ---------------------------------------------------------------------------
+
+/// The light a picture reaches, measured over the picture itself.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ContentLightLevel {
+    /// The brightest light any frame of the picture reaches, in candelas per
+    /// square metre.
+    pub max_content_light_level: u16,
+    /// The brightest average frame light of the picture, in candelas per
+    /// square metre.
+    pub max_frame_average_light_level: u16,
+}
+
+/// Read the content light level out of the body of a `clli` box.
+pub fn parse_content_light(body: &[u8]) -> Option<ContentLightLevel> {
+    if body.len() < 4 {
+        return None;
+    }
+    Some(ContentLightLevel {
+        max_content_light_level: u16::from_be_bytes([body[0], body[1]]),
+        max_frame_average_light_level: u16::from_be_bytes([body[2], body[3]]),
+    })
+}
+
+/// Build the body of a `clli` box that carries the light level.
+pub fn content_light_body(level: &ContentLightLevel) -> Vec<u8> {
+    let mut body = Vec::with_capacity(4);
+    body.extend_from_slice(&level.max_content_light_level.to_be_bytes());
+    body.extend_from_slice(&level.max_frame_average_light_level.to_be_bytes());
+    body
+}
+
+// ---------------------------------------------------------------------------
+// The HDR profile configuration records (`dvcC` / `dvvC`)
+// ---------------------------------------------------------------------------
+
+/// The ISO BMFF HDR configuration records of a video track (`dvcC` / `dvvC`).
+///
+/// The records are carried across byte for byte: the profile, the level and
+/// the flags inside them are the player's business, and a record this
+/// product does not interpret is still a record it must not rewrite.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct HdrConfigurationRecord {
+    /// The body of the `dvcC` box: the base configuration record.
+    pub configuration: Vec<u8>,
+    /// The body of the `dvvC` box: the extension configuration record.
+    pub extension: Option<Vec<u8>>,
+}
+
+impl HdrConfigurationRecord {
+    /// Whether the records can be written into a track of the given codec.
+    ///
+    /// These records describe an HEVC or an AVC picture, so a track of
+    /// another codec cannot carry them.
+    pub fn supported_by(codec: &str) -> bool {
+        matches!(codec, "hvc1" | "hev1" | "avc1" | "avc3")
+    }
+
+    /// The version and the profile the configuration record names.
+    ///
+    /// The record is carried across unchanged, so these numbers are read for
+    /// the report and never written back.
+    pub fn profile(&self) -> Option<(u8, u8, u8)> {
+        if self.configuration.len() < 8 {
+            return None;
+        }
+        Some((
+            self.configuration[4],
+            self.configuration[5],
+            self.configuration[6],
+        ))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The dynamic metadata of a picture (SMPTE ST 2094-40 over ITU-T T.35)
+// ---------------------------------------------------------------------------
+
+/// The dynamic metadata of a high dynamic range picture.
+///
+/// The metadata travels in the bitstream, inside a standard ITU-T T.35 user
+/// data registration (SMPTE ST 2094-40 / ATSC A/341 / AOM metadata header).
+/// It is carried across byte for byte: the metadata describes the light of
+/// every frame, and a product that rewrites it would describe a light the
+/// picture does not have.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DynamicMetadata {
+    /// The 8-bit `application_version` of the first dynamic metadata message.
+    pub application_version: u8,
+    /// The payload of the first dynamic metadata message, byte for byte.
+    pub payload: Vec<u8>,
+    /// Total number of dynamic metadata messages found across scanned pictures.
+    pub messages: usize,
+    /// Number of pictures carrying at least one dynamic metadata message.
+    pub pictures_with_metadata: usize,
+    /// Zero-based index of the first picture carrying dynamic metadata.
+    pub first_picture_index: usize,
+    /// Deterministic SHA-256 digest over every dynamic metadata message
+    /// `(picture_index, application_version, payload_len, payload)` in order.
+    pub digest: [u8; 32],
+}
+
+/// The ITU-T T.35 country code of the United States (`0xB5`).
+const T35_COUNTRY_USA: u8 = 0xB5;
+
+/// The 16-bit ITU-T T.35 terminal provider code for SMPTE ST 2094-40 (`0x003C`).
+const T35_TERMINAL_PROVIDER_ST2094_40: u16 = 0x003C;
+
+/// The 16-bit ITU-T T.35 terminal provider-oriented code for SMPTE ST 2094-40 (`0x0001`).
+const T35_PROVIDER_ORIENTED_ST2094_40: u16 = 0x0001;
+
+/// The 8-bit `application_identifier` for SMPTE ST 2094-40 dynamic HDR metadata (`0x04`).
+const APPLICATION_IDENTIFIER_ST2094_40: u8 = 0x04;
+
+/// The SEI payload type of a user data registered with ITU-T T.35 (`4`).
+const SEI_USER_DATA_REGISTERED_T35: u32 = 4;
+
+/// The AV1 OBU type for `OBU_METADATA` (`5`).
+const AV1_OBU_METADATA: u8 = 5;
+
+/// The AV1 `metadata_type` for `METADATA_TYPE_ITUT_T35` (`4`).
+const AV1_METADATA_TYPE_ITUT_T35: u64 = 4;
+
+/// Parse a standard SMPTE ST 2094-40 ITU-T T.35 registration header and
+/// return `(application_version, application_payload)`.
+///
+/// Standard wire layout (ATSC A/341 Amendment 2094-40 / CTA-861-G / AOM):
+/// - byte 0: `itu_t_t35_country_code` = `0xB5` (8 bits)
+/// - bytes 1..3: `itu_t_t35_terminal_provider_code` = `0x003C` (16 bits BE)
+/// - bytes 3..5: `itu_t_t35_terminal_provider_oriented_code` = `0x0001` (16 bits BE)
+/// - byte 5: `application_identifier` = `0x04` (8 bits)
+/// - byte 6: `application_version` (8 bits, e.g. `0x00` or `0x01`)
+/// - bytes 7..: ST 2094-40 dynamic metadata payload (non-empty)
+fn dynamic_payload(registration: &[u8]) -> Option<(u8, &[u8])> {
+    if registration.len() <= 7 {
+        return None;
+    }
+    let country = registration[0];
+    if country != T35_COUNTRY_USA {
+        return None;
+    }
+    let terminal_provider = u16::from_be_bytes([registration[1], registration[2]]);
+    if terminal_provider != T35_TERMINAL_PROVIDER_ST2094_40 {
+        return None;
+    }
+    let provider_oriented = u16::from_be_bytes([registration[3], registration[4]]);
+    if provider_oriented != T35_PROVIDER_ORIENTED_ST2094_40 {
+        return None;
+    }
+    let application_identifier = registration[5];
+    if application_identifier != APPLICATION_IDENTIFIER_ST2094_40 {
+        return None;
+    }
+    let application_version = registration[6];
+    Some((application_version, &registration[7..]))
+}
+
+/// The messages of one supplemental information unit.
+///
+/// A unit holds a run of messages, each with a type and a size. The unit
+/// ends with the trailing bits of the payload, so a message that does not
+/// fit ends the run.
+fn supplemental_messages(rbsp: &[u8]) -> Vec<(u32, &[u8])> {
+    let mut messages = Vec::new();
+    let mut offset = 0usize;
+    while offset < rbsp.len() {
+        // The RBSP trailing bits (0x80 followed only by optional zero padding) end the run.
+        if rbsp[offset] == 0x80 && rbsp[offset + 1..].iter().all(|&b| b == 0) {
+            break;
+        }
+        let mut payload_type = 0u32;
+        while offset < rbsp.len() && rbsp[offset] == 0xff {
+            payload_type = payload_type.saturating_add(255);
+            offset += 1;
+        }
+        if offset >= rbsp.len() {
+            break;
+        }
+        payload_type = payload_type.saturating_add(u32::from(rbsp[offset]));
+        offset += 1;
+
+        let mut payload_size = 0usize;
+        while offset < rbsp.len() && rbsp[offset] == 0xff {
+            payload_size = payload_size.saturating_add(255);
+            offset += 1;
+        }
+        if offset >= rbsp.len() {
+            break;
+        }
+        payload_size = payload_size.saturating_add(usize::from(rbsp[offset]));
+        offset += 1;
+
+        if payload_size == 0 || offset + payload_size > rbsp.len() {
+            break;
+        }
+        messages.push((payload_type, &rbsp[offset..offset + payload_size]));
+        offset += payload_size;
+    }
+    messages
+}
+
+/// Read an unsigned LEB128 integer as defined by the AV1 bitstream specification.
+fn read_av1_leb128(data: &[u8], offset: &mut usize) -> Option<u64> {
+    let mut value = 0u64;
+    for i in 0..8 {
+        let byte = *data.get(*offset)?;
+        *offset += 1;
+        value |= u64::from(byte & 0x7f) << (i * 7);
+        if byte & 0x80 == 0 {
+            return Some(value);
+        }
+    }
+    None
+}
+
+/// Extract every standard ST 2094-40 dynamic metadata message from one
+/// encoded video sample, invoking `visit(application_version, payload)`.
+fn visit_sample_dynamic_messages(
+    sample: &[u8],
+    codec: &str,
+    mut visit: impl FnMut(u8, &[u8]),
+) {
+    match codec {
+        "hvc1" | "hev1" | "avc1" | "avc3" => {
+            let is_hevc = matches!(codec, "hvc1" | "hev1");
+            let header = if is_hevc { 2 } else { 1 };
+            let mut offset = 0usize;
+            while offset + 4 <= sample.len() {
+                let length = u32::from_be_bytes([
+                    sample[offset],
+                    sample[offset + 1],
+                    sample[offset + 2],
+                    sample[offset + 3],
+                ]) as usize;
+                offset += 4;
+                if length == 0 || offset + length > sample.len() {
+                    break;
+                }
+                let nal = &sample[offset..offset + length];
+                offset += length;
+                if nal.len() <= header {
+                    continue;
+                }
+                let is_supplemental = if is_hevc {
+                    let unit_type = (nal[0] >> 1) & 0x3f;
+                    matches!(unit_type, 39 | 40)
+                } else {
+                    let unit_type = nal[0] & 0x1f;
+                    unit_type == 6
+                };
+                if !is_supplemental {
+                    continue;
+                }
+                let rbsp = crate::hevc_av1::remove_emulation_prevention(&nal[header..]);
+                for (payload_type, payload) in supplemental_messages(&rbsp) {
+                    if payload_type != SEI_USER_DATA_REGISTERED_T35 {
+                        continue;
+                    }
+                    if let Some((version, application)) = dynamic_payload(payload) {
+                        visit(version, application);
+                    }
+                }
+            }
+        }
+        "av01" => {
+            let mut offset = 0usize;
+            while offset < sample.len() {
+                let header = sample[offset];
+                if header & 0x80 != 0 {
+                    break;
+                }
+                let obu_type = (header >> 3) & 0x0f;
+                let has_extension = (header >> 2) & 1 != 0;
+                let has_size = (header >> 1) & 1 != 0;
+                offset += 1;
+                if has_extension {
+                    if offset >= sample.len() {
+                        break;
+                    }
+                    offset += 1;
+                }
+                let payload_len = if has_size {
+                    let Some(sz) = read_av1_leb128(sample, &mut offset) else {
+                        break;
+                    };
+                    let Ok(sz) = usize::try_from(sz) else {
+                        break;
+                    };
+                    sz
+                } else {
+                    sample.len() - offset
+                };
+                if offset + payload_len > sample.len() {
+                    break;
+                }
+                let obu_payload = &sample[offset..offset + payload_len];
+                offset += payload_len;
+                if obu_type == AV1_OBU_METADATA {
+                    let mut meta_off = 0usize;
+                    if let Some(meta_type) = read_av1_leb128(obu_payload, &mut meta_off) {
+                        if meta_type == AV1_METADATA_TYPE_ITUT_T35 {
+                            if let Some((version, application)) =
+                                dynamic_payload(&obu_payload[meta_off..])
+                            {
+                                visit(version, application);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Read the dynamic metadata out of one encoded video sample.
+///
+/// The metadata travels inside a supplemental information unit for AVC
+/// (unit type 6) and HEVC (unit types 39 and 40), or inside an AV1
+/// `OBU_METADATA` unit (`METADATA_TYPE_ITUT_T35`).
+pub fn dynamic_metadata_in_sample(sample: &[u8], codec: &str) -> Option<DynamicMetadata> {
+    let mut found = DynamicMetadata::default();
+    let mut hasher = Sha256::new();
+    visit_sample_dynamic_messages(sample, codec, |version, application| {
+        if found.messages == 0 {
+            found.application_version = version;
+            found.payload = application.to_vec();
+            found.pictures_with_metadata = 1;
+            found.first_picture_index = 0;
+        }
+        hasher.update(0u64.to_be_bytes());
+        hasher.update([version]);
+        hasher.update((application.len() as u64).to_be_bytes());
+        hasher.update(application);
+        found.messages += 1;
+    });
+    if found.messages == 0 {
+        None
+    } else {
+        found.digest = hasher.finalize().into();
+        Some(found)
+    }
+}
+
+/// Remove standard SMPTE ST 2094-40 dynamic HDR metadata from one encoded video
+/// sample while leaving all picture data and unrelated supplemental metadata
+/// intact.
+///
+/// - For AVC (`avc1`/`avc3`) and HEVC (`hvc1`/`hev1`), ST 2094-40 ITU-T T.35
+///   messages are removed from SEI NAL units. If an SEI NAL unit carries only
+///   ST 2094-40 messages, the entire SEI NAL unit is omitted; if it also
+///   carries other SEI messages (such as closed captions), only those other
+///   messages are kept in a rebuilt SEI NAL unit.
+/// - For AV1 (`av01`), `OBU_METADATA` units carrying `METADATA_TYPE_ITUT_T35`
+///   with an ST 2094-40 registration header are omitted while all other OBUs
+///   are copied byte-for-byte.
+pub fn strip_dynamic_metadata_from_sample(sample: &[u8], codec: &str) -> Vec<u8> {
+    match codec {
+        "hvc1" | "hev1" | "avc1" | "avc3" => {
+            let is_hevc = matches!(codec, "hvc1" | "hev1");
+            let header = if is_hevc { 2 } else { 1 };
+            let mut out = Vec::with_capacity(sample.len());
+            let mut offset = 0usize;
+            while offset + 4 <= sample.len() {
+                let nal_start = offset;
+                let length = u32::from_be_bytes([
+                    sample[offset],
+                    sample[offset + 1],
+                    sample[offset + 2],
+                    sample[offset + 3],
+                ]) as usize;
+                offset += 4;
+                if length == 0 || offset + length > sample.len() {
+                    out.extend_from_slice(&sample[nal_start..]);
+                    return out;
+                }
+                let nal = &sample[offset..offset + length];
+                offset += length;
+
+                let is_supplemental = nal.len() > header
+                    && if is_hevc {
+                        let unit_type = (nal[0] >> 1) & 0x3f;
+                        matches!(unit_type, 39 | 40)
+                    } else {
+                        let unit_type = nal[0] & 0x1f;
+                        unit_type == 6
+                    };
+
+                if !is_supplemental {
+                    out.extend_from_slice(&sample[nal_start..offset]);
+                    continue;
+                }
+
+                let rbsp = crate::hevc_av1::remove_emulation_prevention(&nal[header..]);
+                let messages = supplemental_messages(&rbsp);
+                let mut removed_any = false;
+                let mut kept = Vec::with_capacity(messages.len());
+                for (payload_type, payload) in messages {
+                    if payload_type == SEI_USER_DATA_REGISTERED_T35
+                        && dynamic_payload(payload).is_some()
+                    {
+                        removed_any = true;
+                    } else {
+                        kept.push((payload_type, payload));
+                    }
+                }
+
+                if !removed_any {
+                    out.extend_from_slice(&sample[nal_start..offset]);
+                    continue;
+                }
+
+                if kept.is_empty() {
+                    continue;
+                }
+
+                let mut new_rbsp = Vec::new();
+                for (payload_type, payload) in kept {
+                    let mut pt = payload_type;
+                    while pt >= 255 {
+                        new_rbsp.push(0xff);
+                        pt -= 255;
+                    }
+                    new_rbsp.push(pt as u8);
+
+                    let mut ps = payload.len();
+                    while ps >= 255 {
+                        new_rbsp.push(0xff);
+                        ps -= 255;
+                    }
+                    new_rbsp.push(ps as u8);
+                    new_rbsp.extend_from_slice(payload);
+                }
+                new_rbsp.push(0x80);
+                let ebsp = crate::hevc_av1::insert_emulation_prevention(&new_rbsp);
+                let new_len = header + ebsp.len();
+                out.extend_from_slice(&(new_len as u32).to_be_bytes());
+                out.extend_from_slice(&nal[..header]);
+                out.extend_from_slice(&ebsp);
+            }
+            if offset < sample.len() {
+                out.extend_from_slice(&sample[offset..]);
+            }
+            out
+        }
+        "av01" => {
+            let mut out = Vec::with_capacity(sample.len());
+            let mut offset = 0usize;
+            while offset < sample.len() {
+                let obu_start = offset;
+                let header = sample[offset];
+                if header & 0x80 != 0 {
+                    out.extend_from_slice(&sample[obu_start..]);
+                    return out;
+                }
+                let obu_type = (header >> 3) & 0x0f;
+                let has_extension = (header >> 2) & 1 != 0;
+                let has_size = (header >> 1) & 1 != 0;
+                offset += 1;
+                if has_extension {
+                    if offset >= sample.len() {
+                        out.extend_from_slice(&sample[obu_start..]);
+                        return out;
+                    }
+                    offset += 1;
+                }
+                let payload_len = if has_size {
+                    let Some(sz) = read_av1_leb128(sample, &mut offset) else {
+                        out.extend_from_slice(&sample[obu_start..]);
+                        return out;
+                    };
+                    let Ok(sz) = usize::try_from(sz) else {
+                        out.extend_from_slice(&sample[obu_start..]);
+                        return out;
+                    };
+                    sz
+                } else {
+                    sample.len() - offset
+                };
+                if offset + payload_len > sample.len() {
+                    out.extend_from_slice(&sample[obu_start..]);
+                    return out;
+                }
+                let obu_payload = &sample[offset..offset + payload_len];
+                offset += payload_len;
+
+                let is_st2094_40 = if obu_type == AV1_OBU_METADATA {
+                    let mut meta_off = 0usize;
+                    read_av1_leb128(obu_payload, &mut meta_off)
+                        .filter(|&meta_type| meta_type == AV1_METADATA_TYPE_ITUT_T35)
+                        .and_then(|_| dynamic_payload(&obu_payload[meta_off..]))
+                        .is_some()
+                } else {
+                    false
+                };
+                if !is_st2094_40 {
+                    out.extend_from_slice(&sample[obu_start..offset]);
+                }
+            }
+            out
+        }
+        _ => sample.to_vec(),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The signalling of a track
+// ---------------------------------------------------------------------------
+
+/// The high dynamic range signalling a video track carries.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Signalling {
+    /// The colour description, when the track names one.
+    pub colour: Option<ColourInformation>,
+    /// The colour volume of the display the picture was mastered on.
+    pub mastering: Option<MasteringDisplay>,
+    /// The light the picture reaches.
+    pub content_light: Option<ContentLightLevel>,
+    /// The ISO BMFF HDR profile configuration records (`dvcC` / `dvvC`).
+    pub hdr_configuration: Option<HdrConfigurationRecord>,
+}
+
+impl Signalling {
+    /// Read the signalling out of the boxes of a visual sample entry.
+    ///
+    /// The boxes are the ones the standard defines for the signalling of a
+    /// picture: the colour description, the mastering display colour volume,
+    /// the content light level and the HDR configuration records.
+    pub fn from_boxes(boxes: &[([u8; 4], Vec<u8>)]) -> Signalling {
+        let mut signalling = Signalling::default();
+        for (code, body) in boxes {
+            match code {
+                b"colr" => signalling.colour = parse_colour(body),
+                b"mdcv" => signalling.mastering = parse_mastering(body),
+                b"clli" => signalling.content_light = parse_content_light(body),
+                b"dvcC" => {
+                    let record = signalling
+                        .hdr_configuration
+                        .get_or_insert_with(Default::default);
+                    record.configuration = body.clone();
+                }
+                b"dvvC" => {
+                    let record = signalling
+                        .hdr_configuration
+                        .get_or_insert_with(Default::default);
+                    record.extension = Some(body.clone());
+                }
+                _ => {}
+            }
+        }
+        signalling
+    }
+
+    /// Whether the signalling names a high dynamic range picture.
+    ///
+    /// A picture is high dynamic range when it names a high dynamic range
+    /// colour description, or when it carries the volume of the display it
+    /// was mastered on, the light it reaches or HDR configuration records.
+    pub fn is_high_dynamic_range(&self) -> bool {
+        self.colour
+            .map(|colour| colour.is_high_dynamic_range())
+            .unwrap_or(false)
+            || self.mastering.is_some()
+            || self.content_light.is_some()
+            || self.hdr_configuration.is_some()
+    }
+
+    /// Whether the signalling carries anything at all.
+    pub fn is_empty(&self) -> bool {
+        self.colour.is_none()
+            && self.mastering.is_none()
+            && self.content_light.is_none()
+            && self.hdr_configuration.is_none()
+    }
+
+    /// The boxes that carry the signalling into a visual sample entry.
+    ///
+    /// The HDR configuration records are left out when the codec of the track
+    /// cannot carry them: a record that describes a picture the track does
+    /// not hold would only mislead a player.
+    pub fn boxes(&self, codec: &str) -> Vec<([u8; 4], Vec<u8>)> {
+        let mut boxes = Vec::new();
+        if let Some(colour) = self.colour {
+            boxes.push((*b"colr", colour_body(&colour)));
+        }
+        if let Some(mastering) = self.mastering {
+            boxes.push((*b"mdcv", mastering_body(&mastering)));
+        }
+        if let Some(level) = self.content_light {
+            boxes.push((*b"clli", content_light_body(&level)));
+        }
+        if let Some(record) = &self.hdr_configuration {
+            if HdrConfigurationRecord::supported_by(codec) {
+                if !record.configuration.is_empty() {
+                    boxes.push((*b"dvcC", record.configuration.clone()));
+                }
+                if let Some(extension) = &record.extension {
+                    boxes.push((*b"dvvC", extension.clone()));
+                }
+            }
+        }
+        boxes
+    }
+
+    /// The signalling as a report a person reads.
+    pub fn to_json(&self) -> Value {
+        let mut report = json!({ "high_dynamic_range": self.is_high_dynamic_range() });
+        if let Some(colour) = self.colour {
+            report["colour"] = json!({
+                "primaries": colour.primaries,
+                "primaries_name": colour.primaries_name(),
+                "transfer": colour.transfer,
+                "transfer_name": colour.transfer_name(),
+                "matrix": colour.matrix,
+                "matrix_name": colour.matrix_name(),
+                "full_range": colour.full_range,
+                "range_named": colour.ranged,
+            });
+        }
+        if let Some(mastering) = self.mastering {
+            report["mastering_display"] = json!({
+                "display_primaries": mastering
+                    .display_primaries
+                    .iter()
+                    .map(|(x, y)| json!([x, y]))
+                    .collect::<Vec<Value>>(),
+                "white_point": json!([mastering.white_point.0, mastering.white_point.1]),
+                "max_luminance": mastering.max_luminance,
+                "min_luminance": mastering.min_luminance,
+            });
+        }
+        if let Some(level) = self.content_light {
+            report["content_light"] = json!({
+                "max_content_light_level": level.max_content_light_level,
+                "max_frame_average_light_level": level.max_frame_average_light_level,
+            });
+        }
+        if let Some(record) = &self.hdr_configuration {
+            let mut entry = json!({ "configuration_bytes": record.configuration.len() });
+            if let Some((major, minor, profile)) = record.profile() {
+                entry["version"] = json!({ "major": major, "minor": minor });
+                entry["profile"] = json!(profile);
+            }
+            if let Some(extension) = &record.extension {
+                entry["extension_bytes"] = json!(extension.len());
+            }
+            report["hdr_configuration"] = entry;
+        }
+        report
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The signalling of a movie
+// ---------------------------------------------------------------------------
+
+/// Read all dynamic metadata a movie carries across every video picture.
+///
+/// Every picture in the video track is scanned sequentially with a single
+/// reusable buffer so dynamic metadata appearing anywhere in the stream is
+/// found and fingerprinted without artificial sample limits.
+pub fn dynamic_metadata_in_movie(path: &std::path::Path) -> R<Option<DynamicMetadata>> {
+    let tracks = crate::media_pipeline::mp4::read_tracks(path)?;
+    let Some(video) = tracks.iter().find(|track| track.is_video()) else {
+        return Ok(None);
+    };
+    let mut file =
+        std::fs::File::open(path).map_err(|e| format!("Cannot open the source: {e}"))?;
+    let mut buffer = Vec::new();
+    let mut found = DynamicMetadata::default();
+    let mut hasher = Sha256::new();
+
+    for index in 0..video.sizes.len() {
+        crate::media_pipeline::mp4::read_sample_into(&mut file, video, index, &mut buffer)?;
+        let mut saw_in_picture = false;
+        visit_sample_dynamic_messages(&buffer, &video.codec, |version, application| {
+            if found.messages == 0 {
+                found.application_version = version;
+                found.payload = application.to_vec();
+                found.first_picture_index = index;
+            }
+            hasher.update((index as u64).to_be_bytes());
+            hasher.update([version]);
+            hasher.update((application.len() as u64).to_be_bytes());
+            hasher.update(application);
+            found.messages += 1;
+            saw_in_picture = true;
+        });
+        if saw_in_picture {
+            found.pictures_with_metadata += 1;
+        }
+    }
+
+    if found.messages == 0 {
+        Ok(None)
+    } else {
+        found.digest = hasher.finalize().into();
+        Ok(Some(found))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The mode the product keeps the signalling in
+// ---------------------------------------------------------------------------
+
+/// What a copy does with the high dynamic range signalling of its source.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Mode {
+    /// The signalling is left out of the file.
+    Off,
+    /// The signalling the source carries is carried into the file.
+    Preserve,
+    /// The signalling is carried, and a source whose signalling the file
+    /// cannot hold is refused rather than written without it.
+    Strict,
+}
+
+impl Mode {
+    /// The mode of a given name.
+    pub fn parse(name: &str) -> R<Mode> {
+        match name.trim().to_ascii_lowercase().as_str() {
+            "off" => Ok(Mode::Off),
+            "preserve" => Ok(Mode::Preserve),
+            "strict" => Ok(Mode::Strict),
+            other => Err(format!(
+                "Unknown high dynamic range mode {other:?}; expected off, preserve or strict"
+            )),
+        }
+    }
+
+    /// The name of the mode.
+    pub fn name(&self) -> &'static str {
+        match self {
+            Mode::Off => "off",
+            Mode::Preserve => "preserve",
+            Mode::Strict => "strict",
+        }
+    }
+
+    /// Whether the mode keeps the signalling of a source.
+    pub fn keeps_signalling(&self) -> bool {
+        !matches!(self, Mode::Off)
+    }
+}
+
+/// The setting that names the mode the product keeps the signalling in.
+pub const MODE_KEY: &str = "hdr_metadata.mode";
+
+/// The mode the product is configured to keep the signalling in.
+///
+/// The setting is read from the settings the operator saved. A setting the
+/// product cannot read leaves the mode at its default, so a broken file
+/// never stops a movie from being copied.
+pub fn configured_mode() -> Mode {
+    let path = crate::overrides::data_home().join("studio.json");
+    let Ok(text) = std::fs::read_to_string(&path) else {
+        return Mode::Preserve;
+    };
+    let Ok(document) = serde_json::from_str::<Value>(&text) else {
+        return Mode::Preserve;
+    };
+    let mode = match crate::settings_registry::SettingsRegistry::from_json_value(&document) {
+        Ok(registry) => registry.get_text(MODE_KEY).ok(),
+        // A document the registry cannot read still names the mode, so the
+        // saved override is read from the document itself.
+        Err(_) => document
+            .get("overrides")
+            .and_then(|overrides| overrides.get(MODE_KEY))
+            .and_then(|value| value.as_str())
+            .map(|value| value.to_owned()),
+    };
+    mode.and_then(|name| Mode::parse(&name).ok())
+        .unwrap_or(Mode::Preserve)
+}

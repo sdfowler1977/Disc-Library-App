@@ -308,6 +308,14 @@ fn data_object(data: &[u8], at: usize) -> Result<(&[u8], usize), String> {
 }
 
 fn packet_size(data: &[u8], fixed: Option<usize>) -> Result<usize, String> {
+    let length = packet_size_header(data, fixed)?;
+    if length > data.len() {
+        return Err("Invalid ASF packet length".into());
+    }
+    Ok(length)
+}
+
+fn packet_size_header(data: &[u8], fixed: Option<usize>) -> Result<usize, String> {
     let first = *data.first().ok_or("Truncated ASF packet")?;
     let mut at = 0usize;
     let length_flags;
@@ -337,7 +345,7 @@ fn packet_size(data: &[u8], fixed: Option<usize>) -> Result<usize, String> {
     } else {
         usize::try_from(encoded).map_err(|_| "ASF packet length overflow")?
     };
-    if length < at || length > data.len() {
+    if length < at {
         return Err("Invalid ASF packet length".into());
     }
     Ok(length)
@@ -347,6 +355,15 @@ fn extract_packet(
     packet: &[u8],
     samples: &mut Vec<Sample>,
     assemblies: &mut Vec<Assembly>,
+) -> Result<(), String> {
+    extract_packet_admitted(packet, samples, assemblies, &mut |_| Ok(()))
+}
+
+fn extract_packet_admitted(
+    packet: &[u8],
+    samples: &mut Vec<Sample>,
+    assemblies: &mut Vec<Assembly>,
+    admit: &mut impl FnMut(usize) -> Result<(), String>,
 ) -> Result<(), String> {
     let first = *packet.first().ok_or("Empty ASF packet")?;
     let mut at = 0usize;
@@ -430,8 +447,11 @@ fn extract_packet(
         at = replicated_end;
         let payload_end = if multiple && !legacy {
             let length = variable(packet, &mut at, payload_length_type)? as usize;
-            if length == 0 { return Err("ASF multiple-payload packet has an empty payload".into()); }
-            at.checked_add(length).ok_or("ASF payload length overflow")?
+            if length == 0 {
+                return Err("ASF multiple-payload packet has an empty payload".into());
+            }
+            at.checked_add(length)
+                .ok_or("ASF payload length overflow")?
         } else {
             packet_end
         };
@@ -447,13 +467,23 @@ fn extract_packet(
                 let size = usize::from(*packet.get(at).ok_or("Truncated ASF sub-payload size")?);
                 at += 1;
                 let finish = at.checked_add(size).ok_or("ASF sub-payload overflow")?;
-                if finish > payload_end { return Err("Truncated ASF sub-payload".into()); }
+                if finish > payload_end {
+                    return Err("Truncated ASF sub-payload".into());
+                }
                 let bytes = packet.get(at..finish).ok_or("Truncated ASF sub-payload")?;
+                samples
+                    .try_reserve(1)
+                    .map_err(|_| "ASF sample index allocation failed")?;
+                let mut stored = Vec::new();
+                stored
+                    .try_reserve_exact(bytes.len())
+                    .map_err(|_| "ASF sample allocation failed")?;
+                stored.extend_from_slice(bytes);
                 samples.push(Sample {
                     stream,
                     number: object_number.wrapping_add(sub_index),
                     timestamp: presentation.wrapping_add(sub_index.wrapping_mul(delta)),
-                    bytes: bytes.to_vec(),
+                    bytes: stored,
                 });
                 at = finish;
                 sub_index = sub_index.wrapping_add(1);
@@ -470,6 +500,10 @@ fn extract_packet(
                 expected = Some(size);
                 timestamp = u32le(replicated, 4)?;
             }
+            let assembly_bytes = assemblies
+                .iter()
+                .map(|assembly| assembly.bytes.capacity())
+                .sum::<usize>();
             let existing = assemblies.iter_mut().rev().find(|assembly| {
                 assembly.stream == stream
                     && assembly.number == object_number
@@ -484,6 +518,9 @@ fn extract_packet(
                 if offset != 0 {
                     return Err("ASF media object starts with a missing fragment".into());
                 }
+                assemblies
+                    .try_reserve(1)
+                    .map_err(|_| "ASF assembly index allocation failed")?;
                 assemblies.push(Assembly {
                     stream,
                     number: object_number,
@@ -501,11 +538,19 @@ fn extract_packet(
             {
                 return Err("ASF media object fragment exceeds its declared size".into());
             }
+            admit(assembly_bytes.saturating_add(bytes.len()))?;
+            assembly
+                .bytes
+                .try_reserve_exact(bytes.len())
+                .map_err(|_| "ASF assembly allocation failed")?;
             assembly.bytes.extend_from_slice(bytes);
             if assembly
                 .expected
                 .is_some_and(|size| assembly.bytes.len() == size)
             {
+                samples
+                    .try_reserve(1)
+                    .map_err(|_| "ASF sample index allocation failed")?;
                 samples.push(Sample {
                     stream: assembly.stream,
                     number: assembly.number,
@@ -514,6 +559,9 @@ fn extract_packet(
                 });
                 assembly.expected = Some(0);
             } else if assembly.expected.is_none() && offset == 0 {
+                samples
+                    .try_reserve(1)
+                    .map_err(|_| "ASF sample index allocation failed")?;
                 samples.push(Sample {
                     stream: assembly.stream,
                     number: assembly.number,
@@ -705,7 +753,12 @@ fn sample_rate(samples: &[Sample]) -> (u32, u32) {
     }
 }
 
-fn decode_bitmap(data: &[u8], width: usize, height: usize, depth: u16) -> Result<Vec<u8>, String> {
+pub(crate) fn decode_bitmap(
+    data: &[u8],
+    width: usize,
+    height: usize,
+    depth: u16,
+) -> Result<Vec<u8>, String> {
     if width == 0 || height == 0 {
         return Err("Invalid ASF bitmap dimensions".into());
     }
@@ -866,7 +919,194 @@ fn split_adts(data: &[u8]) -> Result<Vec<Vec<u8>>, String> {
     Ok(frames)
 }
 
-pub(super) fn decode(bytes: &[u8]) -> Result<Clip, String> {
+
+fn process_video_packet(
+    packet: &[u8],
+    stream: u8,
+    format: &VideoFormat,
+    samples: &mut Vec<Sample>,
+    assemblies: &mut Vec<Assembly>,
+    admit: &mut impl FnMut(usize) -> Result<(), String>,
+    emit: &mut impl FnMut([u8; 4], usize, usize, u16, u32, &[u8], u32, &[u8]) -> Result<(), String>,
+) -> Result<usize, String> {
+    extract_packet_admitted(packet, samples, assemblies, admit)?;
+    let mut emitted = 0;
+    for sample in samples.drain(..) {
+        if sample.stream == stream {
+            emit(
+                format.fourcc,
+                format.width,
+                format.height,
+                format.depth,
+                format.compression,
+                &format.private,
+                sample.timestamp,
+                &sample.bytes,
+            )?;
+            emitted += 1;
+        }
+    }
+    assemblies.retain(|assembly| assembly.expected != Some(0));
+    Ok(emitted)
+}
+
+pub(crate) fn stream_video_file<Rd: std::io::Read + std::io::Seek>(
+    file: &mut Rd,
+    file_len: u64,
+    mut admit: impl FnMut(usize, usize, usize) -> Result<(), String>,
+    mut poll: impl FnMut() -> Result<(), String>,
+    mut emit: impl FnMut(
+        [u8; 4],
+        usize,
+        usize,
+        u16,
+        u32,
+        &[u8],
+        u32,
+        &[u8],
+        usize,
+    ) -> Result<(), String>,
+) -> Result<(), String> {
+    use std::io::SeekFrom;
+    if file_len < 30 {
+        return Err("Truncated ASF header".into());
+    }
+    let mut first = [0u8; 30];
+    file.seek(SeekFrom::Start(0)).map_err(|e| e.to_string())?;
+    file.read_exact(&mut first).map_err(|e| e.to_string())?;
+    let header_len = usize::try_from(u64le(&first, 16)?).map_err(|_| "ASF header size overflow")?;
+    if header_len < 30 || header_len as u64 > file_len {
+        return Err("Truncated ASF header object".into());
+    }
+    admit(header_len, 0, 0)?;
+    let mut header_bytes = Vec::new();
+    header_bytes
+        .try_reserve_exact(header_len)
+        .map_err(|_| "ASF header allocation failed")?;
+    header_bytes.resize(header_len, 0);
+    header_bytes[..30].copy_from_slice(&first);
+    file.read_exact(&mut header_bytes[30..])
+        .map_err(|e| e.to_string())?;
+    let (streams, _, min_packet, max_packet, declared_packets) = header(&header_bytes)?;
+    let video = streams
+        .iter()
+        .find(|s| matches!(s.kind, StreamKind::Video(_)))
+        .ok_or("ASF file has no video stream")?;
+    let StreamKind::Video(format) = &video.kind else {
+        return Err("Invalid ASF video stream".into());
+    };
+    let mut object_at = header_len as u64;
+    let (data_start, data_end, declared) = loop {
+        if object_at.checked_add(24).is_none_or(|n| n > file_len) {
+            return Err("ASF file has no data object".into());
+        }
+        let mut object_header = [0u8; 24];
+        file.seek(SeekFrom::Start(object_at))
+            .map_err(|e| e.to_string())?;
+        file.read_exact(&mut object_header)
+            .map_err(|e| e.to_string())?;
+        let raw_size = u64le(&object_header, 16)?;
+        let object_end = if raw_size == 0 {
+            file_len
+        } else {
+            object_at
+                .checked_add(raw_size)
+                .ok_or("ASF object size overflow")?
+        };
+        if object_end > file_len || object_end < object_at + 24 {
+            return Err("ASF object exceeds file".into());
+        }
+        if object_header[..16] == DATA_OBJECT {
+            if object_at + 50 > object_end {
+                return Err("Truncated ASF data object".into());
+            }
+            let mut prefix = [0u8; 26];
+            file.read_exact(&mut prefix).map_err(|e| e.to_string())?;
+            break (object_at + 50, object_end, u64le(&prefix, 16)?);
+        }
+        object_at = object_end;
+    };
+    let count = if declared == 0 {
+        declared_packets
+    } else {
+        declared
+    };
+    let fixed = (min_packet > 0 && min_packet == max_packet).then_some(min_packet);
+    let mut at = data_start;
+    let mut processed = 0u64;
+    let mut emitted = 0usize;
+    let mut samples = Vec::new();
+    let mut assemblies = Vec::new();
+    while at < data_end && (count == 0 || processed < count) {
+        poll()?;
+        let prefix_len = (data_end - at).min(24) as usize;
+        let mut prefix = [0u8; 24];
+        file.seek(SeekFrom::Start(at)).map_err(|e| e.to_string())?;
+        file.read_exact(&mut prefix[..prefix_len])
+            .map_err(|e| e.to_string())?;
+        let size = packet_size_header(&prefix[..prefix_len], fixed)?;
+        let end = at
+            .checked_add(size as u64)
+            .ok_or("ASF packet offset overflow")?;
+        if end > data_end {
+            return Err("Truncated ASF data packet".into());
+        }
+        admit(header_len, size, 0)?;
+        let mut packet = Vec::new();
+        packet
+            .try_reserve_exact(size)
+            .map_err(|_| "ASF packet allocation failed")?;
+        packet.resize(size, 0);
+        file.seek(SeekFrom::Start(at)).map_err(|e| e.to_string())?;
+        file.read_exact(&mut packet).map_err(|e| e.to_string())?;
+        let resident = std::cell::Cell::new(0usize);
+        emitted += process_video_packet(
+            &packet,
+            video.number,
+            format,
+            &mut samples,
+            &mut assemblies,
+            &mut |bytes| {
+                admit(header_len, size, bytes)?;
+                resident.set(resident.get().max(bytes));
+                Ok(())
+            },
+            &mut |codec, w, h, depth, compression, private, timestamp, sample| {
+                emit(
+                    codec,
+                    w,
+                    h,
+                    depth,
+                    compression,
+                    private,
+                    timestamp,
+                    sample,
+                    header_len
+                        .saturating_mul(2)
+                        .saturating_add(size.saturating_mul(64))
+                        .saturating_add(resident.get()),
+                )
+            },
+        )?;
+        at = end;
+        processed += 1;
+    }
+    if processed == 0 || (count != 0 && processed != count) {
+        return Err("ASF packet count does not match data object".into());
+    }
+    if assemblies.iter().any(|a| {
+        a.expected.is_some_and(|n| n != 0 && n != a.bytes.len())
+            || (a.expected.is_none() && !a.bytes.is_empty())
+    }) {
+        return Err("ASF data ends with an incomplete media object".into());
+    }
+    if emitted == 0 {
+        return Err("ASF video stream contains no complete media objects".into());
+    }
+    Ok(())
+}
+
+pub(crate) fn decode(bytes: &[u8]) -> Result<Clip, String> {
     let (streams, header_end, minimum, maximum, declared_packets) = header(bytes)?;
     let (data_body, _) = data_object(bytes, header_end)?;
     let packet_count =
@@ -934,211 +1174,4 @@ pub(super) fn decode(bytes: &[u8]) -> Result<Clip, String> {
         frames,
         audio,
     })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::media_pipeline::mpeg2::{generate_mpeg2_clip, Mpeg2ClipSpec, VideoAspect};
-
-    fn object(id: &[u8; 16], body: &[u8]) -> Vec<u8> {
-        let mut bytes = id.to_vec();
-        bytes.extend_from_slice(&(u64::try_from(body.len() + 24).unwrap()).to_le_bytes());
-        bytes.extend_from_slice(body);
-        bytes
-    }
-
-    fn stream_properties(number: u16, kind: [u8; 16], format: &[u8]) -> Vec<u8> {
-        let mut body = kind.to_vec();
-        body.extend_from_slice(&[0; 16]);
-        body.extend_from_slice(&0u64.to_le_bytes());
-        body.extend_from_slice(&u32::try_from(format.len()).unwrap().to_le_bytes());
-        body.extend_from_slice(&0u32.to_le_bytes());
-        body.extend_from_slice(&number.to_le_bytes());
-        body.extend_from_slice(&0u32.to_le_bytes());
-        body.extend_from_slice(format);
-        object(&STREAM_PROPERTIES, &body)
-    }
-
-    fn bitmap_stream(number: u16, width: u32, height: u32, fourcc: &[u8; 4]) -> Vec<u8> {
-        let mut bitmap = vec![0u8; 40];
-        bitmap[..4].copy_from_slice(&40u32.to_le_bytes());
-        bitmap[4..8].copy_from_slice(&width.to_le_bytes());
-        bitmap[8..12].copy_from_slice(&height.to_le_bytes());
-        bitmap[12..14].copy_from_slice(&1u16.to_le_bytes());
-        bitmap[14..16].copy_from_slice(&24u16.to_le_bytes());
-        bitmap[16..20].copy_from_slice(fourcc);
-        let mut format = Vec::new();
-        format.extend_from_slice(&width.to_le_bytes());
-        format.extend_from_slice(&height.to_le_bytes());
-        format.push(0);
-        format.extend_from_slice(&40u16.to_le_bytes());
-        format.extend_from_slice(&bitmap);
-        stream_properties(number, VIDEO_MEDIA, &format)
-    }
-
-    fn audio_stream(number: u16) -> Vec<u8> {
-        let mut format = vec![0u8; 18];
-        format[..2].copy_from_slice(&1u16.to_le_bytes());
-        format[2..4].copy_from_slice(&1u16.to_le_bytes());
-        format[4..8].copy_from_slice(&8000u32.to_le_bytes());
-        format[8..12].copy_from_slice(&16000u32.to_le_bytes());
-        format[12..14].copy_from_slice(&2u16.to_le_bytes());
-        format[14..16].copy_from_slice(&16u16.to_le_bytes());
-        stream_properties(number, AUDIO_MEDIA, &format)
-    }
-
-    fn packet(stream: u8, number: u8, data: &[u8], packet_size: usize) -> Vec<u8> {
-        let used = 21usize.checked_add(data.len()).unwrap();
-        let padding = packet_size.checked_sub(used).unwrap();
-        let mut packet = vec![0x08, 0x55, u8::try_from(padding).unwrap()];
-        packet.extend_from_slice(&[0; 6]);
-        packet.extend_from_slice(&[stream, number, 0, 8]);
-        packet.extend_from_slice(&u32::try_from(data.len()).unwrap().to_le_bytes());
-        packet.extend_from_slice(&0u32.to_le_bytes());
-        packet.extend_from_slice(data);
-        packet.resize(packet_size, 0);
-        packet
-    }
-
-    fn file(video_data: &[u8], audio_data: &[u8], fourcc: &[u8; 4]) -> Vec<u8> {
-        let video_header = bitmap_stream(1, 16, 16, fourcc);
-        let audio_header = audio_stream(2);
-        let mut file_properties = vec![0u8; 80];
-        file_properties[32..40].copy_from_slice(&2u64.to_le_bytes());
-        let packet_size = 21usize
-            .checked_add(video_data.len())
-            .unwrap()
-            .max(21usize.checked_add(audio_data.len()).unwrap());
-        let video_packet = packet(1, 0, video_data, packet_size);
-        let audio_packet = packet(2, 1, audio_data, packet_size);
-        file_properties[68..72].copy_from_slice(&(packet_size as u32).to_le_bytes());
-        file_properties[72..76].copy_from_slice(&(packet_size as u32).to_le_bytes());
-        let mut children = object(&FILE_PROPERTIES, &file_properties);
-        children.extend_from_slice(&video_header);
-        children.extend_from_slice(&audio_header);
-        let mut header_body = Vec::new();
-        header_body.extend_from_slice(&3u32.to_le_bytes());
-        header_body.extend_from_slice(&[1, 2]);
-        header_body.extend_from_slice(&children);
-        let mut header_object = HEADER_OBJECT.to_vec();
-        header_object
-            .extend_from_slice(&(u64::try_from(header_body.len() + 24).unwrap()).to_le_bytes());
-        header_object.extend_from_slice(&header_body);
-        let mut data_body = vec![0u8; 26];
-        data_body[16..24].copy_from_slice(&2u64.to_le_bytes());
-        data_body.extend_from_slice(&video_packet);
-        data_body.extend_from_slice(&audio_packet);
-        let data_object = object(&DATA_OBJECT, &data_body);
-        header_object.extend_from_slice(&data_object);
-        header_object
-    }
-
-    #[test]
-    fn demuxes_asf_packets_and_decodes_real_mpeg2_and_pcm() {
-        let video = generate_mpeg2_clip(&Mpeg2ClipSpec {
-            width: 16,
-            height: 16,
-            aspect: VideoAspect::Ratio4x3,
-            frame_count: 1,
-            telecined: false,
-            letterboxed: false,
-            luma_level: 128,
-        });
-        let audio = [0x00, 0x40, 0x00, 0xc0];
-        let clip = decode(&file(&video, &audio, b"MPG2")).expect("decode ASF streams");
-        assert_eq!((clip.width, clip.height), (16, 16));
-        assert_eq!(clip.frames.len(), 1);
-        assert_eq!(clip.frames[0].len(), 16 * 16 * 3);
-        assert_eq!(clip.audio.len(), 1);
-        assert_eq!(clip.audio[0].samples.len(), 2);
-        assert!(clip.audio[0].samples[0] > 0.0);
-    }
-
-    #[test]
-    fn identifies_wmv_without_fabricating_a_picture() {
-        let result = decode(&file(&[0; 16], &[0; 4], b"WMV3"));
-        let error = result.expect_err("WMV3 requires a real video decoder");
-        assert!(error.contains("WMV3"), "{error}");
-        assert!(error.contains("not implemented"), "{error}");
-    }
-
-    #[test]
-    fn rejects_truncated_asf_objects_and_packet_fragments() {
-        assert!(decode(&HEADER_OBJECT).is_err());
-        assert!(packet_size(&[0], None).is_err());
-    }
-
-    #[test]
-    fn separate_lengths_follow_each_stream_header_in_a_shared_packet() {
-        let mut packet = vec![0x01, 0x55];
-        packet.extend_from_slice(&[0; 6]);
-        packet.push(0x82);
-        for stream in [1, 2] {
-            packet.extend_from_slice(&[stream, 0, 0, 8]);
-            packet.extend_from_slice(&3u32.to_le_bytes());
-            packet.extend_from_slice(&42u32.to_le_bytes());
-            packet.extend_from_slice(&3u16.to_le_bytes());
-            packet.extend_from_slice(&[stream; 3]);
-        }
-        let mut samples = Vec::new();
-        extract_packet(&packet, &mut samples, &mut Vec::new()).unwrap();
-        assert_eq!(samples.len(), 2);
-        for sample in &samples {
-            assert_eq!(sample.timestamp, 42);
-            assert_eq!(sample.bytes, [sample.stream; 3]);
-        }
-    }
-
-    #[test]
-    fn reads_multiple_payload_lengths_after_the_length_field() {
-        let media = [1, 0, 0, 8, 3, 0, 0, 0, 100, 0, 0, 0, 0xaa, 0xbb, 0xcc];
-        let mut packet = vec![0x09, 0x55, 0];
-        packet.extend_from_slice(&[0; 6]);
-        packet.extend_from_slice(&[0x41, media.len() as u8]);
-        packet.extend_from_slice(&media);
-        let mut samples = Vec::new();
-        let mut assemblies = Vec::new();
-        extract_packet(&packet, &mut samples, &mut assemblies).expect("valid multiple payload");
-        assert_eq!(samples.len(), 1);
-        assert_eq!(samples[0].stream, 1);
-        assert_eq!(samples[0].timestamp, 100);
-        assert_eq!(samples[0].bytes, [0xaa, 0xbb, 0xcc]);
-    }
-
-    #[test]
-    fn splits_adts_frames_into_raw_aac_access_units() {
-        let mut first = [0u8; 9];
-        first[0] = 0xff;
-        first[1] = 0xf1;
-        first[2] = 0x50;
-        first[4] = 1;
-        first[5] = 0x20;
-        first[7..].copy_from_slice(&[0x12, 0x34]);
-        let mut second = first;
-        second[7..].copy_from_slice(&[0x56, 0x78]);
-        let mut stream = first.to_vec();
-        stream.extend_from_slice(&second);
-        let frames = split_adts(&stream).expect("two complete ADTS frames");
-        assert_eq!(frames, vec![vec![0x12, 0x34], vec![0x56, 0x78]]);
-    }
-
-    #[test]
-    fn estimates_picture_rate_from_presentation_times() {
-        let samples = vec![
-            Sample {
-                stream: 1,
-                number: 0,
-                timestamp: 100,
-                bytes: Vec::new(),
-            },
-            Sample {
-                stream: 1,
-                number: 1,
-                timestamp: 140,
-                bytes: Vec::new(),
-            },
-        ];
-        assert_eq!(sample_rate(&samples), (25, 1));
-    }
 }

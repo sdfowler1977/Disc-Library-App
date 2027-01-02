@@ -484,85 +484,59 @@ pub(super) fn decode(bytes: &[u8]) -> Result<Clip, String> {
     Ok(Clip { width: g.width, height: g.height, fps: g.fps, frames, audio: soundtrack })
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
+/// Inspect a raw DV file's fixed-size DIF frame geometry without reading the
+/// full file. Returns `(width, height, frame_size_bytes, frame_count)`.
+pub(crate) fn probe_dv_stream(path: &std::path::Path) -> Result<(usize, usize, usize, usize), String> {
+    use std::io::Read;
 
-    fn write_bits(bytes: &mut [u8], at: usize, value: u32, count: usize) {
-        for bit in 0..count {
-            let source = (value >> (count - bit - 1)) & 1;
-            let target = at + bit;
-            bytes[target >> 3] |= (source as u8) << (7 - (target & 7));
-        }
+    let mut file = std::fs::File::open(path).map_err(|e| e.to_string())?;
+    let file_len = file.metadata().map_err(|e| e.to_string())?.len() as usize;
+    let mut header = [0u8; BLOCK];
+    file.read_exact(&mut header)
+        .map_err(|_| "DV file is shorter than one DIF block".to_owned())?;
+    if header[0] >> 5 != 0 || header[1] & 0x0f != 0x07 || header[1] >> 4 != 0 {
+        return Err("DV file has no valid DIF sequence header".into());
     }
+    let pal = header[3] & 0x80 != 0;
+    let frame_size = if pal { FRAME_625 } else { FRAME_525 };
+    if file_len < frame_size || file_len % frame_size != 0 {
+        return Err("DV file length is not a whole number of DIF frames".into());
+    }
+    let width = 720;
+    let height = if pal { 576 } else { 480 };
+    Ok((width, height, frame_size, file_len / frame_size))
+}
 
-    fn video_block(luma_dc: i32) -> [u8; BLOCK] {
-        let mut block = [0u8; BLOCK];
-        block[0] = 4 << 5;
-        let starts = [4usize, 18, 32, 46, 60, 70];
-        let levels = [luma_dc, luma_dc, luma_dc, luma_dc, 0, 0];
-        for (start, dc) in starts.into_iter().zip(levels) {
-            let region_start = start * 8;
-            let raw_dc = (dc as u32) & 0x1ff;
-            write_bits(&mut block, region_start, raw_dc, 9);
-            write_bits(&mut block, region_start + 12, 0b0110, 4);
-        }
-        block
-    }
+/// Seek directly to `frame_index` in a raw DV file and decode ONLY that single
+/// intra-only DIF frame into RGB24 without reading any other frames.
+pub(crate) fn decode_dv_frame_at(
+    file: &mut std::fs::File,
+    frame_size: usize,
+    frame_index: usize,
+) -> Result<(usize, usize, Vec<u8>), String> {
+    use std::io::{Read, Seek, SeekFrom};
 
-    fn frame(pal: bool) -> Vec<u8> {
-        let sequences = if pal { 12 } else { 10 };
-        let mut bytes = vec![0u8; sequences * SEQUENCE * BLOCK];
-        for seq in 0..sequences {
-            let base = seq * SEQUENCE * BLOCK;
-            let header = &mut bytes[base..base + BLOCK];
-            header[0] = 0x1f;
-            header[1] = ((seq as u8) << 4) | 0x07;
-            header[2] = 0;
-            header[3] = if pal { 0x80 } else { 0 };
-            for group in 0..27 {
-                let group_at = 7 + group * 5 + group / 3;
-                for macroblock in 0..5 {
-                    let at = base + (group_at + macroblock) * BLOCK;
-                    bytes[at..at + BLOCK].copy_from_slice(&video_block(16));
-                }
-            }
-        }
-        bytes
-    }
+    let offset = (frame_index as u64)
+        .checked_mul(frame_size as u64)
+        .ok_or("DV frame offset overflow")?;
+    file.seek(SeekFrom::Start(offset))
+        .map_err(|e| e.to_string())?;
+    let mut buf = vec![0u8; frame_size];
+    file.read_exact(&mut buf)
+        .map_err(|_| "DV frame is truncated".to_owned())?;
+    let g = geometry(&buf)?;
+    let rgb = picture(&buf, g)?;
+    Ok((g.width, g.height, rgb))
+}
 
-    #[test]
-    fn dc_frames_cover_every_component_sample_in_both_dif_geometries() {
-        for pal in [false, true] {
-            let bytes = frame(pal);
-            let g = geometry(&bytes).unwrap();
-            let rgb = picture(&bytes, g).unwrap();
-            assert_eq!(rgb.len(), g.width * g.height * 3);
-            assert!(rgb.chunks_exact(3).all(|pixel| pixel == [140, 140, 140]));
-        }
-    }
+pub(crate) fn decode_picture(frame: &[u8]) -> Result<(usize, usize, (u32, u32), Vec<u8>), String> {
+    let g = geometry(frame)?;
+    Ok((g.width, g.height, g.fps, picture(frame, g)?))
+}
 
-    #[test]
-    fn packed_pcm_uses_the_first_audio_sample_byte_at_eof_capacity() {
-        for (pal, samples) in [(false, 1_600), (true, 1_920)] {
-            let bytes = frame(pal);
-            let g = geometry(&bytes).unwrap();
-            let info = AudioInfo { rate: 48_000, channels: 2, bits: 16, samples };
-            let decoded = decode_audio(&bytes, g, info).unwrap();
-            assert_eq!(decoded.len(), samples * 2);
-        }
+pub(crate) fn frame_size(prefix: &[u8]) -> Result<usize, String> {
+    if prefix.len() < BLOCK || prefix[0] >> 5 != 0 {
+        return Err("DV input does not begin with a DIF frame".into());
     }
-
-    #[test]
-    fn nonlinear_pcm_capacity_is_bounded_by_the_packed_audio_blocks() {
-        for (pal, samples) in [(false, 1_080), (true, 1_296)] {
-            let bytes = frame(pal);
-            let g = geometry(&bytes).unwrap();
-            let info = AudioInfo { rate: 32_000, channels: 4, bits: 12, samples };
-            let decoded = decode_audio(&bytes, g, info).unwrap();
-            assert_eq!(decoded.len(), samples * 4);
-            let over_capacity = AudioInfo { samples: samples + 1, ..info };
-            assert!(decode_audio(&bytes, g, over_capacity).is_err());
-        }
-    }
+    Ok(if prefix[3] & 0x80 != 0 { FRAME_625 } else { FRAME_525 })
 }

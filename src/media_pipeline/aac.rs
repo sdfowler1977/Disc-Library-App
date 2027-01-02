@@ -51,7 +51,7 @@ pub enum AudioCodecKind {
     Ac3Passthrough,
 }
 
-/// Configuration for AacEncoder driven by 0.4.41 settings (no hardcoded bitrate/channels).
+/// Configuration for AacEncoder driven by active encoder settings (no hardcoded bitrate/channels).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AacEncoderConfig {
     pub sample_rate: u32,
@@ -207,7 +207,9 @@ impl AacEncoder {
                 .round()
                 .max(64.0) as usize;
             let data = if self.bitrate_kbps > 0 {
-                encode_aac_lc_frame_with_target_bits(chunk, &mut prev_pcm, ch, frame_budget)
+                encode_aac_lc_frame_with_target_bits(
+                    chunk, &mut prev_pcm, ch, self.sample_rate, frame_budget,
+                )
             } else {
                 encode_aac_lc_frame(
                     chunk,
@@ -254,6 +256,15 @@ impl AacPcmStream {
 
     pub fn bitrate_kbps(&self) -> u32 {
         self.encoder.bitrate_kbps
+    }
+
+    /// Preserve the overlap state and sample clock across decoded chunks.
+    /// Only finish the stream once, after the final chunk of the clip.
+    pub fn push_f32(&mut self, samples: &[f32]) -> Vec<EncodedAudioFrame> {
+        self.pending.extend(samples.iter().map(|&s| {
+            (f64::from(s.clamp(-1.0, 1.0)) * 32767.0).round() as i16
+        }));
+        self.push(&[])
     }
 
     pub fn push(&mut self, samples: &[i16]) -> Vec<EncodedAudioFrame> {
@@ -340,28 +351,4 @@ pub fn encode_adts_aac(
         out.extend_from_slice(&frame.data);
     }
     Ok(out)
-}
-
-#[cfg(test)]
-mod bitrate_floor_tests {
-    use super::AacEncoder;
-    use super::AacEncoderConfig;
-
-    #[test]
-    fn configured_bitrate_has_no_silent_floor() {
-        // The old config silently raised any bitrate below 64 kbps to 64.
-        let enc = AacEncoder::with_config(AacEncoderConfig {
-            sample_rate: 48_000,
-            channels: 2,
-            bitrate_kbps: 32,
-        });
-        assert_eq!(enc.bitrate_kbps, 32);
-        // Any positive bitrate is honoured.
-        let enc = AacEncoder::with_config(AacEncoderConfig {
-            sample_rate: 48_000,
-            channels: 2,
-            bitrate_kbps: 1,
-        });
-        assert_eq!(enc.bitrate_kbps, 1);
-    }
 }

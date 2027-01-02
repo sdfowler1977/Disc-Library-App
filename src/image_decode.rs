@@ -1,22 +1,17 @@
-//! Still-image decoding for the live picture sources.
+//! Still-image decoding for live picture sources.
 //!
-//! A slideshow source reads still pictures off disk. The formats the
-//! product reads are PNG, JPEG, BMP and the binary netpbm pixmap, and the
-//! format is taken from the bytes themselves rather than from the file name,
-//! so a picture that was mislabelled still decodes.
-//!
-//! The PNG, BMP and netpbm decoders belong to the output projector, which
-//! already reads those formats off disk; they are shared here rather than
-//! written twice. The JPEG decoder lives in this module's own submodule,
-//! because a slideshow of photographs is mostly JPEG and the product ships
-//! its own baseline JPEG encoder.
-
-mod jpeg;
+//! A slideshow source reads still pictures off disk. Format dispatch inspects
+//! the file's magic bytes first so mislabelled pictures still decode, then
+//! delegates to the product's shared pure-Rust still-image decoders:
+//! - [`crate::preview_stills`] for JPEG (baseline `SOF0`, extended `SOF1`, and
+//!   progressive `SOF2`), WebP, GIF, TIFF, QOI, DPX, TGA, PCX, and PNM/PFM;
+//! - [`crate::output_projector`] for PNG, BMP, and binary `P6` PPM.
 
 use std::fs;
 use std::path::Path;
 
-use crate::R;
+use crate::screen_capture::frame::R;
+use crate::preview_media_io::{FrameData, FrameSelector};
 
 /// A decoded still picture.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -35,22 +30,44 @@ pub struct StillImage {
 pub enum StillFormat {
     /// A portable network graphic.
     Png,
-    /// A baseline JPEG photograph.
+    /// A JPEG photograph (baseline, extended, or progressive).
     Jpeg,
-    /// A windows bitmap.
+    /// A Windows bitmap.
     Bmp,
-    /// A binary netpbm pixmap.
+    /// A netpbm pixmap or portable floatmap.
     Netpbm,
+    /// A WebP still image.
+    Webp,
+    /// A GIF still image (first frame).
+    Gif,
+    /// A TIFF still image.
+    Tiff,
+    /// A QOI lossless image.
+    Qoi,
+    /// A SMPTE 268M DPX film still.
+    Dpx,
+    /// A Truevision TGA image.
+    Tga,
+    /// A PCX bitmap image.
+    Pcx,
 }
 
 impl StillFormat {
     /// The name the format is described by.
+    #[allow(dead_code)]
     pub fn name(self) -> &'static str {
         match self {
             StillFormat::Png => "png",
             StillFormat::Jpeg => "jpeg",
             StillFormat::Bmp => "bmp",
             StillFormat::Netpbm => "netpbm",
+            StillFormat::Webp => "webp",
+            StillFormat::Gif => "gif",
+            StillFormat::Tiff => "tiff",
+            StillFormat::Qoi => "qoi",
+            StillFormat::Dpx => "dpx",
+            StillFormat::Tga => "tga",
+            StillFormat::Pcx => "pcx",
         }
     }
 }
@@ -67,10 +84,45 @@ pub fn sniff(bytes: &[u8]) -> Option<StillFormat> {
     if bytes.starts_with(b"BM") {
         return Some(StillFormat::Bmp);
     }
-    if bytes.len() >= 2 && bytes[0] == b'P' && matches!(bytes[1], b'1'..=b'6') {
+    if bytes.len() >= 2
+        && bytes[0] == b'P'
+        && (matches!(bytes[1], b'1'..=b'6') || matches!(bytes[1], b'F' | b'f'))
+    {
         return Some(StillFormat::Netpbm);
     }
+    if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        return Some(StillFormat::Webp);
+    }
+    if bytes.len() >= 6 && (&bytes[0..6] == b"GIF87a" || &bytes[0..6] == b"GIF89a") {
+        return Some(StillFormat::Gif);
+    }
+    if bytes.len() >= 4
+        && ((&bytes[0..2] == b"II" && bytes[2] == 42 && bytes[3] == 0)
+            || (&bytes[0..2] == b"MM" && bytes[2] == 0 && bytes[3] == 42))
+    {
+        return Some(StillFormat::Tiff);
+    }
+    if bytes.len() >= 4 && &bytes[0..4] == b"qoif" {
+        return Some(StillFormat::Qoi);
+    }
+    if bytes.len() >= 4 && (&bytes[0..4] == b"SDPX" || &bytes[0..4] == b"XPDS") {
+        return Some(StillFormat::Dpx);
+    }
     None
+}
+
+/// Extension fallback for formats that do not carry a unique leading magic
+/// signature (TGA and PCX).
+fn sniff_by_extension(path: &Path) -> Option<StillFormat> {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())?;
+    match ext.as_str() {
+        "tga" => Some(StillFormat::Tga),
+        "pcx" => Some(StillFormat::Pcx),
+        _ => None,
+    }
 }
 
 /// Read a still picture off disk and decode it.
@@ -82,17 +134,16 @@ pub fn decode_still_image(path: &Path) -> R<StillImage> {
 /// Decode still picture bytes whose origin is named by `path`, so a failure
 /// names the file the picture came from.
 pub fn decode_still_bytes(bytes: &[u8], path: &Path) -> R<StillImage> {
-    match sniff(bytes) {
+    let format = sniff(bytes).or_else(|| sniff_by_extension(path));
+    match format {
         Some(StillFormat::Jpeg) => {
-            let decoded = jpeg::decode(bytes)?;
-            Ok(StillImage {
-                width: decoded.width,
-                height: decoded.height,
-                rgba: decoded.rgba,
-            })
+            let decoded = crate::preview_stills::decode_jpeg_bytes(bytes, 0)
+                .map_err(|err| with_path(path, err))?;
+            Ok(from_frame_data(decoded))
         }
         Some(StillFormat::Png) => {
-            let picture = crate::output_projector::decode_png(bytes).map_err(restate)?;
+            let picture = crate::output_projector::decode_png(bytes)
+                .map_err(|err| with_path(path, restate(err)))?;
             Ok(StillImage {
                 width: picture.width,
                 height: picture.height,
@@ -100,8 +151,14 @@ pub fn decode_still_bytes(bytes: &[u8], path: &Path) -> R<StillImage> {
             })
         }
         Some(StillFormat::Bmp) => {
-            let picture =
-                crate::output_projector::decode_bmp_bytes(bytes, path).map_err(restate)?;
+            let mut picture = crate::output_projector::decode_bmp_bytes(bytes, path)
+                .map_err(|err| with_path(path, restate(err)))?;
+            // BI_RGB's unused fourth byte is often zero on opaque bitmaps.
+            if !picture.pixels.is_empty() && picture.pixels.chunks_exact(4).all(|p| p[3] == 0) {
+                for px in picture.pixels.chunks_exact_mut(4) {
+                    px[3] = 255;
+                }
+            }
             Ok(StillImage {
                 width: picture.width,
                 height: picture.height,
@@ -109,18 +166,99 @@ pub fn decode_still_bytes(bytes: &[u8], path: &Path) -> R<StillImage> {
             })
         }
         Some(StillFormat::Netpbm) => {
-            let picture =
-                crate::output_projector::read_ppm_bytes(bytes, path).map_err(restate)?;
-            Ok(StillImage {
-                width: picture.width,
-                height: picture.height,
-                rgba: picture.pixels,
-            })
+            if bytes.starts_with(b"P6") {
+                let picture = crate::output_projector::read_ppm_bytes(bytes, path)
+                    .map_err(|err| with_path(path, restate(err)))?;
+                Ok(StillImage {
+                    width: picture.width,
+                    height: picture.height,
+                    rgba: picture.pixels,
+                })
+            } else {
+                let decoded = crate::preview_stills::decode_pnm_or_pfm_bytes(bytes, 0)
+                    .map_err(|err| with_path(path, err))?;
+                Ok(from_frame_data(decoded))
+            }
+        }
+        Some(StillFormat::Webp) => {
+            let decoded = crate::preview_stills::decode_webp_bytes(bytes, 0)
+                .map_err(|err| with_path(path, err))?;
+            Ok(from_frame_data(decoded))
+        }
+        Some(StillFormat::Gif) => {
+            let selector = FrameSelector {
+                frame: Some(0),
+                time_ms: None,
+                timecode: None,
+            };
+            let decoded = crate::preview_stills::decode_gif_bytes(bytes, &selector, 0)
+                .map_err(|err| with_path(path, err))?;
+            Ok(from_frame_data(decoded))
+        }
+        Some(StillFormat::Tiff) => {
+            let decoded = crate::preview_stills::decode_tiff_bytes(bytes, 0)
+                .map_err(|err| with_path(path, err))?;
+            Ok(from_frame_data(decoded))
+        }
+        Some(StillFormat::Qoi) => {
+            let decoded = crate::preview_stills::decode_qoi_bytes(bytes, 0)
+                .map_err(|err| with_path(path, err))?;
+            Ok(from_frame_data(decoded))
+        }
+        Some(StillFormat::Dpx) => {
+            let decoded = crate::preview_stills::decode_dpx_bytes(bytes, 0)
+                .map_err(|err| with_path(path, err))?;
+            Ok(from_frame_data(decoded))
+        }
+        Some(StillFormat::Tga) => {
+            let decoded = crate::preview_stills::decode_tga_bytes(bytes, 0)
+                .map_err(|err| with_path(path, err))?;
+            Ok(from_frame_data(decoded))
+        }
+        Some(StillFormat::Pcx) => {
+            let decoded = crate::preview_stills::decode_pcx_bytes(bytes, 0)
+                .map_err(|err| with_path(path, err))?;
+            Ok(from_frame_data(decoded))
         }
         None => Err(format!(
             "{}: the bytes carry no picture format the product reads",
             path.display()
         )),
+    }
+}
+
+/// Convert a high-precision [`FrameData`] from `preview_stills` into an 8-bit
+/// RGBA [`StillImage`] for the studio compositor.
+fn from_frame_data(frame: FrameData) -> StillImage {
+    let pixels = (frame.width as usize).saturating_mul(frame.height as usize);
+    let mut rgba = Vec::with_capacity(pixels * 4);
+    if frame.rgba16.len() >= pixels * 4 {
+        for px in frame.rgba16[..pixels * 4].chunks_exact(4) {
+            rgba.push((px[0] >> 8) as u8);
+            rgba.push((px[1] >> 8) as u8);
+            rgba.push((px[2] >> 8) as u8);
+            rgba.push(if frame.has_alpha { (px[3] >> 8) as u8 } else { 255 });
+        }
+    } else if frame.rgb.len() >= pixels * 3 {
+        for px in frame.rgb[..pixels * 3].chunks_exact(3) {
+            rgba.extend_from_slice(&[px[0], px[1], px[2], 255]);
+        }
+    }
+    StillImage {
+        width: frame.width,
+        height: frame.height,
+        rgba,
+    }
+}
+
+/// Ensure a decoder error names the file the picture came from without
+/// repeating the path prefix.
+fn with_path(path: &Path, failure: String) -> String {
+    let prefix = format!("{}: ", path.display());
+    if failure.starts_with(&prefix) {
+        failure
+    } else {
+        format!("{prefix}{failure}")
     }
 }
 

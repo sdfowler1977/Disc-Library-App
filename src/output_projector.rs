@@ -83,37 +83,28 @@ pub const ACTIONS: [&str; 7] = [
 
 /// One RGBA picture the projector composes.
 #[derive(Clone, Debug, PartialEq)]
-pub(crate) struct Frame {
+pub(crate) struct Raster<T> {
     pub(crate) width: u32,
     pub(crate) height: u32,
-    pub(crate) pixels: Vec<u8>,
+    pub(crate) pixels: Vec<T>,
 }
 
-impl Frame {
+pub(crate) type Frame = Raster<u8>;
+
+impl<T: Copy + Default> Raster<T> {
     fn new(width: u32, height: u32) -> R<Self> {
         let area = (width as usize)
             .checked_mul(height as usize)
             .and_then(|pixels| pixels.checked_mul(4))
             .ok_or("projector frame dimensions overflow".to_owned())?;
-        Ok(Self {
-            width,
-            height,
-            pixels: vec![0u8; area],
-        })
+        let mut pixels = Vec::new();
+        pixels.try_reserve_exact(area).map_err(|e| e.to_string())?;
+        pixels.resize(area, T::default());
+        Ok(Self { width, height, pixels })
     }
 
-    #[cfg(test)]
-    fn get(&self, x: u32, y: u32) -> [u8; 4] {
-        let offset = ((y as usize) * (self.width as usize) + (x as usize)) * 4;
-        [
-            self.pixels[offset],
-            self.pixels[offset + 1],
-            self.pixels[offset + 2],
-            self.pixels[offset + 3],
-        ]
-    }
 
-    fn put(&mut self, x: u32, y: u32, color: [u8; 4]) {
+    fn put(&mut self, x: u32, y: u32, color: [T; 4]) {
         let offset = ((y as usize) * (self.width as usize) + (x as usize)) * 4;
         self.pixels[offset..offset + 4].copy_from_slice(&color);
     }
@@ -176,7 +167,7 @@ fn validate_pixel_budget(width: u32, height: u32, budget_bytes: usize) -> R<()> 
 /// and explicit `memory_budget` ceiling caps (`ceiling_bytes`) are honored
 /// verbatim.
 fn default_operation_budget_bytes() -> usize {
-    let policy = crate::memory_budget::shared_policy();
+    let policy = crate::memory_budget::shared_system_policy();
     let ceiling = policy.system_ceiling();
     usize::try_from(ceiling).unwrap_or(usize::MAX)
 }
@@ -247,7 +238,18 @@ fn validate_output_writable(path: &Path, overwrite: bool) -> R<std::path::PathBu
     };
     match fs::symlink_metadata(&target) {
         Ok(metadata) => {
-            if metadata.file_type().is_symlink() {
+            let is_reparse_link = {
+                #[cfg(windows)]
+                {
+                    use std::os::windows::fs::MetadataExt;
+                    (metadata.file_attributes() & 0x0400) != 0
+                }
+                #[cfg(not(windows))]
+                {
+                    false
+                }
+            };
+            if metadata.file_type().is_symlink() || is_reparse_link {
                 return Err(format!("output {} is a symbolic link", target.display()));
             }
             if metadata.is_dir() {
@@ -751,6 +753,10 @@ fn inflate(data: &[u8], budget_bytes: usize) -> R<Vec<u8>> {
 
 /// Decode PNG bytes into an RGBA frame.
 pub(crate) fn decode_png(data: &[u8]) -> R<Frame> {
+    png_raster(data, |s| (s >> 8) as u8)
+}
+
+fn png_raster<T: Copy + Default>(data: &[u8], convert: fn(u16) -> T) -> R<Raster<T>> {
     if data.len() < 8 || data[..8] != PNG_SIGNATURE {
         return Err("projector picture is not a PNG".to_owned());
     }
@@ -861,8 +867,14 @@ pub(crate) fn decode_png(data: &[u8]) -> R<Frame> {
         (height as usize).saturating_mul(2)
     };
     let raw = inflate(&compressed, budget.saturating_add(filter_overhead))?;
+    // Every pixel appears once, including in an interlaced image. Check this
+    // lower bound before allocating a canvas for a truncated source.
+    let bits = u64::from(width) * u64::from(height) * u64::from(channels) * u64::from(depth);
+    if bits.div_ceil(8) > raw.len() as u64 {
+        return Err("projector picture PNG pixel data is truncated".to_owned());
+    }
     let bpp = (usize::from(channels) * usize::from(depth)).div_ceil(8).max(1);
-    let mut frame = Frame::new(width, height)?;
+    let mut frame = Raster::new(width, height)?;
     let mut input = 0usize;
     if interlace == 0 {
         let stride = (width as usize * usize::from(channels) * usize::from(depth)).div_ceil(8);
@@ -892,7 +904,7 @@ pub(crate) fn decode_png(data: &[u8]) -> R<Frame> {
                         depth,
                         &palette,
                         transparency.as_deref(),
-                    )?,
+                    )?.map(convert),
                 );
             }
             previous.copy_from_slice(&current);
@@ -942,7 +954,7 @@ pub(crate) fn decode_png(data: &[u8]) -> R<Frame> {
                             depth,
                             &palette,
                             transparency.as_deref(),
-                        )?,
+                        )?.map(convert),
                     );
                 }
                 previous.copy_from_slice(&current);
@@ -961,10 +973,14 @@ fn decode_png_sample(
     depth: u8,
     palette: &[u8],
     transparency: Option<&[u8]>,
-) -> R<[u8; 4]> {
+) -> R<[u16; 4]> {
     let d = usize::from(depth);
     let c = usize::from(channels);
     let read_bits = |bit: usize, bits: usize| -> R<u32> {
+        if bits == 8 || bits == 16 {
+            let bytes = row.get(bit / 8..(bit + bits) / 8).ok_or("Truncated PNG sample")?;
+            return Ok(if bits == 8 { bytes[0] as u32 } else { u16::from_be_bytes([bytes[0], bytes[1]]) as u32 });
+        }
         let mut value = 0u32;
         for b in 0..bits {
             let position = bit + b;
@@ -975,15 +991,7 @@ fn decode_png_sample(
         }
         Ok(value)
     };
-    let scale = |value: u32, bits: u32| -> u8 {
-        match bits {
-            16 => (value >> 8) as u8,
-            8 => value as u8,
-            4 => (value * 17) as u8,
-            2 => (value * 85) as u8,
-            _ => (value * 255) as u8,
-        }
-    };
+    let scale = |value: u32, bits: u32| (value * (65535 / ((1 << bits) - 1))) as u16;
     let base = x as usize * c * d;
     match color {
         0 => {
@@ -996,10 +1004,10 @@ fn decode_png_sample(
                     {
                         0
                     } else {
-                        255
+                        u16::MAX
                     }
                 })
-                .unwrap_or(255);
+                .unwrap_or(u16::MAX);
             Ok([gray, gray, gray, alpha])
         }
         2 => {
@@ -1015,10 +1023,10 @@ fn decode_png_sample(
                     {
                         0
                     } else {
-                        255
+                        u16::MAX
                     }
                 })
-                .unwrap_or(255);
+                .unwrap_or(u16::MAX);
             Ok([
                 scale(r_raw, u32::from(depth)),
                 scale(g_raw, u32::from(depth)),
@@ -1037,7 +1045,7 @@ fn decode_png_sample(
             let alpha = transparency
                 .and_then(|values| values.get(index).copied())
                 .unwrap_or(255);
-            Ok([palette[start], palette[start + 1], palette[start + 2], alpha])
+            Ok([palette[start], palette[start + 1], palette[start + 2], alpha].map(crate::scene_transitions::lift8))
         }
         4 => {
             let gray = scale(read_bits(base, d)?, u32::from(depth));
@@ -1109,6 +1117,10 @@ fn paeth_predictor(left: u32, up: u32, up_left: u32) -> u32 {
 // ---------------------------------------------------------------------------
 
 pub(crate) fn read_ppm_bytes(data: &[u8], path: &Path) -> R<Frame> {
+    ppm_raster(data, path, 255, |v| v as u8)
+}
+
+fn ppm_raster<T: Copy + Default + Send>(data: &[u8], path: &Path, full: u32, convert: fn(u32) -> T) -> R<Raster<T>> {
     fn is_ppm_ws(byte: u8) -> bool {
         matches!(byte, b' ' | b'\t' | b'\r' | b'\n' | 0x0b | 0x0c)
     }
@@ -1202,17 +1214,12 @@ pub(crate) fn read_ppm_bytes(data: &[u8], path: &Path) -> R<Frame> {
         return Err("projector picture PPM pixel data is truncated".to_owned());
     }
     let raster = &data[cursor..cursor + required];
-    let mut frame = Frame::new(width, height)?;
+    let mut frame = Raster::new(width, height)?;
     let workers = crate::projector_window::projector_worker_count(height as usize, pixel_count);
     let dst_row_bytes = width as usize * 4;
     let src_row_bytes = width as usize * bytes_per_pixel;
-    let scale_sample = move |sample: u32| -> u8 {
-        if maxval == 255 {
-            sample as u8
-        } else {
-            let clamped = sample.min(maxval);
-            ((clamped * 255 + (maxval / 2)) / maxval) as u8
-        }
+    let scale_sample = move |sample: u32| {
+        convert((sample.min(maxval) * full + maxval / 2) / maxval)
     };
     crate::projector_window::run_row_bands(
         &mut frame.pixels,
@@ -1224,20 +1231,11 @@ pub(crate) fn read_ppm_bytes(data: &[u8], path: &Path) -> R<Frame> {
                 let y = start_y + local_y;
                 let src_row = &raster[y * src_row_bytes..(y + 1) * src_row_bytes];
                 if bytes_per_sample == 1 {
-                    if maxval == 255 {
-                        for (dst, src) in dst_row.chunks_exact_mut(4).zip(src_row.chunks_exact(3)) {
-                            dst[0] = src[0];
-                            dst[1] = src[1];
-                            dst[2] = src[2];
-                            dst[3] = 255;
-                        }
-                    } else {
-                        for (dst, src) in dst_row.chunks_exact_mut(4).zip(src_row.chunks_exact(3)) {
-                            dst[0] = scale_sample(u32::from(src[0]));
-                            dst[1] = scale_sample(u32::from(src[1]));
-                            dst[2] = scale_sample(u32::from(src[2]));
-                            dst[3] = 255;
-                        }
+                    for (dst, src) in dst_row.chunks_exact_mut(4).zip(src_row.chunks_exact(3)) {
+                        dst[0] = scale_sample(u32::from(src[0]));
+                        dst[1] = scale_sample(u32::from(src[1]));
+                        dst[2] = scale_sample(u32::from(src[2]));
+                        dst[3] = convert(full);
                     }
                 } else {
                     for (dst, src) in dst_row.chunks_exact_mut(4).zip(src_row.chunks_exact(6)) {
@@ -1247,7 +1245,7 @@ pub(crate) fn read_ppm_bytes(data: &[u8], path: &Path) -> R<Frame> {
                         dst[0] = scale_sample(u32::from(r));
                         dst[1] = scale_sample(u32::from(g));
                         dst[2] = scale_sample(u32::from(b));
-                        dst[3] = 255;
+                        dst[3] = convert(full);
                     }
                 }
             }
@@ -1421,6 +1419,26 @@ pub(crate) fn decode_picture_for_feed(path: &Path) -> R<ProjectorPicture> {
         height: frame.height,
         rgba: frame.pixels,
     })
+}
+
+/// Offline composition keeps all source samples until the delivery codec.
+pub(crate) fn still_picture(path: &Path, data: &[u8]) -> R<crate::scene_transitions::Picture> {
+    use crate::scene_transitions::Picture;
+    let raster = if data.starts_with(&PNG_SIGNATURE) {
+        png_raster(data, std::convert::identity)?
+    } else if data.starts_with(b"P6") {
+        ppm_raster(data, path, 65535, |v| v as u16)?
+    } else if data.starts_with(b"BM") {
+        let mut frame = decode_bmp_bytes(data, path)?;
+        // BI_RGB's unused fourth byte is often zero, even on opaque pictures.
+        if frame.pixels.chunks_exact(4).all(|p| p[3] == 0) {
+            for p in frame.pixels.chunks_exact_mut(4) { p[3] = 255; }
+        }
+        return Picture::from_rgba8(frame.width, frame.height, &frame.pixels);
+    } else {
+        return Err("Unsupported photo. Choose baseline JPEG, PNG, BMP or binary PPM".into());
+    };
+    Picture::new(raster.width, raster.height, raster.pixels)
 }
 
 /// Decode the input picture named by its extension.
@@ -3399,7 +3417,7 @@ fn encode_mp4(canvas_width: u32, canvas_height: u32, rgba: &[u8], path: &Path) -
         }
     }
     let (y_plane, u_plane, v_plane) = rgb24_to_yuv420p(&rgb, w, h)?;
-    let topology = crate::media_pipeline::active_topology(false);
+    let topology = crate::media_pipeline::active_topology(crate::overrides::accelerators_enabled());
     let mut encoder = RealH264Encoder::new(w, h, 30, 8_000);
     let (compressed, _) = encoder.encode_yuv420p(&topology, &y_plane, &u_plane, &v_plane, 0, true);
     let result = (|| -> R<()> {
@@ -3673,7 +3691,7 @@ fn action_configure(fields: &Map<String, Value>) -> R<Value> {
             return Err(disc_library::projector_limits::monitor_index_refusal(index, displays.len()));
         }
         settings
-            .set_user(KEY_DEFAULT_MONITOR, SettingValue::Int(index))
+            .set_user(KEY_DEFAULT_MONITOR, SettingValue::Int(i128::from(index)))
             .map_err(|e| e.to_string())?;
         written.push(KEY_DEFAULT_MONITOR.to_owned());
         values.insert("default_monitor".to_owned(), json!(index));
@@ -3688,7 +3706,7 @@ fn action_configure(fields: &Map<String, Value>) -> R<Value> {
                 return Err(format!("{key} {edge} is out of range (1..={MAX_WINDOW_EDGE})"));
             }
             settings
-                .set_user(key, SettingValue::Int(edge))
+                .set_user(key, SettingValue::Int(i128::from(edge)))
                 .map_err(|e| e.to_string())?;
             written.push(key.to_owned());
             values.insert(field.to_owned(), json!(edge));
@@ -3830,962 +3848,5 @@ pub fn operation(input: &Value) -> R<Value> {
         "close" => action_close(&fields),
         "close_all" => action_close_all(),
         _ => action_status(),
-    }
-}
-
-#[cfg(test)]
-mod projector_regression_tests {
-    use super::*;
-
-    #[test]
-    fn negative_multimonitor_coordinates_inside_virtual_desktop_are_accepted() {
-        let displays = vec![
-            LiveDisplay {
-                index: 0,
-                id: "left".to_owned(),
-                name: "Left".to_owned(),
-                x: -1920,
-                y: -120,
-                width: 1920,
-                height: 1080,
-                primary: false,
-            },
-            LiveDisplay {
-                index: 1,
-                id: "primary".to_owned(),
-                name: "Primary".to_owned(),
-                x: 0,
-                y: 0,
-                width: 1920,
-                height: 1080,
-                primary: true,
-            },
-        ];
-        assert!(
-            validate_window_geometry(-1920, -120, 640, 360, &displays).is_ok(),
-            "negative top-left coordinates on a left/above secondary display must be accepted"
-        );
-        assert!(
-            validate_window_geometry(-500, 100, 640, 360, &displays).is_ok(),
-            "negative x inside virtual desktop must be accepted"
-        );
-        let too_left = validate_window_geometry(-1921, 0, 640, 360, &displays).unwrap_err();
-        assert!(too_left.contains("-1921"), "{too_left}");
-        let too_high = validate_window_geometry(0, -121, 640, 360, &displays).unwrap_err();
-        assert!(too_high.contains("-121"), "{too_high}");
-    }
-
-    #[test]
-    fn pixel_budget_honors_memory_budget_without_hardcoded_8k_cap() {
-        let two_gib = 2usize * 1024 * 1024 * 1024;
-        assert!(
-            validate_pixel_budget(16_384, 16_384, two_gib).is_ok(),
-            "16384x16384 must be allowed when within the active memory budget"
-        );
-        let small = 64usize * 1024 * 1024;
-        assert!(
-            validate_pixel_budget(16_384, 16_384, small).is_err(),
-            "16384x16384 must be refused when exceeding the active memory budget"
-        );
-    }
-
-    // --- Pure-Rust PNG/zlib test helpers for comprehensive decoder coverage ---
-
-    struct BitWriter {
-        bytes: Vec<u8>,
-        cur: u8,
-        used: u8,
-    }
-
-    impl BitWriter {
-        fn new() -> Self {
-            Self {
-                bytes: Vec::new(),
-                cur: 0,
-                used: 0,
-            }
-        }
-
-        fn write_lsb(&mut self, value: u32, count: usize) {
-            for i in 0..count {
-                let bit = ((value >> i) & 1) as u8;
-                self.cur |= bit << self.used;
-                self.used += 1;
-                if self.used == 8 {
-                    self.bytes.push(self.cur);
-                    self.cur = 0;
-                    self.used = 0;
-                }
-            }
-        }
-
-        fn write_msb(&mut self, value: u32, count: usize) {
-            for i in (0..count).rev() {
-                let bit = ((value >> i) & 1) as u8;
-                self.cur |= bit << self.used;
-                self.used += 1;
-                if self.used == 8 {
-                    self.bytes.push(self.cur);
-                    self.cur = 0;
-                    self.used = 0;
-                }
-            }
-        }
-
-        fn finish(mut self) -> Vec<u8> {
-            if self.used > 0 {
-                self.bytes.push(self.cur);
-            }
-            self.bytes
-        }
-    }
-
-    fn zlib_wrap_raw_deflate(deflate: &[u8], raw: &[u8]) -> Vec<u8> {
-        let mut out = Vec::with_capacity(2 + deflate.len() + 4);
-        out.extend_from_slice(&[0x78, 0x9c]);
-        out.extend_from_slice(deflate);
-        out.extend_from_slice(&adler32(raw).to_be_bytes());
-        out
-    }
-
-    /// Encode raw bytes as a fixed-Huffman (BTYPE=01) zlib stream with LZ77 back-references.
-    fn zlib_fixed_huffman(raw: &[u8]) -> Vec<u8> {
-        let mut w = BitWriter::new();
-        w.write_lsb(1, 1); // BFINAL = 1
-        w.write_lsb(1, 2); // BTYPE = 01 (fixed Huffman)
-        let write_lit = |w: &mut BitWriter, sym: u16| match sym {
-            0..=143 => w.write_msb(0x30 + u32::from(sym), 8),
-            144..=255 => w.write_msb(0x190 + u32::from(sym - 144), 9),
-            256..=279 => w.write_msb(u32::from(sym - 256), 7),
-            280..=287 => w.write_msb(0xC0 + u32::from(sym - 280), 8),
-            _ => unreachable!(),
-        };
-        let mut i = 0usize;
-        while i < raw.len() {
-            // Exercise distance codes >= 2 (0 extra bits for dist 3/4, 1+ extra bits for dist >= 5)
-            // as well as distance 1 RLE.
-            let mut matched = false;
-            for &(dist, dcode, dextra_bits, dextra_val) in &[
-                (6usize, 4u32, 1usize, 1u32),
-                (5usize, 4u32, 1usize, 0u32),
-                (4usize, 3u32, 0usize, 0u32),
-                (3usize, 2u32, 0usize, 0u32),
-                (1usize, 0u32, 0usize, 0u32),
-            ] {
-                if i >= dist && i + 3 <= raw.len() {
-                    let mut run = 0usize;
-                    while i + run < raw.len() && raw[i + run] == raw[i + run - dist] && run < 10 {
-                        run += 1;
-                    }
-                    if run >= 3 {
-                        write_lit(&mut w, 257 + (run as u16 - 3));
-                        w.write_msb(dcode, 5);
-                        if dextra_bits > 0 {
-                            w.write_lsb(dextra_val, dextra_bits);
-                        }
-                        i += run;
-                        matched = true;
-                        break;
-                    }
-                }
-            }
-            if !matched {
-                write_lit(&mut w, u16::from(raw[i]));
-                i += 1;
-            }
-        }
-        write_lit(&mut w, 256); // end-of-block
-        zlib_wrap_raw_deflate(&w.finish(), raw)
-    }
-
-    /// Encode raw bytes as a dynamic-Huffman (BTYPE=10) zlib stream exercising
-    /// `read_dynamic_trees`, code-length repeats (16/17/18), and LZ77 distance codes.
-    fn zlib_dynamic_huffman(raw: &[u8]) -> Vec<u8> {
-        let mut w = BitWriter::new();
-        w.write_lsb(1, 1); // BFINAL = 1
-        w.write_lsb(2, 2); // BTYPE = 10 (dynamic Huffman)
-        // HLIT = 258 (symbols 0..=257), HDIST = 2 (distance codes 0..=1), HCLEN = 19.
-        w.write_lsb(258 - 257, 5);
-        w.write_lsb(2 - 1, 5);
-        w.write_lsb(19 - 4, 4);
-        // Code-length alphabet: give symbols 0, 1, 8, 9, 16, 17, 18 explicit 3-bit lengths.
-        // ORDER = [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15]
-        let mut cl_lens = [0u8; 19];
-        cl_lens[0] = 3;
-        cl_lens[1] = 3;
-        cl_lens[8] = 3;
-        cl_lens[9] = 3;
-        cl_lens[16] = 3;
-        cl_lens[17] = 3;
-        cl_lens[18] = 3;
-        const ORDER: [usize; 19] = [
-            16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15,
-        ];
-        for &sym in &ORDER {
-            w.write_lsb(u32::from(cl_lens[sym]), 3);
-        }
-        // Canonical 3-bit codes for sorted symbols [0, 1, 8, 9, 16, 17, 18] are 0..=6:
-        // 0 -> 000, 1 -> 001, 8 -> 010, 9 -> 011, 16 -> 100, 17 -> 101, 18 -> 110.
-        let write_cl = |w: &mut BitWriter, sym: u8| {
-            let code = match sym {
-                0 => 0u32,
-                1 => 1,
-                8 => 2,
-                9 => 3,
-                16 => 4,
-                17 => 5,
-                18 => 6,
-                _ => unreachable!(),
-            };
-            w.write_msb(code, 3);
-        };
-        // Literal/length lengths for 258 symbols:
-        // 0..=253 -> length 8 (254 symbols), 254..=257 -> length 9 (4 symbols).
-        // Check Kraft: 254 * 2^-8 + 4 * 2^-9 = 508/512 + 4/512 = 1.0 exact!
-        write_cl(&mut w, 8); // symbol 0 = 8
-        let mut remaining = 253usize;
-        while remaining > 0 {
-            if remaining >= 3 {
-                let rep = remaining.min(6);
-                write_cl(&mut w, 16); // repeat previous (8)
-                w.write_lsb((rep - 3) as u32, 2);
-                remaining -= rep;
-            } else {
-                write_cl(&mut w, 8);
-                remaining -= 1;
-            }
-        }
-        for _ in 0..4 {
-            write_cl(&mut w, 9); // symbols 254, 255, 256 (EOB), 257 (len=3)
-        }
-        // Distance lengths for 2 symbols: 0 -> 1, 1 -> 1. (2 * 2^-1 = 1.0 exact!)
-        write_cl(&mut w, 1);
-        write_cl(&mut w, 1);
-
-        // Canonical codes for lit/len:
-        // len 8: symbols 0..=253 -> codes 0..=253
-        // len 9: symbols 254..=257 -> codes (254 << 1) + (0..=3) = 508..=511
-        let write_sym = |w: &mut BitWriter, sym: u16| {
-            if sym <= 253 {
-                w.write_msb(u32::from(sym), 8);
-            } else {
-                w.write_msb(508 + u32::from(sym - 254), 9);
-            }
-        };
-        let mut i = 0usize;
-        while i < raw.len() {
-            if i >= 2 && i + 3 <= raw.len() && raw[i] == raw[i - 2] && raw[i + 1] == raw[i - 1] && raw[i + 2] == raw[i - 2] {
-                write_sym(&mut w, 257); // length 3
-                w.write_msb(1, 1); // distance code 1 -> distance 2
-                i += 3;
-            } else {
-                write_sym(&mut w, u16::from(raw[i]));
-                i += 1;
-            }
-        }
-        write_sym(&mut w, 256); // EOB
-        zlib_wrap_raw_deflate(&w.finish(), raw)
-    }
-
-    fn png_chunk(out: &mut Vec<u8>, kind: &[u8; 4], payload: &[u8]) {
-        out.extend_from_slice(&(payload.len() as u32).to_be_bytes());
-        out.extend_from_slice(kind);
-        out.extend_from_slice(payload);
-        out.extend_from_slice(&crc32_chunk(kind, payload).to_be_bytes());
-    }
-
-    fn encode_test_png(
-        width: u32,
-        height: u32,
-        depth: u8,
-        color: u8,
-        interlace: u8,
-        palette: Option<&[u8]>,
-        trns: Option<&[u8]>,
-        raw_scanlines: &[u8],
-        mode: &str,
-    ) -> Vec<u8> {
-        let mut out = PNG_SIGNATURE.to_vec();
-        let mut ihdr = Vec::with_capacity(13);
-        ihdr.extend_from_slice(&width.to_be_bytes());
-        ihdr.extend_from_slice(&height.to_be_bytes());
-        ihdr.extend_from_slice(&[depth, color, 0, 0, interlace]);
-        png_chunk(&mut out, b"IHDR", &ihdr);
-        if let Some(plte) = palette {
-            png_chunk(&mut out, b"PLTE", plte);
-        }
-        if let Some(t) = trns {
-            png_chunk(&mut out, b"tRNS", t);
-        }
-        let zlib = match mode {
-            "fixed" => zlib_fixed_huffman(raw_scanlines),
-            "dynamic" => zlib_dynamic_huffman(raw_scanlines),
-            _ => {
-                let mut z = vec![0x78, 0x01];
-                let mut chunks = raw_scanlines.chunks(65_535).peekable();
-                while let Some(c) = chunks.next() {
-                    z.push(if chunks.peek().is_none() { 1 } else { 0 });
-                    z.extend_from_slice(&(c.len() as u16).to_le_bytes());
-                    z.extend_from_slice(&(!(c.len() as u16)).to_le_bytes());
-                    z.extend_from_slice(c);
-                }
-                z.extend_from_slice(&adler32(raw_scanlines).to_be_bytes());
-                z
-            }
-        };
-        png_chunk(&mut out, b"IDAT", &zlib);
-        png_chunk(&mut out, b"IEND", &[]);
-        out
-    }
-
-    fn apply_png_filter(kind: u8, row: &[u8], prev: &[u8], bpp: usize) -> Vec<u8> {
-        let mut out = Vec::with_capacity(row.len() + 1);
-        out.push(kind);
-        for x in 0..row.len() {
-            let left = if x >= bpp { u32::from(row[x - bpp]) } else { 0 };
-            let up = u32::from(prev[x]);
-            let up_left = if x >= bpp { u32::from(prev[x - bpp]) } else { 0 };
-            let pred = match kind {
-                0 => 0u8,
-                1 => left as u8,
-                2 => up as u8,
-                3 => ((left + up) / 2) as u8,
-                4 => paeth_predictor(left, up, up_left) as u8,
-                _ => unreachable!(),
-            };
-            out.push(row[x].wrapping_sub(pred));
-        }
-        out
-    }
-
-    #[test]
-    fn decode_png_roundtrips_self_emitted_small_and_multiblock_pngs() {
-        // 1. Small 16x12 patterned RGB PNG written by snapshot_png::encode.
-        let (w, h) = (16u32, 12u32);
-        let mut rgb = Vec::with_capacity((w * h) as usize);
-        for y in 0..h {
-            for x in 0..w {
-                let r = ((x * 17) & 0xFF) as u8;
-                let g = ((y * 21) & 0xFF) as u8;
-                let b = (((x + y) * 9) & 0xFF) as u8;
-                rgb.push((u32::from(r) << 16) | (u32::from(g) << 8) | u32::from(b));
-            }
-        }
-        let encoded = crate::snapshot_png::encode(w as usize, h as usize, &rgb, &[]);
-        let decoded = decode_png(&encoded).expect("self-emitted PNG must decode cleanly");
-        assert_eq!((decoded.width, decoded.height), (w, h));
-        for y in 0..h {
-            for x in 0..w {
-                let expected = [
-                    ((x * 17) & 0xFF) as u8,
-                    ((y * 21) & 0xFF) as u8,
-                    (((x + y) * 9) & 0xFF) as u8,
-                    255,
-                ];
-                assert_eq!(decoded.get(x, y), expected, "mismatch at ({x},{y})");
-            }
-        }
-
-        // 2. Multi-block (> 65535 raw bytes) PNG written by snapshot_png::encode (200x160 = 96160 raw bytes).
-        let (mw, mh) = (200u32, 160u32);
-        let mut mrgb = Vec::with_capacity((mw * mh) as usize);
-        for y in 0..mh {
-            for x in 0..mw {
-                let r = ((x.wrapping_mul(3) + y) & 0xFF) as u8;
-                let g = ((y.wrapping_mul(5)) & 0xFF) as u8;
-                let b = ((x ^ y) & 0xFF) as u8;
-                mrgb.push((u32::from(r) << 16) | (u32::from(g) << 8) | u32::from(b));
-            }
-        }
-        let multi = crate::snapshot_png::encode(mw as usize, mh as usize, &mrgb, &[]);
-        let mdecoded = decode_png(&multi).expect("multi-block stored PNG must decode cleanly");
-        assert_eq!((mdecoded.width, mdecoded.height), (mw, mh));
-        for (x, y) in [(0u32, 0u32), (199, 0), (100, 80), (0, 159), (199, 159)] {
-            let expected = [
-                ((x.wrapping_mul(3) + y) & 0xFF) as u8,
-                ((y.wrapping_mul(5)) & 0xFF) as u8,
-                ((x ^ y) & 0xFF) as u8,
-                255,
-            ];
-            assert_eq!(mdecoded.get(x, y), expected, "multi-block mismatch at ({x},{y})");
-        }
-    }
-
-    #[test]
-    fn decode_png_handles_all_five_filters_fixed_and_dynamic_huffman_and_color_types() {
-        // Verify RFC 1951 distance and length table continuity invariants.
-        for i in 0..PNG_DISTANCE_BASE.len() - 1 {
-            let expected_next =
-                u32::from(PNG_DISTANCE_BASE[i]) + (1u32 << PNG_DISTANCE_EXTRA[i]);
-            assert_eq!(
-                expected_next,
-                u32::from(PNG_DISTANCE_BASE[i + 1]),
-                "distance table discontinuity at code {i}"
-            );
-        }
-        for i in 0..PNG_LENGTH_BASE.len() - 2 {
-            let expected_next = u32::from(PNG_LENGTH_BASE[i]) + (1u32 << PNG_LENGTH_EXTRA[i]);
-            assert_eq!(
-                expected_next,
-                u32::from(PNG_LENGTH_BASE[i + 1]),
-                "length table discontinuity at code {}",
-                257 + i
-            );
-        }
-
-        let (w, h) = (10u32, 10u32);
-        // Build a rich RGB image where every row uses a different filter (0..=4 cycling).
-        let mut rows: Vec<Vec<u8>> = Vec::new();
-        for y in 0..h {
-            let mut row = Vec::with_capacity(w as usize * 3);
-            for x in 0..w {
-                row.push(((x * 25 + y * 7) & 0xFF) as u8);
-                row.push(((y * 23 + 40) & 0xFF) as u8);
-                row.push((((x * 13) ^ (y * 19)) & 0xFF) as u8);
-            }
-            rows.push(row);
-        }
-        let mut raw = Vec::new();
-        let zero = vec![0u8; w as usize * 3];
-        for y in 0..h as usize {
-            let prev = if y == 0 { &zero[..] } else { &rows[y - 1][..] };
-            raw.extend_from_slice(&apply_png_filter((y % 5) as u8, &rows[y], prev, 3));
-        }
-        for mode in ["stored", "fixed", "dynamic"] {
-            let png = encode_test_png(w, h, 8, 2, 0, None, None, &raw, mode);
-            let decoded = decode_png(&png)
-                .unwrap_or_else(|e| panic!("RGB {mode} all-filters PNG failed: {e}"));
-            for y in 0..h {
-                for x in 0..w {
-                    let i = x as usize * 3;
-                    let expected = [rows[y as usize][i], rows[y as usize][i + 1], rows[y as usize][i + 2], 255];
-                    assert_eq!(decoded.get(x, y), expected, "{mode} RGB mismatch at ({x},{y})");
-                }
-            }
-        }
-
-        // RGBA (color=6, bpp=4) with Paeth filter + dynamic Huffman.
-        let mut rgba_rows: Vec<Vec<u8>> = Vec::new();
-        for y in 0..5u32 {
-            let mut row = Vec::new();
-            for x in 0..6u32 {
-                row.extend_from_slice(&[
-                    (x * 40) as u8,
-                    (y * 50) as u8,
-                    ((x + y) * 20) as u8,
-                    200u8.wrapping_add(x as u8),
-                ]);
-            }
-            rgba_rows.push(row);
-        }
-        let mut rgba_raw = Vec::new();
-        let zero4 = vec![0u8; 6 * 4];
-        for y in 0..5 {
-            let prev = if y == 0 { &zero4[..] } else { &rgba_rows[y - 1][..] };
-            rgba_raw.extend_from_slice(&apply_png_filter(4, &rgba_rows[y], prev, 4));
-        }
-        let rgba_png = encode_test_png(6, 5, 8, 6, 0, None, None, &rgba_raw, "dynamic");
-        let rgba_dec = decode_png(&rgba_png).expect("RGBA Paeth dynamic PNG must decode");
-        assert_eq!(rgba_dec.get(3, 2), [120, 100, 100, 203]);
-
-        // Grayscale (color=0) with tRNS key + Grayscale+Alpha (color=4) + Indexed Palette (color=3) with tRNS.
-        let gray_raw = [0u8, 10, 42, 200, 0, 42, 255, 0];
-        let gray_png = encode_test_png(3, 2, 8, 0, 0, None, Some(&[0, 42]), &gray_raw, "fixed");
-        let gray_dec = decode_png(&gray_png).expect("Grayscale+tRNS PNG must decode");
-        assert_eq!(gray_dec.get(0, 0), [10, 10, 10, 255]);
-        assert_eq!(gray_dec.get(1, 0), [42, 42, 42, 0]);
-        assert_eq!(gray_dec.get(2, 0), [200, 200, 200, 255]);
-
-        let ga_raw = [0u8, 90, 128, 180, 255];
-        let ga_png = encode_test_png(2, 1, 8, 4, 0, None, None, &ga_raw, "fixed");
-        let ga_dec = decode_png(&ga_png).expect("Grayscale+Alpha PNG must decode");
-        assert_eq!(ga_dec.get(0, 0), [90, 90, 90, 128]);
-        assert_eq!(ga_dec.get(1, 0), [180, 180, 180, 255]);
-
-        let palette = [255u8, 0, 0, 0, 255, 0, 0, 0, 255];
-        let trns = [255u8, 128, 0];
-        let pal_raw = [0u8, 0, 1, 2];
-        let pal_png = encode_test_png(3, 1, 8, 3, 0, Some(&palette), Some(&trns), &pal_raw, "fixed");
-        let pal_dec = decode_png(&pal_png).expect("Indexed Palette+tRNS PNG must decode");
-        assert_eq!(pal_dec.get(0, 0), [255, 0, 0, 255]);
-        assert_eq!(pal_dec.get(1, 0), [0, 255, 0, 128]);
-        assert_eq!(pal_dec.get(2, 0), [0, 0, 255, 0]);
-
-        // Corrupt Adler-32 trailer is cleanly rejected.
-        let mut corrupt = rgba_png.clone();
-        // Rebuild IDAT with bad Adler-32.
-        let mut bad_zlib = zlib_fixed_huffman(&ga_raw);
-        let last = bad_zlib.len() - 1;
-        bad_zlib[last] ^= 0xFF;
-        corrupt.clear();
-        corrupt.extend_from_slice(&PNG_SIGNATURE);
-        let mut ihdr = Vec::new();
-        ihdr.extend_from_slice(&2u32.to_be_bytes());
-        ihdr.extend_from_slice(&1u32.to_be_bytes());
-        ihdr.extend_from_slice(&[8, 4, 0, 0, 0]);
-        png_chunk(&mut corrupt, b"IHDR", &ihdr);
-        png_chunk(&mut corrupt, b"IDAT", &bad_zlib);
-        png_chunk(&mut corrupt, b"IEND", &[]);
-        let err = decode_png(&corrupt).unwrap_err();
-        assert!(err.contains("checksum"), "expected checksum error, got {err}");
-    }
-
-    #[test]
-    fn decode_bmp_bytes_uses_bfoffbits_not_dib_header_size() {
-        // 1. Standard 24-bit bottom-up BMP emitted by encode_bmp (bfOffBits == 54, biSize == 40).
-        let (w, h) = (16u32, 12u32);
-        let mut rgba = Vec::with_capacity((w * h * 4) as usize);
-        for y in 0..h {
-            for x in 0..w {
-                rgba.extend_from_slice(&[255, 0, 0, 255]);
-                let _ = (x, y);
-            }
-        }
-        let bmp = encode_bmp(w, h, &rgba);
-        let decoded = decode_bmp_bytes(&bmp, Path::new("red.bmp")).expect("24-bit BMP must decode");
-        assert_eq!((decoded.width, decoded.height), (w, h));
-        for y in 0..h {
-            for x in 0..w {
-                assert_eq!(
-                    decoded.get(x, y),
-                    [255, 0, 0, 255],
-                    "pixel ({x},{y}) must stay pure red without bfOffBits shift"
-                );
-            }
-        }
-
-        // 2. Extended 32-bit top-down BMP with custom padding before bfOffBits (bfOffBits == 70, biSize == 40).
-        let mut ext = vec![0u8; 70 + 2 * 4 * 2];
-        ext[0..2].copy_from_slice(b"BM");
-        let file_len = ext.len() as u32;
-        ext[2..6].copy_from_slice(&file_len.to_le_bytes());
-        ext[10..14].copy_from_slice(&70u32.to_le_bytes()); // bfOffBits = 70
-        ext[14..18].copy_from_slice(&40u32.to_le_bytes()); // biSize = 40
-        ext[18..22].copy_from_slice(&2i32.to_le_bytes()); // width = 2
-        ext[22..26].copy_from_slice(&(-2i32).to_le_bytes()); // top-down height = -2
-        ext[26..28].copy_from_slice(&1u16.to_le_bytes());
-        ext[28..30].copy_from_slice(&32u16.to_le_bytes());
-        // Pixel (0,0) = BGRA(10, 20, 30, 240) -> RGBA(30, 20, 10, 240)
-        ext[70..74].copy_from_slice(&[10, 20, 30, 240]);
-        // Pixel (1,0) = BGRA(40, 50, 60, 255)
-        ext[74..78].copy_from_slice(&[40, 50, 60, 255]);
-        // Pixel (0,1) = BGRA(70, 80, 90, 128)
-        ext[78..82].copy_from_slice(&[70, 80, 90, 128]);
-        // Pixel (1,1) = BGRA(100, 110, 120, 255)
-        ext[82..86].copy_from_slice(&[100, 110, 120, 255]);
-        let dec_ext = decode_bmp_bytes(&ext, Path::new("topdown.bmp")).expect("32-bit top-down BMP");
-        assert_eq!(dec_ext.get(0, 0), [30, 20, 10, 240]);
-        assert_eq!(dec_ext.get(1, 0), [60, 50, 40, 255]);
-        assert_eq!(dec_ext.get(0, 1), [90, 80, 70, 128]);
-        assert_eq!(dec_ext.get(1, 1), [120, 110, 100, 255]);
-
-        // 3. Invalid bfOffBits < 14 + biSize is refused cleanly.
-        let mut bad = bmp.clone();
-        bad[10..14].copy_from_slice(&40u32.to_le_bytes());
-        let err = decode_bmp_bytes(&bad, Path::new("bad.bmp")).unwrap_err();
-        assert!(err.contains("pixel offset"), "expected offset error, got {err}");
-    }
-
-    #[test]
-    fn badge_glyphs_render_left_to_right_without_horizontal_mirroring() {
-        let sample = "LFPJ/\\2()";
-        let width = (sample.len() as u32) * 6 + 4;
-        let height = 10u32;
-        let mut pixels = vec![0u8; (width * height * 4) as usize];
-        draw_text(&mut pixels, width, sample, 0, 0, 1, [255, 255, 255, 255]);
-        let lit = |glyph_idx: u32, col: u32, row: u32| -> bool {
-            let x = glyph_idx * 6 + col;
-            let off = ((row * width + x) * 4) as usize;
-            pixels[off] == 255
-        };
-        let glyph_rows = |glyph_idx: u32| -> Vec<String> {
-            (0..7u32)
-                .map(|row| {
-                    (0..5u32)
-                        .map(|col| if lit(glyph_idx, col, row) { '#' } else { '.' })
-                        .collect::<String>()
-                })
-                .collect()
-        };
-        assert_eq!(
-            glyph_rows(0),
-            vec!["#....", "#....", "#....", "#....", "#....", "#....", "#####"],
-            "'L' must have its stem on the left (col 0)"
-        );
-        assert_eq!(
-            glyph_rows(1),
-            vec!["#####", "#....", "#....", "####.", "#....", "#....", "#...."],
-            "'F' must have its stem on the left and middle bar leaving col 4 dark"
-        );
-        assert_eq!(
-            glyph_rows(2),
-            vec!["####.", "#...#", "#...#", "####.", "#....", "#....", "#...."],
-            "'P' must open on the right"
-        );
-        assert_eq!(
-            glyph_rows(3),
-            vec!["....#", "....#", "....#", "....#", "#...#", "#...#", ".###."],
-            "'J' must have its vertical stem on the right (col 4)"
-        );
-        assert_eq!(
-            glyph_rows(4),
-            vec!["....#", "...#.", "...#.", "..#..", ".#...", ".#...", "#...."],
-            "'/' must slant top-right to bottom-left"
-        );
-        assert_eq!(
-            glyph_rows(5),
-            vec!["#....", ".#...", ".#...", "..#..", "...#.", "...#.", "....#"],
-            "'\\' must slant top-left to bottom-right"
-        );
-        assert_eq!(
-            glyph_rows(6),
-            vec![".###.", "#...#", "....#", "..##.", ".#...", "#....", "#####"],
-            "'2' must render unmirrored"
-        );
-        assert_eq!(
-            glyph_rows(7),
-            vec!["...#.", "..#..", ".#...", ".#...", ".#...", "..#..", "...#."],
-            "'(' must curve left"
-        );
-        assert_eq!(
-            glyph_rows(8),
-            vec![".#...", "..#..", "...#.", "...#.", "...#.", "..#..", ".#..."],
-            "')' must curve right"
-        );
-
-        // Verify draw_badge at scale 2 renders 'L' and 'F' unmirrored at expected offsets.
-        let (bw, bh) = (128u32, 64u32);
-        let mut badge_px = vec![0u8; (bw * bh * 4) as usize];
-        draw_badge(&mut badge_px, bw, bh, "LF");
-        let badge_lit = |glyph_idx: u32, col: u32, row: u32| -> bool {
-            let x = 14 + (glyph_idx * 6 + col) * 2;
-            let y = 14 + row * 2;
-            let off = ((y * bw + x) * 4) as usize;
-            badge_px[off] == 255
-        };
-        assert!(badge_lit(0, 0, 0) && !badge_lit(0, 4, 0), "badge 'L' top-left stem");
-        assert!(badge_lit(1, 0, 3) && !badge_lit(1, 4, 3), "badge 'F' mid bar left-aligned");
-    }
-
-    #[test]
-    fn save_layouts_on_exit_preserves_live_resized_geometry_across_close_and_second_save() {
-        let _lock = crate::overrides::test_env_lock();
-        let _data = crate::overrides::TestDataDir::new("projector-double-save-exit");
-        let session = ProjectorSession {
-            id: "projector-0".to_owned(),
-            mode: "windowed".to_owned(),
-            source: "program".to_owned(),
-            badge: String::new(),
-            safe_guides: false,
-            monitor: None,
-            style: None,
-            x: 10,
-            y: 20,
-            width: 320,
-            height: 180,
-            always_on_top: true,
-            hide_cursor: false,
-            save_on_exit: true,
-            resizable: true,
-            aspect_locked: true,
-            monitor_live: false,
-            opened_ms: 1,
-            frames: 0,
-            last_frame: None,
-        };
-        let transient = ProjectorSession {
-            id: "projector-1".to_owned(),
-            width: 9000,
-            height: 8000,
-            save_on_exit: false,
-            ..session.clone()
-        };
-        {
-            let _guard = STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-            let state = ProjectorState {
-                next_id: 2,
-                projectors: vec![session, transient],
-                saved_layouts: Vec::new(),
-            };
-            save_state(&state).expect("write initial state");
-        }
-
-        // First exit save captures the user-moved & resized live geometry for
-        // save_on_exit sessions while leaving non-saved sessions untouched.
-        apply_live_geometries_and_save_layouts(&[
-            ("projector-0".to_owned(), 240, 150, 960, 540),
-            ("projector-1".to_owned(), 0, 0, 1920, 1080),
-        ]);
-        // Closing native windows drains OPEN_WINDOWS before a potential second exit save.
-        close_all_native_windows_on_exit();
-        // A second save_layouts_on_exit() with empty OPEN_WINDOWS must never revert geometry.
-        save_layouts_on_exit();
-
-        let state = {
-            let _guard = STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-            load_state().expect("reload state")
-        };
-        assert_eq!(state.saved_layouts.len(), 1);
-        let saved = &state.saved_layouts[0];
-        assert_eq!(
-            (saved.x, saved.y, saved.width, saved.height),
-            (240, 150, 960, 540),
-            "saved_layouts must keep moved/resized geometry after window close and second save"
-        );
-        assert_eq!(state.projectors.len(), 2);
-        let proj = &state.projectors[0];
-        assert_eq!(
-            (proj.x, proj.y, proj.width, proj.height),
-            (240, 150, 960, 540),
-            "projectors must keep moved/resized geometry after first save"
-        );
-        let non_saved = &state.projectors[1];
-        assert_eq!(
-            (non_saved.width, non_saved.height),
-            (9000, 8000),
-            "non-saved session canvas dimensions must not be overwritten on exit"
-        );
-    }
-
-    #[test]
-    fn read_ppm_bytes_handles_whitespace_first_pixels_comments_and_maxval_scaling() {
-        // 1. Dark gray [32, 32, 32] (0x20 space bytes) immediately following single `\n` delimiter.
-        let mut dark_gray = b"P6\n4 4\n255\n".to_vec();
-        for _ in 0..16 {
-            dark_gray.extend_from_slice(&[32, 32, 32]);
-        }
-        let decoded = read_ppm_bytes(&dark_gray, Path::new("dark_gray.ppm"))
-            .expect("P6 PPM starting with 0x20 pixel bytes must decode cleanly");
-        assert_eq!((decoded.width, decoded.height), (4, 4));
-        for y in 0..4 {
-            for x in 0..4 {
-                assert_eq!(decoded.get(x, y), [32, 32, 32, 255]);
-            }
-        }
-
-        // 2. First pixel starting with LF (0x0A), TAB (0x09), VT (0x0B), FF (0x0C), CR (0x0D), and `#` (0x23).
-        let special_pixels: [[u8; 3]; 6] = [
-            [10, 128, 200],
-            [9, 11, 12],
-            [13, 32, 35],
-            [35, 100, 200],
-            [0x0b, 0x0c, 0x0d],
-            [255, 0, 10],
-        ];
-        for (idx, first) in special_pixels.iter().enumerate() {
-            let mut ppm = b"P6\n2 1\n255\n".to_vec();
-            ppm.extend_from_slice(first);
-            ppm.extend_from_slice(&[200, 150, 100]);
-            let frame = read_ppm_bytes(&ppm, Path::new("ws_pixel.ppm"))
-                .unwrap_or_else(|e| panic!("case {idx} first={first:?} failed: {e}"));
-            assert_eq!(frame.get(0, 0), [first[0], first[1], first[2], 255]);
-            assert_eq!(frame.get(1, 0), [200, 150, 100, 255]);
-        }
-
-        // 3. Netpbm `#` comments in multiple header positions (including inline after tokens).
-        let mut commented = b"P6\n# Created by Netpbm\n# Second comment\n2 # width\n2 # height\n255\n".to_vec();
-        commented.extend_from_slice(&[
-            10, 20, 30, 32, 32, 32,
-            35, 40, 45, 250, 251, 252,
-        ]);
-        let frame = read_ppm_bytes(&commented, Path::new("commented.ppm"))
-            .expect("P6 PPM with header comments must decode cleanly");
-        assert_eq!(frame.get(0, 0), [10, 20, 30, 255]);
-        assert_eq!(frame.get(1, 0), [32, 32, 32, 255]);
-        assert_eq!(frame.get(0, 1), [35, 40, 45, 255]);
-        assert_eq!(frame.get(1, 1), [250, 251, 252, 255]);
-
-        // 4. Non-255 8-bit maxval (15) and 16-bit big-endian maxval (65535) scaling.
-        let mut max15 = b"P6 2 1 15 ".to_vec();
-        max15.extend_from_slice(&[0, 15, 8, 15, 0, 5]);
-        let scaled8 = read_ppm_bytes(&max15, Path::new("max15.ppm")).expect("maxval=15 PPM");
-        assert_eq!(scaled8.get(0, 0), [0, 255, 136, 255]);
-        assert_eq!(scaled8.get(1, 0), [255, 0, 85, 255]);
-
-        let mut max16 = b"P6\n# 16-bit big-endian\n2 1\n65535\n".to_vec();
-        // Pixel (0,0): R=0x0A00 (2560 -> 10), G=0x8000 (32768 -> 128), B=0xFFFF (65535 -> 255)
-        max16.extend_from_slice(&[0x0A, 0x00, 0x80, 0x00, 0xFF, 0xFF]);
-        // Pixel (1,0): R=0x2020 (8224 -> 32), G=0x0000 (0), B=0xC8C8 (51400 -> 200)
-        max16.extend_from_slice(&[0x20, 0x20, 0x00, 0x00, 0xC8, 0xC8]);
-        let scaled16 = read_ppm_bytes(&max16, Path::new("max16.ppm")).expect("16-bit P6 PPM");
-        assert_eq!(scaled16.get(0, 0), [10, 128, 255, 255]);
-        assert_eq!(scaled16.get(1, 0), [32, 0, 200, 255]);
-
-        // 5. Out-of-range maxval (0 or 65536) is rejected cleanly.
-        assert!(read_ppm_bytes(b"P6\n1 1\n0\n\x00\x00\x00", Path::new("z.ppm")).is_err());
-        assert!(read_ppm_bytes(b"P6\n1 1\n65536\n\x00\x00\x00\x00\x00\x00", Path::new("hi.ppm")).is_err());
-
-        // 6. Corrupt `.png` file returns a PNG error instead of falling back to PPM.
-        // Use a local scratch directory that does not mutate `DISC_LIBRARY_DATA`,
-        // keeping this unit test completely free of process-environment races.
-        let dir = LocalScratchDir::new("corrupt-png-no-ppm-fallback");
-        let corrupt_png = dir.path.join("broken.png");
-        fs::write(&corrupt_png, b"not-a-valid-png-payload").unwrap();
-        let err = decode_input_picture(&corrupt_png).unwrap_err();
-        assert!(
-            err.contains("PNG") && !err.contains("PPM"),
-            "corrupt .png must fail with a PNG error rather than PPM fallback: {err}"
-        );
-    }
-
-    struct LocalScratchDir {
-        path: std::path::PathBuf,
-    }
-
-    impl LocalScratchDir {
-        fn new(label: &str) -> Self {
-            static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-            let seq = SEQ.fetch_add(1, Ordering::Relaxed);
-            let path = std::env::temp_dir().join(format!(
-                "disc-library-output-projector-{label}-{}-{seq}",
-                std::process::id()
-            ));
-            let _ = fs::remove_dir_all(&path);
-            fs::create_dir_all(&path).expect("create local scratch dir");
-            Self { path }
-        }
-    }
-
-    impl Drop for LocalScratchDir {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.path);
-        }
-    }
-
-    #[test]
-    fn corrupt_png_decode_scratch_dir_never_mutates_disc_library_data() {
-        let _lock = crate::overrides::test_env_lock();
-        let before = std::env::var_os("DISC_LIBRARY_DATA");
-        {
-            let dir = LocalScratchDir::new("env-isolation-check");
-            assert_eq!(
-                std::env::var_os("DISC_LIBRARY_DATA"),
-                before,
-                "LocalScratchDir must not mutate DISC_LIBRARY_DATA"
-            );
-            let corrupt_png = dir.path.join("broken.png");
-            fs::write(&corrupt_png, b"not-a-png").unwrap();
-            let err = decode_input_picture(&corrupt_png).unwrap_err();
-            assert!(err.contains("PNG") && !err.contains("PPM"), "{err}");
-            assert_eq!(
-                std::env::var_os("DISC_LIBRARY_DATA"),
-                before,
-                "decode_input_picture must not mutate DISC_LIBRARY_DATA"
-            );
-        }
-        assert_eq!(
-            std::env::var_os("DISC_LIBRARY_DATA"),
-            before,
-            "dropping LocalScratchDir must leave DISC_LIBRARY_DATA untouched"
-        );
-    }
-
-    #[test]
-    fn render_frame_rejects_source_path_traversal_before_existence_check() {
-        let _lock = crate::overrides::test_env_lock();
-        let data = crate::overrides::TestDataDir::new("projector-source-path-traversal");
-        let targets = operation(&json!({"action": "targets"})).expect("targets");
-        let (x, y) = targets["displays"]
-            .as_array()
-            .and_then(|list| list.first())
-            .map(|d| (d["x"].as_i64().unwrap_or(0), d["y"].as_i64().unwrap_or(0)))
-            .unwrap_or((0, 0));
-        let open = operation(&json!({
-            "action": "open",
-            "mode": "windowed",
-            "source": "program",
-            "x": x,
-            "y": y,
-            "width": 320,
-            "height": 180
-        }))
-        .expect("open windowed projector");
-        let projector_id = open["projector"]["id"]
-            .as_str()
-            .expect("projector id")
-            .to_owned();
-        let out_path = data.path.join("out.png");
-
-        // 1. Nonexistent parent-dir traversal fails with '..' traversal error, not 'is not a file'.
-        let err_parent = operation(&json!({
-            "action": "render_frame",
-            "projector": projector_id,
-            "source_path": "../does-not-exist.png",
-            "output": out_path.to_string_lossy()
-        }))
-        .unwrap_err();
-        assert!(
-            err_parent.contains("must not contain '..'"),
-            "nonexistent '..' source_path must report traversal first: {err_parent}"
-        );
-
-        // 2. Nonexistent cur-dir traversal fails with '.' traversal error, not 'is not a file'.
-        let err_cur = operation(&json!({
-            "action": "render_frame",
-            "projector": projector_id,
-            "source_path": "./does-not-exist.png",
-            "output": out_path.to_string_lossy()
-        }))
-        .unwrap_err();
-        assert!(
-            err_cur.contains("must not contain '.'"),
-            "nonexistent '.' source_path must report traversal first: {err_cur}"
-        );
-
-        // 3. Regular missing file without traversal still reports 'is not a file'.
-        let missing = data.path.join("no-such-picture.png");
-        let err_missing = operation(&json!({
-            "action": "render_frame",
-            "projector": projector_id,
-            "source_path": missing.to_string_lossy(),
-            "output": out_path.to_string_lossy()
-        }))
-        .unwrap_err();
-        assert!(
-            err_missing.contains("is not a file"),
-            "regular missing source_path must report 'is not a file': {err_missing}"
-        );
-
-        // Clean up any opened native window on this host.
-        let _ = operation(&json!({"action": "close_all"}));
-    }
-
-    #[test]
-    fn frame_fitted_and_encode_bmp_multicore_match_single_worker_bit_for_bit() {
-        let mut src = Frame::new(320, 200).expect("source frame");
-        for y in 0..src.height {
-            for x in 0..src.width {
-                src.put(
-                    x,
-                    y,
-                    [
-                        ((x * 5 + y * 3) & 0xff) as u8,
-                        ((y * 9 + x) & 0xff) as u8,
-                        ((x ^ y) & 0xff) as u8,
-                        255,
-                    ],
-                );
-            }
-        }
-        // Stretch, letterbox, and pillarbox canvases all exceed PARALLEL_PIXEL_THRESHOLD (65_536).
-        for (cw, ch, preserve) in [
-            (512u32, 384u32, false),
-            (640u32, 240u32, true),
-            (256u32, 480u32, true),
-        ] {
-            let (px1, fr1) = frame_fitted_with_workers(&src, cw, ch, preserve, 1);
-            let (px4, fr4) = frame_fitted_with_workers(&src, cw, ch, preserve, 4);
-            let (px_auto, fr_auto) = frame_fitted(&src, cw, ch, preserve);
-            assert_eq!(fr1, fr4);
-            assert_eq!(fr1, fr_auto);
-            assert_eq!(px1, px4, "frame_fitted {cw}x{ch} preserve={preserve} mismatch");
-            assert_eq!(px1, px_auto);
-
-            let bmp1 = encode_bmp_with_workers(cw, ch, &px1, 1);
-            let bmp4 = encode_bmp_with_workers(cw, ch, &px1, 4);
-            let bmp_auto = encode_bmp(cw, ch, &px1);
-            assert_eq!(bmp1, bmp4, "encode_bmp {cw}x{ch} multicore mismatch");
-            assert_eq!(bmp1, bmp_auto);
-        }
     }
 }

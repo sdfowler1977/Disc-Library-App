@@ -708,11 +708,11 @@ impl P256KeyPair {
             0x30,
             &[0x06, 0x08, 0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x04, 0x03, 0x02],
         );
-        // CN=DiscLibrary-WebRTC
+        // Neutral CN=WebRTC (zero product digital trail in DTLS certificate)
         let cn_oid = [0x06, 0x03, 0x55, 0x04, 0x03];
         let mut atv = Vec::new();
         atv.extend_from_slice(&cn_oid);
-        atv.extend_from_slice(&der_wrap(0x0C, b"DiscLibrary-WebRTC"));
+        atv.extend_from_slice(&der_wrap(0x0C, b"WebRTC"));
         let rdn = der_wrap(0x31, &der_wrap(0x30, &atv));
         let name = der_wrap(0x30, &rdn);
         // Validity: 2024-01-01 to 2035-12-31 (UTCTime)
@@ -1026,41 +1026,6 @@ impl SrtpContext {
         Ok(out)
     }
 
-    /// Authenticate and decrypt an RFC 3711 SRTP packet back to plaintext RTP.
-    #[cfg(test)]
-    pub(crate) fn unprotect_rtp(&mut self, srtp: &[u8]) -> R<Vec<u8>> {
-        if srtp.len() < 22 {
-            return Err("SRTP packet too short".into());
-        }
-        let body = &srtp[..srtp.len() - 10];
-        let tag_in = &srtp[srtp.len() - 10..];
-        let hdr_len = Self::rtp_header_len(body)?;
-        let seq = u16::from_be_bytes([body[2], body[3]]);
-        let ssrc = u32::from_be_bytes([body[8], body[9], body[10], body[11]]);
-        let roc = self.ssrc_roc.get(&ssrc).map(|(r, _)| *r).unwrap_or(0);
-        let mut auth_in = Vec::with_capacity(body.len() + 4);
-        auth_in.extend_from_slice(body);
-        auth_in.extend_from_slice(&roc.to_be_bytes());
-        let expected = hmac_sha1(&self.auth_key, &auth_in);
-        if &expected[..10] != tag_in {
-            return Err("SRTP HMAC-SHA1-80 tag mismatch".into());
-        }
-        let pkt_idx = (u64::from(roc) << 16) | u64::from(seq);
-        let mut iv = self.compute_iv(ssrc, pkt_idx);
-        let mut out = Vec::with_capacity(body.len());
-        out.extend_from_slice(&body[..hdr_len]);
-        let payload = &body[hdr_len..];
-        let mut ctr: u16 = 0;
-        for chunk in payload.chunks(16) {
-            iv[14..16].copy_from_slice(&ctr.to_be_bytes());
-            let ks = self.enc_aes.encrypt_block(&iv);
-            for i in 0..chunk.len() {
-                out.push(chunk[i] ^ ks[i]);
-            }
-            ctr = ctr.wrapping_add(1);
-        }
-        Ok(out)
-    }
 }
 
 // ============================================================================
@@ -1670,17 +1635,25 @@ pub(crate) fn run_dtls12_srtp_client_handshake(
     let mut server_cert_der: Option<Vec<u8>> = None;
     let mut server_requested_cert = false;
     let mut got_server_hello_done = false;
+    let mut shd_grace_deadline: Option<Instant> = None;
     // The handshake message sequence number restarts at 0 after a
     // HelloVerifyRequest, so received messages are keyed by type and
     // sequence together (RFC 6347 §4.2.1).
     let mut reassemblers: std::collections::BTreeMap<(u8, u16), DtlsHandshakeReassembler> =
         std::collections::BTreeMap::new();
     let mut processed_seqs: std::collections::BTreeSet<(u8, u16)> = std::collections::BTreeSet::new();
+    let mut server_flight_msgs: std::collections::BTreeMap<u16, Vec<u8>> =
+        std::collections::BTreeMap::new();
     let mut last_retransmit = Instant::now();
     let mut retransmit_interval = Duration::from_millis(500);
     let mut rx_buf = [0u8; 4096];
 
-    while !got_server_hello_done {
+    while !(got_server_hello_done
+        && ((server_random.is_some()
+            && server_cert_der.is_some()
+            && server_pub_ecdhe.is_some())
+            || shd_grace_deadline.is_some_and(|g| Instant::now() >= g)))
+    {
         if Instant::now() >= deadline {
             return Err("Timed out waiting for DTLS 1.2 ServerHelloDone from the DTLS server".into());
         }
@@ -1750,6 +1723,7 @@ pub(crate) fn run_dtls12_srtp_client_handshake(
                                     tx_msg_seq += 1;
                                     // RFC 6347 §4.2.1: transcript restarts with cookie ClientHello.
                                     transcript = ch_msg.clone();
+                                    server_flight_msgs.clear();
                                     socket
                                         .send_to(&rec_out, remote)
                                         .map_err(|e| format!("DTLS cookie ClientHello send failed: {e}"))?;
@@ -1762,7 +1736,7 @@ pub(crate) fn run_dtls12_srtp_client_handshake(
                             let (sr, has_srtp) = parse_dtls_server_hello(&body)?;
                             server_random = Some(sr);
                             server_use_srtp = has_srtp;
-                            transcript.extend_from_slice(&full_msg);
+                            server_flight_msgs.insert(mseq, full_msg);
                         }
                         HS_CERTIFICATE => {
                             if body.len() < 6 {
@@ -1781,7 +1755,7 @@ pub(crate) fn run_dtls12_srtp_client_handshake(
                                 return Err("Truncated DTLS server Certificate entry".into());
                             }
                             server_cert_der = Some(body[6..6 + first_len].to_vec());
-                            transcript.extend_from_slice(&full_msg);
+                            server_flight_msgs.insert(mseq, full_msg);
                         }
                         HS_SERVER_KEY_EXCHANGE => {
                             // ServerECDHParams: curve_type(1)=3, named_curve(2)=0x0017, pub_len(1)=65, pub(65)
@@ -1813,22 +1787,31 @@ pub(crate) fn run_dtls12_srtp_client_handshake(
                             server_ske_params = Some(body[..params_end].to_vec());
                             server_ske_sig =
                                 Some(body[params_end + 4..params_end + 4 + sig_len].to_vec());
-                            transcript.extend_from_slice(&full_msg);
+                            server_flight_msgs.insert(mseq, full_msg);
                         }
                         HS_CERTIFICATE_REQUEST => {
                             validate_dtls_certificate_request(&body)?;
                             server_requested_cert = true;
-                            transcript.extend_from_slice(&full_msg);
+                            server_flight_msgs.insert(mseq, full_msg);
                         }
                         HS_SERVER_HELLO_DONE => {
                             if !body.is_empty() {
                                 return Err("Non-empty DTLS ServerHelloDone body".into());
                             }
-                            transcript.extend_from_slice(&full_msg);
+                            server_flight_msgs.insert(mseq, full_msg);
                             got_server_hello_done = true;
+                            if server_random.is_none()
+                                || server_cert_der.is_none()
+                                || server_pub_ecdhe.is_none()
+                            {
+                                shd_grace_deadline = Some(
+                                    Instant::now() + timeout.min(Duration::from_secs(2)),
+                                );
+                                retransmit_interval = Duration::from_millis(250);
+                            }
                         }
                         _ => {
-                            transcript.extend_from_slice(&full_msg);
+                            server_flight_msgs.insert(mseq, full_msg);
                         }
                     }
                 }
@@ -1845,12 +1828,20 @@ pub(crate) fn run_dtls12_srtp_client_handshake(
         }
     }
 
+    for msg in server_flight_msgs.values() {
+        transcript.extend_from_slice(msg);
+    }
+
     if !server_use_srtp {
         return Err("DTLS server did not negotiate use_srtp".into());
     }
 
     let server_random = server_random.ok_or("Missing DTLS ServerHello random")?;
-    let server_pub = server_pub_ecdhe.ok_or("Missing DTLS ServerKeyExchange ECDHE key")?;
+    let server_pub = server_pub_ecdhe.ok_or_else(|| {
+        format!(
+            "Missing DTLS ServerKeyExchange ECDHE key (received={processed_seqs:?})"
+        )
+    })?;
 
     if let Some(expected_fp) = expected_remote_fingerprint {
         let cert = server_cert_der.as_ref().ok_or(
@@ -2001,10 +1992,14 @@ pub(crate) fn run_dtls12_srtp_client_handshake(
     let mut got_server_ccs = false;
     let mut got_server_fin = false;
     last_retransmit = Instant::now();
+    // Start the response timeout after sending this flight. Preparing the
+    // client's reply can consume the entire first flight's wait on a busy
+    // host. Retransmissions and keepalives must not extend this deadline.
+    let finished_deadline = last_retransmit + timeout;
     retransmit_interval = Duration::from_millis(500);
 
     while !got_server_fin {
-        if Instant::now() >= deadline {
+        if Instant::now() >= finished_deadline {
             return Err("Timed out waiting for DTLS 1.2 Server Finished".into());
         }
         let _ = socket.set_read_timeout(Some(Duration::from_millis(200)));
@@ -2338,12 +2333,6 @@ impl SrtpReceiver {
         Ok((out, index))
     }
 
-    /// Authenticate and decrypt one SRTP packet, advancing the estimated
-    /// roll-over counter for its SSRC.
-    #[cfg(test)]
-    pub(crate) fn unprotect_rtp(&mut self, srtp: &[u8]) -> R<Vec<u8>> {
-        self.unprotect_rtp_with_index(srtp).map(|(pkt, _)| pkt)
-    }
 
     /// Authenticate and decrypt an incoming SRTCP packet (e.g. RTCP SR/RR/FB).
     pub(crate) fn unprotect_rtcp(&self, srtcp: &[u8]) -> R<Vec<u8>> {

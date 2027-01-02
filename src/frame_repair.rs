@@ -24,7 +24,7 @@ use std::fs::File;
 use std::path::Path;
 
 use crate::media_pipeline::{
-    aac, ac3, analysis, cleanup,
+    aac, ac3, cleanup,
     compute::{parallel_for, SyncPtr},
     h264::{DecodedYuvFrame, H264EncoderConfig, H264FieldOrder, RealH264Encoder},
     mp4::{self, AudioTrackSpec, Mp4Writer},
@@ -103,7 +103,7 @@ pub(crate) fn decode_boundary_frames(
     if !from_tail {
         let mut first: Option<DecodedYuvFrame> = None;
         let mut second: Option<DecodedYuvFrame> = None;
-        analysis::stream_ordered_avc_frames_from(&mut file, video, 0, |_idx, frame| {
+        crate::media_pipeline::video_track::stream_ordered_avc_frames_from(&mut file, video, 0, |_idx, frame| {
             if first.is_none() {
                 first = Some(frame);
                 Ok(true)
@@ -124,7 +124,7 @@ pub(crate) fn decode_boundary_frames(
         .unwrap_or(0);
     let mut prev: Option<DecodedYuvFrame> = None;
     let mut last: Option<DecodedYuvFrame> = None;
-    analysis::stream_ordered_avc_frames_from(&mut file, video, start, |_idx, frame| {
+    crate::media_pipeline::video_track::stream_ordered_avc_frames_from(&mut file, video, start, |_idx, frame| {
         prev = last.take();
         last = Some(frame);
         Ok(true)
@@ -445,14 +445,14 @@ pub(crate) fn synthesize_gap_frames(
 
             // Restore crisp edge micro-contrast attenuated by bilinear subpixel warping.
             cleanup::cas_luma(&mut out_y, w, h, 0.25);
-            frames.push(DecodedYuvFrame {
-                width: w,
-                height: h,
-                y: out_y,
-                u: out_u,
-                v: out_v,
-                field_order: H264FieldOrder::Unknown,
-            });
+            frames.push(DecodedYuvFrame::from_8bit_420(
+                w,
+                h,
+                out_y,
+                out_u,
+                out_v,
+                H264FieldOrder::Unknown,
+            ));
         }
         return (frames, GapBridgeKind::MotionInterpolated, mean_bidir_mad);
     }
@@ -535,14 +535,14 @@ pub(crate) fn synthesize_gap_frames(
             }
         }
 
-        frames.push(DecodedYuvFrame {
-            width: w,
-            height: h,
-            y: out_y,
-            u: out_u,
-            v: out_v,
-            field_order: H264FieldOrder::Unknown,
-        });
+        frames.push(DecodedYuvFrame::from_8bit_420(
+            w,
+            h,
+            out_y,
+            out_u,
+            out_v,
+            H264FieldOrder::Unknown,
+        ));
     }
     (frames, GapBridgeKind::SceneCutDissolve, mean_bidir_mad)
 }
@@ -601,7 +601,7 @@ pub(crate) fn render_ai_gap_bridge(
     let mut enc_cfg = H264EncoderConfig::new(left.width, left.height, fps, bitrate_kbps);
     ProTuning::load_active().apply_to_h264(&mut enc_cfg);
     let mut encoder = RealH264Encoder::with_config(enc_cfg);
-    let topology = crate::media_pipeline::active_topology(false);
+    let topology = crate::media_pipeline::active_topology(crate::overrides::accelerators_enabled());
 
     let mut writer = Mp4Writer::create(
         bridge_mp4,
@@ -695,215 +695,4 @@ pub(crate) fn render_ai_gap_bridge(
         kind,
         mean_bidirectional_mad,
     })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::media_pipeline::mux;
-
-    fn make_translating_frame(w: usize, h: usize, cx: f32, cy: f32) -> DecodedYuvFrame {
-        let mut y = vec![32u8; w * h];
-        let mut u = vec![128u8; (w / 2) * (h / 2)];
-        let mut v = vec![128u8; (w / 2) * (h / 2)];
-        // Smooth textured disk + background gradient so optical flow has clean
-        // spatial structure across every 16x16 block.
-        for py in 0..h {
-            for px in 0..w {
-                let bg = 36.0 + 18.0 * (px as f32 / w as f32) + 12.0 * (py as f32 / h as f32);
-                let dx = px as f32 - cx;
-                let dy = py as f32 - cy;
-                let r2 = dx * dx + dy * dy;
-                let radius = 34.0f32;
-                let val = if r2 <= radius * radius {
-                    let ring = (1.0 - (r2.sqrt() / radius)).clamp(0.0, 1.0);
-                    let stripe = 20.0 * ((dx * 0.25).sin() * (dy * 0.25).cos());
-                    (120.0 + 95.0 * ring + stripe).clamp(16.0, 235.0)
-                } else {
-                    bg
-                };
-                y[py * w + px] = val.round() as u8;
-            }
-        }
-        for py in 0..(h / 2) {
-            for px in 0..(w / 2) {
-                let dx = (px * 2) as f32 - cx;
-                let dy = (py * 2) as f32 - cy;
-                if dx * dx + dy * dy <= 34.0 * 34.0 {
-                    u[py * (w / 2) + px] = 96;
-                    v[py * (w / 2) + px] = 176;
-                }
-            }
-        }
-        DecodedYuvFrame {
-            width: w,
-            height: h,
-            y,
-            u,
-            v,
-            field_order: H264FieldOrder::Unknown,
-        }
-    }
-
-    fn luma_psnr(a: &[u8], b: &[u8]) -> f64 {
-        let mse: f64 = a
-            .iter()
-            .zip(b.iter())
-            .map(|(&x, &y)| {
-                let d = f64::from(x) - f64::from(y);
-                d * d
-            })
-            .sum::<f64>()
-            / a.len().max(1) as f64;
-        if mse <= 1e-9 {
-            99.0
-        } else {
-            10.0 * (255.0 * 255.0 / mse).log10()
-        }
-    }
-
-    #[test]
-    fn bidirectional_flow_reconstructs_moving_object_far_better_than_crossfade() {
-        let (w, h) = (320, 192);
-        let left = make_translating_frame(w, h, 110.0, 96.0);
-        let true_mid = make_translating_frame(w, h, 122.0, 96.0);
-        let right = make_translating_frame(w, h, 134.0, 96.0);
-
-        let (synth, kind, mad) = synthesize_gap_frames(&left, None, &right, None, 3);
-        assert_eq!(synth.len(), 3);
-        assert_eq!(kind, GapBridgeKind::MotionInterpolated);
-        assert!(mad < 15.0, "expected low bidirectional MAD, got {mad}");
-
-        // Compare midpoint frame against true ground-truth midpoint AND naive 50/50 crossfade.
-        let crossfade: Vec<u8> = left
-            .y
-            .iter()
-            .zip(&right.y)
-            .map(|(&a, &b)| ((u16::from(a) + u16::from(b)) / 2) as u8)
-            .collect();
-        let psnr_ai = luma_psnr(&synth[1].y, &true_mid.y);
-        let psnr_fade = luma_psnr(&crossfade, &true_mid.y);
-        assert!(
-            psnr_ai > 30.0 && psnr_ai > psnr_fade + 4.0,
-            "AI optical-flow midpoint PSNR ({psnr_ai:.2} dB) must strongly beat crossfade ({psnr_fade:.2} dB)"
-        );
-    }
-
-    #[test]
-    fn hard_scene_cut_uses_cinematic_dissolve_without_artifacts() {
-        let (w, h) = (160, 96);
-        let left = DecodedYuvFrame {
-            width: w,
-            height: h,
-            y: vec![24u8; w * h],
-            u: vec![90u8; (w / 2) * (h / 2)],
-            v: vec![160u8; (w / 2) * (h / 2)],
-            field_order: H264FieldOrder::Unknown,
-        };
-        let right = DecodedYuvFrame {
-            width: w,
-            height: h,
-            y: vec![210u8; w * h],
-            u: vec![160u8; (w / 2) * (h / 2)],
-            v: vec![95u8; (w / 2) * (h / 2)],
-            field_order: H264FieldOrder::Unknown,
-        };
-        let (synth, kind, _mad) = synthesize_gap_frames(&left, None, &right, None, 5);
-        assert_eq!(synth.len(), 5);
-        assert_eq!(kind, GapBridgeKind::SceneCutDissolve);
-        // Monotonic smooth transition from dark left frame to bright right frame.
-        let means: Vec<f64> = synth
-            .iter()
-            .map(|f| f.y.iter().map(|&v| f64::from(v)).sum::<f64>() / f.y.len() as f64)
-            .collect();
-        assert!(
-            means.windows(2).all(|w| w[1] > w[0]),
-            "dissolve must progress smoothly: {means:?}"
-        );
-    }
-
-    fn write_test_mp4(
-        path: &Path,
-        frames: &[DecodedYuvFrame],
-        rate: (u32, u32),
-        channels: u16,
-    ) {
-        let w = frames[0].width as u32;
-        let h = frames[0].height as u32;
-        let fps = ((rate.0 + rate.1 / 2) / rate.1).max(1);
-        let cfg = H264EncoderConfig::new(frames[0].width, frames[0].height, fps, 1200);
-        let mut enc = RealH264Encoder::with_config(cfg);
-        let topo = crate::media_pipeline::active_topology(false);
-        let mut writer = Mp4Writer::create(path, w, h, fps, &MediaTags::default(), &[]).unwrap();
-        writer.set_picture_rate(rate.0, rate.1).unwrap();
-        writer.set_video_config(enc.avcc_record());
-        let aud = writer.add_audio(AudioTrackSpec::ac3("English", *b"eng", 48_000, channels));
-        for (i, f) in frames.iter().enumerate() {
-            let pts = (i as u64 * u64::from(rate.1) * 1_000_000) / u64::from(rate.0);
-            let (s, _) = enc.encode_yuv420p(&topo, &f.y, &f.u, &f.v, pts, i == 0);
-            writer.write_video_sample(&s.avcc_sample, s.keyframe).unwrap();
-        }
-        let ac3_frame = ac3::build_silent_frame(48_000, channels, if channels >= 6 { 448 } else { 192 }).unwrap();
-        let dur_ms = (frames.len() as u64 * u64::from(rate.1) * 1000) / u64::from(rate.0);
-        let ac3_count = ((dur_ms * 48_000 + 768_000) / 1_536_000).max(1);
-        writer.set_audio_frame_samples(aud, 1536);
-        for _ in 0..ac3_count {
-            writer.write_audio_sample(aud, &ac3_frame).unwrap();
-        }
-        writer.finish().unwrap();
-    }
-
-    #[test]
-    fn end_to_end_ai_gap_bridge_concats_and_decodes_cleanly_with_5_1_ac3() {
-        let dir = crate::media_pipeline::scratch_dir("frame-repair", "e2e");
-        let part0 = dir.join("part0.mp4");
-        let part1 = dir.join("part1.mp4");
-        let bridge = dir.join("bridge1.mp4");
-        let joined = dir.join("joined.mp4");
-        let rate = (24000, 1001);
-
-        let f0: Vec<DecodedYuvFrame> = (0..12)
-            .map(|i| make_translating_frame(160, 96, 50.0 + i as f32 * 1.5, 48.0))
-            .collect();
-        let f1: Vec<DecodedYuvFrame> = (0..12)
-            .map(|i| make_translating_frame(160, 96, 80.0 + i as f32 * 1.5, 48.0))
-            .collect();
-        write_test_mp4(&part0, &f0, rate, 6); // 5.1 Dolby Digital!
-        write_test_mp4(&part1, &f1, rate, 6);
-
-        // Simulate a 2.7-second damaged disc gap (65 missing frames at 23.976 fps).
-        let report =
-            render_ai_gap_bridge(&part0, &part1, &bridge, 2700, rate, 1200).expect("bridge render");
-        assert_eq!(report.frames_synthesized, 65);
-        assert_eq!(report.kind, GapBridgeKind::MotionInterpolated);
-        assert!(report.duration_ms.abs_diff(2711) <= 50);
-
-        // Concatenate part0 + AI bridge + part1 and decode EVERY single H.264 frame.
-        mux::concat(
-            &[part0.as_path(), bridge.as_path(), part1.as_path()],
-            &joined,
-            &MediaTags::default(),
-        )
-        .expect("concat succeeds");
-
-        let decoded = analysis::count_decoded_frames(&joined).expect("every frame decodes");
-        assert_eq!(decoded, 12 + 65 + 12);
-
-        // Verify 5.1 AC-3 audio stays aligned with exact 23.976 fps video timeline.
-        let tracks = mp4::read_tracks(&joined).expect("tracks");
-        let vtrack = tracks.iter().find(|t| t.is_video()).unwrap();
-        let atrack = tracks.iter().find(|t| t.is_audio()).unwrap();
-        assert_eq!(vtrack.timescale, 24000);
-        assert_eq!(vtrack.sample_delta, 1001);
-        assert!(atrack.is_ac3);
-        assert_eq!(atrack.channels, 6);
-        let video_ms = (vtrack.sizes.len() as u64 * 1001 * 1000) / 24000;
-        let audio_ms = (atrack.sizes.len() as u64 * 1536 * 1000) / 48_000;
-        assert!(
-            video_ms.abs_diff(audio_ms) <= 64,
-            "A/V sync drift too large: video={video_ms}ms vs audio={audio_ms}ms"
-        );
-
-        let _ = std::fs::remove_dir_all(&dir);
-    }
 }

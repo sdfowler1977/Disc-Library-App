@@ -66,6 +66,16 @@ fn ms_of(t: SystemTime) -> u64 {
     t.duration_since(UNIX_EPOCH).unwrap_or_default().as_millis() as u64
 }
 
+/// Make `path` absolute against the current directory when it is relative,
+/// so a relinked origin survives a change of working directory.
+fn absolute_path(path: &Path) -> R<PathBuf> {
+    if path.is_absolute() {
+        return Ok(path.to_path_buf());
+    }
+    let cwd = std::env::current_dir().map_err(|e| format!("Cannot read current directory: {e}"))?;
+    Ok(cwd.join(path))
+}
+
 /// A counter that keeps every temporary name unique inside the process.
 ///
 /// The clock only has millisecond resolution, so two writes in the same
@@ -1104,6 +1114,75 @@ impl BatchQueue {
         self.checkpoint()
     }
 
+    /// Point a file-backed item at a replacement file. The item keeps its
+    /// queue position, its priority, and every other setting: only the
+    /// origin path changes. A disc-backed item has no file to relink.
+    pub fn relink(&mut self, id: &str, replacement: &Path) -> R<()> {
+        let absolute = absolute_path(replacement)?;
+        if !absolute.is_file() {
+            return Err(format!("Replacement {} is not a file", absolute.display()));
+        }
+        let item = self
+            .items
+            .get_mut(id)
+            .ok_or_else(|| format!("No batch item {id:?}"))?;
+        match &mut item.origin {
+            Origin::File { path } => *path = absolute,
+            Origin::Disc { .. } => {
+                return Err(format!("Item {id:?} does not read from a file"));
+            }
+        }
+        self.checkpoint()
+    }
+
+    /// Return an item to the dispatch pool: a held or waiting item is
+    /// released, and a failed item receives a fresh attempt budget. A queued
+    /// item is already in the pool; a running or completed item cannot be
+    /// rearmed.
+    pub fn rearm(&mut self, id: &str) -> R<()> {
+        let item = self
+            .items
+            .get_mut(id)
+            .ok_or_else(|| format!("No batch item {id:?}"))?;
+        match item.phase {
+            Phase::Queued => {}
+            Phase::Held | Phase::Waiting => {
+                item.phase = Phase::Queued;
+                item.retry_after_ms = None;
+            }
+            Phase::Failed => {
+                item.phase = Phase::Queued;
+                item.attempts = 0;
+                item.retry_after_ms = None;
+                item.last_error = String::new();
+            }
+            Phase::Running | Phase::Done => {
+                return Err(format!("Item {id:?} cannot be rearmed while {:?}", item.phase));
+            }
+        }
+        self.checkpoint()
+    }
+
+    /// Park an item out of the dispatch pool until it is released or
+    /// rearmed. A running or completed item cannot be skipped.
+    pub fn skip(&mut self, id: &str) -> R<()> {
+        let item = self
+            .items
+            .get_mut(id)
+            .ok_or_else(|| format!("No batch item {id:?}"))?;
+        match item.phase {
+            Phase::Queued | Phase::Waiting | Phase::Failed => {
+                item.phase = Phase::Held;
+                item.retry_after_ms = None;
+            }
+            Phase::Held => {}
+            Phase::Running | Phase::Done => {
+                return Err(format!("Item {id:?} cannot be skipped while {:?}", item.phase));
+            }
+        }
+        self.checkpoint()
+    }
+
     /// Pause the queue; dispatch offers nothing until it is resumed.
     pub fn pause(&mut self) -> R<()> {
         if self.paused {
@@ -1382,7 +1461,15 @@ impl BatchQueue {
             }
         }
         self.sync_ledger_mode();
-        self.checkpoint()
+        self.checkpoint()?;
+        let item = &self.items[id];
+        if item.phase.terminal() {
+            use disc_library::job_notifications::{finished, Event, Kind};
+            let kind = if is_disc { Kind::Disc } else { Kind::Conversion };
+            let event = if item.phase == Phase::Done { Event::Success } else { Event::Failure };
+            finished(kind, event, &item.title, Some(id), item.phase.name());
+        }
+        Ok(())
     }
 
     /// The disc items that completed while auto-eject was on and have not
@@ -1500,871 +1587,5 @@ impl BatchQueue {
         Some(Duration::from_millis(
             self.telemetry.total_completed_ms / self.telemetry.completed,
         ))
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::sync::atomic::{AtomicUsize, Ordering};
-
-    struct Scratch(PathBuf, Option<std::sync::RwLockReadGuard<'static, ()>>);
-
-    impl Scratch {
-        fn new(label: &str) -> Self {
-            Self::build(label, Some(crate::overrides::test_env_read_lock()))
-        }
-
-        fn new_unlocked(label: &str) -> Self {
-            Self::build(label, None)
-        }
-
-        fn build(label: &str, env_read: Option<std::sync::RwLockReadGuard<'static, ()>>) -> Self {
-            static SEQ: AtomicUsize = AtomicUsize::new(0);
-            let seq = SEQ.fetch_add(1, Ordering::SeqCst);
-            let path = Path::new(env!("CARGO_MANIFEST_DIR"))
-                .join("target")
-                .join("batch-queue-scratch")
-                .join(format!("{label}-{}-{seq}-{}", std::process::id(), now_ms()));
-            fs::create_dir_all(&path).unwrap();
-            Scratch(path, env_read)
-        }
-
-        fn file(&self, name: &str) -> PathBuf {
-            self.0.join(name)
-        }
-    }
-
-    impl Drop for Scratch {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
-        }
-    }
-
-    fn at(ms: u64) -> SystemTime {
-        time_of(ms)
-    }
-
-    fn fresh(label: &str) -> (Scratch, PathBuf) {
-        let scratch = Scratch::new(label);
-        let path = scratch.file(CHECKPOINT_FILE);
-        (scratch, path)
-    }
-
-    fn fresh_unlocked(label: &str) -> (Scratch, PathBuf) {
-        let scratch = Scratch::new_unlocked(label);
-        let path = scratch.file(CHECKPOINT_FILE);
-        (scratch, path)
-    }
-
-    fn order_of(queue: &BatchQueue) -> Vec<String> {
-        queue.pending().iter().map(|i| i.id.clone()).collect()
-    }
-
-    #[test]
-    fn enqueue_roundtrip_preserves_mixed_batch() {
-        let (_scratch, path) = fresh("roundtrip");
-        let movie = _scratch.file("movie.mkv");
-        fs::write(&movie, vec![7u8; 4096]).unwrap();
-        let mut queue = BatchQueue::open(&path).unwrap();
-        let disc = queue.enqueue_disc("Feature disc", "drive-a", "MOVIE_DISC").unwrap();
-        let file = queue.enqueue_file("Local movie", &movie).unwrap();
-        assert_eq!(file.work_bytes, Some(4096));
-        assert!(disc.work_bytes.is_none());
-        assert!(path.is_file());
-        drop(queue);
-        let reloaded = BatchQueue::open(&path).unwrap();
-        assert_eq!(reloaded.counts().queued, 2);
-        let pending = reloaded.pending();
-        assert_eq!(pending.len(), 2);
-        assert_eq!(pending[0].id, disc.id);
-        assert_eq!(pending[1].id, file.id);
-        let restored_disc = reloaded.get(&disc.id).unwrap();
-        assert_eq!(restored_disc.origin, Origin::disc("drive-a", "MOVIE_DISC"));
-        assert_eq!(restored_disc.title, "Feature disc");
-        assert_eq!(restored_disc.phase, Phase::Queued);
-        let restored_file = reloaded.get(&file.id).unwrap();
-        assert_eq!(restored_file.origin, Origin::file(&movie));
-        assert_eq!(restored_file.work_bytes, Some(4096));
-    }
-
-    #[test]
-    fn open_missing_checkpoint_is_fresh() {
-        let (_scratch, path) = fresh("missing");
-        let queue = BatchQueue::open(&path).unwrap();
-        assert_eq!(queue.counts(), Counts::default());
-        assert!(!queue.paused());
-        assert!(matches!(queue.next(at(1_000)), Dispatch::Idle));
-        let (queue, note) = BatchQueue::open_or_reset(&path).unwrap();
-        assert_eq!(queue.counts(), Counts::default());
-        assert!(note.is_none());
-        assert!(BatchQueue::default_path().ends_with(CHECKPOINT_FILE));
-    }
-
-    #[test]
-    fn corrupt_checkpoint_is_quarantined_and_temporaries_cleaned() {
-        let (_scratch, path) = fresh("corrupt");
-        fs::write(&path, "{not json").unwrap();
-        let stale = path.with_file_name("batch-queue.json.tmp-123-456");
-        fs::write(&stale, b"stale").unwrap();
-        let err = BatchQueue::open(&path).unwrap_err();
-        assert!(err.contains("batch-queue.json"), "{err}");
-        let (queue, note) = BatchQueue::open_or_reset(&path).unwrap();
-        let note = note.expect("a quarantine note");
-        assert!(note.contains("corrupt"), "{note}");
-        assert_eq!(queue.counts(), Counts::default());
-        assert!(!stale.exists());
-        let corrupt: Vec<String> = fs::read_dir(&_scratch.0)
-            .unwrap()
-            .flatten()
-            .map(|e| e.file_name().to_string_lossy().into_owned())
-            .filter(|n| n.contains("corrupt"))
-            .collect();
-        assert_eq!(corrupt.len(), 1);
-    }
-
-    #[test]
-    fn crash_recovery_reschedules_interrupted_work() {
-        let (_scratch, path) = fresh("crash");
-        let mut queue = BatchQueue::open(&path).unwrap();
-        let a = queue.enqueue("Alpha", Origin::file("/media/a.mkv")).unwrap();
-        let b = queue
-            .enqueue_disc("Bravo", "drive-a", "DISC_B")
-            .unwrap();
-        let c = queue.enqueue("Charlie", Origin::file("/media/c.mkv")).unwrap();
-        queue.start(&a.id, at(1_000)).unwrap();
-        assert_eq!(queue.get(&a.id).unwrap().attempts, 1);
-        drop(queue);
-        let before = now_ms();
-        let reloaded = BatchQueue::open(&path).unwrap();
-        let after = now_ms();
-        let interrupted = reloaded.get(&a.id).unwrap();
-        assert_eq!(interrupted.phase, Phase::Waiting);
-        assert_eq!(interrupted.attempts, 1);
-        assert_eq!(interrupted.last_error, "Interrupted by restart");
-        // The default base delay is 30 seconds; jitter removes at most 25
-        // percent of it.
-        let deadline = interrupted.retry_after_ms.unwrap();
-        assert!(
-            deadline >= before + 22_500 && deadline <= after + 30_000,
-            "{deadline} outside [{}, {}]",
-            before + 22_500,
-            after + 30_000
-        );
-        assert_eq!(reloaded.get(&b.id).unwrap().phase, Phase::Queued);
-        assert_eq!(reloaded.get(&c.id).unwrap().phase, Phase::Queued);
-        // Dispatch skips the interrupted item until its deadline.
-        match reloaded.next(at(before + 1_000)) {
-            Dispatch::Ready(item) => assert_eq!(item.id, b.id),
-            other => panic!("expected a ready item, got {other:?}"),
-        }
-        // After the deadline the interrupted item competes again, first in
-        // enqueue order.
-        match reloaded.next(at(after + 31_000)) {
-            Dispatch::Ready(item) => assert_eq!(item.id, a.id),
-            other => panic!("expected the interrupted item, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn crash_recovery_preserves_terminal_and_held_state() {
-        let (_scratch, path) = fresh("terminal");
-        let mut queue = BatchQueue::open(&path).unwrap();
-        let done = queue.enqueue("Done item", Origin::file("/media/d.mkv")).unwrap();
-        let held = queue.enqueue("Held item", Origin::file("/media/h.mkv")).unwrap();
-        let failed = queue.enqueue("Failed item", Origin::file("/media/f.mkv")).unwrap();
-        queue.start(&done.id, at(1_000)).unwrap();
-        queue.finish(&done.id, Outcome::done(), at(5_000)).unwrap();
-        queue.hold(&held.id).unwrap();
-        queue.start(&failed.id, at(1_000)).unwrap();
-        queue.finish(&failed.id, Outcome::fail("Read error"), at(2_000)).unwrap();
-        drop(queue);
-        let reloaded = BatchQueue::open(&path).unwrap();
-        assert_eq!(reloaded.get(&done.id).unwrap().phase, Phase::Done);
-        assert_eq!(reloaded.get(&done.id).unwrap().completed_ms, Some(4_000));
-        assert_eq!(reloaded.get(&held.id).unwrap().phase, Phase::Held);
-        assert_eq!(reloaded.get(&failed.id).unwrap().phase, Phase::Failed);
-        assert_eq!(reloaded.get(&failed.id).unwrap().last_error, "Read error");
-        assert_eq!(reloaded.telemetry().completed, 1);
-        assert_eq!(reloaded.telemetry().failed, 1);
-        match reloaded.next(at(10_000)) {
-            Dispatch::Idle => {}
-            other => panic!("only the held item remains, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn pause_resume_survives_restart() {
-        let (_scratch, path) = fresh("pause");
-        let mut queue = BatchQueue::open(&path).unwrap();
-        queue.enqueue("Alpha", Origin::file("/media/a.mkv")).unwrap();
-        queue.pause().unwrap();
-        drop(queue);
-        let mut reloaded = BatchQueue::open(&path).unwrap();
-        assert!(reloaded.paused());
-        assert!(matches!(reloaded.next(at(1_000)), Dispatch::Paused));
-        reloaded.resume().unwrap();
-        drop(reloaded);
-        let final_queue = BatchQueue::open(&path).unwrap();
-        assert!(!final_queue.paused());
-        assert!(matches!(final_queue.next(at(1_000)), Dispatch::Ready(_)));
-    }
-
-    #[test]
-    fn priority_reorder_and_set_priority() {
-        let (_scratch, path) = fresh("reorder");
-        let mut queue = BatchQueue::open(&path).unwrap();
-        let ids: Vec<String> = ["A", "B", "C", "D", "E"]
-            .iter()
-            .map(|n| {
-                queue
-                    .enqueue(n, Origin::file(format!("/media/{n}.mkv")))
-                    .unwrap()
-                    .id
-            })
-            .collect();
-        assert_eq!(order_of(&queue), ids);
-        // Move the last item to the front.
-        queue.reorder(&ids[4], 0).unwrap();
-        let mut expected = vec![ids[4].clone()];
-        expected.extend(ids[..4].iter().cloned());
-        assert_eq!(order_of(&queue), expected);
-        // A high priority lifts an item above the rest.
-        queue.set_priority(&ids[1], 10).unwrap();
-        let mut expected = vec![ids[1].clone()];
-        expected.extend([ids[4].clone(), ids[0].clone(), ids[2].clone(), ids[3].clone()]);
-        assert_eq!(order_of(&queue), expected);
-        // Out-of-range and finished-item reorders are refused.
-        assert!(queue.reorder(&ids[0], 99).is_err());
-        queue.start(&ids[2], at(1_000)).unwrap();
-        queue.finish(&ids[2], Outcome::done(), at(2_000)).unwrap();
-        assert!(queue.reorder(&ids[2], 0).is_err());
-        // Dispatch follows the rewritten order.
-        match queue.next(at(3_000)) {
-            Dispatch::Ready(item) => assert_eq!(item.id, ids[1]),
-            other => panic!("{other:?}"),
-        }
-    }
-
-    #[test]
-    fn backoff_schedule_is_exponential_and_capped() {
-        let policy = RetryPolicy {
-            base_delay: Duration::from_secs(10),
-            factor: 2,
-            max_delay: Duration::from_secs(60),
-            max_attempts: 5,
-            jitter_percent: 0,
-        };
-        assert_eq!(policy.delay_after(0), Duration::from_secs(10));
-        assert_eq!(policy.delay_after(1), Duration::from_secs(10));
-        assert_eq!(policy.delay_after(2), Duration::from_secs(20));
-        assert_eq!(policy.delay_after(3), Duration::from_secs(40));
-        assert_eq!(policy.delay_after(4), Duration::from_secs(60));
-        assert_eq!(policy.delay_after(9), Duration::from_secs(60));
-        assert!(policy.can_retry(4));
-        assert!(!policy.can_retry(5));
-        // Jitter stays inside its band and is deterministic.
-        let jittered = RetryPolicy {
-            jitter_percent: 25,
-            ..policy
-        };
-        let first = jittered.jittered_delay("item-1", 1);
-        assert!(
-            first >= Duration::from_millis(7_500) && first <= Duration::from_secs(10),
-            "{first:?}"
-        );
-        assert_eq!(first, jittered.jittered_delay("item-1", 1));
-        assert_ne!(first, jittered.jittered_delay("item-2", 1));
-    }
-
-    #[test]
-    fn retry_flow_honours_backoff_and_max_attempts() {
-        let (_scratch, path) = fresh("retry");
-        let mut policy = Policy::default();
-        policy.retry.jitter_percent = 0;
-        let mut queue = BatchQueue::open_with(&path, policy).unwrap();
-        let item = queue.enqueue("Flaky", Origin::file("/media/f.mkv")).unwrap();
-        // Attempt 1 fails.
-        queue.start(&item.id, at(1_000)).unwrap();
-        queue
-            .finish(&item.id, Outcome::retry("Disc read error"), at(2_000))
-            .unwrap();
-        let waiting = queue.get(&item.id).unwrap();
-        assert_eq!(waiting.phase, Phase::Waiting);
-        assert_eq!(waiting.attempts, 1);
-        assert_eq!(waiting.last_error, "Disc read error");
-        assert_eq!(waiting.retry_after_ms, Some(32_000));
-        // Not dispatchable before the deadline.
-        match queue.next(at(31_000)) {
-            Dispatch::Waiting { at } => assert_eq!(ms_of(at), 32_000),
-            other => panic!("{other:?}"),
-        }
-        // Dispatchable at the deadline.
-        assert!(matches!(queue.next(at(32_000)), Dispatch::Ready(_)));
-        // Attempt 2 fails; the delay doubles.
-        queue.start(&item.id, at(32_000)).unwrap();
-        queue
-            .finish(&item.id, Outcome::retry("Disc read error"), at(33_000))
-            .unwrap();
-        assert_eq!(queue.get(&item.id).unwrap().retry_after_ms, Some(93_000));
-        // Exhaust the remaining attempts.
-        queue.start(&item.id, at(93_000)).unwrap();
-        queue
-            .finish(&item.id, Outcome::retry("Disc read error"), at(94_000))
-            .unwrap();
-        assert_eq!(queue.get(&item.id).unwrap().retry_after_ms, Some(214_000));
-        queue.start(&item.id, at(214_000)).unwrap();
-        queue
-            .finish(&item.id, Outcome::retry("Disc read error"), at(215_000))
-            .unwrap();
-        assert_eq!(queue.get(&item.id).unwrap().retry_after_ms, Some(455_000));
-        queue.start(&item.id, at(455_000)).unwrap();
-        queue
-            .finish(&item.id, Outcome::retry("Disc read error"), at(456_000))
-            .unwrap();
-        let failed = queue.get(&item.id).unwrap();
-        assert_eq!(failed.phase, Phase::Failed);
-        assert_eq!(failed.attempts, 5);
-        assert!(matches!(queue.next(at(500_000)), Dispatch::Idle));
-        // The terminal state round-trips.
-        drop(queue);
-        let reloaded = BatchQueue::open(&path).unwrap();
-        assert_eq!(reloaded.get(&item.id).unwrap().phase, Phase::Failed);
-        assert_eq!(reloaded.telemetry().failed, 1);
-    }
-
-    #[test]
-    fn permanent_failure_is_immediate() {
-        let (_scratch, path) = fresh("permanent");
-        let mut queue = BatchQueue::open(&path).unwrap();
-        let item = queue
-            .enqueue_disc("Broken", "drive-a", "DISC_C")
-            .unwrap();
-        queue.start(&item.id, at(1_000)).unwrap();
-        queue
-            .finish(&item.id, Outcome::fail("Encrypted disc"), at(2_000))
-            .unwrap();
-        let failed = queue.get(&item.id).unwrap();
-        assert_eq!(failed.phase, Phase::Failed);
-        assert_eq!(failed.retry_after_ms, None);
-        assert_eq!(failed.last_error, "Encrypted disc");
-        assert!(matches!(queue.next(at(3_000)), Dispatch::Idle));
-    }
-
-    #[test]
-    fn telemetry_eta_and_throughput() {
-        let (_scratch, path) = fresh("telemetry");
-        let a_path = _scratch.file("a.mkv");
-        fs::write(&a_path, vec![1u8; 1024]).unwrap();
-        let b_path = _scratch.file("b.mkv");
-        fs::write(&b_path, vec![2u8; 2048]).unwrap();
-        let mut queue = BatchQueue::open(&path).unwrap();
-        let a = queue.enqueue_file("Alpha", &a_path).unwrap();
-        let b = queue.enqueue_file("Bravo", &b_path).unwrap();
-        let c = queue.enqueue("Charlie", Origin::file("/media/c.mkv")).unwrap();
-        // No measurement yet: the estimate stays honestly empty.
-        assert!(queue.eta().is_none());
-        assert!(queue.throughput_items_per_hour().is_none());
-        assert!(queue.average_item_duration().is_none());
-        // Complete two items of known duration.
-        queue.start(&a.id, at(0)).unwrap();
-        queue.finish(&a.id, Outcome::done(), at(60_000)).unwrap();
-        queue.start(&b.id, at(60_000)).unwrap();
-        queue.finish(&b.id, Outcome::done(), at(90_000)).unwrap();
-        let telemetry = queue.telemetry();
-        assert_eq!(telemetry.completed, 2);
-        assert_eq!(telemetry.total_completed_ms, 90_000);
-        assert_eq!(telemetry.completed_work_bytes, 3072);
-        assert_eq!(telemetry.duration_ema_ms, 0.3 * 30_000.0 + 0.7 * 60_000.0);
-        assert_eq!(
-            queue.average_item_duration(),
-            Some(Duration::from_millis(45_000))
-        );
-        // One item remains; the serial estimate is the moving average.
-        assert_eq!(queue.eta(), Some(Duration::from_millis(51_000)));
-        // Throughput over the measured span: two items in ninety seconds.
-        let throughput = queue.throughput_items_per_hour().unwrap();
-        assert!((throughput - 80.0).abs() < 0.001, "{throughput}");
-        // The last item completes and the queue drains.
-        queue.start(&c.id, at(90_000)).unwrap();
-        queue.finish(&c.id, Outcome::done(), at(100_000)).unwrap();
-        assert_eq!(queue.telemetry().completed, 3);
-        assert_eq!(queue.telemetry().completed_work_bytes, 3072);
-        assert!(queue.eta().is_none());
-    }
-
-    #[test]
-    fn telemetry_survives_restart() {
-        let (_scratch, path) = fresh("telemetry-restart");
-        let mut queue = BatchQueue::open(&path).unwrap();
-        let a = queue.enqueue("Alpha", Origin::file("/media/a.mkv")).unwrap();
-        let b = queue.enqueue("Bravo", Origin::file("/media/b.mkv")).unwrap();
-        let c = queue.enqueue("Charlie", Origin::file("/media/c.mkv")).unwrap();
-        queue.start(&a.id, at(0)).unwrap();
-        queue.finish(&a.id, Outcome::done(), at(60_000)).unwrap();
-        queue.start(&b.id, at(60_000)).unwrap();
-        queue.finish(&b.id, Outcome::done(), at(90_000)).unwrap();
-        let expected = *queue.telemetry();
-        drop(queue);
-        let reloaded = BatchQueue::open(&path).unwrap();
-        assert_eq!(reloaded.telemetry(), &expected);
-        assert_eq!(reloaded.eta(), Some(Duration::from_millis(51_000)));
-        assert!(reloaded.throughput_items_per_hour().is_some());
-        assert!(reloaded.get(&c.id).unwrap().phase == Phase::Queued);
-    }
-
-    #[test]
-    fn budget_blocks_dispatch_until_work_finishes() {
-        let (_scratch, path) = fresh("budget");
-        let mut policy = Policy::default();
-        policy.item_resident_bytes = 2 << 30;
-        let mut queue = BatchQueue::open_with(&path, policy).unwrap();
-        // An 8 GiB system under Standard mode keeps a 4 GiB ceiling; each
-        // item plans for 2 GiB of residency.
-        queue.set_capacity(MemoryCapacity::new(8 << 30, 8 << 30, 0, 0, false));
-        let a = queue.enqueue("Alpha", Origin::file("/media/a.mkv")).unwrap();
-        let b = queue.enqueue("Bravo", Origin::file("/media/b.mkv")).unwrap();
-        let c = queue.enqueue("Charlie", Origin::file("/media/c.mkv")).unwrap();
-        let d = queue.enqueue("Delta", Origin::file("/media/d.mkv")).unwrap();
-        assert_eq!(
-            queue.budget_state(),
-            BudgetState {
-                ceiling_bytes: 4 << 30,
-                resident_bytes: 0,
-                headroom_bytes: 4 << 30,
-            }
-        );
-        queue.start(&a.id, at(1_000)).unwrap();
-        queue.start(&b.id, at(2_000)).unwrap();
-        assert_eq!(queue.budget_state().resident_bytes, 4 << 30);
-        match queue.next(at(3_000)) {
-            Dispatch::Blocked(block) => {
-                assert_eq!(block.item_id, c.id);
-                assert_eq!(block.requested_bytes, 2 << 30);
-                assert_eq!(block.headroom_bytes, 0);
-                assert_eq!(block.ceiling_bytes, 4 << 30);
-            }
-            other => panic!("{other:?}"),
-        }
-        // A drive pass stops truthfully on the budget.
-        let report = queue.drive(at(4_000), &mut |_| Outcome::done()).unwrap();
-        assert_eq!(report.started, 0);
-        assert!(matches!(report.stopped, Dispatch::Blocked(_)));
-        // With an item finished the budget admits the next one.
-        queue.finish(&a.id, Outcome::done(), at(5_000)).unwrap();
-        match queue.next(at(6_000)) {
-            Dispatch::Ready(item) => assert_eq!(item.id, c.id),
-            other => panic!("{other:?}"),
-        }
-        // The running pair still fills the Standard ceiling; one more item
-        // stays blocked until the mode changes.
-        queue.start(&c.id, at(6_000)).unwrap();
-        match queue.next(at(7_000)) {
-            Dispatch::Blocked(block) => assert_eq!(block.item_id, d.id),
-            other => panic!("{other:?}"),
-        }
-        // Performance mode raises the ceiling toward the measured capacity:
-        // 8 GiB minus the 2 GiB reservation, and the same state now admits
-        // the blocked item.
-        queue.set_mode(ResourceMode::Performance);
-        assert_eq!(queue.budget_state().ceiling_bytes, 6 << 30);
-        match queue.next(at(8_000)) {
-            Dispatch::Ready(item) => assert_eq!(item.id, d.id),
-            other => panic!("{other:?}"),
-        }
-        queue.start(&d.id, at(8_000)).unwrap();
-        queue.finish(&c.id, Outcome::done(), at(8_500)).unwrap();
-        queue.finish(&d.id, Outcome::done(), at(9_000)).unwrap();
-        queue.finish(&b.id, Outcome::done(), at(10_000)).unwrap();
-        match queue.next(at(11_000)) {
-            Dispatch::Idle => {}
-            other => panic!("{other:?}"),
-        }
-        assert_eq!(queue.counts().done, 4);
-    }
-
-    #[test]
-    fn auto_eject_defaults_off_and_reports_when_on() {
-        let (_scratch, path) = fresh("eject");
-        let movie = _scratch.file("m.mkv");
-        fs::write(&movie, vec![0u8; 8]).unwrap();
-        let mut queue = BatchQueue::open(&path).unwrap();
-        assert!(!queue.policy().auto_eject);
-        let disc = queue.enqueue_disc("Feature", "drive-a", "MOVIE").unwrap();
-        let file = queue.enqueue_file("Movie", &movie).unwrap();
-        queue.start(&disc.id, at(1_000)).unwrap();
-        queue.finish(&disc.id, Outcome::done(), at(2_000)).unwrap();
-        queue.start(&file.id, at(2_000)).unwrap();
-        queue.finish(&file.id, Outcome::done(), at(3_000)).unwrap();
-        assert!(queue.take_eject_requests().unwrap().is_empty());
-        // With auto-eject on, completing a disc raises an eject request.
-        let mut policy = Policy::default();
-        policy.auto_eject = true;
-        let mut queue = BatchQueue::open_with(&path, policy).unwrap();
-        let second = queue.enqueue_disc("Second", "drive-b", "MOVIE2").unwrap();
-        queue.start(&second.id, at(4_000)).unwrap();
-        queue.finish(&second.id, Outcome::done(), at(5_000)).unwrap();
-        assert_eq!(
-            queue.take_eject_requests().unwrap(),
-            vec![second.id.clone()]
-        );
-        assert!(queue.take_eject_requests().unwrap().is_empty());
-        // The drain is persisted.
-        drop(queue);
-        let mut reloaded = BatchQueue::open(&path).unwrap();
-        assert!(reloaded.take_eject_requests().unwrap().is_empty());
-    }
-
-    #[test]
-    fn mixed_batch_drive_completes_every_item() {
-        let (_scratch, path) = fresh("drive");
-        let b_path = _scratch.file("b.mkv");
-        fs::write(&b_path, vec![3u8; 16]).unwrap();
-        let mut queue = BatchQueue::open(&path).unwrap();
-        let a = queue.enqueue_disc("Disc A", "drive-a", "A").unwrap();
-        let b = queue.enqueue_file("File B", &b_path).unwrap();
-        let c = queue.enqueue_disc("Disc C", "drive-c", "C").unwrap();
-        let mut flaked = false;
-        let report = queue
-            .drive(at(1_000), &mut |item| {
-                if item.id == c.id && !flaked {
-                    flaked = true;
-                    Outcome::retry("Disc read error")
-                } else {
-                    Outcome::done()
-                }
-            })
-            .unwrap();
-        assert_eq!(
-            (report.started, report.completed, report.retried, report.failed),
-            (3, 2, 1, 0)
-        );
-        assert!(matches!(report.stopped, Dispatch::Waiting { .. }));
-        // The retried item runs again once its deadline passes.
-        let deadline = queue.next_wakeup().unwrap();
-        let report = queue.drive(deadline, &mut |_| Outcome::done()).unwrap();
-        assert_eq!(
-            (report.started, report.completed, report.retried, report.failed),
-            (1, 1, 0, 0)
-        );
-        assert!(matches!(report.stopped, Dispatch::Idle));
-        assert_eq!(queue.get(&a.id).unwrap().phase, Phase::Done);
-        assert_eq!(queue.get(&b.id).unwrap().phase, Phase::Done);
-        assert_eq!(queue.get(&c.id).unwrap().phase, Phase::Done);
-        // The finished batch round-trips.
-        drop(queue);
-        let reloaded = BatchQueue::open(&path).unwrap();
-        assert_eq!(reloaded.counts().done, 3);
-        assert_eq!(reloaded.telemetry().completed, 3);
-    }
-
-    #[test]
-    fn ids_stay_unique_across_restarts() {
-        let (_scratch, path) = fresh("ids");
-        let mut queue = BatchQueue::open(&path).unwrap();
-        let first = queue.enqueue("Alpha", Origin::file("/media/a.mkv")).unwrap();
-        drop(queue);
-        let mut queue = BatchQueue::open(&path).unwrap();
-        let second = queue.enqueue("Bravo", Origin::file("/media/b.mkv")).unwrap();
-        assert_ne!(first.id, second.id);
-        drop(queue);
-        let reloaded = BatchQueue::open(&path).unwrap();
-        assert_eq!(reloaded.counts().queued, 2);
-    }
-
-    #[test]
-    fn remove_and_clear_finished() {
-        let (_scratch, path) = fresh("remove");
-        let mut queue = BatchQueue::open(&path).unwrap();
-        let a = queue.enqueue("Alpha", Origin::file("/media/a.mkv")).unwrap();
-        let b = queue.enqueue("Bravo", Origin::file("/media/b.mkv")).unwrap();
-        let c = queue.enqueue("Charlie", Origin::file("/media/c.mkv")).unwrap();
-        queue.start(&a.id, at(1_000)).unwrap();
-        assert_eq!(queue.ledger().resident_system(), DEFAULT_ITEM_RESIDENT_BYTES);
-        queue.remove(&a.id).unwrap();
-        assert_eq!(queue.ledger().resident_system(), 0);
-        queue.start(&b.id, at(2_000)).unwrap();
-        queue.finish(&b.id, Outcome::done(), at(3_000)).unwrap();
-        queue.start(&c.id, at(3_000)).unwrap();
-        queue.finish(&c.id, Outcome::fail("Broken"), at(4_000)).unwrap();
-        assert_eq!(queue.clear_finished().unwrap(), 2);
-        assert_eq!(queue.counts(), Counts::default());
-        drop(queue);
-        let reloaded = BatchQueue::open(&path).unwrap();
-        assert_eq!(reloaded.counts(), Counts::default());
-    }
-
-    #[test]
-    fn strict_parsing_rejects_unknown_phase_and_missing_fields() {
-        let (_scratch, path) = fresh("strict");
-        let base = json!({
-            "paused": false,
-            "next_id": 2,
-            "items": [{
-                "id": "1-1",
-                "title": "Alpha",
-                "origin": {"kind": "file", "path": "/media/a.mkv"},
-                "priority": 0,
-                "phase": "bogus",
-                "attempts": 0,
-                "enqueued_ms": 1,
-                "resident_bytes": 67108864
-            }]
-        });
-        fs::write(&path, base.to_string()).unwrap();
-        let err = BatchQueue::open(&path).unwrap_err();
-        assert!(err.contains("bogus"), "{err}");
-        let base = json!({
-            "paused": false,
-            "next_id": 1,
-            "items": [{
-                "id": "1-1",
-                "title": "Alpha",
-                "origin": {"kind": "file", "path": "/media/a.mkv"},
-                "priority": 0,
-                "attempts": 0,
-                "enqueued_ms": 1,
-                "resident_bytes": 67108864
-            }]
-        });
-        fs::write(&path, base.to_string()).unwrap();
-        let err = BatchQueue::open(&path).unwrap_err();
-        assert!(err.contains("phase"), "{err}");
-    }
-
-    #[test]
-    fn checkpoint_failure_is_reported() {
-        let (_scratch, path) = fresh("checkpoint-failure");
-        let mut queue = BatchQueue::open(&path).unwrap();
-        let item = queue.enqueue("Alpha", Origin::file("/media/a.mkv")).unwrap();
-        // Replace the checkpoint with a directory: the rename can no longer
-        // land, and the failure is reported instead of hidden.
-        fs::remove_file(&path).unwrap();
-        fs::create_dir(&path).unwrap();
-        let err = queue.checkpoint().unwrap_err();
-        assert!(err.contains("batch-queue.json"), "{err}");
-        // The in-memory state stays authoritative; a healthy path restores it.
-        fs::remove_dir(&path).unwrap();
-        queue.checkpoint().unwrap();
-        drop(queue);
-        let reloaded = BatchQueue::open(&path).unwrap();
-        assert_eq!(reloaded.get(&item.id).unwrap().title, "Alpha");
-    }
-
-    #[test]
-    fn held_items_wait_for_release() {
-        let (_scratch, path) = fresh("hold");
-        let mut queue = BatchQueue::open(&path).unwrap();
-        let a = queue.enqueue("Alpha", Origin::file("/media/a.mkv")).unwrap();
-        let b = queue.enqueue("Bravo", Origin::file("/media/b.mkv")).unwrap();
-        queue.hold(&a.id).unwrap();
-        match queue.next(at(1_000)) {
-            Dispatch::Ready(item) => assert_eq!(item.id, b.id),
-            other => panic!("{other:?}"),
-        }
-        queue.start(&b.id, at(2_000)).unwrap();
-        queue.finish(&b.id, Outcome::done(), at(3_000)).unwrap();
-        match queue.next(at(4_000)) {
-            Dispatch::Idle => {}
-            other => panic!("{other:?}"),
-        }
-        queue.release(&a.id).unwrap();
-        match queue.next(at(5_000)) {
-            Dispatch::Ready(item) => assert_eq!(item.id, a.id),
-            other => panic!("{other:?}"),
-        }
-        queue.hold(&a.id).unwrap();
-        assert!(queue.hold(&a.id).is_err());
-        assert!(queue.release(&b.id).is_err());
-    }
-
-    #[test]
-    fn progress_persists() {
-        let (_scratch, path) = fresh("progress");
-        let mut queue = BatchQueue::open(&path).unwrap();
-        let a = queue.enqueue("Alpha", Origin::file("/media/a.mkv")).unwrap();
-        queue.start(&a.id, at(1_000)).unwrap();
-        queue.progress(&a.id, 0.5, "Reading the disc").unwrap();
-        queue.progress(&a.id, 2.0, "Clamped").unwrap();
-        drop(queue);
-        let reloaded = BatchQueue::open(&path).unwrap();
-        let item = reloaded.get(&a.id).unwrap();
-        assert_eq!(item.progress, 1.0);
-        // The interruption marker replaces the dead work's note.
-        assert_eq!(item.note, "Interrupted by restart");
-        assert_eq!(item.last_error, "Interrupted by restart");
-        assert_eq!(item.phase, Phase::Waiting);
-    }
-
-    #[test]
-    fn next_wakeup_reports_the_earliest_deadline() {
-        let (_scratch, path) = fresh("wakeup");
-        let mut policy = Policy::default();
-        policy.retry.jitter_percent = 0;
-        let mut queue = BatchQueue::open_with(&path, policy).unwrap();
-        let a = queue.enqueue("Alpha", Origin::file("/media/a.mkv")).unwrap();
-        let b = queue.enqueue("Bravo", Origin::file("/media/b.mkv")).unwrap();
-        queue.start(&a.id, at(1_000)).unwrap();
-        queue
-            .finish(&a.id, Outcome::retry("Read error"), at(2_000))
-            .unwrap();
-        assert_eq!(queue.next_wakeup(), Some(at(32_000)));
-        queue.start(&b.id, at(2_000)).unwrap();
-        queue
-            .finish(&b.id, Outcome::retry("Read error"), at(3_000))
-            .unwrap();
-        // The earlier deadline wins.
-        assert_eq!(queue.next_wakeup(), Some(at(32_000)));
-        queue.start(&a.id, at(32_000)).unwrap();
-        queue
-            .finish(&a.id, Outcome::retry("Read error"), at(33_000))
-            .unwrap();
-        assert_eq!(queue.next_wakeup(), Some(at(33_000)));
-    }
-
-    #[test]
-    fn enqueue_validation() {
-        let (_scratch, path) = fresh("validate");
-        let mut queue = BatchQueue::open(&path).unwrap();
-        assert!(queue.enqueue("  ", Origin::file("/media/a.mkv")).is_err());
-        assert!(queue.enqueue_disc("Disc", "  ", "MOVIE").is_err());
-        assert!(queue.enqueue("File", Origin::file("")).is_err());
-        let item = queue.enqueue("Alpha", Origin::file("/media/a.mkv")).unwrap();
-        assert!(!item.id.is_empty());
-        assert_eq!(item.phase, Phase::Queued);
-        assert_eq!(item.priority, 0);
-        assert!(queue.get("no-such-item").is_none());
-        assert!(queue.remove("no-such-item").is_err());
-    }
-
-    #[test]
-    fn shared_saved_ceiling_and_per_job_resource_mode_govern_admission() {
-        let _lock = crate::overrides::test_env_lock();
-        let data = crate::overrides::TestDataDir::new("batch-budget-mode");
-        let saved_config = crate::memory_budget::shared_config();
-        struct Restore(crate::memory_budget::BudgetConfig);
-        impl Drop for Restore {
-            fn drop(&mut self) {
-                crate::memory_budget::apply_shared_config(self.0);
-            }
-        }
-        let _restore = Restore(saved_config);
-
-        // A saved ceiling of 1024 bytes governs a newly opened batch queue
-        // without poisoning the process-wide shared memory budget.
-        fs::write(
-            data.path.join("studio.json"),
-            r#"{"overrides":{"memory_budget.ceiling_bytes":1024}}"#,
-        )
-        .unwrap();
-        let (_scratch, path) = fresh_unlocked("shared-ceiling");
-        let mut queue = BatchQueue::open(&path).unwrap();
-        assert_eq!(queue.budget_state().ceiling_bytes, 1024);
-        assert_eq!(crate::memory_budget::shared_config(), saved_config);
-        let big = queue.enqueue("Big", Origin::file("/media/big.mkv")).unwrap();
-        queue.set_resident_bytes(&big.id, 4096).unwrap();
-        match queue.next(at(1_000)) {
-            Dispatch::Blocked(block) => {
-                assert_eq!(block.item_id, big.id);
-                assert_eq!(block.ceiling_bytes, 1024);
-                assert_eq!(block.requested_bytes, 4096);
-            }
-            other => panic!("expected budget block under saved ceiling, got {other:?}"),
-        }
-        assert!(queue.start(&big.id, at(1_000)).is_err());
-
-        // Clear the saved ceiling and test per-job Standard vs Performance (R16).
-        fs::write(data.path.join("studio.json"), r#"{"overrides":{}}"#).unwrap();
-        let (_scratch2, path2) = fresh_unlocked("per-job-mode");
-        let mut queue = BatchQueue::open(&path2).unwrap();
-        let gib = 1u64 << 30;
-        queue.set_capacity(MemoryCapacity::new(32 * gib, 24 * gib, 0, 0, false));
-        queue.set_mode(ResourceMode::Standard);
-        let job = queue.enqueue("Heavy", Origin::file("/media/heavy.mkv")).unwrap();
-        queue.set_resident_bytes(&job.id, 20 * gib).unwrap();
-        // Under Standard (16 GiB), the 20 GiB job is blocked.
-        assert!(matches!(queue.next(at(2_000)), Dispatch::Blocked(_)));
-        // Selecting Performance for this job raises its ceiling to 30 GiB and survives reload.
-        queue
-            .set_resource_mode(&job.id, Some(ResourceMode::Performance))
-            .unwrap();
-        let mut reloaded = BatchQueue::open(&path2).unwrap();
-        reloaded.set_capacity(MemoryCapacity::new(32 * gib, 24 * gib, 0, 0, false));
-        reloaded.set_mode(ResourceMode::Standard);
-        assert_eq!(
-            reloaded.get(&job.id).unwrap().resource_mode,
-            Some(ResourceMode::Performance)
-        );
-        assert!(matches!(reloaded.next(at(2_000)), Dispatch::Ready(_)));
-        reloaded.start(&job.id, at(2_000)).unwrap();
-        // A second Standard job cannot exceed the 16 GiB Standard ceiling while 20 GiB is resident.
-        let standard_job = reloaded
-            .enqueue("Standard", Origin::file("/media/std.mkv"))
-            .unwrap();
-        reloaded.set_resident_bytes(&standard_job.id, 1 * gib).unwrap();
-        assert!(matches!(reloaded.next(at(2_100)), Dispatch::Blocked(_)));
-        // Finishing the Performance job restores the queue's Standard mode.
-        reloaded
-            .finish(&job.id, Outcome::done(), at(3_000))
-            .unwrap();
-        assert_eq!(reloaded.ledger().policy().mode, ResourceMode::Standard);
-        assert!(matches!(reloaded.next(at(3_100)), Dispatch::Ready(_)));
-    }
-
-    #[test]
-    fn yolo_mode_lifts_dispatch_budget_cap_and_persists_per_job_mode() {
-        let _lock = crate::overrides::test_env_lock();
-        let data = crate::overrides::TestDataDir::new("batch-queue-yolo-mode");
-        let saved = crate::memory_budget::shared_config();
-        struct Restore(crate::memory_budget::BudgetConfig);
-        impl Drop for Restore {
-            fn drop(&mut self) {
-                crate::memory_budget::apply_shared_config(self.0);
-            }
-        }
-        let _restore = Restore(saved);
-
-        let gib = 1u64 << 30;
-        // Save a tight 1 KiB ceiling in Standard mode: a 64 GiB item is blocked.
-        fs::write(
-            data.path.join("studio.json"),
-            r#"{"overrides":{"memory_budget.mode":"standard","memory_budget.ceiling_bytes":1024}}"#,
-        )
-        .unwrap();
-        let (_scratch, path) = fresh_unlocked("yolo-queue");
-        let mut queue = BatchQueue::open(&path).unwrap();
-        queue.set_capacity(MemoryCapacity::new(32 * gib, 20 * gib, 0, 0, false));
-        let giant = queue.enqueue("Giant", Origin::file("/media/giant.mkv")).unwrap();
-        queue.set_resident_bytes(&giant.id, 64 * gib).unwrap();
-        assert!(matches!(queue.next(at(1_000)), Dispatch::Blocked(_)));
-
-        // Per-job YOLO mode persists across checkpoint reload and lifts the cap.
-        queue
-            .set_resource_mode(&giant.id, Some(ResourceMode::Yolo))
-            .unwrap();
-        let mut reloaded = BatchQueue::open(&path).unwrap();
-        reloaded.set_capacity(MemoryCapacity::new(32 * gib, 20 * gib, 0, 0, false));
-        assert_eq!(
-            reloaded.get(&giant.id).unwrap().resource_mode,
-            Some(ResourceMode::Yolo)
-        );
-        assert!(matches!(reloaded.next(at(1_000)), Dispatch::Ready(_)));
-        reloaded.start(&giant.id, at(1_000)).unwrap();
-        assert_eq!(reloaded.ledger().policy().mode, ResourceMode::Yolo);
-        assert_eq!(
-            reloaded.budget_state().ceiling_bytes,
-            crate::memory_budget::UNBOUNDED_CEILING
-        );
-        reloaded.finish(&giant.id, Outcome::done(), at(2_000)).unwrap();
-        assert_eq!(reloaded.ledger().policy().mode, ResourceMode::Standard);
-
-        // Queue-wide YOLO mode lifts dispatch caps for every item; switching
-        // back to Standard restores the configured/50% ceiling.
-        reloaded.set_mode(ResourceMode::Yolo);
-        let second = reloaded.enqueue("Second", Origin::file("/media/second.mkv")).unwrap();
-        reloaded.set_resident_bytes(&second.id, 128 * gib).unwrap();
-        assert!(matches!(reloaded.next(at(3_000)), Dispatch::Ready(_)));
-        reloaded.set_mode(ResourceMode::Standard);
-        assert!(matches!(reloaded.next(at(3_000)), Dispatch::Blocked(_)));
     }
 }

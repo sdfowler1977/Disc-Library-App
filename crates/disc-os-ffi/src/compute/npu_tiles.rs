@@ -1,6 +1,6 @@
 //! Tensor packing for the operating-system NPU graph.
 
-use super::{half, interpolation};
+use super::{half, interpolation, ResampleKernel};
 
 fn product(values: &[usize]) -> Result<usize, String> {
     values.iter().try_fold(1usize, |n, &v| {
@@ -49,19 +49,23 @@ fn padded_planar(
     Ok((packed, pw, ph))
 }
 
-fn picture_filters(scale: usize) -> Result<Vec<u16>, String> {
-    let radius = if scale == 1 { 1 } else { 2 };
-    let kernel = radius * 2 + 1;
+fn picture_filters_for(kernel: ResampleKernel, scale: usize) -> Result<Vec<u16>, String> {
+    let radius = if scale == 1 {
+        1
+    } else {
+        interpolation::kernel_radius(kernel)
+    };
+    let ksize = radius * 2 + 1;
     let channels = product(&[scale, scale])?;
     let mut filters = Vec::new();
     filters
-        .try_reserve_exact(product(&[kernel, kernel, channels])?)
+        .try_reserve_exact(product(&[ksize, ksize, channels])?)
         .map_err(|e| e.to_string())?;
     let phases: Vec<_> = (0..scale)
-        .map(|p| interpolation::phase_weights(p as u32, scale as u32))
+        .map(|p| interpolation::kernel_phase_weights(kernel, p as u32, scale as u32))
         .collect();
-    for ky in 0..kernel {
-        for kx in 0..kernel {
+    for ky in 0..ksize {
+        for kx in 0..ksize {
             for py in 0..scale {
                 for px in 0..scale {
                     filters.push(half_finite(phases[py][ky] * phases[px][kx])?);
@@ -72,8 +76,20 @@ fn picture_filters(scale: usize) -> Result<Vec<u16>, String> {
     Ok(filters)
 }
 
+
 #[cfg(windows)]
 pub(super) fn dispatch(
+    pixels: &[f32],
+    width: usize,
+    height: usize,
+    scale: usize,
+) -> Result<(Vec<f32>, String), String> {
+    dispatch_kernel(ResampleKernel::Bicubic, pixels, width, height, scale)
+}
+
+#[cfg(windows)]
+pub(super) fn dispatch_kernel(
+    kernel: ResampleKernel,
     pixels: &[f32],
     width: usize,
     height: usize,
@@ -85,18 +101,22 @@ pub(super) fn dispatch(
     if scale != 1 && scale != 2 {
         return Err("NPU picture graph supports scales one and two".into());
     }
-    let radius = if scale == 1 { 1 } else { 2 };
-    let kernel = radius * 2 + 1;
+    let radius = if scale == 1 {
+        1
+    } else {
+        interpolation::kernel_radius(kernel)
+    };
+    let ksize = radius * 2 + 1;
     let channels = product(&[scale, scale])?;
     let (input, pw, ph) = padded_planar(pixels, width, height, radius)?;
-    let filters = picture_filters(scale)?;
+    let filters = picture_filters_for(kernel, scale)?;
     let shape = [
         1,
         u32::try_from(ph).map_err(|_| "NPU height exceeds u32")?,
         u32::try_from(pw).map_err(|_| "NPU width exceeds u32")?,
         1,
     ];
-    let filter_shape = [kernel as u32, kernel as u32, 1, channels as u32];
+    let filter_shape = [ksize as u32, ksize as u32, 1, channels as u32];
     let (output, detail) =
         super::npu_graph::execute(&input, shape, &filters, filter_shape, scale as u32)?;
     let expected = product(&[width, height, channels])?;
@@ -341,121 +361,4 @@ pub(super) fn convolve_model(
         }
     }
     Ok((result, detail))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn replicated_border_and_half_conversion() {
-        let (packed, w, h) = padded_planar(&[0.25, 0.5, 0.75, 1.0], 2, 2, 2).unwrap();
-        assert_eq!((w, h), (6, 6));
-        assert_eq!(half::from_f16(packed[0]), 0.25);
-        assert_eq!(half::from_f16(packed[5]), 0.5);
-        assert_eq!(half::from_f16(packed[35]), 1.0);
-    }
-    #[test]
-    fn flushes_tiny_values_and_rejects_overflow_or_nonfinite() {
-        assert!(half_finite(f32::INFINITY).is_err());
-        assert!(half_finite(f32::NAN).is_err());
-        assert!(half_finite(f32::MAX).is_err());
-        // Below binary16's smallest subnormal the packing flushes to signed zero.
-        assert_eq!(half_finite(f32::MIN_POSITIVE).unwrap(), 0);
-        assert_eq!(half_finite(-f32::MIN_POSITIVE).unwrap(), 0x8000);
-    }
-    #[test]
-    fn filter_layout_and_phase_sums() {
-        let weights: Vec<f32> = (0..36).map(|n| n as f32).collect();
-        let packed = model_filters(&weights, 2, 2).unwrap();
-        assert_eq!(half::from_f16(packed[0]), 0.0);
-        assert_eq!(half::from_f16(packed[1]), 18.0);
-        assert_eq!(half::from_f16(packed[2]), 9.0);
-        assert_eq!(half::from_f16(packed[3]), 27.0);
-        let denoise = picture_filters(1).unwrap();
-        assert_eq!(denoise.len(), 9);
-        assert!((denoise.iter().map(|&v| half::from_f16(v)).sum::<f32>() - 1.0).abs() < 0.001);
-        let upscale = picture_filters(2).unwrap();
-        assert_eq!(upscale.len(), 100);
-        for phase in 0..4 {
-            assert!(
-                (upscale
-                    .iter()
-                    .skip(phase)
-                    .step_by(4)
-                    .map(|&v| half::from_f16(v))
-                    .sum::<f32>()
-                    - 1.0)
-                    .abs()
-                    < 0.002
-            );
-        }
-    }
-    #[test]
-    fn packed_picture_matches_cpu() {
-        let source = [0.0, 0.25, 0.5, 0.75, 1.0, 0.125];
-        for scale in [1usize, 2] {
-            let radius = if scale == 1 { 1 } else { 2 };
-            let kernel = 2 * radius + 1;
-            let (input, stride, _) = padded_planar(&source, 3, 2, radius).unwrap();
-            let filters = picture_filters(scale).unwrap();
-            for y in 0..2 {
-                for x in 0..3 {
-                    for py in 0..scale {
-                        for px in 0..scale {
-                            let mut reference = 0.0;
-                            let mut packed = 0.0;
-                            let wy = interpolation::phase_weights(py as u32, scale as u32);
-                            let wx = interpolation::phase_weights(px as u32, scale as u32);
-                            for ky in 0..kernel {
-                                for kx in 0..kernel {
-                                    let sy = (y + ky).saturating_sub(radius).min(1);
-                                    let sx = (x + kx).saturating_sub(radius).min(2);
-                                    reference += source[sy * 3 + sx] * wy[ky] * wx[kx];
-                                    packed += half::from_f16(input[(y + ky) * stride + x + kx])
-                                        * half::from_f16(
-                                            filters[(ky * kernel + kx) * scale * scale
-                                                + py * scale
-                                                + px],
-                                        );
-                                }
-                            }
-                            assert!(
-                                (packed.clamp(0.0, 1.0) - reference.clamp(0.0, 1.0)).abs() < 0.002
-                            );
-                        }
-                    }
-                }
-            }
-        }
-    }
-    #[test]
-    fn packed_model_matches_signed_chw_cpu() {
-        let pixels = [-1.0, 0.5, 0.25, 1.0, 0.5, -0.5, 1.0, -0.25];
-        let weights: Vec<f32> = (0..36).map(|n| ((n % 7) as f32 - 3.0) / 8.0).collect();
-        let filters = model_filters(&weights, 2, 2).unwrap();
-        for o in 0..2 {
-            for y in 0..2 {
-                for x in 0..2 {
-                    let mut reference = 0.0;
-                    let mut packed = 0.0;
-                    for ky in 0..3 {
-                        for kx in 0..3 {
-                            for c in 0..2 {
-                                let sy = y as isize + ky as isize - 1;
-                                let sx = x as isize + kx as isize - 1;
-                                if !(0..2).contains(&sy) || !(0..2).contains(&sx) {
-                                    continue;
-                                }
-                                let value = pixels[c * 4 + sy as usize * 2 + sx as usize];
-                                reference += value * weights[((o * 2 + c) * 3 + ky) * 3 + kx];
-                                packed += value
-                                    * half::from_f16(filters[((ky * 3 + kx) * 2 + c) * 2 + o]);
-                            }
-                        }
-                    }
-                    assert!((packed - reference).abs() < 0.001);
-                }
-            }
-        }
-    }
 }

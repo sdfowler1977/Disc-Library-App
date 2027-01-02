@@ -9,6 +9,36 @@ pub enum Ac3Role {
     Commentary,
 }
 
+/// The order of interleaved PCM channels. `Wave` follows the standard WAV
+/// speaker-mask order; `Ac3` follows the AC-3 full-bandwidth bitstream order
+/// with LFE last. Stereo and mono have the same order in both layouts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChannelLayout {
+    Wave,
+    Ac3,
+}
+
+/// Interleaved PCM and its speaker order, supplied to the AC-3 encoder.
+pub struct AudioBuffer<'a> {
+    pub samples: &'a [f32],
+    pub channels: usize,
+    pub layout: ChannelLayout,
+}
+
+// Destination AC-3 channel -> source WAV channel. AC-3 acmod selects 3/0,
+// 2/2, 3/2 and 3/2+LFE for 3 through 6 channels respectively.
+fn wave_to_ac3_indices(channels: usize) -> Option<&'static [usize]> {
+    match channels {
+        1 => Some(&[0]),
+        2 => Some(&[0, 1]),
+        3 => Some(&[0, 2, 1]),                 // L, C, R
+        4 => Some(&[0, 1, 2, 3]),              // L, R, Ls, Rs
+        5 => Some(&[0, 2, 1, 3, 4]),           // L, C, R, Ls, Rs
+        6 => Some(&[0, 2, 1, 4, 5, 3]),        // L, C, R, Ls, Rs, LFE
+        _ => None,
+    }
+}
+
 pub const FRAME_BYTES: usize = 768;
 const CHBWCOD: u32 = 22;
 
@@ -73,6 +103,26 @@ impl<'a> BitReader<'a> {
     }
 }
 
+const CRC16_TABLE: [u16; 256] = {
+    let mut table = [0u16; 256];
+    let mut i = 0usize;
+    while i < 256 {
+        let mut crc = (i as u16) << 8;
+        let mut b = 0;
+        while b < 8 {
+            crc = if crc & 0x8000 != 0 {
+                (crc << 1) ^ 0x8005
+            } else {
+                crc << 1
+            };
+            b += 1;
+        }
+        table[i] = crc;
+        i += 1;
+    }
+    table
+};
+
 /// The check word of a Dolby Digital frame, read over the bytes it covers.
 ///
 /// The word is the remainder of the frame under the polynomial the standard
@@ -80,14 +130,8 @@ impl<'a> BitReader<'a> {
 pub fn crc16(data: &[u8]) -> u16 {
     let mut crc: u16 = 0;
     for &byte in data {
-        crc ^= u16::from(byte) << 8;
-        for _ in 0..8 {
-            crc = if crc & 0x8000 != 0 {
-                (crc << 1) ^ 0x8005
-            } else {
-                crc << 1
-            };
-        }
+        let idx = ((crc >> 8) as u8 ^ byte) as usize;
+        crc = (crc << 8) ^ CRC16_TABLE[idx];
     }
     crc
 }
@@ -279,13 +323,10 @@ fn lowcomp_band(a: i32, b0: i32, b1: i32, band: usize) -> i32 {
     }
 }
 
-/// A/52 7.2.2, including coupling and the seven-bin LFE channel.
-fn bit_allocation(ch: &Channel, p: &Ba) -> Vec<u8> {
+/// Precompute per-bin PSD and per-band masking curve (independent of SNR offset).
+fn bit_allocation_mask(ch: &Channel, p: &Ba) -> ([i32; 256], [i32; 50]) {
     let (start, end) = (ch.start, ch.end);
-    if ch.snroffset == -960 {
-        return vec![0; end];
-    }
-    let mut psd = vec![0i32; 256];
+    let mut psd = [0i32; 256];
     let mut bndpsd = [0i32; 50];
     for bin in start..end {
         psd[bin] = 3072 - (i32::from(ch.exps[bin]) << 7);
@@ -357,18 +398,33 @@ fn bit_allocation(ch: &Channel, p: &Ba) -> Vec<u8> {
         }
         mask[bnd] = p.threshold[bnd].max(ex) + ch.delta[bnd];
     }
+    (psd, mask)
+}
 
-    let mut bap = vec![0u8; end];
+fn bit_allocation_from_mask(
+    start: usize,
+    end: usize,
+    snroffset: i32,
+    floor: i32,
+    psd: &[i32; 256],
+    mask: &[i32; 50],
+    bap: &mut [u8],
+) {
+    if snroffset == -960 {
+        bap[..end].fill(0);
+        return;
+    }
+    bap[..start].fill(0);
     let mut bin = start;
-    let mut kk = bndstrt;
+    let mut kk = band(start);
     while bin < end {
         let lastbin = (BNDTAB.get(kk + 1).copied().unwrap_or(253)).min(end);
-        let mut mk = mask[kk] - ch.snroffset - p.floor;
+        let mut mk = mask[kk] - snroffset - floor;
         if mk < 0 {
             mk = 0;
         }
         mk &= 0x1fe0;
-        mk += p.floor;
+        mk += floor;
         while bin < lastbin {
             let address = ((psd[bin] - mk) >> 5).clamp(0, 63) as usize;
             bap[bin] = BAPTAB[address];
@@ -376,6 +432,16 @@ fn bit_allocation(ch: &Channel, p: &Ba) -> Vec<u8> {
         }
         kk += 1;
     }
+}
+
+/// A/52 7.2.2, including coupling and the seven-bin LFE channel.
+fn bit_allocation(ch: &Channel, p: &Ba) -> Vec<u8> {
+    if ch.snroffset == -960 {
+        return vec![0; ch.end];
+    }
+    let (psd, mask) = bit_allocation_mask(ch, p);
+    let mut bap = vec![0u8; ch.end];
+    bit_allocation_from_mask(ch.start, ch.end, ch.snroffset, p.floor, &psd, &mask, &mut bap);
     bap
 }
 
@@ -846,29 +912,6 @@ pub fn build_silent_frame(sample_rate: u32, channels: u16, bit_rate_kbps: u32) -
     build_silent_frame_raw(fscod, (idx * 2) as u8, acmod, has_lfe)
 }
 
-/// Test helper: retag a generated syncframe header as a different layout and
-/// refresh its check words so header probes can exercise multi-channel tracks.
-#[cfg(test)]
-pub(crate) fn set_channels_for_test(frame: &mut [u8], mode: u32, lfe: bool) {
-    if frame.len() < FRAME_BYTES {
-        return;
-    }
-    frame[6] = (frame[6] & 0x1F) | (((mode & 7) as u8) << 5);
-    if mode == 7 {
-        if lfe {
-            frame[6] |= 0x01;
-        } else {
-            frame[6] &= !0x01;
-        }
-    }
-    let five_eighths = crc_boundary(frame.len());
-    let c1 = solve_crc_prefix(&frame[4..five_eighths]);
-    frame[2] = c1[0];
-    frame[3] = c1[1];
-    let c2 = crc16(&frame[2..frame.len() - 2]);
-    frame[frame.len() - 2] = (c2 >> 8) as u8;
-    frame[frame.len() - 1] = (c2 & 0xFF) as u8;
-}
 
 #[derive(Debug, Clone)]
 pub struct DecodedAc3Frame {
@@ -1435,8 +1478,145 @@ pub struct Ac3Pcm {
     pub sample_rate: u32,
     /// The number of channels.
     pub channels: usize,
+    /// The planes are ordered as AC-3 bitstream channels.
+    pub layout: ChannelLayout,
     /// Planes in AC-3 bitstream order (L, C, R, Ls, Rs, LFE for 3/2 + LFE).
     pub planes: Vec<Vec<i16>>,
+}
+
+impl Ac3Pcm {
+    /// Reorder decoded planes into standard WAV speaker-mask order.
+    pub fn into_wave(mut self) -> Self {
+        if self.layout == ChannelLayout::Ac3 {
+            if let Some(order) = wave_to_ac3_indices(self.channels) {
+                let ac3_planes = self.planes;
+                let mut wave_planes = vec![Vec::new(); self.channels];
+                for (plane, &wave_index) in ac3_planes.into_iter().zip(order) {
+                    wave_planes[wave_index] = plane;
+                }
+                self.planes = wave_planes;
+                self.layout = ChannelLayout::Wave;
+            }
+        }
+        self
+    }
+}
+
+/// Stateful streaming AC-3 syncframe decoder holding only O(1) overlap-add and carry state.
+pub struct Ac3StreamDecoder {
+    dither: u16,
+    carry: [[f64; BINS]; 6],
+    pending: Vec<u8>,
+    sample_rate: Option<u32>,
+    channels: Option<usize>,
+    bytes_consumed: u64,
+}
+
+impl Default for Ac3StreamDecoder {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Ac3StreamDecoder {
+    pub fn new() -> Self {
+        Self {
+            dither: 1,
+            carry: [[0.0; BINS]; 6],
+            pending: Vec::new(),
+            sample_rate: None,
+            channels: None,
+            bytes_consumed: 0,
+        }
+    }
+
+    pub fn sample_rate(&self) -> Option<u32> {
+        self.sample_rate
+    }
+
+    pub fn channels(&self) -> Option<usize> {
+        self.channels
+    }
+
+    /// Push compressed AC-3 bytes and append all newly decoded interleaved `f32` samples to `out`.
+    pub fn decode_chunk(&mut self, chunk: &[u8], out: &mut Vec<f32>) -> Result<(), String> {
+        self.pending.extend_from_slice(chunk);
+        let mut off = 0usize;
+        while off + 7 <= self.pending.len() {
+            let Some(info) = parse_frame_header(&self.pending[off..]) else {
+                return Err(format!(
+                    "AC-3: invalid syncframe header at byte {}",
+                    self.bytes_consumed + off as u64
+                ));
+            };
+            if off + info.frame_bytes > self.pending.len() {
+                break;
+            }
+            let frame_bytes = &self.pending[off..off + info.frame_bytes];
+            let (crc1_ok, crc2_ok) = frame_crc(frame_bytes);
+            if !crc1_ok || !crc2_ok {
+                return Err(format!(
+                    "AC-3: CRC failure at byte {} (crc1_ok={crc1_ok}, crc2_ok={crc2_ok})",
+                    self.bytes_consumed + off as u64
+                ));
+            }
+            let channels = usize::from(info.channels);
+            if let (Some(sr), Some(ch)) = (self.sample_rate, self.channels) {
+                if sr != info.sample_rate || ch != channels {
+                    return Err("AC-3: PCM format changed within the stream".into());
+                }
+            } else {
+                self.sample_rate = Some(info.sample_rate);
+                self.channels = Some(channels);
+            }
+            let mut switches = [[false; 6]; 6];
+            let decoded = decode_frame(
+                frame_bytes,
+                info,
+                (crc1_ok, crc2_ok),
+                &mut switches,
+                &mut self.dither,
+            )
+            .map_err(|e| {
+                format!("{e} in frame at byte {}", self.bytes_consumed + off as u64)
+            })?;
+            for (block, flags) in switches.iter().enumerate() {
+                let mut block_out = [[0.0f32; BINS]; 6];
+                for ch in 0..channels {
+                    let transformed = imdct(&decoded.coeffs[block][ch], flags[ch]);
+                    for i in 0..BINS {
+                        let sample = 2.0 * (self.carry[ch][i] + transformed[i]);
+                        let quantized = (sample * 32768.0).round().clamp(-32768.0, 32767.0) as i16;
+                        block_out[ch][i] = f32::from(quantized) / 32768.0;
+                    }
+                    self.carry[ch].copy_from_slice(&transformed[BINS..]);
+                }
+                for i in 0..BINS {
+                    for ch in 0..channels {
+                        out.push(block_out[ch][i]);
+                    }
+                }
+            }
+            off += info.frame_bytes;
+        }
+        if off > 0 {
+            self.pending.drain(..off);
+            self.bytes_consumed += off as u64;
+        }
+        Ok(())
+    }
+
+    /// Ensure no truncated partial frame remains at stream end.
+    pub fn finish(&mut self) -> Result<(), String> {
+        if !self.pending.is_empty() && !self.pending.iter().all(|&b| b == 0) {
+            return Err(format!(
+                "AC-3: truncated trailing syncframe ({} bytes)",
+                self.pending.len()
+            ));
+        }
+        self.pending.clear();
+        Ok(())
+    }
 }
 
 /// Decodes an AC-3 elementary stream into sound.
@@ -1494,6 +1674,7 @@ pub fn decode_pcm_with(stream: &[u8], law: f64) -> Result<Ac3Pcm, String> {
     Ok(Ac3Pcm {
         sample_rate,
         channels: planes.len(),
+        layout: ChannelLayout::Ac3,
         planes,
     })
 }
@@ -1792,33 +1973,69 @@ fn kbd_window_512() -> &'static [f64; BLOCK] {
 }
 
 /// Forward 512->256 MDCT that is the exact mathematical dual of `imdct(_, false)`
-/// (tested to <1e-13 roundtrip reconstruction error).
+/// (tested to <1e-13 roundtrip reconstruction error), computed in O(N log N)
+/// via a 128-point radix-2 FFT so live AC-3 encoding sustains realtime even
+/// in unoptimized debug builds.
 fn forward_mdct_512(samples: &[f64; BLOCK]) -> [f64; BINS] {
-    static COS_TABLE: std::sync::OnceLock<Box<[[f64; BLOCK]; BINS]>> =
-        std::sync::OnceLock::new();
-    let cos = COS_TABLE.get_or_init(|| {
-        let mut tbl = vec![[0.0f64; BLOCK]; BINS].into_boxed_slice();
-        for k in 0..BINS {
-            let kf = k as f64 + 0.5;
-            for n in 0..BLOCK {
-                tbl[k][n] = -(std::f64::consts::TAU / 512.0 * (n as f64 + 128.5) * kf).cos() / 256.0;
-            }
-        }
-        tbl.try_into().unwrap()
+    type Pair = (f64, f64);
+    #[inline]
+    fn mul_conj((a, b): Pair, (c, d): Pair) -> Pair {
+        (a * c + b * d, b * c - a * d)
+    }
+    static ROOTS: std::sync::OnceLock<[Pair; 4096]> = std::sync::OnceLock::new();
+    let roots = ROOTS.get_or_init(|| {
+        std::array::from_fn(|i| {
+            let (s, c) = (std::f64::consts::TAU * i as f64 / 4096.0).sin_cos();
+            (c, s)
+        })
     });
     let win = kbd_window_512();
     let mut x = [0.0f64; BLOCK];
     for i in 0..BLOCK {
         x[i] = samples[i] * win[i];
     }
-    let mut out = [0.0f64; BINS];
-    for k in 0..BINS {
-        let mut acc = 0.0f64;
-        let row = &cos[k];
-        for n in 0..BLOCK {
-            acc += x[n] * row[n];
+    // Adjoint of the 512-sample MDCT unfold into 128 complex pre-FFT bins.
+    let mut z = [(0.0f64, 0.0f64); 128];
+    for n in 0..64 {
+        let i = 2 * n;
+        let j = 64 + n;
+        let k = 127 - n;
+        z[j].1 -= x[i];
+        z[63 - n].0 += x[i + 1];
+        z[n].0 -= x[128 + i];
+        z[k].1 += x[128 + i + 1];
+        z[j].0 -= x[256 + i];
+        z[63 - n].1 += x[256 + i + 1];
+        z[n].1 += x[384 + i];
+        z[k].0 -= x[384 + i + 1];
+    }
+    // Pre-twiddle and bit-reverse permutation into the 128-point forward FFT.
+    let mut y = [(0.0f64, 0.0f64); 128];
+    for m in 0usize..128 {
+        let rev = m.reverse_bits() >> (usize::BITS - 7);
+        y[rev] = mul_conj(z[m], roots[8 * m + 1]);
+    }
+    let mut size = 2usize;
+    while size <= 128 {
+        let half = size / 2;
+        let step = 4096 / size;
+        for group in y.chunks_exact_mut(size) {
+            let (left, right) = group.split_at_mut(half);
+            for i in 0..half {
+                let (a, b) = left[i];
+                let (c, d) = mul_conj(right[i], roots[i * step]);
+                left[i] = (a + c, b + d);
+                right[i] = (a - c, b - d);
+            }
         }
-        out[k] = acc;
+        size *= 2;
+    }
+    let mut out = [0.0f64; BINS];
+    const SCALE: f64 = 1.0 / 256.0;
+    for k in 0..128 {
+        let (re, im) = mul_conj(y[k], roots[8 * k + 1]);
+        out[255 - 2 * k] = SCALE * re;
+        out[2 * k] = SCALE * im;
     }
     out
 }
@@ -1879,45 +2096,22 @@ fn smooth_d15_exponents(exps: &mut [u8]) {
     }
 }
 
-/// Encode interleaved `f32` PCM (`[-1.0, 1.0]`) into a compliant ATSC A/52 AC-3
-/// elementary bitstream (`.ac3`, 1..=6 channels, 48/44.1/32 kHz) with valid
-/// CRC-1 and CRC-2 check words on every syncframe.
-pub fn encode_pcm(
-    samples: &[f32],
-    channels: usize,
-    sample_rate: u32,
-    bitrate_kbps: u32,
-) -> Result<Vec<u8>, String> {
-    if samples.is_empty() || channels == 0 {
-        return Err("AC-3 track has no audio samples".into());
+/// Map an arbitrary input sample rate to the closest ATSC A/52 AC-3 sample rate
+/// (`48_000`, `44_100`, or `32_000` Hz).
+pub fn resolve_sample_rate(sample_rate: u32) -> u32 {
+    match sample_rate {
+        48_000 => 48_000,
+        44_100 => 44_100,
+        32_000 => 32_000,
+        r if r >= 46_050 => 48_000,
+        r if r >= 38_050 => 44_100,
+        _ => 32_000,
     }
-    let (acmod, has_lfe, fbw_count): (u8, bool, usize) = match channels {
-        1 => (1, false, 1),
-        2 => (2, false, 2),
-        3 => (3, false, 3),
-        4 => (6, false, 4),
-        5 => (7, false, 5),
-        6 => (7, true, 5),
-        _ => {
-            return Err(format!(
-                "AC-3 supports 1..=6 channels, got {channels}; choose a format supporting {channels} channels"
-            ));
-        }
-    };
-    let (fscod, rate): (u8, u32) = match sample_rate {
-        48_000 => (0, 48_000),
-        44_100 => (1, 44_100),
-        32_000 => (2, 32_000),
-        r if r >= 46_050 => (0, 48_000),
-        r if r >= 38_050 => (1, 44_100),
-        _ => (2, 32_000),
-    };
-    let pcm = if rate != sample_rate {
-        disc_library::audio_codecs::resample_f32(samples, channels, sample_rate, rate)
-    } else {
-        samples.to_vec()
-    };
+}
 
+/// Resolve an automatic or approximate AC-3 bitrate (in kbps) to the closest
+/// valid discrete ATSC A/52 bitrate for `channels` (`1..=6`).
+pub fn resolve_bitrate_kbps(channels: usize, desired_kbps: u32) -> u32 {
     let min_kbps = match channels {
         1 => 32,
         2 => 64,
@@ -1930,88 +2124,190 @@ pub fn encode_pcm(
         3 | 4 => 384,
         _ => 448,
     };
-    let desired_kbps = if bitrate_kbps == 0 {
+    let target = if desired_kbps == 0 {
         default_kbps
-    } else if (min_kbps..=640).contains(&bitrate_kbps) {
-        bitrate_kbps
     } else {
-        return Err(format!(
-            "Invalid AC-3 bitrate_kbps {bitrate_kbps} for {channels}-channel audio: must be between {min_kbps} and 640 kbps"
-        ));
+        desired_kbps.clamp(min_kbps, 640)
     };
-    let br_idx = AC3_BIT_RATES
+    AC3_BIT_RATES
         .iter()
-        .enumerate()
-        .filter(|&(_, &b)| b >= min_kbps)
-        .find(|&(_, &b)| b == desired_kbps)
-        .map(|(i, _)| i)
-        .ok_or_else(|| {
-            let list = AC3_BIT_RATES
-                .iter()
-                .copied()
-                .filter(|&b| b >= min_kbps)
-                .map(|b| b.to_string())
-                .collect::<Vec<_>>()
-                .join(", ");
-            format!(
-                "Invalid AC-3 bitrate_kbps {desired_kbps} for {channels}-channel audio: supported discrete bitrates are {list} kbps"
-            )
-        })?;
-    let kbps = AC3_BIT_RATES[br_idx];
-    let frmsizecod = (br_idx * 2) as u8;
-    // Same frame-size rule the parser applies: at 44.1 kHz an odd frmsizecod
-    // carries one extra word, so the writer and reader agree on the frame
-    // boundary whatever size variant is selected.
-    let frame_words =
-        (kbps * 96_000 / rate + u32::from(rate == 44_100 && frmsizecod & 1 != 0)) as usize;
-    let frame_bytes = frame_words * 2;
-    let max_payload_bits = frame_bytes * 8 - 17; // reserve 1 bit auxdatae + 16 bits CRC2
+        .copied()
+        .filter(|&b| b >= min_kbps)
+        .min_by_key(|&b| (b.abs_diff(target), if b >= target { 0u8 } else { 1u8 }))
+        .unwrap_or(default_kbps)
+}
 
-    let chbwcod: u32 = if kbps >= 192 * (fbw_count as u32).div_ceil(2) {
-        46 // end_mant = 211 (~19.8 kHz at 48 kHz)
-    } else if kbps >= 64 * (fbw_count as u32) {
-        36 // end_mant = 181 (~17.0 kHz at 48 kHz)
-    } else {
-        0 // end_mant = 73 (~6.8 kHz at 48 kHz)
-    };
-    let fbw_end = end_mant_for(chbwcod);
-    let p = params(
-        [SDYCOD, FDYCOD, SGAINCOD, DBPBCOD, FLOORCOD].map(|v| v as usize),
-        usize::from(fscod),
-    );
+/// Stateful streaming ATSC A/52 AC-3 encoder that preserves MDCT overlap across
+/// consecutive 1536-sample syncframes for real PCM input (`1..=6` channels).
+pub struct Ac3StreamEncoder {
+    channels: usize,
+    sample_rate: u32,
+    bitrate_kbps: u32,
+    fscod: u8,
+    frmsizecod: u8,
+    acmod: u8,
+    has_lfe: bool,
+    fbw_count: usize,
+    frame_bytes: usize,
+    max_payload_bits: usize,
+    chbwcod: u32,
+    fbw_end: usize,
+    prev_block: Vec<[f64; BINS]>,
+    pending: Vec<f32>,
+    has_unflushed_overlap: bool,
+}
 
-    let src_frames = pcm.len() / channels;
-    // Append 256-sample overlap flush tail and round up to 1536-sample AC-3 frames
-    let total_ac3_frames = (src_frames + BINS).div_ceil(1536).max(1);
-    let mut out = Vec::with_capacity(total_ac3_frames * frame_bytes);
-    let mut prev_block = vec![[0.0f64; BINS]; channels];
+impl Ac3StreamEncoder {
+    /// Construct a streaming AC-3 encoder for `channels` (`1..=6`), resolving
+    /// `sample_rate` to `48_000`/`44_100`/`32_000` Hz and snapping
+    /// `desired_bitrate_kbps` (0 = channel default) to a valid discrete AC-3 rate.
+    pub fn new(sample_rate: u32, channels: usize, desired_bitrate_kbps: u32) -> Result<Self, String> {
+        let kbps = resolve_bitrate_kbps(channels, desired_bitrate_kbps);
+        Self::with_exact_bitrate(sample_rate, channels, kbps)
+    }
 
-    for frame_idx in 0..total_ac3_frames {
-        // Compute MDCT for all 6 blocks x all channels
+    fn with_exact_bitrate(sample_rate: u32, channels: usize, bitrate_kbps: u32) -> Result<Self, String> {
+        let (acmod, has_lfe, fbw_count): (u8, bool, usize) = match channels {
+            1 => (1, false, 1),
+            2 => (2, false, 2),
+            3 => (3, false, 3),
+            4 => (6, false, 4),
+            5 => (7, false, 5),
+            6 => (7, true, 5),
+            _ => {
+                return Err(format!(
+                    "AC-3 supports 1..=6 channels, got {channels}; choose a format supporting {channels} channels"
+                ));
+            }
+        };
+        let rate = resolve_sample_rate(sample_rate);
+        let fscod: u8 = match rate {
+            48_000 => 0,
+            44_100 => 1,
+            _ => 2,
+        };
+        let min_kbps = match channels {
+            1 => 32,
+            2 => 64,
+            3 | 4 => 128,
+            _ => 192,
+        };
+        let default_kbps = match channels {
+            1 => 192,
+            2 => 256,
+            3 | 4 => 384,
+            _ => 448,
+        };
+        let desired_kbps = if bitrate_kbps == 0 {
+            default_kbps
+        } else if (min_kbps..=640).contains(&bitrate_kbps) {
+            bitrate_kbps
+        } else {
+            return Err(format!(
+                "Invalid AC-3 bitrate_kbps {bitrate_kbps} for {channels}-channel audio: must be between {min_kbps} and 640 kbps"
+            ));
+        };
+        let br_idx = AC3_BIT_RATES
+            .iter()
+            .enumerate()
+            .filter(|&(_, &b)| b >= min_kbps)
+            .find(|&(_, &b)| b == desired_kbps)
+            .map(|(i, _)| i)
+            .ok_or_else(|| {
+                let list = AC3_BIT_RATES
+                    .iter()
+                    .copied()
+                    .filter(|&b| b >= min_kbps)
+                    .map(|b| b.to_string())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                format!(
+                    "Invalid AC-3 bitrate_kbps {desired_kbps} for {channels}-channel audio: supported discrete bitrates are {list} kbps"
+                )
+            })?;
+        let kbps = AC3_BIT_RATES[br_idx];
+        let frmsizecod = (br_idx * 2) as u8;
+        let frame_words =
+            (kbps * 96_000 / rate + u32::from(rate == 44_100 && frmsizecod & 1 != 0)) as usize;
+        let frame_bytes = frame_words * 2;
+        let max_payload_bits = frame_bytes * 8 - 17;
+        let chbwcod: u32 = if kbps >= 192 * (fbw_count as u32).div_ceil(2) {
+            46
+        } else if kbps >= 64 * (fbw_count as u32) {
+            36
+        } else {
+            0
+        };
+        let fbw_end = end_mant_for(chbwcod);
+        Ok(Self {
+            channels,
+            sample_rate: rate,
+            bitrate_kbps: kbps,
+            fscod,
+            frmsizecod,
+            acmod,
+            has_lfe,
+            fbw_count,
+            frame_bytes,
+            max_payload_bits,
+            chbwcod,
+            fbw_end,
+            prev_block: vec![[0.0f64; BINS]; channels],
+            pending: Vec::new(),
+            has_unflushed_overlap: false,
+        })
+    }
+
+    pub fn sample_rate(&self) -> u32 {
+        self.sample_rate
+    }
+
+    pub fn channels(&self) -> usize {
+        self.channels
+    }
+
+    pub fn bitrate_kbps(&self) -> u32 {
+        self.bitrate_kbps
+    }
+
+    /// Return a compliant AC-3 syncframe carrying this encoder's exact `fscod`,
+    /// `frmsizecod`, `acmod`, and `lfeon` for container configuration (`dac3`).
+    pub fn header_syncframe(&self) -> Vec<u8> {
+        build_silent_frame_raw(self.fscod, self.frmsizecod, self.acmod, self.has_lfe)
+            .unwrap_or_else(|| vec![0x0B, 0x77, 0, 0, (self.fscod << 6) | self.frmsizecod, 0x40, self.acmod << 5])
+    }
+
+    fn encode_frame_1536(&mut self, frame_pcm: &[f32]) -> Result<Vec<u8>, String> {
+        let channels = self.channels;
+        let src_frames = frame_pcm.len() / channels;
+        let p = params(
+            [SDYCOD, FDYCOD, SGAINCOD, DBPBCOD, FLOORCOD].map(|v| v as usize),
+            usize::from(self.fscod),
+        );
+
         let mut blk_coeffs = vec![vec![[0.0f64; BINS]; channels]; 6];
         for blk in 0..6 {
-            let start_sample = frame_idx * 1536 + blk * BINS;
+            let start_sample = blk * BINS;
             for ch in 0..channels {
                 let mut window_in = [0.0f64; BLOCK];
-                window_in[..BINS].copy_from_slice(&prev_block[ch]);
+                window_in[..BINS].copy_from_slice(&self.prev_block[ch]);
                 for i in 0..BINS {
                     let s_idx = start_sample + i;
                     let v = if s_idx < src_frames {
-                        f64::from(pcm[s_idx * channels + ch])
+                        f64::from(frame_pcm[s_idx * channels + ch])
                     } else {
                         0.0
                     };
                     window_in[BINS + i] = v;
-                    prev_block[ch][i] = v;
+                    self.prev_block[ch][i] = v;
                 }
                 blk_coeffs[blk][ch] = forward_mdct_512(&window_in);
             }
         }
 
-        // Compute per-bin minimum exponent across all 6 blocks so D15 on block 0 + reuse on blocks 1..5 never clips
         let mut ch_exps: Vec<Vec<u8>> = Vec::with_capacity(channels);
         for ch in 0..channels {
-            let end = if has_lfe && ch == fbw_count { 7 } else { fbw_end };
+            let end = if self.has_lfe && ch == self.fbw_count { 7 } else { self.fbw_end };
             let mut exps = vec![24u8; end];
             for bin in 0..end {
                 let mut peak = 0.0f64;
@@ -2023,7 +2319,6 @@ pub fn encode_pcm(
                 } else {
                     ((-peak.log2()).floor() as i32).clamp(0, 24) as u8
                 };
-                // Ensure |coeff| * 2^e < 1.0 even for exact powers of 2
                 let safe_e = if e > 0 && peak * f64::from(1u32 << e) >= 0.9999 {
                     e - 1
                 } else {
@@ -2035,27 +2330,24 @@ pub fn encode_pcm(
             ch_exps.push(exps);
         }
 
-        // Compute fixed header + exponent overhead bits for this frame
         let mut bw_hdr = BitWriter::new();
-        // syncinfo (40 bits)
         bw_hdr.put(0x0B77, 16);
         bw_hdr.put(0, 16); // crc1 placeholder
-        bw_hdr.put(u32::from(fscod), 2);
-        bw_hdr.put(u32::from(frmsizecod), 6);
-        // bsi
+        bw_hdr.put(u32::from(self.fscod), 2);
+        bw_hdr.put(u32::from(self.frmsizecod), 6);
         bw_hdr.put(8, 5); // bsid = 8
         bw_hdr.put(0, 3); // bsmod = main
-        bw_hdr.put(u32::from(acmod), 3);
-        if (acmod & 1) != 0 && acmod != 1 {
+        bw_hdr.put(u32::from(self.acmod), 3);
+        if (self.acmod & 1) != 0 && self.acmod != 1 {
             bw_hdr.put(0, 2); // cmixlev
         }
-        if (acmod & 4) != 0 {
+        if (self.acmod & 4) != 0 {
             bw_hdr.put(0, 2); // surmixlev
         }
-        if acmod == 2 {
+        if self.acmod == 2 {
             bw_hdr.put(0, 2); // dsurmod
         }
-        bw_hdr.put(u32::from(has_lfe), 1);
+        bw_hdr.put(u32::from(self.has_lfe), 1);
         bw_hdr.put(31, 5); // dialnorm
         bw_hdr.put(0, 1); // compre
         bw_hdr.put(0, 1); // langcode
@@ -2067,65 +2359,70 @@ pub fn encode_pcm(
         bw_hdr.put(0, 1); // addbsie
         let bsi_bits = bw_hdr.out.len() * 8 + usize::from(bw_hdr.bits);
 
-        // Compute non-mantissa block overhead across all 6 blocks
         let mut non_mant_bits = bsi_bits;
         for blk in 0..6 {
-            non_mant_bits += fbw_count * 2; // blksw + dithflag
-            non_mant_bits += 1; // dynrnge
-            non_mant_bits += if blk == 0 { 2 } else { 1 }; // cplstre (+ cplinu on blk 0)
-            if acmod == 2 {
-                non_mant_bits += if blk == 0 { 5 } else { 1 }; // rematstr (+ 4 flags on blk 0)
+            non_mant_bits += self.fbw_count * 2;
+            non_mant_bits += 1;
+            non_mant_bits += if blk == 0 { 2 } else { 1 };
+            if self.acmod == 2 {
+                non_mant_bits += if blk == 0 { 5 } else { 1 };
             }
-            non_mant_bits += fbw_count * 2; // chexpstr
-            if has_lfe {
-                non_mant_bits += 1; // lfeexpstr
+            non_mant_bits += self.fbw_count * 2;
+            if self.has_lfe {
+                non_mant_bits += 1;
             }
             if blk == 0 {
-                non_mant_bits += fbw_count * 6; // chbwcod
+                non_mant_bits += self.fbw_count * 6;
                 for ch in 0..channels {
                     let end = ch_exps[ch].len();
                     let groups = (end - 1).div_ceil(3);
                     non_mant_bits += 4 + groups * 7;
-                    if ch < fbw_count {
-                        non_mant_bits += 2; // gainrng
+                    if ch < self.fbw_count {
+                        non_mant_bits += 2;
                     }
                 }
-                non_mant_bits += 1 + 11; // baie + params
-                non_mant_bits += 1 + 6 + channels * 7; // snroffste + csnr + per-ch fsnr/fgain
+                non_mant_bits += 1 + 11;
+                non_mant_bits += 1 + 6 + channels * 7;
             } else {
-                non_mant_bits += 2; // baie=0, snroffste=0
+                non_mant_bits += 2;
             }
-            non_mant_bits += 2; // deltbaie=0, skiple=0
+            non_mant_bits += 2;
         }
 
-        let mant_budget_total = max_payload_bits.saturating_sub(non_mant_bits);
+        let mant_budget_total = self.max_payload_bits.saturating_sub(non_mant_bits);
         let mant_budget_per_blk = mant_budget_total / 6;
 
-        // Binary-search (csnr, fsnr) in 0..=1023 so bit_allocation fits mant_budget_per_blk
-        let eval_snr = |idx: u32| -> (usize, Vec<Vec<u8>>) {
-            let csnr = idx >> 4;
-            let fsnr = idx & 15;
-            let mut baps = Vec::with_capacity(channels);
-            for ch in 0..channels {
+        let ch_masks: Vec<(usize, [i32; 256], [i32; 50])> = (0..channels)
+            .map(|ch| {
                 let mut c = Channel::new();
                 c.end = ch_exps[ch].len();
                 c.exps[..c.end].copy_from_slice(&ch_exps[ch]);
-                c.offsets(csnr, fsnr, 4);
-                baps.push(bit_allocation(&c, &p));
+                c.offsets(0, 0, 4);
+                let (psd, mask) = bit_allocation_mask(&c, &p);
+                (c.end, psd, mask)
+            })
+            .collect();
+        let mut scratch_baps: Vec<Vec<u8>> = ch_masks.iter().map(|&(end, ..)| vec![0u8; end]).collect();
+        let mut best_baps: Vec<Vec<u8>> = ch_masks.iter().map(|&(end, ..)| vec![0u8; end]).collect();
+        let eval_snr = |idx: u32, baps: &mut [Vec<u8>]| -> usize {
+            let csnr = idx >> 4;
+            let fsnr = idx & 15;
+            let snroffset = ((csnr as i32 - 15) * 16 + fsnr as i32) * 4;
+            for (ch, &(end, ref psd, ref mask)) in ch_masks.iter().enumerate() {
+                bit_allocation_from_mask(0, end, snroffset, p.floor, psd, mask, &mut baps[ch]);
             }
-            let bits = count_block_mantissa_bits(&baps);
-            (bits, baps)
+            count_block_mantissa_bits(baps)
         };
         let mut lo = 0u32;
         let mut hi = 1023u32;
         let mut best_idx = 0u32;
-        let mut best_baps = eval_snr(0).1;
+        let _ = eval_snr(0, &mut best_baps);
         while lo <= hi {
             let mid = (lo + hi) / 2;
-            let (bits, baps) = eval_snr(mid);
+            let bits = eval_snr(mid, &mut scratch_baps);
             if bits <= mant_budget_per_blk {
                 best_idx = mid;
-                best_baps = baps;
+                std::mem::swap(&mut best_baps, &mut scratch_baps);
                 lo = mid + 1;
             } else if mid == 0 {
                 break;
@@ -2136,39 +2433,38 @@ pub fn encode_pcm(
         let csnr = best_idx >> 4;
         let fsnr = best_idx & 15;
 
-        // Emit all 6 audio blocks
         let mut bw = bw_hdr;
         for blk in 0..6 {
-            for _ in 0..fbw_count {
-                bw.put(0, 1); // blksw = long
+            for _ in 0..self.fbw_count {
+                bw.put(0, 1);
             }
-            for _ in 0..fbw_count {
-                bw.put(0, 1); // dithflag = 0
+            for _ in 0..self.fbw_count {
+                bw.put(0, 1);
             }
-            bw.put(0, 1); // dynrnge = 0
+            bw.put(0, 1);
             if blk == 0 {
-                bw.put(1, 1); // cplstre = 1
-                bw.put(0, 1); // cplinu = 0
+                bw.put(1, 1);
+                bw.put(0, 1);
             } else {
-                bw.put(0, 1); // cplstre = 0
+                bw.put(0, 1);
             }
-            if acmod == 2 {
+            if self.acmod == 2 {
                 if blk == 0 {
-                    bw.put(1, 1); // rematstr = 1
-                    bw.put(0, 4); // rematflg = 0
+                    bw.put(1, 1);
+                    bw.put(0, 4);
                 } else {
-                    bw.put(0, 1); // rematstr = 0
+                    bw.put(0, 1);
                 }
             }
-            for _ in 0..fbw_count {
-                bw.put(if blk == 0 { 1 } else { 0 }, 2); // D15 on blk 0, reuse on 1..5
+            for _ in 0..self.fbw_count {
+                bw.put(if blk == 0 { 1 } else { 0 }, 2);
             }
-            if has_lfe {
+            if self.has_lfe {
                 bw.put(if blk == 0 { 1 } else { 0 }, 1);
             }
             if blk == 0 {
-                for _ in 0..fbw_count {
-                    bw.put(chbwcod, 6);
+                for _ in 0..self.fbw_count {
+                    bw.put(self.chbwcod, 6);
                 }
                 for ch in 0..channels {
                     let e = &ch_exps[ch];
@@ -2189,28 +2485,28 @@ pub fn encode_pcm(
                         }
                         bw.put(d15_code(m), 7);
                     }
-                    if ch < fbw_count {
-                        bw.put(0, 2); // gainrng
+                    if ch < self.fbw_count {
+                        bw.put(0, 2);
                     }
                 }
-                bw.put(1, 1); // baie = 1
+                bw.put(1, 1);
                 bw.put(SDYCOD, 2);
                 bw.put(FDYCOD, 2);
                 bw.put(SGAINCOD, 2);
                 bw.put(DBPBCOD, 2);
                 bw.put(FLOORCOD, 3);
-                bw.put(1, 1); // snroffste = 1
+                bw.put(1, 1);
                 bw.put(csnr, 6);
                 for _ in 0..channels {
                     bw.put(fsnr, 4);
-                    bw.put(4, 3); // fgaincod
+                    bw.put(4, 3);
                 }
             } else {
-                bw.put(0, 1); // baie = 0
-                bw.put(0, 1); // snroffste = 0
+                bw.put(0, 1);
+                bw.put(0, 1);
             }
-            bw.put(0, 1); // deltbaie = 0
-            bw.put(0, 1); // skiple = 0
+            bw.put(0, 1);
+            bw.put(0, 1);
 
             let mut items: Vec<(u8, u32)> = Vec::new();
             for ch in 0..channels {
@@ -2226,392 +2522,113 @@ pub fn encode_pcm(
         }
         bw.put(0, 1); // auxdatae = 0
         let mut frame = bw.finish();
-        if frame.len() > frame_bytes - 2 {
+        if frame.len() > self.frame_bytes - 2 {
             return Err(format!(
                 "AC-3 frame payload overflowed {} bytes (got {})",
-                frame_bytes - 2,
+                self.frame_bytes - 2,
                 frame.len()
             ));
         }
-        frame.resize(frame_bytes, 0);
-        let five_eighths = crc_boundary(frame_bytes);
+        frame.resize(self.frame_bytes, 0);
+        let five_eighths = crc_boundary(self.frame_bytes);
         let c1 = solve_crc_prefix(&frame[4..five_eighths]);
         frame[2] = c1[0];
         frame[3] = c1[1];
-        let c2 = crc16(&frame[2..frame_bytes - 2]);
-        frame[frame_bytes - 2] = (c2 >> 8) as u8;
-        frame[frame_bytes - 1] = (c2 & 0xFF) as u8;
-        out.extend_from_slice(&frame);
+        let c2 = crc16(&frame[2..self.frame_bytes - 2]);
+        frame[self.frame_bytes - 2] = (c2 >> 8) as u8;
+        frame[self.frame_bytes - 1] = (c2 & 0xFF) as u8;
+        Ok(frame)
     }
 
-    Ok(out)
+    /// Push explicitly labeled interleaved PCM at this encoder's rate.
+    /// WAV speaker order is permuted once into AC-3 bitstream order.
+    pub fn push_audio(&mut self, audio: AudioBuffer<'_>) -> Result<Vec<(Vec<u8>, u32)>, String> {
+        if audio.channels != self.channels {
+            return Err(format!("AC-3 expected {} channels, got {}", self.channels, audio.channels));
+        }
+        if audio.samples.len() % self.channels != 0 {
+            return Err("AC-3 input ends in a partial interleaved sample".into());
+        }
+        let order = wave_to_ac3_indices(self.channels)
+            .ok_or_else(|| format!("AC-3 unsupported channel count {}", self.channels))?;
+        if audio.layout == ChannelLayout::Wave && order.iter().enumerate().any(|(i, &src)| i != src) {
+            for frame in audio.samples.chunks_exact(self.channels) {
+                for &src in order {
+                    self.pending.push(frame[src]);
+                }
+            }
+        } else {
+            self.pending.extend_from_slice(audio.samples);
+        }
+        self.drain_complete_frames()
+    }
+
+    /// Push standard WAV-order interleaved PCM. Use `push_audio` for PCM
+    /// already in AC-3 bitstream order.
+    pub fn push_f32(&mut self, samples: &[f32]) -> Result<Vec<(Vec<u8>, u32)>, String> {
+        self.push_audio(AudioBuffer { samples, channels: self.channels, layout: ChannelLayout::Wave })
+    }
+
+    fn drain_complete_frames(&mut self) -> Result<Vec<(Vec<u8>, u32)>, String> {
+        let chunk_samples = 1536 * self.channels;
+        let mut out = Vec::new();
+        while self.pending.len() >= chunk_samples {
+            let chunk: Vec<f32> = self.pending.drain(..chunk_samples).collect();
+            let frame = self.encode_frame_1536(&chunk)?;
+            self.has_unflushed_overlap = true;
+            out.push((frame, 1536));
+        }
+        Ok(out)
+    }
+
+    /// Flush remaining buffered samples plus the 256-sample MDCT overlap tail.
+    pub fn flush(&mut self) -> Result<Vec<(Vec<u8>, u32)>, String> {
+        if self.pending.is_empty() && !self.has_unflushed_overlap {
+            return Ok(Vec::new());
+        }
+        let chunk_samples = 1536 * self.channels;
+        // Append 256-sample overlap tail so the final MDCT block reconstructs cleanly.
+        self.pending.resize(self.pending.len() + BINS * self.channels, 0.0);
+        let rem = self.pending.len() % chunk_samples;
+        if rem != 0 {
+            self.pending.resize(self.pending.len() + (chunk_samples - rem), 0.0);
+        }
+        let mut out = Vec::new();
+        while self.pending.len() >= chunk_samples {
+            let chunk: Vec<f32> = self.pending.drain(..chunk_samples).collect();
+            let frame = self.encode_frame_1536(&chunk)?;
+            out.push((frame, 1536));
+        }
+        self.has_unflushed_overlap = false;
+        Ok(out)
+    }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn encode_pcm_roundtrips_mono_stereo_and_51_with_valid_crcs() {
-        for channels in [1usize, 2, 6] {
-            let rate = 48_000u32;
-            let frames = 9_600usize;
-            let mut samples = Vec::with_capacity(frames * channels);
-            for i in 0..frames {
-                let t = i as f64 / f64::from(rate);
-                for ch in 0..channels {
-                    let freq = if channels == 6 && ch == 5 {
-                        80.0
-                    } else {
-                        330.0 + 110.0 * ch as f64
-                    };
-                    samples.push(((std::f64::consts::TAU * freq * t).sin() * 0.4) as f32);
-                }
-            }
-            let ac3 = encode_pcm(&samples, channels, rate, 0).unwrap();
-            let check = validate_stream(&ac3).unwrap();
-            assert_eq!(check.crc_errors, 0);
-            assert_eq!(usize::from(check.channels), channels);
-            assert_eq!(check.sample_rate, rate);
-            let decoded = decode_pcm(&ac3).unwrap();
-            assert_eq!(decoded.channels, channels);
-            let rms_in = (samples[1024 * channels..]
-                .iter()
-                .map(|&s| f64::from(s) * f64::from(s))
-                .sum::<f64>()
-                / (samples.len() - 1024 * channels) as f64)
-                .sqrt();
-            let mut dec_interleaved = Vec::with_capacity(frames * channels);
-            for i in 0..frames {
-                for ch in 0..channels {
-                    dec_interleaved.push(f64::from(decoded.planes[ch][i]) / 32768.0);
-                }
-            }
-            let rms_out = (dec_interleaved[1024 * channels..]
-                .iter()
-                .map(|&s| s * s)
-                .sum::<f64>()
-                / (dec_interleaved.len() - 1024 * channels) as f64)
-                .sqrt();
-            let db_diff = (20.0 * (rms_out / rms_in).log10()).abs();
-            assert!(
-                db_diff < 0.35,
-                "AC-3 {channels}ch RMS drift {db_diff} dB (in={rms_in}, out={rms_out})"
-            );
-        }
+/// Encode interleaved `f32` PCM (`[-1.0, 1.0]`) into a compliant ATSC A/52 AC-3
+/// elementary bitstream (`.ac3`, 1..=6 channels, 48/44.1/32 kHz) with valid
+/// CRC-1 and CRC-2 check words on every syncframe.
+pub fn encode_pcm(
+    samples: &[f32],
+    channels: usize,
+    sample_rate: u32,
+    bitrate_kbps: u32,
+) -> Result<Vec<u8>, String> {
+    if samples.is_empty() || channels == 0 {
+        return Err("AC-3 track has no audio samples".into());
     }
-
-    #[test]
-    #[ignore = "Needs a scratch fixture for the exponent experiment"]
-    fn experiment_dump_pcm_for_laws() {
-        use std::io::Write;
-        let path = std::path::Path::new("bloat/ac3-exp/loud.ac3");
-        if !path.exists() {
-            return;
-        }
-        let stream = std::fs::read(path).unwrap();
-        let frames = decode_ac3(&stream).expect("the fixture stream decodes");
-        let mut out = std::fs::File::create("bloat/ac3-exp/exponents.txt").unwrap();
-        for (block, block_exps) in frames[0].exps.iter().enumerate() {
-            for (ch, exps) in block_exps.iter().enumerate() {
-                let top: Vec<(usize, u8, f64)> = exps
-                    .iter()
-                    .enumerate()
-                    .map(|(bin, e)| (bin, *e, frames[0].coeffs[block][ch][bin]))
-                    .filter(|(_, e, _)| *e < 24)
-                    .collect();
-                writeln!(out, "block {block} ch {ch}: {top:?}").unwrap();
-            }
-        }
-        for law in [1.0f64, 0.5, 0.25, 0.125] {
-            let pcm = decode_pcm_with(&stream, law).expect("decodes");
-            let mut file = std::fs::File::create(format!("bloat/ac3-exp/mine-{law}.pcm")).unwrap();
-            for plane in &pcm.planes {
-                for sample in plane {
-                    file.write_all(&sample.to_le_bytes()).unwrap();
-                }
-            }
-        }
+    let mut enc = Ac3StreamEncoder::with_exact_bitrate(sample_rate, channels, bitrate_kbps)?;
+    let rate = enc.sample_rate();
+    let pcm = if rate != sample_rate {
+        disc_library::audio_codecs::resample_f32(samples, channels, sample_rate, rate)
+    } else {
+        samples.to_vec()
+    };
+    let mut out = Vec::new();
+    for (frame, _) in enc.push_f32(&pcm)? {
+        out.extend_from_slice(&frame);
     }
-
-    // A separately encoded 440 Hz centre-channel tone, 48 kHz, 3/2 + LFE.
-    // Fixed bytes keep this check independent of the stereo generator,
-    // its allocation choices, and its CRC writer.
-    #[rustfmt::skip]
-    const TONE: [u8; 384] = [
-        0x0b, 0x77, 0x9d, 0x83, 0x0c, 0x40, 0xeb, 0xf8, 0x40, 0x3e, 0xfe, 0x00, 0x7f, 0x0f, 0x0f, 0x08,
-        0x40, 0x40, 0x41, 0xfc, 0x3c, 0x3c, 0x3f, 0x87, 0x87, 0x87, 0xf0, 0xf0, 0xf0, 0xdd, 0x5b, 0x57,
-        0x86, 0xfb, 0xfe, 0x75, 0x7c, 0xf9, 0xf3, 0xe7, 0xcf, 0x9f, 0x3e, 0x7c, 0xf8, 0x71, 0xde, 0xab,
-        0x9f, 0xf3, 0xab, 0xe7, 0xcf, 0x9f, 0x3e, 0x7c, 0xf9, 0xf3, 0xe7, 0xc7, 0xfc, 0xea, 0xf9, 0xf3,
-        0xe7, 0xcf, 0x9f, 0x3e, 0x7c, 0xf9, 0xf1, 0xff, 0x3a, 0xbe, 0x7c, 0xf9, 0xf3, 0xe7, 0xcf, 0x9f,
-        0x3e, 0x7c, 0x7f, 0xce, 0xb9, 0x7f, 0x69, 0xa3, 0x46, 0x8d, 0x1a, 0x34, 0x69, 0x00, 0x01, 0xdb,
-        0x53, 0x1d, 0x6f, 0xa5, 0x8f, 0x18, 0x72, 0xe9, 0x8c, 0x14, 0xf5, 0x6c, 0xc9, 0xd2, 0x37, 0xaf,
-        0x8f, 0xbe, 0xc7, 0x8d, 0x35, 0x6e, 0xd0, 0x99, 0x2d, 0x63, 0xd9, 0xa4, 0x24, 0x57, 0xde, 0xac,
-        0x1e, 0x4f, 0xe4, 0xb4, 0x69, 0x5f, 0x9d, 0xfd, 0xec, 0x0a, 0xb1, 0x7e, 0x61, 0xf7, 0x53, 0x61,
-        0xff, 0x0d, 0xf8, 0x68, 0x83, 0xc6, 0x97, 0xb7, 0x3e, 0xea, 0x31, 0x46, 0x43, 0x71, 0x76, 0x83,
-        0x65, 0xe1, 0xab, 0xa7, 0x94, 0x42, 0x8b, 0x23, 0x76, 0x5c, 0xbb, 0x6c, 0xb3, 0x34, 0x2a, 0xd7,
-        0x1d, 0x60, 0x31, 0xa3, 0xf5, 0x58, 0x00, 0x1d, 0x80, 0xec, 0x07, 0x6c, 0x01, 0xd8, 0x3e, 0x03,
-        0x10, 0x14, 0xf9, 0xf4, 0x2a, 0x32, 0x4f, 0x1f, 0xc8, 0x8f, 0xe1, 0x3a, 0x7c, 0xf9, 0xf4, 0x30,
-        0x00, 0x3b, 0x6d, 0xec, 0x48, 0x55, 0x83, 0xbb, 0x1a, 0x8d, 0xe8, 0xba, 0x60, 0x77, 0xd4, 0x88,
-        0x82, 0x55, 0x91, 0x18, 0x60, 0x3b, 0x68, 0x0e, 0xc0, 0x76, 0x03, 0xb4, 0x83, 0xe0, 0x30, 0x01,
-        0x53, 0xa7, 0x3f, 0x00, 0x0e, 0xd8, 0xe7, 0x26, 0x6f, 0x52, 0x9e, 0x02, 0xd8, 0x68, 0x3e, 0xb6,
-        0xb9, 0xbc, 0xe0, 0x92, 0x3e, 0xbc, 0x87, 0x70, 0x6c, 0x07, 0x6d, 0x01, 0xd8, 0x0e, 0xc0, 0x76,
-        0x90, 0x7c, 0x06, 0x00, 0x26, 0xea, 0x65, 0x20, 0x01, 0xdb, 0x88, 0xba, 0xdc, 0xb2, 0x74, 0x32,
-        0x7d, 0xc7, 0x6c, 0xd2, 0xcf, 0x69, 0x32, 0x08, 0x4a, 0x2d, 0xa1, 0x23, 0x01, 0xdb, 0x40, 0x76,
-        0x03, 0xb0, 0x1d, 0xa4, 0x1f, 0x01, 0x80, 0x0b, 0x67, 0x9d, 0xf8, 0x00, 0x76, 0xea, 0xba, 0x33,
-        0x98, 0x32, 0x1f, 0x6b, 0x2b, 0x7d, 0x16, 0xbe, 0x47, 0xe6, 0x34, 0x4b, 0xff, 0x95, 0x5f, 0xd8,
-        0x60, 0x3b, 0x01, 0xdb, 0x40, 0x76, 0x03, 0xb0, 0x7c, 0x06, 0x00, 0x29, 0xdb, 0x95, 0xc0, 0x01,
-        0xda, 0xde, 0xaa, 0x01, 0xfb, 0x26, 0xc8, 0xd8, 0x4d, 0x29, 0xae, 0x32, 0x18, 0xc1, 0x9c, 0x6f,
-        0xdd, 0x1a, 0x30, 0x95, 0x80, 0xec, 0x07, 0x6d, 0x01, 0xd8, 0x0e, 0xc0, 0x00, 0x00, 0xe4, 0xad,
-    ];
-
-    #[test]
-    fn surround_frame_passes_both_checks_and_reconstructs_the_tone() {
-        assert_eq!(crc16(b"123456789"), 0xfee8);
-        assert_eq!(crc16(&TONE[2..240]), 0);
-        assert_eq!(crc16(&TONE[2..]), 0);
-        let decoded = decode_ac3(&TONE).unwrap();
-        assert_eq!(decoded.len(), 1);
-        assert!(decoded[0].crc1_ok && decoded[0].crc2_ok);
-        let pcm = decode_pcm(&TONE).unwrap();
-        assert_eq!((pcm.sample_rate, pcm.channels), (48_000, 6));
-        assert!(pcm.planes.iter().all(|plane| plane.len() == 1536));
-        let centre = &pcm.planes[1][256..]; // initial overlap delay
-        let error = centre
-            .iter()
-            .enumerate()
-            .map(|(i, &sample)| {
-                let angle = std::f64::consts::TAU * 440.0 * i as f64 / 48_000.0;
-                (f64::from(sample) - 4095.0 * angle.sin()).abs()
-            })
-            .sum::<f64>()
-            / centre.len() as f64;
-        assert!(error < 30.0, "mean absolute PCM error {error}");
+    for (frame, _) in enc.flush()? {
+        out.extend_from_slice(&frame);
     }
-
-    #[test]
-    fn neither_crc_can_mask_a_failure_of_the_other() {
-        let mut bad = TONE;
-        bad[240] ^= 1;
-        assert_eq!(frame_crc(&bad), (true, false));
-        assert!(decode_pcm(&bad).unwrap_err().contains("crc2_ok=false"));
-        bad[100] ^= 1;
-        let crc = crc16(&bad[2..382]);
-        bad[382..].copy_from_slice(&crc.to_be_bytes());
-        assert_eq!(frame_crc(&bad), (false, true));
-        let joined = [TONE, bad, TONE].concat();
-        assert_eq!(validate_stream(&joined).unwrap().crc_errors, 1);
-        let error = decode_pcm(&joined).unwrap_err();
-        assert!(error.contains("CRC failure at byte 384") && error.contains("crc1_ok=false"));
-        assert!(decode_pcm(&TONE).is_ok());
-    }
-
-    #[test]
-    fn dvd_frame_size_changes_at_sync_boundaries() {
-        let mut wide = build_frame(Ac3Role::Main, 0);
-        wide.truncate(FRAME_BYTES - 2);
-        wide[4] = 30; // 448 kbit/s at 48 kHz
-        wide.resize(1790, 0);
-        let crc1 = solve_crc_prefix(&wide[4..1120]);
-        wide[2..4].copy_from_slice(&crc1);
-        wide.extend_from_slice(&crc16(&wide[2..]).to_be_bytes());
-        let stream = [wide, build_frame(Ac3Role::Commentary, 1)].concat();
-        let pcm = decode_pcm(&stream).unwrap();
-        assert_eq!(pcm.planes[0].len(), 3072);
-        assert!(pcm.planes[0][..1536].iter().any(|&s| s != 0));
-        assert_eq!(validate_stream(&stream).unwrap().frames, 2);
-        assert!(decode_pcm(&stream[..1791]).is_err());
-        assert!(validate_stream(&stream[..1791]).is_err());
-    }
-
-    #[test]
-    fn frame_sizes_and_crc_boundaries_use_whole_words() {
-        // Table 5.18, even codes at 44.1 kHz.
-        let words = [
-            69, 87, 104, 121, 139, 174, 208, 243, 278, 348, 417, 487, 557, 696, 835, 975, 1114,
-            1253, 1393,
-        ];
-        for code in 0..38u8 {
-            let index = usize::from(code / 2);
-            let kbps = AC3_BIT_RATES[index] as usize;
-            for (rate, bytes) in [
-                (0, kbps * 4),
-                (1, 2 * (words[index] + usize::from(code & 1))),
-                (2, kbps * 6),
-            ] {
-                let mut header = TONE[..7].to_vec();
-                header[4] = rate << 6 | code;
-                assert_eq!(parse_frame_header(&header).unwrap().frame_bytes, bytes);
-            }
-        }
-        assert_eq!(crc_boundary(834), 520);
-        assert_eq!(crc_boundary(836), 522);
-        assert_eq!(crc_boundary(174), 106);
-    }
-
-    #[test]
-    fn header_and_scanner_distinguish_legacy_enhanced_and_reserved_codes() {
-        let mut header = TONE[..7].to_vec();
-        for bsid in 0..=8 {
-            header[5] = bsid << 3;
-            let info = parse_frame_header(&header).unwrap();
-            assert_eq!((info.sample_rate, info.frame_bytes), (48_000, TONE.len()));
-            assert!(info.has_lfe);
-        }
-        for bsid in 9..=31 {
-            header[5] = bsid << 3;
-            assert!(parse_frame_header(&header).is_none());
-            assert!(decode_pcm(&header).unwrap_err().contains("bsid"));
-        }
-        header[5] = 8 << 3;
-        for code in [38, 63, 0xc0] {
-            header[4] = code;
-            assert!(parse_frame_header(&header).is_none());
-        }
-        let data = [header.as_slice(), &TONE, &TONE[..6]].concat();
-        let split = split_syncframes(&data);
-        assert_eq!(split.frames, vec![TONE.to_vec()]);
-        assert_eq!(split.consumed, header.len() + TONE.len());
-    }
-
-    #[test]
-    fn a_generated_track_carries_sound_at_a_programme_level() {
-        for role in [Ac3Role::Main, Ac3Role::Commentary] {
-            let stream = generate_ac3_stream(8, role);
-            let pcm = decode_pcm(&stream).expect("the generated stream decodes");
-            let peak = pcm
-                .planes
-                .iter()
-                .map(|plane| {
-                    plane
-                        .iter()
-                        .map(|sample| i32::from(*sample).abs())
-                        .max()
-                        .unwrap_or(0)
-                })
-                .max()
-                .unwrap_or(0);
-            assert!(
-                peak > 1_000,
-                "a playing track must be audible, {role:?} measured a peak of {peak}"
-            );
-            assert!(
-                peak < 32_000,
-                "a playing track must stay clear of the limit of the format, {role:?} measured a peak of {peak}"
-            );
-        }
-    }
-
-    #[test]
-    fn a_generated_syncframe_reports_its_parameters() {
-        let stream = generate_ac3_stream(2, Ac3Role::Main);
-        let info = parse_frame_header(&stream).expect("header");
-        assert_eq!(info.sample_rate, 48_000);
-        assert_eq!(info.channels, 2);
-        assert_eq!(info.bit_rate_kbps, 192);
-    }
-
-    #[test]
-    fn bytes_that_are_not_a_syncframe_have_no_header() {
-        assert!(parse_frame_header(&[0u8; 16]).is_none());
-    }
-
-    #[test]
-    fn a_generated_stream_splits_into_whole_frames() {
-        let stream = generate_ac3_stream(4, Ac3Role::Main);
-        let split = split_syncframes(&stream);
-        assert_eq!(split.frames.len(), 4);
-        assert_eq!(split.consumed, 4 * FRAME_BYTES);
-        assert_eq!(split.frames[0].len(), FRAME_BYTES);
-        assert_eq!(split.frames[0][0], 0x0B);
-        assert_eq!(split.frames[0][1], 0x77);
-    }
-
-    #[test]
-    fn a_truncated_frame_is_not_handed_out() {
-        let stream = generate_ac3_stream(2, Ac3Role::Main);
-        let cut = &stream[..FRAME_BYTES + 16];
-        let split = split_syncframes(cut);
-        assert_eq!(split.frames.len(), 1, "the partial frame must be dropped");
-        assert_eq!(split.consumed, FRAME_BYTES);
-    }
-
-    #[test]
-    fn a_track_that_has_stopped_is_silent_at_its_end() {
-        let frame = build_frame(Ac3Role::Main, 0);
-        let mut still = Vec::new();
-        for _ in 0..40 {
-            still.extend_from_slice(&frame);
-        }
-        assert!(tail_silent(&still, 0.7));
-
-        // A track that is still playing is written as frames that differ.
-        let mut moving = Vec::new();
-        for index in 0..40 {
-            moving.extend_from_slice(&build_frame(Ac3Role::Main, index));
-        }
-        assert!(!tail_silent(&moving, 0.7));
-        assert!(!tail_silent(&[], 0.7));
-    }
-
-    #[test]
-    fn silent_frames_validate_and_decode_to_exact_silence_across_layouts() {
-        for (rate, channels, kbps) in [
-            (48_000u32, 1u16, 96u32),
-            (48_000, 2, 192),
-            (48_000, 6, 384),
-            (48_000, 6, 448),
-            (44_100, 2, 192),
-            (32_000, 2, 128),
-        ] {
-            let frame = build_silent_frame(rate, channels, kbps)
-                .unwrap_or_else(|| panic!("build silent AC-3 failed for {rate}/{channels}/{kbps}"));
-            let check = validate_stream(&frame).expect("CRC & header validate");
-            assert_eq!(check.crc_errors, 0);
-            assert_eq!(check.frames, 1);
-            assert_eq!(check.sample_rate, rate);
-            assert_eq!(check.channels, channels);
-            assert_eq!(check.bit_rate_kbps, kbps);
-            let pcm = decode_pcm(&frame).expect("decode silent AC-3");
-            assert_eq!(pcm.sample_rate, rate);
-            assert_eq!(pcm.channels, usize::from(channels));
-            assert!(
-                pcm.planes.iter().all(|p| p.len() == 1536 && p.iter().all(|&s| s == 0)),
-                "expected exact silence for {rate}/{channels}/{kbps}"
-            );
-        }
-        // Match the 5.1 surround TONE fixture header directly.
-        let like_tone = build_silent_frame_like(&TONE).expect("silent frame matching TONE");
-        assert_eq!(like_tone.len(), TONE.len());
-        let check = validate_stream(&like_tone).expect("validate silent TONE");
-        assert_eq!(check.crc_errors, 0);
-        assert_eq!(check.channels, 6);
-        let pcm = decode_pcm(&like_tone).expect("decode silent TONE");
-        assert!(pcm.planes.iter().all(|p| p.iter().all(|&s| s == 0)));
-    }
-
-    #[test]
-    fn tail_silent_recognizes_varying_quiet_frames_and_rejects_audible_tone() {
-        // Real studio Dolby silence often alternates frame headers/bitrates or
-        // dithered zero-energy frames so raw bytes differ across frames while
-        // decoded PCM is silent.
-        let s192 = build_silent_frame(48_000, 2, 192).expect("192 kbps silent");
-        let s224 = build_silent_frame(48_000, 2, 224).expect("224 kbps silent");
-        assert_ne!(s192, s224);
-        let mut dithered_silence = Vec::new();
-        for i in 0..25 {
-            dithered_silence.extend_from_slice(if i % 2 == 0 { &s192 } else { &s224 });
-        }
-        assert!(tail_silent(&dithered_silence, 0.7));
-        assert!(frame_is_quiet(&s192));
-        assert!(!frame_is_quiet(&TONE));
-
-        // An audible tone mixed into the tail must never pass as silent.
-        let mut audible_tail = Vec::new();
-        for _ in 0..24 {
-            audible_tail.extend_from_slice(&s192);
-        }
-        audible_tail.extend_from_slice(&TONE);
-        assert!(!tail_silent(&audible_tail, 0.7));
-    }
+    Ok(out)
 }

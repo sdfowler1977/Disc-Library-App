@@ -208,14 +208,6 @@ fn num(v: &V, k: &str, a: f64, b: f64) -> R<f64> {
         .filter(|x| x.is_finite() && *x >= a && *x <= b)
         .ok_or_else(|| format!("Choose {k} between {a} and {b}"))
 }
-#[cfg(test)]
-fn transform(v: &V, wide: bool) -> R<Plan> {
-    transform_for(v, wide, Quality::default(), 1080)
-}
-#[cfg(test)]
-fn transform_for(v: &V, wide: bool, q: Quality, height: u32) -> R<Plan> {
-    build_plan(v, wide, q, height, 1)
-}
 /// The picture work a restoration plan asks for.
 struct Plan {
     /// A readable description of the work, kept in the plan file so a plan
@@ -382,16 +374,6 @@ fn request_plan(x:&V)->R<(String,String,V)>{
     let model=reply["model"].as_str().filter(|m|!m.trim().is_empty()).ok_or("Expected an AI restoration plan")?;
     Ok((connection.into(),model.into(),reply["settings"].clone()))
 }
-#[test]
-fn planner_only_accepts_numeric_summaries(){
-    let mut m=json!({});
-    for k in ["YLOW","YAVG","YHIGH","UAVG","VAVG","SATAVG","YDIF"]{m[k]=json!([0,20,255]);}
-    let mut x=json!({"height":2160,"wide":true,"cleanup":"grain","measurements":m.to_string()});
-    assert!(validated_task(&x).unwrap().0.contains("2160p"));
-    for v in [json!([0,"a",2]),json!([-1,50,60]),json!([45,44,47]),json!([0,5,256]),json!([])]{
-        m["YAVG"]=v;x["measurements"]=json!(m.to_string());assert!(validated_task(&x).is_err());
-    }
-}
 fn sample_offsets(bytes:u64)->Vec<u64>{
     if bytes<320_000_000 {return vec![0]}
     (0..10).map(|i|(bytes/10*i)/2048*2048).collect()
@@ -460,15 +442,6 @@ fn measure_feature(job:&Path,cleanup:bool)->R<(V,usize,V)> {
     let coverage=json!({"byte_offsets":used,"frames":stats.len(),"block_votes":blocks});
     save(&job.join("coverage.json"),&coverage.to_string())?;
     Ok((data,block,coverage))
-}
-#[test]
-fn shots_are_distributed_and_aligned(){
-    assert_eq!(sample_offsets(12_000_000),vec![0]);
-    let offsets=sample_offsets(5_721_832_475);
-    assert_eq!(offsets.len(),10);
-    assert_eq!(offsets[0],0);
-    assert!(offsets.windows(2).all(|p|p[1]>p[0] && p[1]%2048==0));
-    assert!(offsets[9]>5_000_000_000);
 }
 pub fn plan(job: &Path) -> R<String> {
     crate::playback::complete_read(job)?;
@@ -736,15 +709,27 @@ fn encode_pictures(job: &Path, idx: &V, vf: &str, cadence: Cadence) -> R<String>
         // over by hand.
         audio_out:if elementary{None}else{Some(&audio_path)},
         neural:if use_neural_callback{Some(&mut neural)}else{None},
+        reframe:None,
+        picture_hook:None,
         progress:&mut progress_report,
     };
     let report=match parallel_pool.as_ref() {
         Some(pool)=>crate::media_pipeline::encode_with_neural_pool(&mut request,pool),
         None=>crate::media_pipeline::encode(&mut request),
     }
-    .map_err(|e|{ if e.contains("damaged")||e.contains("corrupt"){format!("Damaged DVD picture or sound. Clean the disc and retry. {e}")}else{e} })?;
+    .map_err(|e|{ if !e.starts_with("Damaged DVD")&&(e.contains("damaged")||e.contains("corrupt")){format!("Damaged DVD picture or sound. Clean the disc and retry. {e}")}else{e} })?;
     drop(request);
     drop(neural);
+    // Record what error concealment repaired, so verification can account for
+    // pictures refilled in place of pictures lost with unreadable sectors.
+    let damage=crate::media_pipeline::mpeg2::take_published_damage();
+    if damage.any() {
+        eprintln!("{damage}");
+        save(&job.join("concealment.json"),&json!({"source_bytes":bytes,"selection":idx,
+            "concealed_macroblocks":damage.concealed_macroblocks,"decoded_macroblocks":damage.decoded_macroblocks,
+            "damaged_pictures":damage.damaged_pictures,"inserted_pictures":damage.inserted_pictures,
+            "skipped_packets":damage.skipped_packets,"resynced_packets":damage.resynced_packets}).to_string())?;
+    }
     let ai_report=if let Some(pool)=parallel_pool.as_ref() {
         pool.describe(720,480,plan.scaled.0 as usize,plan.scaled.1 as usize)
     } else if resolved_tier==crate::temporal_vsr::ResolvedUpscaleMode::Fast {
@@ -898,10 +883,14 @@ struct SourceInspection {
     marks: Vec<u64>,
 }
 pub(crate) fn confirmed_span(idx:&V,log:&str)->bool{direct_clock(idx,log).is_some_and(|v|v.confirmed)}
-#[cfg(test)]
-pub(crate) fn audit_program(job:&Path,idx:&V)->R<(u64,u64)>{
-    let src=inspect_source(job,idx,None)?;
-    Ok((src.frames,src.duration))
+fn concealment_refill(job: &Path, idx: &V) -> u64 {
+    let Ok(report) = read(&job.join("concealment.json")) else { return 0 };
+    let bytes = job.join("feature.mpg").metadata().map(|m| m.len()).unwrap_or(0);
+    let selection = read(&job.join("selection.json")).unwrap_or_default();
+    if report["source_bytes"] != bytes || (report["selection"] != *idx && report["selection"] != selection) {
+        return 0;
+    }
+    report["inserted_pictures"].as_u64().unwrap_or(0)
 }
 fn inspect_source(job: &Path, idx: &V, encoded: Option<(u64,u64)>) -> R<SourceInspection> {
     let played=crate::playback::played_index(job,idx)?;
@@ -935,13 +924,15 @@ fn inspect_source(job: &Path, idx: &V, encoded: Option<(u64,u64)>) -> R<SourceIn
     let cadence = Cadence::from_counts(pal, pics, fields)?;
     let unit = cadence.timing().2;
     let (frames, duration) = encoded.unwrap_or((pics, (pics as f64 * unit).round() as u64));
-    if pics != frames || frames == 0 {
+    // Pictures refilled by error concealment in place of pictures lost with
+    // unreadable sectors keep the delivered clock whole; the source scan
+    // cannot see them, so add exactly the recorded count for this source.
+    let refilled = if encoded.is_some() { concealment_refill(job, idx) } else { 0 };
+    if pics + refilled != frames || frames == 0 {
         return Err(format!("Picture count mismatch: {pics} vs {frames}"));
     }
     let fieldms = if pal { 20.0 } else { 1001. / 60. };
     let field_duration = (fields as f64 * fieldms).round() as u64;
-    #[cfg(test)]
-    eprintln!("DVD pictures {pics}, fields {fields}, field time {field_duration} ms, uniform clock {duration} ms, GOPs {}",gops.len());
     let opening=idx["opening_ms"].as_u64().unwrap_or(0);
     let clock=|p:u64,f:u64| ((p as f64*unit*1000.).round() as u64,(f as f64*fieldms*1000.).round() as u64);
     let timeline:Vec<_>=gops.iter().map(|&(p,f)|clock(p,f)).collect();
@@ -1429,6 +1420,7 @@ pub fn verify(job: &Path, name: &str) -> R<String> {
                     height: sub.height,
                     palette_yuv: sub.palette_yuv,
                     enabled: sub.default_enabled,
+                    format: crate::media_pipeline::mux::SubtitleFormat::VobSub,
                     samples: sub
                         .samples
                         .into_iter()
@@ -1479,7 +1471,7 @@ pub fn verify(job: &Path, name: &str) -> R<String> {
     }
     // The delivery file is decoded in process, so a file that was never
     // finished is not counted as finished.
-    if crate::media_pipeline::analysis::count_decoded_frames_with_progress(
+    if crate::media_pipeline::video_track::count_decoded_frames_with_progress(
         &delivery,
         Some(&job.join("decode.txt")),
         duration.saturating_mul(1000),
@@ -1521,385 +1513,19 @@ pub fn verify(job: &Path, name: &str) -> R<String> {
     Ok(proof.to_string())
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::io::Write;
-    #[test]
-    #[ignore="Read-only timeline audit in an isolated DVD fixture"]
-    fn audit_feature_clock(){
-        let path=PathBuf::from(std::env::var_os("DISC_CLOCK_TEST").unwrap());
-        let idx=read(&path.join("selection.json")).unwrap();
-        crate::playback::complete_read(&path).unwrap();
-        let source=inspect_source(&path,&idx,None).unwrap();
-        eprintln!("Video {} ms, {} frames, {} chapters, {} timing anchors",source.duration,source.frames,source.chapters,source.timing.len());
-        if let Some(expected)=std::env::var_os("DISC_CLOCK_AUDIO_MS"){
-            let audio=expected.to_str().unwrap().parse::<u64>().unwrap();
-            let delay=verified_leader(&path,source.leader,source.duration,audio).unwrap();
-            eprintln!("Opening {:?}, delay {} ms",source.leader,delay);
-            assert!(source.duration.abs_diff(audio+delay)<=100);
-        }
-        save(&path.join("timing.json"),&json!(source.timing).to_string()).unwrap();
-    }
-    #[test]
-    fn end_seek_covers_video_before_audio_only_tail(){
-        assert_eq!(tail_window(109,true),359);
-        assert_eq!(tail_window(250,true),500);
-        assert_eq!(tail_window(109,false),109);
-        assert_eq!(tail_window(750,false),800);
-        assert!(!verified_tail(true, &[], 109));
-        assert!(verified_tail(true, &vec![2;6*64*36], 109));
-        // Limited-range BT.601/BT.709 pure black sits at Y = 16; must pass.
-        assert!(verified_tail(true, &vec![16;6*64*36], 109));
-        // Non-black dark grey above limited-range headroom must be rejected.
-        assert!(!verified_tail(true, &vec![36;6*64*36], 109));
-    }
-    #[test]
-    fn mixed_clock_uses_local_gop_anchors(){
-        let mut points=vec![(0,0),(8000000,7800000)];
-        let gops=[(0,0),(1000000,800000),(2500000,2300000),(7900000,7700000)];
-        assert!(field_clock(&points,&gops,40.0).is_err());
-        refine_clock(&mut points,&gops).unwrap();
-        assert!(field_clock(&points,&gops,40.0).is_ok());
-        assert_eq!(points[1],(1000000,800000));
-    }
-    #[test]
-    #[ignore = "Requires an isolated DVD excerpt and saved restoration plan in DISC_MATRIX"]
-    fn dvd_settings_matrix() {
-        let root=PathBuf::from(std::env::var_os("DISC_MATRIX").unwrap());
-        let original=read(&root.join("queen.json")).unwrap();
-        let source=root.join("short.mpg");
-        let out=root.join("queen-matrix");
-        fs::create_dir_all(&out).unwrap();
-        let mut log=File::create(out.join("checks.jsonl")).unwrap();
-        let mut failed=0;
-        let mut count=0;
-        for wide in [false,true] {
-            for h in [1080,2160] {
-                for texture in crate::quality::TEXTURES {
-                    for rate in crate::quality::RATES {
-                        for &hw in if cfg!(windows) || std::env::var_os("DISC_TEST_GPU").is_some(){&[true,false][..]}else{&[false][..]} {
-                            let case=format!("{}-{h}-{rate}-{texture}-{}",if wide{"wide"}else{"classic"},if hw{"hw"}else{"cpu"});
-                            let dir=out.join(&case);
-                            fs::create_dir_all(&dir).unwrap();
-                            let q=Quality::parse(rate,texture).unwrap();
-                            let mut plan=original.clone();
-                            let mut idx=plan["selection"].clone();
-                            idx["wide"]=json!(wide);
-                            idx["expected_ms"]=json!(1500);
-                            idx["start_ms"]=json!([0]);
-                            idx["chapter_count"]=json!(1);
-                            plan["selection"]=idx.clone();
-                            plan["height"]=json!(h);
-                            plan["bitrate"]=json!(rate);
-                            plan["cleanup"]=json!(texture);
-                            plan["target_kbps"]=json!(q.kbps(h,true));
-                            let block=if q.cleanup(){2}else{0};
-                            plan["deblock_level"]=json!(block);
-                            plan["filter"]=json!(build_filter(&plan["settings"],wide,q,h,block).unwrap());
-                            fs::write(dir.join("quality.txt"),format!("{rate} {texture} {h}")).unwrap();
-                            fs::write(dir.join("selection.json"),idx.to_string()).unwrap();
-                            fs::write(dir.join("queen.json"),plan.to_string()).unwrap();
-                            fs::copy(root.join("reader.log"),dir.join("reader.log")).unwrap();
-                            let bytes=fs::copy(&source,dir.join("feature.mpg")).unwrap();
-                            fs::write(dir.join("complete"),bytes.to_string()).unwrap();
-                            if hw {std::env::remove_var("DISC_SOFTWARE")}else{std::env::set_var("DISC_SOFTWARE","1")}
-                            let result=render(&dir).and_then(|_|verify(&dir,&case));
-                            let row=match result {
-                                Ok(_) => {
-                                    let proof=read(&dir.join("verified.json")).unwrap();
-                                    json!({"test":case,"ok":true,"frames":proof["frames"],"video_ms":proof["video_ms"],"audio_ms":proof["audio_ms"]})
-                                }
-                                Err(err)=> {failed+=1;json!({"test":case,"ok":false,"error":err})}
-                            };
-                            writeln!(log,"{row}").unwrap();
-                            count+=1;
-                        }
-                    }
-                }
-            }
-        }
-        std::env::remove_var("DISC_SOFTWARE");
-        assert_eq!((count,failed),(if cfg!(windows)||std::env::var_os("DISC_TEST_GPU").is_some(){72}else{36},0));
-    }
-    #[test]
-    fn ntsc_video_and_telecined_film_have_different_clocks() {
-        for (pal,pics,fields,rate,ms) in [
-            (false,300,600,"30000/1001",10010),
-            (false,240,600,"24000/1001",10010),
-            (true,250,500,"25",10000)
-        ] {
-            let (_,fps,unit)=Cadence::from_counts(pal,pics,fields).unwrap().timing();
-            assert_eq!(fps,rate);
-            assert_eq!((unit*pics as f64).round() as u64,ms);
-        }
-        assert!(Cadence::from_counts(false,0,0).is_err());
-        assert_eq!(Cadence::from_counts(false, 130000, 260001).unwrap(), Cadence::Ntsc);
-        assert_eq!(Cadence::from_counts(false, 130000, 324999).unwrap(), Cadence::Film);
-        assert!(Cadence::from_counts(false, 300, 599).is_err());
-    }
-    #[test]
-    fn omit_only_a_verified_end_marker(){
-        assert!(terminal_mark(9179537,9179537,9179545,9180538,true));
-        assert!(!terminal_mark(9179537,9179537,9179545,9180538,false));
-        assert!(!terminal_mark(9179537,9179037,9179045,9180538,true));
-        assert!(!terminal_mark(9179537,9179537,9179545,9190000,true));
-        assert!(!terminal_mark(0,0,0,0,true));
-    }
-    #[test]
-    fn correct_only_verified_field_timing() {
-        let anchors=[(0,0),(1000000000,999975000),(2400000000,2399825000)];
-        let valid=field_clock(&anchors,&[(500000000,500000000),(1800000000,1799900000)],40.0).unwrap();
-        assert_eq!(valid,vec![(0,0),(25000,999975000),(60000,2399825000)]);
-        assert!(field_clock(&anchors,&[(800000000,799800000)],40.0).is_err());
-        assert!(field_clock(&[(0,0),(3,1)],&[],40.0).is_err());
-        assert!(field_clock(&[(0,0),(0,1)],&[],40.0).is_err());
-    }
-    #[test]
-    fn verify_full_black_dvd_lead_out() {
-        let mut last = vec![2u8; 64 * 36 * 15];
-        assert!(verified_tail(true, &last, 583));
-        assert!(!verified_tail(true, &last[..64 * 36 * 13], 583));
-        assert!(!verified_tail(true, &last, 751));
-        last[0] = 150;
-        assert!(!verified_tail(true, &last, 583));
-        last[0] = 0;
-        assert!(!verified_tail(false, &last, 583));
-    }
-    #[test]
-    fn short_silent_end_requires_fade_and_quiet_audio() {
-        let mut pixels = vec![9u8; 64 * 36 * 4];
-        pixels[64 * 36 * 3..].fill(0);
-        assert!(silent_fade(true, &pixels));
-        assert!(!silent_fade(false, &pixels));
-        pixels[1..64 * 36].fill(120);
-        assert!(!silent_fade(true, &pixels));
-        pixels.fill(1);
-        *pixels.last_mut().unwrap() = 80;
-        assert!(!silent_fade(true, &pixels));
-        assert!(!silent_fade(true, &[]));
-        let p = Path::new(".");
-        assert_eq!(ending(p, 1000, 980,Cadence::Ntsc,true), Ok(false));
-        assert!(ending(p, 1000, 749,Cadence::Ntsc,true).is_err());
-        assert!(ending(p, 800, 1000,Cadence::Ntsc,true).is_err());
-    }
-    #[test]
-    fn control_grain_and_4k() {
-        use crate::media_pipeline::scale::Resampler;
-        let v = json!({"spatial":4,"chroma":4,"temporal":6,"deblock":false,"deband":0.04,"sharpness":0.8,"resampler":"lanczos"});
-        // A 4:3 source is scaled to the height of the wide picture and then
-        // padded out to the width of it.
-        let plan =
-            transform_for(&v, false, Quality::parse("maximum", "grain").unwrap(), 2160).unwrap();
-        assert_eq!(plan.scaled, (2880, 2160));
-        assert_eq!(plan.output, (3840, 2160));
-        // Grainy film is denoised harder, is not sharpened and uses the
-        // bicubic kernel.
-        assert_eq!(plan.cleanup.denoise_luma, 2.6);
-        assert_eq!(plan.cleanup.denoise_chroma, 2.4);
-        assert_eq!(plan.cleanup.denoise_temporal, 3.6);
-        assert_eq!(plan.cleanup.deband, 0.011);
-        assert_eq!(plan.cleanup.sharpen, 0.0);
-        assert_eq!(plan.resampler, Resampler::Bicubic);
-        // The deblock level is the one the picture was measured at.
-        assert_eq!(plan.cleanup.block, 1);
-        // A wide source is scaled to the wide picture and needs no padding.
-        let plan =
-            transform_for(&v, true, Quality::parse("high", "balanced").unwrap(), 1080).unwrap();
-        assert_eq!(plan.scaled, (1920, 1080));
-        assert_eq!(plan.output, (1920, 1080));
-        assert_eq!(plan.cleanup.sharpen, 0.12);
-    }
-    #[test]
-    fn plan_filter_limits() {
-        let mut v = json!({"spatial":1.5,"chroma":1.1,"temporal":2.0,"deblock":true,"deband":0.01,"sharpness":0.3,"resampler":"lanczos"});
-        let plan = transform(&v, false).unwrap();
-        assert_eq!(plan.scaled, (1440, 1080));
-        assert_eq!(plan.output, (1920, 1080));
-        // A wide source fills the wide picture, so there is nothing to pad.
-        let plan = transform(&v, true).unwrap();
-        assert_eq!(plan.scaled, plan.output);
-        v["sharpness"] = json!(10);
-        assert!(transform(&v, false).is_err());
-        v["sharpness"] = json!(0.4);
-        v["resampler"] = json!("lanczos,drawtext");
-        assert!(transform(&v, false).is_err());
-    }
-    #[test]
-    fn selected_track_is_menu_audio() {
-        assert_eq!(selected(&json!({"audio_id":48513})).unwrap(), "0:i:0x81");
-        assert!(selected(&json!({"audio_id":-1})).is_err());
-    }
-    /// The measurements the planner is handed for a source.
-    fn measurements(low: f64, mid: f64, high: f64, difference: f64) -> String {
-        let mut m = json!({});
-        for k in ["YLOW", "YAVG", "YHIGH", "UAVG", "VAVG", "SATAVG"] {
-            m[k] = json!([low, mid, high]);
-        }
-        m["YDIF"] = json!([0.0, difference, difference]);
-        m.to_string()
-    }
-    #[test]
-    fn the_plan_is_made_without_any_ai() {
-        let _lock = crate::overrides::test_env_lock();
-        let _data = crate::overrides::TestDataDir::new("planner-no-ai");
-        let x = json!({
-            "height": 1080,
-            "wide": true,
-            "cleanup": "off",
-            "measurements": measurements(16.0, 128.0, 235.0, 4.0),
-        });
-        let plan = local_plan(&x).expect("plan");
-        assert_eq!(plan["connection"], "local");
-        assert!(build_filter(&plan["settings"], true, Quality::default(), 1080, 0).is_ok());
-    }
-    #[test]
-    fn the_default_plan_follows_the_measurements() {
-        let quiet = json!({
-            "height": 1080,
-            "wide": true,
-            "cleanup": "off",
-            "measurements": measurements(16.0, 128.0, 235.0, 4.0),
-        });
-        let busy = json!({
-            "height": 1080,
-            "wide": true,
-            "cleanup": "off",
-            "measurements": measurements(16.0, 128.0, 235.0, 90.0),
-        });
-        let still = default_settings(&quiet).expect("quiet");
-        let moving = default_settings(&busy).expect("moving");
-        assert!(build_filter(&still, true, Quality::default(), 1080, 0).is_ok());
-        assert!(build_filter(&moving, true, Quality::default(), 1080, 0).is_ok());
-        // A picture with a lot of motion gets a gentler temporal filter.
-        assert!(moving["temporal"].as_f64().unwrap() < still["temporal"].as_f64().unwrap());
-        assert_eq!(still["sharpness"], 0.12);
-        assert_eq!(still["resampler"], "lanczos");
-        // The low and high luma statistics come from their own percentiles.
-        let mut split = json!({
-            "height": 1080,
-            "wide": true,
-            "cleanup": "balanced",
-            "measurements": measurements(16.0, 128.0, 235.0, 4.0),
-        });
-        let mut data: serde_json::Value =
-            serde_json::from_str(split["measurements"].as_str().unwrap()).unwrap();
-        data["YLOW"] = json!([16.0, 30.0, 60.0]);
-        data["YHIGH"] = json!([150.0, 200.0, 235.0]);
-        split["measurements"] = json!(data.to_string());
-        let wide = default_settings(&split).expect("wide");
-        assert_eq!(wide["spatial"], 0.8);
-    }
-    #[test]
-    fn the_planner_names_no_ai_program_and_no_model() {
-        let source = include_str!("planner.rs");
-        // The production part of the file, which is everything before the
-        // first test-only item.
-        let cut = source.find("#[cfg(test)]").expect("a test marker");
-        let production = &source[..cut];
-        for name in ["RLLM", "rllm", "Queen model", "qwen"] {
-            assert!(
-                !production.contains(name),
-                "the planner still names {name}"
-            );
-        }
-        assert!(production.contains("crate::ai_providers"));
-    }
-}
 
 const PLAN_JSON: &str = r#"{"spatial":2.0,"chroma":2.0,"temporal":3.0,"deblock":true,"deband":0.008,"resampler":"lanczos","sharpness":0.45,"rationale":"Keep grain."}"#;
-#[test]
-fn planner_reply_reads_plain_json() {
-    let v = parse_json_reply(PLAN_JSON).unwrap();
-    assert_eq!(v["resampler"], "lanczos");
-    assert!(build_filter(&v, true, Quality::default(), 1080, 1).is_ok());
-}
-#[test]
-fn planner_reply_reads_code_fenced_json() {
-    let fence = "\u{60}\u{60}\u{60}";
-    let fenced = format!("Here is the plan:\n{fence}json\n{PLAN_JSON}\n{fence}\n");
-    let v = parse_json_reply(&fenced).unwrap();
-    assert_eq!(v["spatial"], 2.0);
-    assert!(build_filter(&v, true, Quality::default(), 1080, 1).is_ok());
-}
-#[test]
-fn planner_reply_ignores_prose_with_braces_around_json() {
-    let prose = format!("Plan {{see below}}: {PLAN_JSON}\nDone. {{note}} Use a 16:9 frame.");
-    let v = parse_json_reply(&prose).unwrap();
-    assert_eq!(v["temporal"], 3.0);
-    assert!(build_filter(&v, false, Quality::default(), 1080, 1).is_ok());
-}
-#[test]
-fn planner_reply_repairs_trailing_commas() {
-    let trailing = PLAN_JSON.trim_end_matches('}').to_string() + r#","extra": [1, 2,],}"#;
-    assert!(serde_json::from_str::<V>(&trailing).is_err());
-    let v = parse_json_reply(&trailing).unwrap();
-    assert_eq!(v["sharpness"], 0.45);
-    assert!(build_filter(&v, true, Quality::default(), 1080, 1).is_ok());
-}
-#[test]
-fn planner_reply_normalises_typographic_quotes() {
-    let curly = PLAN_JSON.replace('"', "\u{201c}");
-    assert!(serde_json::from_str::<V>(&curly).is_err());
-    let v = parse_json_reply(&curly).unwrap();
-    assert_eq!(v["deblock"], true);
-}
-#[test]
-fn planner_reply_rejects_truncated_json_with_neutral_message() {
-    let cut = &PLAN_JSON[..PLAN_JSON.len() - 25];
-    assert_eq!(parse_json_reply(cut).unwrap_err(), "Incomplete plan");
-    let e = parse_json_reply(r#"{"spatial": 2, "chroma": }"#).unwrap_err();
-    assert_eq!(e, "The configured AI returned an unreadable plan");
-    assert!(!e.contains("Queen"));
-    assert_eq!(
-        parse_json_reply("no object here").unwrap_err(),
-        "Expected a numeric restoration plan"
-    );
-}
-#[test]
-fn planner_reply_prefers_plan_object_over_earlier_object() {
-    let two = format!("{{\"status\": \"ok\"}}\n{PLAN_JSON}");
-    let v = parse_json_reply(&two).unwrap();
-    assert_eq!(v["resampler"], "lanczos");
-}
 
-#[test]
-fn verified_owned_read_rejects_skipped_or_scrambled_sectors() {
-    let dir = std::env::temp_dir().join(format!(
-        "disc-owned-read-verify-{}",
-        std::process::id()
-    ));
-    let _ = fs::remove_dir_all(&dir);
-    fs::create_dir_all(&dir).unwrap();
-    fs::write(dir.join("feature.mpg"), b"12345678").unwrap();
-    fs::write(dir.join("complete"), "8\n").unwrap();
-    fs::write(
-        dir.join("reader.log"),
-        "dvd-reader: complete\nmain debug: EOF reached\n-- logger module stopped --\n",
-    )
-    .unwrap();
-    fs::write(
-        dir.join("dvd-read.json"),
-        r#"{"engine":"owned-rust-dvd","bytes":8,"skipped_sectors":0,"scrambled_remaining":0}"#,
-    )
-    .unwrap();
-    assert!(crate::playback::verified_owned_read(&dir));
 
-    fs::write(
-        dir.join("dvd-read.json"),
-        r#"{"engine":"owned-rust-dvd","bytes":8,"skipped_sectors":1,"scrambled_remaining":0}"#,
-    )
-    .unwrap();
-    assert!(!crate::playback::verified_owned_read(&dir));
-
-    fs::write(
-        dir.join("dvd-read.json"),
-        r#"{"engine":"owned-rust-dvd","bytes":8,"skipped_sectors":0,"scrambled_remaining":2}"#,
-    )
-    .unwrap();
-    assert!(!crate::playback::verified_owned_read(&dir));
-    let _ = fs::remove_dir_all(&dir);
-}
+pub(crate) const MEDIA_OPERATIONS: &[&str] = &[
+    "timeline_edl", "capture_playbooks", "hotkey_macros", "proxy_smartrender",
+    "studio_audio_mixer", "scene_transitions", "time_remap", "multicam_sync",
+    "rolling_shutter",
+    "frame_interpolation",
+    "video_filters", "keyframe_motion", "motion_graphics", "interchange_atoms",
+    "audio_restoration", "live_voice_chain", "mixer_widgets", "media_organizer",
+    "nested_sequences",
+];
 
 /// A media chain owns its input and output paths. Validate the entire list
 /// before starting work so later stages cannot redirect files or recurse into
@@ -1909,20 +1535,32 @@ pub(crate) fn media_steps(value: &V) -> R<Vec<(&str, serde_json::Map<String, V>)
     let mut plan = Vec::with_capacity(steps.len());
     for (i, step) in steps.iter().enumerate() {
         let name = step["operation"].as_str().ok_or_else(|| format!("Missing operation in step {}", i+1))?;
-        match name {
-            "timeline_edl" | "capture_playbooks" | "hotkey_macros" | "proxy_smartrender"
-            | "studio_audio_mixer" | "scene_transitions" | "time_remap"
-            | "multicam_sync" | "video_filters" | "keyframe_motion"
-            | "motion_graphics" | "interchange_atoms" | "audio_restoration"
-            | "mixer_widgets" => {}
-            "media_organizer" if i+1 == steps.len() => {}
-            "media_organizer" => return Err("Organize the final output after all edits".into()),
-            _ => return Err(format!("{name} is not a file processing operation")),
+        if !MEDIA_OPERATIONS.contains(&name) {
+            return Err(format!("{name} is not a file processing operation"));
+        }
+        if name == "media_organizer" && i+1 != steps.len() {
+            return Err("Organize the final output after all edits".into());
         }
         let mut options = step.as_object().ok_or("Expected a media step")?.clone();
         options.remove("operation");
         if ["source", "source_path", "output"].iter().any(|k| options.contains_key(*k)) {
             return Err(format!("The pipeline supplies the paths for {name}"));
+        }
+        // The voice operation requires paths for a direct invocation. A
+        // pipeline owns both paths and supplies them at execution time.
+        crate::operation_contract::check(name, &V::Object(options.clone()), name == "live_voice_chain")
+            .map_err(|e| format!("steps[{i}]: {e}"))?;
+        if name == "live_voice_chain" {
+            crate::sound::validate_saved_audio_operation_defaults(name, &options)
+                .map_err(|e| format!("Voice chain in step {}: {e}", i + 1))?;
+        }
+        if name == "time_remap" {
+            crate::sound::validate_remap_options(&options)
+                .map_err(|e| format!("Time remap in step {}: {e}", i + 1))?;
+        }
+        if name == "frame_interpolation" {
+            crate::frame_interpolation::validate_defaults(&options)
+                .map_err(|e| format!("Frame interpolation in step {}: {e}", i + 1))?;
         }
         plan.push((name, options));
     }

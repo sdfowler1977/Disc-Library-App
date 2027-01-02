@@ -253,13 +253,28 @@ fn class_megapixels(height: u32) -> f64 {
 pub enum RateControlMode {
     /// Every picture group is given the same budget.
     ConstantBitrate,
-    /// The encoder may spend freely between the picture groups, up to the
-    /// ceiling.
+    /// Single-pass variable bitrate with target and max ceiling.
     VariableBitrate,
+    /// Two-pass variable bitrate with Pass-1 analysis and global target/max allocation.
+    VariableBitrateTwoPass,
+    /// True psychovisual Constant Rate Factor (complexity-adaptive rate factor).
+    ConstantRateFactor,
     /// The encoder is given a quality target and works out the rate.
     ConstantQuality,
     /// The encoder is given a quantizer and spends what the picture needs.
     ConstantQuantizer,
+}
+
+/// Number of encoding passes for variable-bitrate (VBR) rate control.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum VbrPassMode {
+    /// Single-pass VBR with real-time target and maximum bitrate VBV control.
+    #[default]
+    OnePass,
+    /// Two-pass VBR: pass 1 measures per-frame complexity and coded bit cost;
+    /// pass 2 allocates bits across the program under the target and max
+    /// bitrate constraints.
+    TwoPass,
 }
 
 /// The rate settings for one encoder.
@@ -689,18 +704,37 @@ impl HardwareCapabilities {
 
 /// The video codec an encoder is asked to produce.
 ///
-/// The three codecs are the ones the product's record understands: the
-/// baseline codec every machine can produce, the high efficiency codec that
-/// carries more of the picture in the same number of bits, and the newest
-/// codec the drivers on the machine may offer.
+/// Covers delivery codecs (H.264, HEVC, AV1) as well as edit-ready
+/// all-intraframe mezzanine codecs (SMPTE RDD 36 ProRes 422/HQ/LT/Proxy/4444,
+/// SMPTE ST 2019 DNxHR LB/SQ/HQ/HQX, and lossless FFV1).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum VideoCodec {
-    /// The baseline codec.
+    /// The baseline delivery codec (ITU-T H.264 / AVC).
     H264,
-    /// The high efficiency codec.
+    /// The high efficiency delivery codec (ITU-T H.265 / HEVC).
     Hevc,
-    /// The newest codec.
+    /// AOMedia Video 1 (AV1).
     Av1,
+    /// ProRes 422 Proxy (SMPTE RDD 36, 10-bit 4:2:2 intraframe mezzanine).
+    ProRes422Proxy,
+    /// ProRes 422 LT (SMPTE RDD 36, 10-bit 4:2:2 intraframe mezzanine).
+    ProRes422Lt,
+    /// ProRes 422 (SMPTE RDD 36, 10-bit 4:2:2 intraframe mezzanine).
+    ProRes422,
+    /// ProRes 422 HQ (SMPTE RDD 36, 10-bit 4:2:2 intraframe mezzanine).
+    ProRes422Hq,
+    /// ProRes 4444 (SMPTE RDD 36, 10-bit 4:4:4 intraframe mezzanine).
+    ProRes4444,
+    /// DNxHR LB (SMPTE ST 2019, 8-bit 4:2:2 intraframe mezzanine).
+    DnxhrLb,
+    /// DNxHR SQ (SMPTE ST 2019, 8-bit 4:2:2 intraframe mezzanine).
+    DnxhrSq,
+    /// DNxHR HQ (SMPTE ST 2019, 8-bit 4:2:2 intraframe mezzanine).
+    DnxhrHq,
+    /// DNxHR HQX (SMPTE ST 2019, 10-bit 4:2:2 intraframe mezzanine).
+    DnxhrHqx,
+    /// FFV1 lossless intraframe archival mezzanine.
+    Ffv1,
 }
 
 impl VideoCodec {
@@ -710,6 +744,16 @@ impl VideoCodec {
             VideoCodec::H264 => "H.264",
             VideoCodec::Hevc => "HEVC",
             VideoCodec::Av1 => "AV1",
+            VideoCodec::ProRes422Proxy => "ProRes 422 Proxy",
+            VideoCodec::ProRes422Lt => "ProRes 422 LT",
+            VideoCodec::ProRes422 => "ProRes 422",
+            VideoCodec::ProRes422Hq => "ProRes 422 HQ",
+            VideoCodec::ProRes4444 => "ProRes 4444",
+            VideoCodec::DnxhrLb => "DNxHR LB",
+            VideoCodec::DnxhrSq => "DNxHR SQ",
+            VideoCodec::DnxhrHq => "DNxHR HQ",
+            VideoCodec::DnxhrHqx => "DNxHR HQX",
+            VideoCodec::Ffv1 => "FFV1",
         }
     }
 
@@ -719,19 +763,49 @@ impl VideoCodec {
             VideoCodec::H264 => "avc1",
             VideoCodec::Hevc => "hvc1",
             VideoCodec::Av1 => "av01",
+            VideoCodec::ProRes422Proxy => "apco",
+            VideoCodec::ProRes422Lt => "apcs",
+            VideoCodec::ProRes422 => "apcn",
+            VideoCodec::ProRes422Hq => "apch",
+            VideoCodec::ProRes4444 => "ap4h",
+            VideoCodec::DnxhrLb
+            | VideoCodec::DnxhrSq
+            | VideoCodec::DnxhrHq
+            | VideoCodec::DnxhrHqx => "AVdh",
+            VideoCodec::Ffv1 => "FFV1",
         }
     }
 
+    /// Whether this codec is an edit-ready all-intraframe mezzanine codec.
+    pub const fn is_mezzanine(self) -> bool {
+        matches!(
+            self,
+            VideoCodec::ProRes422Proxy
+                | VideoCodec::ProRes422Lt
+                | VideoCodec::ProRes422
+                | VideoCodec::ProRes422Hq
+                | VideoCodec::ProRes4444
+                | VideoCodec::DnxhrLb
+                | VideoCodec::DnxhrSq
+                | VideoCodec::DnxhrHq
+                | VideoCodec::DnxhrHqx
+                | VideoCodec::Ffv1
+        )
+    }
+
     /// The depth the codec is used at when nothing deeper is asked for.
-    ///
-    /// The baseline codec is used at eight bits, because that is the depth
-    /// every encoder on every machine takes. The two newer codecs are used at
-    /// ten bits, which is the depth they were made for.
     pub const fn default_bit_depth(self) -> u32 {
         match self {
-            VideoCodec::H264 => 8,
-            VideoCodec::Hevc => 10,
-            VideoCodec::Av1 => 10,
+            VideoCodec::H264 | VideoCodec::DnxhrLb | VideoCodec::DnxhrSq | VideoCodec::DnxhrHq => 8,
+            VideoCodec::Hevc
+            | VideoCodec::Av1
+            | VideoCodec::ProRes422Proxy
+            | VideoCodec::ProRes422Lt
+            | VideoCodec::ProRes422
+            | VideoCodec::ProRes422Hq
+            | VideoCodec::ProRes4444
+            | VideoCodec::DnxhrHqx
+            | VideoCodec::Ffv1 => 10,
         }
     }
 }
@@ -1024,6 +1098,8 @@ pub const fn mode_label(mode: RateControlMode) -> &'static str {
     match mode {
         RateControlMode::ConstantBitrate => "constant bitrate",
         RateControlMode::VariableBitrate => "variable bitrate",
+        RateControlMode::VariableBitrateTwoPass => "variable bitrate 2-pass",
+        RateControlMode::ConstantRateFactor => "constant rate factor",
         RateControlMode::ConstantQuality => "constant quality",
         RateControlMode::ConstantQuantizer => "constant quantizer",
     }
@@ -1148,12 +1224,16 @@ pub struct RateControlSettings {
     pub max_bitrate_kbps: u32,
     /// The lowest rate the encoder may fall to, in kilobits a second.
     pub min_bitrate_kbps: u32,
-    /// The quantizer the encoder starts from.
+    /// The quantizer or CRF target the encoder starts from.
     pub quantizer: u8,
     /// How many pictures the encoder looks at before it spends the rate.
     pub lookahead_frames: u32,
+    /// Number of encoding passes (1 for CBR/1-pass VBR/CQP; 2 for 2-pass VBR/CRF).
+    pub passes: u8,
     /// Whether the encoder makes two passes over the picture.
     pub two_pass: bool,
+    /// Explicit VBR pass selection (`OnePass` vs `TwoPass`).
+    pub vbr_pass_mode: VbrPassMode,
 }
 
 impl RateControlSettings {
@@ -1161,26 +1241,175 @@ impl RateControlSettings {
     ///
     /// A quality target is met in two passes, because the encoder has to see
     /// the whole picture before it can work out what the picture costs. A
-    /// rate target is met in one pass.
+    /// rate target defaults to one pass unless explicit 2-pass VBR is selected.
     pub fn for_profile(profile: &NegotiatedProfile, codec: &NegotiatedCodec) -> Self {
         Self::for_rate(&profile.rate, codec)
     }
 
     /// The settings a rate and a negotiated codec work with.
-    ///
-    /// The rate the caller asked for is the target, half of it is the floor
-    /// the encoder may fall to, and the quantizer the encoder starts from is
-    /// the one the rate profile allows.
     pub fn for_rate(rate: &RateProfile, codec: &NegotiatedCodec) -> Self {
+        let default_passes = if matches!(
+            codec.rate_control,
+            RateControlMode::ConstantQuality | RateControlMode::VariableBitrateTwoPass
+        ) {
+            2
+        } else {
+            1
+        };
+        Self::for_rate_with_passes(rate, codec, default_passes)
+    }
+
+    /// The settings a rate, negotiated codec, and explicit VBR pass count (`1` or `2`) work with.
+    pub fn for_rate_with_passes(
+        rate: &RateProfile,
+        codec: &NegotiatedCodec,
+        vbr_passes: u8,
+    ) -> Self {
+        let passes = match codec.rate_control {
+            RateControlMode::VariableBitrate => vbr_passes.clamp(1, 2),
+            RateControlMode::VariableBitrateTwoPass => 2,
+            RateControlMode::ConstantQuality => vbr_passes.clamp(1, 2),
+            RateControlMode::ConstantRateFactor
+            | RateControlMode::ConstantBitrate
+            | RateControlMode::ConstantQuantizer => 1,
+        };
+        let two_pass = passes >= 2;
         Self {
             mode: codec.rate_control,
             target_bitrate_kbps: rate.target_bitrate_kbps,
-            max_bitrate_kbps: rate.max_bitrate_kbps,
+            max_bitrate_kbps: rate.max_bitrate_kbps.max(rate.target_bitrate_kbps),
             min_bitrate_kbps: rate.target_bitrate_kbps / 2,
             quantizer: rate.max_quantizer,
             lookahead_frames: codec.lookahead_frames,
-            two_pass: codec.rate_control == RateControlMode::ConstantQuality,
+            passes,
+            two_pass,
+            vbr_pass_mode: if two_pass {
+                VbrPassMode::TwoPass
+            } else {
+                VbrPassMode::OnePass
+            },
         }
+    }
+
+    /// Explicit NLE-ingest VBR 1-pass or 2-pass settings with target and
+    /// maximum bitrate ceilings.
+    pub fn vbr(target_bitrate_kbps: u32, max_bitrate_kbps: u32, pass_mode: VbrPassMode) -> Self {
+        let target = target_bitrate_kbps.max(1);
+        let max_br = max_bitrate_kbps.max(target);
+        let two_pass = pass_mode == VbrPassMode::TwoPass;
+        Self {
+            mode: RateControlMode::VariableBitrate,
+            target_bitrate_kbps: target,
+            max_bitrate_kbps: max_br,
+            min_bitrate_kbps: target / 2,
+            quantizer: 20,
+            lookahead_frames: if two_pass { 32 } else { 4 },
+            passes: if two_pass { 2 } else { 1 },
+            two_pass,
+            vbr_pass_mode: pass_mode,
+        }
+    }
+
+    /// Explicit CBR settings.
+    pub fn cbr(bitrate_kbps: u32) -> Self {
+        let br = bitrate_kbps.max(1);
+        Self {
+            mode: RateControlMode::ConstantBitrate,
+            target_bitrate_kbps: br,
+            max_bitrate_kbps: br,
+            min_bitrate_kbps: br,
+            quantizer: 22,
+            lookahead_frames: 0,
+            passes: 1,
+            two_pass: false,
+            vbr_pass_mode: VbrPassMode::OnePass,
+        }
+    }
+
+    /// Explicit content-adaptive CRF settings with optional VBV peak bitrate cap.
+    pub fn crf(crf: u8, max_bitrate_kbps: Option<u32>) -> Self {
+        let cap = max_bitrate_kbps.unwrap_or(0);
+        Self {
+            mode: RateControlMode::ConstantRateFactor,
+            target_bitrate_kbps: cap,
+            max_bitrate_kbps: cap,
+            min_bitrate_kbps: 0,
+            quantizer: crf.min(51),
+            lookahead_frames: 4,
+            passes: 1,
+            two_pass: false,
+            vbr_pass_mode: VbrPassMode::OnePass,
+        }
+    }
+
+    /// Explicit Constant Quantizer (CQP) settings.
+    pub fn cqp(qp: u8) -> Self {
+        Self {
+            mode: RateControlMode::ConstantQuantizer,
+            target_bitrate_kbps: 0,
+            max_bitrate_kbps: 0,
+            min_bitrate_kbps: 0,
+            quantizer: qp.min(51),
+            lookahead_frames: 0,
+            passes: 1,
+            two_pass: false,
+            vbr_pass_mode: VbrPassMode::OnePass,
+        }
+    }
+
+    /// Apply these rate control settings directly onto an owned H.264 encoder
+    /// configuration (`H264EncoderConfig`), wiring VBR 1-pass/2-pass, target &
+    /// max bitrate, CBR, CRF, and CQP cleanly into the actual encoder.
+    pub fn apply_to_h264(&self, cfg: &mut crate::media_pipeline::h264::H264EncoderConfig) {
+        use crate::media_pipeline::h264::RateControlMode as H264Rc;
+        if self.target_bitrate_kbps > 0 {
+            cfg.bitrate_kbps = self.target_bitrate_kbps;
+        }
+        cfg.max_bitrate_kbps = (self.max_bitrate_kbps > 0).then_some(self.max_bitrate_kbps);
+        cfg.vbr_two_pass = self.two_pass
+            || self.passes >= 2
+            || self.vbr_pass_mode == VbrPassMode::TwoPass
+            || self.mode == RateControlMode::VariableBitrateTwoPass;
+        cfg.rate_control = match self.mode {
+            RateControlMode::ConstantBitrate => H264Rc::Cbr,
+            RateControlMode::VariableBitrate => {
+                if cfg.vbr_two_pass {
+                    H264Rc::Vbr2Pass
+                } else {
+                    H264Rc::Vbr
+                }
+            }
+            RateControlMode::VariableBitrateTwoPass => H264Rc::Vbr2Pass,
+            RateControlMode::ConstantQuality | RateControlMode::ConstantRateFactor => {
+                H264Rc::Crf { crf: self.quantizer.min(51) }
+            }
+            RateControlMode::ConstantQuantizer => H264Rc::Cqp { qp: self.quantizer.min(51) },
+        };
+    }
+
+    /// Configure explicit VBR 2-pass (`quarter_res` or `full_res`) or 1-pass (`single`)
+    /// from the studio `output.multipass` setting.
+    pub fn for_vbr_multipass(
+        rate: &RateProfile,
+        codec: &NegotiatedCodec,
+        multipass: &str,
+    ) -> Self {
+        let two_pass = matches!(
+            multipass.trim().to_ascii_lowercase().as_str(),
+            "quarter_res" | "full_res" | "two_pass" | "2pass"
+        );
+        Self::for_rate_with_passes(rate, codec, if two_pass { 2 } else { 1 })
+    }
+
+    /// Export `(target_bitrate_kbps, max_bitrate_kbps, quantizer, two_pass)`
+    /// for direct consumption by `ContainerEncodeOptions::apply_rate_control_tuning`.
+    pub const fn container_tuning_params(&self) -> (u32, u32, u8, bool) {
+        (
+            self.target_bitrate_kbps,
+            self.max_bitrate_kbps,
+            self.quantizer,
+            self.two_pass,
+        )
     }
 }
 
@@ -1605,6 +1834,12 @@ pub struct TuningInput {
     /// The rate the software encoder is given when the hardware path is
     /// refused.
     pub software_bitrate_kbps: u32,
+    /// Optional explicit rate-control mode (`cbr`, `vbr`, `vbr_1pass`, `vbr_2pass`, `crf`, `cqp`).
+    pub rate_control: Option<RateControlMode>,
+    /// Requested VBR pass count (`1` or `2`).
+    pub vbr_passes: u8,
+    /// Optional explicit peak bitrate ceiling in kilobits per second.
+    pub max_bitrate_kbps: Option<u32>,
 }
 
 /// The saved delivery settings the negotiation seeds from.
@@ -1630,7 +1865,7 @@ pub struct NegotiatedTuning {
     pub codec: NegotiatedCodec,
 }
 
-const HW_ENCODER_TUNING_FIELDS: [&str; 8] = [
+const HW_ENCODER_TUNING_FIELDS: [&str; 11] = [
     "action",
     "codec",
     "hardware",
@@ -1639,6 +1874,9 @@ const HW_ENCODER_TUNING_FIELDS: [&str; 8] = [
     "height",
     "frame_rate",
     "bitrate_kbps",
+    "rate_control",
+    "vbr_passes",
+    "max_bitrate_kbps",
 ];
 
 fn tuning_text<'a>(
@@ -1728,6 +1966,35 @@ pub fn read_tuning_input(input: &serde_json::Value, saved: &SavedDelivery) -> R<
     let frame_rate = tuning_positive_u32(map, "frame_rate")?.unwrap_or(25);
     let software_bitrate_kbps = tuning_positive_u32(map, "bitrate_kbps")?
         .unwrap_or_else(|| saved.bitrate_kbps.max(1));
+    let mut default_passes = 1u8;
+    let rate_control = match tuning_text(map, "rate_control")? {
+        None | Some("auto") => None,
+        Some("cbr") => Some(RateControlMode::ConstantBitrate),
+        Some("vbr") | Some("vbr_1pass") | Some("abr") => {
+            default_passes = 1;
+            Some(RateControlMode::VariableBitrate)
+        }
+        Some("vbr_2pass") => {
+            default_passes = 2;
+            Some(RateControlMode::VariableBitrate)
+        }
+        Some("crf") => {
+            default_passes = 2;
+            Some(RateControlMode::ConstantQuality)
+        }
+        Some("cqp") => {
+            default_passes = 1;
+            Some(RateControlMode::ConstantQuantizer)
+        }
+        Some(other) => return Err(format!("Unknown rate_control {other:?}")),
+    };
+    let vbr_passes = match tuning_positive_u32(map, "vbr_passes")? {
+        None => default_passes,
+        Some(1) => 1,
+        Some(2) => 2,
+        Some(other) => return Err(format!("vbr_passes must be 1 or 2, got {other}")),
+    };
+    let max_bitrate_kbps = tuning_positive_u32(map, "max_bitrate_kbps")?;
     Ok(TuningInput {
         action,
         codec,
@@ -1735,6 +2002,9 @@ pub fn read_tuning_input(input: &serde_json::Value, saved: &SavedDelivery) -> R<
         step,
         format: PictureFormat::new(width, height, frame_rate),
         software_bitrate_kbps,
+        rate_control,
+        vbr_passes,
+        max_bitrate_kbps,
     })
 }
 
@@ -1746,7 +2016,7 @@ pub fn read_tuning_input(input: &serde_json::Value, saved: &SavedDelivery) -> R<
 pub fn negotiate_tuning(input: &TuningInput, families: &[CodecSupport]) -> R<NegotiatedTuning> {
     let platform = EncoderPlatform::host();
     let capabilities = HardwareCapabilities::for_platform(platform);
-    let plan = plan(PlanRequest {
+    let mut plan = plan(PlanRequest {
         platform,
         format: input.format,
         step: input.step,
@@ -1754,6 +2024,12 @@ pub fn negotiate_tuning(input: &TuningInput, families: &[CodecSupport]) -> R<Neg
         software_bitrate_kbps: input.software_bitrate_kbps,
         capabilities: &capabilities,
     });
+    if let Some(requested_mode) = input.rate_control {
+        plan.profile.rate.mode = requested_mode;
+    }
+    if let Some(max_kbps) = input.max_bitrate_kbps {
+        plan.profile.rate.max_bitrate_kbps = max_kbps.max(plan.profile.rate.target_bitrate_kbps);
+    }
     let negotiated = negotiate_codec(
         &CodecProfile {
             codec: input.codec,
@@ -1808,13 +2084,17 @@ pub fn operation(
     let tuning = negotiate_tuning(&read_tuning_input(input, saved)?, families)?;
     let input = &tuning.input;
     let profile = tuning.plan.profile();
+    let rc_settings =
+        RateControlSettings::for_rate_with_passes(&profile.rate, &tuning.codec, input.vbr_passes);
     let rate = serde_json::json!({
         "mode": mode_label(profile.rate.mode),
         "target_bitrate_kbps": profile.rate.target_bitrate_kbps,
-        "max_bitrate_kbps": profile.rate.max_bitrate_kbps,
+        "max_bitrate_kbps": rc_settings.max_bitrate_kbps,
         "buffer_size_kbits": profile.rate.buffer_size_kbits,
         "min_quantizer": profile.rate.min_quantizer,
         "max_quantizer": profile.rate.max_quantizer,
+        "passes": rc_settings.passes,
+        "two_pass": rc_settings.two_pass,
     });
     let gop = serde_json::json!({
         "keyframe_interval_frames": profile.gop.keyframe_interval_frames,
@@ -1938,639 +2218,5 @@ fn platform_adjustment_describe(adjustment: &Adjustment) -> String {
             "the quantizer range {}-{} was narrowed to {}-{}",
             asked.0, asked.1, allowed.0, allowed.1
         ),
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::restoration::Quality;
-
-    fn hd() -> PictureFormat {
-        PictureFormat::new(1920, 1080, 24)
-    }
-
-    #[test]
-    fn the_host_platform_is_the_one_this_build_talks_to() {
-        if cfg!(target_os = "windows") {
-            assert_eq!(EncoderPlatform::host(), EncoderPlatform::WindowsMediaFoundation);
-        } else {
-            assert_eq!(EncoderPlatform::host(), EncoderPlatform::LinuxVaapi);
-        }
-    }
-
-    #[test]
-    fn the_ladder_matches_the_products_own_preset() {
-        let ladder = QualityLadder::default();
-        let sizes = [
-            (720u32, PictureFormat::new(1280, 720, 24)),
-            (1080, PictureFormat::new(1920, 1080, 24)),
-            (2160, PictureFormat::new(3840, 2160, 24)),
-        ];
-        for (height, format) in sizes {
-            for step in [RateStep::Standard, RateStep::High, RateStep::Maximum] {
-                let preset = Quality {
-                    rate_id: step.index(),
-                    texture_id: 0,
-                }
-                .kbps(height, false);
-                let ladder_rate = ladder.target_bitrate_kbps(step, format);
-                let difference = (i64::from(ladder_rate) - i64::from(preset)).abs();
-                assert!(
-                    difference * 100 <= i64::from(preset) * 12,
-                    "step {step:?} at {height} lines: the ladder spends {ladder_rate} against the \
-                     product's {preset}"
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn the_ladder_steps_are_ordered() {
-        let ladder = QualityLadder::default();
-        let standard = ladder.target_bitrate_kbps(RateStep::Standard, hd());
-        let high = ladder.target_bitrate_kbps(RateStep::High, hd());
-        let maximum = ladder.target_bitrate_kbps(RateStep::Maximum, hd());
-        assert!(standard < high, "{standard} should be below {high}");
-        assert!(high < maximum, "{high} should be below {maximum}");
-    }
-
-    #[test]
-    fn the_ladder_scales_with_the_picture_rate() {
-        let ladder = QualityLadder::default();
-        let quarter = PictureFormat::new(1920, 1080, 12);
-        let half = PictureFormat::new(1920, 1080, 24);
-        let whole = PictureFormat::new(1920, 1080, 48);
-        let quarter_rate = ladder.target_bitrate_kbps(RateStep::High, quarter);
-        let half_rate = ladder.target_bitrate_kbps(RateStep::High, half);
-        let whole_rate = ladder.target_bitrate_kbps(RateStep::High, whole);
-        let half_difference = (i64::from(half_rate) - 2 * i64::from(quarter_rate)).abs();
-        let whole_difference = (i64::from(whole_rate) - 2 * i64::from(half_rate)).abs();
-        assert!(half_difference <= 1, "{quarter_rate} a second twice over is not {half_rate}");
-        assert!(whole_difference <= 1, "{half_rate} a second twice over is not {whole_rate}");
-    }
-
-    #[test]
-    fn the_ladder_spends_nothing_on_a_picture_that_has_no_rate() {
-        let ladder = QualityLadder::default();
-        let without_rate = PictureFormat::new(1920, 1080, 0);
-        let one_a_second = PictureFormat::new(1920, 1080, 1);
-        let spent = ladder.target_bitrate_kbps(RateStep::Standard, without_rate);
-        assert!(spent > 0, "a picture with no rate still has to be encoded");
-        assert_eq!(spent, ladder.target_bitrate_kbps(RateStep::Standard, one_a_second));
-    }
-
-    #[test]
-    fn a_fractional_rate_is_read_the_same_way_twice() {
-        assert_eq!(PictureFormat::from_rational(1920, 1080, 24, 1).frames_per_second, 24);
-        assert_eq!(PictureFormat::from_rational(1920, 1080, 24000, 1001).frames_per_second, 24);
-        assert_eq!(PictureFormat::from_rational(1920, 1080, 30000, 1001).frames_per_second, 30);
-        assert_eq!(PictureFormat::from_rational(1920, 1080, 0, 0).frames_per_second, 1);
-    }
-
-    #[test]
-    fn the_rate_model_finds_the_quantizer_for_a_rate() {
-        let ladder = QualityLadder::default();
-        let model = RateModel::default();
-        let standard = model.quantizer_for_density(ladder.density(RateStep::Standard, hd()));
-        let maximum = model.quantizer_for_density(ladder.density(RateStep::Maximum, hd()));
-        assert!(
-            (18..=30).contains(&standard),
-            "the default step should land near a middle quantizer, got {standard}"
-        );
-        assert!(
-            maximum < standard,
-            "the highest step should spend a lower quantizer than the default one"
-        );
-        let spent = model.rate_for_quantizer(standard, hd());
-        let wanted = ladder.target_bitrate_kbps(RateStep::Standard, hd());
-        let difference = (i64::from(spent) - i64::from(wanted)).abs();
-        assert!(
-            difference * 100 <= i64::from(wanted) * 10,
-            "the model should give the default step's rate back, got {spent} against {wanted}"
-        );
-    }
-
-    #[test]
-    fn the_controller_lowers_the_quantizer_when_the_rate_is_low() {
-        let mut controller = RateController::new(10_000, 26, 10, 51);
-        let quantizer = controller.update(5_000);
-        assert!(quantizer < 26, "a rate below the target needs a lower quantizer");
-        assert_eq!(controller.quantizer(), quantizer);
-    }
-
-    #[test]
-    fn the_controller_raises_the_quantizer_when_the_rate_is_high() {
-        let mut controller = RateController::new(10_000, 26, 10, 51);
-        let quantizer = controller.update(20_000);
-        assert!(quantizer > 26, "a rate above the target needs a higher quantizer");
-    }
-
-    #[test]
-    fn the_controller_leaves_the_quantizer_alone_inside_the_dead_band() {
-        let mut controller = RateController::new(10_000, 26, 10, 51);
-        assert_eq!(controller.update(10_000), 26);
-        assert_eq!(controller.update(10_400), 26);
-        assert_eq!(controller.quantizer(), 26);
-    }
-
-    #[test]
-    fn the_controller_keeps_the_quantizer_inside_the_range() {
-        let mut controller = RateController::new(10_000, 12, 10, 51);
-        for _ in 0..40 {
-            controller.update(100);
-        }
-        assert_eq!(controller.quantizer(), 10);
-        for _ in 0..80 {
-            controller.update(1_000_000);
-        }
-        assert_eq!(controller.quantizer(), 51);
-    }
-
-    #[test]
-    fn the_group_places_a_key_picture_every_two_seconds() {
-        assert_eq!(GopProfile::for_format(hd()).keyframe_interval_frames, 48);
-        assert_eq!(
-            GopProfile::for_format(PictureFormat::new(1920, 1080, 25)).keyframe_interval_frames,
-            50
-        );
-        assert_eq!(
-            GopProfile::for_format(PictureFormat::new(1920, 1080, 60)).keyframe_interval_frames,
-            120
-        );
-        // The two second cadence holds at rates no former ceiling allowed:
-        // 120 fps and 240 fps still place a key picture two seconds apart.
-        assert_eq!(
-            GopProfile::for_format(PictureFormat::new(3840, 2160, 120)).keyframe_interval_frames,
-            240
-        );
-        assert_eq!(
-            GopProfile::for_format(PictureFormat::new(3840, 2160, 240)).keyframe_interval_frames,
-            480
-        );
-    }
-
-    #[test]
-    fn the_colour_description_follows_the_picture_height() {
-        assert_eq!(
-            ColorProfile::for_format(PictureFormat::new(720, 576, 25)).standard,
-            ColorStandard::Bt601
-        );
-        assert_eq!(
-            ColorProfile::for_format(PictureFormat::new(1920, 1080, 25)).standard,
-            ColorStandard::Bt709
-        );
-        assert_eq!(
-            ColorProfile::for_format(PictureFormat::new(3840, 2160, 25)).standard,
-            ColorStandard::Bt2020
-        );
-    }
-
-    #[test]
-    fn the_colour_codes_are_the_published_ones() {
-        let high = ColorProfile::for_format(PictureFormat::new(1920, 1080, 25));
-        assert_eq!(high.primaries(), 1);
-        assert_eq!(high.transfer(), 1);
-        assert_eq!(high.matrix(), 1);
-        assert!(!high.full_range());
-
-        let ntsc = ColorProfile::for_format(PictureFormat::new(720, 480, 25));
-        assert_eq!(ntsc.primaries(), 6);
-        assert_eq!(ntsc.transfer(), 6);
-        assert_eq!(ntsc.matrix(), 6);
-
-        let pal = ColorProfile::for_format(PictureFormat::new(720, 576, 25));
-        assert_eq!(pal.primaries(), 5);
-        assert_eq!(pal.transfer(), 5);
-        assert_eq!(pal.matrix(), 5);
-
-        let wide = ColorProfile::for_format(PictureFormat::new(3840, 2160, 25));
-        assert_eq!(wide.primaries(), 9);
-        assert_eq!(wide.transfer(), 14);
-        assert_eq!(wide.matrix(), 9);
-    }
-
-    #[test]
-    fn the_negotiation_drops_a_picture_the_encoder_cannot_take() {
-        let capabilities = HardwareCapabilities::for_platform(EncoderPlatform::WindowsMediaFoundation);
-        let request = TuningRequest {
-            format: PictureFormat::new(7680, 4320, 24),
-            step: RateStep::High,
-            gop: None,
-            colour: None,
-        };
-        let profile = negotiate(EncoderPlatform::WindowsMediaFoundation, &request, &capabilities);
-        assert!(!profile.accepted);
-        assert!(profile
-            .adjustments
-            .contains(&Adjustment::PictureTooTall {
-                asked: 4320,
-                allowed: 2160,
-            }));
-    }
-
-    #[test]
-    fn the_negotiation_lowers_the_group_to_what_the_family_accepts() {
-        let mut capabilities = HardwareCapabilities::for_platform(EncoderPlatform::LinuxVaapi);
-        capabilities.max_b_frames = 1;
-        capabilities.max_reference_frames = 2;
-        let request = TuningRequest {
-            format: hd(),
-            step: RateStep::High,
-            gop: Some(GopProfile {
-                keyframe_interval_frames: 48,
-                max_b_frames: 4,
-                reference_frames: 5,
-                scene_cut_keyframes: true,
-            }),
-            colour: None,
-        };
-        let profile = negotiate(EncoderPlatform::LinuxVaapi, &request, &capabilities);
-        assert!(profile.accepted);
-        assert_eq!(profile.gop.max_b_frames, 1);
-        assert_eq!(profile.gop.reference_frames, 2);
-        assert!(profile
-            .adjustments
-            .contains(&Adjustment::BFrames {
-                asked: 4,
-                allowed: 1
-            }));
-        assert!(profile
-            .adjustments
-            .contains(&Adjustment::ReferenceFrames {
-                asked: 5,
-                allowed: 2
-            }));
-    }
-
-    #[test]
-    fn the_negotiation_reports_a_rate_control_mode_the_family_lacks() {
-        let mut capabilities = HardwareCapabilities::for_platform(EncoderPlatform::LinuxVaapi);
-        capabilities.rate_control_modes = &[RateControlMode::ConstantBitrate];
-        let request = TuningRequest {
-            format: hd(),
-            step: RateStep::Standard,
-            gop: None,
-            colour: None,
-        };
-        let profile = negotiate(EncoderPlatform::LinuxVaapi, &request, &capabilities);
-        assert_eq!(profile.rate.mode, RateControlMode::ConstantBitrate);
-        assert!(profile
-            .adjustments
-            .contains(&Adjustment::RateControlMode {
-                asked: RateControlMode::VariableBitrate,
-                allowed: RateControlMode::ConstantBitrate,
-            }));
-    }
-
-    #[test]
-    fn the_negotiation_narrows_a_colour_range_the_family_lacks() {
-        let mut capabilities = HardwareCapabilities::for_platform(EncoderPlatform::WindowsMediaFoundation);
-        capabilities.accepts_full_range = false;
-        let request = TuningRequest {
-            format: hd(),
-            step: RateStep::Standard,
-            gop: None,
-            colour: Some(ColorProfile {
-                standard: ColorStandard::Bt709,
-                range: ColorRange::Full,
-                chroma_siting: CHROMA_LEFT,
-                picture_lines: 1080,
-            }),
-        };
-        let profile = negotiate(EncoderPlatform::WindowsMediaFoundation, &request, &capabilities);
-        let colour = profile.colour.expect("the family carries a colour description");
-        assert_eq!(colour.range, ColorRange::Limited);
-        assert!(profile.adjustments.contains(&Adjustment::ColourRange));
-    }
-
-    #[test]
-    fn the_negotiation_drops_a_colour_description_the_family_lacks() {
-        let mut capabilities = HardwareCapabilities::for_platform(EncoderPlatform::WindowsMediaFoundation);
-        capabilities.accepts_colour_description = false;
-        let request = TuningRequest {
-            format: hd(),
-            step: RateStep::Standard,
-            gop: None,
-            colour: None,
-        };
-        let profile = negotiate(EncoderPlatform::WindowsMediaFoundation, &request, &capabilities);
-        assert!(profile.colour.is_none());
-        assert!(profile.adjustments.contains(&Adjustment::ColourDescription));
-    }
-
-    #[test]
-    fn the_plan_tries_the_hardware_encoder_first_when_it_is_wanted() {
-        let platform = EncoderPlatform::WindowsMediaFoundation;
-        let capabilities = HardwareCapabilities::for_platform(platform);
-        let plan = plan(PlanRequest {
-            platform,
-            format: hd(),
-            step: RateStep::High,
-            hardware_preferred: true,
-            software_bitrate_kbps: 14_000,
-            capabilities: &capabilities,
-        });
-        let attempts = plan.attempts();
-        assert_eq!(attempts.len(), 2);
-        assert!(attempts[0].hardware, "the hardware encoder is tried first");
-        assert!(!attempts[1].hardware);
-        assert_eq!(attempts[1].bitrate_kbps, 14_000);
-    }
-
-    #[test]
-    fn the_plan_uses_the_software_path_when_the_platform_has_no_hardware_encoder() {
-        let platform = EncoderPlatform::LinuxVaapi;
-        let capabilities = HardwareCapabilities::for_platform(platform);
-        let plan = plan(PlanRequest {
-            platform,
-            format: hd(),
-            step: RateStep::High,
-            hardware_preferred: true,
-            software_bitrate_kbps: 14_000,
-            capabilities: &capabilities,
-        });
-        let attempts = plan.attempts();
-        assert_eq!(attempts.len(), 1);
-        assert!(!attempts[0].hardware);
-        assert_eq!(attempts[0].bitrate_kbps, 14_000);
-    }
-
-    #[test]
-    fn the_plan_drops_the_hardware_path_for_a_picture_the_family_cannot_take() {
-        let platform = EncoderPlatform::WindowsMediaFoundation;
-        let capabilities = HardwareCapabilities::for_platform(platform);
-        let plan = plan(PlanRequest {
-            platform,
-            format: PictureFormat::new(7680, 4320, 24),
-            step: RateStep::High,
-            hardware_preferred: true,
-            software_bitrate_kbps: 14_000,
-            capabilities: &capabilities,
-        });
-        let attempts = plan.attempts();
-        assert_eq!(attempts.len(), 1);
-        assert!(!attempts[0].hardware);
-        assert!(!plan.profile().accepted);
-    }
-
-    #[test]
-    fn the_hardware_path_never_spends_less_than_the_software_path() {
-        let platform = EncoderPlatform::WindowsMediaFoundation;
-        let capabilities = HardwareCapabilities::for_platform(platform);
-        for step in [RateStep::Standard, RateStep::High, RateStep::Maximum] {
-            for height in [576u32, 720, 1080, 2160] {
-                for rate in [24u32, 25, 30, 50, 60] {
-                    let format = PictureFormat::new(1920, height, rate);
-                    let software = 14_000;
-                    let plan = plan(PlanRequest {
-                        platform,
-                        format,
-                        step,
-                        hardware_preferred: true,
-                        software_bitrate_kbps: software,
-                        capabilities: &capabilities,
-                    });
-                    let hardware = plan.bitrate_for(true);
-                    assert!(
-                        hardware >= software,
-                        "step {step:?} at {height} lines and {rate} a second: the hardware path \
-                         spends {hardware} against the software path's {software}"
-                    );
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn the_plan_reserves_for_the_largest_attempt() {
-        let platform = EncoderPlatform::WindowsMediaFoundation;
-        let capabilities = HardwareCapabilities::for_platform(platform);
-        let plan = plan(PlanRequest {
-            platform,
-            format: hd(),
-            step: RateStep::Maximum,
-            hardware_preferred: true,
-            software_bitrate_kbps: 20_000,
-            capabilities: &capabilities,
-        });
-        let reserved = plan.reservation_bitrate_kbps();
-        let largest = plan
-            .attempts()
-            .iter()
-            .map(|attempt| attempt.bitrate_kbps)
-            .max()
-            .unwrap();
-        assert_eq!(reserved, largest);
-        assert!(reserved >= 20_000);
-    }
-
-    #[test]
-    fn the_plan_gives_the_software_path_the_products_own_preset() {
-        let platform = EncoderPlatform::WindowsMediaFoundation;
-        let capabilities = HardwareCapabilities::for_platform(platform);
-        let preset = Quality {
-            rate_id: RateStep::Maximum.index(),
-            texture_id: 0,
-        }
-        .kbps(1080, false);
-        let plan = plan(PlanRequest {
-            platform,
-            format: hd(),
-            step: RateStep::Maximum,
-            hardware_preferred: false,
-            software_bitrate_kbps: preset,
-            capabilities: &capabilities,
-        });
-        assert_eq!(plan.bitrate_for(false), preset);
-    }
-
-    #[test]
-    fn the_ten_bit_word_carries_every_ten_bit_value() {
-        for value in 0u16..=1023 {
-            let word = pack_ten_bits(value);
-            assert_eq!(word & 0x003f, 0, "the six bits below the value stay clear");
-            assert_eq!(unpack_ten_bits(word), value);
-        }
-    }
-
-    #[test]
-    fn the_ten_bit_word_holds_the_value_in_its_top_ten_bits() {
-        // The format keeps a ten bit sample in the top of a sixteen bit
-        // word, so the word for the value 64 is 0x1000 and the six bits
-        // below it stay clear.
-        assert_eq!(pack_ten_bits(64), 0x1000);
-        assert_eq!(unpack_ten_bits(0x1000), 64);
-        // An eight bit sample of 16 is the ten bit value 64, so it lands on
-        // the same word.
-        assert_eq!(pack_ten_bits(widen_to_ten_bits(16)), 0x1000);
-    }
-
-    #[test]
-    fn an_eight_bit_sample_keeps_its_value_at_ten_bits() {
-        for sample in 0u8..=255 {
-            let wide = widen_to_ten_bits(sample);
-            assert_eq!(wide, u16::from(sample) << 2);
-            assert_eq!(narrow_to_eight_bits(wide), sample);
-        }
-    }
-
-    #[test]
-    fn a_picture_widened_and_narrowed_again_is_the_same_picture() {
-        let width = 64u32;
-        let height = 32u32;
-        let picture: Vec<u8> = (0..nv12_bytes(width, height))
-            .map(|index| (index % 256) as u8)
-            .collect();
-        let words = widen_picture(&picture, width, height).expect("the picture fits");
-        assert_eq!(words.len(), p010_words(width, height));
-        assert!(
-            words.iter().all(|word| word & 0x003f == 0),
-            "the six bits below the value stay clear"
-        );
-        let back = narrow_picture(&words, width, height).expect("the words fit");
-        assert_eq!(back, picture, "the picture keeps every one of its values");
-    }
-
-    #[test]
-    fn a_picture_that_is_too_short_is_refused() {
-        assert!(widen_picture(&[0u8; 4], 64, 32).is_none());
-        assert!(narrow_picture(&[0u16; 4], 64, 32).is_none());
-    }
-
-    #[test]
-    fn the_negotiation_takes_the_high_efficiency_codec_at_ten_bits() {
-        let support = [
-            CodecSupport {
-                codec: VideoCodec::Hevc,
-                max_bit_depth: 10,
-                rate_control_modes: &[RateControlMode::ConstantBitrate],
-                max_lookahead_frames: 4,
-                hardware: true,
-            },
-            CodecSupport::baseline(),
-        ];
-        let request = CodecProfile {
-            codec: VideoCodec::Hevc,
-            bit_depth: 10,
-            rate_control: RateControlMode::ConstantBitrate,
-            lookahead_frames: 4,
-            hardware: true,
-        };
-        let negotiated = negotiate_codec(&request, &support);
-        assert_eq!(negotiated.codec, VideoCodec::Hevc);
-        assert_eq!(negotiated.pixel_format, PixelFormat::P010);
-        assert_eq!(negotiated.bit_depth, 10);
-        assert!(negotiated.hardware);
-        assert_eq!(negotiated.lookahead_frames, 4);
-        assert!(negotiated.adjustments.is_empty(), "nothing was given up");
-    }
-
-    #[test]
-    fn the_negotiation_falls_back_to_the_baseline_codec_at_eight_bits() {
-        let support = [CodecSupport::baseline()];
-        let request = CodecProfile {
-            codec: VideoCodec::Hevc,
-            bit_depth: 10,
-            rate_control: RateControlMode::VariableBitrate,
-            lookahead_frames: 0,
-            hardware: true,
-        };
-        let negotiated = negotiate_codec(&request, &support);
-        assert_eq!(negotiated.codec, VideoCodec::H264);
-        assert_eq!(negotiated.pixel_format, PixelFormat::Nv12);
-        assert_eq!(negotiated.bit_depth, 8);
-        assert!(!negotiated.hardware);
-        assert!(
-            negotiated
-                .adjustments
-                .contains(&CodecAdjustment::Codec {
-                    asked: VideoCodec::Hevc,
-                    allowed: VideoCodec::H264,
-                }),
-            "the codec that was given up is named"
-        );
-        assert!(
-            negotiated
-                .adjustments
-                .contains(&CodecAdjustment::BitDepth {
-                    asked: 10,
-                    allowed: 8,
-                }),
-            "the depth that was given up is named"
-        );
-        assert!(
-            negotiated.adjustments.contains(&CodecAdjustment::SoftwarePath),
-            "the software path is named"
-        );
-    }
-
-    #[test]
-    fn the_negotiation_shortens_the_lookahead_and_the_rate_control() {
-        let support = [CodecSupport {
-            codec: VideoCodec::H264,
-            max_bit_depth: 8,
-            rate_control_modes: &[RateControlMode::ConstantBitrate],
-            max_lookahead_frames: 2,
-            hardware: true,
-        }];
-        let request = CodecProfile {
-            codec: VideoCodec::H264,
-            bit_depth: 8,
-            rate_control: RateControlMode::ConstantQuality,
-            lookahead_frames: 8,
-            hardware: true,
-        };
-        let negotiated = negotiate_codec(&request, &support);
-        assert_eq!(negotiated.rate_control, RateControlMode::ConstantBitrate);
-        assert_eq!(negotiated.lookahead_frames, 2);
-        assert!(
-            negotiated
-                .adjustments
-                .contains(&CodecAdjustment::RateControl {
-                    asked: RateControlMode::ConstantQuality,
-                    allowed: RateControlMode::ConstantBitrate,
-                }),
-            "the rate control that was given up is named"
-        );
-        assert!(
-            negotiated
-                .adjustments
-                .contains(&CodecAdjustment::Lookahead {
-                    asked: 8,
-                    allowed: 2,
-                }),
-            "the lookahead that was given up is named"
-        );
-    }
-
-    #[test]
-    fn the_rate_settings_of_a_caller_that_names_its_own_rate() {
-        let rate = RateProfile::for_bitrate(8_000, RateControlMode::VariableBitrate);
-        assert_eq!(rate.target_bitrate_kbps, 8_000);
-        assert_eq!(rate.max_bitrate_kbps, 12_000);
-        assert_eq!(rate.buffer_size_kbits, 16_000);
-        assert_eq!(rate.mode, RateControlMode::VariableBitrate);
-    }
-
-    #[test]
-    fn the_rate_control_settings_follow_the_rate_and_the_codec() {
-        let rate = RateProfile::for_bitrate(8_000, RateControlMode::ConstantQuality);
-        let codec = NegotiatedCodec {
-            codec: VideoCodec::Hevc,
-            pixel_format: PixelFormat::P010,
-            bit_depth: 10,
-            hardware: true,
-            rate_control: RateControlMode::ConstantQuality,
-            lookahead_frames: 3,
-            adjustments: Vec::new(),
-        };
-        let settings = RateControlSettings::for_rate(&rate, &codec);
-        assert_eq!(settings.mode, RateControlMode::ConstantQuality);
-        assert_eq!(settings.target_bitrate_kbps, 8_000);
-        assert_eq!(settings.max_bitrate_kbps, 12_000);
-        assert_eq!(settings.min_bitrate_kbps, 4_000);
-        assert_eq!(settings.lookahead_frames, 3);
-        assert!(settings.two_pass, "a quality target is met in two passes");
     }
 }

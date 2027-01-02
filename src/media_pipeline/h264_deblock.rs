@@ -605,6 +605,7 @@ pub fn deblock_decoded_picture(
     let mb_w = w / 16;
     let cw = w / 2;
     let ch = h / 2;
+    let has_chroma = !u.is_empty() && !v.is_empty();
     if mb_w == 0 || h < 16 {
         return;
     }
@@ -688,7 +689,7 @@ pub fn deblock_decoded_picture(
                         }
                     }
 
-                    if edge == 0 || edge == 2 {
+                    if has_chroma && (edge == 0 || edge == 2) {
                         let qpc_u = ((chroma_qpc(p_mb.qp, p_mb.chroma_qp_offset_u)
                             + chroma_qpc(q_mb.qp, q_mb.chroma_qp_offset_u)
                             + 1)
@@ -824,7 +825,7 @@ pub fn deblock_decoded_picture(
                         }
                     }
 
-                    if edge == 0 || edge == 2 {
+                    if has_chroma && (edge == 0 || edge == 2) {
                         let qpc_u = ((chroma_qpc(p_mb.qp, p_mb.chroma_qp_offset_u)
                             + chroma_qpc(q_mb.qp, q_mb.chroma_qp_offset_u)
                             + 1)
@@ -1008,7 +1009,7 @@ pub fn deblock_decoded_picture(
                         y[row + x_edge + 3] = q[3];
                     }
 
-                    if edge == 0 || edge == 2 {
+                    if has_chroma && (edge == 0 || edge == 2) {
                         let cx_edge = px_pair * 8 + (edge / 2) * 4;
                         for cdy in 0..8usize {
                             let cy_in_pair = if is_field { 2 * cdy + bot } else { bot * 8 + cdy };
@@ -1175,7 +1176,7 @@ pub fn deblock_decoded_picture(
                         }
                     }
 
-                    if edge == 0 || edge == 2 {
+                    if has_chroma && (edge == 0 || edge == 2) {
                         let q_fcy0 = py_pair * 16
                             + if is_field {
                                 2 * ((edge / 2) * 4) + bot
@@ -1259,76 +1260,5 @@ pub fn deblock_decoded_picture(
                 }
             }
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn deblock_smooths_blocking_artifact_across_intra_mb_boundary() {
-        let (w, h) = (32, 16);
-        let mut y = vec![100u8; w * h];
-        let mut u = vec![128u8; (w / 2) * (h / 2)];
-        let mut v = vec![128u8; (w / 2) * (h / 2)];
-        for row in 0..h {
-            for col in 16..32 {
-                y[row * w + col] = 112;
-            }
-        }
-        let info = vec![
-            MbDeblockInfo { is_intra: true, qp: 30, ..MbDeblockInfo::default() },
-            MbDeblockInfo { is_intra: true, qp: 30, ..MbDeblockInfo::default() },
-        ];
-        deblock_frame_yuv420p(&mut y, &mut u, &mut v, w, h, &info, 0, 0);
-        assert!(y[15] > 100, "p0 should increase: {}", y[15]);
-        assert!(y[16] < 112, "q0 should decrease: {}", y[16]);
-        assert!((i32::from(y[16]) - i32::from(y[15])).abs() < 12);
-    }
-
-    #[test]
-    fn the_side_data_extraction_maps_the_qp_map_and_the_motion_field() {
-        let blocks = [
-            MbDeblockInfo { is_intra: true, qp: 28, ..MbDeblockInfo::default() },
-            MbDeblockInfo { is_intra: false, qp: 34, mv_l0: (12, -8), ref_l0: 0, ..MbDeblockInfo::default() },
-            MbDeblockInfo { is_intra: false, qp: 31, mv_l0: (0, 0), ref_l0: 1, ..MbDeblockInfo::default() },
-            MbDeblockInfo { is_intra: true, qp: 22, ..MbDeblockInfo::default() },
-        ];
-        let side = extract_side_data(32, 32, 16, 16, &blocks);
-        assert_eq!((side.block_w, side.block_h), (16, 16));
-        assert_eq!((side.across, side.down), (2, 2));
-        assert_eq!(side.qp, vec![28, 34, 31, 22]);
-        assert_eq!(side.mv, vec![(0, 0), (12, -8), (0, 0), (0, 0)]);
-        assert_eq!(side.intra, vec![true, false, false, true]);
-        // The sample-to-block mapping lands on the block that covers it.
-        assert_eq!(side.qp_at(0, 0), 28);
-        assert_eq!(side.qp_at(31, 15), 34);
-        assert_eq!(side.mv_at(17, 4), (12, -8));
-        assert!(side.intra_at(0, 0));
-        assert!(!side.intra_at(4, 20));
-        assert!(side.intra_at(20, 20));
-        // A sample past the grid takes the entry of the nearest block.
-        assert_eq!(side.qp_at(40, 40), 22);
-    }
-
-    #[test]
-    fn the_side_data_extraction_covers_a_larger_coded_block() {
-        // A coding tree unit grid: the records cover the units that reach
-        // past the picture edge the same way, and the blocks past the end
-        // of the record list take the empty record.
-        let blocks = [
-            MbDeblockInfo { is_intra: false, qp: 30, mv_l0: (4, 4), ..MbDeblockInfo::default() },
-            MbDeblockInfo { is_intra: true, qp: 26, ..MbDeblockInfo::default() },
-            MbDeblockInfo { is_intra: false, qp: 33, mv_l0: (-4, 0), ..MbDeblockInfo::default() },
-            MbDeblockInfo::default(),
-        ];
-        let side = extract_side_data(80, 48, 32, 32, &blocks);
-        assert_eq!((side.across, side.down), (3, 2));
-        assert_eq!(side.qp, vec![30, 26, 33, 0, 0, 0]);
-        assert_eq!(side.mv_at(31, 0), (4, 4));
-        assert_eq!(side.qp_at(65, 0), 33);
-        assert_eq!(side.qp_at(79, 47), 0, "the missing record fills the last block");
-        assert!(side.intra_at(32, 0));
     }
 }

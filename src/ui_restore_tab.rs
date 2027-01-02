@@ -7,14 +7,13 @@
 // ui.rs; matches the existing dark-slate PANEL/FIELD/CYAN/AMBER UI style with
 // segmented button groups, toggles, and layered sub-pages (no scrolling and no
 // dropdown menus).
-use crate::dazzle_restore_widgets::{RecipeRow, RestorePresetsSurface, VhsRestoreSurface};
-use crate::legacy_intake;
+use crate::restore_widgets::{RecipeRow, RestorePresetsSurface, VhsRestoreSurface};
 use crate::restore_presets::{Plan, Refinement};
 use crate::vhs_calibration;
 use crate::vhs_restore::{self, HeadSwitch, Report};
 
 /// Which of the four tape works the page carries.
-#[derive(PartialEq, Clone, Copy, Default)]
+#[derive(PartialEq, Clone, Copy, Default, Debug)]
 enum RestoreMode {
     /// The legacy intake survey of a tape or legacy disc media file.
     #[default]
@@ -33,9 +32,9 @@ enum VhsSubPage {
     /// Source/output paths, field order, deinterlace, head switch, and chroma alignment.
     #[default]
     Capture,
-    /// Motion threshold, luma/chroma/temporal denoise, tracking, jitter limit, workers, and advisor file.
+    /// Motion threshold, luma/chroma/temporal denoise, tracking, jitter limit, workers, advisor file, and time-base correction.
     Picture,
-    /// Hum frequency & harmonics, broadband hiss, click repair & threshold, and DC offset removal.
+    /// Hum frequency & harmonics, broadband hiss, wow & flutter, click repair & threshold, and DC offset removal.
     Sound,
 }
 
@@ -93,6 +92,7 @@ struct RestorePanel {
     vhs_workers_text: String,
     vhs_hum_text: String,
     vhs_hiss_text: String,
+    vhs_wow_flutter_text: String,
     vhs_click_threshold_text: String,
     /// Optional field order selected before a capture is loaded.
     pending_field_order: Option<String>,
@@ -158,6 +158,7 @@ impl Default for RestorePanel {
             vhs_workers_text: defaults.workers.to_string(),
             vhs_hum_text: "auto".to_owned(),
             vhs_hiss_text: format!("{}", defaults.sound.hiss),
+            vhs_wow_flutter_text: format!("{}", defaults.sound.wow_flutter),
             vhs_click_threshold_text: format!("{}", defaults.sound.click_threshold),
             pending_field_order: None,
             original_frames: Vec::new(),
@@ -464,7 +465,8 @@ impl App {
             self.restore.intake_result = "Enter the tape path first".into();
             return Ok(());
         }
-        match legacy_intake::operation(&serde_json::json!({"source": source})) {
+        let request = serde_json::json!({"source": source});
+        match crate::engine_cli::gui_operation("legacy_intake", &request.to_string()) {
             Ok(answer) => self.restore.intake_result = restore_intake_answer(&answer),
             Err(error) => self.restore.intake_result = error,
         }
@@ -635,6 +637,8 @@ impl App {
         self.restore.vhs.set_hum(&hum)?;
         let hiss = self.restore.vhs_hiss_text.trim().to_owned();
         self.restore.vhs.set_hiss(&hiss)?;
+        let wow_flutter = self.restore.vhs_wow_flutter_text.trim().to_owned();
+        self.restore.vhs.set_wow_flutter(&wow_flutter)?;
         let click_th = self.restore.vhs_click_threshold_text.trim().to_owned();
         self.restore.vhs.set_click_threshold(&click_th)?;
         Ok(())
@@ -1103,6 +1107,10 @@ impl App {
                 self.restore.editing = "vhs_hiss".into();
                 return Ok(());
             }
+            "restore:vhs:field:wow_flutter" => {
+                self.restore.editing = "vhs_wow_flutter".into();
+                return Ok(());
+            }
             "restore:vhs:field:click_threshold" => {
                 self.restore.editing = "vhs_click_threshold".into();
                 return Ok(());
@@ -1153,6 +1161,7 @@ impl App {
                     self.restore.vhs_head_switch_text = value.to_owned();
                 }
                 "chroma_alignment" => self.restore.vhs.set_chroma_alignment(value)?,
+                "tbc" => self.restore.vhs.set_tbc(value)?,
                 "motion" => {
                     self.restore.vhs.set_motion(value)?;
                     self.restore.vhs_motion_text = value.to_owned();
@@ -1241,6 +1250,7 @@ impl App {
             "vhs_tune" => &mut self.restore.vhs_tune,
             "vhs_hum" => &mut self.restore.vhs_hum_text,
             "vhs_hiss" => &mut self.restore.vhs_hiss_text,
+            "vhs_wow_flutter" => &mut self.restore.vhs_wow_flutter_text,
             "vhs_click_threshold" => &mut self.restore.vhs_click_threshold_text,
             _ => return,
         };
@@ -1290,6 +1300,7 @@ impl App {
             "vhs_tune" => self.restore.vhs_tune.clone(),
             "vhs_hum" => self.restore.vhs_hum_text.clone(),
             "vhs_hiss" => self.restore.vhs_hiss_text.clone(),
+            "vhs_wow_flutter" => self.restore.vhs_wow_flutter_text.clone(),
             "vhs_click_threshold" => self.restore.vhs_click_threshold_text.clone(),
             _ => String::new(),
         };
@@ -1309,6 +1320,23 @@ impl App {
             },
             if active { 2 } else { 0 },
         );
+        if active {
+            self.record_text_caret(
+                c,
+                x,
+                y + 18,
+                w,
+                30,
+                x + 4,
+                y + 18,
+                (w - 8).max(20),
+                30,
+                &value,
+                13,
+                true,
+                true,
+            );
+        }
     }
 
     /// One row of choice buttons: the label above, the values below.
@@ -1801,6 +1829,20 @@ impl App {
                     "vhs_tune",
                     "Advisor JSON file (optional)",
                 );
+                row += 56;
+                let tbc_on = self.restore.vhs.settings().picture.tbc;
+                self.restore_options(
+                    c,
+                    x,
+                    row,
+                    half,
+                    "Time base correction",
+                    &[
+                        ("restore:vhs:option:tbc:off", "off"),
+                        ("restore:vhs:option:tbc:on", "on"),
+                    ],
+                    |v| tbc_on == (v == "on"),
+                );
                 row += 66;
             }
             VhsSubPage::Sound => {
@@ -1891,6 +1933,16 @@ impl App {
                         ("restore:vhs:option:dc:on", "on"),
                     ],
                     |v| dc_on == (v == "on"),
+                );
+                row += 56;
+                self.restore_field(
+                    c,
+                    x,
+                    row,
+                    half,
+                    "restore:vhs:field:wow_flutter",
+                    "vhs_wow_flutter",
+                    "Wow & flutter (0-1)",
                 );
                 row += 66;
             }

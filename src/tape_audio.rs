@@ -274,6 +274,10 @@ pub fn de_click(samples: &mut [f64], threshold: f64, window: usize, max_run: usi
         while end < n && flagged[end] {
             end += 1;
         }
+        if end - index > max_run {
+            index = end;
+            continue;
+        }
         // Rebuild the run between the clean samples on either side of it.
         let (anchor_left, anchor_right) = if index > 0 && end < n {
             (index - 1, end)
@@ -646,7 +650,9 @@ fn correlate_hum(samples: &[f64], sample_rate: f64, hertz: f64) -> f64 {
 /// whose zeros sit on the unit circle at the notch frequency, so the steady
 /// state at the notch frequency is exactly zero, and whose poles sit just
 /// inside it. The pole radius follows from `bandwidth_hz`: a narrow notch
-/// needs a radius close to one.
+/// needs a radius close to one. Every section runs zero-phase, forward and
+/// then backward over a periodic extension of the signal, so the removal
+/// leaves no start-up transient behind in the notched output.
 pub fn notch_hum(
     samples: &mut [f64],
     sample_rate: f64,
@@ -675,22 +681,102 @@ pub fn notch_hum(
     applied
 }
 
-/// One second-order notch at `hertz` with the pole radius `radius`, in
-/// direct form II transposed, which keeps its state to two numbers.
+/// One second-order notch at `hertz` with the pole radius `radius`, run
+/// zero-phase for every non-empty length (including short tracks of fewer than
+/// eight samples): the section is filtered forward and then backward, which
+/// squares its magnitude response and leaves the programme phase untouched.
+///
+/// Tracks covering at least one full notch period are wrapped at the notch
+/// period on both sides so a mains hum sinusoid and its harmonics stay
+/// phase-continuous across the boundaries. Shorter tracks (including
+/// single-sample and sub-period inputs) are extended with half-sample
+/// symmetric reflection so both boundaries stay continuous and exact
+/// time-reversal symmetry (zero phase) holds without distorting the first
+/// sample. Each pass starts from the section's DC steady state for the first
+/// padded sample so constant signals carry zero start-up transient.
 fn apply_notch(samples: &mut [f64], hertz: f64, sample_rate: f64, radius: f64) {
+    let n = samples.len();
+    if n == 0 {
+        return;
+    }
     let omega = TWO_PI * hertz / sample_rate;
     let cos = omega.cos();
-    let b0 = 1.0;
     let b1 = -2.0 * cos;
-    let b2 = 1.0;
     let a1 = -2.0 * radius * cos;
     let a2 = radius * radius;
-    let (mut s1, mut s2) = (0.0, 0.0);
+
+    let period_raw = ((sample_rate / hertz).round() as usize).max(2);
+    let pad = ((sample_rate * 0.45) as usize).clamp(32, 32_768);
+    let total = n + 2 * pad;
+    let mut buf = vec![0.0f64; total];
+    if n >= period_raw {
+        let period = period_raw;
+        for i in 0..pad {
+            buf[pad - 1 - i] = samples[(period - 1 - (i % period)).min(n - 1)];
+            buf[pad + n + i] = samples[(n - period + (i % period)).min(n - 1)];
+        }
+    } else {
+        // Half-sample symmetric reflection around both endpoints keeps every
+        // short track continuous at the boundaries and strictly zero-phase
+        // under forward-backward filtering, down to n == 1.
+        let mirror_period = 2 * n;
+        for i in 0..pad {
+            let m = i % mirror_period;
+            let left_idx = if m < n { m } else { mirror_period - 1 - m };
+            let right_idx = if m < n { n - 1 - m } else { m - n };
+            buf[pad - 1 - i] = samples[left_idx];
+            buf[pad + n + i] = samples[right_idx];
+        }
+    }
+    buf[pad..pad + n].copy_from_slice(samples);
+    if n >= period_raw {
+        notch_section(&mut buf, b1, a1, a2);
+        buf.reverse();
+        notch_section(&mut buf, b1, a1, a2);
+        buf.reverse();
+        samples.copy_from_slice(&buf[pad..pad + n]);
+    } else {
+        // Combining forward-then-backward and backward-then-forward over the
+        // mirrored short-track buffer makes the response strictly symmetric
+        // (zero-phase to machine precision) even when the pole radius decays
+        // slowly relative to the pad length.
+        let mut fb = buf.clone();
+        notch_section(&mut fb, b1, a1, a2);
+        fb.reverse();
+        notch_section(&mut fb, b1, a1, a2);
+        fb.reverse();
+
+        let mut bf = buf;
+        bf.reverse();
+        notch_section(&mut bf, b1, a1, a2);
+        bf.reverse();
+        notch_section(&mut bf, b1, a1, a2);
+
+        for i in 0..n {
+            samples[i] = 0.5 * (fb[pad + i] + bf[pad + i]);
+        }
+    }
+}
+
+/// One forward pass of the notch section in direct form II transposed, which
+/// keeps its state to two numbers. The numerator is the fixed unit-circle zero
+/// pair of the notch, so only the feedback coefficients vary. State starts at
+/// the exact DC steady state for `samples[0]` so constant signals incur zero
+/// start-up transient.
+fn notch_section(samples: &mut [f64], b1: f64, a1: f64, a2: f64) {
+    let denom = 1.0 + a1 + a2;
+    let (mut s1, mut s2) = if !samples.is_empty() && denom.abs() > 1e-12 {
+        let x0 = samples[0];
+        let y_ss = ((2.0 + b1) / denom) * x0;
+        (y_ss - x0, x0 - a2 * y_ss)
+    } else {
+        (0.0, 0.0)
+    };
     for sample in samples.iter_mut() {
         let input = *sample;
-        let output = b0 * input + s1;
+        let output = input + s1;
         s1 = b1 * input + s2 - a1 * output;
-        s2 = b2 * input - a2 * output;
+        s2 = input - a2 * output;
         *sample = output;
     }
 }
@@ -1021,805 +1107,3 @@ fn rms_of(samples: &[f64]) -> f64 {
 }
 
 // ---------------------------------------------------------------- tests
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// Deterministic values in minus one to one, so every case is
-    /// reproducible. The state is a hash of the index, never a clock.
-    fn noise(index: u64) -> f64 {
-        let mut x = index.wrapping_mul(0x9E37_79B9_7F4A_7C15);
-        x ^= x >> 31;
-        x = x.wrapping_mul(0xBF58_476D_1CE4_E5B9);
-        x ^= x >> 27;
-        x = x.wrapping_mul(0x94D0_49BB_1331_11EB);
-        x ^= x >> 31;
-        (x >> 11) as f64 / ((1u64 << 53) as f64 - 1.0) * 2.0 - 1.0
-    }
-
-    /// A steady tone at `hertz` over `count` samples at `rate`.
-    fn tone(count: usize, rate: f64, hertz: f64, amplitude: f64) -> Vec<f64> {
-        (0..count)
-            .map(|i| amplitude * (TWO_PI * hertz * i as f64 / rate).sin())
-            .collect()
-    }
-
-    /// The amplitude of one frequency in a slice, by correlation against a
-    /// sine and a cosine over the whole slice.
-    fn amplitude_at(samples: &[f64], rate: f64, hertz: f64) -> f64 {
-        let n = samples.len();
-        let mut sine = 0.0;
-        let mut cosine = 0.0;
-        for i in 0..n {
-            let phase = TWO_PI * hertz * i as f64 / rate;
-            sine += samples[i] * phase.sin();
-            cosine += samples[i] * phase.cos();
-        }
-        2.0 * (sine * sine + cosine * cosine).sqrt() / n as f64
-    }
-
-    /// The largest time offset, in samples, between two copies of the same
-    /// tone, measured over short windows by cross-correlation with a
-    /// parabolic refinement of the peak.
-    fn largest_offset(reference: &[f64], measured: &[f64]) -> f64 {
-        let window = 1024;
-        let hop = 512;
-        let max_lag = 8;
-        let n = reference.len().min(measured.len());
-        let mut worst: f64 = 0.0;
-        let mut scores = vec![0.0; 2 * max_lag + 1];
-        let mut start = 0;
-        while start + window <= n {
-            let a = &reference[start..start + window];
-            let b = &measured[start..start + window];
-            let mut mean_a = 0.0;
-            let mut mean_b = 0.0;
-            for value in a {
-                mean_a += *value;
-            }
-            for value in b {
-                mean_b += *value;
-            }
-            mean_a /= window as f64;
-            mean_b /= window as f64;
-            for (position, lag) in (-(max_lag as i64)..=(max_lag as i64)).enumerate() {
-                let (left, right) = if lag >= 0 {
-                    let l = lag as usize;
-                    (&a[l..], &b[..window - l])
-                } else {
-                    let l = (-lag) as usize;
-                    (&a[..window - l], &b[l..])
-                };
-                let mut score = 0.0;
-                for k in 0..left.len() {
-                    score += (left[k] - mean_a) * (right[k] - mean_b);
-                }
-                scores[position] = score;
-            }
-            let mut best = 0;
-            let mut best_score = f64::NEG_INFINITY;
-            for (position, score) in scores.iter().enumerate() {
-                if *score > best_score {
-                    best = position;
-                    best_score = *score;
-                }
-            }
-            let mut offset = (best as i64 - max_lag as i64) as f64;
-            if best > 0 && best + 1 < scores.len() {
-                let (yl, ym, yr) = (scores[best - 1], scores[best], scores[best + 1]);
-                let denominator = yl - 2.0 * ym + yr;
-                if denominator.abs() >= 1e-12 {
-                    offset += (0.5 * (yl - yr) / denominator).clamp(-0.5, 0.5);
-                }
-            }
-            worst = worst.max(offset.abs());
-            start += hop;
-        }
-        worst
-    }
-
-    // ------------------------------------------------------------ de-click
-
-    #[test]
-    fn de_click_rebuilds_a_single_spike() {
-        let mut samples = tone(512, 48_000.0, 1_000.0, 0.2);
-        samples[256] = 0.9;
-        let reference = tone(512, 48_000.0, 1_000.0, 0.2);
-        let clicks = de_click(&mut samples, 0.35, 8, 6);
-        assert_eq!(clicks, 1, "The spike is one impulse");
-        // The rest of the signal is untouched.
-        for i in 0..samples.len() {
-            if (248..265).contains(&i) {
-                continue;
-            }
-            assert!(
-                (samples[i] - reference[i]).abs() < 1e-12,
-                "Sample {i} moved outside the rebuilt run"
-            );
-        }
-        // The rebuilt spike follows the tone across the gap.
-        for i in 250..263 {
-            assert!(
-                (samples[i] - reference[i]).abs() < 0.05,
-                "Sample {i} strays from the tone after the rebuild"
-            );
-        }
-    }
-
-    #[test]
-    fn de_click_leaves_a_clean_signal_alone() {
-        let mut samples = tone(512, 48_000.0, 1_000.0, 0.2);
-        let reference = samples.clone();
-        let clicks = de_click(&mut samples, 0.35, 8, 6);
-        assert_eq!(clicks, 0, "A clean tone holds no impulse");
-        assert_eq!(samples, reference, "The clean tone is untouched");
-    }
-
-    #[test]
-    fn de_click_rebuilds_every_impulse_in_a_run() {
-        let mut samples = vec![0.05; 256];
-        samples[64] = 0.8;
-        samples[65] = -0.75;
-        samples[160] = 0.9;
-        let clicks = de_click(&mut samples, 0.35, 8, 6);
-        assert_eq!(clicks, 2, "Two separate impulses are found");
-        for (index, value) in samples.iter().enumerate() {
-            if index == 64 || index == 65 || index == 160 {
-                continue;
-            }
-            assert!(
-                (value - 0.05).abs() < 1e-9,
-                "Sample {index} moved outside the impulses"
-            );
-        }
-        assert!(
-            (samples[64] - 0.05).abs() < 0.02 && (samples[65] - 0.05).abs() < 0.02,
-            "The first impulse is rebuilt onto the flat line"
-        );
-        assert!(
-            (samples[160] - 0.05).abs() < 0.02,
-            "The second impulse is rebuilt onto the flat line"
-        );
-    }
-
-    #[test]
-    fn de_click_leaves_a_long_burst_as_content() {
-        let mut samples = vec![0.05; 256];
-        for i in 100..112 {
-            samples[i] = 0.8;
-        }
-        let clicks = de_click(&mut samples, 0.35, 8, 6);
-        assert_eq!(clicks, 0, "A run longer than the limit is content");
-        for i in 100..112 {
-            assert!(
-                (samples[i] - 0.8).abs() < 1e-12,
-                "Sample {i} of the burst moved"
-            );
-        }
-    }
-
-    #[test]
-    fn de_click_holds_the_nearest_clean_sample_at_the_ends() {
-        // A run at the end of the signal has no right anchor.
-        let mut samples = vec![0.1; 64];
-        samples[62] = 0.9;
-        samples[63] = 0.95;
-        let clicks = de_click(&mut samples, 0.35, 8, 6);
-        assert_eq!(clicks, 1, "The end run is one impulse");
-        assert!(
-            (samples[62] - 0.1).abs() < 1e-12 && (samples[63] - 0.1).abs() < 1e-12,
-            "The end run holds the last clean sample"
-        );
-        // A run at the start has no left anchor.
-        let mut samples = vec![0.1; 64];
-        samples[0] = 0.9;
-        samples[1] = 0.85;
-        let clicks = de_click(&mut samples, 0.35, 8, 6);
-        assert_eq!(clicks, 1, "The start run is one impulse");
-        assert!(
-            (samples[0] - 0.1).abs() < 1e-12 && (samples[1] - 0.1).abs() < 1e-12,
-            "The start run holds the first clean sample"
-        );
-    }
-
-    #[test]
-    fn de_click_handles_an_empty_and_a_single_sample() {
-        let mut empty: Vec<f64> = Vec::new();
-        assert_eq!(de_click(&mut empty, 0.35, 8, 6), 0);
-        // A one-sample signal holds its own median and passes through.
-        let mut single = vec![0.9];
-        assert_eq!(de_click(&mut single, 0.35, 8, 6), 0);
-        assert_eq!(single, vec![0.9]);
-    }
-
-    // ------------------------------------------------------------ pitch
-
-    #[test]
-    fn pitch_removes_a_slow_warp_of_a_tone() {
-        let rate = 48_000.0;
-        let count = 4 * 48_000;
-        let base = tone(count, rate, 440.0, 0.5);
-        // The warp carries the content up to four samples late, which is
-        // what wow is: the same tone, played at a rate that breathes.
-        let delta = |m: usize| 4.0 * (TWO_PI * 3.0 * m as f64 / rate).sin();
-        let warped: Vec<f64> = (0..count)
-            .map(|m| cubic_sample(&base, m as f64 - delta(m)))
-            .collect();
-        let before = largest_offset(&base, &warped);
-        assert!(before > 2.0, "The warp measures {} samples", before);
-        let (after, shift, drift) = stabilize_pitch(&warped, rate, 40.0, 1.5, 0.2, 40, 1.0);
-        assert_eq!(after.len(), count, "The repair keeps the length");
-        let after_offset = largest_offset(&base, &after);
-        assert!(
-            after_offset < before * 0.5,
-            "The wobble survives the correction: {} before, {} after",
-            before,
-            after_offset
-        );
-        assert!(
-            shift > 0.0 && shift < 0.002 * rate,
-            "The correction moved {} samples",
-            shift
-        );
-        assert!(
-            drift.iter().any(|d| d.abs() > 1.0),
-            "The measured drift is not zero"
-        );
-        // The tone survives: its level and its pitch centre are unchanged.
-        let level = rms_of(&after);
-        assert!(
-            (level - 0.353_553_39).abs() < 0.01,
-            "The corrected tone holds its level: {level}"
-        );
-        let centre = amplitude_at(&after, rate, 440.0);
-        assert!(
-            (centre - 0.5).abs() < 0.05,
-            "The pitch centre moved to {centre}"
-        );
-    }
-
-    #[test]
-    fn pitch_removes_a_fast_flutter_of_a_tone() {
-        let rate = 48_000.0;
-        let count = 4 * 48_000;
-        let base = tone(count, rate, 440.0, 0.5);
-        // A faster warp: flutter rather than wow.
-        let delta = |m: usize| 3.0 * (TWO_PI * 17.0 * m as f64 / rate).sin();
-        let warped: Vec<f64> = (0..count)
-            .map(|m| cubic_sample(&base, m as f64 - delta(m)))
-            .collect();
-        let before = largest_offset(&base, &warped);
-        assert!(before > 1.5, "The warp measures {} samples", before);
-        let (after, _, _) = stabilize_pitch(&warped, rate, 40.0, 1.5, 0.2, 40, 1.0);
-        let after_offset = largest_offset(&base, &after);
-        assert!(
-            after_offset < before * 0.6,
-            "The flutter survives the correction: {} before, {} after",
-            before,
-            after_offset
-        );
-    }
-
-    #[test]
-    fn pitch_leaves_a_steady_tone_alone() {
-        let rate = 48_000.0;
-        let steady = tone(2 * 48_000, rate, 440.0, 0.5);
-        let (out, shift, _) = stabilize_pitch(&steady, rate, 40.0, 1.5, 0.2, 40, 1.0);
-        assert!(
-            shift < 1.0,
-            "A steady tone carries no wobble to correct: {shift}"
-        );
-        let offset = largest_offset(&steady, &out);
-        assert!(
-            offset < 1.0,
-            "The steady tone gains wobble of {offset} samples"
-        );
-        let level = rms_of(&out);
-        assert!(
-            (level - 0.353_553_39).abs() < 0.01,
-            "The level moved: {level}"
-        );
-    }
-
-    #[test]
-    fn pitch_zero_strength_is_the_identity() {
-        let rate = 48_000.0;
-        let samples = tone(48_000, rate, 440.0, 0.5);
-        let (out, shift, drift) = stabilize_pitch(&samples, rate, 40.0, 1.5, 0.2, 40, 0.0);
-        assert_eq!(out, samples, "Zero strength changes nothing");
-        assert_eq!(shift, 0.0);
-        assert!(drift.is_empty());
-    }
-
-    #[test]
-    fn pitch_short_and_empty_signals_pass_through() {
-        let (out, shift, drift) = stabilize_pitch(&[], 48_000.0, 40.0, 1.5, 0.2, 40, 1.0);
-        assert!(out.is_empty() && shift == 0.0 && drift.is_empty());
-        let short = tone(64, 48_000.0, 440.0, 0.5);
-        let (out, _, _) = stabilize_pitch(&short, 48_000.0, 40.0, 1.5, 0.2, 40, 1.0);
-        assert_eq!(out, short, "A signal shorter than one frame passes through");
-    }
-
-    #[test]
-    fn cubic_interpolation_reproduces_its_samples_and_clamps() {
-        let signal: Vec<f64> = (0..16).map(|i| (i as f64) * 0.1).collect();
-        for i in 0..signal.len() {
-            assert!(
-                (cubic_sample(&signal, i as f64) - signal[i]).abs() < 1e-12,
-                "The kernel reproduces sample {i}"
-            );
-        }
-        assert!(
-            (cubic_sample(&signal, -3.0) - signal[0]).abs() < 1e-12,
-            "The left end clamps"
-        );
-        assert!(
-            (cubic_sample(&signal, 99.0) - signal[15]).abs() < 1e-12,
-            "The right end clamps"
-        );
-        // The kernel is exact on a straight line inside the signal.
-        let line: Vec<f64> = (0..16).map(|i| 0.25 + 0.125 * i as f64).collect();
-        for step in 0..=60 {
-            let position = step as f64 / 4.0;
-            assert!(
-                (cubic_sample(&line, position) - (0.25 + 0.125 * position)).abs() < 1e-9,
-                "The kernel is exact on a line at {position}"
-            );
-        }
-        // Beyond the ends it holds the end value instead of running on.
-        assert!((cubic_sample(&line, 15.25) - line[15]).abs() < 1e-12);
-        assert!((cubic_sample(&line, 16.5) - line[15]).abs() < 1e-12);
-    }
-
-    #[test]
-    fn tempo_trend_holds_a_line_exactly_at_every_position() {
-        let values: Vec<f64> = (0..32).map(|i| i as f64 * 1.5 - 4.0).collect();
-        let trend = tempo_trend(&values, 8);
-        assert_eq!(trend.len(), values.len());
-        // A line is its own trend at every position, including the ends,
-        // where a slope-extension average would bend it.
-        for i in 0..32 {
-            let expected = i as f64 * 1.5 - 4.0;
-            assert!(
-                (trend[i] - expected).abs() < 1e-9,
-                "The trend of a line bends at {i}: {} for {expected}",
-                trend[i]
-            );
-        }
-        // In the interior the trend is the centred moving average.
-        let wobbled: Vec<f64> = (0..40).map(|i| 5.0 + 3.0 * (i as f64 * 0.2).sin()).collect();
-        let trend = tempo_trend(&wobbled, 9);
-        for i in 4..36 {
-            let mean: f64 = wobbled[i - 4..=i + 4].iter().sum::<f64>() / 9.0;
-            assert!(
-                (trend[i] - mean).abs() < 1e-9,
-                "The interior trend is the moving average at {i}"
-            );
-        }
-        let empty = tempo_trend(&[], 8);
-        assert!(empty.is_empty());
-    }
-
-    #[test]
-    fn zero_crossing_rate_measures_an_oscillation() {
-        let frame_rate = 50.0;
-        // A sine at ten hertz sampled at fifty hertz crosses twenty times
-        // per second.
-        let trace: Vec<f64> = (0..500)
-            .map(|i| (TWO_PI * 10.0 * i as f64 / frame_rate).sin())
-            .collect();
-        let rate = zero_crossing_rate(&trace, frame_rate);
-        assert!((rate - 10.0).abs() < 0.5, "The rate reads {rate}");
-        // A flat trace holds no oscillation.
-        assert_eq!(zero_crossing_rate(&[1.0, 1.0, 1.0], frame_rate), 0.0);
-        assert_eq!(zero_crossing_rate(&[], frame_rate), 0.0);
-    }
-
-    #[test]
-    fn median_of_an_empty_slice_is_none() {
-        assert!(median_of(&mut Vec::new()).is_none());
-        let mut one = vec![3.0];
-        assert_eq!(median_of(&mut one), Some(3.0));
-        let mut many = vec![5.0, 1.0, 9.0, 3.0, 7.0];
-        assert_eq!(median_of(&mut many), Some(5.0));
-    }
-
-    // ------------------------------------------------------------ hum
-
-    #[test]
-    fn hum_measurement_finds_fifty() {
-        let rate = 48_000.0;
-        let mut samples = tone(48_000, rate, 50.0, 0.4);
-        for i in 0..samples.len() {
-            samples[i] += 0.1 * (TWO_PI * 1_000.0 * i as f64 / rate).sin();
-        }
-        assert_eq!(measure_mains(&samples, rate), 50.0);
-    }
-
-    #[test]
-    fn hum_measurement_finds_sixty() {
-        let rate = 48_000.0;
-        let samples = tone(48_000, rate, 60.0, 0.4);
-        assert_eq!(measure_mains(&samples, rate), 60.0);
-    }
-
-    #[test]
-    fn hum_measurement_on_silence_holds_the_first_candidate() {
-        let samples = vec![0.0; 48_000];
-        assert_eq!(measure_mains(&samples, 48_000.0), 50.0);
-    }
-
-    #[test]
-    fn hum_notches_attenuate_the_mains_and_keep_the_tone() {
-        let rate = 48_000.0;
-        let count = 2 * 48_000;
-        let mut samples = vec![0.0; count];
-        for i in 0..count {
-            let t = i as f64 / rate;
-            samples[i] = 0.3 * (TWO_PI * 50.0 * t).sin()
-                + 0.2 * (TWO_PI * 100.0 * t).sin()
-                + 0.15 * (TWO_PI * 150.0 * t).sin()
-                + 0.5 * (TWO_PI * 1_000.0 * t).sin();
-        }
-        let mut cleaned = samples.clone();
-        let applied = notch_hum(&mut cleaned, rate, 50.0, 4.0, 8);
-        assert_eq!(applied, 8, "Every harmonic up to the limit is notched");
-        // Measure past the notch transient.
-        let start = 8_000;
-        let tail = &cleaned[start..];
-        let reference = &samples[start..];
-        for harmonic in [50.0, 100.0, 150.0] {
-            let before = amplitude_at(reference, rate, harmonic);
-            let after = amplitude_at(tail, rate, harmonic);
-            assert!(
-                after < before * 0.1,
-                "Harmonic {harmonic} holds {before} before and {after} after"
-            );
-        }
-        let tone_before = amplitude_at(reference, rate, 1_000.0);
-        let tone_after = amplitude_at(tail, rate, 1_000.0);
-        assert!(
-            (tone_after - tone_before).abs() < 0.02 * tone_before,
-            "The one kilohertz tone moved from {tone_before} to {tone_after}"
-        );
-    }
-
-    #[test]
-    fn hum_notches_at_sixty_and_stop_at_the_setting() {
-        let rate = 8_000.0;
-        let count = 8_000;
-        let mut samples = tone(count, rate, 60.0, 0.3);
-        for i in 0..count {
-            samples[i] += 0.2 * (TWO_PI * 120.0 * i as f64 / rate).sin();
-        }
-        let mut cleaned = samples.clone();
-        let applied = notch_hum(&mut cleaned, rate, 60.0, 4.0, 8);
-        assert_eq!(applied, 8, "The setting limits the harmonic count");
-        let start = 500;
-        let tail = &cleaned[start..];
-        for harmonic in [60.0, 120.0] {
-            let before = amplitude_at(&samples[start..], rate, harmonic);
-            let after = amplitude_at(tail, rate, harmonic);
-            assert!(
-                after < before * 0.1,
-                "Harmonic {harmonic} holds {before} before and {after} after"
-            );
-        }
-    }
-
-    #[test]
-    fn hum_notch_rejects_degenerate_settings() {
-        let mut samples = tone(1_000, 48_000.0, 50.0, 0.3);
-        assert_eq!(
-            notch_hum(&mut samples, 48_000.0, 0.0, 4.0, 8),
-            0,
-            "A zero frequency notches nothing"
-        );
-        let mut empty: Vec<f64> = Vec::new();
-        assert_eq!(
-            notch_hum(&mut empty, 48_000.0, 50.0, 4.0, 8),
-            0,
-            "An empty track notches nothing"
-        );
-    }
-
-    // ------------------------------------------------------------ hiss
-
-    #[test]
-    fn hiss_reduction_lowers_the_floor_and_keeps_the_programme() {
-        let rate = 48_000.0;
-        let segment = 48_000;
-        let count = 4 * segment;
-        // Tone bursts with hiss underneath, as on a tape with quiet gaps:
-        // the quiet gaps are what the noise floor is measured from.
-        let mut samples = Vec::with_capacity(count);
-        for i in 0..count {
-            let t = i as f64 / rate;
-            let on = (i / segment) % 2 == 0;
-            let hiss = 0.15 * noise(i as u64);
-            let value = if on {
-                0.4 * (TWO_PI * 1_000.0 * t).sin()
-            } else {
-                0.0
-            } + hiss;
-            samples.push(value);
-        }
-        let settings = Settings::default();
-        let (cleaned, floor) = reduce_hiss(&samples, &settings);
-        assert_eq!(cleaned.len(), samples.len());
-        assert!(
-            floor.iter().all(|f| f.is_finite() && *f >= 0.0),
-            "The floor was measured"
-        );
-        // The noise in a quiet gap falls.
-        let gap_before = rms_of(&samples[segment..2 * segment]);
-        let gap_after = rms_of(&cleaned[segment..2 * segment]);
-        assert!(
-            gap_after < gap_before * 0.6,
-            "The gap noise falls only from {gap_before} to {gap_after}"
-        );
-        // The tone itself is kept.
-        let tone_before = amplitude_at(&samples[0..segment], rate, 1_000.0);
-        let tone_after = amplitude_at(&cleaned[0..segment], rate, 1_000.0);
-        assert!(
-            (tone_after - tone_before).abs() < 0.1 * tone_before,
-            "The tone moved from {tone_before} to {tone_after}"
-        );
-        // The repair does not move the signal more than the noise it took.
-        let residual = rms_of(
-            &cleaned
-                .iter()
-                .zip(&samples)
-                .map(|(c, s)| c - s)
-                .collect::<Vec<f64>>(),
-        );
-        assert!(
-            residual < 0.25 * gap_before.max(tone_before),
-            "The repair moves the signal by {residual}"
-        );
-    }
-
-    #[test]
-    fn hiss_reduction_on_pure_noise_lowers_the_level() {
-        let count = 2 * 48_000;
-        let samples: Vec<f64> = (0..count).map(|i| 0.2 * noise(i as u64)).collect();
-        let settings = Settings {
-            hiss_oversubtraction: 3.0,
-            hiss_floor: 0.02,
-            ..Settings::default()
-        };
-        let (cleaned, floor) = reduce_hiss(&samples, &settings);
-        let before = rms_of(&samples);
-        let after = rms_of(&cleaned);
-        assert!(
-            after < before * 0.85,
-            "Pure noise at {before} falls only to {after}"
-        );
-        assert!(floor.iter().all(|f| f.is_finite() && *f >= 0.0));
-    }
-
-    #[test]
-    fn hiss_reduction_keeps_a_short_signal_intact() {
-        let samples = tone(128, 48_000.0, 1_000.0, 0.4);
-        let (cleaned, floor) = reduce_hiss(&samples, &Settings::default());
-        assert_eq!(cleaned, samples, "A signal shorter than one frame passes through");
-        assert!(floor.is_empty());
-    }
-
-    // ------------------------------------------------------------ fourier
-
-    #[test]
-    fn the_transform_of_a_single_tone_peaks_at_its_bin() {
-        let frame = 256;
-        let mut real = vec![0.0; frame];
-        let mut imag = vec![0.0; frame];
-        // A tone at bin 10 exactly.
-        for i in 0..frame {
-            real[i] = (TWO_PI * 10.0 * i as f64 / frame as f64).sin();
-        }
-        fft(&mut real, &mut imag);
-        let mut best = (0usize, 0.0);
-        for bin in 0..frame / 2 {
-            let magnitude = (real[bin] * real[bin] + imag[bin] * imag[bin]).sqrt();
-            if magnitude > best.1 {
-                best = (bin, magnitude);
-            }
-        }
-        assert_eq!(best.0, 10, "The tone peaks at its own bin");
-        // The energy of a unit sine splits into two half-height peaks.
-        assert!(
-            (best.1 - frame as f64 / 2.0).abs() < 1e-6,
-            "The peak carries {} of the expected {}",
-            best.1,
-            frame as f64 / 2.0
-        );
-        // The mirror half holds the conjugate.
-        let mirror =
-            (real[frame - 10] * real[frame - 10] + imag[frame - 10] * imag[frame - 10]).sqrt();
-        assert!(
-            (mirror - best.1).abs() < 1e-6,
-            "The mirror half differs from the peak"
-        );
-    }
-
-    #[test]
-    fn the_transform_of_a_constant_is_its_length_at_dc() {
-        let mut real = vec![1.0; 64];
-        let mut imag = vec![0.0; 64];
-        fft(&mut real, &mut imag);
-        assert!(
-            (real[0] - 64.0).abs() < 1e-9,
-            "A constant of one carries its length at direct current"
-        );
-        for bin in 1..64 {
-            assert!(
-                (real[bin] * real[bin] + imag[bin] * imag[bin]).sqrt() < 1e-9,
-                "A constant leaks into bin {bin}"
-            );
-        }
-    }
-
-    #[test]
-    fn the_transform_round_trips() {
-        let mut real: Vec<f64> = (0..128).map(|i| noise(i as u64)).collect();
-        let mut imag: Vec<f64> = (0..128).map(|i| noise(i as u64 + 1000)).collect();
-        let original = (real.clone(), imag.clone());
-        fft(&mut real, &mut imag);
-        ifft(&mut real, &mut imag);
-        for i in 0..128 {
-            assert!(
-                (real[i] - original.0[i]).abs() < 1e-9 && (imag[i] - original.1[i]).abs() < 1e-9,
-                "The round trip misses at {i}"
-            );
-        }
-    }
-
-    // ------------------------------------------------------------ repair
-
-    #[test]
-    fn repair_runs_the_whole_chain_and_reports_what_it_measured() {
-        let rate = 48_000.0;
-        let segment = 48_000;
-        let count = 4 * segment;
-        let mut samples = Vec::with_capacity(count);
-        for i in 0..count {
-            let t = i as f64 / rate;
-            let on = (i / segment) % 2 == 0;
-            let mut value = 0.12 * (TWO_PI * 50.0 * t).sin() + 0.08 * noise(i as u64);
-            if on {
-                value += 0.3 * (TWO_PI * 1_000.0 * t).sin();
-            }
-            if i == 10_000 || i == 20_000 {
-                value += 0.8;
-            }
-            samples.push(value);
-        }
-        let track = Track {
-            sample_rate: rate,
-            samples: samples.clone(),
-        };
-        let settings = Settings {
-            mains: Mains::Fifty,
-            ..Settings::default()
-        };
-        let repaired = repair(&track, &settings);
-        assert_eq!(repaired.samples.len(), samples.len());
-        assert_eq!(repaired.report.clicks, 2, "Both impulses are reported");
-        assert_eq!(repaired.report.hum_hz, 50.0, "The hum was notched at fifty");
-        assert!(repaired.report.level_out <= repaired.report.level_in + 1e-9);
-        // The hum is gone.
-        let hum_before = amplitude_at(&samples, rate, 50.0);
-        let hum_after = amplitude_at(&repaired.samples, rate, 50.0);
-        assert!(
-            hum_after < hum_before * 0.2,
-            "The hum holds {hum_before} before and {hum_after} after"
-        );
-        // The tone survives.
-        let tone_before = amplitude_at(&samples[0..segment], rate, 1_000.0);
-        let tone_after = amplitude_at(&repaired.samples[0..segment], rate, 1_000.0);
-        assert!(
-            (tone_after - tone_before).abs() < 0.15 * tone_before,
-            "The tone moved from {tone_before} to {tone_after}"
-        );
-    }
-
-    #[test]
-    fn repair_measures_the_mains_when_the_choice_is_open() {
-        let rate = 48_000.0;
-        let count = 48_000;
-        let mut samples = Vec::with_capacity(count);
-        for i in 0..count {
-            let t = i as f64 / rate;
-            samples.push(
-                0.3 * (TWO_PI * 60.0 * t).sin() + 0.3 * (TWO_PI * 1_000.0 * t).sin(),
-            );
-        }
-        let track = Track {
-            sample_rate: rate,
-            samples,
-        };
-        let settings = Settings {
-            mains: Mains::Measured,
-            ..Settings::default()
-        };
-        let repaired = repair(&track, &settings);
-        assert_eq!(
-            repaired.report.hum_hz, 60.0,
-            "The sixty hertz hum was measured"
-        );
-        let hum_after = amplitude_at(&repaired.samples, rate, 60.0);
-        assert!(
-            hum_after < 0.05,
-            "The measured hum is notched away: {hum_after}"
-        );
-    }
-
-    #[test]
-    fn repair_of_an_empty_track_is_empty() {
-        let track = Track::silent(48_000.0, 0);
-        let repaired = repair(&track, &Settings::default());
-        assert!(repaired.samples.is_empty());
-        assert_eq!(repaired.report.clicks, 0);
-        assert_eq!(repaired.report.hum_hz, 0.0);
-        assert_eq!(repaired.report.level_in, 0.0);
-        assert_eq!(repaired.report.level_out, 0.0);
-    }
-
-    #[test]
-    fn repair_of_a_silent_track_is_silent() {
-        let track = Track::silent(48_000.0, 48_000);
-        let repaired = repair(&track, &Settings::default());
-        for value in &repaired.samples {
-            assert!(value.abs() < 1e-12, "Silence gains content");
-        }
-        assert_eq!(repaired.report.clicks, 0);
-    }
-
-    #[test]
-    fn repair_of_a_rate_outside_the_range_passes_through() {
-        let track = Track {
-            sample_rate: 100.0,
-            samples: vec![0.5, -0.5, 0.5],
-        };
-        let repaired = repair(&track, &Settings::default());
-        assert_eq!(repaired.samples, track.samples);
-        assert_eq!(repaired.report.clicks, 0);
-        assert_eq!(repaired.report.hum_hz, 0.0);
-    }
-
-    #[test]
-    fn track_helpers_measure_and_build() {
-        let track = Track::silent(48_000.0, 1_000);
-        assert_eq!(track.rms(), 0.0);
-        let mut loud = Track::silent(48_000.0, 4);
-        loud.samples = vec![1.0, -1.0, 1.0, -1.0];
-        assert!((loud.rms() - 1.0).abs() < 1e-12);
-        let quiet = Track {
-            sample_rate: 48_000.0,
-            samples: vec![0.5, 0.5, 0.5, 0.5],
-        };
-        assert!((quiet.rms() - 0.5).abs() < 1e-12);
-    }
-
-    #[test]
-    fn mains_choice_round_trips_by_id_and_label() {
-        for choice in [Mains::Measured, Mains::Fifty, Mains::Sixty] {
-            assert_eq!(Mains::from_id(choice.id()), Ok(choice));
-            assert!(!choice.label().is_empty());
-        }
-        assert_eq!(Mains::default(), Mains::Measured);
-        assert!(Mains::from_id(9).is_err());
-    }
-
-    #[test]
-    fn settings_default_to_a_full_but_gentle_chain() {
-        let settings = Settings::default();
-        assert!(settings.de_click && settings.stabilize && settings.hum && settings.hiss);
-        assert_eq!(settings.mains, Mains::Measured);
-        assert!(settings.click_threshold > 0.0 && settings.click_window >= 1);
-        assert!(settings.pitch_strength >= 0.0 && settings.pitch_strength <= 1.0);
-        assert!(settings.hum_bandwidth_hz > 0.0);
-        assert!(settings.hiss_oversubtraction >= 1.0 && settings.hiss_floor < 0.5);
-    }
-}

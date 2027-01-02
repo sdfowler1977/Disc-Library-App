@@ -93,6 +93,8 @@ extern "system" {
 }
 #[cfg_attr(windows, link(name = "mfreadwrite"))]
 extern "system" {
+    #[cfg(windows)]
+    fn MFCreateSourceReaderFromMediaSource(source: P, attr: P, p: *mut P) -> i32;
     fn MFCreateSourceReaderFromURL(w: *const u16, attr: P, p: *mut P) -> i32;
     fn MFCreateSinkWriterFromURL(w: *const u16, stream: P, attr: P, p: *mut P) -> i32;
 }
@@ -100,7 +102,7 @@ extern "system" {
 extern "system" {
     fn CoInitializeEx(a: P, f: u32) -> i32;
     fn CoUninitialize();
-    fn PropVariantClear(value: *mut PropVariant) -> i32;
+    pub(crate) fn PropVariantClear(value: *mut PropVariant) -> i32;
     // The allocator frees a block of memory the platform gave out; the
     // pointer it takes is the block itself, whatever the block holds.
     fn CoTaskMemFree(p: *mut u16);
@@ -111,6 +113,18 @@ pub fn ck(h: i32, ctx: &str) -> R<()> {
     } else {
         Ok(())
     }
+}
+
+fn classify_native_media_type_hr(hr: i32, ptr: P) -> R<Option<P>> {
+    const MF_E_NO_MORE_TYPES: i32 = 0xC00D_36B9u32 as i32;
+    if hr == MF_E_NO_MORE_TYPES {
+        return Ok(None);
+    }
+    ck(hr, "Native media type")?;
+    if ptr.is_null() {
+        return Ok(None);
+    }
+    Ok(Some(ptr))
 }
 fn path(p: &Path) -> R<Vec<u16>> {
     Ok(std::path::absolute(p)
@@ -124,10 +138,10 @@ fn path(p: &Path) -> R<Vec<u16>> {
 // a counted pointer. MF_PD_DURATION uses its unsigned 64-bit member.
 #[repr(C)]
 #[derive(Default)]
-struct PropVariant {
-    vt: u16,
+pub(crate) struct PropVariant {
+    pub(crate) vt: u16,
     reserved: [u16; 3],
-    value: u64,
+    pub(crate) value: u64,
     #[cfg(target_pointer_width = "64")]
     tail: u64,
 }
@@ -341,6 +355,107 @@ impl C {
         }
         id.0
     }
+    /// Read a 64-bit unsigned attribute (`IMFAttributes::GetUINT64`, slot 8).
+    pub fn u64_attr(&self, k: G) -> Option<u64> {
+        let mut val = 0u64;
+        if invoke!(self, Attributes, 8, *const G => &k, *mut u64 => &mut val) < 0 {
+            None
+        } else {
+            Some(val)
+        }
+    }
+    /// Read a binary blob attribute (`IMFAttributes::GetBlobSize` slot 14 +
+    /// `GetBlob` slot 15) from an `IMFAttributes`, `IMFMediaType`, or `IMFSample`.
+    pub fn blob(&self, k: G) -> Option<Vec<u8>> {
+        let mut size = 0u32;
+        if invoke!(self, Attributes, 14, *const G => &k, *mut u32 => &mut size) < 0 || size == 0 {
+            return None;
+        }
+        let mut buf = vec![0u8; size as usize];
+        let mut written = 0u32;
+        if invoke!(
+            self,
+            Attributes,
+            15,
+            *const G => &k,
+            *mut u8 => buf.as_mut_ptr(),
+            u32 => size,
+            *mut u32 => &mut written
+        ) < 0
+        {
+            return None;
+        }
+        buf.truncate(written as usize);
+        Some(buf)
+    }
+    /// Enumerate a native media type on an `IMFSourceReader` (`GetNativeMediaType`, slot 5).
+    /// Returns `Ok(None)` when `MF_E_NO_MORE_TYPES` (`0xC00D36B9`) is reached.
+    pub fn native_media_type(&self, stream: u32, index: u32) -> R<Option<Self>> {
+        let session = self.session()?.clone();
+        let mut ptr = nil();
+        let hr = invoke!(self, Reader, 5, u32 => stream, u32 => index, *mut P => &mut ptr);
+        let Some(ptr) = classify_native_media_type_hr(hr, ptr)? else {
+            return Ok(None);
+        };
+        Ok(Some(Self(
+            ptr,
+            Interface::MediaType,
+            Some(session),
+            Cell::default(),
+        )))
+    }
+    /// Number of media buffers attached to an `IMFSample` (`GetBufferCount`, slot 39).
+    pub fn buffer_count(&self) -> u32 {
+        let mut count = 0u32;
+        if invoke!(self, Sample, 39, *mut u32 => &mut count) < 0 {
+            0
+        } else {
+            count
+        }
+    }
+    /// Read raw bytes from one indexed buffer on an `IMFSample` (`GetBufferByIndex`, slot 40).
+    /// Used to inspect secondary VANC/ancillary/timecode buffers without disturbing buffer 0.
+    pub fn buffer_bytes(&self, index: u32) -> R<Vec<u8>> {
+        self.available_sample()?;
+        let b = Self::output(
+            self.session()?,
+            Interface::Buffer,
+            "Read sample buffer",
+            |out| invoke!(self, Sample, 40, u32 => index, *mut P => out),
+        )?;
+        let (mut len, mut capacity) = (0u32, 0u32);
+        let mut raw: *mut u8 = nil();
+        ck(
+            invoke!(b, Buffer, 3, *mut *mut u8 => &mut raw, *mut u32 => &mut capacity, *mut u32 => &mut len),
+            "Lock sample buffer",
+        )?;
+        self.3.set(SampleState::Locked);
+        let mut lock = BufferLock {
+            buffer: Some(&b),
+            state: &self.3,
+        };
+        let result = if raw.is_null() || len > capacity || len as usize > isize::MAX as usize {
+            Err("Invalid sample buffer".into())
+        } else {
+            // SAFETY: Lock returned a non-null mapping with `len` initialized bytes.
+            Ok(unsafe { std::slice::from_raw_parts(raw, len as usize) }.to_vec())
+        };
+        lock.unlock()?;
+        result
+    }
+    /// # Safety
+    /// The caller must hold a live IMFMediaSource on the current apartment
+    /// for this call. A successful reader retains and shuts down the source.
+    #[cfg(windows)]
+    pub(crate) unsafe fn from_device(source: P) -> R<Self> {
+        let a = C::attr()?;
+        a.u(PROCESS, 1)?;
+        Self::output(a.session()?, Interface::Reader, "Opening capture device", |out| {
+            // SAFETY: source is borrowed from the caller, a and out are live.
+            unsafe { MFCreateSourceReaderFromMediaSource(source, a.0, out) }
+        })
+    }
+
     pub fn reader(src: &Path) -> R<Self> {
         let a = C::attr()?;
         a.u(PROCESS, 1)?;
@@ -1597,6 +1712,7 @@ pub struct MfH264LiveEncoder {
     width: u32,
     height: u32,
     fps: u32,
+    applied_bitrate_bps: u32,
     hardware: bool,
     d3d11_aware: bool,
     friendly_name: String,
@@ -1739,7 +1855,7 @@ impl MfH264LiveEncoder {
                 width,
                 height,
                 fps.max(1),
-                bitrate_kbps.max(128),
+                crate::encode_settings::normalize_live_bitrate_kbps(bitrate_kbps),
                 gop_frames.max(1),
                 use_d3d11,
                 external_d3d11_device,
@@ -1949,7 +2065,7 @@ impl MfH264LiveEncoder {
         // forced before stream start, so AV1 only applies mean bitrate and GOP size.
         // SAFETY: query optional ICodecAPI on the live MFT.
         let codec_api = unsafe { com_qi(mft.0, &IID_ICODECAPI) };
-        let bitrate_bps = bitrate_kbps.saturating_mul(1_000);
+        let bitrate_bps = crate::encode_settings::live_bitrate_bps_u32(bitrate_kbps);
         if let Some(ref api) = codec_api {
             // SAFETY: `api` is a valid ICodecAPI handle.
             unsafe {
@@ -2055,6 +2171,7 @@ impl MfH264LiveEncoder {
             width,
             height,
             fps,
+            applied_bitrate_bps: bitrate_bps,
             hardware: is_hw,
             d3d11_aware,
             friendly_name,
@@ -2062,6 +2179,7 @@ impl MfH264LiveEncoder {
             pending_need_input: 0,
             emitted_any: false,
         };
+        enc.refresh_applied_bitrate_bps();
         enc.seed_sequence_header_from_output_type();
         enc.process_message(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING)?;
         enc.process_message(MFT_MESSAGE_NOTIFY_START_OF_STREAM)?;
@@ -2107,14 +2225,50 @@ impl MfH264LiveEncoder {
         self.packer.config_record()
     }
 
+    pub fn applied_bitrate_kbps(&self) -> u32 {
+        crate::encode_settings::applied_bitrate_kbps_from_bps(u64::from(self.applied_bitrate_bps))
+    }
+
     /// Dynamically adjust target bitrate while streaming without restarting the MFT.
     pub fn set_bitrate_kbps(&mut self, bitrate_kbps: u32) -> bool {
         if let Some(ref api) = self.codec_api {
-            let bps = bitrate_kbps.max(128).saturating_mul(1_000);
+            let bps = crate::encode_settings::live_bitrate_bps_u32(bitrate_kbps);
             // SAFETY: `api` is live for the lifetime of `self`.
-            unsafe { codec_api_set(api, &CODECAPI_AV_ENC_COMMON_MEAN_BIT_RATE, ComVariant::u32(bps)) }
+            let ok = unsafe {
+                codec_api_set(api, &CODECAPI_AV_ENC_COMMON_MEAN_BIT_RATE, ComVariant::u32(bps))
+            };
+            if ok {
+                self.applied_bitrate_bps = bps;
+            }
+            ok
         } else {
             false
+        }
+    }
+
+    fn refresh_applied_bitrate_bps(&mut self) {
+        let mut ty_ptr = nil();
+        // SAFETY: slot 18 on IMFTransform is GetOutputCurrentType.
+        let hr = unsafe {
+            let table = *self.mft.0.cast::<*const P>();
+            let get_ty: unsafe extern "system" fn(P, u32, *mut P) -> i32 =
+                std::mem::transmute(*table.add(18));
+            get_ty(self.mft.0, self.out_stream_id, &mut ty_ptr)
+        };
+        if hr < 0 || ty_ptr.is_null() {
+            return;
+        }
+        let ty = RawCom(ty_ptr);
+        let mut actual_bps: u32 = 0;
+        // SAFETY: slot 7 on IMFAttributes is GetUINT32.
+        let got_hr = unsafe {
+            let table = *ty.0.cast::<*const P>();
+            let get_u32: unsafe extern "system" fn(P, *const G, *mut u32) -> i32 =
+                std::mem::transmute(*table.add(7));
+            get_u32(ty.0, &AVERAGE_BITRATE, &mut actual_bps)
+        };
+        if got_hr >= 0 && actual_bps > 0 {
+            self.applied_bitrate_bps = actual_bps;
         }
     }
 
@@ -2711,514 +2865,68 @@ impl Drop for MfH264LiveEncoder {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::mem::{align_of, offset_of, size_of};
-
-    // A pointer instead of the first GUID silently moves both out arguments
-    // on ARM64. Bind the actual import to the complete SDK signature.
-    const _: unsafe extern "system" fn(
-        G,
-        u32,
-        *const RegisterType,
-        *const RegisterType,
-        *mut *mut P,
-        *mut u32,
-    ) -> i32 = MFTEnumEx;
-
-    #[test]
-    fn media_abi_layouts() {
-        assert_eq!((size_of::<G>(), align_of::<G>()), (16, 4));
-        assert_eq!(
-            (offset_of!(G, 1), offset_of!(G, 2), offset_of!(G, 3)),
-            (4, 6, 8)
-        );
-        assert_eq!(
-            (size_of::<RegisterType>(), align_of::<RegisterType>()),
-            (32, 4)
-        );
-        assert_eq!(offset_of!(RegisterType, subtype), 16);
-        assert_eq!(offset_of!(PropVariant, value), 8);
-        assert_eq!(size_of::<PropVariant>(), 8 + 2 * size_of::<P>());
-        assert_eq!(align_of::<PropVariant>(), 8);
-        assert_eq!(
-            size_of::<P>(),
-            size_of::<unsafe extern "system" fn(P) -> u32>()
-        );
+/// Decode one video frame at `target_frame` (or `target_time_ms`) through the
+/// Windows Media Foundation Source Reader into NV12 (`width * height * 3 / 2` bytes),
+/// enabling native OS codec decoding for AV1, VP9, HEVC 10-bit, VC-1/WMV, MPEG-4, etc.
+#[cfg(windows)]
+pub fn decode_video_frame_nv12(
+    path: &Path,
+    target_frame: u64,
+    target_time_ms: Option<u64>,
+) -> R<(u32, u32, (u32, u32), u64, u64, Vec<u8>)> {
+    let _s = Session::new()?;
+    let r = C::reader(path)?;
+    let info = r.info()?;
+    let (w, h) = info.size;
+    if w < 2 || h < 2 {
+        return Err("Media Foundation reader reported empty video geometry".into());
     }
+    let fps = if info.fps.0 > 0 && info.fps.1 > 0 {
+        info.fps
+    } else {
+        (24, 1)
+    };
+    let duration_ms = info.ticks / 10_000;
+    r.select(ALL, false)?;
+    r.select(V, true)?;
+    let out_ty = C::ty(VID, NV)?;
+    out_ty.geometry((w, h), info.par, fps)?;
+    r.set(V, &out_ty)?;
 
-    #[test]
-    fn encoder_and_subtype_guid_fields() {
-        let G(a, b, c, tail) = VIDEO_ENCODER;
-        assert_eq!((a, b, c), (0xf79eac7d, 0xe545, 0x4387));
-        assert_eq!(tail, [0xbd, 0xee, 0xd6, 0x47, 0xd7, 0xbd, 0xe4, 0x2a]);
-        assert_eq!(NV.0.to_le_bytes(), *b"NV12");
-        assert_eq!(
-            (NV.1, NV.2, NV.3),
-            (0, 16, [128, 0, 0, 170, 0, 56, 155, 113])
-        );
-    }
-
-    #[repr(C)]
-    struct Reference {
-        table: *const P,
-        releases: u32,
-        session_alive: bool,
-    }
-
-    unsafe extern "system" fn record_release(ptr: P) -> u32 {
-        // SAFETY: only installed on the test Reference, which remains live
-        // and exclusively accessed through ptr during the call.
-        let object = unsafe { &mut *ptr.cast::<Reference>() };
-        object.releases += 1;
-        object.session_alive = CURRENT.with_borrow(|slot| slot.strong_count() != 0);
-        0
-    }
-
-    #[test]
-    fn activation_references_are_released_once_per_owned_slot() {
-        let table = [nil(), nil(), record_release as P];
-        let mut object = Reference {
-            table: table.as_ptr(),
-            releases: 0,
-            session_alive: false,
+    let mut frame_seen = 0u64;
+    let mut first_ts: Option<i64> = None;
+    let mut best: Option<(u64, Vec<u8>)> = None;
+    let target_ms = target_time_ms;
+    loop {
+        let (sample, ts, flags) = r.read(V)?;
+        if flags & 2 != 0 {
+            break;
+        }
+        if sample.is_null() {
+            continue;
+        }
+        let start = *first_ts.get_or_insert(ts);
+        let rel_ms = ((ts - start).max(0) / 10_000) as u64;
+        let hit = match target_ms {
+            Some(ms) => rel_ms >= ms,
+            None => frame_seen >= target_frame,
         };
-        let ptr = std::ptr::addr_of_mut!(object).cast();
-        let mut entries = [ptr, nil(), ptr];
-        // SAFETY: both non-null entries have a live slot 2 with the Release ABI.
-        let found = unsafe { release_activations(entries.as_mut_ptr(), 3) };
-        assert_eq!((found, object.releases), (2, 2));
+        if hit || best.is_none() {
+            let mut copy = Vec::new();
+            sample.pixels(|p| {
+                copy.extend_from_slice(p);
+                Ok(())
+            })?;
+            best = Some((rel_ms, copy));
+            if hit {
+                break;
+            }
+        }
+        frame_seen += 1;
+        if frame_seen > target_frame.saturating_add(1200) && target_ms.is_none() {
+            break;
+        }
     }
-
-    #[cfg(windows)]
-    #[test]
-    fn interface_release_precedes_shutdown_and_apartment_teardown() {
-        let session = Session::new().unwrap();
-        let weak = Rc::downgrade(&session._runtime);
-        let table = [nil(), nil(), record_release as P];
-        let mut object = Reference {
-            table: table.as_ptr(),
-            releases: 0,
-            session_alive: false,
-        };
-        let ptr = std::ptr::addr_of_mut!(object).cast();
-        let interface = C::output(&session, Interface::Attributes, "reference", |out| {
-            // SAFETY: output supplies one writable slot. The test object
-            // and its Release table outlive the returned owner.
-            unsafe { *out = ptr };
-            0
-        })
-        .unwrap();
-        drop(session);
-        drop(interface);
-        assert_eq!(object.releases, 1);
-        assert!(object.session_alive);
-        assert!(weak.upgrade().is_none());
-        // SAFETY: a new STA can only be acquired once our MTA is gone.
-        let hr = unsafe { CoInitializeEx(nil(), 2) };
-        if hr >= 0 {
-            // SAFETY: balances the successful initialization on this thread.
-            unsafe { CoUninitialize() };
-        }
-        assert_eq!(hr, 0);
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn failed_outputs_null_samples_and_wrong_interfaces_are_local() {
-        let session = Session::new().unwrap();
-        let table = [nil(), nil(), record_release as P];
-        let mut object = Reference {
-            table: table.as_ptr(),
-            releases: 0,
-            session_alive: false,
-        };
-        let failed = C::output(&session, Interface::Reader, "reader", |out| {
-            // SAFETY: out points to one writable slot. Failure transfers no reference.
-            unsafe { *out = std::ptr::addr_of_mut!(object).cast() };
-            -1
-        });
-        assert!(failed.is_err());
-        assert_eq!(object.releases, 0);
-        assert!(C::output(&session, Interface::Reader, "reader", |_| 0).is_err());
-        let tick = C::output(&session, Interface::Sample, "sample", |_| 0).unwrap();
-        assert!(tick.is_null());
-        assert!(tick.set_sample_time(1).is_err());
-        let ty = C::ty(VID, NV).unwrap();
-        assert!(ty.begin_writing().is_err());
-        assert_eq!(ty.id(SUB), NV.0);
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn studio_encoder_discovery_runs_without_an_outer_session() {
-        let families = encoder_families();
-        assert!(families.len() <= VideoCodec::ALL.len());
-        assert!(CURRENT.with_borrow(|slot| slot.upgrade().is_none()));
-        let session = Session::new().unwrap();
-        // No hardware match is valid. A failed API call is a separate outcome.
-        count(&session, HARDWARE_ONLY, VideoCodec::Hevc, PixelFormat::P010).unwrap();
-        count(&session, 0, VideoCodec::H264, PixelFormat::Nv12).unwrap();
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn live_mf_h264_hardware_encoder_encodes_1080p_frames() {
-        let hw_available = hardware_encoder_available(VideoCodec::H264, PixelFormat::Nv12);
-        let mut enc = MfH264LiveEncoder::open(1920, 1080, 60, 6_000, 60, hw_available)
-            .expect("Media Foundation H.264 live encoder should open");
-        assert_eq!(enc.is_hardware(), hw_available);
-
-        let y_len = 1920usize * 1080usize;
-        let mut nv12 = vec![128u8; y_len + y_len / 2];
-        let dur_hns = 10_000_000i64 / 60;
-        let started = std::time::Instant::now();
-        let mut total_frames = 0usize;
-        let mut total_bytes = 0usize;
-        let mut keyframes = 0usize;
-        let mut seen_avcc = None;
-
-        for idx in 0..30u64 {
-            // Paint a moving horizontal gradient across luma so encoder runs real motion estimation.
-            let shift = (idx * 7) as u8;
-            for row in 0..1080usize {
-                let val = ((row / 6) as u8).wrapping_add(shift);
-                nv12[row * 1920..(row + 1) * 1920].fill(val);
-            }
-            let pts_hns = (idx as i64) * dur_hns;
-            let force_idr = idx == 0 || idx == 15;
-            let out = enc
-                .encode_nv12(&nv12, pts_hns, dur_hns, force_idr)
-                .expect("encode_nv12 should succeed");
-            for f in out {
-                total_frames += 1;
-                total_bytes += f.avcc_sample.len();
-                if f.keyframe {
-                    keyframes += 1;
-                }
-                if f.avcc_record.is_some() {
-                    seen_avcc = f.avcc_record;
-                }
-            }
-        }
-        for f in enc.flush().expect("flush should succeed") {
-            total_frames += 1;
-            total_bytes += f.avcc_sample.len();
-            if f.keyframe {
-                keyframes += 1;
-            }
-            if f.avcc_record.is_some() {
-                seen_avcc = f.avcc_record;
-            }
-        }
-        let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
-        eprintln!(
-            "[MF LIVE HW BENCH] encoder={:?} hw={} frames={} keyframes={} bytes={} elapsed={:.1}ms ({:.1} fps)",
-            enc.friendly_name(),
-            enc.is_hardware(),
-            total_frames,
-            keyframes,
-            total_bytes,
-            elapsed_ms,
-            (total_frames as f64) / (elapsed_ms / 1000.0).max(0.001)
-        );
-        assert!(total_frames >= 25, "expected ~30 encoded frames, got {total_frames}");
-        assert!(keyframes >= 1, "expected at least one IDR keyframe");
-        assert!(total_bytes > 2048, "expected real compressed bitstream bytes");
-        let avcc = seen_avcc.or_else(|| enc.avcc_record()).expect("must produce valid avcC");
-        assert_eq!(avcc[0], 1, "avcC configurationVersion must be 1");
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn live_mf_hevc_hardware_encoder_encodes_1080p_when_present() {
-        let hw_p010 = hardware_encoder_available(VideoCodec::Hevc, PixelFormat::P010);
-        let hw_nv12 = hardware_encoder_available(VideoCodec::Hevc, PixelFormat::Nv12);
-        let hw_av1 = hardware_encoder_available(VideoCodec::Av1, PixelFormat::Nv12);
-        eprintln!(
-            "[MF HW CODEC MATRIX] HEVC_NV12={hw_nv12} HEVC_P010={hw_p010} AV1_NV12={hw_av1}"
-        );
-        if !hw_nv12 && !hw_p010 {
-            return;
-        }
-        let pix = if hw_p010 { PixelFormat::P010 } else { PixelFormat::Nv12 };
-        let mut enc = MfLiveVideoEncoder::open_codec(
-            VideoCodec::Hevc,
-            pix,
-            1920,
-            1080,
-            60,
-            8_000,
-            60,
-            true,
-        )
-        .expect("Hardware HEVC MFT should open");
-        assert!(enc.is_hardware());
-        assert_eq!(enc.codec(), VideoCodec::Hevc);
-
-        let mut buf = vec![0u8; pix.bytes(1920, 1080)];
-        let dur_hns = 10_000_000i64 / 60;
-        let started = std::time::Instant::now();
-        let mut frames = 0usize;
-        let mut keyframes = 0usize;
-        let mut bytes = 0usize;
-        let mut seen_hvcc = None;
-        for idx in 0..20u64 {
-            let shift = (idx * 9) as u8;
-            if pix == PixelFormat::Nv12 {
-                buf[..1920 * 1080].fill(64u8.wrapping_add(shift));
-                buf[1920 * 1080..].fill(128);
-            } else {
-                // P010: 16-bit LE samples with 10-bit data in MSBs.
-                let y16 = (u16::from(64u8.wrapping_add(shift)) << 8).to_le_bytes();
-                let uv16 = (128u16 << 8).to_le_bytes();
-                for px in buf[..1920 * 1080 * 2].chunks_exact_mut(2) {
-                    px.copy_from_slice(&y16);
-                }
-                for px in buf[1920 * 1080 * 2..].chunks_exact_mut(2) {
-                    px.copy_from_slice(&uv16);
-                }
-            }
-            for f in enc
-                .encode_frame(&buf, (idx as i64) * dur_hns, dur_hns, idx == 0)
-                .expect("HEVC encode_frame should succeed")
-            {
-                frames += 1;
-                bytes += f.sample.len();
-                if f.keyframe {
-                    keyframes += 1;
-                }
-                if f.config_record.is_some() {
-                    seen_hvcc = f.config_record;
-                }
-            }
-        }
-        for f in enc.flush_frames().expect("HEVC flush should succeed") {
-            frames += 1;
-            bytes += f.sample.len();
-            if f.keyframe {
-                keyframes += 1;
-            }
-            if f.config_record.is_some() {
-                seen_hvcc = f.config_record;
-            }
-        }
-        let ms = started.elapsed().as_secs_f64() * 1000.0;
-        eprintln!(
-            "[MF LIVE HEVC BENCH] encoder={:?} pix={:?} frames={} keyframes={} bytes={} elapsed={:.1}ms ({:.1} fps)",
-            enc.friendly_name(),
-            pix,
-            frames,
-            keyframes,
-            bytes,
-            ms,
-            (frames as f64) / (ms / 1000.0).max(0.001)
-        );
-        assert!(frames >= 15, "expected ~20 HEVC frames, got {frames}");
-        assert!(keyframes >= 1, "expected at least one HEVC IRAP keyframe");
-        let hvcc = seen_hvcc.or_else(|| enc.config_record()).expect("must produce valid hvcC");
-        assert_eq!(hvcc[0], 1, "hvcC configurationVersion must be 1");
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn live_mf_av1_hardware_encoder_encodes_1080p_when_present() {
-        if !hardware_encoder_available(VideoCodec::Av1, PixelFormat::Nv12) {
-            return;
-        }
-        let mut enc = MfLiveVideoEncoder::open_codec(
-            VideoCodec::Av1,
-            PixelFormat::Nv12,
-            1920,
-            1080,
-            60,
-            6_000,
-            60,
-            true,
-        )
-        .expect("Hardware AV1 MFT should open");
-        assert!(enc.is_hardware());
-        assert_eq!(enc.codec(), VideoCodec::Av1);
-
-        let y_len = 1920usize * 1080usize;
-        let mut nv12 = vec![128u8; y_len + y_len / 2];
-        let dur_hns = 10_000_000i64 / 60;
-        let started = std::time::Instant::now();
-        let mut frames = 0usize;
-        let mut keyframes = 0usize;
-        let mut bytes = 0usize;
-        let mut seen_av1c = None;
-        for idx in 0..20u64 {
-            let shift = (idx * 7) as u8;
-            for row in 0..1080usize {
-                let val = ((row / 6) as u8).wrapping_add(shift);
-                nv12[row * 1920..(row + 1) * 1920].fill(val);
-            }
-            for f in enc
-                .encode_frame(&nv12, (idx as i64) * dur_hns, dur_hns, idx == 0)
-                .expect("AV1 encode_frame should succeed")
-            {
-                frames += 1;
-                bytes += f.sample.len();
-                if f.keyframe {
-                    keyframes += 1;
-                }
-                if f.config_record.is_some() {
-                    seen_av1c = f.config_record;
-                }
-            }
-        }
-        for f in enc.flush_frames().expect("AV1 flush should succeed") {
-            frames += 1;
-            bytes += f.sample.len();
-            if f.keyframe {
-                keyframes += 1;
-            }
-            if f.config_record.is_some() {
-                seen_av1c = f.config_record;
-            }
-        }
-        let ms = started.elapsed().as_secs_f64() * 1000.0;
-        eprintln!(
-            "[MF LIVE AV1 BENCH] encoder={:?} d3d11={} frames={} keyframes={} bytes={} elapsed={:.1}ms ({:.1} fps)",
-            enc.friendly_name(),
-            enc.is_d3d11_active(),
-            frames,
-            keyframes,
-            bytes,
-            ms,
-            (frames as f64) / (ms / 1000.0).max(0.001)
-        );
-        assert!(frames >= 15, "expected ~20 AV1 frames, got {frames}");
-        assert!(keyframes >= 1, "expected at least one AV1 keyframe");
-        assert!(bytes > 1024, "expected real AV1 OBU bytes");
-        let av1c = seen_av1c.or_else(|| enc.config_record()).expect("must produce valid av1C");
-        assert_eq!(av1c[0], 0x81, "av1C marker+version must be 0x81");
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn live_mf_zerocopy_d3d11_bgra_video_processor_to_hw_encoder_1080p() {
-        if !hardware_encoder_available(VideoCodec::H264, PixelFormat::Nv12) {
-            return;
-        }
-        // Open hardware H.264 MFT bound to a dedicated D3D11 device via IMFDXGIDeviceManager.
-        let mut enc = unsafe {
-            MfLiveVideoEncoder::open_codec_d3d11(
-                nil(),
-                VideoCodec::H264,
-                PixelFormat::Nv12,
-                1920,
-                1080,
-                60,
-                8_000,
-                60,
-            )
-        }
-        .expect("D3D11 zero-copy MF H.264 encoder should open");
-        if !enc.is_d3d11_active() {
-            return;
-        }
-        let dev = enc.d3d11_device_raw();
-        assert!(!dev.is_null());
-
-        // Create a real GPU-resident BGRA8 texture (identical format to WgcFrameLease::texture_raw()).
-        let mut bgra = vec![0u8; 1920 * 1080 * 4];
-        for row in 0..1080usize {
-            let v = (row * 255 / 1080) as u8;
-            for col in 0..1920usize {
-                let p = (row * 1920 + col) * 4;
-                bgra[p] = v;
-                bgra[p + 1] = (col % 256) as u8;
-                bgra[p + 2] = 255 - v;
-                bgra[p + 3] = 255;
-            }
-        }
-        let desc = MfD3d11Texture2DDesc {
-            width: 1920,
-            height: 1080,
-            mip_levels: 1,
-            array_size: 1,
-            format: 87, // DXGI_FORMAT_B8G8R8A8_UNORM
-            sample_count: 1,
-            sample_quality: 0,
-            usage: 0,
-            bind_flags: 0x0008 | 0x0020, // SHADER_RESOURCE | RENDER_TARGET
-            cpu_access_flags: 0,
-            misc_flags: 0,
-        };
-        let init = MfD3d11SubresourceData {
-            p_sys_mem: bgra.as_ptr(),
-            sys_mem_pitch: 1920 * 4,
-            sys_mem_slice_pitch: bgra.len() as u32,
-        };
-        let mut bgra_tex_ptr = nil();
-        let hr = unsafe {
-            let tbl = *dev.cast::<*const P>();
-            let create_tex: unsafe extern "system" fn(
-                P,
-                *const MfD3d11Texture2DDesc,
-                *const MfD3d11SubresourceData,
-                *mut P,
-            ) -> i32 = std::mem::transmute(*tbl.add(5));
-            create_tex(dev, &desc, &init, &mut bgra_tex_ptr)
-        };
-        ck(hr, "CreateTexture2D(BGRA test source)").unwrap();
-        let bgra_tex = RawCom(bgra_tex_ptr);
-
-        let dur_hns = 10_000_000i64 / 60;
-        let started = std::time::Instant::now();
-        let mut frames = 0usize;
-        let mut keyframes = 0usize;
-        let mut bytes = 0usize;
-        let mut seen_avcc = None;
-        for idx in 0..30u64 {
-            let out = unsafe {
-                enc.encode_bgra_d3d11_texture(
-                    bgra_tex.0,
-                    1920,
-                    1080,
-                    (idx as i64) * dur_hns,
-                    dur_hns,
-                    idx == 0,
-                )
-            }
-            .expect("zero-copy GPU VideoProcessorBlt -> HW MFT encode should succeed");
-            for f in out {
-                frames += 1;
-                bytes += f.sample.len();
-                if f.keyframe {
-                    keyframes += 1;
-                }
-                if f.config_record.is_some() {
-                    seen_avcc = f.config_record;
-                }
-            }
-        }
-        for f in enc.flush_frames().unwrap() {
-            frames += 1;
-            bytes += f.sample.len();
-            if f.keyframe {
-                keyframes += 1;
-            }
-            if f.config_record.is_some() {
-                seen_avcc = f.config_record;
-            }
-        }
-        let ms = started.elapsed().as_secs_f64() * 1000.0;
-        eprintln!(
-            "[MF ZERO-COPY D3D11 BENCH] encoder={:?} frames={} keyframes={} bytes={} elapsed={:.1}ms ({:.1} fps)",
-            enc.friendly_name(),
-            frames,
-            keyframes,
-            bytes,
-            ms,
-            (frames as f64) / (ms / 1000.0).max(0.001)
-        );
-        assert!(frames >= 25, "expected ~30 zero-copy GPU frames, got {frames}");
-        assert!(keyframes >= 1, "expected at least one IDR keyframe");
-        assert!(bytes > 2048, "expected compressed H.264 bytes");
-        assert_eq!(seen_avcc.or_else(|| enc.config_record()).unwrap()[0], 1);
-    }
+    let (time_ms, nv12) = best.ok_or("Media Foundation decoded no video frames")?;
+    Ok((w, h, fps, duration_ms, time_ms, nv12))
 }

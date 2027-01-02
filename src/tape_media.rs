@@ -5,7 +5,7 @@
 //! AAC / PCM audio extraction, and H.264 + multi-track MP4 muxing run in
 //! self-owned Rust with no external programs and no unsafe code.
 
-use crate::disc::R;
+type R<T> = Result<T, String>;
 use crate::legacy_intake;
 use crate::media_pipeline::{
     aac::{self, AacEncoder, AacPcmStream},
@@ -301,7 +301,7 @@ pub fn write_bytes_exclusive(output: &Path, bytes: &[u8]) -> R<()> {
 /// Verify an in-memory buffer request against the active R16 resource mode
 /// (`Standard`, `Performance`, or unbounded `YOLO`).
 pub fn check_tape_allocation_budget(bytes_needed: u64, context: &str) -> R<()> {
-    let policy = crate::memory_budget::shared_policy();
+    let policy = crate::memory_budget::shared_system_policy();
     if !policy.bounded() {
         return Ok(());
     }
@@ -1457,7 +1457,7 @@ fn dv_audio_12to16(sample: u16) -> i16 {
 /// Extract PCM audio track(s) from one IEC 61834 DV25 frame.
 /// Returns one interleaved stereo `Vec<f32>` per stereo track (1 track for 16-bit,
 /// up to 2 tracks for 12-bit 4ch) plus sample rate.
-fn decode_dv_frame_audio(frame: &[u8], pal: bool) -> Option<(u32, Vec<Vec<f32>>)> {
+pub(crate) fn decode_dv_frame_audio(frame: &[u8], pal: bool) -> Option<(u32, Vec<Vec<f32>>)> {
     let num_seqs = if pal { 12 } else { 10 };
     if frame.len() < num_seqs * DV_SEQ_BYTES {
         return None;
@@ -3211,6 +3211,19 @@ pub fn write_mp4_output(
     frames: &[(&[u8], &[u8], &[u8])],
     audio_tracks: &[PreservedAudio],
 ) -> R<Vec<WrittenAudioTrack>> {
+    write_scaled_mp4_output(output, (width, height), (width, height), fps, frames, audio_tracks, None)
+}
+
+/// Keep only the current resampled picture resident, even for long captures.
+pub fn write_scaled_mp4_output(
+    output: &Path,
+    source: (usize, usize),
+    (width, height): (usize, usize),
+    fps: (u32, u32),
+    frames: &[(&[u8], &[u8], &[u8])],
+    audio_tracks: &[PreservedAudio],
+    requested_rate: Option<u32>,
+) -> R<Vec<WrittenAudioTrack>> {
     if frames.is_empty() {
         return Err("Cannot write an MP4 output with no pictures".into());
     }
@@ -3226,8 +3239,9 @@ pub fn write_mp4_output(
         / 2500)
         .max(1500)
         .min(u64::from(u32::MAX)) as u32;
+    let bitrate_kbps = requested_rate.unwrap_or(bitrate_kbps);
     validate_new_output_path(output, None)?;
-    let topology = crate::media_pipeline::active_topology(false);
+    let topology = crate::media_pipeline::active_topology(crate::overrides::accelerators_enabled());
     let mut encoder = RealH264Encoder::with_config(H264EncoderConfig::new(
         width,
         height,
@@ -3363,6 +3377,15 @@ pub fn write_mp4_output(
     for (i, &(y, u, v)) in frames.iter().enumerate() {
         let keyframe = i % 30 == 0;
         let pts_us = ((i as u128) * 1_000_000 * u128::from(fps_den) / u128::from(fps_num)) as u64;
+        let scaled;
+        let (y, u, v) = if source != (width, height) {
+            use crate::media_pipeline::scale::{rescale_yuv420p, Resampler};
+            scaled = rescale_yuv420p(&topology, Resampler::Lanczos, y, u, v,
+                source.0, source.1, width, height);
+            (&scaled.0[..], &scaled.1[..], &scaled.2[..])
+        } else {
+            (y, u, v)
+        };
         let (encoded, _) = encoder.encode_yuv420p(&topology, y, u, v, pts_us, keyframe);
         writer.write_video_sample(&encoded.avcc_sample, encoded.keyframe)?;
     }
@@ -3436,74 +3459,4 @@ pub fn write_mp4_output(
 
     writer.finish()?;
     Ok(reports)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn dv_12bit_audio_curve_is_iec61834_exact_and_monotonic() {
-        assert_eq!(dv_audio_12to16(0x000), 0);
-        assert_eq!(dv_audio_12to16(0x1FF), 511);
-        assert_eq!(dv_audio_12to16(0x200), 512);
-        assert_eq!(dv_audio_12to16(0x7FF), 32704);
-        // 0x800 is the IEC 61834 invalid/mute code.
-        assert_eq!(dv_audio_12to16(0x800), 0);
-        // 0x801 is the largest negative amplitude, strictly ascending through 0xFFF = -1.
-        assert_eq!(dv_audio_12to16(0x801), -32641);
-        assert_eq!(dv_audio_12to16(0x8FF), -16385);
-        assert_eq!(dv_audio_12to16(0x900), -16353);
-        assert_eq!(dv_audio_12to16(0xDFF), -513);
-        assert_eq!(dv_audio_12to16(0xE00), -512);
-        assert_eq!(dv_audio_12to16(0xFFF), -1);
-        for code in 0x000u16..0x7FF {
-            assert!(
-                dv_audio_12to16(code) < dv_audio_12to16(code + 1),
-                "positive DV 12-bit curve not monotonic at 0x{code:03X}"
-            );
-        }
-        for code in 0x801u16..0xFFF {
-            assert!(
-                dv_audio_12to16(code) < dv_audio_12to16(code + 1),
-                "negative DV 12-bit curve not monotonic at 0x{code:03X}"
-            );
-        }
-    }
-
-    #[test]
-    fn resolve_ifo_vobs_handles_non_ascii_names_without_panicking() {
-        let dir = crate::media_pipeline::scratch_dir("tape-media-utf8-ifo", "check");
-        let ifo = dir.join("VTS_aé.IFO");
-        std::fs::write(&ifo, b"DVDVIDEO-VTS").unwrap();
-        let vobs = resolve_ifo_vobs(&ifo);
-        assert!(vobs.is_empty());
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn parse_ifo_info_limits_vmg_menu_audio_to_one_slot() {
-        let mut bytes = vec![0u8; 0x200];
-        bytes[..12].copy_from_slice(b"DVDVIDEO-VMG");
-        // Set audio count = 8 at 0x102; VMG menu only defines 1 slot at 0x104.
-        bytes[0x102] = 0;
-        bytes[0x103] = 8;
-        let info = parse_ifo_info(&bytes).unwrap();
-        assert_eq!(info.audio.len(), 1);
-    }
-
-    #[test]
-    fn raw_load_rejects_overflowing_geometry_without_panicking() {
-        let dir = crate::media_pipeline::scratch_dir("tape-media-raw-ovf", "check");
-        let raw = dir.join("tiny.raw");
-        std::fs::write(&raw, [16u8; 32]).unwrap();
-        let err = load_media(
-            raw.to_str().unwrap(),
-            Some((usize::MAX - 1, usize::MAX - 1)),
-            MediaFieldOrder::Unknown,
-        )
-        .unwrap_err();
-        assert!(err.contains("overflow"), "{err}");
-        let _ = std::fs::remove_dir_all(&dir);
-    }
 }

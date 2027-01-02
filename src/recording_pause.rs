@@ -90,6 +90,7 @@ impl PauseAction {
 pub struct PauseController {
     state: PauseState,
     last_transition: Instant,
+    stopped_at: Option<Instant>,
     recorded_before_pause: Duration,
     paused_total: Duration,
     pause_count: u64,
@@ -126,12 +127,22 @@ impl PauseController {
         Self {
             state: PauseState::Recording,
             last_transition: now,
+            stopped_at: None,
             recorded_before_pause: Duration::ZERO,
             paused_total: Duration::ZERO,
             pause_count: 0,
             resume_keyframe_pending: false,
             observers: Vec::new(),
         }
+    }
+
+    /// Exclude source discovery and the armed wait from the media timeline.
+    /// Preserve the pause state and any observers attached during setup.
+    pub fn begin_recording(&mut self, now: Instant) {
+        self.stopped_at = None;
+        self.last_transition = now;
+        self.recorded_before_pause = Duration::ZERO;
+        self.paused_total = Duration::ZERO;
     }
 
     /// Register a callback notified after [`perform_action`] transitions the
@@ -169,8 +180,13 @@ impl PauseController {
         Ok(self.status_at(now))
     }
 
+    /// Finish the media clock before draining encoders and publishing output.
+    pub fn finish_recording(&mut self, now: Instant) {
+        self.stopped_at.get_or_insert(now);
+    }
+
     pub fn status(&self) -> PauseStatus {
-        self.status_at(Instant::now())
+        self.status_at(self.stopped_at.unwrap_or_else(Instant::now))
     }
 
     fn status_at(&self, now: Instant) -> PauseStatus {
@@ -372,85 +388,4 @@ pub fn active_controller() -> Result<Arc<Mutex<PauseController>>, String> {
         .as_ref()
         .and_then(Weak::upgrade)
         .ok_or_else(|| "No recording is active".to_string())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn pause_and_resume_account_for_the_paused_span() {
-        let mut controller = PauseController::started_at(Instant::now());
-        assert!(!controller.is_paused());
-        let paused = controller.pause().unwrap();
-        assert_eq!(paused.state, PauseState::Paused);
-        assert_eq!(paused.pause_count, 1);
-        std::thread::sleep(Duration::from_millis(20));
-        let resumed = controller.resume().unwrap();
-        assert_eq!(resumed.state, PauseState::Recording);
-        assert!(resumed.paused_duration >= Duration::from_millis(18));
-        assert!(controller.take_resume_keyframe());
-        assert!(!controller.take_resume_keyframe());
-    }
-
-    #[test]
-    fn invalid_transitions_are_refused() {
-        let mut controller = PauseController::new();
-        assert_eq!(
-            controller.resume().unwrap_err(),
-            "The recording is not paused"
-        );
-        controller.pause().unwrap();
-        assert_eq!(
-            controller.pause().unwrap_err(),
-            "The recording is already paused"
-        );
-    }
-
-    #[test]
-    fn a_disabled_setting_refuses_pause_but_allows_resume() {
-        let controller = Arc::new(Mutex::new(PauseController::new()));
-        let error = perform_action(&controller, PauseAction::Pause, false).unwrap_err();
-        assert!(error.contains("recording.pause_enabled"));
-        perform_action(&controller, PauseAction::Pause, true).unwrap();
-        let resumed = perform_action(&controller, PauseAction::Resume, false).unwrap();
-        assert_eq!(resumed.state, PauseState::Recording);
-    }
-
-    #[test]
-    fn the_registry_round_trips_the_active_controller() {
-        let controller = Arc::new(Mutex::new(PauseController::new()));
-        register_active(&controller);
-        let active = active_controller().unwrap();
-        assert!(Arc::ptr_eq(&active, &controller));
-        clear_active(&controller);
-    }
-
-    #[test]
-    fn event_kind_maps_toggle_to_resulting_state() {
-        assert_eq!(
-            event_kind(PauseAction::Pause, PauseState::Paused),
-            "capture_paused"
-        );
-        assert_eq!(
-            event_kind(PauseAction::Resume, PauseState::Recording),
-            "capture_resumed"
-        );
-        assert_eq!(
-            event_kind(PauseAction::Toggle, PauseState::Paused),
-            "capture_paused"
-        );
-        assert_eq!(
-            event_kind(PauseAction::Toggle, PauseState::Recording),
-            "capture_resumed"
-        );
-        assert_eq!(
-            event_kind(PauseAction::Status, PauseState::Paused),
-            "capture_pause_status"
-        );
-        assert_eq!(
-            event_kind(PauseAction::Status, PauseState::Recording),
-            "capture_pause_status"
-        );
-    }
 }

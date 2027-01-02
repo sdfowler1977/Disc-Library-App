@@ -1,9 +1,17 @@
 [package]
 name="disc-library"
-version="0.4.41"
 edition="2021"
 default-run="disc-library"
 license-file = "LICENSE"
+build = "src/build.rs"
+autotests = false
+autoexamples = false
+autobenches = false
+
+[[test]]
+name = "quality_gates"
+path = "src/quality_gates.rs"
+
 [profile.release]
 strip=true
 opt-level=3
@@ -11,7 +19,8 @@ lto="thin"
 
 [dependencies]
 serde={version="1",features=["derive"]}
-serde_json="1"
+# Preserve measurements and exact integer counts across served operations.
+serde_json={version="1",features=["float_roundtrip","arbitrary_precision"]}
 base64="0.22"
 sha2="0.10"
 getrandom="0.3"

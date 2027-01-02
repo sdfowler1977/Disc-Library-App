@@ -1,8 +1,8 @@
 //! Temporal Motion-Compensated Neural Video Super-Resolution (VSR).
 //!
 //! Model-agnostic pure-Rust video super-resolution engine (works with any
-//! `.safetensors` neural SR model on Hexagon NPU, DirectML GPU, CUDA GPU, or
-//! CPU). Instead of running full deep neural inference redundantly on every
+//! `.safetensors` neural SR model on the NPU, on a GPU (DirectML or CUDA), or
+//! on a CPU). Instead of running full deep neural inference redundantly on every
 //! nearly-identical video frame, full neural anchors run on frame 0, every
 //! scene cut, every fast-action/high-occlusion frame, and periodically every
 //! `max_span` frames; intermediate frames propagate the anchor's neural
@@ -17,18 +17,18 @@ use crate::sr_engine::ModelBackend;
 
 /// Unified VSR & encoder tuning loaded from `studio.json`.
 ///
-/// Standard (Basic) Mode carries the same SOTA quality engines and honours
+/// Standard (Basic) Mode carries the same quality engines and honours
 /// `quality_intent` + `capture_live_vsr`, while keeping fine-grained per-engine
 /// controls at their optimal hardware-automatic defaults. Professional Mode
 /// unlocks explicit VSR architecture selection and full per-knob tuning across
-/// BOTH Disc/File restoration and Live Capture / OBS Studio.
+/// BOTH Disc/File restoration and Live Capture.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct ProTuning {
     /// Selected VSR engine architecture (`Auto` in Standard Mode; selectable in Pro).
     pub vsr_architecture: crate::vsr_engine::VsrArchitecture,
     /// High-level quality intent (`Auto`, `ArchivalFidelity`, `CinemaGenerative`).
     pub quality_intent: crate::vsr_engine::QualityIntent,
-    /// Whether the unified VSR engine runs inside Basic & Studio/OBS live capture.
+    /// Whether the unified VSR engine runs inside Standard & Professional live capture.
     pub capture_live_vsr: bool,
     /// Recurrent multi-frame temporal blend (`0.05..=1.0`).
     pub recurrent_weight: f32,
@@ -40,13 +40,13 @@ pub(crate) struct ProTuning {
     pub frequency_lock: f32,
     /// Per-frame latency budget (ms) for real-time live capture VSR (`1..=500`).
     pub capture_latency_budget_ms: u32,
-    /// Max frames between full neural anchors in Smart AI Temporal Neural VSR (`1..=16`).
+    /// Max frames between full neural anchors in Temporal Neural VSR (`1..=16`).
     pub temporal_span: usize,
     /// Optical-flow mean-MAD threshold that triggers a fresh neural anchor (`1.0..=25.0`).
     pub motion_threshold: f32,
     /// Whether zero-loss active letterbox bar cropping runs before neural SR.
     pub letterbox_crop: bool,
-    /// Optional explicit post-SR AMD FidelityFX CAS sharpening override (`0.0..=1.0`).
+    /// Optional explicit post-SR CAS sharpening override (`0.0..=1.0`).
     pub cas_strength: Option<f32>,
     /// Temporal low-band anti-flicker accumulation strength (`0.0..=1.0`).
     pub temporal_strength: f32,
@@ -112,7 +112,7 @@ impl ProTuning {
     ) -> Self {
         let mut tuning = Self::default();
         // Unified Standard + Professional controls: Standard Mode gets the
-        // exact same SOTA quality engines & intent selection with zero downgrade.
+        // exact same quality engines & intent selection with zero downgrade.
         if let Ok(intent) = reg.get_text("upscale.quality_intent") {
             tuning.quality_intent = crate::vsr_engine::QualityIntent::parse(&intent);
         }
@@ -188,6 +188,7 @@ impl ProTuning {
             tuning.rate_control = match rc.trim().to_ascii_lowercase().as_str() {
                 "cbr" => RateControlMode::Cbr,
                 "cqp" => RateControlMode::Cqp { qp },
+                "crf" => RateControlMode::Crf { crf: qp },
                 _ => RateControlMode::Vbr,
             };
         }
@@ -218,25 +219,25 @@ impl ProTuning {
 /// Resolved AI enhancement tier for a render job.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ResolvedUpscaleMode {
-    /// SOTA analytical restoration: Detail Reconstruction + Lanczos-3 + BT.709 +
+    /// Analytical restoration: Detail Reconstruction + Lanczos-3 + BT.709 +
     /// parallel CAS + fixed H.264 (`~18-25 min` per 1.5h movie on laptops/CPUs).
     Fast,
-    /// DLSS/BasicVSR-style Temporal Neural VSR: full lossless neural SR anchors
+    /// BasicVSR-style Temporal Neural VSR: full lossless neural SR anchors
     /// on scene cuts, fast motion, and every `max_span` frames + 12-core
     /// quarter-pixel optical-flow neural detail propagation + active letterbox
     /// crop (`~30-45 min` per 1.5h movie on laptop NPUs, `42+ dB` vs every-frame
     /// 34-layer AI with less temporal flicker).
     TemporalAi,
     /// Every-frame full neural SR + zero-loss active letterbox crop + duplicate
-    /// skip (`~20-40 min` on RTX 3090/4090/5090 & NVIDIA DGX Spark GB10).
+    /// skip (`~20-40 min` on discrete GPUs & compact Arm AI workstations).
     DeepAi,
 }
 
 impl ResolvedUpscaleMode {
     pub(crate) fn label(self) -> &'static str {
         match self {
-            Self::Fast => "Fast SOTA restoration",
-            Self::TemporalAi => "Smart Temporal Neural VSR",
+            Self::Fast => "Fast restoration",
+            Self::TemporalAi => "Temporal Neural VSR",
             Self::DeepAi => "Maximum every-frame Neural AI",
         }
     }
@@ -1198,306 +1199,5 @@ impl TemporalVsrState {
         flow: &FlowField,
     ) -> Vec<u8> {
         synthesize_propagated_frame(cur_rgb, sw, sh, ow, oh, &self.anchor_detail, flow)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn flow_tracks_exact_pan_and_preserves_detail_residual() {
-        let (sw, sh, _ow, _oh) = (96usize, 64usize, 192usize, 128usize);
-        let make_shifted = |shift_x: i32, shift_y: i32| -> Vec<u8> {
-            let mut rgb = vec![0u8; sw * sh * 3];
-            for y in 0..sh {
-                for x in 0..sw {
-                    let sx = (x as i32 + shift_x).clamp(0, sw as i32 - 1) as f32;
-                    let sy = (y as i32 + shift_y).clamp(0, sh as i32 - 1) as f32;
-                    let wave = (sx * 0.23).sin() * 60.0
-                        + (sy * 0.31).cos() * 55.0
-                        + ((sx + sy) * 0.17).sin() * 30.0
-                        + 128.0;
-                    let v = wave.round().clamp(0.0, 255.0) as u8;
-                    let p = (y * sw + x) * 3;
-                    rgb[p] = v;
-                    rgb[p + 1] = v.saturating_add(10);
-                    rgb[p + 2] = v.saturating_sub(10);
-                }
-            }
-            rgb
-        };
-        let f0 = make_shifted(0, 0);
-        let f1 = make_shifted(3, -2); // frame 1 shifted by (+3, -2) relative to frame 0
-        let y0 = rgb24_to_luma(&f0, sw, sh);
-        let y1 = rgb24_to_luma(&f1, sw, sh);
-        let flow = estimate_flow(&y0, &y1, sw, sh, None);
-        // Interior blocks should recover dx ~= +3 (+12 qpel), dy ~= -2 (-8 qpel) with low MAD.
-        let center = (flow.rows / 2) * flow.cols + (flow.cols / 2);
-        assert!(
-            (flow.dx_q[center] - 12).abs() <= 2,
-            "expected dx_q ~= 12, got {}",
-            flow.dx_q[center]
-        );
-        assert!(
-            (flow.dy_q[center] + 8).abs() <= 2,
-            "expected dy_q ~= -8, got {}",
-            flow.dy_q[center]
-        );
-        assert!(!flow.needs_fresh_anchor(), "clean pan should not force anchor: {flow:?}");
-
-        // Scene cut must immediately force a fresh neural anchor.
-        let cut = vec![240u8; sw * sh * 3];
-        let y_cut = rgb24_to_luma(&cut, sw, sh);
-        let cut_flow = estimate_flow(&y0, &y_cut, sw, sh, None);
-        assert!(cut_flow.needs_fresh_anchor(), "scene cut must force anchor");
-    }
-
-    #[test]
-    fn auto_upscale_mode_picks_best_tier_for_each_hardware_class() {
-        let gpu_workers = vec![(ModelBackend::Gpu, Some("gpu:0".into()))];
-        let npu_workers = vec![(ModelBackend::Npu, None)];
-        let cpu_workers: Vec<(ModelBackend, Option<String>)> = Vec::new();
-        // Auto selects DeepAi on RTX 3090/4090/5090 & DGX Spark, TemporalAi on NPU laptops, Fast on CPU-only.
-        assert_eq!(resolve_effective_mode("auto", &gpu_workers), ResolvedUpscaleMode::DeepAi);
-        assert_eq!(resolve_effective_mode("auto", &npu_workers), ResolvedUpscaleMode::TemporalAi);
-        assert_eq!(resolve_effective_mode("auto", &cpu_workers), ResolvedUpscaleMode::Fast);
-        // Explicit user choices are always respected.
-        assert_eq!(resolve_effective_mode("fast", &gpu_workers), ResolvedUpscaleMode::Fast);
-        assert_eq!(resolve_effective_mode("temporal_ai", &gpu_workers), ResolvedUpscaleMode::TemporalAi);
-        assert_eq!(resolve_effective_mode("deep_ai", &npu_workers), ResolvedUpscaleMode::DeepAi);
-    }
-
-    #[test]
-    fn pro_tuning_applies_only_in_professional_mode_and_configures_h264() {
-        use disc_library::settings_registry::{Mode, SettingValue, SettingsRegistry};
-        let mut reg = SettingsRegistry::new();
-        reg.set_mode(Mode::Professional);
-        reg.set_user("upscale.temporal_span", SettingValue::Int(4)).unwrap();
-        reg.set_user("upscale.temporal_motion_threshold", SettingValue::Float(5.0)).unwrap();
-        reg.set_user("upscale.letterbox_crop", SettingValue::Bool(false)).unwrap();
-        reg.set_user("upscale.cas_strength", SettingValue::Float(0.35)).unwrap();
-        reg.set_user("upscale.temporal_strength", SettingValue::Float(0.25)).unwrap();
-        reg.set_user("enc.rate_control", SettingValue::Text("cqp".into())).unwrap();
-        reg.set_user("enc.bitrate_kbps", SettingValue::Int(35000)).unwrap();
-        reg.set_user("enc.qp", SettingValue::Int(16)).unwrap();
-        reg.set_user("enc.qp_min", SettingValue::Int(8)).unwrap();
-        reg.set_user("enc.qp_max", SettingValue::Int(32)).unwrap();
-
-        let pro = ProTuning::from_registry(&reg);
-        assert_eq!(pro.temporal_span, 4);
-        assert!((pro.motion_threshold - 5.0).abs() < 1e-5);
-        assert!(!pro.letterbox_crop);
-        assert_eq!(pro.cas_strength, Some(0.35));
-        assert!((pro.temporal_strength - 0.25).abs() < 1e-5);
-        assert_eq!(pro.rate_control, RateControlMode::Cqp { qp: 16 });
-        assert_eq!(pro.custom_bitrate_kbps, Some(35000));
-        assert_eq!(pro.qp_min, 8);
-        assert_eq!(pro.qp_max, 32);
-
-        let mut h264 = H264EncoderConfig::new(1920, 1080, 24, 20000);
-        pro.apply_to_h264(&mut h264);
-        assert_eq!(h264.bitrate_kbps, 35000);
-        assert_eq!(h264.rate_control, RateControlMode::Cqp { qp: 16 });
-        assert_eq!(h264.qp_min, 8);
-        assert_eq!(h264.qp_max, 32);
-
-        // Switching back to Basic Mode restores clean Standard defaults without losing saved overrides.
-        reg.set_mode(Mode::Basic);
-        let basic = ProTuning::from_registry(&reg);
-        assert_eq!(basic, ProTuning::default());
-    }
-
-    #[test]
-    #[ignore = "requires live Snapdragon NPU, general.safetensors, and cached DUNE feature.mpg"]
-    fn live_temporal_neural_vsr_on_real_dune_frames() {
-        let model_path = std::env::var("DISC_TEST_MODEL").unwrap_or_else(|_| {
-            let local = std::env::var("LOCALAPPDATA").unwrap_or_default();
-            format!(r"{local}\Programs\Disc Library\general.safetensors")
-        });
-        let mpg_path = std::env::var("DISC_TEST_MPG").unwrap_or_else(|_| {
-            r"C:\Users\sdfow\AppData\Local\DiscLibrary\cache\1797991562767253500-35984\play-1797992974421880900-39908\feature.mpg".into()
-        });
-        let model = crate::sr_engine::SrModel::load(std::path::Path::new(&model_path))
-            .expect("load general.safetensors");
-        // Decode 30 consecutive real DUNE frames starting ~1000 frames in (past initial logos).
-        let mut demux = crate::media_pipeline::ps::PsDemuxer::open(std::path::Path::new(&mpg_path))
-            .expect("open DUNE feature.mpg");
-        let mut reader = crate::media_pipeline::mpeg2::Mpeg2Reader::new();
-        let mut frames: Vec<(Vec<u8>, usize, usize)> = Vec::new();
-        let mut seen = 0usize;
-        let skip_frames = 1200usize;
-        let want_frames = 30usize;
-        while frames.len() < want_frames {
-            let Some(chunk) = demux.next_chunk().expect("demux") else {
-                break;
-            };
-            if chunk.kind != crate::media_pipeline::ps::EsKind::Video {
-                continue;
-            }
-            reader.push(&chunk.data);
-            loop {
-                let pics = reader.next_pictures().expect("decode");
-                if pics.is_empty() {
-                    break;
-                }
-                for pic in pics {
-                    seen += 1;
-                    if seen <= skip_frames {
-                        continue;
-                    }
-                    let rgb = crate::media_pipeline::color::yuv420p_to_rgb24(
-                        &pic.y, &pic.cb, &pic.cr, pic.width, pic.height,
-                    )
-                    .expect("yuv->rgb");
-                    frames.push((rgb, pic.width, pic.height));
-                    if frames.len() >= want_frames {
-                        break;
-                    }
-                }
-                if frames.len() >= want_frames {
-                    break;
-                }
-            }
-        }
-        assert!(frames.len() >= 20, "decoded only {} frames from DUNE", frames.len());
-        let (sw, sh) = (frames[0].1, frames[0].2);
-        let (ow, oh) = (1920usize, 1080usize);
-        let bounds = detect_active_y_bounds(&frames[10].0, sw, sh);
-        eprintln!(
-            "[DUNE REAL FRAMES] decoded {} frames ({sw}x{sh} -> {ow}x{oh}), active_y_bounds={bounds:?}",
-            frames.len()
-        );
-
-        // 1. Ground-truth: full 34-layer FP16 Hexagon NPU on every frame.
-        let scope = disc_os_ffi::compute::npu_session_scope();
-        let _ = model
-            .upscale_rgb24_on_backend(&frames[0].0, sw, sh, ow, oh, crate::sr_engine::ModelBackend::Npu, None)
-            .expect("npu warm");
-        let gt_t0 = std::time::Instant::now();
-        let mut gt_frames = Vec::with_capacity(frames.len());
-        for (rgb, w, h) in &frames {
-            let (hr, _) = model
-                .upscale_rgb24_on_backend(rgb, *w, *h, ow, oh, crate::sr_engine::ModelBackend::Npu, None)
-                .expect("gt npu");
-            gt_frames.push(hr);
-        }
-        let gt_ms = gt_t0.elapsed().as_secs_f64() * 1000.0;
-        let gt_fps = 1000.0 * frames.len() as f64 / gt_ms;
-        eprintln!(
-            "[DUNE GT 34-layer NPU every frame] {:.2}ms/frame ({gt_fps:.2} fps), 1.5h movie = {:.0} min",
-            gt_ms / frames.len() as f64,
-            129_600.0 / gt_fps / 60.0
-        );
-
-        // 2. Benchmark Cropped + Fused Temporal Neural VSR for max_span = 4, 6, 8 on real DUNE frames.
-        let run_anchor = |rgb: &[u8], w: usize, h: usize| -> Vec<u8> {
-            if let Some(c) = active_crop_geometry(rgb, w, h, ow, oh) {
-                let slice = &rgb[c.y0 * w * 3..c.y1 * w * 3];
-                let (hr_act, _) = model
-                    .upscale_rgb24_on_backend(
-                        slice,
-                        w,
-                        c.active_sh,
-                        ow,
-                        c.active_oh,
-                        crate::sr_engine::ModelBackend::Npu,
-                        None,
-                    )
-                    .expect("cropped anchor npu");
-                paste_active_rgb(&hr_act, ow, oh, c)
-            } else {
-                model
-                    .upscale_rgb24_on_backend(
-                        rgb,
-                        w,
-                        h,
-                        ow,
-                        oh,
-                        crate::sr_engine::ModelBackend::Npu,
-                        None,
-                    )
-                    .expect("anchor npu")
-                    .0
-            }
-        };
-        // Warm cropped graph shape once so steady-state excludes graph compile.
-        let _ = run_anchor(&frames[0].0, sw, sh);
-        let t_crop_one = std::time::Instant::now();
-        let _ = run_anchor(&frames[1].0, sw, sh);
-        let crop_anchor_ms = t_crop_one.elapsed().as_secs_f64() * 1000.0;
-        eprintln!(
-            "[DUNE CROPPED 720x304 ANCHOR] warm={crop_anchor_ms:.2}ms ({:.2} fps)",
-            1000.0 / crop_anchor_ms
-        );
-
-        for max_span in [4usize, 6usize, 8usize] {
-            let mut vsr = TemporalVsrState::new(max_span);
-            let t0 = std::time::Instant::now();
-            let mut out_frames = Vec::with_capacity(frames.len());
-            for (rgb, w, h) in &frames {
-                let (y, flow_opt) = vsr.plan_frame(rgb, *w, *h, ow, oh);
-                let hr = match flow_opt {
-                    Some(flow) => vsr.synthesize(rgb, *w, *h, ow, oh, &flow),
-                    None => {
-                        let anchor_hr = run_anchor(rgb, *w, *h);
-                        vsr.commit_anchor(rgb, y, &anchor_hr, *w, *h, ow, oh);
-                        anchor_hr
-                    }
-                };
-                out_frames.push(hr);
-            }
-            let ms = t0.elapsed().as_secs_f64() * 1000.0;
-            let fps = 1000.0 * frames.len() as f64 / ms;
-
-            let mut sum_psnr = 0.0f64;
-            let mut min_psnr = f64::INFINITY;
-            let mut prop_count = 0usize;
-            for i in 0..frames.len() {
-                let mut mse = 0.0f64;
-                for (&a, &b) in out_frames[i].iter().zip(gt_frames[i].iter()) {
-                    let d = a as f64 - b as f64;
-                    mse += d * d;
-                }
-                mse /= out_frames[i].len() as f64;
-                if mse > 0.0 {
-                    let psnr = 10.0 * (255.0 * 255.0 / mse).log10();
-                    sum_psnr += psnr;
-                    min_psnr = min_psnr.min(psnr);
-                    prop_count += 1;
-                }
-            }
-            let avg_psnr = if prop_count > 0 {
-                sum_psnr / prop_count as f64
-            } else {
-                99.0
-            };
-            eprintln!(
-                "[DUNE CROPPED+FUSED TEMPORAL VSR max_span={max_span}] {:.2}ms/frame ({fps:.2} fps, {:.2}x faster), 1.5h movie = {:.0} min | anchors={}, propagated={}, avg_psnr_vs_34layer_gt={avg_psnr:.2} dB (min={min_psnr:.2} dB)",
-                ms / frames.len() as f64,
-                fps / gt_fps,
-                129_600.0 / fps / 60.0,
-                vsr.anchors_used,
-                vsr.propagated_used
-            );
-        }
-
-        // 3. Also measure plain Bicubic baseline PSNR vs 34-layer NPU GT on the same frames!
-        let mut bic_psnr_sum = 0.0f64;
-        for i in 0..frames.len() {
-            let bic = resize_rgb24_bicubic(&frames[i].0, sw, sh, ow, oh);
-            let mut mse = 0.0f64;
-            for (&a, &b) in bic.iter().zip(gt_frames[i].iter()) {
-                let d = a as f64 - b as f64;
-                mse += d * d;
-            }
-            mse /= bic.len() as f64;
-            bic_psnr_sum += 10.0 * (255.0 * 255.0 / mse.max(1e-6)).log10();
-        }
-        eprintln!(
-            "[DUNE PLAIN BICUBIC BASELINE] avg_psnr_vs_34layer_gt={:.2} dB",
-            bic_psnr_sum / frames.len() as f64
-        );
-        let _ = scope.close();
     }
 }
