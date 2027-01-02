@@ -1519,6 +1519,15 @@ pub fn remux_mp4_to_mkv(
                 "mpg2" => "V_MPEG2",
                 other => return Err(format!("Unsupported Matroska video sample type {other:?}")),
             };
+            let bits_per_channel = match tr.codec.trim() {
+                "av01" => crate::hevc_av1::parse_av1c(&tr.avcc_record)
+                    .map(|c| c.bit_depth.max(8))
+                    .unwrap_or(8),
+                "hvc1" | "hev1" => crate::hevc_av1::parse_hvcc(&tr.avcc_record)
+                    .map(|c| c.bit_depth_luma.max(8))
+                    .unwrap_or(8),
+                _ => 8,
+            };
             specs.push(MkvTrackSpec {
                 track_number,
                 codec_id: codec_id.into(),
@@ -1531,7 +1540,7 @@ pub fn remux_mp4_to_mkv(
                     height: tr.height,
                     default_duration_ns: default_dur_ns,
                     colour: colour.clone(),
-                    bits_per_channel: 8,
+                    bits_per_channel,
                 },
             });
             track_map.push((idx, track_number));

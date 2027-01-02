@@ -169,6 +169,7 @@ fn raw_picture_size(fourcc: &[u8; 4], width: usize, height: usize) -> Result<Opt
         b"b64a" => picture_bytes(width, height, 8)?,
         b"v210" | b"V210" => width.div_ceil(48).checked_mul(128)
             .and_then(|row| row.checked_mul(height)).ok_or("Packed picture size overflow")?,
+        b"Y016" | b"y016" | b"Y16 " | b"y16 " => picture_bytes(width, height, 2)?,
         b"P016" | b"p016" => picture_bytes(width, height, 3)?,
         b"Y216" | b"y216" => picture_bytes(width, height, 4)?,
         b"Y416" | b"y416" => picture_bytes(width, height, 6)?,
@@ -3612,6 +3613,7 @@ pub(crate) fn probe_matroska_precision_index(path: &Path) -> Result<MkvPrecision
         "V_MPEGH/ISO/HEVC" => {
             let cfg = crate::hevc_av1::parse_hvcc(&video.private)?;
             let ch = match cfg.chroma_format {
+                0 => disc_library::time_remap::ChromaSubsampling::Yuv400,
                 2 => disc_library::time_remap::ChromaSubsampling::Yuv422,
                 3 => disc_library::time_remap::ChromaSubsampling::Yuv444,
                 _ => disc_library::time_remap::ChromaSubsampling::Yuv420,
@@ -3768,7 +3770,7 @@ pub(crate) fn probe_matroska_precision_index(path: &Path) -> Result<MkvPrecision
     })
 }
 
-fn av1_sequence_color_metadata(
+pub(crate) fn av1_sequence_color_metadata(
     seq: &disc_os_ffi::vulkan_video::av1::Av1DecodeSequence,
 ) -> Option<disc_library::time_remap::ColorMetadata> {
     use disc_os_ffi::vulkan_video::av1::StdVideoAV1ColorConfigFlags;
@@ -3807,7 +3809,9 @@ fn av1_chroma_subsampling(
     seq: &disc_os_ffi::vulkan_video::av1::Av1DecodeSequence,
 ) -> disc_library::time_remap::ChromaSubsampling {
     use disc_library::time_remap::ChromaSubsampling;
-    if seq.mono_chrome || (seq.subsampling_x && seq.subsampling_y) {
+    if seq.mono_chrome {
+        ChromaSubsampling::Yuv400
+    } else if seq.subsampling_x && seq.subsampling_y {
         ChromaSubsampling::Yuv420
     } else if seq.subsampling_x {
         ChromaSubsampling::Yuv422
@@ -3882,29 +3886,28 @@ pub(crate) fn av1_decoded_to_yuv_picture(
     let w = u32::try_from(frame.width).map_err(|_| "AV1 picture width overflows u32")?;
     let h = u32::try_from(frame.height).map_err(|_| "AV1 picture height overflows u32")?;
     let chroma = match frame.chroma_format {
-        YuvChromaFormat::Monochrome400 | YuvChromaFormat::Yuv420 => ChromaSubsampling::Yuv420,
+        YuvChromaFormat::Monochrome400 => ChromaSubsampling::Yuv400,
+        YuvChromaFormat::Yuv420 => ChromaSubsampling::Yuv420,
         YuvChromaFormat::Yuv422 => ChromaSubsampling::Yuv422,
         YuvChromaFormat::Yuv444 => ChromaSubsampling::Yuv444,
     };
-    let (cw, ch) = chroma.chroma_dimensions(w, h);
-    let chroma_len = (cw as usize)
-        .checked_mul(ch as usize)
-        .ok_or("AV1 chroma plane size overflow")?;
     if depth > 8 {
-        let mid = 1u16 << (u32::from(depth) - 1);
         let (y, cb, cr) = if let Some(hbd) = frame.high_bit_depth {
-            (hbd.y, hbd.u, hbd.v)
-        } else if frame.chroma_format.is_monochrome() {
-            (frame.y16, vec![mid; chroma_len], vec![mid; chroma_len])
+            if chroma == ChromaSubsampling::Yuv400 {
+                (hbd.y, Vec::new(), Vec::new())
+            } else {
+                (hbd.y, hbd.u, hbd.v)
+            }
+        } else if chroma == ChromaSubsampling::Yuv400 {
+            (frame.y16, Vec::new(), Vec::new())
         } else {
             (frame.y16, frame.u16_plane, frame.v16_plane)
         };
         YuvPicture::new(w, h, depth, chroma, color, y, cb, cr, None).map_err(|e| e.to_string())
-    } else if frame.chroma_format.is_monochrome() {
+    } else if chroma == ChromaSubsampling::Yuv400 {
         let y: Vec<u16> = frame.y.into_iter().map(u16::from).collect();
-        let cb = vec![128u16; chroma_len];
-        let cr = vec![128u16; chroma_len];
-        YuvPicture::new(w, h, 8, chroma, color, y, cb, cr, None).map_err(|e| e.to_string())
+        YuvPicture::new(w, h, 8, chroma, color, y, Vec::new(), Vec::new(), None)
+            .map_err(|e| e.to_string())
     } else {
         let y: Vec<u16> = frame.y.into_iter().map(u16::from).collect();
         let cb: Vec<u16> = frame.u.into_iter().map(u16::from).collect();
@@ -3913,7 +3916,7 @@ pub(crate) fn av1_decoded_to_yuv_picture(
     }
 }
 
-fn av1_decoded_to_rgb24(
+pub(crate) fn av1_decoded_to_rgb24(
     frame: &crate::media_pipeline::h264::DecodedYuvFrame,
     color: disc_library::time_remap::ColorMetadata,
 ) -> Result<Vec<u8>, String> {
@@ -4195,6 +4198,7 @@ impl AviStreamWriter {
             AviVideoCodec::Yuv16 { chroma } => {
                 let fourcc = crate::footage::yuv16_fourcc(chroma);
                 let bits = match chroma {
+                    disc_library::time_remap::ChromaSubsampling::Yuv400 => 16,
                     disc_library::time_remap::ChromaSubsampling::Yuv420 => 24,
                     disc_library::time_remap::ChromaSubsampling::Yuv422 => 32,
                     disc_library::time_remap::ChromaSubsampling::Yuv444 => 48,

@@ -3809,7 +3809,18 @@ fn format_codec_widgets_lines(response: &OperationValue) -> Vec<String> {
             let h = seq["height"].as_u64().unwrap_or(0);
             let bd = seq["bit_depth"].as_u64().unwrap_or(8);
             let prof = seq["profile_name"].as_str().unwrap_or("main");
-            stream_line.push_str(&format!("  ·  {w}x{h} {bd}-bit ({prof})"));
+            let chroma = seq["chroma_format"].as_str().unwrap_or_else(|| {
+                if seq["monochrome"].as_bool() == Some(true) {
+                    "4:0:0"
+                } else {
+                    ""
+                }
+            });
+            if chroma.is_empty() {
+                stream_line.push_str(&format!("  ·  {w}x{h} {bd}-bit ({prof})"));
+            } else {
+                stream_line.push_str(&format!("  ·  {w}x{h} {bd}-bit {chroma} ({prof})"));
+            }
         }
         if !spath.is_empty() {
             stream_line.push_str(&format!("  ·  {spath}"));
@@ -9176,6 +9187,12 @@ fn format_intake_action(response: &OperationValue) -> Vec<String> {
         if !fps.is_empty() {
             line.push_str(&format!("  ·  {fps} fps"));
         }
+        if let Some(bd) = video["bit_depth"].as_u64() {
+            line.push_str(&format!("  ·  {bd}-bit"));
+        }
+        if let Some(chroma) = video["chroma_subsampling"].as_str().filter(|s| !s.is_empty()) {
+            line.push_str(&format!("  ·  {chroma}"));
+        }
         if video["interlaced"].as_bool() == Some(true) {
             line.push_str("  ·  interlaced");
         }
@@ -9983,10 +10000,18 @@ fn format_motion_tracking_masks_lines(response: &OperationValue) -> Vec<String> 
             };
             let depth = response["bit_depth"].as_u64().unwrap_or(8);
             let codec = response["codec"].as_str().unwrap_or("h264");
+            let chroma = response["chroma"].as_str().unwrap_or("");
+            let chroma_label = match chroma {
+                "400" => " 4:0:0",
+                "420" => " 4:2:0",
+                "422" => " 4:2:2",
+                "444" => " 4:4:4",
+                _ => "",
+            };
             push_wrapped(
                 &mut lines,
                 format!(
-                    "Applied masks  ·  {width}x{height}  ·  {frames} frames  ·  {depth}-bit {codec}  ·  audio {audio}"
+                    "Applied masks  ·  {width}x{height}  ·  {frames} frames  ·  {depth}-bit{chroma_label} {codec}  ·  audio {audio}"
                 ),
             );
             if let Some(source) = response["source"].as_str().filter(|s| !s.is_empty()) {
@@ -14357,6 +14382,24 @@ fn operation_result_lines(
                     resp["width"], resp["height"]
                 ));
             }
+            if let Some(prec) = resp["execution"]
+                .get("precision")
+                .or_else(|| resp.get("precision"))
+                .filter(|v| v.is_object())
+            {
+                let bd = prec["bit_depth"].as_u64().unwrap_or(8);
+                let chroma = match prec["chroma"].as_str().unwrap_or("") {
+                    "400" => "4:0:0",
+                    "420" => "4:2:0",
+                    "422" => "4:2:2",
+                    "444" => "4:4:4",
+                    other => other,
+                };
+                let codec = prec["video_codec"].as_str().unwrap_or("");
+                if !chroma.is_empty() {
+                    lines.push(format!("Precision   {bd}-bit {chroma}   ·   {codec}"));
+                }
+            }
             if let Some(frames) = resp["audio_frames"]
                 .as_u64()
                 .or_else(|| resp["frames"].as_u64())
@@ -14380,6 +14423,24 @@ fn operation_result_lines(
                     "{frames} video frames   ·   {} × {} pixels",
                     resp["width"], resp["height"]
                 ));
+            }
+            if let Some(prec) = resp["execution"]
+                .get("precision")
+                .or_else(|| resp.get("precision"))
+                .filter(|v| v.is_object())
+            {
+                let bd = prec["bit_depth"].as_u64().unwrap_or(8);
+                let chroma = match prec["chroma"].as_str().unwrap_or("") {
+                    "400" => "4:0:0",
+                    "420" => "4:2:0",
+                    "422" => "4:2:2",
+                    "444" => "4:4:4",
+                    other => other,
+                };
+                let codec = prec["video_codec"].as_str().unwrap_or("");
+                if !chroma.is_empty() {
+                    lines.push(format!("Precision   {bd}-bit {chroma}   ·   {codec}"));
+                }
             }
             if let Some(detail) = resp["execution"]["frame_interpolation"].as_object() {
                 if let Some(source_frames) = detail["source_frames"].as_u64() {

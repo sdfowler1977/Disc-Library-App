@@ -11200,7 +11200,7 @@ impl MatroskaWriter {
             ebml_push_uint(&mut v_track, 0x23E383, default_dur_ns);
             let is_uncompressed = matches!(
                 &v_fourcc,
-                b"b64a" | b"v210" | b"P016" | b"Y216" | b"Y416"
+                b"b64a" | b"v210" | b"Y016" | b"P016" | b"Y216" | b"Y416"
             );
             let (codec_id, mkv_private): (&[u8], Vec<u8>) = if v_fourcc == *b"vp08" {
                 (b"V_VP8", v_config.to_vec())

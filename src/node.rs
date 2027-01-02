@@ -112,10 +112,20 @@ fn probe(p: &Path) -> R<V> {
     if video.is_empty() || audio.is_empty() {
         return Err("Unsupported source format".into());
     }
-    Ok(
-        json!({"width":i.size.0,"height":i.size.1,"video":video,"audio":audio,"duration":duration,
-            "frame_rate":format!("{}/{}",i.fps.0,i.fps.1),"aspect":format!("{x}:{y}")}),
-    )
+    let mut out = json!({"width":i.size.0,"height":i.size.1,"video":video,"audio":audio,"duration":duration,
+        "frame_rate":format!("{}/{}",i.fps.0,i.fps.1),"aspect":format!("{x}:{y}")});
+    if let Ok(prof) = crate::media_pipeline::profile::profile(p) {
+        if let Some(obj) = out.as_object_mut() {
+            if !prof.format.is_empty() {
+                obj.insert("format".into(), json!(prof.format));
+            }
+            if let Some(ref chroma) = prof.chroma_subsampling {
+                obj.insert("chroma_subsampling".into(), json!(chroma));
+                obj.insert("monochrome".into(), json!(chroma == "4:0:0"));
+            }
+        }
+    }
+    Ok(out)
 }
 fn worker_devices() -> Vec<V> {
     accelerator::devices().into_iter().filter(|d| d["available"] == true).collect()

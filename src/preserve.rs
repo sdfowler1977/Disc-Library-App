@@ -25,6 +25,8 @@ pub(crate) fn source_metadata(path: &Path) -> R<Record> {
         "space":profile.colour.space,
         "range":profile.colour.range,
         "format":profile.format,
+        "chroma_subsampling":profile.chroma_subsampling,
+        "monochrome":profile.chroma_subsampling.as_deref() == Some("4:0:0"),
         "frame_rate":pair(profile.frame_rate),
         "pixel_aspect":pair(profile.pixel_aspect),
         "interlaced":profile.interlaced,
@@ -43,6 +45,9 @@ fn keep_original(profile: &Record, height: u32, queen: bool) -> bool {
         || ["10le", "12le", "14le", "16le", "10be", "12be"]
             .iter()
             .any(|end| fmt.ends_with(end))
+        || profile["chroma_subsampling"]
+            .as_str()
+            .is_some_and(|c| c != "4:2:0")
         || (queen && profile["interlaced"] != true && (w >= max * 16 / 9 || h >= max))
 }
 fn preserved_tracks(src: &Record, out: &Record) -> bool {
@@ -61,6 +66,8 @@ fn preserved_tracks(src: &Record, out: &Record) -> bool {
         "frame_rate",
         "interlaced",
         "format",
+        "chroma_subsampling",
+        "monochrome",
         "pixel_aspect",
     ]
     .iter()

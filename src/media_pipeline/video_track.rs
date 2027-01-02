@@ -665,6 +665,39 @@ fn stream_ordered_av1_frames_from_software(
         return Ok(());
     }
     let decode_start = reordered_decode_start(video, requested_start);
+    let use_full_profile_decoder = crate::hevc_av1::parse_av1c(&video.avcc_record).is_ok_and(|cfg| {
+        cfg.monochrome
+            || !cfg.chroma_subsampling_x
+            || !cfg.chroma_subsampling_y
+            || cfg.bit_depth > 10
+    });
+    if use_full_profile_decoder {
+        let mut dec = match super::av1::SoftwareAv1Decoder::from_av1c(&video.avcc_record) {
+            Ok(dec) => dec,
+            Err(err) if err.contains("carries no OBU_SEQUENCE_HEADER") => {
+                let seed = mp4::read_sample(file, video, decode_start)?;
+                super::av1::SoftwareAv1Decoder::from_sequence_obu(&seed)?
+            }
+            Err(err) => return Err(err),
+        };
+        let mut emitted = 0usize;
+        let mut skip_before = requested_start.saturating_sub(decode_start);
+        for index in decode_start..video.sizes.len() {
+            let sample = mp4::read_sample(file, video, index)?;
+            for frame in dec.decode_temporal_unit(&sample)? {
+                if skip_before > 0 {
+                    skip_before -= 1;
+                    continue;
+                }
+                let out_idx = requested_start + emitted;
+                emitted += 1;
+                if !on_frame(out_idx, frame)? {
+                    return Ok(());
+                }
+            }
+        }
+        return Ok(());
+    }
     let mut dec = Av1SoftwareDecoder::from_av1c(&video.avcc_record)?;
     let mut emitted = 0usize;
     let mut skip_before = requested_start.saturating_sub(decode_start);

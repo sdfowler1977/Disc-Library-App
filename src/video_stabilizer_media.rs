@@ -842,6 +842,7 @@ fn parse_avi_headers(path: &Path) -> R<Option<AviHeaderInfo>> {
         .or_else(|| crate::footage::yuv16_chroma_for_fourcc(&bitmap))
     {
         let bpp = match chroma {
+            disc_library::time_remap::ChromaSubsampling::Yuv400 => 2,
             disc_library::time_remap::ChromaSubsampling::Yuv420 => 3,
             disc_library::time_remap::ChromaSubsampling::Yuv422 => 4,
             disc_library::time_remap::ChromaSubsampling::Yuv444 => 6,

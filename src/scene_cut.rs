@@ -878,6 +878,8 @@ fn is_supported_mp4_video_codec(codec: &str) -> bool {
             | "v210"
             | "V210"
             | "b64a"
+            | "Y016"
+            | "y016"
             | "P016"
             | "p016"
             | "Y216"
@@ -907,6 +909,8 @@ fn is_intra_only_mp4_codec(codec: &str) -> bool {
         "v210"
             | "V210"
             | "b64a"
+            | "Y016"
+            | "y016"
             | "P016"
             | "p016"
             | "Y216"
@@ -1575,7 +1579,7 @@ fn decode_intra_mp4_sample_luma(
             let luma: Vec<u8> = yuv.y().iter().map(|&v| ((v >> 2).min(255)) as u8).collect();
             Ok((luma, width, height))
         }
-        "P016" | "p016" | "Y216" | "y216" | "Y416" | "y416" => {
+        "Y016" | "y016" | "P016" | "p016" | "Y216" | "y216" | "Y416" | "y416" => {
             let chroma = crate::footage::yuv16_chroma_for_fourcc(codec.as_bytes())
                 .ok_or_else(|| format!("Unsupported 16-bit YUV fourcc {codec}"))?;
             let yuv = crate::footage::unpack_yuv16(sample, width, height, chroma, color_meta)?;
@@ -4053,7 +4057,7 @@ fn decode_intra_mp4_sample_yuv420(
             let yuv = crate::footage::unpack_v210(sample, width, height, color_meta)?;
             rgb24_frame_to_yuv420p(&yuv.to_rgb24(), width, height)
         }
-        "P016" | "p016" | "Y216" | "y216" | "Y416" | "y416" => {
+        "Y016" | "y016" | "P016" | "p016" | "Y216" | "y216" | "Y416" | "y416" => {
             let chroma = crate::footage::yuv16_chroma_for_fourcc(codec.as_bytes())
                 .ok_or_else(|| format!("Unsupported 16-bit YUV fourcc {codec}"))?;
             let yuv = crate::footage::unpack_yuv16(sample, width, height, chroma, color_meta)?;
@@ -4122,7 +4126,7 @@ fn reencode_mp4_plans_streaming(
     let encoder_frames: u64 = 4;
     let rgb_scratch = if matches!(
         video.codec.as_str(),
-        "v210" | "V210" | "P016" | "p016" | "Y216" | "y216" | "Y416" | "y416" | "b64a" | "jpeg"
+        "v210" | "V210" | "Y016" | "y016" | "P016" | "p016" | "Y216" | "y216" | "Y416" | "y416" | "b64a" | "jpeg"
             | "mjpa" | "mjpg" | "png "
     ) {
         (width as u64).saturating_mul(height as u64).saturating_mul(3)

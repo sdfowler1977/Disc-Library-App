@@ -180,6 +180,8 @@ struct MatroskaTracks {
     par: (u32, u32),
     fps: u32,
     video: u32,
+    video_track_num: u64,
+    video_codec_private: Vec<u8>,
     audio: u32,
     audio_tracks: u64,
     subtitles: u64,
@@ -195,6 +197,8 @@ pub struct MatroskaDetail {
     pub audio_tracks: u64,
     pub subtitles: u64,
     pub bits_per_channel: u8,
+    pub video_codec_private: Vec<u8>,
+    pub video_first_block: Option<Vec<u8>>,
     pub colour: Colour,
     pub duration_secs: Option<f64>,
 }
@@ -211,6 +215,7 @@ pub fn probe_matroska_detail(path: &Path) -> R<MatroskaDetail> {
     let mut duration = 0f64;
     let mut tracks = MatroskaTracks::default();
     let mut default_duration = 0u64;
+    let mut video_first_block: Option<Vec<u8>> = None;
 
     let mut position = 0u64;
     let mut saw_header = false;
@@ -278,6 +283,77 @@ pub fn probe_matroska_detail(path: &Path) -> R<MatroskaDetail> {
                     let payload = reader.read_at(child_data, count as usize)?;
                     read_matroska_tracks(&payload, &mut tracks, &mut default_duration);
                 }
+                0x1F43_B675
+                    if tracks.video == VIDEO_AV1
+                        && tracks.video_codec_private.is_empty()
+                        && video_first_block.is_none() =>
+                {
+                    let cluster_end = match child_size {
+                        Some(size) => child_data.saturating_add(size).min(segment_end),
+                        None => segment_end,
+                    };
+                    let mut cpos = child_data;
+                    let target_track = tracks.video_track_num.max(1);
+                    while cpos < cluster_end && video_first_block.is_none() {
+                        let Some((cid, after_cid)) = read_ebml_id(&mut reader, cpos)? else {
+                            break;
+                        };
+                        let Some((csize, cdata)) = read_ebml_size(&mut reader, after_cid)? else {
+                            break;
+                        };
+                        let cend = match csize {
+                            Some(s) => cdata.saturating_add(s).min(cluster_end),
+                            None => cluster_end,
+                        };
+                        let block_span = if cid == 0xA3 {
+                            Some((cdata, cend.saturating_sub(cdata)))
+                        } else if cid == 0xA0 {
+                            let mut bpos = cdata;
+                            let mut found = None;
+                            while bpos < cend {
+                                let Some((bid, after_bid)) = read_ebml_id(&mut reader, bpos)? else {
+                                    break;
+                                };
+                                let Some((bsize, bdata)) = read_ebml_size(&mut reader, after_bid)? else {
+                                    break;
+                                };
+                                let bend = match bsize {
+                                    Some(s) => bdata.saturating_add(s).min(cend),
+                                    None => cend,
+                                };
+                                if bid == 0xA1 {
+                                    found = Some((bdata, bend.saturating_sub(bdata)));
+                                    break;
+                                }
+                                if bend <= bpos {
+                                    break;
+                                }
+                                bpos = bend;
+                            }
+                            found
+                        } else {
+                            None
+                        };
+                        if let Some((bstart, blen)) = block_span {
+                            let cap = usize::try_from(blen.min(65_536)).unwrap_or(0);
+                            if cap >= 4 {
+                                let raw = reader.read_at(bstart, cap)?;
+                                if let Some((Some(tn), after_tn)) = ebml_size(&raw, 0) {
+                                    if tn == target_track && after_tn + 3 < raw.len() {
+                                        let lacing = (raw[after_tn + 2] >> 1) & 0x03;
+                                        if lacing == 0 {
+                                            video_first_block = Some(raw[after_tn + 3..].to_vec());
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if cend <= cpos {
+                            break;
+                        }
+                        cpos = cend;
+                    }
+                }
                 _ => {}
             }
             child = match child_size {
@@ -327,6 +403,8 @@ pub fn probe_matroska_detail(path: &Path) -> R<MatroskaDetail> {
         audio_tracks: tracks.audio_tracks,
         subtitles: tracks.subtitles,
         bits_per_channel: tracks.bits_per_channel.max(8),
+        video_codec_private: tracks.video_codec_private,
+        video_first_block,
         colour: tracks.colour,
         duration_secs,
     })
@@ -892,7 +970,9 @@ fn read_matroska_track(
     default_duration: &mut u64,
 ) {
     let mut track_type = 0u64;
+    let mut track_number = 0u64;
     let mut codec: Vec<u8> = Vec::new();
+    let mut codec_private: Vec<u8> = Vec::new();
     let mut duration = 0u64;
     let mut width = 0u32;
     let mut height = 0u32;
@@ -912,8 +992,10 @@ fn read_matroska_track(
         };
         let payload = &bytes[data_start..end];
         match id {
+            0xD7 => track_number = ebml_uint(payload),
             0x83 => track_type = ebml_uint(payload),
             0x86 => codec = payload.to_vec(),
+            0x63A2 => codec_private = payload.to_vec(),
             0x23E3_83 => duration = ebml_uint(payload),
             0xE0 => {
                 let mut inner = 0usize;
@@ -970,6 +1052,8 @@ fn read_matroska_track(
         1 => {
             tracks.width = width;
             tracks.height = height;
+            tracks.video_track_num = track_number;
+            tracks.video_codec_private = codec_private;
             tracks.par =
                 par_from_display_size(width, height, display_width, display_height, display_unit);
             tracks.video = if codec.starts_with(MKV_VIDEO_H264) {

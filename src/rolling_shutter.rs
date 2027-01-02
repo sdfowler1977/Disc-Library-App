@@ -1398,34 +1398,39 @@ fn warp_precision_frame(
             let (cw, ch) = yuv.chroma_dimensions();
             let cwu = cw as usize;
             let chu = ch as usize;
-            let (sub_x, sub_y) = match yuv.chroma() {
-                ChromaSubsampling::Yuv420 => (2usize, 2usize),
-                ChromaSubsampling::Yuv422 => (2usize, 1usize),
-                ChromaSubsampling::Yuv444 => (1usize, 1usize),
-            };
-            let mut chroma_dx = Vec::with_capacity(chu);
-            let mut chroma_dy = Vec::with_capacity(chu);
-            for cy in 0..chu {
-                if sub_y == 1 {
-                    chroma_dx.push(row_dx.get(cy).copied().unwrap_or(0.0) / sub_x as f64);
-                    chroma_dy.push(row_dy.get(cy).copied().unwrap_or(0.0));
-                } else {
-                    let y0 = (cy * 2).min(height.saturating_sub(1));
-                    let y1 = (y0 + 1).min(height.saturating_sub(1));
-                    let dx = 0.5
-                        * (row_dx.get(y0).copied().unwrap_or(0.0)
-                            + row_dx.get(y1).copied().unwrap_or(0.0));
-                    let dy = 0.5
-                        * (row_dy.get(y0).copied().unwrap_or(0.0)
-                            + row_dy.get(y1).copied().unwrap_or(0.0));
-                    chroma_dx.push(dx / sub_x as f64);
-                    chroma_dy.push(dy / sub_y as f64);
+            let (cb_out, cr_out) = if yuv.chroma() == ChromaSubsampling::Yuv400 {
+                (Vec::new(), Vec::new())
+            } else {
+                let (sub_x, sub_y) = match yuv.chroma() {
+                    ChromaSubsampling::Yuv400 => unreachable!(),
+                    ChromaSubsampling::Yuv420 => (2usize, 2usize),
+                    ChromaSubsampling::Yuv422 => (2usize, 1usize),
+                    ChromaSubsampling::Yuv444 => (1usize, 1usize),
+                };
+                let mut chroma_dx = Vec::with_capacity(chu);
+                let mut chroma_dy = Vec::with_capacity(chu);
+                for cy in 0..chu {
+                    if sub_y == 1 {
+                        chroma_dx.push(row_dx.get(cy).copied().unwrap_or(0.0) / sub_x as f64);
+                        chroma_dy.push(row_dy.get(cy).copied().unwrap_or(0.0));
+                    } else {
+                        let y0 = (cy * 2).min(height.saturating_sub(1));
+                        let y1 = (y0 + 1).min(height.saturating_sub(1));
+                        let dx = 0.5
+                            * (row_dx.get(y0).copied().unwrap_or(0.0)
+                                + row_dx.get(y1).copied().unwrap_or(0.0));
+                        let dy = 0.5
+                            * (row_dy.get(y0).copied().unwrap_or(0.0)
+                                + row_dy.get(y1).copied().unwrap_or(0.0));
+                        chroma_dx.push(dx / sub_x as f64);
+                        chroma_dy.push(dy / sub_y as f64);
+                    }
                 }
-            }
-            let cb_out =
-                warp_plane_u16(yuv.cb(), cwu, chu, &chroma_dx, &chroma_dy, max_val, border);
-            let cr_out =
-                warp_plane_u16(yuv.cr(), cwu, chu, &chroma_dx, &chroma_dy, max_val, border);
+                (
+                    warp_plane_u16(yuv.cb(), cwu, chu, &chroma_dx, &chroma_dy, max_val, border),
+                    warp_plane_u16(yuv.cr(), cwu, chu, &chroma_dx, &chroma_dy, max_val, border),
+                )
+            };
             let alpha_out = yuv
                 .alpha()
                 .map(|a| warp_plane_u16(a, width, height, row_dx, row_dy, max_val, border));
@@ -2393,6 +2398,7 @@ fn write_preview_ppm(path: &Path, frame: &PrecisionFrame, bit_depth: u8) -> R<()
 
 fn chroma_label(chroma: ChromaSubsampling) -> &'static str {
     match chroma {
+        ChromaSubsampling::Yuv400 => "4:0:0",
         ChromaSubsampling::Yuv420 => "4:2:0",
         ChromaSubsampling::Yuv422 => "4:2:2",
         ChromaSubsampling::Yuv444 => "4:4:4",

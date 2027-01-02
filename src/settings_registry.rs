@@ -8952,7 +8952,7 @@ static STUDIO_SPECS_2: &[DescriptorSpec] = &[
     DescriptorSpec::new(
         "time_remap.chroma", "Output chroma subsampling", ValueType::Text, Unit::Choice,
         DefaultSpec::Text("auto"),
-        Rule::Choice(&["auto", "420", "422", "444"]),
+        Rule::Choice(&["auto", "400", "420", "422", "444"]),
         BOTH_MODES, 2,
     ),
     DescriptorSpec::new(
@@ -9088,7 +9088,7 @@ for &(key, label, default, choices) in &[
         ("frame_interpolation.audio_codec", "Audio output codec", "auto", & ["auto", "aac", "pcm", "flac", "alac", "ac3", "vorbis"][..]),
         ("frame_interpolation.rate_control", "Bitrate control mode", "vbr_1pass", & ["vbr_1pass", "vbr_2pass", "cbr", "cqp", "crf", "lossless"][..]),
         ("frame_interpolation.bit_depth", "Output bit depth", "auto", & ["auto", "8", "10", "12", "16"][..]),
-        ("frame_interpolation.chroma", "Output chroma subsampling", "auto", & ["auto", "420", "422", "444"][..]),
+        ("frame_interpolation.chroma", "Output chroma subsampling", "auto", & ["auto", "400", "420", "422", "444"][..]),
         ("frame_interpolation.audio_bit_depth", "Audio bit depth (auto or 0 preserves source precision)", "auto", crate::frame_interpolation::AUDIO_BIT_DEPTH_CHOICES),
     ] {
         entries.push(descriptor(

@@ -5750,6 +5750,7 @@ fn parse_stsd<'a>(stsd: &'a [u8], video: bool) -> Option<ParsedStsd<'a>> {
             | b"mp2v"
             | b"v210"
             | b"b64a"
+            | b"Y016"
             | b"P016"
             | b"Y216"
             | b"Y416"

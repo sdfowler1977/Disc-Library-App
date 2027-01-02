@@ -8828,9 +8828,35 @@ fn inspect(p: &Path) -> R<V> {
             }
         }),
     };
-    Ok(
-        json!({"width":i.size.0,"height":i.size.1,"duration":i.ticks as f64/1e7,"frame_rate":[i.fps.0,i.fps.1],"pixel_aspect":[i.par.0,i.par.1],"video":if i.video==0x34363248{"h264".into()}else{format!("{:08x}",i.video)},"audio":if i.audio==0x1610{"aac".into()}else{format!("{:08x}",i.audio)}}),
-    )
+    let video_name = crate::media_pipeline::source::codec_name(i.video);
+    let video = if !video_name.is_empty() {
+        video_name.to_owned()
+    } else if i.video == 0x34363248 {
+        "h264".into()
+    } else {
+        format!("{:08x}", i.video)
+    };
+    let audio_name = crate::media_pipeline::source::codec_name(i.audio);
+    let audio = if !audio_name.is_empty() {
+        audio_name.to_owned()
+    } else if i.audio == 0x1610 {
+        "aac".into()
+    } else {
+        format!("{:08x}", i.audio)
+    };
+    let mut info = json!({"width":i.size.0,"height":i.size.1,"duration":i.ticks as f64/1e7,"frame_rate":[i.fps.0,i.fps.1],"pixel_aspect":[i.par.0,i.par.1],"video":video,"audio":audio});
+    if let Ok(prof) = crate::media_pipeline::profile::profile(p) {
+        if let Some(obj) = info.as_object_mut() {
+            if !prof.format.is_empty() {
+                obj.insert("format".into(), json!(prof.format));
+            }
+            if let Some(ref chroma) = prof.chroma_subsampling {
+                obj.insert("chroma_subsampling".into(), json!(chroma));
+                obj.insert("monochrome".into(), json!(chroma == "4:0:0"));
+            }
+        }
+    }
+    Ok(info)
 }
 fn denoise_frame(args: &V) -> R<V> {
     let width = usize::try_from(args["width"].as_u64().ok_or("Missing width")?)

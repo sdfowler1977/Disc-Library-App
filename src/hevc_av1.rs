@@ -437,6 +437,17 @@ impl SequenceParameterSet {
         self.bit_depth_luma >= 10
             && self.colour.map(|colour| colour.is_high_dynamic_range()).unwrap_or(false)
     }
+
+    /// Standard colon-delimited chroma format label (`4:0:0`, `4:2:0`, `4:2:2`, `4:4:4`).
+    pub fn chroma_format_label(&self) -> &'static str {
+        match self.chroma_format_idc {
+            0 => "4:0:0",
+            1 => "4:2:0",
+            2 => "4:2:2",
+            3 => "4:4:4",
+            _ => "unknown",
+        }
+    }
 }
 
 /// The fields of a picture parameter set that describe a picture.
@@ -1355,6 +1366,19 @@ impl SequenceHeader {
         self.bit_depth >= 10
             && self.colour.map(|colour| colour.is_high_dynamic_range()).unwrap_or(false)
     }
+
+    /// Standard colon-delimited chroma subsampling label (`4:0:0`, `4:2:0`, `4:2:2`, `4:4:4`).
+    pub fn chroma_format_label(&self) -> &'static str {
+        if self.monochrome {
+            "4:0:0"
+        } else if self.chroma_subsampling_x && self.chroma_subsampling_y {
+            "4:2:0"
+        } else if self.chroma_subsampling_x {
+            "4:2:2"
+        } else {
+            "4:4:4"
+        }
+    }
 }
 
 /// Read a variable length unsigned number of bits (AV1 spec 4.10.3 `uvlc()`).
@@ -1624,6 +1648,39 @@ pub struct Av1Configuration {
     pub config_obus: Vec<u8>,
 }
 
+impl Av1Configuration {
+    /// Standard colon-delimited chroma subsampling label (`4:0:0`, `4:2:0`, `4:2:2`, `4:4:4`).
+    pub fn chroma_format_label(&self) -> &'static str {
+        if self.monochrome {
+            "4:0:0"
+        } else if self.chroma_subsampling_x && self.chroma_subsampling_y {
+            "4:2:0"
+        } else if self.chroma_subsampling_x {
+            "4:2:2"
+        } else {
+            "4:4:4"
+        }
+    }
+
+    /// Pixel format name reflecting both chroma layout and sample bit depth.
+    pub fn pixel_format_name(&self) -> String {
+        let base = if self.monochrome {
+            "yuv400p"
+        } else if self.chroma_subsampling_x && self.chroma_subsampling_y {
+            "yuv420p"
+        } else if self.chroma_subsampling_x {
+            "yuv422p"
+        } else {
+            "yuv444p"
+        };
+        match self.bit_depth {
+            10 => format!("{base}10le"),
+            12 => format!("{base}12le"),
+            _ => base.to_string(),
+        }
+    }
+}
+
 /// Build the bytes of a codec configuration record.
 pub fn build_av1c(configuration: &Av1Configuration) -> Vec<u8> {
     let mut bytes = Vec::with_capacity(4 + configuration.config_obus.len());
@@ -1813,12 +1870,6 @@ fn reject_unsupported_container(data: &[u8]) -> Result<(), String> {
     if data.is_empty() {
         return Err("the file carries no picture data".to_string());
     }
-    if data.starts_with(&[0x1A, 0x45, 0xDF, 0xA3]) {
-        return Err(
-            "unsupported Matroska/WebM (.mkv/.webm) container; supply a raw HEVC/AV1 bitstream, AV1 IVF, or ISO-BMFF (.mp4)"
-                .to_string(),
-        );
-    }
     if data.starts_with(b"RIFF") {
         return Err("unsupported RIFF/AVI/WAV container; supply an HEVC or AV1 stream".to_string());
     }
@@ -1838,6 +1889,263 @@ fn reject_unsupported_container(data: &[u8]) -> Result<(), String> {
         );
     }
     Ok(())
+}
+
+/// Whether `data` begins with an EBML Matroska/WebM container signature.
+fn is_matroska_container(data: &[u8]) -> bool {
+    data.starts_with(&[0x1A, 0x45, 0xDF, 0xA3])
+}
+
+fn read_ebml_id(data: &[u8], pos: usize) -> Option<(u32, usize)> {
+    let first = *data.get(pos)?;
+    if first == 0 {
+        return None;
+    }
+    let width = (first.leading_zeros() as usize) + 1;
+    if width > 4 || pos + width > data.len() {
+        return None;
+    }
+    let mut id = 0u32;
+    for &b in &data[pos..pos + width] {
+        id = (id << 8) | u32::from(b);
+    }
+    Some((id, pos + width))
+}
+
+fn read_ebml_vint(data: &[u8], pos: usize) -> Option<(Option<u64>, usize)> {
+    let first = *data.get(pos)?;
+    if first == 0 {
+        return None;
+    }
+    let width = (first.leading_zeros() as usize) + 1;
+    if width > 8 || pos + width > data.len() {
+        return None;
+    }
+    let mask = if width == 8 { 0 } else { (1u8 << (8 - width)) - 1 };
+    let mut val = u64::from(first & mask);
+    for &b in &data[pos + 1..pos + width] {
+        val = (val << 8) | u64::from(b);
+    }
+    let all_ones = if width == 8 {
+        (1u64 << 56) - 1
+    } else {
+        (1u64 << (7 * width)) - 1
+    };
+    Some((if val == all_ones { None } else { Some(val) }, pos + width))
+}
+
+fn read_ebml_uint(bytes: &[u8]) -> u64 {
+    let mut val = 0u64;
+    for &b in bytes {
+        val = (val << 8) | u64::from(b);
+    }
+    val
+}
+
+/// Extract leading Matroska/WebM video track `(codec_id, codec_private, leading_frames)`.
+fn extract_matroska_video_track<'a>(
+    data: &'a [u8],
+    wanted_codec: &str,
+) -> Option<(Vec<u8>, Vec<&'a [u8]>)> {
+    let mut pos = 0usize;
+    let mut segment_range = None;
+    while pos < data.len() {
+        let (id, after_id) = read_ebml_id(data, pos)?;
+        let (size, start) = read_ebml_vint(data, after_id)?;
+        let end = match size {
+            Some(s) => start.saturating_add(usize::try_from(s).ok()?).min(data.len()),
+            None => data.len(),
+        };
+        if id == 0x1853_8067 {
+            segment_range = Some((start, end));
+            break;
+        }
+        pos = end;
+    }
+    let (seg_start, seg_end) = segment_range?;
+    let mut track_num: Option<u64> = None;
+    let mut codec_private = Vec::new();
+    let mut frames = Vec::new();
+    let mut cur = seg_start;
+    while cur < seg_end {
+        let Some((id, after_id)) = read_ebml_id(data, cur) else {
+            break;
+        };
+        let Some((size, start)) = read_ebml_vint(data, after_id) else {
+            break;
+        };
+        let end = match size {
+            Some(s) => start
+                .saturating_add(usize::try_from(s).unwrap_or(usize::MAX))
+                .min(seg_end),
+            None => seg_end,
+        };
+        if id == 0x1654_AE6B && track_num.is_none() {
+            let mut tcur = start;
+            while tcur < end {
+                let Some((tid, t_after)) = read_ebml_id(data, tcur) else {
+                    break;
+                };
+                let Some((tsize, tstart)) = read_ebml_vint(data, t_after) else {
+                    break;
+                };
+                let tend = match tsize {
+                    Some(s) => tstart
+                        .saturating_add(usize::try_from(s).unwrap_or(usize::MAX))
+                        .min(end),
+                    None => end,
+                };
+                if tid == 0xAE {
+                    let mut num = 0u64;
+                    let mut ttype = 0u64;
+                    let mut cid: &[u8] = &[];
+                    let mut cpriv: &[u8] = &[];
+                    let mut ecur = tstart;
+                    while ecur < tend {
+                        let Some((eid, e_after)) = read_ebml_id(data, ecur) else {
+                            break;
+                        };
+                        let Some((esize, estart)) = read_ebml_vint(data, e_after) else {
+                            break;
+                        };
+                        let eend = match esize {
+                            Some(s) => estart
+                                .saturating_add(usize::try_from(s).unwrap_or(usize::MAX))
+                                .min(tend),
+                            None => tend,
+                        };
+                        match eid {
+                            0xD7 => num = read_ebml_uint(&data[estart..eend]),
+                            0x83 => ttype = read_ebml_uint(&data[estart..eend]),
+                            0x86 => cid = &data[estart..eend],
+                            0x63A2 => cpriv = &data[estart..eend],
+                            _ => {}
+                        }
+                        ecur = eend;
+                    }
+                    let cid_str = std::str::from_utf8(cid).unwrap_or("").trim_end_matches('\0');
+                    if ttype == 1 && cid_str == wanted_codec {
+                        track_num = Some(num);
+                        codec_private = cpriv.to_vec();
+                        break;
+                    }
+                }
+                tcur = tend;
+            }
+        } else if id == 0x1F43_B675 {
+            if let Some(target_track) = track_num {
+                let mut ccur = start;
+                while ccur < end && frames.len() < 4 {
+                    let Some((cid, c_after)) = read_ebml_id(data, ccur) else {
+                        break;
+                    };
+                    let Some((csize, cstart)) = read_ebml_vint(data, c_after) else {
+                        break;
+                    };
+                    let cend = match csize {
+                        Some(s) => cstart
+                            .saturating_add(usize::try_from(s).unwrap_or(usize::MAX))
+                            .min(end),
+                        None => end,
+                    };
+                    let block_slice = if cid == 0xA3 {
+                        Some(&data[cstart..cend])
+                    } else if cid == 0xA0 {
+                        let mut bcur = cstart;
+                        let mut found = None;
+                        while bcur < cend {
+                            let Some((bid, b_after)) = read_ebml_id(data, bcur) else {
+                                break;
+                            };
+                            let Some((bsize, bstart)) = read_ebml_vint(data, b_after) else {
+                                break;
+                            };
+                            let bend = match bsize {
+                                Some(s) => bstart
+                                    .saturating_add(usize::try_from(s).unwrap_or(usize::MAX))
+                                    .min(cend),
+                                None => cend,
+                            };
+                            if bid == 0xA1 {
+                                found = Some(&data[bstart..bend]);
+                                break;
+                            }
+                            bcur = bend;
+                        }
+                        found
+                    } else {
+                        None
+                    };
+                    if let Some(blk) = block_slice {
+                        if let Some((Some(tn), after_tn)) = read_ebml_vint(blk, 0) {
+                            if tn == target_track && after_tn + 3 <= blk.len() {
+                                let flags = blk[after_tn + 2];
+                                let lacing = (flags >> 1) & 0x03;
+                                if lacing == 0 {
+                                    frames.push(&blk[after_tn + 3..]);
+                                }
+                            }
+                        }
+                    }
+                    ccur = cend;
+                }
+                if !frames.is_empty() {
+                    break;
+                }
+            }
+        }
+        if end <= cur {
+            break;
+        }
+        cur = end;
+    }
+    track_num.map(|_| (codec_private, frames))
+}
+
+fn extract_matroska_av1(data: &[u8]) -> Result<Option<Av1Stream>, String> {
+    let Some((private, frames)) = extract_matroska_video_track(data, "V_AV1") else {
+        return Ok(None);
+    };
+    let mut stream = Av1Stream::default();
+    if !private.is_empty() {
+        let av1c = parse_av1c(&private)?;
+        if !av1c.config_obus.is_empty() {
+            parse_av1_obus_into(&av1c.config_obus, &mut stream, false)?;
+        }
+    }
+    for frame in frames {
+        let _ = parse_av1_obus_into(frame, &mut stream, false);
+    }
+    if stream.sequence_header.is_none() {
+        return Err(
+            "the Matroska/WebM AV1 track carries no valid sequence header".to_string(),
+        );
+    }
+    Ok(Some(stream))
+}
+
+fn extract_matroska_hevc(data: &[u8]) -> Result<Option<HevcStream>, String> {
+    let Some((private, _frames)) = extract_matroska_video_track(data, "V_MPEGH/ISO/HEVC") else {
+        return Ok(None);
+    };
+    if private.is_empty() {
+        return Err(
+            "the Matroska HEVC track carries no hvcC configuration record".to_string(),
+        );
+    }
+    let hvcc = parse_hvcc(&private)?;
+    let mut stream = HevcStream::default();
+    for array in &hvcc.arrays {
+        for unit in &array.units {
+            push_hevc_nal_unit(&mut stream, unit.clone())?;
+        }
+    }
+    if stream.sequence_parameter_set.is_none() {
+        return Err(
+            "the Matroska HEVC track carries no sequence parameter set".to_string(),
+        );
+    }
+    Ok(Some(stream))
 }
 
 /// Whether `data` begins with an ISO-BMFF (`.mp4` / `.mov` / `.m4v`) box header.
@@ -2179,9 +2487,14 @@ fn leads_with_annex_b_start_code(data: &[u8]) -> bool {
     false
 }
 
-/// Read an HEVC stream that carries its units behind start codes or an ISO-BMFF container.
+/// Read an HEVC stream that carries its units behind start codes, an ISO-BMFF container, or Matroska.
 pub fn parse_hevc_stream(data: &[u8]) -> Result<HevcStream, String> {
     reject_unsupported_container(data)?;
+    if is_matroska_container(data) {
+        return extract_matroska_hevc(data)?.ok_or_else(|| {
+            "the Matroska/WebM container carries no HEVC video track".to_string()
+        });
+    }
     if is_iso_bmff_container(data) {
         return extract_iso_bmff_hevc(data)?.ok_or_else(|| {
             "the ISO-BMFF (.mp4) container carries no HEVC video track".to_string()
@@ -2339,9 +2652,14 @@ fn parse_av1_obus_into(
     Ok(())
 }
 
-/// Read an AV1 stream from raw open bitstream units, an IVF container, or an ISO-BMFF (`.mp4`) container.
+/// Read an AV1 stream from raw open bitstream units, an IVF container, an ISO-BMFF (`.mp4`) container, or Matroska/WebM.
 pub fn parse_av1_stream(data: &[u8]) -> Result<Av1Stream, String> {
     reject_unsupported_container(data)?;
+    if is_matroska_container(data) {
+        return extract_matroska_av1(data)?.ok_or_else(|| {
+            "the Matroska/WebM container carries no AV1 video track".to_string()
+        });
+    }
     if is_iso_bmff_container(data) {
         return extract_iso_bmff_av1(data)?.ok_or_else(|| {
             "the ISO-BMFF (.mp4) container carries no AV1 video track".to_string()
@@ -2370,9 +2688,20 @@ pub enum ParsedBitstream {
     Av1(Av1Stream),
 }
 
-/// Detect and parse an HEVC or AV1 bitstream or supported container (`.obu`, `.ivf`, `.hevc`, `.mp4`).
+/// Detect and parse an HEVC or AV1 bitstream or supported container (`.obu`, `.ivf`, `.hevc`, `.mp4`, `.mkv`, `.webm`).
 pub fn parse_bitstream(data: &[u8]) -> Result<ParsedBitstream, String> {
     reject_unsupported_container(data)?;
+    if is_matroska_container(data) {
+        if let Some(av1) = extract_matroska_av1(data)? {
+            return Ok(ParsedBitstream::Av1(av1));
+        }
+        if let Some(hevc) = extract_matroska_hevc(data)? {
+            return Ok(ParsedBitstream::Hevc(hevc));
+        }
+        return Err(
+            "the Matroska/WebM container carries no HEVC or AV1 video track".to_string(),
+        );
+    }
     if is_iso_bmff_container(data) {
         if let Some(av1) = extract_iso_bmff_av1(data)? {
             return Ok(ParsedBitstream::Av1(av1));

@@ -348,6 +348,7 @@ impl Signal {
 
     fn chroma_index(self, x: usize, y: usize) -> usize {
         match self.chroma {
+            ChromaSubsampling::Yuv400 => 0,
             ChromaSubsampling::Yuv420 => y / 2 * self.width.div_ceil(2) + x / 2,
             ChromaSubsampling::Yuv422 => y * self.width.div_ceil(2) + x / 2,
             ChromaSubsampling::Yuv444 => y * self.width + x,
@@ -452,10 +453,16 @@ impl Histogram {
             }
             let x = i % s.width;
             let y = i / s.width;
-            let j = s.chroma_index(x, y);
             let code = frame.y()[i].min(s.max as u16);
-            let u = i64::from(frame.cb()[j]) - s.center as i64;
-            let v = i64::from(frame.cr()[j]) - s.center as i64;
+            let (u, v) = if s.chroma == ChromaSubsampling::Yuv400 {
+                (0i64, 0i64)
+            } else {
+                let j = s.chroma_index(x, y);
+                (
+                    i64::from(frame.cb()[j]) - s.center as i64,
+                    i64::from(frame.cr()[j]) - s.center as i64,
+                )
+            };
             hist.luma[code as usize] += 1;
             hist.total.add(code, u, v, 1);
             hist.tiles[(y * 4 / s.height) * 4 + x * 4 / s.width].add(code, u, v, 1);
@@ -1061,6 +1068,7 @@ impl Plan {
         let ranges = partitions(frame.y().len(), workers);
         let (cw, ch) = frame.chroma_dimensions();
         let (sx, sy) = match s.chroma {
+            ChromaSubsampling::Yuv400 => (1, 1),
             ChromaSubsampling::Yuv420 => (2, 2),
             ChromaSubsampling::Yuv422 => (2, 1),
             ChromaSubsampling::Yuv444 => (1, 1),
@@ -1180,44 +1188,49 @@ impl Plan {
                     high,
                     allow_simd,
                 );
-                let boundary =
-                    |i| (i as u128 * frame.cb().len() as u128 / frame.y().len() as u128) as usize;
-                let chroma = boundary(range.start)..boundary(range.end);
-                let clen = chroma.len();
-                let mut t_slice = Vec::with_capacity(clen);
-                for j in chroma.clone() {
-                    let x = j % cw as usize * sx;
-                    let y = j / cw as usize * sy;
-                    let mut level = 0.0;
-                    let mut count = 0;
-                    for row in y..(y + sy).min(s.height) {
-                        for col in x..(x + sx).min(s.width) {
-                            level += s.luma(frame.y()[row * s.width + col]);
-                            count += 1;
+                let (cb, cr) = if s.chroma == ChromaSubsampling::Yuv400 || cw == 0 || ch == 0 {
+                    (Vec::new(), Vec::new())
+                } else {
+                    let boundary =
+                        |i| (i as u128 * frame.cb().len() as u128 / frame.y().len() as u128) as usize;
+                    let chroma = boundary(range.start)..boundary(range.end);
+                    let clen = chroma.len();
+                    let mut t_slice = Vec::with_capacity(clen);
+                    for j in chroma.clone() {
+                        let x = j % cw as usize * sx;
+                        let y = j / cw as usize * sy;
+                        let mut level = 0.0;
+                        let mut count = 0;
+                        for row in y..(y + sy).min(s.height) {
+                            for col in x..(x + sx).min(s.width) {
+                                level += s.luma(frame.y()[row * s.width + col]);
+                                count += 1;
+                            }
                         }
+                        let t = ((level / count as f64 - shot.black)
+                            / (shot.white - shot.black).max(f64::EPSILON))
+                        .clamp(0.0, 1.0);
+                        t_slice.push(t);
                     }
-                    let t = ((level / count as f64 - shot.black)
-                        / (shot.white - shot.black).max(f64::EPSILON))
-                    .clamp(0.0, 1.0);
-                    t_slice.push(t);
-                }
-                let mut cb = vec![0u16; clen];
-                let mut cr = vec![0u16; clen];
-                let pre = dev_uv.map(|(pu, pv)| (&pu[chroma.clone()], &pv[chroma.clone()]));
-                disc_os_ffi::simd_kernels::faded_color_restore_chroma_u16(
-                    &frame.cb()[chroma.clone()],
-                    &frame.cr()[chroma.clone()],
-                    &t_slice,
-                    &mut cb,
-                    &mut cr,
-                    s.center,
-                    s.chroma_span,
-                    s.max,
-                    correction.cast,
-                    correction.chroma_boost,
-                    pre,
-                    allow_simd,
-                );
+                    let mut cb = vec![0u16; clen];
+                    let mut cr = vec![0u16; clen];
+                    let pre = dev_uv.map(|(pu, pv)| (&pu[chroma.clone()], &pv[chroma.clone()]));
+                    disc_os_ffi::simd_kernels::faded_color_restore_chroma_u16(
+                        &frame.cb()[chroma.clone()],
+                        &frame.cr()[chroma.clone()],
+                        &t_slice,
+                        &mut cb,
+                        &mut cr,
+                        s.center,
+                        s.chroma_span,
+                        s.max,
+                        correction.cast,
+                        correction.chroma_boost,
+                        pre,
+                        allow_simd,
+                    );
+                    (cb, cr)
+                };
                 (luma, cb, cr)
             },
         );

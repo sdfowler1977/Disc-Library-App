@@ -5473,6 +5473,8 @@ pub fn hevc_av1_inspect(a: &[String]) -> R<String> {
                     json!({
                         "id": set.id,
                         "chroma_format_idc": set.chroma_format_idc,
+                        "chroma_format": set.chroma_format_label(),
+                        "monochrome": set.chroma_format_idc == 0,
                         "separate_colour_plane": set.separate_colour_plane,
                         "coded_width": set.width,
                         "coded_height": set.height,
@@ -5528,6 +5530,7 @@ pub fn hevc_av1_inspect(a: &[String]) -> R<String> {
                         "tier": header.tier,
                         "bit_depth": header.bit_depth,
                         "monochrome": header.monochrome,
+                        "chroma_format": header.chroma_format_label(),
                         "chroma_subsampling_x": header.chroma_subsampling_x,
                         "chroma_subsampling_y": header.chroma_subsampling_y,
                         "chroma_sample_position": header.chroma_sample_position,

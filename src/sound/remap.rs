@@ -809,10 +809,11 @@ impl Options {
                 let s = v.as_str().ok_or("Invalid chroma")?.trim().to_ascii_lowercase();
                 match s.as_str() {
                     "" | "auto" => None,
+                    "400" | "4:0:0" | "yuv400" | "monochrome" => Some(ChromaSubsampling::Yuv400),
                     "420" | "4:2:0" | "yuv420" => Some(ChromaSubsampling::Yuv420),
                     "422" | "4:2:2" | "yuv422" => Some(ChromaSubsampling::Yuv422),
                     "444" | "4:4:4" | "yuv444" => Some(ChromaSubsampling::Yuv444),
-                    _ => return Err(format!("Unknown chroma {s:?} (expected auto, 420, 422, or 444)")),
+                    _ => return Err(format!("Unknown chroma {s:?} (expected auto, 400, 420, 422, or 444)")),
                 }
             }
         };
@@ -3434,7 +3435,7 @@ fn resolve_video_codec(
             }
             if target_chroma != ChromaSubsampling::Yuv420 {
                 return Err(
-                    "VP8 supports 4:2:0 chroma only; choose hevc_intra, v210, or yuv16 for 4:2:2/4:4:4"
+                    "VP8 supports 4:2:0 chroma only; choose hevc_intra, v210, or yuv16 for 4:0:0/4:2:2/4:4:4"
                         .into(),
                 );
             }
@@ -3453,7 +3454,7 @@ fn resolve_video_codec(
                 ));
             }
             if target_chroma == ChromaSubsampling::Yuv444 || options.chroma.is_some_and(|c| c != ChromaSubsampling::Yuv422) {
-                return Err("v210 is fixed 4:2:2 chroma; use hevc_intra or yuv16 for 4:2:0/4:4:4".into());
+                return Err("v210 is fixed 4:2:2 chroma; use hevc_intra or yuv16 for 4:0:0/4:2:0/4:4:4".into());
             }
             (10, ChromaSubsampling::Yuv422, false)
         }
@@ -3523,7 +3524,7 @@ fn resolve_video_codec(
             }
             if target_chroma != ChromaSubsampling::Yuv420 {
                 return Err(format!(
-                    "{} supports 4:2:0 chroma only; use hevc_intra, v210, or yuv16 for 4:2:2/4:4:4",
+                    "{} supports 4:2:0 chroma only; use hevc_intra, v210, or yuv16 for 4:0:0/4:2:2/4:4:4",
                     codec.key()
                 ));
             }
@@ -4701,12 +4702,12 @@ pub(super) fn execute_video(x: &Value) -> Result<Value, String> {
 
     let use_yuv_space = header.is_native_yuv && !out_alpha;
     let frame_bytes: u128 = if use_yuv_space {
-        let (sw, sh) = match out_chroma {
-            ChromaSubsampling::Yuv420 => (2u128, 2u128),
-            ChromaSubsampling::Yuv422 => (2u128, 1u128),
-            ChromaSubsampling::Yuv444 => (1u128, 1u128),
-        };
-        (pixels as u128) * (2 + 4 / (sw * sh))
+        match out_chroma {
+            ChromaSubsampling::Yuv400 => (pixels as u128) * 2,
+            ChromaSubsampling::Yuv420 => (pixels as u128) * 3,
+            ChromaSubsampling::Yuv422 => (pixels as u128) * 4,
+            ChromaSubsampling::Yuv444 => (pixels as u128) * 6,
+        }
     } else {
         (pixels as u128) * 8
     };

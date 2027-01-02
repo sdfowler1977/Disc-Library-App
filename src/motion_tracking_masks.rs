@@ -3871,6 +3871,7 @@ fn apply_masks_to_precision_frame(
         let cw = cw as usize;
         let ch = ch as usize;
         let (sx, sy) = match plan.chroma {
+            ChromaSubsampling::Yuv400 => (1usize, 1usize),
             ChromaSubsampling::Yuv420 => (2usize, 2usize),
             ChromaSubsampling::Yuv422 => (2usize, 1usize),
             ChromaSubsampling::Yuv444 => (1usize, 1usize),

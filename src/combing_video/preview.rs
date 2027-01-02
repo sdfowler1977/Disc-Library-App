@@ -56,7 +56,9 @@ fn annotated_yuv(picture: YuvPicture, boxes: &[Finding], thickness: usize) -> R<
         picture.cb().to_vec(),
         picture.cr().to_vec(),
     );
+    let mono = picture.chroma() == ChromaSubsampling::Yuv400;
     let (sx, sy) = match picture.chroma() {
+        ChromaSubsampling::Yuv400 => (1, 1),
         ChromaSubsampling::Yuv420 => (2, 2),
         ChromaSubsampling::Yuv422 => (2, 1),
         ChromaSubsampling::Yuv444 => (1, 1),
@@ -71,10 +73,12 @@ fn annotated_yuv(picture: YuvPicture, boxes: &[Finding], thickness: usize) -> R<
         );
         for finding in boxes.iter().filter(|f| f.artifact == kind) {
             border(finding.region, thickness, |x, row| {
-                let i = (row / sy) * stride + x / sx;
                 y[row * picture.width() as usize + x] = ink.y()[0];
-                u[i] = ink.cb()[0];
-                v[i] = ink.cr()[0];
+                if !mono {
+                    let i = (row / sy) * stride + x / sx;
+                    u[i] = ink.cb()[0];
+                    v[i] = ink.cr()[0];
+                }
             });
         }
     }

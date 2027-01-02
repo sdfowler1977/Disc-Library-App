@@ -474,6 +474,12 @@ pub struct LegacyVideo {
     pub fps: Option<(u32, u32)>,
     /// True when the picture is built from fields rather than frames.
     pub interlaced: Option<bool>,
+    /// Native sample bit depth when declared by the track configuration.
+    pub bit_depth: Option<u8>,
+    /// Chroma subsampling geometry (`4:0:0`, `4:2:0`, `4:2:2`, `4:4:4`) when declared.
+    pub chroma_subsampling: Option<String>,
+    /// True when the bitstream declares monochrome (4:0:0) luma-only coding.
+    pub monochrome: Option<bool>,
 }
 
 /// The sound track a legacy container states.
@@ -927,6 +933,7 @@ fn probe_dv(path: &Path, head: &[u8], size: u64) -> R<LegacySurvey> {
             height: info.height,
             fps: Some(info.fps),
             interlaced: Some(true),
+            ..LegacyVideo::default()
         });
         if let Some(sr) = info.audio_sample_rate {
             for _ in 0..info.audio_tracks.max(1) {
@@ -970,6 +977,7 @@ fn probe_dv(path: &Path, head: &[u8], size: u64) -> R<LegacySurvey> {
         height,
         fps: Some((num, den)),
         interlaced: Some(true),
+        ..LegacyVideo::default()
     });
     survey.timecode = scan_dv_timecode(head);
     survey.frames = Some(frames);
@@ -2287,6 +2295,7 @@ fn probe_avi(path: &Path, size: u64) -> R<LegacySurvey> {
                 height,
                 fps,
                 interlaced: None,
+                ..LegacyVideo::default()
             });
         }
     }
@@ -2553,6 +2562,7 @@ fn probe_bink(head: &[u8], size: u64) -> R<LegacySurvey> {
         height: header.height,
         fps: Some((header.fps_num, header.fps_den)),
         interlaced: None,
+        ..LegacyVideo::default()
     });
     for (sample_rate, flags) in &header.audio {
         survey.audio.push(LegacyAudio {
@@ -2699,6 +2709,7 @@ fn probe_tape(head: &[u8], size: u64) -> R<LegacySurvey> {
         height,
         fps: Some((30000, 1001)),
         interlaced: Some(matches!(order, 2 | 3)),
+        ..LegacyVideo::default()
     });
     if channels > 0 {
         survey.audio.push(LegacyAudio {
@@ -2848,6 +2859,7 @@ fn probe_program_stream(path: &Path, size: u64) -> R<LegacySurvey> {
             height: seq.height as u32,
             fps: Some((seq.frame_rate_num, seq.frame_rate_den)),
             interlaced: Some(true),
+            ..LegacyVideo::default()
         });
         if frames > 0 {
             survey.frames = Some(frames);
@@ -3058,6 +3070,7 @@ fn probe_ifo(path: &Path, size: u64) -> R<LegacySurvey> {
         height: info.height,
         fps: Some(info.fps),
         interlaced: Some(true),
+        ..LegacyVideo::default()
     });
     for a in &info.audio {
         let codec = match a.codec {
@@ -3321,6 +3334,7 @@ fn probe_transport_file(
                         height: seq.height as u32,
                         fps: Some(fps),
                         interlaced: Some(true),
+                        ..LegacyVideo::default()
                     });
                     if frames > 0 {
                         survey.frames = Some(frames);
@@ -3349,6 +3363,7 @@ fn probe_transport_file(
                     height: h,
                     fps: Some(fps),
                     interlaced: Some(interlaced),
+                    ..LegacyVideo::default()
                 });
                 if frame_count > 0 {
                     survey.frames = Some(frame_count);
@@ -3400,6 +3415,7 @@ fn probe_transport_file(
                     height: 0,
                     fps: Some(fps),
                     interlaced: Some(false),
+                    ..LegacyVideo::default()
                 });
                 if frames > 0 {
                     survey.frames = Some(frames);
@@ -3801,6 +3817,35 @@ fn probe_mp4_file(path: &Path, size: u64) -> R<LegacySurvey> {
             || (matches!(v.codec.as_str(), "avc1" | "avc3")
                 && crate::media_pipeline::h264::BaselineH264Decoder::from_avcc(&v.avcc_record)
                     .is_ok_and(|d| d.is_interlaced_sps()));
+        let (bit_depth, chroma_subsampling, monochrome) = match v.codec.as_str() {
+            "av01" => crate::hevc_av1::parse_av1c(&v.avcc_record)
+                .ok()
+                .map(|c| {
+                    (
+                        Some(c.bit_depth),
+                        Some(c.chroma_format_label().to_owned()),
+                        Some(c.monochrome),
+                    )
+                })
+                .unwrap_or((None, None, None)),
+            "hvc1" | "hev1" => crate::hevc_av1::parse_hvcc(&v.avcc_record)
+                .ok()
+                .map(|c| {
+                    let ch = match c.chroma_format {
+                        0 => "4:0:0",
+                        2 => "4:2:2",
+                        3 => "4:4:4",
+                        _ => "4:2:0",
+                    };
+                    (
+                        Some(c.bit_depth_luma.max(8)),
+                        Some(ch.to_owned()),
+                        Some(c.chroma_format == 0),
+                    )
+                })
+                .unwrap_or((None, None, None)),
+            _ => (None, None, None),
+        };
         survey.video = Some(LegacyVideo {
             codec,
             label: v.codec.clone(),
@@ -3808,6 +3853,9 @@ fn probe_mp4_file(path: &Path, size: u64) -> R<LegacySurvey> {
             height: v.height,
             fps,
             interlaced: Some(interlaced),
+            bit_depth,
+            chroma_subsampling,
+            monochrome,
         });
         let frames = v.sizes.len() as u64;
         survey.frames = Some(frames);
@@ -3984,6 +4032,48 @@ fn read_mkv_media_budgeted(
     }
 }
 
+fn extract_av1_seq_from_packet(packet: &[u8]) -> Option<crate::hevc_av1::SequenceHeader> {
+    let mut offset = 0usize;
+    while offset < packet.len() {
+        let Ok(unit) = crate::hevc_av1::split_obu(&packet[offset..]) else {
+            break;
+        };
+        if unit.header.unit_type == 1 {
+            if let Ok(seq) =
+                crate::hevc_av1::parse_sequence_header(&packet[offset..offset + unit.length])
+            {
+                return Some(seq);
+            }
+        }
+        if unit.length == 0 {
+            break;
+        }
+        offset += unit.length;
+    }
+    None
+}
+
+fn build_av1c_from_packet(packet: &[u8]) -> Option<Vec<u8>> {
+    let mut offset = 0usize;
+    while offset < packet.len() {
+        let Ok(unit) = crate::hevc_av1::split_obu(&packet[offset..]) else {
+            break;
+        };
+        if unit.header.unit_type == 1 {
+            if let Ok(av1c) =
+                crate::hevc_av1::build_av1c_from_sequence_header(&packet[offset..offset + unit.length])
+            {
+                return Some(av1c);
+            }
+        }
+        if unit.length == 0 {
+            break;
+        }
+        offset += unit.length;
+    }
+    None
+}
+
 fn probe_matroska_file(path: &Path, size: u64) -> R<LegacySurvey> {
     let mut budget = IntakeBudgetTracker::from_active_policy();
     let probe_info = crate::media_pipeline::containers::probe_matroska(path).ok();
@@ -4019,6 +4109,48 @@ fn probe_matroska_file(path: &Path, size: u64) -> R<LegacySurvey> {
             } else {
                 probe_info.as_ref().map(|i| i.fps)
             };
+            let (bit_depth, chroma_subsampling, monochrome) = match tr.codec_id.as_str() {
+                "V_AV1" => {
+                    if let Ok(c) = crate::hevc_av1::parse_av1c(&tr.codec_private) {
+                        (
+                            Some(c.bit_depth),
+                            Some(c.chroma_format_label().to_owned()),
+                            Some(c.monochrome),
+                        )
+                    } else if let Some(seq) = demuxed
+                        .blocks
+                        .iter()
+                        .filter(|b| b.track_number == tr.track_number && !b.data.is_empty())
+                        .take(4)
+                        .find_map(|b| extract_av1_seq_from_packet(&b.data))
+                    {
+                        (
+                            Some(seq.bit_depth),
+                            Some(seq.chroma_format_label().to_owned()),
+                            Some(seq.monochrome),
+                        )
+                    } else {
+                        (None, None, None)
+                    }
+                }
+                "V_MPEGH/ISO/HEVC" => crate::hevc_av1::parse_hvcc(&tr.codec_private)
+                    .ok()
+                    .map(|c| {
+                        let ch = match c.chroma_format {
+                            0 => "4:0:0",
+                            2 => "4:2:2",
+                            3 => "4:4:4",
+                            _ => "4:2:0",
+                        };
+                        (
+                            Some(c.bit_depth_luma.max(8)),
+                            Some(ch.to_owned()),
+                            Some(c.chroma_format == 0),
+                        )
+                    })
+                    .unwrap_or((None, None, None)),
+                _ => (None, None, None),
+            };
             video_track_num = Some(tr.track_number);
             survey.video = Some(LegacyVideo {
                 codec,
@@ -4027,6 +4159,9 @@ fn probe_matroska_file(path: &Path, size: u64) -> R<LegacySurvey> {
                 height: tr.height,
                 fps,
                 interlaced: None,
+                bit_depth,
+                chroma_subsampling,
+                monochrome,
             });
         } else if tr.track_type == 2 {
             let (codec, label) = mkv_audio_codec_from_id(&tr.codec_id);
@@ -4126,6 +4261,7 @@ fn probe_asf_file(path: &Path, size: u64) -> R<LegacySurvey> {
             height: info.size.1,
             fps: Some(info.fps),
             interlaced: None,
+            ..LegacyVideo::default()
         });
     }
     if info.audio != 0 {
@@ -4166,6 +4302,7 @@ fn probe_mpeg2_file(path: &Path, size: u64) -> R<LegacySurvey> {
             height: seq.height as u32,
             fps: Some((seq.frame_rate_num, seq.frame_rate_den)),
             interlaced: Some(true),
+            ..LegacyVideo::default()
         }),
         audio: Vec::new(),
         timecode: None,
@@ -4202,14 +4339,25 @@ pub fn report(survey: &LegacySurvey) -> Value {
     json!({
         "family": survey.family.name(),
         "size": survey.size_bytes,
-        "video": survey.video.as_ref().map(|v| json!({
-            "codec": v.codec.name(),
-            "label": v.label,
-            "width": v.width,
-            "height": v.height,
-            "fps": v.fps.map(|(n, d)| format!("{n}/{d}")),
-            "interlaced": v.interlaced,
-        })),
+        "video": survey.video.as_ref().map(|v| {
+            let mut obj = serde_json::Map::new();
+            obj.insert("codec".into(), json!(v.codec.name()));
+            obj.insert("label".into(), json!(v.label));
+            obj.insert("width".into(), json!(v.width));
+            obj.insert("height".into(), json!(v.height));
+            obj.insert("fps".into(), json!(v.fps.map(|(n, d)| format!("{n}/{d}"))));
+            obj.insert("interlaced".into(), json!(v.interlaced));
+            if let Some(bd) = v.bit_depth {
+                obj.insert("bit_depth".into(), json!(bd));
+            }
+            if let Some(ref ch) = v.chroma_subsampling {
+                obj.insert("chroma_subsampling".into(), json!(ch));
+            }
+            if let Some(mono) = v.monochrome {
+                obj.insert("monochrome".into(), json!(mono));
+            }
+            Value::Object(obj)
+        }),
         "audio": survey.audio.iter().map(|a| json!({
             "codec": a.codec.name(),
             "label": a.label,
@@ -6074,6 +6222,7 @@ fn iso_video_fourcc_checked(
     match codec {
         LegacyCodec::H264 => Ok(*b"avc1"),
         LegacyCodec::Hevc => Ok(*b"hvc1"),
+        LegacyCodec::Av1 => Ok(*b"av01"),
         LegacyCodec::H263 => Ok(*b"s263"),
         LegacyCodec::Flv1 => Err(format!(
             "Unsupported video codec \"flv1\" (Sorenson Spark) for {} container (refusing to mislabel FLV1 as s263; use action=\"convert\" to transcode)",
@@ -7177,8 +7326,10 @@ fn build_streaming_plan(
                 if tr.track_type == 1 && !video_seen {
                     video_seen = true;
                     video_track_num = Some(tr.track_number);
-                    if matches!(tr.codec_id.as_str(), "V_MPEG4/ISO/AVC" | "V_MPEGH/ISO/HEVC")
-                        && !tr.codec_private.is_empty()
+                    if matches!(
+                        tr.codec_id.as_str(),
+                        "V_MPEG4/ISO/AVC" | "V_MPEGH/ISO/HEVC" | "V_AV1"
+                    ) && !tr.codec_private.is_empty()
                     {
                         video_config = tr.codec_private.clone();
                     }
@@ -7195,6 +7346,16 @@ fn build_streaming_plan(
                         ac3_tracks.push((aidx, tr.track_number));
                     }
                     aidx += 1;
+                }
+            }
+            if video_config.is_empty() && video_survey.codec == LegacyCodec::Av1 {
+                if let Some(vt_num) = video_track_num {
+                    for blk in mkv.blocks.iter().filter(|b| b.track_number == vt_num).take(4) {
+                        if let Some(av1c) = build_av1c_from_packet(&blk.data) {
+                            video_config = av1c;
+                            break;
+                        }
+                    }
                 }
             }
             if codec_needs_packet_sanitization(video_survey.codec) {
@@ -9702,6 +9863,7 @@ fn iso_video_entry(
         let config_kind = match fourcc {
             [b'h', b'v', b'c', b'1'] => Some(*b"hvcC"),
             [b'a', b'v', b'c', b'1'] => Some(*b"avcC"),
+            [b'a', b'v', b'0', b'1'] => Some(*b"av1C"),
             _ => None,
         };
         if let Some(config_kind) = config_kind {

@@ -2582,6 +2582,7 @@ fn hevc_track_info(hvcc: &[u8]) -> (u8, disc_library::time_remap::ChromaSubsampl
         Ok(cfg) => {
             let depth = cfg.bit_depth_luma.max(cfg.bit_depth_chroma).clamp(8, 16);
             let chroma = match cfg.chroma_format {
+                0 => disc_library::time_remap::ChromaSubsampling::Yuv400,
                 2 => disc_library::time_remap::ChromaSubsampling::Yuv422,
                 3 => disc_library::time_remap::ChromaSubsampling::Yuv444,
                 _ => disc_library::time_remap::ChromaSubsampling::Yuv420,
@@ -2706,6 +2707,7 @@ fn rgb16_to_yuv_planar_u16(
     let cw = cw_u32 as usize;
     let ch = ch_u32 as usize;
     let (sub_x, sub_y) = match chroma {
+        disc_library::time_remap::ChromaSubsampling::Yuv400 => (1usize, 1usize),
         disc_library::time_remap::ChromaSubsampling::Yuv420 => (2usize, 2usize),
         disc_library::time_remap::ChromaSubsampling::Yuv422 => (2usize, 1usize),
         disc_library::time_remap::ChromaSubsampling::Yuv444 => (1usize, 1usize),
@@ -3291,6 +3293,7 @@ fn burn_mp4(
         }
         BurnVideoCodec::Hevc => {
             let target_chroma = match source_chroma {
+                ChromaSubsampling::Yuv400 => ChromaSubsampling::Yuv400,
                 ChromaSubsampling::Yuv422 if width % 2 == 0 => ChromaSubsampling::Yuv422,
                 ChromaSubsampling::Yuv444 => ChromaSubsampling::Yuv444,
                 _ => {
@@ -3594,10 +3597,11 @@ fn burn_mp4(
                 let frame = frames
                     .get(target)
                     .ok_or("Missing precision HEVC presentation picture")?;
-                let (sub_x, sub_y) = match frame.chroma {
-                    ChromaSubsampling::Yuv420 => (true, true),
-                    ChromaSubsampling::Yuv422 => (true, false),
-                    ChromaSubsampling::Yuv444 => (false, false),
+                let (sub_x, sub_y, mono) = match frame.chroma {
+                    ChromaSubsampling::Yuv400 => (true, true, true),
+                    ChromaSubsampling::Yuv420 => (true, true, false),
+                    ChromaSubsampling::Yuv422 => (true, false, false),
+                    ChromaSubsampling::Yuv444 => (false, false, false),
                 };
                 let (r16, g16, b16) = color::yuv_planar_matrix_to_rgb16(
                     &frame.y,
@@ -3607,7 +3611,7 @@ fn burn_mp4(
                     frame.height,
                     sub_x,
                     sub_y,
-                    false,
+                    mono,
                     frame.bit_depth,
                     frame.color.matrix_coefficients,
                     frame.color.full_range,

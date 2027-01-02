@@ -1,18 +1,20 @@
 //! Packed picture samples shared by precision movie I/O and the playback viewport.
 use crate::time_remap::{ChromaSubsampling, ColorMetadata, YuvPicture};
 
-/// FourCC tag for an uncompressed 16-bit planar YCbCr mezzanine track.
+/// FourCC tag for an uncompressed 16-bit planar YCbCr/monochrome mezzanine track.
 pub fn yuv16_fourcc(chroma: ChromaSubsampling) -> [u8; 4] {
     match chroma {
+        ChromaSubsampling::Yuv400 => *b"Y016",
         ChromaSubsampling::Yuv420 => *b"P016",
         ChromaSubsampling::Yuv422 => *b"Y216",
         ChromaSubsampling::Yuv444 => *b"Y416",
     }
 }
 
-/// Map a 16-bit planar YCbCr FourCC (`P016`, `Y216`, `Y416`) to its chroma subsampling.
+/// Map a 16-bit planar YCbCr/monochrome FourCC (`Y016`, `P016`, `Y216`, `Y416`) to its chroma subsampling.
 pub fn yuv16_chroma_for_fourcc(fourcc: &[u8]) -> Option<ChromaSubsampling> {
     match fourcc {
+        b"Y016" | b"y016" | b"Y16 " | b"y16 " => Some(ChromaSubsampling::Yuv400),
         b"P016" | b"p016" => Some(ChromaSubsampling::Yuv420),
         b"Y216" | b"y216" => Some(ChromaSubsampling::Yuv422),
         b"Y416" | b"y416" => Some(ChromaSubsampling::Yuv444),
@@ -71,6 +73,7 @@ pub fn unpack_yuv16(
         return Err("yuv16 requires nonzero width and height".into());
     }
     let (sub_w, sub_h) = match chroma {
+        ChromaSubsampling::Yuv400 => (1usize, 1usize),
         ChromaSubsampling::Yuv420 => (2usize, 2usize),
         ChromaSubsampling::Yuv422 => (2usize, 1usize),
         ChromaSubsampling::Yuv444 => (1usize, 1usize),
@@ -79,9 +82,13 @@ pub fn unpack_yuv16(
         return Err("yuv16 dimensions do not align with chroma subsampling".into());
     }
     let y_len = width.checked_mul(height).ok_or("yuv16 luma overflow")?;
-    let c_len = (width / sub_w)
-        .checked_mul(height / sub_h)
-        .ok_or("yuv16 chroma overflow")?;
+    let c_len = if chroma == ChromaSubsampling::Yuv400 {
+        0
+    } else {
+        (width / sub_w)
+            .checked_mul(height / sub_h)
+            .ok_or("yuv16 chroma overflow")?
+    };
     let expected = y_len
         .checked_add(c_len.checked_mul(2).ok_or("yuv16 size overflow")?)
         .and_then(|n| n.checked_mul(2))

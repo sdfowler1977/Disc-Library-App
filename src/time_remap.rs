@@ -2109,6 +2109,7 @@ pub fn render_samples_with_smoother(
 /// Planar chroma subsampling geometry preserved end-to-end.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ChromaSubsampling {
+    Yuv400,
     Yuv420,
     Yuv422,
     Yuv444,
@@ -2117,6 +2118,7 @@ pub enum ChromaSubsampling {
 impl ChromaSubsampling {
     pub fn chroma_dimensions(self, width: u32, height: u32) -> (u32, u32) {
         match self {
+            ChromaSubsampling::Yuv400 => (0, 0),
             ChromaSubsampling::Yuv420 => (width.div_ceil(2), height.div_ceil(2)),
             ChromaSubsampling::Yuv422 => (width.div_ceil(2), height),
             ChromaSubsampling::Yuv444 => (width, height),
@@ -2125,17 +2127,32 @@ impl ChromaSubsampling {
 
     pub fn chroma_scale(self) -> (f64, f64) {
         match self {
+            ChromaSubsampling::Yuv400 => (0.0, 0.0),
             ChromaSubsampling::Yuv420 => (0.5, 0.5),
             ChromaSubsampling::Yuv422 => (0.5, 1.0),
             ChromaSubsampling::Yuv444 => (1.0, 1.0),
         }
     }
 
+    pub fn is_monochrome(self) -> bool {
+        matches!(self, ChromaSubsampling::Yuv400)
+    }
+
     pub fn label(self) -> &'static str {
         match self {
+            ChromaSubsampling::Yuv400 => "400",
             ChromaSubsampling::Yuv420 => "420",
             ChromaSubsampling::Yuv422 => "422",
             ChromaSubsampling::Yuv444 => "444",
+        }
+    }
+
+    pub fn colon_label(self) -> &'static str {
+        match self {
+            ChromaSubsampling::Yuv400 => "4:0:0",
+            ChromaSubsampling::Yuv420 => "4:2:0",
+            ChromaSubsampling::Yuv422 => "4:2:2",
+            ChromaSubsampling::Yuv444 => "4:4:4",
         }
     }
 }
@@ -2377,7 +2394,14 @@ impl YuvPicture {
 
         let (src_cw, src_ch) = self.chroma_dimensions();
         let (dst_cw, dst_ch) = target_chroma.chroma_dimensions(self.width, self.height);
+        let neutral_chroma = 1u16 << (dst_bd - 1);
         let resample_plane = |plane: &[u16]| -> Vec<u16> {
+            if dst_cw == 0 || dst_ch == 0 {
+                return Vec::new();
+            }
+            if src_cw == 0 || src_ch == 0 {
+                return vec![neutral_chroma; (dst_cw as usize) * (dst_ch as usize)];
+            }
             if src_cw == dst_cw && src_ch == dst_ch {
                 return plane.iter().copied().map(scale_sample).collect();
             }
@@ -2459,24 +2483,40 @@ impl YuvPicture {
         let w = pic.width() as usize;
         let h = pic.height() as usize;
         let mut y_plane = Vec::with_capacity(w * h);
-        let mut cb_full = Vec::with_capacity(w * h);
-        let mut cr_full = Vec::with_capacity(w * h);
+        let want_chroma = chroma != ChromaSubsampling::Yuv400;
+        let mut cb_full = Vec::with_capacity(if want_chroma { w * h } else { 0 });
+        let mut cr_full = Vec::with_capacity(if want_chroma { w * h } else { 0 });
         for c in pic.pixels() {
             let r = f64::from(c.r) / 65535.0;
             let g = f64::from(c.g) / 65535.0;
             let b = f64::from(c.b) / 65535.0;
             let y = kr * r + kg * g + kb * b;
-            let cb = 0.5 * (b - y) / (1.0 - kb);
-            let cr = 0.5 * (r - y) / (1.0 - kr);
             y_plane.push((y_off + y * y_span).round().clamp(0.0, max_v) as u16);
-            cb_full.push((c_off + cb * c_span).round().clamp(0.0, max_v) as u16);
-            cr_full.push((c_off + cr * c_span).round().clamp(0.0, max_v) as u16);
+            if want_chroma {
+                let cb = 0.5 * (b - y) / (1.0 - kb);
+                let cr = 0.5 * (r - y) / (1.0 - kr);
+                cb_full.push((c_off + cb * c_span).round().clamp(0.0, max_v) as u16);
+                cr_full.push((c_off + cr * c_span).round().clamp(0.0, max_v) as u16);
+            }
         }
         let alpha = pic.alpha().map(|a| {
             a.iter()
                 .map(|&v| ((f64::from(v) / 65535.0) * max_v).round().clamp(0.0, max_v) as u16)
                 .collect()
         });
+        if !want_chroma {
+            return Self {
+                width: pic.width(),
+                height: pic.height(),
+                bit_depth: bd,
+                chroma: ChromaSubsampling::Yuv400,
+                color,
+                y: y_plane,
+                cb: Vec::new(),
+                cr: Vec::new(),
+                alpha,
+            };
+        }
         let full444 = Self {
             width: pic.width(),
             height: pic.height(),
@@ -2521,27 +2561,36 @@ impl YuvPicture {
         let (cw, ch) = self.chroma_dimensions();
         let cwu = cw as usize;
         let chu = ch as usize;
-        let (sub_x, sub_y) = match self.chroma {
-            ChromaSubsampling::Yuv420 => (2usize, 2usize),
-            ChromaSubsampling::Yuv422 => (2usize, 1usize),
-            ChromaSubsampling::Yuv444 => (1usize, 1usize),
-        };
         let mut pixels = Vec::with_capacity(w * h);
-        for row in 0..h {
-            let cy = (row / sub_y).min(chu.saturating_sub(1));
-            for col in 0..w {
-                let cx = (col / sub_x).min(cwu.saturating_sub(1));
-                let yv = (f64::from(self.y[row * w + col]) - y_off) / y_span;
-                let cb = (f64::from(self.cb[cy * cwu + cx]) - c_off) / c_span;
-                let cr = (f64::from(self.cr[cy * cwu + cx]) - c_off) / c_span;
-                let r = (yv + 2.0 * (1.0 - kr) * cr).clamp(0.0, 1.0);
-                let b = (yv + 2.0 * (1.0 - kb) * cb).clamp(0.0, 1.0);
-                let g = ((yv - kr * r - kb * b) / kg).clamp(0.0, 1.0);
-                pixels.push(Colour::new(
-                    (r * 65535.0).round() as u16,
-                    (g * 65535.0).round() as u16,
-                    (b * 65535.0).round() as u16,
-                ));
+        if self.chroma == ChromaSubsampling::Yuv400 {
+            for &sample in &self.y {
+                let yv = ((f64::from(sample) - y_off) / y_span).clamp(0.0, 1.0);
+                let g16 = (yv * 65535.0).round() as u16;
+                pixels.push(Colour::new(g16, g16, g16));
+            }
+        } else {
+            let (sub_x, sub_y) = match self.chroma {
+                ChromaSubsampling::Yuv400 => unreachable!(),
+                ChromaSubsampling::Yuv420 => (2usize, 2usize),
+                ChromaSubsampling::Yuv422 => (2usize, 1usize),
+                ChromaSubsampling::Yuv444 => (1usize, 1usize),
+            };
+            for row in 0..h {
+                let cy = (row / sub_y).min(chu.saturating_sub(1));
+                for col in 0..w {
+                    let cx = (col / sub_x).min(cwu.saturating_sub(1));
+                    let yv = (f64::from(self.y[row * w + col]) - y_off) / y_span;
+                    let cb = (f64::from(self.cb[cy * cwu + cx]) - c_off) / c_span;
+                    let cr = (f64::from(self.cr[cy * cwu + cx]) - c_off) / c_span;
+                    let r = (yv + 2.0 * (1.0 - kr) * cr).clamp(0.0, 1.0);
+                    let b = (yv + 2.0 * (1.0 - kb) * cb).clamp(0.0, 1.0);
+                    let g = ((yv - kr * r - kb * b) / kg).clamp(0.0, 1.0);
+                    pixels.push(Colour::new(
+                        (r * 65535.0).round() as u16,
+                        (g * 65535.0).round() as u16,
+                        (b * 65535.0).round() as u16,
+                    ));
+                }
             }
         }
         let alpha = self.alpha.as_ref().map(|plane| {

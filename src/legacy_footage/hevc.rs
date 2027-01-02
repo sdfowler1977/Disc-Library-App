@@ -2689,6 +2689,7 @@ impl HevcPrecisionIntraEncoder {
             return Err("HEVC picture dimensions must be at least 2x2".into());
         }
         let (sub_w, sub_h) = match chroma {
+            disc_library::time_remap::ChromaSubsampling::Yuv400 => (1usize, 1usize),
             disc_library::time_remap::ChromaSubsampling::Yuv420 => (2usize, 2usize),
             disc_library::time_remap::ChromaSubsampling::Yuv422 => (2usize, 1usize),
             disc_library::time_remap::ChromaSubsampling::Yuv444 => (1usize, 1usize),
@@ -2699,11 +2700,12 @@ impl HevcPrecisionIntraEncoder {
         let coded_w = width.div_ceil(16) * 16;
         let coded_h = height.div_ceil(16) * 16;
         let chroma_idc: u8 = match chroma {
+            disc_library::time_remap::ChromaSubsampling::Yuv400 => 0,
             disc_library::time_remap::ChromaSubsampling::Yuv420 => 1,
             disc_library::time_remap::ChromaSubsampling::Yuv422 => 2,
             disc_library::time_remap::ChromaSubsampling::Yuv444 => 3,
         };
-        let profile_idc: u8 = if chroma_idc > 1 || bit_depth > 10 {
+        let profile_idc: u8 = if chroma_idc == 0 || chroma_idc > 1 || bit_depth > 10 {
             4 // Format Range Extensions (RExt)
         } else if bit_depth == 10 {
             2 // Main 10
@@ -2995,13 +2997,15 @@ impl HevcPrecisionIntraEncoder {
         b.se(0); // slice_qp_delta
         b.byte_align_one();
 
+        let mono = self.chroma == disc_library::time_remap::ChromaSubsampling::Yuv400;
         let (sub_w, sub_h) = match self.chroma {
+            disc_library::time_remap::ChromaSubsampling::Yuv400 => (1usize, 1usize),
             disc_library::time_remap::ChromaSubsampling::Yuv420 => (2usize, 2usize),
             disc_library::time_remap::ChromaSubsampling::Yuv422 => (2usize, 1usize),
             disc_library::time_remap::ChromaSubsampling::Yuv444 => (1usize, 1usize),
         };
-        let cw_ctu = 16 / sub_w;
-        let ch_ctu = 16 / sub_h;
+        let cw_ctu = if mono { 0 } else { 16 / sub_w };
+        let ch_ctu = if mono { 0 } else { 16 / sub_h };
         let (src_cw_u, src_ch_u) = src.chroma_dimensions();
         let (src_cw, src_ch) = (src_cw_u as usize, src_ch_u as usize);
         let y_plane = src.y();
@@ -3081,17 +3085,19 @@ impl HevcPrecisionIntraEncoder {
         b.se(qp_i - 26); // slice_qp_delta
         b.byte_align_one();
 
+        let mono = self.chroma == disc_library::time_remap::ChromaSubsampling::Yuv400;
         let (sub_w, sub_h) = match self.chroma {
+            disc_library::time_remap::ChromaSubsampling::Yuv400 => (1usize, 1usize),
             disc_library::time_remap::ChromaSubsampling::Yuv420 => (2usize, 2usize),
             disc_library::time_remap::ChromaSubsampling::Yuv422 => (2usize, 1usize),
             disc_library::time_remap::ChromaSubsampling::Yuv444 => (1usize, 1usize),
         };
-        let cw_ctu = 16 / sub_w;
-        let ch_ctu = 16 / sub_h;
+        let cw_ctu = if mono { 0 } else { 16 / sub_w };
+        let ch_ctu = if mono { 0 } else { 16 / sub_h };
         let coded_w = self.coded_w;
         let coded_h = self.coded_h;
-        let coded_cw = coded_w / sub_w;
-        let coded_ch = coded_h / sub_h;
+        let coded_cw = if mono { 0 } else { coded_w / sub_w };
+        let coded_ch = if mono { 0 } else { coded_h / sub_h };
         let (src_cw_u, src_ch_u) = src.chroma_dimensions();
         let (src_cw, src_ch) = (src_cw_u as usize, src_ch_u as usize);
         let y_src = src.y();
@@ -3205,8 +3211,11 @@ impl HevcPrecisionIntraEncoder {
                 cabac.encode_bypass_bits(u32::from(rem), 5);
             }
 
-            // 3. intra_chroma_pred_mode: 0 => DM mode (matches luma_mode across 4:2:0/4:2:2/4:4:4)
-            cabac.encode_bin(ctx::INTRA_CHROMA_PRED_MODE, 0);
+            // 3. intra_chroma_pred_mode: 0 => DM mode (matches luma_mode across 4:2:0/4:2:2/4:4:4;
+            //    omitted for monochrome 4:0:0 per ITU-T H.265 Clause 7.3.8.5)
+            if !mono {
+                cabac.encode_bin(ctx::INTRA_CHROMA_PRED_MODE, 0);
+            }
 
             // 4. Luma 16x16 forward transform + quantize + dequantize + reconstruct
             let (lvl_y, cbf_luma) = if res_mode == HevcResidualMode::Zero {
@@ -3252,9 +3261,11 @@ impl HevcPrecisionIntraEncoder {
                 (lvl_y, cbf_luma)
             };
 
-            // 5. Chroma TUs (one 8x8 per plane for 4:2:0, two stacked 8x8 per plane for 4:2:2,
-            //    one 16x16 per plane for 4:4:4)
-            let num_c_subs = if self.chroma == disc_library::time_remap::ChromaSubsampling::Yuv422 {
+            // 5. Chroma TUs (none for 4:0:0, one 8x8 per plane for 4:2:0,
+            //    two stacked 8x8 per plane for 4:2:2, one 16x16 per plane for 4:4:4)
+            let num_c_subs = if mono {
+                0usize
+            } else if self.chroma == disc_library::time_remap::ChromaSubsampling::Yuv422 {
                 2usize
             } else {
                 1usize
@@ -3516,6 +3527,7 @@ struct PrecisionSequence {
 impl PrecisionSequence {
     fn display_dims(&self) -> R<(usize, usize)> {
         let (sub_w, sub_h) = match self.chroma {
+            disc_library::time_remap::ChromaSubsampling::Yuv400 => (1usize, 1usize),
             disc_library::time_remap::ChromaSubsampling::Yuv420 => (2usize, 2usize),
             disc_library::time_remap::ChromaSubsampling::Yuv422 => (2usize, 1usize),
             disc_library::time_remap::ChromaSubsampling::Yuv444 => (1usize, 1usize),
@@ -3628,13 +3640,14 @@ fn parse_precision_sequence(nal: &[u8]) -> R<PrecisionSequence> {
     let chroma_idc = bits.ue()?;
     let mut separate_colour_plane = false;
     let chroma = match chroma_idc {
+        0 => disc_library::time_remap::ChromaSubsampling::Yuv400,
         1 => disc_library::time_remap::ChromaSubsampling::Yuv420,
         2 => disc_library::time_remap::ChromaSubsampling::Yuv422,
         3 => {
             separate_colour_plane = bits.bit()?;
             disc_library::time_remap::ChromaSubsampling::Yuv444
         }
-        _ => return Err("HEVC precision PCM decoding requires 4:2:0, 4:2:2, or 4:4:4 chroma".into()),
+        _ => return Err("HEVC precision PCM decoding requires 4:0:0, 4:2:0, 4:2:2, or 4:4:4 chroma".into()),
     };
     let coded_width = usize::try_from(bits.ue()?).map_err(|_| "HEVC width exceeds host")?;
     let coded_height = usize::try_from(bits.ue()?).map_err(|_| "HEVC height exceeds host")?;
@@ -3804,17 +3817,19 @@ fn decode_precision_pcm_idr(
     }
     bits.byte_align_one()?;
 
+    let mono = sequence.chroma == disc_library::time_remap::ChromaSubsampling::Yuv400;
     let (sub_w, sub_h) = match sequence.chroma {
+        disc_library::time_remap::ChromaSubsampling::Yuv400 => (1usize, 1usize),
         disc_library::time_remap::ChromaSubsampling::Yuv420 => (2usize, 2usize),
         disc_library::time_remap::ChromaSubsampling::Yuv422 => (2usize, 1usize),
         disc_library::time_remap::ChromaSubsampling::Yuv444 => (1usize, 1usize),
     };
-    let cw_ctu = ctu_size / sub_w;
-    let ch_ctu = ctu_size / sub_h;
+    let cw_ctu = if mono { 0 } else { ctu_size / sub_w };
+    let ch_ctu = if mono { 0 } else { ctu_size / sub_h };
     let coded_w = sequence.coded_width;
     let coded_h = sequence.coded_height;
-    let coded_cw = coded_w / sub_w;
-    let coded_ch = coded_h / sub_h;
+    let coded_cw = if mono { 0 } else { coded_w / sub_w };
+    let coded_ch = if mono { 0 } else { coded_h / sub_h };
     let mut y_coded = vec![0u16; coded_w * coded_h];
     let mut cb_coded = vec![0u16; coded_cw * coded_ch];
     let mut cr_coded = vec![0u16; coded_cw * coded_ch];
@@ -3887,8 +3902,8 @@ fn decode_precision_pcm_idr(
     }
 
     let (disp_w, disp_h) = sequence.display_dims()?;
-    let disp_cw = disp_w / sub_w;
-    let disp_ch = disp_h / sub_h;
+    let disp_cw = if mono { 0 } else { disp_w / sub_w };
+    let disp_ch = if mono { 0 } else { disp_h / sub_h };
     let off_x = sequence.crop_left * sub_w;
     let off_y = sequence.crop_top * sub_h;
     let mut y = Vec::with_capacity(disp_w * disp_h);
@@ -3968,17 +3983,19 @@ fn decode_precision_cabac_idr(
     bits.byte_align_one()?;
     let cabac_start_byte = bits.position / 8;
 
+    let mono = sequence.chroma == disc_library::time_remap::ChromaSubsampling::Yuv400;
     let (sub_w, sub_h) = match sequence.chroma {
+        disc_library::time_remap::ChromaSubsampling::Yuv400 => (1usize, 1usize),
         disc_library::time_remap::ChromaSubsampling::Yuv420 => (2usize, 2usize),
         disc_library::time_remap::ChromaSubsampling::Yuv422 => (2usize, 1usize),
         disc_library::time_remap::ChromaSubsampling::Yuv444 => (1usize, 1usize),
     };
-    let cw_ctu = 16 / sub_w;
-    let ch_ctu = 16 / sub_h;
+    let cw_ctu = if mono { 0 } else { 16 / sub_w };
+    let ch_ctu = if mono { 0 } else { 16 / sub_h };
     let coded_w = sequence.coded_width;
     let coded_h = sequence.coded_height;
-    let coded_cw = coded_w / sub_w;
-    let coded_ch = coded_h / sub_h;
+    let coded_cw = if mono { 0 } else { coded_w / sub_w };
+    let coded_ch = if mono { 0 } else { coded_h / sub_h };
     let bd = sequence.bit_depth;
     let mid = 1u16 << (bd - 1);
     let max_val = ((1u32 << bd) - 1) as i32;
@@ -3998,7 +4015,9 @@ fn decode_precision_cabac_idr(
         3usize
     };
     let nc = 1usize << log2_c;
-    let num_c_subs = if sequence.chroma == disc_library::time_remap::ChromaSubsampling::Yuv422 {
+    let num_c_subs = if mono {
+        0usize
+    } else if sequence.chroma == disc_library::time_remap::ChromaSubsampling::Yuv422 {
         2usize
     } else {
         1usize
@@ -4034,7 +4053,9 @@ fn decode_precision_cabac_idr(
         };
         luma_modes[idx] = luma_mode;
 
-        let chroma_mode = if cabac.decode_bin(ctx::INTRA_CHROMA_PRED_MODE) == 0 {
+        let chroma_mode = if mono {
+            luma_mode
+        } else if cabac.decode_bin(ctx::INTRA_CHROMA_PRED_MODE) == 0 {
             luma_mode
         } else {
             let c_idx_m = cabac.decode_bypass_bits(2) as usize;
@@ -4150,8 +4171,8 @@ fn decode_precision_cabac_idr(
     }
 
     let (disp_w, disp_h) = sequence.display_dims()?;
-    let disp_cw = disp_w / sub_w;
-    let disp_ch = disp_h / sub_h;
+    let disp_cw = if mono { 0 } else { disp_w / sub_w };
+    let disp_ch = if mono { 0 } else { disp_h / sub_h };
     let off_x = sequence.crop_left * sub_w;
     let off_y = sequence.crop_top * sub_h;
     let mut y = Vec::with_capacity(disp_w * disp_h);

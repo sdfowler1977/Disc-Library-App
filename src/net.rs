@@ -446,7 +446,7 @@ pub(crate) fn enrich_time_remap_properties(props: &mut V) {
     props["target_fps"] = json!({"type":["number","string","null"],"minLength":0});
     props["cfr"] = json!({"type":"boolean"});
     props["bit_depth"] = json!({"type":["integer","string"],"enum":[0,8,10,12,16,"auto","8","10","12","16"]});
-    props["chroma"] = json!({"type":"string","enum":["auto","420","422","444"]});
+    props["chroma"] = json!({"type":"string","enum":["auto","400","420","422","444"]});
     props["preserve_alpha"] = json!({"type":"boolean"});
     props["audio_mode"] = json!({"type":"string","enum":["phase","wsola","resample"]});
     props["audio_resync"] = json!({"type":"string","enum":["exact","auto","none"]});

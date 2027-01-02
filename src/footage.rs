@@ -580,7 +580,7 @@ fn read_mp4_inner(
     let (width, height, fps, frames, rgba_frames) = if let Some(video) = video {
         if !matches!(
             video.codec.as_str(),
-            "avc1" | "avc3" | "hvc1" | "hev1" | "png " | "v210" | "b64a" | "P016" | "Y216" | "Y416" | "AVdh" | "AVdn" | "apco" | "apcs" | "apcn" | "apch" | "FFV1"
+            "avc1" | "avc3" | "hvc1" | "hev1" | "av01" | "png " | "v210" | "b64a" | "Y016" | "P016" | "Y216" | "Y416" | "AVdh" | "AVdn" | "apco" | "apcs" | "apcn" | "apch" | "FFV1"
         ) {
             return Err(format!("Video codec {} is not decodable", video.codec));
         }
@@ -709,6 +709,37 @@ fn read_mp4_inner(
                     let pic = unpack_b64a(&sample, video.width as usize, video.height as usize)?;
                     pictures.push(pic.to_rgb24());
                 }
+                (pictures, None)
+            } else if video.codec == "av01" {
+                let mut pictures = Vec::with_capacity(video.sizes.len());
+                let resolved_color = video
+                    .color_nclx
+                    .map(|(p, t, m, f)| disc_library::time_remap::ColorMetadata {
+                        primaries: p,
+                        transfer_characteristics: t,
+                        matrix_coefficients: m,
+                        full_range: f,
+                    })
+                    .or_else(|| {
+                        disc_os_ffi::vulkan_video::av1::parse_av1c_sequence_header(
+                            &video.avcc_record,
+                        )
+                        .ok()
+                        .and_then(|seq| crate::legacy_footage::av1_sequence_color_metadata(&seq))
+                    })
+                    .unwrap_or(color_meta);
+                crate::media_pipeline::video_track::stream_ordered_av1_frames_from(
+                    &mut file,
+                    video,
+                    0,
+                    |_, frame| {
+                        pictures.push(crate::legacy_footage::av1_decoded_to_rgb24(
+                            &frame,
+                            resolved_color,
+                        )?);
+                        Ok(true)
+                    },
+                )?;
                 (pictures, None)
             } else if matches!(video.codec.as_str(), "hvc1" | "hev1") {
                 let mut samples = Vec::with_capacity(video.sizes.len());
@@ -1164,6 +1195,7 @@ fn read_mp4_precision(path: &Path) -> Result<PrecisionClip, String> {
                 | "apch"
                 | "ap4h"
                 | "ap4x"
+                | "Y016"
                 | "P016"
                 | "Y216"
                 | "Y416"
@@ -1303,6 +1335,36 @@ fn read_mp4_precision(path: &Path) -> Result<PrecisionClip, String> {
                 fallback_color,
                 out,
             )
+        } else if video.codec == "av01" {
+            use disc_library::time_remap::ChromaSubsampling;
+            let cfg = crate::hevc_av1::parse_av1c(&video.avcc_record)?;
+            let ch = if cfg.monochrome {
+                ChromaSubsampling::Yuv400
+            } else {
+                match (cfg.chroma_subsampling_x, cfg.chroma_subsampling_y) {
+                    (true, true) => ChromaSubsampling::Yuv420,
+                    (true, false) => ChromaSubsampling::Yuv422,
+                    _ => ChromaSubsampling::Yuv444,
+                }
+            };
+            let seq_col =
+                disc_os_ffi::vulkan_video::av1::parse_av1c_sequence_header(&video.avcc_record)
+                    .ok()
+                    .and_then(|seq| crate::legacy_footage::av1_sequence_color_metadata(&seq));
+            let col = container_color.or(seq_col).unwrap_or(fallback_color);
+            let mut out = Vec::with_capacity(video.sizes.len());
+            crate::media_pipeline::video_track::stream_ordered_av1_frames_from(
+                &mut file,
+                video,
+                0,
+                |_, frame| {
+                    out.push(PrecisionFrame::Yuv(
+                        crate::legacy_footage::av1_decoded_to_yuv_picture(frame, col)?,
+                    ));
+                    Ok(true)
+                },
+            )?;
+            (cfg.bit_depth, ch, false, col, out)
         } else if matches!(video.codec.as_str(), "hvc1" | "hev1") {
             let mut samples = Vec::with_capacity(video.sizes.len());
             for index in 0..video.sizes.len() {
@@ -2514,6 +2576,7 @@ pub(crate) fn mp4_precision_header(
             | "apch"
             | "ap4h"
             | "ap4x"
+            | "Y016"
             | "P016"
             | "Y216"
             | "Y416"
@@ -2589,22 +2652,31 @@ pub(crate) fn mp4_precision_header(
     } else if video.codec == "av01" {
         use disc_library::time_remap::ChromaSubsampling;
         let cfg = crate::hevc_av1::parse_av1c(&video.avcc_record)?;
-        let chroma = match (cfg.chroma_subsampling_x, cfg.chroma_subsampling_y) {
-            (true, true) => ChromaSubsampling::Yuv420,
-            (true, false) => ChromaSubsampling::Yuv422,
-            _ => ChromaSubsampling::Yuv444,
+        let chroma = if cfg.monochrome {
+            ChromaSubsampling::Yuv400
+        } else {
+            match (cfg.chroma_subsampling_x, cfg.chroma_subsampling_y) {
+                (true, true) => ChromaSubsampling::Yuv420,
+                (true, false) => ChromaSubsampling::Yuv422,
+                _ => ChromaSubsampling::Yuv444,
+            }
         };
+        let seq_col =
+            disc_os_ffi::vulkan_video::av1::parse_av1c_sequence_header(&video.avcc_record)
+                .ok()
+                .and_then(|seq| crate::legacy_footage::av1_sequence_color_metadata(&seq));
         (
             cfg.bit_depth,
             chroma,
             false,
-            fallback_color,
-            container_color.is_some(),
+            container_color.or(seq_col).unwrap_or(fallback_color),
+            container_color.is_some() || seq_col.is_some(),
             true,
         )
     } else if matches!(video.codec.as_str(), "hvc1" | "hev1") {
         let cfg = crate::hevc_av1::parse_hvcc(&video.avcc_record)?;
         let ch = match cfg.chroma_format {
+            0 => disc_library::time_remap::ChromaSubsampling::Yuv400,
             2 => disc_library::time_remap::ChromaSubsampling::Yuv422,
             3 => disc_library::time_remap::ChromaSubsampling::Yuv444,
             _ => disc_library::time_remap::ChromaSubsampling::Yuv420,
@@ -3297,7 +3369,6 @@ impl PrecisionVideoReader {
                 let h = video.height as usize;
                 let col = *color;
                 if video.codec == "av01" {
-                    use disc_library::time_remap::YuvPicture;
                     let mut picture = None;
                     crate::media_pipeline::video_track::stream_ordered_av1_frames_from(
                         file,
@@ -3308,29 +3379,9 @@ impl PrecisionVideoReader {
                             if depth != self.header.bit_depth {
                                 return Err("AV1 picture depth differs from its track".into());
                             }
-                            let planes = if depth > 8 {
-                                YuvPicture::new(
-                                    frame.width as u32,
-                                    frame.height as u32,
-                                    depth,
-                                    self.header.chroma,
-                                    col,
-                                    frame.y16,
-                                    frame.u16_plane,
-                                    frame.v16_plane,
-                                    None,
-                                )
-                            } else {
-                                YuvPicture::from_yuv420p8(
-                                    frame.width,
-                                    frame.height,
-                                    col,
-                                    &frame.y,
-                                    &frame.u,
-                                    &frame.v,
-                                )
-                            };
-                            picture = Some(PrecisionFrame::Yuv(planes.map_err(|e| e.to_string())?));
+                            let planes =
+                                crate::legacy_footage::av1_decoded_to_yuv_picture(frame, col)?;
+                            picture = Some(PrecisionFrame::Yuv(planes));
                             Ok(false)
                         },
                     )?;

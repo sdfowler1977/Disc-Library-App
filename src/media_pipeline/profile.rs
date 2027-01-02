@@ -57,8 +57,10 @@ pub struct Profile {
     pub duration: Option<f64>,
     /// The way the colours are described.
     pub colour: Colour,
-    /// The name of the picture format, such as `yuv420p`.
+    /// The name of the picture format, such as `yuv420p` or `yuv400p`.
     pub format: String,
+    /// Chroma subsampling geometry (`4:0:0`, `4:2:0`, `4:2:2`, `4:4:4`) when known.
+    pub chroma_subsampling: Option<String>,
     /// The frame rate, as a numerator and a denominator.
     pub frame_rate: Option<(u32, u32)>,
     /// The pixel aspect ratio, as a numerator and a denominator.
@@ -73,11 +75,7 @@ pub fn profile(path: &Path) -> R<Profile> {
         SourceKind::Mp4 => profile_mp4(path),
         SourceKind::Matroska => {
             let d = super::containers::probe_matroska_detail(path)?;
-            let format = match d.bits_per_channel {
-                10 => "yuv420p10le",
-                12 => "yuv420p12le",
-                _ => "yuv420p",
-            };
+            let (format, chroma_subsampling) = matroska_format_and_chroma(&d);
             Ok(Profile {
                 width: d.info.size.0,
                 height: d.info.size.1,
@@ -87,7 +85,8 @@ pub fn profile(path: &Path) -> R<Profile> {
                 subtitles: d.subtitles,
                 duration: d.duration_secs,
                 colour: d.colour,
-                format: format.into(),
+                format,
+                chroma_subsampling,
                 frame_rate: Some(d.info.fps),
                 pixel_aspect: Some(d.info.par),
                 interlaced: false,
@@ -121,6 +120,7 @@ pub fn profile(path: &Path) -> R<Profile> {
             duration: None,
             colour: Colour::default(),
             format: "fltp".into(),
+            chroma_subsampling: None,
             frame_rate: None,
             pixel_aspect: None,
             interlaced: false,
@@ -145,6 +145,7 @@ pub fn profile(path: &Path) -> R<Profile> {
                 duration: None,
                 colour: Colour::default(),
                 format: "yuv420p".into(),
+                chroma_subsampling: Some("4:2:0".into()),
                 frame_rate: Some(info.fps),
                 pixel_aspect: Some(info.par),
                 interlaced: false,
@@ -176,6 +177,7 @@ fn profile_wav(path: &Path) -> R<Profile> {
         duration: Some(layout.total_frames as f64 / f64::from(layout.rate)),
         colour: Colour::default(),
         format: format.into(),
+        chroma_subsampling: None,
         frame_rate: None,
         pixel_aspect: None,
         interlaced: false,
@@ -198,6 +200,7 @@ fn profile_container(path: &Path, info: source::Info) -> R<Profile> {
         duration: None,
         colour,
         format: "yuv420p".into(),
+        chroma_subsampling: (info.size.0 > 0 && info.size.1 > 0).then(|| "4:2:0".into()),
         frame_rate: Some(info.fps),
         pixel_aspect: Some(info.par),
         interlaced: false,
@@ -219,6 +222,7 @@ fn profile_elementary(path: &Path) -> R<Profile> {
         duration: None,
         colour: Colour::default(),
         format: "yuv420p".into(),
+        chroma_subsampling: Some("4:2:0".into()),
         frame_rate: Some(info.fps),
         pixel_aspect: Some(info.par),
         interlaced,
@@ -353,6 +357,7 @@ fn profile_mp4(path: &Path) -> R<Profile> {
         duration,
         colour: Colour::default(),
         format: String::new(),
+        chroma_subsampling: None,
         frame_rate: None,
         pixel_aspect: None,
         interlaced: false,
@@ -373,7 +378,9 @@ fn profile_mp4(path: &Path) -> R<Profile> {
                 profile.width = track.width;
                 profile.height = track.height;
                 profile.video = video_name(track.codec.as_bytes());
-                profile.format = picture_format(&track.codec, &track.avcc_record);
+                let (fmt, chroma) = picture_format_and_chroma(&track.codec, &track.avcc_record);
+                profile.format = fmt;
+                profile.chroma_subsampling = chroma;
                 profile.interlaced = read_sequence_interlaced(&track.avcc_record).unwrap_or(false);
                 profile.frame_rate = Some((
                     track.timescale / track.sample_delta.max(1),
@@ -596,19 +603,122 @@ pub fn matrix_name(code: u16) -> Option<String> {
     )
 }
 
-/// The picture format of a video track.
-fn picture_format(codec: &str, avcc: &[u8]) -> String {
-    if codec != "avc1" && codec != "avc3" {
-        return "yuv420p".into();
-    }
-    match read_sequence_depth(avcc) {
-        Ok(depth) if depth > 8 => format!("yuv420p{depth}le"),
-        _ => "yuv420p".into(),
+/// Format a planar YUV pixel format string from chroma subsampling and bit depth.
+fn yuv_format_name(chroma: &str, depth: u8) -> String {
+    let base = match chroma {
+        "4:0:0" => "yuv400p",
+        "4:2:2" => "yuv422p",
+        "4:4:4" => "yuv444p",
+        _ => "yuv420p",
+    };
+    match depth {
+        10 => format!("{base}10le"),
+        12 => format!("{base}12le"),
+        16 => format!("{base}16le"),
+        _ => base.into(),
     }
 }
 
-/// The number of bits a picture holds, from the sequence header.
-fn read_sequence_depth(avcc: &[u8]) -> R<u32> {
+/// Resolve AV1 pixel format and chroma subsampling (`4:0:0`, `4:2:0`, `4:2:2`, `4:4:4`)
+/// from an `av1C` record and/or a leading OBU bitstream packet.
+fn av1_format_and_chroma(av1c: &[u8], first_sample: Option<&[u8]>) -> Option<(String, String)> {
+    if !av1c.is_empty() {
+        if let Ok(cfg) = crate::hevc_av1::parse_av1c(av1c) {
+            let chroma = cfg.chroma_format_label();
+            return Some((yuv_format_name(chroma, cfg.bit_depth), chroma.into()));
+        }
+    }
+    if let Some(sample) = first_sample {
+        let mut offset = 0usize;
+        while offset < sample.len() {
+            let Ok(unit) = crate::hevc_av1::split_obu(&sample[offset..]) else {
+                break;
+            };
+            if unit.header.unit_type == 1 {
+                if let Ok(seq) = crate::hevc_av1::parse_sequence_header(&sample[offset..offset + unit.length]) {
+                    let chroma = seq.chroma_format_label();
+                    return Some((yuv_format_name(chroma, seq.bit_depth), chroma.into()));
+                }
+            }
+            if unit.length == 0 {
+                break;
+            }
+            offset += unit.length;
+        }
+    }
+    None
+}
+
+/// Resolve Matroska/WebM pixel format and chroma subsampling from track headers.
+fn matroska_format_and_chroma(d: &super::containers::MatroskaDetail) -> (String, Option<String>) {
+    if d.info.video == source::VIDEO_AV1 {
+        if let Some((fmt, chroma)) =
+            av1_format_and_chroma(&d.video_codec_private, d.video_first_block.as_deref())
+        {
+            return (fmt, Some(chroma));
+        }
+    } else if d.info.video == source::VIDEO_HEVC && !d.video_codec_private.is_empty() {
+        if let Ok(cfg) = crate::hevc_av1::parse_hvcc(&d.video_codec_private) {
+            let chroma = match cfg.chroma_format {
+                0 => "4:0:0",
+                2 => "4:2:2",
+                3 => "4:4:4",
+                _ => "4:2:0",
+            };
+            return (
+                yuv_format_name(chroma, cfg.bit_depth_luma.max(8)),
+                Some(chroma.into()),
+            );
+        }
+    }
+    let format = match d.bits_per_channel {
+        10 => "yuv420p10le",
+        12 => "yuv420p12le",
+        _ => "yuv420p",
+    };
+    let chroma = (d.info.size.0 > 0 && d.info.size.1 > 0).then(|| "4:2:0".into());
+    (format.into(), chroma)
+}
+
+/// The picture format and chroma subsampling of a video track.
+fn picture_format_and_chroma(codec: &str, avcc: &[u8]) -> (String, Option<String>) {
+    match codec {
+        "av01" => {
+            if let Some((fmt, chroma)) = av1_format_and_chroma(avcc, None) {
+                return (fmt, Some(chroma));
+            }
+            ("yuv420p".into(), Some("4:2:0".into()))
+        }
+        "hvc1" | "hev1" => {
+            if let Ok(cfg) = crate::hevc_av1::parse_hvcc(avcc) {
+                let chroma = match cfg.chroma_format {
+                    0 => "4:0:0",
+                    2 => "4:2:2",
+                    3 => "4:4:4",
+                    _ => "4:2:0",
+                };
+                return (
+                    yuv_format_name(chroma, cfg.bit_depth_luma.max(8)),
+                    Some(chroma.into()),
+                );
+            }
+            ("yuv420p".into(), Some("4:2:0".into()))
+        }
+        "Y016" | "y016" | "Y16 " | "y16 " => ("yuv400p16le".into(), Some("4:0:0".into())),
+        "P016" | "p016" => ("yuv420p16le".into(), Some("4:2:0".into())),
+        "Y216" | "y216" => ("yuv422p16le".into(), Some("4:2:2".into())),
+        "Y416" | "y416" => ("yuv444p16le".into(), Some("4:4:4".into())),
+        "v210" => ("yuv422p10le".into(), Some("4:2:2".into())),
+        "avc1" | "avc3" => match read_sequence_depth_and_chroma(avcc) {
+            Ok((depth, chroma)) => (yuv_format_name(chroma, depth as u8), Some(chroma.into())),
+            _ => ("yuv420p".into(), Some("4:2:0".into())),
+        },
+        _ => ("yuv420p".into(), Some("4:2:0".into())),
+    }
+}
+
+/// The number of bits and chroma subsampling a picture holds, from the H.264 sequence header.
+fn read_sequence_depth_and_chroma(avcc: &[u8]) -> R<(u32, &'static str)> {
     if avcc.len() < 8 {
         return Err("The sequence header is missing".into());
     }
@@ -632,9 +742,15 @@ fn read_sequence_depth(avcc: &[u8]) -> R<u32> {
             reader.bit()?;
         }
         let depth = reader.ue()?;
-        return Ok(depth + 8);
+        let chroma_label = match chroma {
+            0 => "4:0:0",
+            2 => "4:2:2",
+            3 => "4:4:4",
+            _ => "4:2:0",
+        };
+        return Ok((depth + 8, chroma_label));
     }
-    Ok(8)
+    Ok((8, "4:2:0"))
 }
 
 /// True when the sequence header says the pictures are interlaced.

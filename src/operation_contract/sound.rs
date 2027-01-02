@@ -144,7 +144,7 @@ pub(super) fn properties(name: &str, props: &mut Value) {
                 ("passes", json!({"type":"integer","minimum":1,"maximum":2})),
                 ("keyframe_interval", json!({"type":"integer","minimum":0})),
                 ("bit_depth", json!({"type":["string","integer"],"enum":["auto","8","10","12","16",8,10,12,16]})),
-                ("chroma", json!({"type":"string","enum":["auto","420","422","444"]})),
+                ("chroma", json!({"type":"string","enum":["auto","400","420","422","444"]})),
                 ("preserve_alpha", json!({"type":"boolean"})),
                 ("audio_bitrate_kbps", json!({"type":"integer","minimum":0})),
                 ("audio_bit_depth", json!({"type":["string","integer"],"enum":["auto","0","16","24",0,16,24]})),

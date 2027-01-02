@@ -283,7 +283,9 @@ fn planar(
         return original;
     }
     let edited = YuvPicture::from_picture(rgb, h.bit_depth, h.chroma, h.color);
+    let mono = h.chroma == ChromaSubsampling::Yuv400;
     let (sx, sy) = match h.chroma {
+        ChromaSubsampling::Yuv400 => (1, 1),
         ChromaSubsampling::Yuv420 => (2, 2),
         ChromaSubsampling::Yuv422 => (2, 1),
         ChromaSubsampling::Yuv444 => (1, 1),
@@ -294,11 +296,13 @@ fn planar(
             let range = row * h.width + r.x..row * h.width + r.end_x;
             y[range.clone()].copy_from_slice(&edited.y()[range]);
         }
-        for row in r.y / sy..r.end_y.div_ceil(sy) {
-            let base = row * h.width.div_ceil(sx);
-            let range = base + r.x / sx..base + r.end_x.div_ceil(sx);
-            cb[range.clone()].copy_from_slice(&edited.cb()[range.clone()]);
-            cr[range.clone()].copy_from_slice(&edited.cr()[range]);
+        if !mono {
+            for row in r.y / sy..r.end_y.div_ceil(sy) {
+                let base = row * h.width.div_ceil(sx);
+                let range = base + r.x / sx..base + r.end_x.div_ceil(sx);
+                cb[range.clone()].copy_from_slice(&edited.cb()[range.clone()]);
+                cr[range.clone()].copy_from_slice(&edited.cr()[range]);
+            }
         }
     }
     original

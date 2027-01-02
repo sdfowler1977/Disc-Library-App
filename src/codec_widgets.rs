@@ -223,6 +223,8 @@ pub struct ColourReport {
     pub colour: Option<ColourDescription>,
     /// The luma bit depth the bitstream declares.
     pub bit_depth: u32,
+    /// Chroma subsampling geometry (`4:0:0`, `4:2:0`, `4:2:2`, `4:4:4`) when declared.
+    pub chroma_format: Option<&'static str>,
     /// The light levels the bitstream declares, when it declares them.
     pub light_levels: Option<LightLevels>,
 }
@@ -234,6 +236,7 @@ impl ColourReport {
             Some(set) => ColourReport {
                 colour: set.colour,
                 bit_depth: set.bit_depth_luma,
+                chroma_format: Some(set.chroma_format_label()),
                 light_levels: stream.hdr.as_ref().map(LightLevels::from_metadata),
             },
             None => ColourReport::default(),
@@ -246,6 +249,7 @@ impl ColourReport {
             Some(header) => ColourReport {
                 colour: header.colour,
                 bit_depth: u32::from(header.bit_depth),
+                chroma_format: Some(header.chroma_format_label()),
                 light_levels: stream.hdr.as_ref().map(LightLevels::from_metadata),
             },
             None => ColourReport::default(),
@@ -337,6 +341,13 @@ impl ColourReport {
             field: "bit_depth",
             value: bit_depth,
         });
+        if let Some(chroma) = self.chroma_format {
+            rows.push(ReadoutRow {
+                contract: HDR_COLOUR_CONTRACT,
+                field: "chroma_format",
+                value: chroma.to_owned(),
+            });
+        }
         match self.light_levels {
             Some(levels) => {
                 rows.push(ReadoutRow {
@@ -1062,6 +1073,7 @@ pub fn operation(
                             "tier": header.tier,
                             "bit_depth": header.bit_depth,
                             "monochrome": header.monochrome,
+                            "chroma_format": header.chroma_format_label(),
                             "chroma_subsampling_x": header.chroma_subsampling_x,
                             "chroma_subsampling_y": header.chroma_subsampling_y,
                             "chroma_sample_position": header.chroma_sample_position,

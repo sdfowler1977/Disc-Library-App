@@ -3604,6 +3604,7 @@ where
 
     let hevc_aligned = |chroma: ChromaSubsampling| -> bool {
         let (sw, sh) = match chroma {
+            ChromaSubsampling::Yuv400 => (1usize, 1usize),
             ChromaSubsampling::Yuv420 => (2usize, 2usize),
             ChromaSubsampling::Yuv422 => (2usize, 1usize),
             ChromaSubsampling::Yuv444 => (1usize, 1usize),
@@ -5836,6 +5837,7 @@ pub(crate) fn high_depth_video(
 
     let hevc_aligned = |chroma: ChromaSubsampling| -> bool {
         let (sw, sh) = match chroma {
+            ChromaSubsampling::Yuv400 => (1usize, 1usize),
             ChromaSubsampling::Yuv420 => (2usize, 2usize),
             ChromaSubsampling::Yuv422 => (2usize, 1usize),
             ChromaSubsampling::Yuv444 => (1usize, 1usize),
@@ -6975,6 +6977,7 @@ fn kaleidoscope_high_depth_video(
 
     let hevc_aligned = |chroma: ChromaSubsampling| -> bool {
         let (sw, sh) = match chroma {
+            ChromaSubsampling::Yuv400 => (1usize, 1usize),
             ChromaSubsampling::Yuv420 => (2usize, 2usize),
             ChromaSubsampling::Yuv422 => (2usize, 1usize),
             ChromaSubsampling::Yuv444 => (1usize, 1usize),
@@ -7895,6 +7898,7 @@ fn tilt_shift_high_depth_video(
 
     let hevc_aligned = |chroma: ChromaSubsampling| -> bool {
         let (sw, sh) = match chroma {
+            ChromaSubsampling::Yuv400 => (1usize, 1usize),
             ChromaSubsampling::Yuv420 => (2usize, 2usize),
             ChromaSubsampling::Yuv422 => (2usize, 1usize),
             ChromaSubsampling::Yuv444 => (1usize, 1usize),
@@ -8826,6 +8830,7 @@ fn motion_blur_high_depth_video(
 
     let hevc_aligned = |chroma: ChromaSubsampling| -> bool {
         let (sw, sh) = match chroma {
+            ChromaSubsampling::Yuv400 => (1usize, 1usize),
             ChromaSubsampling::Yuv420 => (2usize, 2usize),
             ChromaSubsampling::Yuv422 => (2usize, 1usize),
             ChromaSubsampling::Yuv444 => (1usize, 1usize),
