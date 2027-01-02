@@ -7,7 +7,7 @@ Disc Library ships as standalone binaries (`disc-library`, `disc-node`, and `dis
 ## Capabilities
 
 - **Optical Disc Archival & Recovery**: Direct optical drive inspection and reading for DVD-Video and Blu-ray discs, key database management, lossless MP4/MKV preservation with selectable audio and subtitle tracks, adaptive deinterlacing, missing-frame gap repair, chapter extraction, and disc mastering.
-- **Media & Audio Conversion**: In-process conversion across MP4, M4V, MOV, MKV, M2TS, TS, MPG, VOB, AVI, WMV, FLAC, WAV, M4A, AC-3, MP3, Ogg, AIFF, Sun/NeXT AU (`.au`/`.snd`, including G.711 mu-law/A-law, linear PCM, IEEE float, and G.726/G.722 ADPCM), image sequences, and subtitle tracks. Includes delivery presets, anamorphic pixel aspect ratio preservation, CFR cadence enforcement, CBR, 1-pass/2-pass VBR, CRF, CQP, All-Intra mezzanine output, EBU R128 loudness mastering, lip-sync correction, silence splitting, commercial break analysis, and audio restoration.
+- **Media & Audio Conversion**: In-process conversion across MP4, M4V, MOV, MKV, M2TS, TS, MPG, VOB, AVI, WMV, FLAC, WAV, M4A, AC-3, MP3, Ogg, AIFF, Sun/NeXT AU (`.au`/`.snd`, including G.711 mu-law/A-law, linear PCM, IEEE float, and G.726/G.722 ADPCM), image sequences, and subtitle tracks. Includes delivery presets, anamorphic pixel aspect ratio preservation, CFR cadence enforcement, CBR, 1-pass/2-pass VBR, CRF, CQP, All-Intra mezzanine output, EBU R128 loudness mastering, lip-sync correction, silence splitting, commercial break analysis, watch-folder conversion queue completion actions (opt-in sleep or orderly shutdown with crash-safe notices, cancellation, failed-job policies, and durable receipts), and audio restoration.
 - **Video Enhancement & Analog Tape Restoration**: Multicore CPU and hardware-accelerated upscaling, interlaced field handling, chroma alignment, temporal denoising, faded color restoration, dropout and hum cleanup, and keyframe/generation-loss repair.
 - **Internet Radio & Podcast Recording**: Station directory and `.m3u`/`.m3u8`/`.pls` playlist import, live stream recording with metadata track splitting, wishlists, scheduled captures, and RSS/Atom podcast downloads.
 - **Live Capture & Broadcast Studio**: Standard and Professional studio modes with per-application and per-window audio routing, live LUFS loudness metering, multi-track mixing, scenes and transitions, video/audio filters, replay clip buffers, hotkeys, MIDI control, crash-safe hybrid MP4 recording, virtual camera output, and native RTMP/RTMPS, SRT, RIST, WHIP/WHEP, HLS, DASH, RTSP, and MPEG-TS streaming.
@@ -101,6 +101,10 @@ disc-library --delivery-presets '{"action":"list"}'
 disc-library --delivery-presets '{"action":"plan","preset":"vod-upload-1080p","duration_seconds":60}'
 disc-library --delivery-presets '{"action":"export","output":"presets.json"}'
 
+# Configure opt-in sleep or orderly shutdown after the conversion queue finishes
+disc-library --conversion-queue-completion-actions '{"action":"status"}'
+disc-library --conversion-queue-completion-actions '{"action":"configure","power":"sleep","countdown_seconds":60,"failed_jobs":"skip","backend":"os"}'
+
 # Query multiple metadata sources concurrently for actor/director credits
 disc-library --actor-director-tag-search '{"action":"online_search","director":"Denis Villeneuve","metadata_sources":["catalog_a","catalog_b"],"source_workers":4}'
 
@@ -162,6 +166,14 @@ Supported actions are `list`, `catalog`, `plan`, `add`, `replace`, `remove`, `im
 In **Operations → Actor & director tag search**, choose **Online search** or enable `online` on **Search** to query multiple configured metadata sources in parallel. Pass `metadata_sources` as a JSON array or a comma-, semicolon-, pipe-, or newline-separated list of source names or explicit URLs. Set `source_workers` to `0` for automatic multicore worker selection, or pass any positive count to run that many worker threads across the requested sources (`--settings-set library.credits.source_workers=4`).
 
 The served `actor_director_tag_search` RPC/MCP operation accepts the same `metadata_sources` and `source_workers` fields and supports cancellation while streaming responses. Worker count resolution follows explicit `source_workers`, then explicit `workers`, then `library.credits.source_workers`, then automatic multicore sizing. Results are assembled in deterministic source and record order, per-source failures are isolated in `source_errors` with `online_status` set to `"partial"` when any source succeeds, and in-flight metadata memory is accounted against the shared resident memory budget. Local library files remain untouched unless credits are explicitly applied.
+
+### Conversion Queue Completion Actions
+
+Open **Operations → Queue completion actions** or use the `--conversion-queue-completion-actions` CLI flag, the served `conversion_queue_completion_actions` RPC/MCP tool, and the `conversion_queue_completion_actions` setting to configure opt-in sleep or orderly shutdown after the watch-folder conversion queue reaches a terminal state.
+
+Completion actions default to `power: "none"`, leaving existing queue summaries, files, and receipts unchanged until configured. Supported actions are `status` (policy, active pending countdown notice, and newest-first streamed paginated receipts via optional `offset` and `limit` under the active memory budget), `configure` (`power`: `none`, `sleep`, or `shutdown`; `countdown_seconds`: any non-negative 64-bit integer, default `60`, `0` issues immediately, no upper cap; `failed_jobs`: `skip` or `proceed`, default `skip`; `backend`: `os` or `simulated`, default `os`), `start`, and `cancel` (optional `id`).
+
+Durable state is stored under `<data home>/queue-completion/` (`pending.json`, `owner.lock`, `state.lock`, and append-only `receipts.jsonl`). Receipt I/O errors are reported in a scoped `receipt_error` field without hiding or overwriting truthful conversion or completion results. Native OS power calls use Win32 `SetSuspendState` / orderly `ExitWindowsEx(EWX_POWEROFF, ...)` on Windows and `org.freedesktop.login1.Manager` `Suspend(false)` / `PowerOff(false)` over `/run/dbus/system_bus_socket` on Linux, without spawning external executables.
 
 ### Headless Server & Automation (MCP / ACP / A2A)
 

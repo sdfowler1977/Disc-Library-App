@@ -4,7 +4,7 @@
   "id": "widget.disc-library.operations",
   "surface_identity": "page.disc-library.operations",
   "title": "Operations",
-  "content_digest": "sha256:1d346fe7fb00ed4007a10ab15c2671a2b5770f88d9c43f96a99d47a3acebc9c1",
+  "content_digest": "sha256:6e52d6d7e7a1af1d93235a9ca9a92527c2c2d7dffb07327787bccdb44210976b",
   "controls": {
     "teletext_subtitles": {
       "label": "Teletext subtitles",
@@ -4524,6 +4524,24 @@
         "backoff_growth:float",
         "duration_ms:uint",
         "id:uint"
+      ]
+    },
+    "conversion_queue_completion_actions": {
+      "label": "Queue completion actions",
+      "actions": [
+        "status",
+        "configure",
+        "start",
+        "cancel"
+      ],
+      "fields": [
+        "power:choice:none|sleep|shutdown",
+        "countdown_seconds:uint",
+        "failed_jobs:choice:skip|proceed",
+        "backend:choice:os|simulated",
+        "id:uint",
+        "offset:uint",
+        "limit:uint"
       ]
     },
     "spectral_audio_editor": {

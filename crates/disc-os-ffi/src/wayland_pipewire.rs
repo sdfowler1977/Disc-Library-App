@@ -1463,11 +1463,17 @@ mod linux_impl {
             let addr_str = std::env::var("DBUS_SESSION_BUS_ADDRESS").or_else(|_| {
                 std::env::var("XDG_RUNTIME_DIR").map(|d| format!("unix:path={d}/bus"))
             }).map_err(|_| "DBUS_SESSION_BUS_ADDRESS and XDG_RUNTIME_DIR are unset".to_string())?;
-            let parsed = dbus::parse_bus_address(&addr_str)?;
+            Self::connect(&addr_str)
+        }
+
+        /// Connect to any D-Bus endpoint given by its address, session or
+        /// system alike.
+        fn connect(addr_str: &str) -> R<Self> {
+            let parsed = dbus::parse_bus_address(addr_str)?;
             // SAFETY: create Unix domain stream socket.
             let raw_fd = unsafe { socket(AF_UNIX, SOCK_STREAM, 0) };
             if raw_fd < 0 {
-                return Err("socket(AF_UNIX) failed for session D-Bus".into());
+                return Err("socket(AF_UNIX) failed for D-Bus".into());
             }
             let fd = OwnedFd(raw_fd);
             let mut sun = SockAddrUn {
@@ -1495,7 +1501,7 @@ mod linux_impl {
             };
             // SAFETY: valid sockaddr_un matching `sock_len`.
             if unsafe { connect(fd.0, &sun, sock_len) } != 0 {
-                return Err(format!("Could not connect to session D-Bus at {addr_str}"));
+                return Err(format!("Could not connect to D-Bus at {addr_str}"));
             }
 
             let mut client = Self {
@@ -1972,6 +1978,27 @@ mod linux_impl {
 
     pub fn open_folder_via_dbus(path: &Path) -> R<()> {
         open_directory_portal(path)
+    }
+
+    /// Ask the login manager over the D-Bus system bus
+    /// (`/run/dbus/system_bus_socket`) to suspend or power off the machine via
+    /// the `org.freedesktop.login1(5)` `org.freedesktop.login1.Manager`
+    /// interface (`Suspend(b interactive)` / `PowerOff(b interactive)`).
+    /// The `interactive` flag stays `false` so the request honours existing
+    /// inhibitors without blocking on interactive polkit prompts.
+    pub fn request_power(sleep: bool) -> R<()> {
+        let mut dbus = DbusClient::connect("unix:path=/run/dbus/system_bus_socket")?;
+        let mut body = Writer::new();
+        body.bool_val(false);
+        let _reply = dbus.call(
+            "org.freedesktop.login1",
+            "/org/freedesktop/login1",
+            "org.freedesktop.login1.Manager",
+            if sleep { "Suspend" } else { "PowerOff" },
+            "b",
+            &body.buf,
+        )?;
+        Ok(())
     }
 
     // ---- Strategy 1: Pure-Rust Wayland `zwlr_screencopy_manager_v1` Client ----
@@ -2474,4 +2501,4 @@ mod linux_impl {
 }
 
 #[cfg(target_os = "linux")]
-pub use linux_impl::{open_directory_portal, open_folder_via_dbus, WaylandPipeWireSession};
+pub use linux_impl::{open_directory_portal, open_folder_via_dbus, request_power, WaylandPipeWireSession};
