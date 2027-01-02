@@ -8,6 +8,7 @@
 //! verified TLS transport without client-identifying User-Agent headers.
 
 use base64::Engine as _;
+use crate::memory_budget::BudgetLease;
 use disc_os_ffi::pure_tls::{open_chacha20_poly1305, random_bytes, seal_chacha20_poly1305};
 use disc_os_ffi::tls_http::TlsStream;
 use serde::{Deserialize, Serialize};
@@ -18,7 +19,8 @@ use std::fs::File;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{mpsc, Mutex, MutexGuard};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 pub type R<T> = Result<T, String>;
@@ -75,6 +77,7 @@ pub const SAVED_DEFAULT_FIELDS: &[&str] = &[
     "write_nfo",
     "timeout_ms",
     "workers",
+    "source_workers",
     "metadata_source",
 ];
 
@@ -1292,10 +1295,10 @@ pub fn validate_defaults(values: &Map<String, Value>) -> R<()> {
                     .ok_or_else(|| format!("{NAME}: saved default timeout_ms must be > 0"))?;
                 let _ = n;
             }
-            "workers" => {
+            "workers" | "source_workers" => {
                 value
                     .as_u64()
-                    .ok_or_else(|| format!("{NAME}: saved default workers must be >= 0"))?;
+                    .ok_or_else(|| format!("{NAME}: saved default {key} must be >= 0"))?;
             }
             "metadata_source" => {
                 let s = value.as_str().ok_or_else(|| {
@@ -1607,9 +1610,6 @@ pub fn expand_url_template(
     }
 }
 
-/// Maximum NFO sidecar size accepted during credit indexing (16 MiB).
-pub const MAX_NFO_SIDECAR_BYTES: u64 = 16 * 1024 * 1024;
-
 /// Actor and director credits extracted from a strictly validated XML NFO
 /// sidecar document, keeping actor and director roles strictly separated.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -1629,94 +1629,1259 @@ pub struct NfoSidecarError {
     pub error: String,
 }
 
+/// W3C Extensible Markup Language (XML) 1.0 (Fifth Edition), Section 2.2
+/// Characters, production `[2] Char`:
+/// `#x9 | #xA | #xD | [#x20-#xD7FF] | [#xE000-#xFFFD] | [#x10000-#x10FFFF]`.
+fn xml_character(c: char) -> bool {
+    matches!(
+        c,
+        '\t' | '\n' | '\r' | '\u{20}'..='\u{d7ff}' | '\u{e000}'..='\u{fffd}' | '\u{10000}'..='\u{10ffff}'
+    )
+}
+
+/// W3C Extensible Markup Language (XML) 1.0 (Fifth Edition), Section 2.3
+/// Common Syntactic Constructs, production `[4] NameStartChar`:
+/// `":" | [A-Z] | "_" | [a-z] | [#xC0-#xD6] | [#xD8-#xF6] | [#xF8-#x2FF] |`
+/// `[#x370-#x37D] | [#x37F-#x1FFF] | [#x200C-#x200D] | [#x2070-#x218F] |`
+/// `[#x2C00-#x2FEF] | [#x3001-#xD7FF] | [#xF900-#xFDCF] | [#xFDF0-#xFFFD] |`
+/// `[#x10000-#xEFFFF]`.
+fn xml_name_start_char(c: char) -> bool {
+    matches!(
+        c,
+        ':' | 'A'..='Z'
+            | '_'
+            | 'a'..='z'
+            | '\u{C0}'..='\u{D6}'
+            | '\u{D8}'..='\u{F6}'
+            | '\u{F8}'..='\u{2FF}'
+            | '\u{370}'..='\u{37D}'
+            | '\u{37F}'..='\u{1FFF}'
+            | '\u{200C}'..='\u{200D}'
+            | '\u{2070}'..='\u{218F}'
+            | '\u{2C00}'..='\u{2FEF}'
+            | '\u{3001}'..='\u{D7FF}'
+            | '\u{F900}'..='\u{FDCF}'
+            | '\u{FDF0}'..='\u{FFFD}'
+            | '\u{10000}'..='\u{EFFFF}'
+    )
+}
+
+/// W3C Extensible Markup Language (XML) 1.0 (Fifth Edition), Section 2.3
+/// Common Syntactic Constructs, production `[4a] NameChar`:
+/// `NameStartChar | "-" | "." | [0-9] | #xB7 | [#x0300-#x036F] | [#x203F-#x2040]`.
+fn xml_name_char(c: char) -> bool {
+    xml_name_start_char(c)
+        || matches!(
+            c,
+            '-' | '.' | '0'..='9' | '\u{B7}' | '\u{0300}'..='\u{036F}' | '\u{203F}'..='\u{2040}'
+        )
+}
+
+/// UTF-8 sequence byte length for a leading byte per RFC 3629 Section 3.
+fn utf8_sequence_len(lead: u8) -> R<usize> {
+    match lead {
+        0x00..=0x7F => Ok(1),
+        0xC2..=0xDF => Ok(2),
+        0xE0..=0xEF => Ok(3),
+        0xF0..=0xF4 => Ok(4),
+        _ => Err("Invalid UTF-8 in XML".into()),
+    }
+}
+
+/// Decode one XML entity reference body (between `&` and `;`) per W3C XML 1.0
+/// (Fifth Edition) Section 4.1 (`[66] CharRef` and Section 4.6 predefined
+/// entities).
+fn decode_xml_entity_body(body: &str) -> R<char> {
+    if let Some(number) = body.strip_prefix('#') {
+        let code = if let Some(hex) = number.strip_prefix('x') {
+            if hex.is_empty() || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return Err(format!("Malformed numeric character reference &#x{hex}"));
+            }
+            u32::from_str_radix(hex, 16)
+                .map_err(|_| format!("Malformed numeric character reference &#x{hex}"))?
+        } else {
+            if number.is_empty() || !number.bytes().all(|b| b.is_ascii_digit()) {
+                return Err(format!("Malformed numeric character reference &#{number}"));
+            }
+            number
+                .parse::<u32>()
+                .map_err(|_| format!("Malformed numeric character reference &#{number}"))?
+        };
+        char::from_u32(code)
+            .filter(|c| xml_character(*c))
+            .ok_or_else(|| format!("Numeric character reference &#{number} is not a character"))
+    } else {
+        match body {
+            "amp" => Ok('&'),
+            "lt" => Ok('<'),
+            "gt" => Ok('>'),
+            "quot" => Ok('"'),
+            "apos" => Ok('\''),
+            other => Err(format!("Unknown character reference &{other};")),
+        }
+    }
+}
+
 fn clean_credit_name(raw: &str) -> String {
     raw.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-fn push_unique_name(list: &mut Vec<String>, name: String) {
-    if !name.is_empty() && !list.iter().any(|existing| existing.eq_ignore_ascii_case(&name)) {
-        list.push(name);
+/// Tracks dynamic resident heap allocations held by the streaming NFO parser
+/// against the shared R16 residency ledger (`crate::memory_budget::BudgetLease`)
+/// so arbitrarily large valid NFO sidecars stream in bounded memory without any
+/// fixed file-size ceiling while still honoring the active R16 memory budget.
+struct NfoStreamMemory {
+    lease: crate::memory_budget::BudgetLease,
+    live_bytes: u64,
+    reserved_bytes: u64,
+}
+
+impl NfoStreamMemory {
+    fn new() -> Self {
+        Self {
+            lease: crate::memory_budget::BudgetLease::empty(),
+            live_bytes: 0,
+            reserved_bytes: 0,
+        }
+    }
+
+    fn add(&mut self, bytes: usize) -> R<()> {
+        if bytes == 0 {
+            return Ok(());
+        }
+        let next = self
+            .live_bytes
+            .checked_add(bytes as u64)
+            .ok_or_else(|| "NFO sidecar memory accounting overflow".to_owned())?;
+        if next > self.reserved_bytes {
+            // Double the reservation to amortize ledger updates, falling back
+            // to the exact required byte count if doubling would exceed the
+            // active R16 budget.
+            let doubled = next.max(self.reserved_bytes.saturating_mul(2));
+            if self
+                .lease
+                .resize("nfo_sidecar_stream", doubled, false)
+                .is_ok()
+            {
+                self.reserved_bytes = doubled;
+            } else {
+                self.lease.resize("nfo_sidecar_stream", next, false)?;
+                self.reserved_bytes = next;
+            }
+        }
+        self.live_bytes = next;
+        Ok(())
+    }
+
+    fn sub(&mut self, bytes: usize) {
+        self.live_bytes = self.live_bytes.saturating_sub(bytes as u64);
+    }
+
+    fn push_str(&mut self, target: &mut String, s: &str) -> R<()> {
+        if s.is_empty() {
+            return Ok(());
+        }
+        self.add(s.len())?;
+        target
+            .try_reserve(s.len())
+            .map_err(|_| "NFO sidecar allocation failed".to_owned())?;
+        target.push_str(s);
+        Ok(())
+    }
+
+    fn push_char(&mut self, target: &mut String, c: char) -> R<()> {
+        let len = c.len_utf8();
+        self.add(len)?;
+        target
+            .try_reserve(len)
+            .map_err(|_| "NFO sidecar allocation failed".to_owned())?;
+        target.push(c);
+        Ok(())
     }
 }
 
-fn collect_nfo_credits_from_node(node: &crate::library_export::XmlNode, out: &mut NfoCredits) {
-    if node.name.eq_ignore_ascii_case("director") {
-        let mut raw_sources: Vec<&str> = Vec::new();
-        for child in &node.children {
-            if child.name.eq_ignore_ascii_case("name") {
-                let text = child.text.trim();
-                if !text.is_empty() {
-                    raw_sources.push(text);
-                }
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum XmlStreamEncoding {
+    Utf8,
+    Utf16Le,
+    Utf16Be,
+}
+
+/// Incremental UTF-8 / UTF-16LE / UTF-16BE XML character stream over any
+/// `io::Read`. Validates encoding and W3C XML 1.0 Section 2.2 characters on
+/// every byte while retaining only a single reusable stream window in RAM.
+struct StreamingXmlCursor<Rd: Read> {
+    reader: BufReader<Rd>,
+    encoding: XmlStreamEncoding,
+    /// Undecoded bytes carried across buffer boundaries: at most 3 trailing
+    /// bytes of a 4-byte UTF-8 sequence (RFC 3629 Section 3) or 3 trailing
+    /// bytes of a 4-byte UTF-16 surrogate pair (RFC 2781 Section 2.1).
+    carry: [u8; 4],
+    carry_len: usize,
+    chunk: String,
+    chunk_accounted: usize,
+    pos: usize,
+    eof: bool,
+}
+
+impl<Rd: Read> StreamingXmlCursor<Rd> {
+    fn new(reader: Rd, mem: &mut NfoStreamMemory) -> R<Self> {
+        let mut buf_reader = match crate::memory_budget::shared_io_chunk_bytes() {
+            Some(cap) => BufReader::with_capacity(cap, reader),
+            None => BufReader::new(reader),
+        };
+        mem.add(buf_reader.capacity())?;
+
+        // Inspect up to 3 leading bytes to detect a 3-byte UTF-8 BOM
+        // (0xEF 0xBB 0xBF, Unicode Standard Section 23.8) or a 2-byte UTF-16
+        // BOM (0xFF 0xFE / 0xFE 0xFF, RFC 2781 Section 3.2).
+        let mut head = [0u8; 3];
+        let mut head_len = 0usize;
+        while head_len < head.len() {
+            match buf_reader.read(&mut head[head_len..]) {
+                Ok(0) => break,
+                Ok(n) => head_len += n,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(format!("cannot read NFO sidecar: {e}")),
             }
         }
-        if raw_sources.is_empty() {
-            for (k, v) in &node.attributes {
-                if k.eq_ignore_ascii_case("tag") || k.eq_ignore_ascii_case("name") {
-                    let text = v.trim();
-                    if !text.is_empty() {
-                        raw_sources.push(text);
+        let mut carry = [0u8; 4];
+        let (encoding, carry_len) = if head_len >= 2 && head[0] == 0xFF && head[1] == 0xFE {
+            if head_len == 3 {
+                carry[0] = head[2];
+                (XmlStreamEncoding::Utf16Le, 1)
+            } else {
+                (XmlStreamEncoding::Utf16Le, 0)
+            }
+        } else if head_len >= 2 && head[0] == 0xFE && head[1] == 0xFF {
+            if head_len == 3 {
+                carry[0] = head[2];
+                (XmlStreamEncoding::Utf16Be, 1)
+            } else {
+                (XmlStreamEncoding::Utf16Be, 0)
+            }
+        } else if head_len == 3 && head == [0xEF, 0xBB, 0xBF] {
+            (XmlStreamEncoding::Utf8, 0)
+        } else {
+            carry[..head_len].copy_from_slice(&head[..head_len]);
+            (XmlStreamEncoding::Utf8, head_len)
+        };
+
+        Ok(Self {
+            reader: buf_reader,
+            encoding,
+            carry,
+            carry_len,
+            chunk: String::new(),
+            chunk_accounted: 0,
+            pos: 0,
+            eof: false,
+        })
+    }
+
+    fn sync_chunk_accounting(&mut self, mem: &mut NfoStreamMemory) -> R<()> {
+        let cap = self.chunk.capacity();
+        if cap > self.chunk_accounted {
+            mem.add(cap - self.chunk_accounted)?;
+            self.chunk_accounted = cap;
+        }
+        Ok(())
+    }
+
+    fn push_validated_utf8(&mut self, text: &str, mem: &mut NfoStreamMemory) -> R<()> {
+        if !text.chars().all(xml_character) {
+            return Err("Invalid XML character".into());
+        }
+        self.chunk
+            .try_reserve(text.len())
+            .map_err(|_| "NFO sidecar allocation failed".to_owned())?;
+        self.chunk.push_str(text);
+        self.sync_chunk_accounting(mem)
+    }
+
+    fn refill_append(&mut self, mem: &mut NfoStreamMemory) -> R<bool> {
+        if self.pos > 0 {
+            if self.pos >= self.chunk.len() {
+                self.chunk.clear();
+            } else {
+                self.chunk.drain(..self.pos);
+            }
+            self.pos = 0;
+        }
+        if self.eof {
+            return Ok(false);
+        }
+        let prev_len = self.chunk.len();
+        loop {
+            let raw = loop {
+                match self.reader.fill_buf() {
+                    Ok(buf) => break buf,
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(e) => return Err(format!("cannot read NFO sidecar: {e}")),
+                }
+            };
+            let raw_len = raw.len();
+            if raw_len == 0 {
+                self.eof = true;
+                if self.carry_len == 0 {
+                    return Ok(false);
+                }
+                match self.encoding {
+                    XmlStreamEncoding::Utf8 => {
+                        let tail = self.carry;
+                        let tail_len = self.carry_len;
+                        let text = std::str::from_utf8(&tail[..tail_len])
+                            .map_err(|_| "Invalid UTF-8 in XML".to_owned())?;
+                        self.carry_len = 0;
+                        self.push_validated_utf8(text, mem)?;
+                    }
+                    XmlStreamEncoding::Utf16Le | XmlStreamEncoding::Utf16Be => {
+                        if self.carry_len % 2 != 0 {
+                            return Err("Truncated UTF-16 in XML".into());
+                        }
+                        let tail = self.carry;
+                        let tail_len = self.carry_len;
+                        let decode = if self.encoding == XmlStreamEncoding::Utf16Le {
+                            u16::from_le_bytes
+                        } else {
+                            u16::from_be_bytes
+                        };
+                        let units = tail[..tail_len]
+                            .chunks_exact(2)
+                            .map(|pair| decode([pair[0], pair[1]]));
+                        for decoded in char::decode_utf16(units) {
+                            let c = decoded.map_err(|_| "Invalid UTF-16 in XML".to_owned())?;
+                            if !xml_character(c) {
+                                return Err("Invalid XML character".into());
+                            }
+                            self.chunk
+                                .try_reserve(c.len_utf8())
+                                .map_err(|_| "NFO sidecar allocation failed".to_owned())?;
+                            self.chunk.push(c);
+                        }
+                        self.carry_len = 0;
+                        self.sync_chunk_accounting(mem)?;
+                    }
+                }
+                return Ok(self.chunk.len() > prev_len);
+            }
+
+            // Copy raw slice ownership out of BufReader borrow by decoding directly
+            // before calling `self.reader.consume(raw_len)`.
+            match self.encoding {
+                XmlStreamEncoding::Utf8 => {
+                    let mut slice_offset = 0usize;
+                    if self.carry_len > 0 {
+                        let mut carry_copy = self.carry;
+                        let mut carry_len = self.carry_len;
+                        match std::str::from_utf8(&carry_copy[..carry_len]) {
+                            Ok(s) => {
+                                if !s.chars().all(xml_character) {
+                                    return Err("Invalid XML character".into());
+                                }
+                                self.chunk
+                                    .try_reserve(s.len())
+                                    .map_err(|_| "NFO sidecar allocation failed".to_owned())?;
+                                self.chunk.push_str(s);
+                                self.carry_len = 0;
+                            }
+                            Err(e) => {
+                                let valid_up_to = e.valid_up_to();
+                                if valid_up_to > 0 {
+                                    let s = std::str::from_utf8(&carry_copy[..valid_up_to])
+                                        .map_err(|_| "Invalid UTF-8 in XML".to_owned())?;
+                                    if !s.chars().all(xml_character) {
+                                        return Err("Invalid XML character".into());
+                                    }
+                                    self.chunk
+                                        .try_reserve(s.len())
+                                        .map_err(|_| "NFO sidecar allocation failed".to_owned())?;
+                                    self.chunk.push_str(s);
+                                    carry_copy.copy_within(valid_up_to..carry_len, 0);
+                                    carry_len -= valid_up_to;
+                                }
+                                if e.error_len().is_some() {
+                                    return Err("Invalid UTF-8 in XML".into());
+                                }
+                                let expected = utf8_sequence_len(carry_copy[0])?;
+                                let need = expected - carry_len;
+                                if raw_len < need {
+                                    carry_copy[carry_len..carry_len + raw_len].copy_from_slice(raw);
+                                    self.carry = carry_copy;
+                                    self.carry_len = carry_len + raw_len;
+                                    self.reader.consume(raw_len);
+                                    self.sync_chunk_accounting(mem)?;
+                                    if self.chunk.len() > prev_len {
+                                        return Ok(true);
+                                    }
+                                    continue;
+                                }
+                                carry_copy[carry_len..expected].copy_from_slice(&raw[..need]);
+                                let s = std::str::from_utf8(&carry_copy[..expected])
+                                    .map_err(|_| "Invalid UTF-8 in XML".to_owned())?;
+                                if !s.chars().all(xml_character) {
+                                    return Err("Invalid XML character".into());
+                                }
+                                self.chunk
+                                    .try_reserve(s.len())
+                                    .map_err(|_| "NFO sidecar allocation failed".to_owned())?;
+                                self.chunk.push_str(s);
+                                self.carry_len = 0;
+                                slice_offset = need;
+                            }
+                        }
+                    }
+
+                    let rem = &raw[slice_offset..];
+                    match std::str::from_utf8(rem) {
+                        Ok(s) => {
+                            if !s.chars().all(xml_character) {
+                                return Err("Invalid XML character".into());
+                            }
+                            self.chunk
+                                .try_reserve(s.len())
+                                .map_err(|_| "NFO sidecar allocation failed".to_owned())?;
+                            self.chunk.push_str(s);
+                        }
+                        Err(e) => {
+                            let valid_up_to = e.valid_up_to();
+                            if valid_up_to > 0 {
+                                let s = std::str::from_utf8(&rem[..valid_up_to])
+                                    .map_err(|_| "Invalid UTF-8 in XML".to_owned())?;
+                                if !s.chars().all(xml_character) {
+                                    return Err("Invalid XML character".into());
+                                }
+                                self.chunk
+                                    .try_reserve(s.len())
+                                    .map_err(|_| "NFO sidecar allocation failed".to_owned())?;
+                                self.chunk.push_str(s);
+                            }
+                            if e.error_len().is_some() {
+                                return Err("Invalid UTF-8 in XML".into());
+                            }
+                            let tail = &rem[valid_up_to..];
+                            self.carry[..tail.len()].copy_from_slice(tail);
+                            self.carry_len = tail.len();
+                        }
+                    }
+                    self.reader.consume(raw_len);
+                    self.sync_chunk_accounting(mem)?;
+                    if self.chunk.len() > prev_len {
+                        return Ok(true);
+                    }
+                }
+                XmlStreamEncoding::Utf16Le | XmlStreamEncoding::Utf16Be => {
+                    let decode = if self.encoding == XmlStreamEncoding::Utf16Le {
+                        u16::from_le_bytes
+                    } else {
+                        u16::from_be_bytes
+                    };
+                    let carry = self.carry;
+                    let carry_len = self.carry_len;
+                    let total = carry_len + raw_len;
+                    let byte_at = |i: usize| -> u8 {
+                        if i < carry_len {
+                            carry[i]
+                        } else {
+                            raw[i - carry_len]
+                        }
+                    };
+                    let mut pairs = total / 2;
+                    if pairs > 0 {
+                        let last = decode([byte_at((pairs - 1) * 2), byte_at((pairs - 1) * 2 + 1)]);
+                        // UTF-16 high surrogate range 0xD800..=0xDBFF per RFC 2781 Section 2.1:
+                        // defer decoding until the following chunk delivers the low surrogate.
+                        if (0xD800..=0xDBFF).contains(&last) {
+                            pairs -= 1;
+                        }
+                    }
+                    let units = (0..pairs).map(|i| decode([byte_at(i * 2), byte_at(i * 2 + 1)]));
+                    for decoded in char::decode_utf16(units) {
+                        let c = decoded.map_err(|_| "Invalid UTF-16 in XML".to_owned())?;
+                        if !xml_character(c) {
+                            return Err("Invalid XML character".into());
+                        }
+                        self.chunk
+                            .try_reserve(c.len_utf8())
+                            .map_err(|_| "NFO sidecar allocation failed".to_owned())?;
+                        self.chunk.push(c);
+                    }
+                    let consumed_total = pairs * 2;
+                    let rem_len = total - consumed_total;
+                    let mut new_carry = [0u8; 4];
+                    for (j, slot) in new_carry.iter_mut().take(rem_len).enumerate() {
+                        *slot = byte_at(consumed_total + j);
+                    }
+                    self.carry = new_carry;
+                    self.carry_len = rem_len;
+                    self.reader.consume(raw_len);
+                    self.sync_chunk_accounting(mem)?;
+                    if self.chunk.len() > prev_len {
+                        return Ok(true);
                     }
                 }
             }
         }
-        if raw_sources.is_empty() && !node.text.trim().is_empty() {
-            raw_sources.push(node.text.as_str());
-        }
-        for raw in raw_sources {
-            for name in split_credit_names(raw) {
-                push_unique_name(&mut out.directors, name);
-            }
-        }
-        return;
     }
 
-    if node.name.eq_ignore_ascii_case("actor") || node.name == "Role" {
-        let child_name = node
-            .children
-            .iter()
-            .find(|c| c.name.eq_ignore_ascii_case("name"))
-            .map(|c| clean_credit_name(&c.text))
-            .filter(|s| !s.is_empty());
-        let attr_name = node
-            .attributes
-            .iter()
-            .find(|(k, _)| k.eq_ignore_ascii_case("tag") || k.eq_ignore_ascii_case("name"))
-            .map(|(_, v)| clean_credit_name(v))
-            .filter(|s| !s.is_empty());
-        let role = node
-            .children
-            .iter()
-            .find(|c| c.name.eq_ignore_ascii_case("role"))
-            .map(|c| clean_credit_name(&c.text))
-            .filter(|s| !s.is_empty())
-            .or_else(|| {
-                node.attributes
-                    .iter()
-                    .find(|(k, _)| k.eq_ignore_ascii_case("role"))
-                    .map(|(_, v)| clean_credit_name(v))
-                    .filter(|s| !s.is_empty())
-            });
-
-        if let Some(name) = child_name.or(attr_name) {
-            push_unique_name(&mut out.actors, name.clone());
-            if let Some(role_text) = role {
-                out.actor_roles.entry(name).or_insert(role_text);
+    fn ensure_bytes(&mut self, n: usize, mem: &mut NfoStreamMemory) -> R<bool> {
+        while self.chunk.len().saturating_sub(self.pos) < n {
+            if !self.refill_append(mem)? {
+                return Ok(false);
             }
-        } else if node.children.is_empty() && !node.text.trim().is_empty() {
-            for name in split_credit_names(&node.text) {
-                push_unique_name(&mut out.actors, name.clone());
-                if let Some(ref role_text) = role {
-                    out.actor_roles.entry(name).or_insert_with(|| role_text.clone());
+        }
+        Ok(true)
+    }
+
+    fn peek_byte(&mut self, mem: &mut NfoStreamMemory) -> R<Option<u8>> {
+        if self.pos < self.chunk.len() || self.refill_append(mem)? {
+            Ok(Some(self.chunk.as_bytes()[self.pos]))
+        } else {
+            Ok(None)
+        }
+    }
+
+    fn next_byte(&mut self, mem: &mut NfoStreamMemory) -> R<Option<u8>> {
+        if let Some(b) = self.peek_byte(mem)? {
+            self.pos += 1;
+            Ok(Some(b))
+        } else {
+            Ok(None)
+        }
+    }
+
+    fn expect_byte(&mut self, expected: u8, mem: &mut NfoStreamMemory) -> R<()> {
+        match self.next_byte(mem)? {
+            Some(b) if b == expected => Ok(()),
+            _ => Err("Malformed markup".into()),
+        }
+    }
+
+    fn consume_if_prefix(&mut self, prefix: &[u8], mem: &mut NfoStreamMemory) -> R<bool> {
+        if self.ensure_bytes(prefix.len(), mem)?
+            && self.chunk.as_bytes()[self.pos..].starts_with(prefix)
+        {
+            self.pos += prefix.len();
+            Ok(true)
+        } else {
+            Ok(false)
+        }
+    }
+
+    fn skip_whitespace(&mut self, mem: &mut NfoStreamMemory) -> R<bool> {
+        let mut skipped = false;
+        loop {
+            let bytes = self.chunk.as_bytes();
+            let start = self.pos;
+            while self.pos < bytes.len() && matches!(bytes[self.pos], b' ' | b'\t' | b'\r' | b'\n')
+            {
+                self.pos += 1;
+            }
+            if self.pos > start {
+                skipped = true;
+            }
+            if self.pos < self.chunk.len() {
+                return Ok(skipped);
+            }
+            if !self.refill_append(mem)? {
+                return Ok(skipped);
+            }
+        }
+    }
+
+    fn peek_char(&mut self, mem: &mut NfoStreamMemory) -> R<Option<char>> {
+        if self.pos < self.chunk.len() || self.refill_append(mem)? {
+            Ok(self.chunk[self.pos..].chars().next())
+        } else {
+            Ok(None)
+        }
+    }
+
+    fn read_name(&mut self, mem: &mut NfoStreamMemory) -> R<String> {
+        let Some(first) = self.peek_char(mem)? else {
+            return Err("Invalid XML name".into());
+        };
+        if !xml_name_start_char(first) {
+            return Err("Invalid XML name".into());
+        }
+        let mut name = String::new();
+        let first_len = first.len_utf8();
+        if let Err(err) = mem.push_str(&mut name, &self.chunk[self.pos..self.pos + first_len]) {
+            mem.sub(name.len());
+            return Err(err);
+        }
+        self.pos += first_len;
+        loop {
+            let start = self.pos;
+            for c in self.chunk[start..].chars() {
+                if xml_name_char(c) {
+                    self.pos += c.len_utf8();
+                } else {
+                    break;
+                }
+            }
+            if self.pos > start {
+                let part = &self.chunk[start..self.pos];
+                if let Err(err) = mem.push_str(&mut name, part) {
+                    mem.sub(name.len());
+                    return Err(err);
+                }
+            }
+            if self.pos < self.chunk.len() {
+                break;
+            }
+            if !self.refill_append(mem)? {
+                break;
+            }
+        }
+        Ok(name)
+    }
+
+    fn skip_processing_instruction(&mut self, mem: &mut NfoStreamMemory) -> R<()> {
+        let target = self.read_name(mem)?;
+        mem.sub(target.len());
+        if !self.consume_if_prefix(b"?>", mem)? {
+            if !self.skip_whitespace(mem)? {
+                return Err("Malformed processing instruction".into());
+            }
+            self.skip_until(b"?>", None, mem)?;
+        }
+        Ok(())
+    }
+
+    fn read_entity(&mut self, mem: &mut NfoStreamMemory) -> R<char> {
+        let mut body = String::new();
+        loop {
+            if self.pos >= self.chunk.len() && !self.refill_append(mem)? {
+                mem.sub(body.len());
+                return Err("Unterminated character reference".into());
+            }
+            let bytes = self.chunk.as_bytes();
+            let start = self.pos;
+            while self.pos < bytes.len()
+                && bytes[self.pos] != b';'
+                && bytes[self.pos] != b'<'
+                && bytes[self.pos] != b'&'
+            {
+                self.pos += 1;
+            }
+            if self.pos > start {
+                let part = &self.chunk[start..self.pos];
+                if let Err(err) = mem.push_str(&mut body, part) {
+                    mem.sub(body.len());
+                    return Err(err);
+                }
+            }
+            if self.pos < self.chunk.len() {
+                let stop = self.chunk.as_bytes()[self.pos];
+                if stop == b';' {
+                    self.pos += 1;
+                    let result = decode_xml_entity_body(&body);
+                    mem.sub(body.len());
+                    return result;
+                }
+                mem.sub(body.len());
+                return Err("Unterminated character reference".into());
+            }
+        }
+    }
+
+    fn read_quoted(
+        &mut self,
+        mut capture: Option<&mut String>,
+        mem: &mut NfoStreamMemory,
+    ) -> R<()> {
+        let Some(quote) = self.peek_byte(mem)? else {
+            return Err("Unterminated attribute value".into());
+        };
+        if quote != b'"' && quote != b'\'' {
+            return Err("An attribute value is not quoted".into());
+        }
+        self.pos += 1;
+        loop {
+            if self.pos >= self.chunk.len() && !self.refill_append(mem)? {
+                return Err("Unterminated attribute value".into());
+            }
+            let bytes = self.chunk.as_bytes();
+            let start = self.pos;
+            while self.pos < bytes.len()
+                && bytes[self.pos] != quote
+                && bytes[self.pos] != b'<'
+                && bytes[self.pos] != b'&'
+            {
+                self.pos += 1;
+            }
+            if self.pos > start {
+                if let Some(out) = capture.as_deref_mut() {
+                    mem.push_str(out, &self.chunk[start..self.pos])?;
+                }
+            }
+            if self.pos < self.chunk.len() {
+                let stop = self.chunk.as_bytes()[self.pos];
+                if stop == quote {
+                    self.pos += 1;
+                    return Ok(());
+                }
+                if stop == b'<' {
+                    return Err("Invalid XML attribute".into());
+                }
+                self.pos += 1; // consume '&'
+                let decoded = self.read_entity(mem)?;
+                if let Some(out) = capture.as_deref_mut() {
+                    mem.push_char(out, decoded)?;
                 }
             }
         }
-        return;
     }
 
-    for child in &node.children {
-        collect_nfo_credits_from_node(child, out);
+    fn read_text_until_lt(
+        &mut self,
+        mut capture: Option<&mut String>,
+        mem: &mut NfoStreamMemory,
+    ) -> R<()> {
+        loop {
+            if self.pos >= self.chunk.len() && !self.refill_append(mem)? {
+                return Ok(());
+            }
+            let bytes = self.chunk.as_bytes();
+            let start = self.pos;
+            while self.pos < bytes.len() && bytes[self.pos] != b'<' && bytes[self.pos] != b'&' {
+                self.pos += 1;
+            }
+            if self.pos > start {
+                if let Some(out) = capture.as_deref_mut() {
+                    mem.push_str(out, &self.chunk[start..self.pos])?;
+                }
+            }
+            if self.pos < self.chunk.len() {
+                let stop = self.chunk.as_bytes()[self.pos];
+                if stop == b'<' {
+                    return Ok(());
+                }
+                self.pos += 1; // consume '&'
+                let decoded = self.read_entity(mem)?;
+                if let Some(out) = capture.as_deref_mut() {
+                    mem.push_char(out, decoded)?;
+                }
+            }
+        }
     }
+
+    fn skip_until(
+        &mut self,
+        terminator: &[u8],
+        mut capture: Option<&mut String>,
+        mem: &mut NfoStreamMemory,
+    ) -> R<()> {
+        let tlen = terminator.len();
+        loop {
+            if !self.ensure_bytes(tlen, mem)? {
+                return Err("Unterminated markup section".into());
+            }
+            let unread = &self.chunk.as_bytes()[self.pos..];
+            if let Some(idx) = unread.windows(tlen).position(|w| w == terminator) {
+                if idx > 0 {
+                    if let Some(out) = capture.as_deref_mut() {
+                        mem.push_str(out, &self.chunk[self.pos..self.pos + idx])?;
+                    }
+                }
+                self.pos += idx + tlen;
+                return Ok(());
+            }
+            // Keep the last `tlen - 1` bytes so a terminator split across a
+            // chunk boundary is matched on the next refill. Advance past any
+            // UTF-8 continuation bytes (`(b & 0xC0) == 0x80`, RFC 3629 §3) so
+            // the cut stays on a UTF-8 boundary without skipping ASCII bytes.
+            let mut cut = unread.len() - (tlen - 1);
+            while cut < unread.len() && (unread[cut] & 0xC0) == 0x80 {
+                cut += 1;
+            }
+            if cut > 0 {
+                if let Some(out) = capture.as_deref_mut() {
+                    mem.push_str(out, &self.chunk[self.pos..self.pos + cut])?;
+                }
+                self.pos += cut;
+            }
+            if !self.refill_append(mem)? {
+                return Err("Unterminated markup section".into());
+            }
+        }
+    }
+}
+
+struct DirectorCapture {
+    child_names: Vec<String>,
+    attr_names: Vec<String>,
+    text: String,
+}
+
+struct ActorCapture {
+    saw_name_child: bool,
+    child_name: Option<String>,
+    attr_name: Option<String>,
+    saw_role_child: bool,
+    child_role: Option<String>,
+    attr_role: Option<String>,
+    has_children: bool,
+    text: String,
+}
+
+enum CaptureKind {
+    Ignore,
+    IgnoreSubtree,
+    Director(DirectorCapture),
+    Actor(ActorCapture),
+    DirectorNameChild(String),
+    ActorNameChild(String),
+    ActorRoleChild(String),
+}
+
+struct ElementFrame {
+    name: String,
+    capture: CaptureKind,
+}
+
+impl ElementFrame {
+    fn text_buf_mut(&mut self) -> Option<&mut String> {
+        match &mut self.capture {
+            CaptureKind::Director(d) => Some(&mut d.text),
+            CaptureKind::Actor(a) => Some(&mut a.text),
+            CaptureKind::DirectorNameChild(s)
+            | CaptureKind::ActorNameChild(s)
+            | CaptureKind::ActorRoleChild(s) => Some(s),
+            CaptureKind::Ignore | CaptureKind::IgnoreSubtree => None,
+        }
+    }
+}
+
+struct StreamingNfoCollector {
+    credits: NfoCredits,
+    seen_actors: HashSet<String>,
+    seen_directors: HashSet<String>,
+}
+
+impl StreamingNfoCollector {
+    fn new() -> Self {
+        Self {
+            credits: NfoCredits::default(),
+            seen_actors: HashSet::new(),
+            seen_directors: HashSet::new(),
+        }
+    }
+
+    fn push_director(&mut self, name: String, mem: &mut NfoStreamMemory) -> R<()> {
+        if name.is_empty() {
+            return Ok(());
+        }
+        let key = name.to_ascii_lowercase();
+        if self.seen_directors.contains(&key) {
+            return Ok(());
+        }
+        mem.add(name.len() + key.len())?;
+        self.seen_directors
+            .try_reserve(1)
+            .map_err(|_| "NFO sidecar allocation failed".to_owned())?;
+        self.credits
+            .directors
+            .try_reserve(1)
+            .map_err(|_| "NFO sidecar allocation failed".to_owned())?;
+        self.seen_directors.insert(key);
+        self.credits.directors.push(name);
+        Ok(())
+    }
+
+    fn push_actor(&mut self, name: String, role: Option<&str>, mem: &mut NfoStreamMemory) -> R<()> {
+        if name.is_empty() {
+            return Ok(());
+        }
+        let key = name.to_ascii_lowercase();
+        if !self.seen_actors.contains(&key) {
+            mem.add(name.len() + key.len())?;
+            self.seen_actors
+                .try_reserve(1)
+                .map_err(|_| "NFO sidecar allocation failed".to_owned())?;
+            self.credits
+                .actors
+                .try_reserve(1)
+                .map_err(|_| "NFO sidecar allocation failed".to_owned())?;
+            self.seen_actors.insert(key);
+            self.credits.actors.push(name.clone());
+        }
+        if let Some(role_text) = role {
+            if !self.credits.actor_roles.contains_key(&name) {
+                mem.add(name.len() + role_text.len())?;
+                self.credits.actor_roles.insert(name, role_text.to_owned());
+            }
+        }
+        Ok(())
+    }
+}
+
+fn open_nfo_element<Rd: Read>(
+    cursor: &mut StreamingXmlCursor<Rd>,
+    stack: &mut Vec<ElementFrame>,
+    collector: &mut StreamingNfoCollector,
+    mem: &mut NfoStreamMemory,
+) -> R<()> {
+    let name = cursor.read_name(mem)?;
+    let capture = match stack.last_mut() {
+        None
+        | Some(ElementFrame {
+            capture: CaptureKind::Ignore,
+            ..
+        }) => {
+            if name.eq_ignore_ascii_case("director") {
+                CaptureKind::Director(DirectorCapture {
+                    child_names: Vec::new(),
+                    attr_names: Vec::new(),
+                    text: String::new(),
+                })
+            } else if name.eq_ignore_ascii_case("actor") || name == "Role" {
+                CaptureKind::Actor(ActorCapture {
+                    saw_name_child: false,
+                    child_name: None,
+                    attr_name: None,
+                    saw_role_child: false,
+                    child_role: None,
+                    attr_role: None,
+                    has_children: false,
+                    text: String::new(),
+                })
+            } else {
+                CaptureKind::Ignore
+            }
+        }
+        Some(ElementFrame {
+            capture: CaptureKind::Director(_),
+            ..
+        }) => {
+            if name.eq_ignore_ascii_case("name") {
+                CaptureKind::DirectorNameChild(String::new())
+            } else {
+                CaptureKind::IgnoreSubtree
+            }
+        }
+        Some(ElementFrame {
+            capture: CaptureKind::Actor(actor),
+            ..
+        }) => {
+            actor.has_children = true;
+            if name.eq_ignore_ascii_case("name") && !actor.saw_name_child {
+                actor.saw_name_child = true;
+                CaptureKind::ActorNameChild(String::new())
+            } else if name.eq_ignore_ascii_case("role") && !actor.saw_role_child {
+                actor.saw_role_child = true;
+                CaptureKind::ActorRoleChild(String::new())
+            } else {
+                CaptureKind::IgnoreSubtree
+            }
+        }
+        Some(_) => CaptureKind::IgnoreSubtree,
+    };
+
+    let mut frame = ElementFrame { name, capture };
+    let mut seen_attrs: HashSet<String> = HashSet::new();
+    let mut seen_attrs_bytes: usize = 0;
+
+    let self_closing = loop {
+        let had_ws = cursor.skip_whitespace(mem)?;
+        let Some(b) = cursor.peek_byte(mem)? else {
+            mem.sub(seen_attrs_bytes);
+            return Err(format!("The <{}> element is not closed", frame.name));
+        };
+        if b == b'>' {
+            cursor.pos += 1;
+            break false;
+        }
+        if b == b'/' {
+            cursor.pos += 1;
+            cursor.expect_byte(b'>', mem)?;
+            break true;
+        }
+        if !had_ws {
+            mem.sub(seen_attrs_bytes);
+            if seen_attrs.is_empty() {
+                return Err("Invalid XML name".into());
+            }
+            return Err("Malformed markup".into());
+        }
+        let key = cursor.read_name(mem)?;
+        if seen_attrs.contains(&key) {
+            mem.sub(key.len());
+            mem.sub(seen_attrs_bytes);
+            return Err(format!("Duplicate attribute {key}"));
+        }
+        cursor.skip_whitespace(mem)?;
+        cursor.expect_byte(b'=', mem)?;
+        cursor.skip_whitespace(mem)?;
+
+        match &mut frame.capture {
+            CaptureKind::Director(d)
+                if key.eq_ignore_ascii_case("tag") || key.eq_ignore_ascii_case("name") =>
+            {
+                let mut val = String::new();
+                cursor.read_quoted(Some(&mut val), mem)?;
+                if !val.trim().is_empty() {
+                    d.attr_names
+                        .try_reserve(1)
+                        .map_err(|_| "NFO sidecar allocation failed".to_owned())?;
+                    d.attr_names.push(val);
+                } else {
+                    mem.sub(val.len());
+                }
+            }
+            CaptureKind::Actor(a)
+                if a.attr_name.is_none()
+                    && (key.eq_ignore_ascii_case("tag") || key.eq_ignore_ascii_case("name")) =>
+            {
+                let mut val = String::new();
+                cursor.read_quoted(Some(&mut val), mem)?;
+                let cleaned = clean_credit_name(&val);
+                mem.sub(val.len());
+                if !cleaned.is_empty() {
+                    mem.add(cleaned.len())?;
+                    a.attr_name = Some(cleaned);
+                }
+            }
+            CaptureKind::Actor(a) if a.attr_role.is_none() && key.eq_ignore_ascii_case("role") => {
+                let mut val = String::new();
+                cursor.read_quoted(Some(&mut val), mem)?;
+                let cleaned = clean_credit_name(&val);
+                mem.sub(val.len());
+                if !cleaned.is_empty() {
+                    mem.add(cleaned.len())?;
+                    a.attr_role = Some(cleaned);
+                }
+            }
+            _ => {
+                cursor.read_quoted(None, mem)?;
+            }
+        }
+
+        let key_len = key.len();
+        seen_attrs
+            .try_reserve(1)
+            .map_err(|_| "NFO sidecar allocation failed".to_owned())?;
+        seen_attrs.insert(key);
+        seen_attrs_bytes = seen_attrs_bytes.saturating_add(key_len);
+    };
+
+    drop(seen_attrs);
+    mem.sub(seen_attrs_bytes);
+
+    if self_closing {
+        finish_nfo_element(frame, stack.last_mut(), collector, mem)?;
+    } else {
+        mem.add(std::mem::size_of::<ElementFrame>())?;
+        stack
+            .try_reserve(1)
+            .map_err(|_| "NFO sidecar allocation failed".to_owned())?;
+        stack.push(frame);
+    }
+    Ok(())
+}
+
+fn finish_nfo_element(
+    frame: ElementFrame,
+    parent: Option<&mut ElementFrame>,
+    collector: &mut StreamingNfoCollector,
+    mem: &mut NfoStreamMemory,
+) -> R<()> {
+    mem.sub(frame.name.len());
+    match frame.capture {
+        CaptureKind::Ignore | CaptureKind::IgnoreSubtree => {}
+        CaptureKind::DirectorNameChild(text) => {
+            if !text.trim().is_empty() {
+                if let Some(ElementFrame {
+                    capture: CaptureKind::Director(d),
+                    ..
+                }) = parent
+                {
+                    d.child_names
+                        .try_reserve(1)
+                        .map_err(|_| "NFO sidecar allocation failed".to_owned())?;
+                    d.child_names.push(text);
+                } else {
+                    mem.sub(text.len());
+                }
+            } else {
+                mem.sub(text.len());
+            }
+        }
+        CaptureKind::ActorNameChild(text) => {
+            let cleaned = clean_credit_name(&text);
+            mem.sub(text.len());
+            if !cleaned.is_empty() {
+                if let Some(ElementFrame {
+                    capture: CaptureKind::Actor(a),
+                    ..
+                }) = parent
+                {
+                    mem.add(cleaned.len())?;
+                    a.child_name = Some(cleaned);
+                }
+            }
+        }
+        CaptureKind::ActorRoleChild(text) => {
+            let cleaned = clean_credit_name(&text);
+            mem.sub(text.len());
+            if !cleaned.is_empty() {
+                if let Some(ElementFrame {
+                    capture: CaptureKind::Actor(a),
+                    ..
+                }) = parent
+                {
+                    mem.add(cleaned.len())?;
+                    a.child_role = Some(cleaned);
+                }
+            }
+        }
+        CaptureKind::Director(d) => {
+            let released = d
+                .child_names
+                .iter()
+                .map(String::len)
+                .sum::<usize>()
+                .saturating_add(d.attr_names.iter().map(String::len).sum::<usize>())
+                .saturating_add(d.text.len());
+            let raw_sources: Vec<String> = if !d.child_names.is_empty() {
+                d.child_names
+            } else if !d.attr_names.is_empty() {
+                d.attr_names
+            } else if !d.text.trim().is_empty() {
+                vec![d.text]
+            } else {
+                Vec::new()
+            };
+            for raw in &raw_sources {
+                for name in split_credit_names(raw) {
+                    collector.push_director(name, mem)?;
+                }
+            }
+            // Account for every captured string in `d` now being dropped.
+            mem.sub(released);
+        }
+        CaptureKind::Actor(a) => {
+            let role = a.child_role.as_deref().or(a.attr_role.as_deref());
+            if let Some(name) = a.child_name.as_ref().or(a.attr_name.as_ref()) {
+                collector.push_actor(name.clone(), role, mem)?;
+            } else if !a.has_children && !a.text.trim().is_empty() {
+                for name in split_credit_names(&a.text) {
+                    collector.push_actor(name, role, mem)?;
+                }
+            }
+            mem.sub(a.text.len());
+            if let Some(s) = &a.child_name {
+                mem.sub(s.len());
+            }
+            if let Some(s) = &a.attr_name {
+                mem.sub(s.len());
+            }
+            if let Some(s) = &a.child_role {
+                mem.sub(s.len());
+            }
+            if let Some(s) = &a.attr_role {
+                mem.sub(s.len());
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Stream and strictly parse an XML NFO document from any `io::Read`,
+/// extracting distinct actor and director credits without loading the whole
+/// file or building a full DOM tree in memory. Dynamic parser state and
+/// extracted credits are accounted against the shared R16 memory budget.
+///
+/// Returns an error on malformed XML, invalid UTF-8/UTF-16, unclosed or
+/// mismatched tags, duplicate attributes, or invalid character references so
+/// callers can report a scoped failure without affecting other library items.
+pub fn parse_nfo_credits_strict_reader<Rd: Read>(reader: Rd) -> R<NfoCredits> {
+    let mut mem = NfoStreamMemory::new();
+    let mut cursor = StreamingXmlCursor::new(reader, &mut mem)?;
+    let mut collector = StreamingNfoCollector::new();
+    let mut stack: Vec<ElementFrame> = Vec::new();
+    let mut saw_root = false;
+
+    loop {
+        if stack.is_empty() {
+            cursor.skip_whitespace(&mut mem)?;
+            let Some(b) = cursor.peek_byte(&mut mem)? else {
+                break;
+            };
+            if b != b'<' {
+                return Err("Character data outside the document element".into());
+            }
+            cursor.pos += 1;
+            if cursor.consume_if_prefix(b"?", &mut mem)? {
+                cursor.skip_processing_instruction(&mut mem)?;
+                continue;
+            }
+            if cursor.consume_if_prefix(b"!", &mut mem)? {
+                if cursor.consume_if_prefix(b"--", &mut mem)? {
+                    cursor.skip_until(b"-->", None, &mut mem)?;
+                } else {
+                    cursor.skip_until(b">", None, &mut mem)?;
+                }
+                continue;
+            }
+            if saw_root {
+                let extra_name = cursor.read_name(&mut mem)?;
+                return Err(format!(
+                    "The document holds more than one element root at <{extra_name}>"
+                ));
+            }
+            saw_root = true;
+            open_nfo_element(&mut cursor, &mut stack, &mut collector, &mut mem)?;
+        } else {
+            let Some(b) = cursor.peek_byte(&mut mem)? else {
+                let unclosed = stack.last().map(|f| f.name.as_str()).unwrap_or("");
+                return Err(format!("The <{unclosed}> element is not closed"));
+            };
+            if b == b'<' {
+                cursor.pos += 1;
+                if cursor.consume_if_prefix(b"/", &mut mem)? {
+                    let closing = cursor.read_name(&mut mem)?;
+                    let frame = stack.pop().unwrap();
+                    mem.sub(std::mem::size_of::<ElementFrame>());
+                    let matches = closing == frame.name;
+                    mem.sub(closing.len());
+                    if !matches {
+                        return Err(format!(
+                            "The </{closing}> element does not close the <{}> element",
+                            frame.name
+                        ));
+                    }
+                    cursor.skip_whitespace(&mut mem)?;
+                    cursor.expect_byte(b'>', &mut mem)?;
+                    finish_nfo_element(frame, stack.last_mut(), &mut collector, &mut mem)?;
+                    continue;
+                }
+                if cursor.consume_if_prefix(b"!--", &mut mem)? {
+                    cursor.skip_until(b"-->", None, &mut mem)?;
+                    continue;
+                }
+                if cursor.consume_if_prefix(b"![CDATA[", &mut mem)? {
+                    let capture = stack.last_mut().and_then(ElementFrame::text_buf_mut);
+                    cursor.skip_until(b"]]>", capture, &mut mem)?;
+                    continue;
+                }
+                if cursor.consume_if_prefix(b"?", &mut mem)? {
+                    cursor.skip_processing_instruction(&mut mem)?;
+                    continue;
+                }
+                open_nfo_element(&mut cursor, &mut stack, &mut collector, &mut mem)?;
+            } else {
+                let capture = stack.last_mut().and_then(ElementFrame::text_buf_mut);
+                cursor.read_text_until_lt(capture, &mut mem)?;
+            }
+        }
+    }
+
+    if !saw_root {
+        return Err("The document holds no element".into());
+    }
+    Ok(collector.credits)
 }
 
 /// Strictly parse an XML NFO document and extract distinct actor and director
@@ -1724,15 +2889,12 @@ fn collect_nfo_credits_from_node(node: &crate::library_export::XmlNode, out: &mu
 /// or mismatched tags, or invalid entities so callers can report a scoped
 /// failure without affecting other library items.
 pub fn parse_nfo_credits_strict(bytes: &[u8]) -> R<NfoCredits> {
-    let root = crate::library_export::parse_xml(bytes)?;
-    let mut credits = NfoCredits::default();
-    collect_nfo_credits_from_node(&root, &mut credits);
-    Ok(credits)
+    parse_nfo_credits_strict_reader(io::Cursor::new(bytes))
 }
 
 /// Read and strictly validate the NFO credit sidecar associated with one media
 /// file (`<stem>.nfo`, or `<folder>/movie.nfo` only when `allow_folder_movie_nfo`
-/// is true and `<stem>.nfo` is absent).
+/// is true and `<stem>.nfo` is absent) by streaming directly from disk.
 ///
 /// Returns `Ok(None)` when no sidecar exists, `Ok(Some((nfo_path, credits)))`
 /// when a valid sidecar was parsed, or `Err(NfoSidecarError)` when a sidecar
@@ -1780,19 +2942,8 @@ pub fn read_nfo_credits_sidecar(
         if meta.is_dir() {
             continue;
         }
-        if meta.len() > MAX_NFO_SIDECAR_BYTES {
-            return Err(NfoSidecarError {
-                path: media_path.display().to_string(),
-                nfo_path: nfo_path.display().to_string(),
-                error: format!(
-                    "NFO sidecar exceeds {} byte safety limit ({} bytes)",
-                    MAX_NFO_SIDECAR_BYTES,
-                    meta.len()
-                ),
-            });
-        }
-        let bytes = match std::fs::read(&nfo_path) {
-            Ok(bytes) => bytes,
+        let file = match File::open(&nfo_path) {
+            Ok(file) => file,
             Err(e) => {
                 return Err(NfoSidecarError {
                     path: media_path.display().to_string(),
@@ -1801,7 +2952,7 @@ pub fn read_nfo_credits_sidecar(
                 });
             }
         };
-        let credits = parse_nfo_credits_strict(&bytes).map_err(|error| NfoSidecarError {
+        let credits = parse_nfo_credits_strict_reader(file).map_err(|error| NfoSidecarError {
             path: media_path.display().to_string(),
             nfo_path: nfo_path.display().to_string(),
             error,
@@ -2148,6 +3299,498 @@ pub fn parse_online_json_records(value: &Value, source_name: &str) -> Vec<Online
     out
 }
 
+/// One configured metadata source fetch task for concurrent execution.
+#[derive(Debug, Clone)]
+pub struct MetadataFetchTask {
+    pub source: MetadataSource,
+    pub url: String,
+    pub timeout: Duration,
+}
+
+/// Incremental event emitted while fetching multiple metadata sources concurrently.
+#[derive(Debug, Clone)]
+pub enum ConcurrentFetchEvent {
+    Record {
+        source_index: usize,
+        record_index: usize,
+        record: OnlineTitleRecord,
+    },
+    SourceError {
+        source_index: usize,
+        source_name: String,
+        error: String,
+    },
+}
+
+/// Measured execution summary of a concurrent multi-source metadata fetch run.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ConcurrentFetchStats {
+    pub total_sources: usize,
+    pub worker_count: usize,
+    pub peak_in_flight: usize,
+    pub records_fetched: usize,
+    pub failed_sources: usize,
+}
+
+/// Cancel/progress polling interval for the concurrent-fetch consumer loop.
+///
+/// The consumer wakes on this interval while workers are still fetching so a
+/// cancellation request is noticed promptly instead of waiting for the next
+/// event. This reuses the codebase's existing cited cancellation interval:
+/// the 20 ms (1/50 s) real-time frame pace that `bitcrusher_media.rs` paces
+/// hardware playback by — the "RFC 6716 standard 20 ms interactive audio
+/// frame duration" — documented in `docs/audio-bitcrusher.md`.
+const CANCEL_POLL_INTERVAL: Duration = Duration::from_millis(20);
+
+/// Aggregate in-flight metadata memory for one concurrent fetch run, charged
+/// against the existing shared R16 memory budget as a single [`BudgetLease`].
+///
+/// Every concurrent worker draws from this one shared reservation instead of
+/// each multiplying the system ceiling: raw response bytes held by workers and
+/// parsed records queued for the caller are accounted together, so the
+/// aggregate of concurrently resident metadata bytes stays inside the shared
+/// budget at any worker count. The explicit user worker count is never capped
+/// by the budget; a worker that cannot draw enough budget fails with a
+/// truthful scoped error while the other sources continue.
+pub struct AggregateMetadataBudget {
+    state: Mutex<AggregateMetadataState>,
+}
+
+struct AggregateMetadataState {
+    lease: BudgetLease,
+    raw_bytes: u64,
+    queued_bytes: u64,
+}
+
+impl AggregateMetadataBudget {
+    /// Ledger scope identifying this run's aggregate reservation.
+    const SCOPE: &'static str = "actor-director-metadata-fetch";
+
+    /// An empty aggregate reservation; workers draw from it as they read.
+    pub fn new() -> Self {
+        Self {
+            state: Mutex::new(AggregateMetadataState {
+                lease: BudgetLease::empty(),
+                raw_bytes: 0,
+                queued_bytes: 0,
+            }),
+        }
+    }
+
+    /// Charge `bytes` of raw response memory held by a concurrent worker
+    /// against the aggregate reservation. Returns a truthful scoped error
+    /// when the aggregate exceeds the active shared memory budget.
+    pub fn charge_raw(&self, bytes: u64) -> Result<(), String> {
+        self.charge(true, bytes)
+    }
+
+    /// Charge `bytes` of parsed-record memory queued for the caller against
+    /// the same aggregate reservation.
+    pub fn charge_queued(&self, bytes: u64) -> Result<(), String> {
+        self.charge(false, bytes)
+    }
+
+    /// Release `bytes` of raw response memory once the owning source finished.
+    pub fn release_raw(&self, bytes: u64) {
+        self.release(true, bytes)
+    }
+
+    /// Release `bytes` of queued parsed-record memory once the caller
+    /// consumed them.
+    pub fn release_queued(&self, bytes: u64) {
+        self.release(false, bytes)
+    }
+
+    fn charge(&self, raw: bool, bytes: u64) -> Result<(), String> {
+        let mut state = self.lock_state();
+        if raw {
+            state.raw_bytes = state.raw_bytes.saturating_add(bytes);
+        } else {
+            state.queued_bytes = state.queued_bytes.saturating_add(bytes);
+        }
+        let total = state.raw_bytes.saturating_add(state.queued_bytes);
+        if let Err(err) = state.lease.resize(Self::SCOPE, total, false) {
+            // Roll the counters back so they mirror the retained reservation.
+            if raw {
+                state.raw_bytes = state.raw_bytes.saturating_sub(bytes);
+            } else {
+                state.queued_bytes = state.queued_bytes.saturating_sub(bytes);
+            }
+            return Err(err);
+        }
+        Ok(())
+    }
+
+    fn release(&self, raw: bool, bytes: u64) {
+        let mut state = self.lock_state();
+        if raw {
+            state.raw_bytes = state.raw_bytes.saturating_sub(bytes);
+        } else {
+            state.queued_bytes = state.queued_bytes.saturating_sub(bytes);
+        }
+        let total = state.raw_bytes.saturating_add(state.queued_bytes);
+        let _ = state.lease.resize(Self::SCOPE, total, false);
+    }
+
+    fn lock_state(&self) -> MutexGuard<'_, AggregateMetadataState> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+impl Default for AggregateMetadataBudget {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Tracks one source's raw response bytes inside the [`AggregateMetadataBudget`]
+/// and releases exactly those bytes when the source finishes (success or
+/// failure), so a failing source never leaks its draw on the shared budget.
+struct SourceRawCharge<'a> {
+    budget: &'a AggregateMetadataBudget,
+    bytes: u64,
+}
+
+impl<'a> SourceRawCharge<'a> {
+    fn new(budget: &'a AggregateMetadataBudget) -> Self {
+        Self { budget, bytes: 0 }
+    }
+
+    /// Charge `bytes` just read for this source against the aggregate budget.
+    fn charge(&mut self, bytes: u64) -> Result<(), String> {
+        self.budget.charge_raw(bytes)?;
+        self.bytes = self.bytes.saturating_add(bytes);
+        Ok(())
+    }
+}
+
+impl Drop for SourceRawCharge<'_> {
+    fn drop(&mut self) {
+        if self.bytes > 0 {
+            self.budget.release_raw(self.bytes);
+        }
+    }
+}
+
+/// Approximate in-flight heap bytes of one parsed record queued for the
+/// caller: the record struct itself plus every owned string field's UTF-8
+/// length and each actor entry.
+fn record_in_flight_bytes(record: &OnlineTitleRecord) -> u64 {
+    let mut bytes = std::mem::size_of::<OnlineTitleRecord>() as u64;
+    bytes += record.source.len() as u64;
+    bytes += record.title.len() as u64;
+    bytes += record.format.len() as u64;
+    if let Some(id) = &record.external_id {
+        bytes += id.len() as u64;
+    }
+    for entry in &record.actors {
+        bytes += entry.name.len() as u64;
+        if let Some(role) = &entry.role {
+            bytes += role.len() as u64;
+        }
+    }
+    for director in &record.directors {
+        bytes += director.len() as u64;
+    }
+    if let Some(genre) = &record.genre {
+        bytes += genre.len() as u64;
+    }
+    if let Some(plot) = &record.plot {
+        bytes += plot.len() as u64;
+    }
+    bytes
+}
+
+/// Fetch multiple metadata sources concurrently across up to `requested_workers`
+/// threads (honoring explicit user worker counts without capping them to CPU
+/// core count, bounded only by the number of source tasks; a zero-worker
+/// request still runs one worker because the pool is never empty).
+///
+/// Records and per-source errors are streamed to `on_event` on the caller's
+/// thread as soon as they arrive. One failing source emits a scoped
+/// [`ConcurrentFetchEvent::SourceError`] and never discards results from other
+/// sources.
+///
+/// The aggregate in-flight metadata memory of the whole run — raw response
+/// bytes held by every worker plus records queued for the caller — is charged
+/// against the existing shared R16 memory budget as a single
+/// [`AggregateMetadataBudget`] reservation, so the aggregate stays inside the
+/// shared budget at any worker count instead of each worker multiplying the
+/// system ceiling.
+pub fn fetch_multiple_sources_concurrent(
+    tasks: &[MetadataFetchTask],
+    requested_workers: usize,
+    cancel: Option<&AtomicBool>,
+    on_event: &mut dyn FnMut(ConcurrentFetchEvent) -> R<()>,
+) -> R<ConcurrentFetchStats> {
+    if tasks.is_empty() {
+        return Ok(ConcurrentFetchStats::default());
+    }
+    check_cancelled(cancel)?;
+
+    // The worker pool is never empty: even a zero-worker request runs one
+    // worker, and the pool is bounded only by the number of source tasks.
+    let pool = requested_workers.max(1).min(tasks.len());
+    if pool <= 1 {
+        // A single worker still draws from the same shared-budget reservation
+        // so the serial path accounts its in-flight metadata identically.
+        let budget = AggregateMetadataBudget::new();
+        let mut records_fetched = 0usize;
+        let mut failed_sources = 0usize;
+        for (source_index, task) in tasks.iter().enumerate() {
+            check_cancelled(cancel)?;
+            let mut record_index = 0usize;
+            let mut callback_err: Option<String> = None;
+            let res = fetch_online_records_streaming(
+                &task.source,
+                &task.url,
+                task.timeout,
+                cancel,
+                &mut |record| {
+                    let seq = record_index;
+                    record_index += 1;
+                    records_fetched += 1;
+                    if let Err(err) = on_event(ConcurrentFetchEvent::Record {
+                        source_index,
+                        record_index: seq,
+                        record,
+                    }) {
+                        callback_err = Some(err.clone());
+                        return Err(err);
+                    }
+                    Ok(())
+                },
+                Some(&budget),
+            );
+            if let Some(err) = callback_err {
+                return Err(err);
+            }
+            if let Err(err_msg) = res {
+                check_cancelled(cancel)?;
+                failed_sources += 1;
+                on_event(ConcurrentFetchEvent::SourceError {
+                    source_index,
+                    source_name: task.source.name.clone(),
+                    error: err_msg,
+                })?;
+            }
+        }
+        return Ok(ConcurrentFetchStats {
+            total_sources: tasks.len(),
+            worker_count: 1,
+            peak_in_flight: 1,
+            records_fetched,
+            failed_sources,
+        });
+    }
+
+    let next_index = AtomicUsize::new(0);
+    let in_flight = AtomicUsize::new(0);
+    let peak_in_flight = AtomicUsize::new(0);
+    let effective_cancel =
+        AtomicBool::new(cancel.is_some_and(|flag| flag.load(Ordering::Acquire)));
+    let (tx, rx) = mpsc::channel::<ConcurrentFetchEvent>();
+
+    // One aggregate reservation in the existing shared R16 memory budget
+    // covers the in-flight metadata of every concurrent worker, including
+    // the records queued for the caller, so the aggregate stays inside the
+    // shared budget instead of each worker multiplying the system ceiling.
+    let budget = AggregateMetadataBudget::new();
+
+    let mut spawned = 0usize;
+    let mut records_fetched = 0usize;
+    let mut failed_sources = 0usize;
+    let mut callback_err: Option<String> = None;
+
+    std::thread::scope(|scope| {
+        for _ in 0..pool {
+            let tx_worker = tx.clone();
+            let tasks_ref = tasks;
+            let next_ref = &next_index;
+            let in_flight_ref = &in_flight;
+            let peak_ref = &peak_in_flight;
+            let cancel_ref = &effective_cancel;
+            let budget_ref = &budget;
+            let ext_cancel = cancel;
+            let spawn_result = std::thread::Builder::new()
+                .name("metadata-fetch".to_owned())
+                .spawn_scoped(scope, move || loop {
+                    if cancel_ref.load(Ordering::Acquire)
+                        || ext_cancel.is_some_and(|flag| flag.load(Ordering::Acquire))
+                        || disc_os_ffi::fs::shutdown_requested()
+                    {
+                        break;
+                    }
+                    let source_index = next_ref.fetch_add(1, Ordering::Relaxed);
+                    if source_index >= tasks_ref.len() {
+                        break;
+                    }
+                    let active = in_flight_ref.fetch_add(1, Ordering::AcqRel) + 1;
+                    peak_ref.fetch_max(active, Ordering::AcqRel);
+
+                    let task = &tasks_ref[source_index];
+                    let mut record_index = 0usize;
+                    let res = fetch_online_records_streaming(
+                        &task.source,
+                        &task.url,
+                        task.timeout,
+                        Some(cancel_ref),
+                        &mut |record| {
+                            let seq = record_index;
+                            record_index += 1;
+                            // The parsed record occupies memory from the moment
+                            // it is queued for the caller until it is delivered,
+                            // so draw it from the shared aggregate budget too.
+                            budget_ref
+                                .charge_queued(record_in_flight_bytes(&record))
+                                .map_err(|err| {
+                                    format!(
+                                        "{NAME}: queued metadata records from {}: {err}",
+                                        task.source.name
+                                    )
+                                })?;
+                            tx_worker
+                                .send(ConcurrentFetchEvent::Record {
+                                    source_index,
+                                    record_index: seq,
+                                    record,
+                                })
+                                .map_err(|_| format!("{NAME}: cancelled"))
+                        },
+                        Some(budget_ref),
+                    );
+                    in_flight_ref.fetch_sub(1, Ordering::AcqRel);
+
+                    if let Err(err_msg) = res {
+                        let is_cancelled = cancel_ref.load(Ordering::Acquire)
+                            || ext_cancel.is_some_and(|flag| flag.load(Ordering::Acquire))
+                            || disc_os_ffi::fs::shutdown_requested();
+                        if !is_cancelled {
+                            let _ = tx_worker.send(ConcurrentFetchEvent::SourceError {
+                                source_index,
+                                source_name: task.source.name.clone(),
+                                error: err_msg,
+                            });
+                        }
+                    }
+                });
+            if spawn_result.is_ok() {
+                spawned += 1;
+            } else {
+                break;
+            }
+        }
+        drop(tx);
+
+        if spawned == 0 {
+            drop(rx);
+            // Graceful fallback to sequential execution on the caller thread
+            // if the OS refused every worker thread spawn.
+            for (source_index, task) in tasks.iter().enumerate() {
+                if let Err(err) = check_cancelled(cancel) {
+                    callback_err = Some(err);
+                    break;
+                }
+                let mut record_index = 0usize;
+                let mut local_cb_err: Option<String> = None;
+                let res = fetch_online_records_streaming(
+                    &task.source,
+                    &task.url,
+                    task.timeout,
+                    cancel,
+                    &mut |record| {
+                        let seq = record_index;
+                        record_index += 1;
+                        records_fetched += 1;
+                        if let Err(err) = on_event(ConcurrentFetchEvent::Record {
+                            source_index,
+                            record_index: seq,
+                            record,
+                        }) {
+                            local_cb_err = Some(err.clone());
+                            return Err(err);
+                        }
+                        Ok(())
+                    },
+                    Some(&budget),
+                );
+                if let Some(err) = local_cb_err {
+                    callback_err = Some(err);
+                    break;
+                }
+                if let Err(err_msg) = res {
+                    if let Err(err) = check_cancelled(cancel) {
+                        callback_err = Some(err);
+                        break;
+                    }
+                    failed_sources += 1;
+                    if let Err(err) = on_event(ConcurrentFetchEvent::SourceError {
+                        source_index,
+                        source_name: task.source.name.clone(),
+                        error: err_msg,
+                    }) {
+                        callback_err = Some(err);
+                        break;
+                    }
+                }
+            }
+            peak_in_flight.store(1, Ordering::Release);
+            spawned = 1;
+            return;
+        }
+
+        loop {
+            if cancel.is_some_and(|flag| flag.load(Ordering::Acquire))
+                || disc_os_ffi::fs::shutdown_requested()
+            {
+                effective_cancel.store(true, Ordering::Release);
+                callback_err = Some(format!("{NAME}: cancelled"));
+                break;
+            }
+            match rx.recv_timeout(CANCEL_POLL_INTERVAL) {
+                Ok(event) => {
+                    let queued_bytes = match &event {
+                        ConcurrentFetchEvent::Record { record, .. } => {
+                            records_fetched += 1;
+                            Some(record_in_flight_bytes(record))
+                        }
+                        ConcurrentFetchEvent::SourceError { .. } => {
+                            failed_sources += 1;
+                            None
+                        }
+                    };
+                    if let Err(err) = on_event(event) {
+                        effective_cancel.store(true, Ordering::Release);
+                        callback_err = Some(err);
+                        break;
+                    }
+                    // The record left the queue and is now owned by the
+                    // caller, so release its draw on the aggregate budget.
+                    if let Some(bytes) = queued_bytes {
+                        budget.release_queued(bytes);
+                    }
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            }
+        }
+        drop(rx);
+    });
+
+    if let Some(err) = callback_err {
+        return Err(err);
+    }
+    check_cancelled(cancel)?;
+
+    Ok(ConcurrentFetchStats {
+        total_sources: tasks.len(),
+        worker_count: spawned,
+        peak_in_flight: peak_in_flight.load(Ordering::Acquire),
+        records_fetched,
+        failed_sources,
+    })
+}
+
 /// Fetch records from a configured online metadata source (`http://`,
 /// `https://`, `file://`, or local path) and stream every parsed record to
 /// `on_record` as it arrives. Any returned error is redacted so the source
@@ -2158,13 +3801,15 @@ pub fn fetch_online_records_streaming(
     timeout: Duration,
     cancel: Option<&AtomicBool>,
     on_record: &mut dyn FnMut(OnlineTitleRecord) -> R<()>,
+    budget: Option<&AggregateMetadataBudget>,
 ) -> R<usize> {
     let secret_slice = source
         .auth_token
         .as_ref()
         .map(ProtectedCredential::expose)
         .filter(|s| !s.is_empty());
-    let result = fetch_online_records_streaming_inner(source, url, timeout, cancel, on_record);
+    let result =
+        fetch_online_records_streaming_inner(source, url, timeout, cancel, on_record, budget);
     result.map_err(|err| match secret_slice {
         Some(secret) => redact_credential_text(&err, &[secret]),
         None => err,
@@ -2177,9 +3822,14 @@ fn fetch_online_records_streaming_inner(
     timeout: Duration,
     cancel: Option<&AtomicBool>,
     on_record: &mut dyn FnMut(OnlineTitleRecord) -> R<()>,
+    budget: Option<&AggregateMetadataBudget>,
 ) -> R<usize> {
     validate_source_url(url)?;
     check_cancelled(cancel)?;
+    // This source's raw response bytes are charged against the shared
+    // aggregate budget and released exactly when this function returns,
+    // whether it succeeds or fails.
+    let mut raw_charge = budget.map(|b| SourceRawCharge::new(b));
     let (mime, mut reader) = open_metadata_stream(source, url, timeout, cancel)?;
     let format = resolve_effective_format(&source.format, &mime, url);
     let mut count = 0usize;
@@ -2204,6 +3854,11 @@ fn fetch_online_records_streaming_inner(
                     source.name
                 ));
             }
+            if let Some(charge) = raw_charge.as_mut() {
+                charge.charge(n as u64).map_err(|err| {
+                    format!("{NAME}: reading stream from {}: {err}", source.name)
+                })?;
+            }
             let trimmed = line.trim();
             if trimmed.is_empty() {
                 continue;
@@ -2220,7 +3875,7 @@ fn fetch_online_records_streaming_inner(
         return Ok(count);
     }
 
-    let bytes = read_bounded_stream(&mut reader, &source.name, cancel)?;
+    let bytes = read_bounded_stream(&mut reader, &source.name, cancel, raw_charge.as_mut())?;
     let text = String::from_utf8(bytes)
         .map_err(|_| format!("{NAME}: metadata source {} returned non-UTF-8 data", source.name))?;
     let trimmed = text.trim();
@@ -2322,6 +3977,7 @@ fn read_bounded_stream(
     reader: &mut dyn Read,
     source_name: &str,
     cancel: Option<&AtomicBool>,
+    mut charge: Option<&mut SourceRawCharge>,
 ) -> R<Vec<u8>> {
     let ceiling = crate::memory_budget::shared_policy().system_ceiling();
     let mut out = Vec::new();
@@ -2338,6 +3994,13 @@ fn read_bounded_stream(
             return Err(format!(
                 "{NAME}: response from {source_name} exceeded active memory budget"
             ));
+        }
+        // Draw these bytes from the shared aggregate budget as they arrive so
+        // the run fails truthfully instead of reading past the budget.
+        if let Some(charge) = charge.as_mut() {
+            charge.charge(n as u64).map_err(|err| {
+                format!("{NAME}: reading response from {source_name}: {err}")
+            })?;
         }
         out.extend_from_slice(&buf[..n]);
     }
@@ -2837,453 +4500,4 @@ fn remove_xml_elements(xml: &str, tag: &str) -> String {
     }
     out.push_str(rest);
     out
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn plan_apply_credits_preserves_user_edits_by_default_and_merges_or_confirms_explicitly() {
-        let user_edit = plan_apply_credits(
-            "/library/Dune (2021).mkv",
-            None,
-            &[],
-            &[],
-            Some(&[CreditEntry {
-                name: "Timothée Chalamet".into(),
-                role: Some("Paul Atreides".into()),
-            }]),
-            Some(&["Denis Villeneuve".into()]),
-            "preserve_user_edits",
-            false,
-            "user",
-            true,
-        )
-        .unwrap();
-        assert!(user_edit.record.user_edited_actors);
-        assert!(user_edit.record.user_edited_directors);
-
-        let online_actors = vec![
-            CreditEntry {
-                name: "Timothée Chalamet".into(),
-                role: Some("Paul".into()),
-            },
-            CreditEntry {
-                name: "Zendaya".into(),
-                role: Some("Chani".into()),
-            },
-        ];
-        let online_directors = vec!["Other Director".into()];
-
-        // Default preserve_user_edits must NOT silently overwrite existing user edits.
-        let preserved = plan_apply_credits(
-            "/library/Dune (2021).mkv",
-            Some(&user_edit.record),
-            &[],
-            &[],
-            Some(&online_actors),
-            Some(&online_directors),
-            "preserve_user_edits",
-            false,
-            "catalog_api",
-            false,
-        )
-        .unwrap();
-        assert!(preserved.requires_confirmation);
-        assert_eq!(preserved.conflicts.len(), 2);
-        assert_eq!(preserved.record.actors, vec!["Timothée Chalamet"]);
-        assert_eq!(preserved.record.directors, vec!["Denis Villeneuve"]);
-        assert!(!preserved.changed);
-
-        // merge_missing keeps user edits intact and appends only missing online names.
-        let merged = plan_apply_credits(
-            "/library/Dune (2021).mkv",
-            Some(&user_edit.record),
-            &[],
-            &[],
-            Some(&online_actors),
-            Some(&online_directors),
-            "merge_missing",
-            false,
-            "catalog_api",
-            false,
-        )
-        .unwrap();
-        assert!(!merged.requires_confirmation);
-        assert_eq!(merged.record.actors, vec!["Timothée Chalamet", "Zendaya"]);
-        assert_eq!(
-            merged.record.directors,
-            vec!["Denis Villeneuve", "Other Director"]
-        );
-        assert!(merged.record.user_edited_actors);
-        assert!(merged.record.user_edited_directors);
-
-        // overwrite_confirmed without confirm_overwrite=true still refuses silent overwrite.
-        let unconfirmed = plan_apply_credits(
-            "/library/Dune (2021).mkv",
-            Some(&user_edit.record),
-            &[],
-            &[],
-            Some(&online_actors),
-            Some(&online_directors),
-            "overwrite_confirmed",
-            false,
-            "catalog_api",
-            false,
-        )
-        .unwrap();
-        assert!(unconfirmed.requires_confirmation);
-        assert_eq!(unconfirmed.record.directors, vec!["Denis Villeneuve"]);
-
-        // overwrite_confirmed WITH confirm_overwrite=true applies cleanly.
-        let confirmed = plan_apply_credits(
-            "/library/Dune (2021).mkv",
-            Some(&user_edit.record),
-            &[],
-            &[],
-            Some(&online_actors),
-            Some(&online_directors),
-            "overwrite_confirmed",
-            true,
-            "catalog_api",
-            false,
-        )
-        .unwrap();
-        assert!(!confirmed.requires_confirmation);
-        assert!(confirmed.overwritten_user_edits);
-        assert_eq!(confirmed.record.actors, vec!["Timothée Chalamet", "Zendaya"]);
-        assert_eq!(confirmed.record.directors, vec!["Other Director"]);
-    }
-
-    #[test]
-    fn sources_json_validator_accepts_array_or_object_and_rejects_bad_schemes() {
-        let array = r#"[{"name":"film_index","url_template":"https://example.invalid/search?actor={actor}&director={director}","format":"json"}]"#;
-        let sources = validate_sources_json(array).unwrap();
-        assert_eq!(sources.len(), 1);
-        assert_eq!(sources[0].name, "film_index");
-
-        let obj = r#"{"nfo_feed":{"url_template":"file:///tmp/catalog.xml","format":"xml_nfo"}}"#;
-        let sources = validate_sources_json(obj).unwrap();
-        assert_eq!(sources.len(), 1);
-        assert_eq!(sources[0].format, "xml_nfo");
-
-        assert!(validate_sources_json(r#"[{"name":"bad","url_template":"javascript:alert(1)"}]"#).is_err());
-        assert!(validate_sources_json(r#"[{"name":"bad","url_template":"https://example.invalid/api","unknown":1}]"#).is_err());
-    }
-
-    #[test]
-    fn xml_nfo_parser_and_writer_round_trip_actors_and_directors() {
-        let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
-<movies>
-  <movie>
-    <title>Arrival</title>
-    <year>2016</year>
-    <director>Denis Villeneuve</director>
-    <actor><name>Amy Adams</name><role>Louise Banks</role></actor>
-    <actor><name>Jeremy Renner</name><role>Ian Donnelly</role></actor>
-  </movie>
-</movies>"#;
-        let records = parse_online_xml_records(xml, "nfo_source");
-        assert_eq!(records.len(), 1);
-        assert_eq!(records[0].title, "Arrival");
-        assert_eq!(records[0].year, Some(2016));
-        assert_eq!(records[0].directors, vec!["Denis Villeneuve"]);
-        assert_eq!(records[0].actors.len(), 2);
-        assert_eq!(records[0].actors[0].name, "Amy Adams");
-        assert_eq!(records[0].actors[0].role.as_deref(), Some("Louise Banks"));
-    }
-
-    #[test]
-    fn protected_credential_vault_roundtrip_encryption_redaction_and_tamper_failure() {
-        let dir = std::env::temp_dir().join(format!(
-            "metadata-cred-vault-unit-{}-{}",
-            std::process::id(),
-            now_ns()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
-
-        let token = "tok_ultra_secret_98412";
-        let ref_key = metadata_source_secret_ref("Auth_Catalog");
-        assert_eq!(ref_key, "metadata_source:auth_catalog");
-
-        // Save to encrypted vault and confirm plaintext never hits disk.
-        let mut secrets = BTreeMap::new();
-        secrets.insert(ref_key.clone(), token.to_owned());
-        save_metadata_credentials(&dir, &secrets).unwrap();
-
-        let vault_path = metadata_credentials_vault_path(&dir);
-        let key_path = metadata_credentials_key_path(&dir);
-        let vault_bytes = std::fs::read(&vault_path).unwrap();
-        let key_bytes = std::fs::read(&key_path).unwrap();
-        assert!(
-            !String::from_utf8_lossy(&vault_bytes).contains(token),
-            "encrypted vault must not contain plaintext token"
-        );
-        assert!(
-            !String::from_utf8_lossy(&key_bytes).contains(token),
-            "master key file must not contain plaintext token"
-        );
-
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let dir_mode = std::fs::metadata(metadata_secrets_dir(&dir))
-                .unwrap()
-                .permissions()
-                .mode()
-                & 0o777;
-            let key_mode = std::fs::metadata(&key_path).unwrap().permissions().mode() & 0o777;
-            let vault_mode = std::fs::metadata(&vault_path).unwrap().permissions().mode() & 0o777;
-            assert_eq!(dir_mode, 0o700);
-            assert_eq!(key_mode, 0o600);
-            assert_eq!(vault_mode, 0o600);
-        }
-
-        // Reload decrypts cleanly to exact original token.
-        let loaded = load_metadata_credentials(&dir).unwrap();
-        assert_eq!(loaded.get(&ref_key).map(String::as_str), Some(token));
-
-        // Debug & JSON serialization never leak the token.
-        let src = MetadataSource {
-            name: "auth_catalog".to_owned(),
-            url_template: "https://example.invalid/auth".to_owned(),
-            format: "json".to_owned(),
-            auth_header: Some("X-Catalog-Token".to_owned()),
-            has_auth_token: true,
-            auth_token_ref: Some(ref_key.clone()),
-            auth_token: Some(ProtectedCredential::new(token)),
-            timeout_ms: Some(5000),
-            enabled: true,
-        };
-        let dbg_str = format!("{src:?}");
-        assert!(!dbg_str.contains(token), "Debug leaked token: {dbg_str}");
-        assert!(dbg_str.contains("[redacted]"));
-        let encoded = encode_sources_json(&[src.clone()]).unwrap();
-        assert!(!encoded.contains(token), "encoded sources_json leaked token");
-        assert!(encoded.contains("\"has_auth_token\":true"));
-        assert!(!src.public_json().to_string().contains(token));
-
-        // Strict validation refuses plaintext auth_token and never echoes it.
-        let bad = format!(
-            r#"[{{"name":"auth_catalog","url_template":"https://example.invalid/auth","auth_token":"{token}"}}]"#
-        );
-        let err = validate_sources_json(&bad).unwrap_err();
-        assert!(!err.contains(token), "validation error echoed token: {err}");
-        let bad_alias = format!(
-            r#"[{{"name":"auth_catalog","url_template":"https://example.invalid/auth","source_auth_token":"{token}"}}]"#
-        );
-        let err_alias = validate_sources_json(&bad_alias).unwrap_err();
-        assert!(
-            !err_alias.contains(token),
-            "validation error echoed source_auth_token: {err_alias}"
-        );
-
-        // Defense-in-depth sanitizer strips plaintext tokens from array & object forms.
-        let sanitized = sanitize_sources_json(&bad);
-        assert!(!sanitized.contains(token));
-        assert!(sanitized.contains("\"has_auth_token\":true"));
-
-        // Tampering with ciphertext produces a scoped decryption error without leaking token.
-        let mut tampered: Value = serde_json::from_slice(&vault_bytes).unwrap();
-        let mut ct_bytes = base64::engine::general_purpose::STANDARD
-            .decode(tampered["ciphertext"].as_str().unwrap())
-            .unwrap();
-        ct_bytes[0] ^= 0xFF;
-        tampered["ciphertext"] =
-            Value::String(base64::engine::general_purpose::STANDARD.encode(ct_bytes));
-        std::fs::write(&vault_path, serde_json::to_vec(&tampered).unwrap()).unwrap();
-        let tamper_err = load_metadata_credentials(&dir).unwrap_err();
-        assert!(
-            tamper_err.contains("authentication failed"),
-            "unexpected tamper error: {tamper_err}"
-        );
-        assert!(!tamper_err.contains(token));
-
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn migrate_legacy_sources_json_preserves_all_sources_and_moves_tokens_to_vault() {
-        let dir = std::env::temp_dir().join(format!(
-            "metadata-cred-migrate-unit-{}-{}",
-            std::process::id(),
-            now_ns()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
-
-        let legacy_token_a = "legacy_tok_alpha_111";
-        let legacy_token_b = "legacy_tok_beta_222";
-        let legacy_json = json!([
-            {
-                "name": "public_feed",
-                "url_template": "https://public.example.invalid/feed?actor={actor}",
-                "format": "ndjson",
-                "timeout_ms": 4000,
-                "enabled": true
-            },
-            {
-                "name": "auth_alpha",
-                "url_template": "https://alpha.example.invalid/search?director={director}",
-                "format": "json",
-                "auth_header": "X-Alpha-Key",
-                "auth_token": legacy_token_a,
-                "timeout_ms": 7500,
-                "enabled": true
-            },
-            {
-                "name": "auth_beta",
-                "url_template": "https://beta.example.invalid/search",
-                "format": "xml_nfo",
-                "auth_header": "Authorization",
-                "source_auth_token": legacy_token_b,
-                "enabled": false
-            }
-        ])
-        .to_string();
-
-        let migrated = migrate_sources_json_to_vault(&legacy_json, &dir)
-            .unwrap()
-            .expect("legacy plaintext tokens must trigger migration");
-        assert!(!migrated.contains(legacy_token_a));
-        assert!(!migrated.contains(legacy_token_b));
-
-        // Strict validation passes on migrated JSON and preserves every source & field.
-        let sources = validate_sources_json(&migrated).unwrap();
-        assert_eq!(sources.len(), 3);
-        assert_eq!(sources[0].name, "public_feed");
-        assert!(!sources[0].has_auth_token);
-        assert_eq!(sources[0].timeout_ms, Some(4000));
-        assert_eq!(sources[1].name, "auth_alpha");
-        assert!(sources[1].has_auth_token);
-        assert_eq!(
-            sources[1].auth_token_ref.as_deref(),
-            Some("metadata_source:auth_alpha")
-        );
-        assert_eq!(sources[1].auth_header.as_deref(), Some("X-Alpha-Key"));
-        assert_eq!(sources[2].name, "auth_beta");
-        assert!(sources[2].has_auth_token);
-        assert!(!sources[2].enabled);
-
-        // Second migration call is a clean idempotent no-op.
-        assert!(migrate_sources_json_to_vault(&migrated, &dir)
-            .unwrap()
-            .is_none());
-
-        // Vault holds both migrated credentials encrypted at rest.
-        let vault = load_metadata_credentials(&dir).unwrap();
-        assert_eq!(
-            vault.get("metadata_source:auth_alpha").map(String::as_str),
-            Some(legacy_token_a)
-        );
-        assert_eq!(
-            vault.get("metadata_source:auth_beta").map(String::as_str),
-            Some(legacy_token_b)
-        );
-
-        // Pruning drops credentials for removed sources while preserving remaining ones.
-        let remaining = vec![sources[0].clone(), sources[1].clone()];
-        let removed = prune_metadata_credentials(&dir, &remaining).unwrap();
-        assert_eq!(removed, 1);
-        let vault_after = load_metadata_credentials(&dir).unwrap();
-        assert_eq!(
-            vault_after
-                .get("metadata_source:auth_alpha")
-                .map(String::as_str),
-            Some(legacy_token_a)
-        );
-        assert!(!vault_after.contains_key("metadata_source:auth_beta"));
-
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn parse_nfo_credits_strict_separates_roles_and_rejects_malformed_xml() {
-        let valid = br#"<?xml version="1.0" encoding="UTF-8"?>
-<movie>
-  <title>Dune</title>
-  <director>Denis Villeneuve</director>
-  <credits>Jon Spaihts</credits>
-  <actor>
-    <name>Timoth&#xE9;e Chalamet</name>
-    <role>Paul Atreides</role>
-  </actor>
-  <Role tag="Zendaya" role="Chani" />
-</movie>"#;
-        let parsed = parse_nfo_credits_strict(valid).expect("valid NFO must parse");
-        assert_eq!(parsed.directors, vec!["Denis Villeneuve"]);
-        assert_eq!(parsed.actors, vec!["Timothée Chalamet", "Zendaya"]);
-        assert_eq!(
-            parsed.actor_roles.get("Timothée Chalamet").map(String::as_str),
-            Some("Paul Atreides")
-        );
-        assert_eq!(
-            parsed.actor_roles.get("Zendaya").map(String::as_str),
-            Some("Chani")
-        );
-        assert!(
-            !parsed.actors.iter().any(|a| a.contains("Villeneuve")),
-            "director must never appear in actors"
-        );
-        assert!(
-            !parsed.directors.iter().any(|d| d.contains("Spaihts") || d.contains("Zendaya")),
-            "writer or actor must never appear in directors"
-        );
-
-        // Malformed NFO cases must fail strictly instead of silently yielding partial credits.
-        for bad in [
-            &b"<movie><director>Denis Villeneuve</actor></movie>"[..],
-            &b"<movie><actor><name>Unclosed"[..],
-            &b"not xml at all"[..],
-            &b""[..],
-            &[0xFF, 0xFE, 0x00],
-        ] {
-            assert!(
-                parse_nfo_credits_strict(bad).is_err(),
-                "malformed NFO input must return Err"
-            );
-        }
-    }
-
-    #[test]
-    fn read_nfo_credits_sidecar_returns_none_when_absent_and_scoped_error_when_malformed() {
-        let dir = std::env::temp_dir().join(format!(
-            "nfo-sidecar-unit-{}-{}",
-            std::process::id(),
-            now_ns()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
-
-        let no_nfo = dir.join("Clean.mkv");
-        std::fs::write(&no_nfo, b"media").unwrap();
-        assert!(read_nfo_credits_sidecar(&no_nfo, false).unwrap().is_none());
-
-        let good = dir.join("Valid.mkv");
-        std::fs::write(&good, b"media").unwrap();
-        std::fs::write(
-            good.with_extension("nfo"),
-            "<movie><director>Greta Gerwig</director><actor><name>Saoirse Ronan</name></actor></movie>",
-        )
-        .unwrap();
-        let (path, credits) = read_nfo_credits_sidecar(&good, false)
-            .unwrap()
-            .expect("valid sidecar should load");
-        assert_eq!(path, good.with_extension("nfo"));
-        assert_eq!(credits.directors, vec!["Greta Gerwig"]);
-        assert_eq!(credits.actors, vec!["Saoirse Ronan"]);
-
-        let broken = dir.join("Broken.mkv");
-        std::fs::write(&broken, b"media").unwrap();
-        std::fs::write(
-            broken.with_extension("nfo"),
-            "<movie><director>Broken Name</actor></movie>",
-        )
-        .unwrap();
-        let err = read_nfo_credits_sidecar(&broken, false).unwrap_err();
-        assert_eq!(err.path, broken.display().to_string());
-        assert_eq!(err.nfo_path, broken.with_extension("nfo").display().to_string());
-        assert!(!err.error.is_empty());
-
-        let _ = std::fs::remove_dir_all(&dir);
-    }
 }

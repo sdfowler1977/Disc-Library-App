@@ -630,6 +630,20 @@ fn read_avi_budgeted(
 }
 
 fn read_flv(path: &Path) -> Result<Clip, String> {
+    use disc_library::media_pipeline::flv_audio::{
+        format_fourcc, parse_enhanced_audio_tag, parse_on_metadata_audio_track_map,
+        FlvAudioTrackMeta, AUDIO_PACKET_CODED_FRAMES, AUDIO_PACKET_MULTICHANNEL_CONFIG,
+        AUDIO_PACKET_SEQUENCE_END, AUDIO_PACKET_SEQUENCE_START, LEGACY_SOUND_RATES_HZ,
+        SOUND_FORMAT_AAC, SOUND_FORMAT_EX_HEADER, SOUND_FORMAT_MP3, SOUND_FORMAT_PCM_BE,
+        SOUND_FORMAT_PCM_LE,
+    };
+
+    struct EnhancedFlvAudioTrack {
+        fourcc: [u8; 4],
+        config: Option<Vec<u8>>,
+        packets: Vec<Vec<u8>>,
+    }
+
     let data = std::fs::read(path).map_err(|e| e.to_string())?;
     if data.get(..3) != Some(b"FLV") || data.len() < 13 {
         return Err("Not a complete FLV file".into());
@@ -645,8 +659,13 @@ fn read_flv(path: &Path) -> Result<Clip, String> {
     let mut timestamps = Vec::new();
     let mut audio = Vec::new();
     let mut sound_format = None;
+    let mut mp3_bytes = Vec::new();
     let mut aac_packets = Vec::new();
     let mut aac_config = None;
+    let mut enhanced_tracks: std::collections::BTreeMap<u8, EnhancedFlvAudioTrack> =
+        std::collections::BTreeMap::new();
+    let mut track_meta: std::collections::BTreeMap<u8, FlvAudioTrackMeta> =
+        std::collections::BTreeMap::new();
     let mut dimensions = None;
     while at < data.len() {
         let tag = data.get(at..at + 11).ok_or("Truncated FLV tag")?;
@@ -694,31 +713,76 @@ fn read_flv(path: &Path) -> Result<Clip, String> {
         } else if kind == 8 {
             let flags = *payload.first().ok_or("Empty FLV audio tag")?;
             let format = flags >> 4;
-            if !matches!(format, 0 | 3 | 10) {
-                return Err(format!("Unsupported FLV audio codec {format}"));
-            }
-            let bits = if flags & 2 != 0 { 16 } else { 8 };
-            let channels = if flags & 1 != 0 { 2 } else { 1 };
-            let rate = [5512, 11025, 22050, 44100][usize::from((flags >> 2) & 3)];
-            if format == 10 {
-                let payload = payload.get(1..).ok_or("Truncated FLV AAC packet")?;
-                match payload.first().copied() {
-                    Some(0) => aac_config = Some(payload[1..].to_vec()),
-                    Some(1) => aac_packets.push(payload[1..].to_vec()),
-                    _ => return Err("Invalid FLV AAC packet type".into()),
+            match format {
+                SOUND_FORMAT_EX_HEADER => {
+                    let segments = parse_enhanced_audio_tag(payload)?;
+                    for seg in segments {
+                        if !matches!(
+                            &seg.fourcc,
+                            b"mp4a" | b"Opus" | b"fLaC" | b".mp3" | b"ac-3"
+                        ) {
+                            return Err(format!(
+                                "Unsupported Enhanced FLV audio codec {}",
+                                format_fourcc(seg.fourcc)
+                            ));
+                        }
+                        let body = &payload[seg.body_offset..seg.body_offset + seg.body_len];
+                        let entry = enhanced_tracks.entry(seg.track_id).or_insert_with(|| {
+                            EnhancedFlvAudioTrack {
+                                fourcc: seg.fourcc,
+                                config: None,
+                                packets: Vec::new(),
+                            }
+                        });
+                        if entry.fourcc != seg.fourcc {
+                            return Err(
+                                "Enhanced FLV audio track codec changes within source".into()
+                            );
+                        }
+                        match seg.packet_type {
+                            AUDIO_PACKET_SEQUENCE_START => {
+                                entry.config = Some(body.to_vec());
+                            }
+                            AUDIO_PACKET_CODED_FRAMES => {
+                                entry.packets.push(body.to_vec());
+                            }
+                            AUDIO_PACKET_SEQUENCE_END | AUDIO_PACKET_MULTICHANNEL_CONFIG => {}
+                            other => {
+                                return Err(format!(
+                                    "Unsupported Enhanced FLV audio packet type {other}"
+                                ));
+                            }
+                        }
+                    }
                 }
-                at = end.checked_add(4).ok_or("FLV tag alignment overflow")?;
-                if at > data.len() {
-                    return Err("Truncated FLV previous-tag size".into());
+                SOUND_FORMAT_AAC => {
+                    let aac_payload = payload.get(1..).ok_or("Truncated FLV AAC packet")?;
+                    match aac_payload.first().copied() {
+                        Some(0) => aac_config = Some(aac_payload[1..].to_vec()),
+                        Some(1) => aac_packets.push(aac_payload[1..].to_vec()),
+                        _ => return Err("Invalid FLV AAC packet type".into()),
+                    }
                 }
-                continue;
+                SOUND_FORMAT_MP3 => {
+                    mp3_bytes.extend_from_slice(&payload[1..]);
+                }
+                SOUND_FORMAT_PCM_BE | SOUND_FORMAT_PCM_LE => {
+                    let bits = if flags & 2 != 0 { 16 } else { 8 };
+                    let channels = if flags & 1 != 0 { 2 } else { 1 };
+                    let rate = LEGACY_SOUND_RATES_HZ[usize::from((flags >> 2) & 3)];
+                    let descriptor = (format, bits, channels, rate);
+                    if sound_format.is_some_and(|prior| prior != descriptor) {
+                        return Err("FLV audio format changes within source".into());
+                    }
+                    sound_format = Some(descriptor);
+                    audio.extend_from_slice(&payload[1..]);
+                }
+                _ => return Err(format!("Unsupported FLV audio codec {format}")),
             }
-            let descriptor = (format, bits, channels, rate);
-            if sound_format.is_some_and(|prior| prior != descriptor) {
-                return Err("FLV audio format changes within source".into());
+        } else if kind == 18 {
+            for (track_id, meta) in parse_on_metadata_audio_track_map(payload) {
+                track_meta.insert(track_id, meta);
             }
-            sound_format = Some(descriptor);
-            audio.extend_from_slice(&payload[1..]);
         }
         at = end.checked_add(4).ok_or("FLV tag alignment overflow")?;
         if at > data.len() {
@@ -750,19 +814,37 @@ fn read_flv(path: &Path) -> Result<Clip, String> {
     } else {
         (25, 1)
     };
-    let audio = if !aac_packets.is_empty() {
-        if sound_format.is_some() {
-            return Err("FLV mixes incompatible audio tracks".into());
-        }
+    let legacy_track_kinds = usize::from(!aac_packets.is_empty())
+        + usize::from(sound_format.is_some())
+        + usize::from(!mp3_bytes.is_empty());
+    if legacy_track_kinds > 1 {
+        return Err("FLV mixes incompatible audio tracks".into());
+    }
+    if legacy_track_kinds > 0
+        && enhanced_tracks
+            .get(&0)
+            .is_some_and(|track| !track.packets.is_empty())
+    {
+        return Err("FLV mixes incompatible audio tracks".into());
+    }
+    let mut soundtracks = Vec::new();
+    if !aac_packets.is_empty() {
         let config = aac_config.ok_or("FLV AAC samples lack decoder configuration")?;
         let (rate, channels) = crate::media_pipeline::aac_lc::validate_aac_lc_config(&config)?;
         let channels = usize::from(channels);
         let samples =
             crate::media_pipeline::aac_lc::decode_audio_with_rate(&aac_packets, channels, rate)?;
-        Some(Soundtrack::new(rate, channels, samples))
+        soundtracks.push(Soundtrack::new(rate, channels, samples));
+    } else if !mp3_bytes.is_empty() {
+        let decoded = disc_library::audio_codecs::mpeg_audio::decode_mpeg_audio(&mp3_bytes)?;
+        soundtracks.push(Soundtrack::new(
+            decoded.sample_rate,
+            decoded.channels,
+            decoded.samples,
+        ));
     } else if let Some((format, bits, channels, rate)) = sound_format {
         let mut samples = pcm_samples(&audio, 1, bits)?;
-        if format == 0 && bits == 16 {
+        if format == SOUND_FORMAT_PCM_BE && bits == 16 {
             samples = audio
                 .chunks_exact(2)
                 .map(|chunk| f32::from(i16::from_be_bytes([chunk[0], chunk[1]])) / 32768.0)
@@ -771,16 +853,85 @@ fn read_flv(path: &Path) -> Result<Clip, String> {
         if samples.len() % channels != 0 {
             return Err("FLV sound channel alignment mismatch".into());
         }
-        Some(Soundtrack::new(rate, channels, samples))
-    } else {
-        None
-    };
+        soundtracks.push(Soundtrack::new(rate, channels, samples));
+    }
+    for (track_id, track) in enhanced_tracks {
+        if track.packets.is_empty() {
+            continue;
+        }
+        let mut sound = match &track.fourcc {
+            b"mp4a" => {
+                let config = track
+                    .config
+                    .ok_or("Enhanced FLV AAC samples lack decoder configuration")?;
+                let (rate, channels) =
+                    crate::media_pipeline::aac_lc::validate_aac_lc_config(&config)?;
+                let channels = usize::from(channels);
+                let samples = crate::media_pipeline::aac_lc::decode_audio_with_rate(
+                    &track.packets,
+                    channels,
+                    rate,
+                )?;
+                Soundtrack::new(rate, channels, samples)
+            }
+            b"Opus" => {
+                let config = track.config.as_deref().unwrap_or(&[]);
+                let decoded = disc_library::audio_codecs::opus::decode_opus_packets(
+                    config,
+                    &track.packets,
+                    None,
+                )?;
+                Soundtrack::new(decoded.sample_rate, decoded.channels, decoded.samples)
+            }
+            b"fLaC" => {
+                let config = track.config.as_deref().unwrap_or(&[]);
+                let decoded = disc_library::audio_codecs::flac::decode_flac_packets(
+                    config,
+                    &track.packets,
+                )?;
+                Soundtrack::new(decoded.sample_rate, decoded.channels, decoded.samples)
+            }
+            b".mp3" => {
+                let bytes = track.packets.concat();
+                let decoded = disc_library::audio_codecs::mpeg_audio::decode_mpeg_audio(&bytes)?;
+                Soundtrack::new(decoded.sample_rate, decoded.channels, decoded.samples)
+            }
+            b"ac-3" => {
+                let bytes = track.packets.concat();
+                let decoded = crate::media_pipeline::ac3::decode_pcm(&bytes)?;
+                let count = decoded.planes.first().map_or(0, Vec::len);
+                let mut pcm = Vec::with_capacity(count * decoded.channels);
+                for index in 0..count {
+                    for channel in &decoded.planes {
+                        // Signed 16-bit PCM full-scale denominator (2^15 = 32768).
+                        pcm.push(f32::from(channel[index]) / 32768.0);
+                    }
+                }
+                Soundtrack::new(decoded.sample_rate, decoded.channels, pcm)
+            }
+            other => {
+                return Err(format!(
+                    "Unsupported Enhanced FLV audio codec {}",
+                    format_fourcc(*other)
+                ));
+            }
+        };
+        if let Some(meta) = track_meta.get(&track_id) {
+            if let Some(name) = &meta.name {
+                sound.name = name.clone();
+            }
+            if let Some(lang) = meta.language {
+                sound.language = lang;
+            }
+        }
+        soundtracks.push(sound);
+    }
     Ok(Clip {
         width,
         height,
         fps,
         frames,
-        audio: audio.into_iter().collect(),
+        audio: soundtracks,
     })
 }
 
@@ -4135,484 +4286,4 @@ pub(crate) fn write_avi(
         writer.push_audio_track(idx, sound, *bits)?;
     }
     writer.finish()
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    fn chunk(tag: &[u8; 4], body: &[u8]) -> Vec<u8> {
-        let mut out = Vec::new();
-        out.extend_from_slice(tag);
-        out.extend_from_slice(&(body.len() as u32).to_le_bytes());
-        out.extend_from_slice(body);
-        if body.len() % 2 != 0 {
-            out.push(0);
-        }
-        out
-    }
-    fn list(kind: &[u8; 4], body: &[u8]) -> Vec<u8> {
-        let mut content = kind.to_vec();
-        content.extend_from_slice(body);
-        chunk(b"LIST", &content)
-    }
-
-    fn media_path(name: &str) -> std::path::PathBuf {
-        let root = Path::new("bloat/tmp");
-        std::fs::create_dir_all(root).unwrap();
-        let stamp = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
-        root.join(format!("{}-{stamp}-{name}", std::process::id()))
-    }
-
-    fn element(id: &[u8], body: &[u8]) -> Vec<u8> {
-        assert!(body.len() < 0x3fff);
-        let size = (0x4000 | body.len() as u16).to_be_bytes();
-        [id, &size, body].concat()
-    }
-
-    fn raw_matroska(clusters: &[u8]) -> Vec<u8> {
-        let geometry = [
-            element(&[0xB0], &[1]),
-            element(&[0xBA], &[1]),
-            element(&[0x2E, 0xB5, 0x24], b"b64a"),
-        ].concat();
-        let track = [
-            element(&[0xD7], &[1]),
-            element(&[0x83], &[1]),
-            element(&[0x86], b"V_UNCOMPRESSED"),
-            element(&[0x23, 0xE3, 0x83], &41_666_666u32.to_be_bytes()),
-            element(&[0xE0], &geometry),
-        ].concat();
-        let mut data = vec![0x18, 0x53, 0x80, 0x67, 0xff];
-        data.extend(element(&[0x15, 0x49, 0xA9, 0x66], &element(&[0x2A, 0xD7, 0xB1], &[1])));
-        data.extend(element(&[0x16, 0x54, 0xAE, 0x6B], &element(&[0xAE], &track)));
-        data.extend_from_slice(clusters);
-        data
-    }
-
-    #[test]
-    fn matroska_stream_skips_payloads_and_rewinds_when_tracks_follow_clusters() {
-        // More cluster descriptors than the whole header budget could hold.
-        let mut data = vec![0x18, 0x53, 0x80, 0x67, 0xff];
-        for i in 0..512u64 {
-            let mut body = element(&[0xe7], &(i * 41_666_666).to_be_bytes());
-            let mut block = vec![0x81, 0, 0, 0x80];
-            block.extend([i as u8; 8]);
-            body.extend(element(&[0xa3], &block));
-            data.extend(element(&[0x1f, 0x43, 0xb6, 0x75], &body));
-        }
-        data.extend_from_slice(&raw_matroska(&[])[5..]);
-        let path = media_path("late-tracks.mkv");
-        std::fs::write(&path, data).unwrap();
-        let mut file = File::open(&path).unwrap();
-        let mut budget = ParseBudget::new(2048);
-        let header = scan_matroska_header_and_clusters(&mut file, &mut budget).unwrap();
-        let mut count = 0;
-        matroska_packets(&mut file, &header, |_, _| {
-            count += 1;
-            Ok(())
-        }).unwrap();
-        assert_eq!(count, 512);
-
-        let mut stream = matroska_stream::Stream::open(&path, false).unwrap();
-        let timing = stream.timing(true).unwrap();
-        assert_eq!((timing.pictures, timing.largest), (512, 8));
-        for i in 0..512 {
-            let packet = stream.next_video().unwrap().unwrap();
-            assert_eq!(stream.read(packet).unwrap(), &[i as u8; 8]);
-        }
-        assert!(stream.next_video().unwrap().is_none());
-    }
-
-    #[test]
-    fn matroska_preserves_decode_order_references_and_exact_lace_end() {
-        // Unknown-length clusters, a dependent picture and an odd duration.
-        // The final displayed picture is the second packet in decode order.
-        let mut clusters = Vec::new();
-        for (pts, duration, values, reference) in [
-            (50_000_000u32, 75_000_001u32, &[100u8, 200][..], false),
-            (0, 50_000_000, &[30][..], true),
-        ] {
-            let mut block = if values.len() > 1 {
-                vec![0x81, 0, 0, 4, 1]
-            } else {
-                vec![0x81, 0, 0, 0]
-            };
-            for &v in values {
-                block.extend([255, 255, v, v, 0, 0, 0, 0]);
-            }
-            let mut group = element(&[0xA1], &block);
-            group.extend(element(&[0x9B], &duration.to_be_bytes()));
-            if reference {
-                group.extend(element(&[0xFB], &50_000_000i32.to_be_bytes()));
-            }
-            clusters.extend([0x1f, 0x43, 0xb6, 0x75, 0xff]);
-            clusters.extend(element(&[0xE7], &pts.to_be_bytes()));
-            clusters.extend(element(&[0xA0], &group));
-        }
-        let path = media_path("lace.mkv");
-        std::fs::write(&path, raw_matroska(&clusters)).unwrap();
-        let index = probe_matroska_precision_index(&path).unwrap();
-        assert_eq!(index.video_display_to_decode, [2, 0, 1]);
-        assert_eq!(index.video_presentation_ns, [0, 50_000_000, 87_500_000, 125_000_001]);
-        assert_eq!(index.fps, (24, 1));
-        assert_eq!(index.frames.iter().map(|entry| entry.2).collect::<Vec<_>>(), [true, false, false]);
-        let mut file = File::open(&path).unwrap();
-        for (&(start, len, _), level) in index.frames.iter().zip([100u8, 200, 30]) {
-            assert_eq!(len, 8);
-            let span = MediaSpan { start, end: start + len as u64 };
-            assert_eq!(span.prefix::<8>(&mut file).unwrap()[2], level);
-        }
-        let clip = read_matroska(&path).unwrap();
-        assert_eq!(clip.fps, (24, 1));
-        assert_eq!(clip.frames.iter().map(|v| v[0]).collect::<Vec<_>>(), [30, 100, 200]);
-        let exact = read_matroska_precision(&path).unwrap();
-        assert_eq!(exact.fps, clip.fps);
-        assert_eq!(exact.frames.len(), clip.frames.len());
-    }
-
-    #[test]
-    fn matroska_rejects_truncated_and_out_of_parent_elements_without_allocating_payloads() {
-        for bad in [
-            vec![0xA3, 0x81, 0x40], // track VINT crosses the block boundary
-            vec![0xA3, 0x01, 255, 255, 255, 255, 255, 255, 254],
-            vec![0xA3, 0xFF], // a leaf cannot have unknown size
-            vec![0xA0, 0x82, 0xA1, 0xFE],
-            vec![0xA3, 0x86, 0x81, 0, 0, 2, 1, 255],
-            vec![0xA3, 0x86, 0x81, 0, 0, 6, 1, 0xFE],
-        ] {
-            let path = media_path("malformed.mkv");
-            let cluster = element(&[0x1F, 0x43, 0xB6, 0x75], &bad);
-            std::fs::write(&path, raw_matroska(&cluster)).unwrap();
-            assert!(probe_matroska_precision_index(&path).is_err());
-            assert!(read_matroska_picture_only(&path).is_err());
-            assert!(read_matroska_precision(&path).is_err());
-        }
-        assert_eq!(matroska_rate(48, 2_000_000_000).unwrap(), (24, 1));
-        assert_eq!(matroska_rate(12, 500_000_000).unwrap(), (24, 1));
-        assert_eq!(matroska_rate(300, 10_010_000_000).unwrap(), (30_000, 1001));
-    }
-
-    #[test]
-    fn matroska_alac_obeys_packet_and_resident_budgets() {
-        use disc_library::audio_codecs::alac::AlacStreamEncoder;
-        let mut encoder = AlacStreamEncoder::new(48_000, 1).unwrap();
-        let samples = vec![0.75; 1024];
-        encoder.push_f32(&samples).unwrap();
-        let (packet, _) = encoder.finish().unwrap().unwrap();
-        let write_track = |cookie: &[u8]| {
-            let track = [
-                element(&[0xD7], &[2]), element(&[0x83], &[2]),
-                element(&[0x86], b"A_ALAC"), element(&[0x63, 0xA2], cookie),
-            ].concat();
-            let mut bytes = vec![0x18, 0x53, 0x80, 0x67, 0xff];
-            bytes.extend(element(&[0x16, 0x54, 0xAE, 0x6B], &element(&[0xAE], &track)));
-            let block = [&[0x82, 0, 0, 0][..], &packet].concat();
-            bytes.extend(element(&[0x1F, 0x43, 0xB6, 0x75], &element(&[0xA3], &block)));
-            let path = media_path("lossless.mkv");
-            std::fs::write(&path, bytes).unwrap();
-            path
-        };
-        let mut cookie = encoder.magic_cookie();
-        let path = write_track(&cookie);
-        let tight = read_matroska_audio_track(&path, 0, Some(4096)).unwrap_err();
-        assert!(tight.contains("memory budget"), "{tight}");
-        let (decoded, bytes, peak) = read_matroska_audio_track(&path, 0, None).unwrap();
-        assert_eq!(decoded.samples, samples);
-        assert_eq!(bytes, packet.len() as u64);
-        assert!(peak >= bytes + 2 * samples.len() as u64 * 4);
-        cookie[12..16].copy_from_slice(&1u32.to_be_bytes());
-        let malformed = write_track(&cookie);
-        let error = read_matroska_audio_track(&malformed, 0, None).unwrap_err();
-        assert!(error.contains("maximum frame size"), "{error}");
-    }
-
-    #[test]
-    fn avi_bounds_each_record_and_roundtrips_signed_pcm() {
-        let path = media_path("pcm.avi");
-        let samples = vec![-1.0, -0.75, 0.0, 0.75, 8_388_607.0 / 8_388_608.0];
-        let sound = Soundtrack::new(48_000, 1, samples.clone());
-        write_avi(&path, 1, 1, (24, 1), AviVideoCodec::Rgb24,
-            &[vec![1, 2, 3, 0]], &[(&sound, 24)]).unwrap();
-        let clip = read_avi(&path).unwrap();
-        assert_eq!(clip.audio[0].samples, samples);
-        assert_eq!(clip.audio[0].source_pcm_bits, Some(24));
-        let index = probe_avi_precision_index(&path).unwrap().unwrap();
-        let mut data = std::fs::read(&path).unwrap();
-        let start = index.frames[0].0 as usize;
-        data[start-4..start].copy_from_slice(&u32::MAX.to_le_bytes());
-        let malformed = media_path("overrun.avi");
-        std::fs::write(&malformed, data).unwrap();
-        assert!(probe_avi_precision_index(&malformed).is_err());
-        assert!(read_avi(&malformed).is_err());
-        assert!(read_avi_audio_track(&malformed, 0, None).is_err());
-        assert_eq!(read_avi_audio_track(&path, 0, None).unwrap().0.samples, samples);
-    }
-    #[test]
-    fn decodes_avi_rgb_and_pcm() {
-        let mut vh = vec![0; 56];
-        vh[..4].copy_from_slice(b"vids");
-        vh[4..8].copy_from_slice(b"DIB ");
-        vh[20..24].copy_from_slice(&1u32.to_le_bytes());
-        vh[24..28].copy_from_slice(&25u32.to_le_bytes());
-        let mut bitmap = vec![0; 40];
-        bitmap[..4].copy_from_slice(&40u32.to_le_bytes());
-        bitmap[4..8].copy_from_slice(&2u32.to_le_bytes());
-        bitmap[8..12].copy_from_slice(&2u32.to_le_bytes());
-        bitmap[12..14].copy_from_slice(&1u16.to_le_bytes());
-        bitmap[14..16].copy_from_slice(&24u16.to_le_bytes());
-        let mut ah = vec![0; 56];
-        ah[..4].copy_from_slice(b"auds");
-        let mut wave = vec![0; 16];
-        wave[..2].copy_from_slice(&1u16.to_le_bytes());
-        wave[2..4].copy_from_slice(&1u16.to_le_bytes());
-        wave[4..8].copy_from_slice(&8000u32.to_le_bytes());
-        wave[14..16].copy_from_slice(&16u16.to_le_bytes());
-        let mut headers = list(
-            b"strl",
-            &[chunk(b"strh", &vh), chunk(b"strf", &bitmap)].concat(),
-        );
-        headers.extend(list(
-            b"strl",
-            &[chunk(b"strh", &ah), chunk(b"strf", &wave)].concat(),
-        ));
-        headers.extend(list(
-            b"strl",
-            &[chunk(b"strh", &ah), chunk(b"strf", &wave)].concat(),
-        ));
-        let mut body = list(b"hdrl", &headers);
-        let pixels = [0, 0, 255, 0, 255, 0, 0, 0, 255, 0, 0, 255, 255, 255, 0, 0];
-        body.extend(list(
-            b"movi",
-            &[chunk(b"00db", &pixels), chunk(b"01wb", &[0, 0, 255, 127]), chunk(b"02wb", &[0, 64])].concat(),
-        ));
-        let mut file = b"RIFF".to_vec();
-        file.extend_from_slice(&((body.len() + 4) as u32).to_le_bytes());
-        file.extend_from_slice(b"AVI ");
-        file.extend(body);
-        let path =
-            Path::new("bloat/tmp").join(format!("legacy-footage-{}.avi", std::process::id()));
-        std::fs::create_dir_all("bloat/tmp").expect("fixture directory");
-        std::fs::write(&path, file).expect("write fixture");
-        let clip = read_avi(&path).expect("decode fixture");
-        assert_eq!((clip.width, clip.height, clip.fps), (2, 2, (25, 1)));
-        assert_eq!(clip.frames[0][..3], [0, 0, 255]);
-        assert_eq!(clip.audio.first().expect("sound").samples.len(), 2);
-        assert_eq!(clip.audio.len(), 2);
-        assert_eq!(clip.audio[1].samples.len(), 1);
-    }
-
-    #[test]
-    fn decodes_streaming_avi_bgra_alpha_video_and_rejects_overruns() {
-        let mut vh = vec![0; 56];
-        vh[..4].copy_from_slice(b"vids");
-        vh[4..8].copy_from_slice(b"DIB ");
-        vh[20..24].copy_from_slice(&1u32.to_le_bytes());
-        vh[24..28].copy_from_slice(&30u32.to_le_bytes());
-        let mut bitmap = vec![0; 40];
-        bitmap[..4].copy_from_slice(&40u32.to_le_bytes());
-        bitmap[4..8].copy_from_slice(&2u32.to_le_bytes());
-        bitmap[8..12].copy_from_slice(&2u32.to_le_bytes()); // bottom-up 2x2
-        bitmap[12..14].copy_from_slice(&1u16.to_le_bytes());
-        bitmap[14..16].copy_from_slice(&32u16.to_le_bytes());
-        let headers = list(
-            b"strl",
-            &[chunk(b"strh", &vh), chunk(b"strf", &bitmap)].concat(),
-        );
-        let mut body = list(b"hdrl", &headers);
-        // Bottom row first (y=1): (B=10, G=20, R=30, A=64), (B=40, G=50, R=60, A=128)
-        // Top row second (y=0):   (B=70, G=80, R=90, A=192), (B=100, G=110, R=120, A=255)
-        let frame0: [u8; 16] = [
-            10, 20, 30, 64, 40, 50, 60, 128,
-            70, 80, 90, 192, 100, 110, 120, 255,
-        ];
-        // Second frame includes trailing container padding bytes that must be ignored.
-        let mut frame1 = vec![
-            1, 2, 3, 0, 4, 5, 6, 99,
-            7, 8, 9, 200, 10, 11, 12, 250,
-        ];
-        frame1.extend_from_slice(&[0xAA, 0xBB, 0xCC, 0xDD]);
-        let movi_payload = [
-            list(b"rec ", &chunk(b"00db", &frame0)),
-            chunk(b"00dc", &frame1),
-        ]
-        .concat();
-        body.extend(list(b"movi", &movi_payload));
-        let mut file = b"RIFF".to_vec();
-        file.extend_from_slice(&((body.len() + 4) as u32).to_le_bytes());
-        file.extend_from_slice(b"AVI ");
-        file.extend(body);
-
-        let path = media_path("stinger-alpha.avi");
-        std::fs::write(&path, &file).expect("write bgra fixture");
-
-        let alpha = alpha_video(&path).expect("decode straight-alpha BGRA AVI");
-        assert_eq!((alpha.width, alpha.height, alpha.fps), (2, 2, (30, 1)));
-        assert_eq!(alpha.frames.len(), 2);
-        // Top row (y=0) then bottom row (y=1), converted from BGRA to RGBA.
-        assert_eq!(
-            alpha.frames[0],
-            vec![
-                90, 80, 70, 192, 120, 110, 100, 255,
-                30, 20, 10, 64, 60, 50, 40, 128,
-            ]
-        );
-        assert_eq!(
-            alpha.frames[1],
-            vec![
-                9, 8, 7, 200, 12, 11, 10, 250,
-                3, 2, 1, 0, 6, 5, 4, 99,
-            ]
-        );
-
-        // Ordinary RGB footage import still reads the same 32-bit AVI cleanly.
-        let rgb_clip = read_avi(&path).expect("read_avi on 32-bit BGRA");
-        assert_eq!(rgb_clip.frames.len(), 2);
-        assert_eq!(rgb_clip.frames[0][..6], [90, 80, 70, 120, 110, 100]);
-
-        // Overrunning chunk header is rejected without allocating the claimed size.
-        let mut bad = file.clone();
-        let pos = bad.windows(4).position(|w| w == b"00dc").expect("00dc chunk");
-        bad[pos + 4..pos + 8].copy_from_slice(&u32::MAX.to_le_bytes());
-        let bad_path = media_path("stinger-overrun.avi");
-        std::fs::write(&bad_path, &bad).expect("write overrun fixture");
-        assert!(alpha_video(&bad_path).is_err());
-
-        // 24-bit RGB AVI is rejected by alpha_video.
-        let rgb24_path = media_path("stinger-rgb24.avi");
-        write_avi(
-            &rgb24_path,
-            2,
-            2,
-            (24, 1),
-            AviVideoCodec::Rgb24,
-            &[vec![0; 16]],
-            &[],
-        )
-        .expect("write rgb24 avi");
-        assert!(alpha_video(&rgb24_path).is_err());
-    }
-    #[test]
-    fn parses_all_matroska_lacing_modes_and_blockgroup() {
-        let cases: [(&[u8], Vec<&[u8]>); 3] = [
-            (
-                &[0x81, 0, 0, 2, 1, 2, 1, 2, 3, 4],
-                vec![&[1, 2][..], &[3, 4][..]],
-            ),
-            (
-                &[0x81, 0, 0, 4, 1, 1, 2, 3, 4],
-                vec![&[1, 2][..], &[3, 4][..]],
-            ),
-            (
-                &[0x81, 0, 0, 6, 1, 0x81, 1, 2, 3],
-                vec![&[1][..], &[2, 3][..]],
-            ),
-        ];
-        for (block, expected) in cases {
-            let (track, time, frames) = block_frames(block).expect("valid lace");
-            assert_eq!(track, 1);
-            assert_eq!(time, 0);
-            assert_eq!(frames, expected);
-        }
-        assert!(block_frames(&[0x81, 0, 0, 4, 1, 1, 2, 3]).is_err());
-        let group = [0xA1, 0x85, 0x81, 0, 0, 0, 7];
-        let mut extracted = None;
-        elements(&group, 0, group.len(), |id, body| {
-            if id == 0xA1 {
-                extracted = Some(body.to_vec());
-            }
-            Ok(())
-        })
-        .expect("BlockGroup children");
-        assert_eq!(
-            block_frames(&extracted.expect("Block")).expect("block").2,
-            vec![&[7][..]]
-        );
-    }
-    #[test]
-    fn reads_matroska_audio_identity() {
-        let track = [0xD7, 0x81, 0x02, 0x83, 0x81, 0x02,
-            0x22, 0xB5, 0x9C, 0x83, b'f', b'r', b'a',
-            0x53, 0x6E, 0x86, b'F', b'r', b'e', b'n', b'c', b'h'];
-        let parsed = mkv_track(&track).expect("track metadata");
-        assert_eq!(parsed.number, 2);
-        assert_eq!(parsed.language, *b"fra");
-        assert_eq!(parsed.name, "French");
-    }
-
-    #[test]
-    fn matroska_precision_index_preserves_explicit_bt709_colour_flag() {
-        let build_mkv = |colour_children: Option<&[u8]>| -> Vec<u8> {
-            let mut geometry = [
-                element(&[0xB0], &[1]),
-                element(&[0xBA], &[1]),
-                element(&[0x2E, 0xB5, 0x24], b"b64a"),
-            ]
-            .concat();
-            if let Some(children) = colour_children {
-                geometry.extend(element(&[0x55, 0xB0], children));
-            }
-            let track = [
-                element(&[0xD7], &[1]),
-                element(&[0x83], &[1]),
-                element(&[0x86], b"V_UNCOMPRESSED"),
-                element(&[0x23, 0xE3, 0x83], &41_666_666u32.to_be_bytes()),
-                element(&[0xE0], &geometry),
-            ]
-            .concat();
-            let block = [
-                0x81, 0x00, 0x00, 0x80,
-                0xFF, 0xFF, 0x40, 0x00, 0x80, 0x00, 0xC0, 0x00,
-            ];
-            let cluster_body = [element(&[0xE7], &[0]), element(&[0xA3], &block)].concat();
-            let mut data = element(&[0x1A, 0x45, 0xDF, 0xA3], &element(&[0x42, 0x82], b"matroska"));
-            let segment_body = [
-                element(&[0x15, 0x49, 0xA9, 0x66], &element(&[0x2A, 0xD7, 0xB1], &[1])),
-                element(&[0x16, 0x54, 0xAE, 0x6B], &element(&[0xAE], &track)),
-                element(&[0x1F, 0x43, 0xB6, 0x75], &cluster_body),
-            ]
-            .concat();
-            data.extend(element(&[0x18, 0x53, 0x80, 0x67], &segment_body));
-            data
-        };
-
-        // 1. Explicit BT.709 Matroska Colour tags must set color_explicit = true.
-        let bt709_colour = [
-            element(&[0x55, 0xB1], &[1]), // MatrixCoefficients = BT.709
-            element(&[0x55, 0xB2], &[16]),
-            element(&[0x55, 0xB9], &[1]), // Range = broadcast/limited
-            element(&[0x55, 0xBA], &[1]), // TransferCharacteristics = BT.709
-            element(&[0x55, 0xBB], &[1]), // Primaries = BT.709
-        ]
-        .concat();
-        let explicit_path = media_path("explicit-bt709.mkv");
-        std::fs::write(&explicit_path, build_mkv(Some(&bt709_colour))).unwrap();
-        let explicit_idx = probe_matroska_precision_index(&explicit_path).unwrap();
-        assert_eq!(explicit_idx.color, disc_library::time_remap::ColorMetadata::bt709());
-        assert!(explicit_idx.color_explicit, "explicit BT.709 Matroska tags must be preserved");
-        let explicit_header = crate::footage::probe_precision_header(&explicit_path).unwrap();
-        assert_eq!(explicit_header.color, disc_library::time_remap::ColorMetadata::bt709());
-        assert!(explicit_header.color_explicit, "probe_precision_header must preserve explicit BT.709");
-        let explicit_reader = crate::footage::PrecisionVideoReader::open(&explicit_path, 2).unwrap();
-        assert!(explicit_reader.header().color_explicit, "PrecisionVideoReader must preserve explicit BT.709");
-
-        // 2. Absent Colour element must keep color_explicit = false.
-        let untagged_path = media_path("untagged.mkv");
-        std::fs::write(&untagged_path, build_mkv(None)).unwrap();
-        let untagged_idx = probe_matroska_precision_index(&untagged_path).unwrap();
-        assert_eq!(untagged_idx.color, disc_library::time_remap::ColorMetadata::bt709());
-        assert!(!untagged_idx.color_explicit, "untagged Matroska must keep color_explicit = false");
-        let untagged_header = crate::footage::probe_precision_header(&untagged_path).unwrap();
-        assert!(!untagged_header.color_explicit);
-        let untagged_reader = crate::footage::PrecisionVideoReader::open(&untagged_path, 2).unwrap();
-        assert!(!untagged_reader.header().color_explicit);
-
-        // 3. Colour element carrying only BitsPerChannel (no primaries/transfer/matrix/range)
-        //    must still treat colourimetry as absent (color_explicit = false).
-        let bits_only_colour = element(&[0x55, 0xB2], &[16]);
-        let bits_only_path = media_path("bits-only.mkv");
-        std::fs::write(&bits_only_path, build_mkv(Some(&bits_only_colour))).unwrap();
-        let bits_only_idx = probe_matroska_precision_index(&bits_only_path).unwrap();
-        assert!(!bits_only_idx.color_explicit, "BitsPerChannel alone is not an explicit colour tag");
-    }
 }

@@ -5799,6 +5799,14 @@ impl SettingsRegistry {
                 },
             )?;
         }
+        if let Some(field) = descriptor.key.strip_prefix("audio_stem_separation.") {
+            crate::audio_stem_separation::validate_default_field(field, value.to_json()).map_err(
+                |reason| RegistryError::Refused {
+                    key: descriptor.key.to_owned(),
+                    reason,
+                },
+            )?;
+        }
         if let Some(field) = descriptor.key.strip_prefix("music_video_rip.") {
             crate::music_video_rip::validate_default_field(field, value.to_json()).map_err(
                 |reason| RegistryError::Refused {
@@ -5936,6 +5944,26 @@ impl SettingsRegistry {
         }
         if let Some(field) = descriptor.key.strip_prefix("audials_autotag.") {
             crate::audials_autotag::validate_default_field(field, value.to_json()).map_err(
+                |reason| RegistryError::Refused {
+                    key: descriptor.key.to_owned(),
+                    reason,
+                },
+            )?;
+        }
+        if descriptor.key == "delivery_presets" {
+            let text = value.as_text().ok_or_else(|| RegistryError::Refused {
+                key: descriptor.key.to_owned(),
+                reason: "delivery_presets: saved defaults must be a JSON object string".into(),
+            })?;
+            crate::delivery_presets::validate_defaults_json(text).map_err(|reason| {
+                RegistryError::Refused {
+                    key: descriptor.key.to_owned(),
+                    reason,
+                }
+            })?;
+        }
+        if let Some(field) = descriptor.key.strip_prefix("delivery_presets.") {
+            crate::delivery_presets::validate_default_field(field, value.to_json()).map_err(
                 |reason| RegistryError::Refused {
                     key: descriptor.key.to_owned(),
                     reason,
@@ -6268,6 +6296,16 @@ impl SettingsRegistry {
                     });
                 }
             }
+            if let Some(field) = d.key.strip_prefix("audio_stem_separation.") {
+                if let Err(reason) =
+                    crate::audio_stem_separation::validate_default_field(field, d.default.to_json())
+                {
+                    findings.push(AuditFinding {
+                        key: d.key.to_owned(),
+                        reason: format!("the built-in default breaks the rule: {reason}"),
+                    });
+                }
+            }
             if let Some(field) = d.key.strip_prefix("music_video_rip.") {
                 if let Err(reason) =
                     crate::music_video_rip::validate_default_field(field, d.default.to_json())
@@ -6348,6 +6386,32 @@ impl SettingsRegistry {
                     });
                 }
             }
+            if d.key == "delivery_presets" {
+                match d.default.as_text() {
+                    Some(text) => {
+                        if let Err(reason) = crate::delivery_presets::validate_defaults_json(text) {
+                            findings.push(AuditFinding {
+                                key: d.key.to_owned(),
+                                reason: format!("the built-in default breaks the rule: {reason}"),
+                            });
+                        }
+                    }
+                    None => findings.push(AuditFinding {
+                        key: d.key.to_owned(),
+                        reason: "the built-in default breaks the rule: expected text".to_owned(),
+                    }),
+                }
+            }
+            if let Some(field) = d.key.strip_prefix("delivery_presets.") {
+                if let Err(reason) =
+                    crate::delivery_presets::validate_default_field(field, d.default.to_json())
+                {
+                    findings.push(AuditFinding {
+                        key: d.key.to_owned(),
+                        reason: format!("the built-in default breaks the rule: {reason}"),
+                    });
+                }
+            }
         }
         for (key, count) in counts {
             if count > 1 {
@@ -6402,6 +6466,17 @@ impl SettingsRegistry {
                                 });
                             }
                         }
+                        if let Some(field) = d.key.strip_prefix("audio_stem_separation.") {
+                            if let Err(reason) = crate::audio_stem_separation::validate_default_field(
+                                field,
+                                value.to_json(),
+                            ) {
+                                findings.push(AuditFinding {
+                                    key: key.clone(),
+                                    reason: format!("the {label} layer breaks the rule: {reason}"),
+                                });
+                            }
+                        }
                         if let Some(field) = d.key.strip_prefix("music_video_rip.") {
                             if let Err(reason) =
                                 crate::music_video_rip::validate_default_field(field, value.to_json())
@@ -6414,6 +6489,31 @@ impl SettingsRegistry {
                         }
                         if let Some(field) = d.key.strip_prefix("audio_ducking.") {
                             if let Err(reason) = crate::audio_ducking::validate_default_field(
+                                field,
+                                value.to_json(),
+                            ) {
+                                findings.push(AuditFinding {
+                                    key: key.clone(),
+                                    reason: format!("the {label} layer breaks the rule: {reason}"),
+                                });
+                            }
+                        }
+                        if d.key == "delivery_presets" {
+                            if let Some(text) = value.as_text() {
+                                if let Err(reason) =
+                                    crate::delivery_presets::validate_defaults_json(text)
+                                {
+                                    findings.push(AuditFinding {
+                                        key: key.clone(),
+                                        reason: format!(
+                                            "the {label} layer breaks the rule: {reason}"
+                                        ),
+                                    });
+                                }
+                            }
+                        }
+                        if let Some(field) = d.key.strip_prefix("delivery_presets.") {
+                            if let Err(reason) = crate::delivery_presets::validate_default_field(
                                 field,
                                 value.to_json(),
                             ) {
@@ -7672,7 +7772,7 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
     ),
     (
         "au_import",
-        "Import Sun/NeXT AU audio (.au / .snd) detected by content: G.711 mu-law, A-law, big-endian linear PCM (8/16/24/32-bit) and IEEE float (32/64-bit) samples, preserving sample rate, channel count and sample fidelity with annotation titles, decoded across all CPU cores by default and written to any existing output format (source, output, track, format, bitrate_kbps, overwrite, workers, resource_mode)",
+        "Import Sun/NeXT AU audio (.au / .snd) detected by content: G.711 mu-law, A-law, big-endian linear PCM (8/16/24/32-bit), IEEE float (32/64-bit) and the ADPCM family the NeXT table reserves (G.726 at 2/3/4/5 bits per sample, G.722 64 kbit/s sub-band ADPCM) samples, preserving sample rate, channel count and sample fidelity with annotation titles, decoded across all CPU cores by default — an ADPCM payload is the one exception, decoding as a single sequential range — and written to any existing output format (source, output, track, format, bitrate_kbps, overwrite, workers, resource_mode)",
         r#"{"track":0,"format":"auto","bitrate_kbps":0,"workers":0,"resource_mode":"auto","overwrite":false}"#,
     ),
     (
@@ -7711,6 +7811,11 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         r#"{"width":1.25,"low_width":1.0,"mid_width":1.0,"high_width":1.0,"low_crossover_hz":250,"high_crossover_hz":2500,"bass_mono_hz":0,"mix":1.0,"meter_window_ms":400,"workers":0,"resource_mode":"auto"}"#,
     ),
     (
+        "ircam_audio_import",
+        "Stream import of an IRCAM sound file (.sf) into the library audio pipeline: the in-house multicore decoder reads the masked-marker header (big- or little-endian, 16-bit PCM, 32-bit PCM, 32-bit float, mu-law or A-law) and publishes the audio through the verified library writer. Output extension selects the format unless format overrides it; bitrate_kbps 0 keeps the format default; gain_db trims the imported level; workers 0 uses the automatic budget-driven multicore count. (source, output, format, bitrate_kbps, gain_db, workers, resource_mode, overwrite)",
+        r#"{"format":"auto","bitrate_kbps":0,"gain_db":0,"workers":0,"resource_mode":"auto","overwrite":false}"#,
+    ),
+    (
         "audio_tremolo",
         "Tremolo and automatic stereo panning for audio and video soundtracks. Set mode, waveform, rate_hz, depth and mix (0–1), phase_deg, stereo_offset_deg, and square_smoothing (fraction of a cycle per edge). Track is zero-based, omit it for all tracks. Active panning expands mono to stereo. Choose source, output, format, bitrate_kbps, overwrite, workers, buffer_frames and resource_mode.",
         r#"{"mode":"tremolo","waveform":"sine","rate_hz":5,"depth":0.5,"phase_deg":0,"stereo_offset_deg":0,"mix":1,"square_smoothing":0.05,"format":"auto","bitrate_kbps":0,"workers":0,"buffer_frames":0,"resource_mode":"auto"}"#,
@@ -7734,6 +7839,11 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         "surround_upmix",
         "Surround upmix for audio and media: a mono or stereo programme becomes 5.1, 7.1 or another configurable surround layout, with centre dialogue extraction, front and surround steering, decorrelated ambience, height channels, a low frequency channel with an optional generated sub octave, bass management, an optional binaural headphone render and a peak ceiling, written beside the source it came from (source, sources, output, output_directory, report, name_template, layout, mode, center_extract, center_gain_db, correlation_window_ms, correlation_smooth_ms, surround_level, surround_width, surround_delay_ms, surround_side_gain, surround_crossfeed, ambience, modulation_depth_ms, modulation_hz, surround_side_offset_ms, back_delay_ms, back_share, height_delay_ms, height_corner_hz, height_front_share, height_middle_share, height_rear_share, lfe_source, crossover_hz, lfe_gain_db, sub_amount, sub_fundamental_min_hz, sub_fundamental_max_hz, sub_envelope_ms, bass_management, bass_rolloff_hz, front_left_gain_db, front_right_gain_db, front_center_gain_db, surround_left_gain_db, surround_right_gain_db, back_gain_db, height_gain_db, binaural, binaural_distance, binaural_notch_depth, peak_ceiling_db, limiter, limiter_lookahead_ms, limiter_release_ms, track, format, bitrate_kbps, overwrite, strip_metadata, workers, resource_mode)",
         r#"{"layout":"5.1","mode":"dpl","center_extract":0.5,"center_gain_db":0,"correlation_window_ms":50,"correlation_smooth_ms":30,"surround_level":0.35,"surround_width":0.6,"surround_delay_ms":12,"surround_side_gain":0.7071067811865476,"surround_crossfeed":0.25,"ambience":0.5,"modulation_depth_ms":3,"modulation_hz":0.7,"surround_side_offset_ms":1.3,"back_delay_ms":8,"back_share":0.6,"height_delay_ms":5,"height_corner_hz":2000,"height_front_share":1,"height_middle_share":0.6,"height_rear_share":0.4,"lfe_source":"extract","crossover_hz":120,"lfe_gain_db":-6,"sub_amount":0.35,"sub_fundamental_min_hz":40,"sub_fundamental_max_hz":160,"sub_envelope_ms":50,"bass_management":true,"bass_rolloff_hz":200,"front_left_gain_db":0,"front_right_gain_db":0,"front_center_gain_db":0,"surround_left_gain_db":0,"surround_right_gain_db":0,"back_gain_db":0,"height_gain_db":0,"binaural":false,"binaural_distance":1,"binaural_notch_depth":0.35,"peak_ceiling_db":-1,"limiter":true,"limiter_lookahead_ms":5,"limiter_release_ms":60,"format":"auto","name_template":"{name}"}"#,
+    ),
+    (
+        "subtitle_alignment",
+        "Automatic alignment of text subtitle tracks and files to the speech detected in a media file's audio: constant offset and framerate drift fitting with multiple segments for inserted or deleted material, previewed before a manual offset is added, then written as a new subtitle file or as a new media file carrying the aligned subtitles as a timed-text track (MP4, MOV, or MKV), leaving the source untouched (action, source, sources, subtitles, output, output_directory, media_output, name_template, report, offset_ms, source_fps, target_fps, detect_drift, min_drift_scale, max_drift_scale, drift_threshold, detect_segments, segment_gap_ms, min_segment_cues, max_offset_ms, search_window_ms, max_candidates_per_cue, offset_pair_budget, offset_sample_cues, max_offset_peaks, passage_offset_peaks, max_piecewise_peaks, frame_ms, speech_margin_db, attack_ms, min_speech_ms, min_gap_ms, high_confidence_ratio, high_confidence_mad_ms, medium_confidence_ratio, medium_confidence_mad_ms, track, format, overwrite, workers, resource_mode)",
+        r#"{"offset_ms":0,"detect_drift":true,"min_drift_scale":0,"max_drift_scale":0,"drift_threshold":0.001,"detect_segments":true,"segment_gap_ms":508,"min_segment_cues":2,"max_offset_ms":0,"search_window_ms":0,"max_candidates_per_cue":0,"offset_pair_budget":0,"offset_sample_cues":0,"max_offset_peaks":0,"passage_offset_peaks":0,"max_piecewise_peaks":0,"frame_ms":20,"speech_margin_db":10,"attack_ms":30,"min_speech_ms":60,"min_gap_ms":200,"high_confidence_ratio":0.75,"high_confidence_mad_ms":45,"medium_confidence_ratio":0.5,"medium_confidence_mad_ms":90,"format":"auto","name_template":"{name}"}"#,
     ),
     (
         "flanger_effect",
@@ -7814,6 +7924,11 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         "audio_track_splitter",
         "Audio track splitter (analyze, split, tag, status; input, output_dir, output, output_format, silence_threshold_db, min_silence_seconds, detect_fades, padding_ms, name_template, write_tags, track_sheet, manual_splits, tags)",
         r#"{"silence_threshold_db":-54.0,"min_silence_seconds":0.3,"detect_fades":true,"padding_ms":0,"output_format":"source","name_template":"{index:02} - {title}","write_tags":true}"#,
+    ),
+    (
+        "audio_stem_separation",
+        "Audio stem separation and voice isolation (analyze, separate, voice_isolate, status; input, output_dir, stems, stem_mode, output_format, fft_size, hop_size, window, kaiser_beta, mask_strength, hpss_time_width, hpss_freq_width, voice_band_low_hz, voice_band_high_hz, voice_center_weight, voice_tonality_weight, residual_share, bass_band_low_hz, bass_band_high_hz, repetition_separation, repetition_max_lag, repetition_weight, stem_template, write_tags, workers)",
+        r#"{"stem_mode":"four_stem","fft_size":4096,"hop_size":1024,"window":"hann","kaiser_beta":8.0,"mask_strength":1.0,"hpss_time_width":31,"hpss_freq_width":13,"voice_band_low_hz":120.0,"voice_band_high_hz":8000.0,"voice_center_weight":1.0,"voice_tonality_weight":1.0,"residual_share":1.0,"bass_band_low_hz":120.0,"bass_band_high_hz":400.0,"repetition_separation":false,"repetition_max_lag":64,"repetition_weight":0.8,"output_format":"wav","output_bit_depth":24,"output_float":false,"bitrate_kbps":0,"stem_template":"{source} - {stem}","stem_peak_normalize":false,"stem_peak_target":1.0,"write_tags":false,"stream_block_samples":0,"workers":0}"#,
     ),
     (
         "music_video_rip",
@@ -7976,6 +8091,11 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         "{}",
     ),
     (
+        "delivery_presets",
+        "Delivery presets and compatibility estimation (list, catalog, plan, add, replace, remove, import, export; preset, duration_seconds, file, output, overwrite, catalog, overrides)",
+        r#"{}"#,
+    ),
+    (
         "captions",
         "Closed captions (source, output, format, frame rates, offset, overlap policy, line limits, CEA channel)",
         r#"{}"#,
@@ -8129,8 +8249,8 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
     ),
     (
         "actor_director_tag_search",
-        "Search library media by actor and director (local catalog default with optional user-triggered online metadata search through configurable sources, streaming matches, and conflict-safe credit application that preserves user edits; search, online_search, apply_credits, edit_credits, list_edits, clear_edits, sources, index, reindex)",
-        r#"{"online":false,"role":"any","match_mode":"contains","conflict_policy":"preserve_user_edits","include_nfo":true,"write_nfo":false,"timeout_ms":15000,"workers":0}"#,
+        "Search library media by actor and director (local catalog default with optional user-triggered concurrent online metadata search through configurable sources, streaming matches, and conflict-safe credit application that preserves user edits; search, online_search, apply_credits, edit_credits, list_edits, clear_edits, sources, index, reindex)",
+        r#"{"online":false,"role":"any","match_mode":"contains","conflict_policy":"preserve_user_edits","include_nfo":true,"write_nfo":false,"timeout_ms":15000,"workers":0,"source_workers":0}"#,
     ),
     (
         "media_metadata",
@@ -11154,6 +11274,287 @@ static STUDIO_SPECS_13: &[DescriptorSpec] = &[
         BOTH_MODES,
         1,
     ),
+    // In-house audio stem separation and voice isolation defaults.
+    DescriptorSpec::new(
+        "audio_stem_separation.stem_mode",
+        "Stem separation layout (four_stem or five_stem with bass)",
+        ValueType::Text,
+        Unit::Choice,
+        DefaultSpec::Text("four_stem"),
+        Rule::Choice(crate::audio_stem_separation::STEM_MODE_CHOICES),
+        BOTH_MODES,
+        1,
+    ),
+    DescriptorSpec::new(
+        "audio_stem_separation.fft_size",
+        "Separation transform size",
+        ValueType::Int,
+        Unit::Count,
+        DefaultSpec::Int(4096),
+        Rule::Positive,
+        BOTH_MODES,
+        1,
+    ),
+    DescriptorSpec::new(
+        "audio_stem_separation.hop_size",
+        "Separation transform hop",
+        ValueType::Int,
+        Unit::Count,
+        DefaultSpec::Int(1024),
+        Rule::Positive,
+        BOTH_MODES,
+        1,
+    ),
+    DescriptorSpec::new(
+        "audio_stem_separation.window",
+        "Separation transform window",
+        ValueType::Text,
+        Unit::Choice,
+        DefaultSpec::Text("hann"),
+        Rule::Choice(crate::audio_stem_separation::WINDOW_CHOICES),
+        BOTH_MODES,
+        1,
+    ),
+    DescriptorSpec::new(
+        "audio_stem_separation.kaiser_beta",
+        "Kaiser window shape",
+        ValueType::Float,
+        Unit::Ratio,
+        DefaultSpec::Float(8.0),
+        Rule::NonNegative,
+        BOTH_MODES,
+        1,
+    ),
+    DescriptorSpec::new(
+        "audio_stem_separation.mask_strength",
+        "Mask softness",
+        ValueType::Float,
+        Unit::Ratio,
+        DefaultSpec::Float(1.0),
+        Rule::Positive,
+        BOTH_MODES,
+        1,
+    ),
+    DescriptorSpec::new(
+        "audio_stem_separation.hpss_time_width",
+        "Harmonic-percussive time median width",
+        ValueType::Int,
+        Unit::Count,
+        DefaultSpec::Int(31),
+        Rule::Positive,
+        BOTH_MODES,
+        1,
+    ),
+    DescriptorSpec::new(
+        "audio_stem_separation.hpss_freq_width",
+        "Harmonic-percussive frequency median width",
+        ValueType::Int,
+        Unit::Count,
+        DefaultSpec::Int(13),
+        Rule::Positive,
+        BOTH_MODES,
+        1,
+    ),
+    DescriptorSpec::new(
+        "audio_stem_separation.voice_band_low_hz",
+        "Voice band low edge",
+        ValueType::Float,
+        Unit::Hertz,
+        DefaultSpec::Float(120.0),
+        Rule::NonNegative,
+        BOTH_MODES,
+        1,
+    ),
+    DescriptorSpec::new(
+        "audio_stem_separation.voice_band_high_hz",
+        "Voice band high edge",
+        ValueType::Float,
+        Unit::Hertz,
+        DefaultSpec::Float(8000.0),
+        Rule::Positive,
+        BOTH_MODES,
+        1,
+    ),
+    DescriptorSpec::new(
+        "audio_stem_separation.voice_center_weight",
+        "Stereo centre weight in the voice evidence",
+        ValueType::Float,
+        Unit::Ratio,
+        DefaultSpec::Float(1.0),
+        Rule::NonNegative,
+        BOTH_MODES,
+        1,
+    ),
+    DescriptorSpec::new(
+        "audio_stem_separation.voice_tonality_weight",
+        "Bin tonality weight in the voice evidence",
+        ValueType::Float,
+        Unit::Ratio,
+        DefaultSpec::Float(1.0),
+        Rule::NonNegative,
+        BOTH_MODES,
+        1,
+    ),
+    DescriptorSpec::new(
+        "audio_stem_separation.residual_share",
+        "Share the noise-like remainder keeps",
+        ValueType::Float,
+        Unit::Fraction,
+        DefaultSpec::Float(1.0),
+        Rule::Fraction,
+        BOTH_MODES,
+        1,
+    ),
+    DescriptorSpec::new(
+        "audio_stem_separation.bass_band_low_hz",
+        "Bass crossover low edge in five-stem mode",
+        ValueType::Float,
+        Unit::Hertz,
+        DefaultSpec::Float(120.0),
+        Rule::NonNegative,
+        BOTH_MODES,
+        1,
+    ),
+    DescriptorSpec::new(
+        "audio_stem_separation.bass_band_high_hz",
+        "Bass crossover high edge in five-stem mode",
+        ValueType::Float,
+        Unit::Hertz,
+        DefaultSpec::Float(400.0),
+        Rule::Positive,
+        BOTH_MODES,
+        1,
+    ),
+    DescriptorSpec::new(
+        "audio_stem_separation.repetition_separation",
+        "Enable autocorrelation-based repeating-background separation",
+        ValueType::Bool,
+        Unit::None,
+        DefaultSpec::Bool(false),
+        Rule::Boolean,
+        BOTH_MODES,
+        1,
+    ),
+    DescriptorSpec::new(
+        "audio_stem_separation.repetition_max_lag",
+        "Maximum autocorrelation lag in STFT frames for repetition analysis",
+        ValueType::Int,
+        Unit::Count,
+        DefaultSpec::Int(64),
+        Rule::Positive,
+        BOTH_MODES,
+        1,
+    ),
+    DescriptorSpec::new(
+        "audio_stem_separation.repetition_weight",
+        "Repeating-background modulation weight",
+        ValueType::Float,
+        Unit::Fraction,
+        DefaultSpec::Float(0.8),
+        Rule::Fraction,
+        BOTH_MODES,
+        1,
+    ),
+    DescriptorSpec::new(
+        "audio_stem_separation.output_format",
+        "Stem output container",
+        ValueType::Text,
+        Unit::Choice,
+        DefaultSpec::Text("wav"),
+        Rule::Choice(crate::audio_stem_separation::OUTPUT_FORMAT_CHOICES),
+        BOTH_MODES,
+        1,
+    ),
+    DescriptorSpec::new(
+        "audio_stem_separation.output_bit_depth",
+        "Stem PCM width",
+        ValueType::Int,
+        Unit::Count,
+        DefaultSpec::Int(24),
+        Rule::BoundedInt { min: 8, max: 32 },
+        BOTH_MODES,
+        1,
+    ),
+    DescriptorSpec::new(
+        "audio_stem_separation.output_float",
+        "Stems are written as float PCM",
+        ValueType::Bool,
+        Unit::None,
+        DefaultSpec::Bool(false),
+        Rule::Boolean,
+        BOTH_MODES,
+        1,
+    ),
+    DescriptorSpec::new(
+        "audio_stem_separation.bitrate_kbps",
+        "Compressed stem bitrate; zero leaves the encoder's own",
+        ValueType::Int,
+        Unit::KilobitsPerSecond,
+        DefaultSpec::Int(0),
+        Rule::NonNegative,
+        BOTH_MODES,
+        1,
+    ),
+    DescriptorSpec::new(
+        "audio_stem_separation.stem_template",
+        "Stem file name template",
+        ValueType::Text,
+        Unit::None,
+        DefaultSpec::Text("{source} - {stem}"),
+        Rule::Text,
+        BOTH_MODES,
+        1,
+    ),
+    DescriptorSpec::new(
+        "audio_stem_separation.stem_peak_normalize",
+        "Stems are scaled to a peak level",
+        ValueType::Bool,
+        Unit::None,
+        DefaultSpec::Bool(false),
+        Rule::Boolean,
+        BOTH_MODES,
+        1,
+    ),
+    DescriptorSpec::new(
+        "audio_stem_separation.stem_peak_target",
+        "Peak level a normalized stem is scaled to",
+        ValueType::Float,
+        Unit::Level,
+        DefaultSpec::Float(1.0),
+        Rule::Fraction,
+        BOTH_MODES,
+        1,
+    ),
+    DescriptorSpec::new(
+        "audio_stem_separation.write_tags",
+        "Stems carry the playback tags of their input",
+        ValueType::Bool,
+        Unit::None,
+        DefaultSpec::Bool(false),
+        Rule::Boolean,
+        BOTH_MODES,
+        1,
+    ),
+    DescriptorSpec::new(
+        "audio_stem_separation.stream_block_samples",
+        "Live filter block size; zero derives one from the transform",
+        ValueType::Int,
+        Unit::Count,
+        DefaultSpec::Int(0),
+        Rule::NonNegative,
+        BOTH_MODES,
+        1,
+    ),
+    DescriptorSpec::new(
+        "audio_stem_separation.workers",
+        "Worker count a run uses; zero takes the resource mode's",
+        ValueType::Int,
+        Unit::Count,
+        DefaultSpec::Int(0),
+        Rule::NonNegative,
+        BOTH_MODES,
+        1,
+    ),
 // The beat and tempo analyzer's own settings. Every one of them is a
     // setting the user can hold, so each one is registered here and read by
     // the operation, and each default is the value the analyzer ships with.
@@ -13419,6 +13820,26 @@ static STUDIO_SPECS_15: &[DescriptorSpec] = &[
         BOTH_MODES,
         1,
     ),
+    DescriptorSpec::new(
+        "delivery_presets.catalog",
+        "Delivery presets added or replaced at runtime",
+        ValueType::Text,
+        Unit::None,
+        DefaultSpec::Text(""),
+        Rule::Text,
+        BOTH_MODES,
+        1,
+    ),
+    DescriptorSpec::new(
+        "delivery_presets.overrides",
+        "Delivery preset override tokens saved as defaults",
+        ValueType::Text,
+        Unit::None,
+        DefaultSpec::Text(""),
+        Rule::Text,
+        BOTH_MODES,
+        1,
+    ),
 ];
 
 static STUDIO_TYPED_24: &[(&str, &str, ValueType, Unit, DefaultSpec, Rule)] = &[
@@ -14478,7 +14899,7 @@ static STUDIO_SPECS_18: &[DescriptorSpec] = &[
         "Recognized media extensions (comma-separated)",
         ValueType::Text,
         Unit::None,
-        DefaultSpec::Text("mp4,m4v,mkv,mov,webm,ts,m2ts,mts,m2t,flv,f4v,mxf,ogv,3gp,3g2,ivf,y4m,avi,wmv,asf,dv,dif,vob,ifo,bup,bik,bk2,smk,mpg,mpeg,m2v,m1v,m2p,mpv,mod,tod,trp,tp,wtv,dvr-ms,rm,rmvb,divx,xvid,nut,r3d,braw,h264,264,h265,265,hevc,av1,flac,alac,mp3,mp2,aac,m4a,m4b,wav,wave,aif,aiff,aifc,ogg,oga,opus,wma,ac3,eac3,dts,mka,caf,wv,ape,mpc,amr,pcm,au,snd,pvf"),
+        DefaultSpec::Text("mp4,m4v,mkv,mov,webm,ts,m2ts,mts,m2t,flv,f4v,mxf,ogv,3gp,3g2,ivf,y4m,avi,wmv,asf,dv,dif,vob,ifo,bup,bik,bk2,smk,mpg,mpeg,m2v,m1v,m2p,mpv,mod,tod,trp,tp,wtv,dvr-ms,rm,rmvb,divx,xvid,nut,r3d,braw,h264,264,h265,265,hevc,av1,flac,alac,mp3,mp2,aac,m4a,m4b,wav,wave,aif,aiff,aifc,ogg,oga,opus,wma,ac3,eac3,dts,mka,caf,wv,ape,mpc,amr,pcm,sf,au,snd,pvf"),
         Rule::Text,
         BOTH_MODES,
         4,
@@ -15736,6 +16157,16 @@ static STUDIO_SPECS_19: &[DescriptorSpec] = &[
     DescriptorSpec::new(
         "library.credits.workers",
         "Parallel workers for actor and director tag indexing and search (zero for automatic)",
+        ValueType::Int,
+        Unit::Count,
+        DefaultSpec::Int(0),
+        Rule::NonNegative,
+        BOTH_MODES,
+        3,
+    ),
+    DescriptorSpec::new(
+        "library.credits.source_workers",
+        "Parallel workers for concurrent online metadata source fetching (zero uses automatic or library.credits.workers)",
         ValueType::Int,
         Unit::Count,
         DefaultSpec::Int(0),

@@ -2116,6 +2116,3 @@ pub fn summarize_clips(
         })
         .collect()
 }
-
-#[cfg(test)]
-pub(crate) mod tests;

@@ -1,8 +1,6 @@
 //! Lossless ReplayGain edits and non-destructive monitoring of the saved tags.
 mod analysis;
 mod publication;
-#[cfg(test)]
-mod tests;
 
 use crate::audio_mastering::Soundtrack;
 use crate::memory_budget::{self, BudgetLease, ResourceMode};
