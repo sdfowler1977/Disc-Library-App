@@ -18,6 +18,7 @@ pub mod sdi_config;
 pub mod sdi_widgets;
 pub mod projector_limits;
 pub mod denoise_grain;
+pub mod delivery_presets;
 pub mod streaming_outputs;
 pub mod composition_outputs;
 pub mod simulcast_failover;
@@ -237,7 +238,7 @@ pub mod media_pipeline {
     pub mod vp9;
 
     #[allow(unused_imports)]
-    pub use source::{probe, SourceKind};
+    pub use source::{probe, target_size_with_par, SourceKind};
     pub use topology::{active_memory_policy, active_topology};
     pub use types::{MarkerSpan, MediaTags};
 

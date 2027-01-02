@@ -375,7 +375,7 @@ disc-library --processing-extensions save '{"id":"my_filter","parameters":{"amou
 disc-library --processing-extensions process '{"ids":["pattern_source","my_filter"],"output":"filtered.discri","width":640,"height":360,"frames":16}'
 ```
 
-The served `processing_extensions` tool accepts the same JSON object directly or under `input` (default `action` is `list`). Saved per-extension runtime settings (including frame-source parameters) apply by default; explicit request fields or user-configured standing preferences (`--settings-set processing_extensions.workers=4`) override them. `workers` defaults to `0` (all available cores). The per-call worker budget `timeout_ms` defaults to `30000` (30 seconds), and worker shutdown is also bounded (capped at 2 seconds or `timeout_ms`, whichever is shorter) so a hang inside `close` cannot block the host.
+The served `processing_extensions` tool accepts the same JSON object directly or under `input` (default `action` is `list`). Saved per-extension runtime settings (including frame-source parameters) apply by default on both CLI and GUI; explicit request fields or user-configured standing preferences (`--settings-set processing_extensions.workers=4`) override them. `workers` defaults to `0` (all available cores). The per-call worker budget `timeout_ms` defaults to `30000` (30 seconds), and worker shutdown is also bounded (capped at 2 seconds or `timeout_ms`, whichever is shorter) so a hang inside `close` cannot block the host.
 
 In a `process` result, `extensions` reports one entry per **video filter** and **audio filter** that ran; a frame source supplies the starting picture sequence (reported under `picture`, with any fallback noted in `warnings`) rather than adding an `extensions` entry. Filter states are:
 
@@ -384,6 +384,33 @@ In a `process` result, `extensions` reports one entry per **video filter** and *
 - **`faulted`** — the worker failed to load, crashed, timed out, or returned an error or mismatched size (including an unimplemented entry point); `message` reports the reason, the input passes through unchanged, and the run still exits `0` when output is produced.
 
 Disabled extensions omitted from `ids` are listed under `skipped` and do not run. Explicitly naming a disabled extension in `ids` overrides its disabled flag and runs it. Pictures are written as raw RGBA8 sequences with a `DISCRGBA` header; sound is written as a 24-bit PCM WAVE file preserving the source's sample rate and channel count.
+
+## Delivery presets
+
+Choose **Operations → Delivery presets** or run `--delivery-presets` on the
+command line (and `delivery_presets` over JSON-RPC/MCP) to browse, customize,
+and validate delivery target presets without altering existing playback
+delivery profiles (`delivery_profiles`).
+
+Built-in presets cover archival mastering (`archival-master`), broadcast
+mastering (`broadcast-mastering`), web streaming (`web-streaming`), VOD upload
+(`vod-upload-1080p`), live broadcast (`live-broadcast-1080p60`), mobile
+playback (`mobile-playback`), optical disc targets (`optical-dvd`,
+`optical-bluray`), and editing intermediate (`editing-intermediate`).
+
+Supported actions are `list`, `catalog`, `plan`, `add`, `replace`, `remove`,
+`import`, and `export`. `plan` estimates total, video, and audio byte sizes and
+reports target compatibility checks (including DVD and HD/UHD Blu-ray picture,
+bitrate, and GOP limits) without clamping override values. Write actions
+(`add`, `replace`, `remove`, `import`) persist the updated catalog in
+`delivery_presets.catalog`, while `delivery_presets.overrides` and
+`delivery_presets` store optional default override tokens and request defaults.
+
+```sh
+disc-library --delivery-presets '{"action":"list"}'
+disc-library --delivery-presets '{"action":"plan","preset":"vod-upload-1080p","duration_seconds":60}'
+disc-library --delivery-presets '{"action":"export","output":"presets.json"}'
+```
 
 ## Quick Build & Verification
 

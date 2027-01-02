@@ -4,7 +4,7 @@
   "id": "widget.disc-library.operations",
   "surface_identity": "page.disc-library.operations",
   "title": "Operations",
-  "content_digest": "sha256:67aefb7f0ca9d08ea5177ce02d966a66399a8cb76a1b167d717a7644a6e156ca",
+  "content_digest": "sha256:b5810382f756362895e1cf79909760b41a5c8ea9dd613177d9a07f2349b8ee59",
   "controls": {
     "teletext_subtitles": {
       "label": "Teletext subtitles",
@@ -3286,6 +3286,40 @@
         "drift_ppm:int",
         "stems:list:name.text|track.uint|channels.text|offset_ms.int",
         "markers:list:kind.text|frame.uint|end_frame.uint|label.text"
+      ]
+    },
+    "delivery_presets": {
+      "label": "Delivery presets",
+      "actions": [
+        "list",
+        "catalog",
+        "plan",
+        "add",
+        "replace",
+        "remove",
+        "import",
+        "export"
+      ],
+      "fields": [
+        "preset:text",
+        "duration_seconds:float",
+        "file:path",
+        "output:path",
+        "overwrite:bool",
+        "id:text",
+        "label:text",
+        "target:choice:file|dvd|bluray|bluray-uhd",
+        "container:text",
+        "video.width:uint",
+        "video.height:uint",
+        "video.frame_rate:text",
+        "video.codec:text",
+        "video.bitrate_bps:uint",
+        "video.gop_seconds:float",
+        "audio.codec:text",
+        "audio.channels:uint",
+        "audio.sample_rate_hz:uint",
+        "audio.bitrate_bps:uint"
       ]
     },
     "live_chapter_markers": {
