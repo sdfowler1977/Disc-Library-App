@@ -74,6 +74,16 @@ pub struct Config {
     pub quality: crate::quality::Quality,
     pub extra: crate::overrides::ExtraSettings,
 }
+fn configured_studio_target_height() -> Option<u32> {
+    if !home().join("studio.json").is_file() {
+        return None;
+    }
+    let reg = crate::engine_cli::runtime_settings().ok()?;
+    let value = reg.get_int("enc.target_height").ok()?;
+    let height = u32::try_from(value).ok()?;
+    (height == 0 || ((16..=4320).contains(&height) && height % 2 == 0)).then_some(height)
+}
+
 impl Config {
     pub fn load() -> Self {
         let s = fs::read_to_string(home().join("settings")).unwrap_or_default();
@@ -81,14 +91,16 @@ impl Config {
         let mut next = || l.next().unwrap_or("").to_owned();
         Self {
             dest: next(),
-            // Any saved target size is honoured. The 1080 default is a starting
-            // point for a missing or unreadable row, not an override of a saved one.
+            // Any saved target size is honoured. When row 2 is absent or blank,
+            // fall back to `enc.target_height` in `studio.json` (default 1080).
             height: {
                 let raw = next();
                 if raw.trim().is_empty() {
-                    1080
+                    configured_studio_target_height().unwrap_or(1080)
                 } else {
-                    raw.trim().parse().unwrap_or(1080)
+                    raw.trim()
+                        .parse()
+                        .unwrap_or_else(|_| configured_studio_target_height().unwrap_or(1080))
                 }
             },
             auto: next() == "true",

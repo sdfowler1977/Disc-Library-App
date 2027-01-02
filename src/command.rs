@@ -230,7 +230,7 @@ fn cli_operation(name: &str, args: &[String]) -> R<String> {
             return Ok(String::new());
         }
     }
-    if matches!(name, "tiff_sequence_export" | "tga_sequence_export" | "teleprompter_overlay" | "keyframe_restoration" | "replay_gain_tagging" | "audio_declipping" | "media_version_grouping" | "portable_device_transfer" | "generation_loss_detection" | "combing_detection" | "bloom_effect" | "audio_vibrato" | "audio_bitcrusher") {
+    if matches!(name, "tiff_sequence_export" | "tga_sequence_export" | "teleprompter_overlay" | "keyframe_restoration" | "replay_gain_tagging" | "audio_declipping" | "four_xa_audio_import" | "media_version_grouping" | "portable_device_transfer" | "generation_loss_detection" | "combing_detection" | "bloom_effect" | "audio_vibrato" | "audio_bitcrusher") {
         disc_os_ffi::fs::install_shutdown_handler();
     }
     let run = || crate::engine_cli::operation(name, &input);
@@ -305,7 +305,7 @@ fn cli_studio(a: &[String]) -> R<String> {
         | "preview_viewport" | "autopilot" | "watch_state" | "subtitle_search" | "media_version_grouping" | "actor_director_tag_search"
         | "vhs_calibration" | "vhs_restore" | "faded_color_restoration" | "guided_start"
         | "legacy_intake" | "restore_presets" | "color_scopes" | "radio_podcast" | "clip_color_match" | "timecode_slate"
-        | "streaming_outputs" | "disc_mastering" | "video_stabilizer" | "keyframe_restoration" | "lip_sync_correction" | "broadcast_capture" | "library_export" | "conversion_profiles" | "sdi_input"
+        | "streaming_outputs" | "disc_mastering" | "video_stabilizer" | "keyframe_restoration" | "lip_sync_correction" | "broadcast_capture" | "library_export" | "conversion_profiles" | "custom_capture_profiles" | "sdi_input"
         | "composition_outputs") {
         return Err("Unknown studio action".into());
     }
@@ -522,7 +522,7 @@ fn cli_queen_dvd(a: &[String], guided_dvd: bool) -> R<String> {
     let src=std::path::absolute(arg(2)?).msg()?;
     let mut cfg=Config::load();cfg.dest=std::path::absolute(arg(3)?).msg()?.display().to_string();
     crate::overrides::set_cli_override("queen_dvd_source", if guided_dvd { "--guided-dvd" } else { "--queen-dvd" }, &src.display().to_string());
-    cfg.queen=true;if a.iter().any(|s|s=="--cpu"){cfg.hw=false;crate::overrides::set_cli_override("force_software", "--cpu", "true");}cfg.remote=false;cfg.detail=false;cfg.height=if a.iter().any(|x|x=="--4k"){2160}else{1080};if a.iter().any(|s|s=="--no-eject"){cfg.eject=false;}
+    cfg.queen=true;if a.iter().any(|s|s=="--cpu"){cfg.hw=false;crate::overrides::set_cli_override("force_software", "--cpu", "true");}cfg.remote=false;cfg.detail=false;cfg.height=if a.iter().any(|x|x=="--4k")||cfg.height==2160{2160}else{1080};if a.iter().any(|s|s=="--no-eject"){cfg.eject=false;}
     cfg.quality.cli(a)?;
     let drive=drives().into_iter().find(|d|d.root==src&&d.kind=="DVD").ok_or("Choose a mounted DVD drive")?;
     let mut j=Job::new(src,Some(drive));
@@ -667,6 +667,18 @@ fn cli_convert(a: &[String]) -> R<String> {
     req.allow_downscale=a.iter().any(|s|s=="--allow-downscale");
     if let Some(i)=a.iter().position(|s|s=="--height") {
         req.height=arg(i+1)?.parse::<u32>().map_err(|_|"Invalid --height value")?;
+    } else if !req.lossless {
+        let video_target = if src.is_dir() {
+            let fmt_str = a.iter().position(|s|s=="--format").map(|i| arg(i+1)).transpose()?.unwrap_or("mkv");
+            crate::file_convert::TargetFormat::from_ext(fmt_str)
+                .map_or(true, |f| !f.is_audio_only() && f != crate::file_convert::TargetFormat::Srt)
+        } else {
+            crate::file_convert::TargetFormat::from_path(&dst)
+                .map_or(true, |f| !f.is_audio_only() && f != crate::file_convert::TargetFormat::Srt)
+        };
+        if video_target {
+            req.height = crate::engine_cli::resolve_live_target_height()?;
+        }
     }
     if let Some(i)=a.iter().position(|s|s=="--upscale-mode") {
         req.upscale_mode=Some(arg(i+1)?.to_owned());
@@ -745,7 +757,24 @@ fn cli_convert(a: &[String]) -> R<String> {
 fn cli_import(a: &[String]) -> R<String> {
     let arg = |n: usize| a.get(n).map(String::as_str).ok_or("Missing argument".to_string());
     let src=std::path::absolute(arg(2)?).msg()?;let dest=std::path::absolute(arg(3)?).msg()?;
-    let mut cfg=Config::load();cfg.dest=dest.display().to_string();cfg.height=match a.get(4).map(String::as_str){Some("2160")=>2160,Some("source")=>0,_=>1080};cfg.eject=false;
+    let mut cfg=Config::load();cfg.dest=dest.display().to_string();
+    if let Some(size_arg)=a.get(4).map(String::as_str).filter(|s|!s.starts_with("--")) {
+        cfg.height=match size_arg{
+            "2160"=>2160,
+            "1080"=>1080,
+            "source"|"0"=>0,
+            other=>{
+                let parsed=other.parse::<u32>().map_err(|_|format!("Invalid import height {other:?} (use source, 1080, 2160, or an even height 16..=4320)"))?;
+                if parsed!=0 && (!(16..=4320).contains(&parsed) || parsed%2!=0) {
+                    return Err(format!("Invalid import height {parsed} (use source, 0, or an even height 16..=4320)"));
+                }
+                parsed
+            }
+        };
+    } else {
+        cfg.height=crate::engine_cli::resolve_live_target_height()?;
+    }
+    cfg.eject=false;
     cfg.queen=false;cfg.hw=!a.iter().any(|s|s=="--cpu");cfg.detail=a.iter().any(|s|s=="--detail");cfg.quality.cli(a)?;
     cfg.remote=false;if let Some(i)=a.iter().position(|s|s=="--exchange"){cfg.remote=true;cfg.ai=arg(i+1)?.to_owned()}
     let mut j=Job::new(src,None);if let Some(i)=a.iter().position(|s|s=="--name"){j.name=arg(i+1)?.to_owned()}

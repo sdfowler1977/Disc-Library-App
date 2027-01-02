@@ -10264,8 +10264,119 @@ fn operation_tool_scene_collections(entry: &mut V) {
 }
 
 #[inline(never)]
-fn operation_tool_scene_cut(entry: &mut V) {
+fn operation_tool_custom_capture_profiles(entry: &mut V) {
+    entry["inputSchema"]["additionalProperties"] = json!(false);
+    let mut props = serde_json::Map::new();
+    props.insert("input".into(), json!({"type": ["object", "string"]}));
+    props.insert(
+        "action".into(),
+        json!({"type": "string", "enum": crate::custom_capture_profiles::ALL_ACTIONS}),
+    );
+    for text_key in ["profile", "name", "new_name", "source", "output", "path", "directory"] {
+        props.insert(text_key.into(), json!({"type": "string", "minLength": 1}));
+    }
+    for opt_text in ["from_builtin", "description", "endpoint"] {
+        props.insert(opt_text.into(), json!({"type": "string"}));
+    }
+    props.insert(
+        "target".into(),
+        json!({"type": "string", "enum": crate::custom_capture_profiles::TARGET_CHOICES}),
+    );
+    props.insert(
+        "targets".into(),
+        json!({
+            "type": ["array", "string"],
+            "items": {"type": "string", "enum": ["basic", "studio", "streaming"]}
+        }),
+    );
+    props.insert(
+        "container".into(),
+        json!({"type": "string", "enum": crate::custom_capture_profiles::CONTAINERS}),
+    );
+    props.insert(
+        "video_codec".into(),
+        json!({"type": "string", "enum": crate::custom_capture_profiles::VIDEO_CODECS}),
+    );
+    props.insert(
+        "audio_codec".into(),
+        json!({"type": "string", "enum": crate::custom_capture_profiles::AUDIO_CODECS}),
+    );
+    props.insert(
+        "rate_control".into(),
+        json!({"type": "string", "enum": crate::custom_capture_profiles::RATE_CONTROLS}),
+    );
+    props.insert(
+        "preset".into(),
+        json!({"type": "string", "enum": crate::custom_capture_profiles::ENCODER_PRESETS}),
+    );
+    props.insert(
+        "bitstream_profile".into(),
+        json!({"type": "string", "enum": crate::custom_capture_profiles::BITSTREAM_PROFILES}),
+    );
+    props.insert(
+        "scaling_mode".into(),
+        json!({"type": "string", "enum": crate::custom_capture_profiles::SCALING_MODES}),
+    );
+    props.insert(
+        "scaling_filter".into(),
+        json!({"type": "string", "enum": crate::custom_capture_profiles::SCALING_FILTERS}),
+    );
+    props.insert(
+        "fps_mode".into(),
+        json!({"type": "string", "enum": crate::custom_capture_profiles::FPS_MODES}),
+    );
+    props.insert(
+        "frame_timing".into(),
+        json!({"type": "string", "enum": crate::custom_capture_profiles::FRAME_TIMINGS}),
+    );
+    props.insert(
+        "stream_protocol".into(),
+        json!({"type": "string", "enum": crate::custom_capture_profiles::STREAM_PROTOCOLS}),
+    );
+    props.insert(
+        "resource_mode".into(),
+        json!({"type": "string", "enum": ["auto", "standard", "performance", "yolo"]}),
+    );
+    for nonneg_key in [
+        "bitrate_kbps",
+        "max_bitrate_kbps",
+        "keyframe_interval_sec",
+        "width",
+        "height",
+        "audio_bitrate_kbps",
+        "workers",
+        "batch_frames",
+        "audio_packet_batch",
+    ] {
+        props.insert(nonneg_key.into(), json!({"type": "integer", "minimum": 0}));
+    }
+    props.insert(
+        "stream_connect_timeout_ms".into(),
+        json!({"type": "integer", "minimum": 1}),
+    );
+    props.insert(
+        "digest_buffer_bytes".into(),
+        json!({"type": "integer", "minimum": 1}),
+    );
+    // No schema ceiling on quality/bframes: the per-codec quantizer range is
+    // enforced at runtime (custom_capture_profiles::video_quality_limits).
+    props.insert("quality".into(), json!({"type": "integer", "minimum": 0}));
+    props.insert("bframes".into(), json!({"type": "integer", "minimum": 0}));
+    props.insert("fps_num".into(), json!({"type": "integer", "minimum": 1}));
+    props.insert("fps_den".into(), json!({"type": "integer", "minimum": 1}));
+    // Per-codec sample-rate rules (ISO/IEC 14496-3 Table 1.18 for AAC-LC,
+    // ATSC A/52 Table 4.1 for AC-3) are enforced at runtime; PCM/FLAC/Vorbis
+    // accept any positive rate.
+    props.insert("audio_sample_rate_hz".into(), json!({"type": "integer", "minimum": 1}));
+    props.insert("audio_channels".into(), json!({"type": ["string", "integer"]}));
+    props.insert("audio_bit_depth".into(), json!({"type": "integer", "enum": [16, 24]}));
+    props.insert("overwrite".into(), json!({"type": "boolean"}));
+    props.insert("force".into(), json!({"type": "boolean"}));
+    entry["inputSchema"]["properties"] = V::Object(props);
+}
 
+#[inline(never)]
+fn operation_tool_scene_cut(entry: &mut V) {
                 entry["inputSchema"]["additionalProperties"] = json!(false);
                 entry["inputSchema"]["properties"] = json!({
                     "input": {"type": ["object", "string"]},
@@ -10977,6 +11088,21 @@ fn operation_tool_audio_declipping(entry: &mut V) {
 }
 
 #[inline(never)]
+fn operation_tool_four_xa_audio_import(entry: &mut V) {
+    entry["inputSchema"]["additionalProperties"] = json!(false);
+    entry["inputSchema"]["properties"] = json!({
+        "input": {"type": ["object", "string"]},
+        "action": {"type":"string","enum":["render","analyze"]},
+        "source": {"type":"string","minLength":1},
+        "output": {"type":"string","minLength":1},
+        "track": {"type":"integer","minimum":0,"description":"Published soundtrack number (0 by default), omitted for every stream"},
+        "workers": {"type":"integer","minimum":0},
+        "resource_mode": {"type":"string","enum":["auto","standard","performance","yolo"]},
+        "overwrite": {"type":"boolean"}
+    });
+}
+
+#[inline(never)]
 fn operation_tool_audio_dereverberation(entry: &mut V) {
                 entry["inputSchema"]["additionalProperties"] = json!(false);
                 entry["inputSchema"]["properties"] = crate::dereverberation::properties();
@@ -10995,6 +11121,11 @@ fn operation_tool_audio_stereo_widening(entry: &mut V) {
 #[inline(never)]
 fn operation_tool_ircam_audio_import(entry: &mut V) {
     entry["inputSchema"] = crate::ircam_audio_import::schema();
+}
+
+#[inline(never)]
+fn operation_tool_caf_audio_import(entry: &mut V) {
+    entry["inputSchema"] = crate::caf_audio_import::schema();
 }
 
 #[inline(never)]
@@ -13270,6 +13401,7 @@ static OPERATION_TOOL_SCHEMAS: &[(&str, fn(&mut V))] = &[
     ("layout_scaling", operation_tool_layout_scaling),
     ("studio_compositor", operation_tool_studio_compositor),
     ("scene_collections", operation_tool_scene_collections),
+    (crate::custom_capture_profiles::OPERATION, operation_tool_custom_capture_profiles),
     ("scene_cut", operation_tool_scene_cut),
     ("intro_credits_markers", operation_tool_intro_credits_markers),
     ("beat_analysis", operation_tool_beat_analysis),
@@ -13285,11 +13417,13 @@ static OPERATION_TOOL_SCHEMAS: &[(&str, fn(&mut V))] = &[
     ("replay_gain_tagging", operation_tool_replay_gain_tagging),
     ("loudness_normalizer", operation_tool_loudness_normalizer),
     ("audio_declipping", operation_tool_audio_declipping),
+    ("four_xa_audio_import", operation_tool_four_xa_audio_import),
     ("audio_phaser", operation_tool_audio_phaser),
     ("audio_reverb", operation_tool_audio_reverb),
     ("audio_dereverberation", operation_tool_audio_dereverberation),
     ("audio_stereo_widening", operation_tool_audio_stereo_widening),
     ("ircam_audio_import", operation_tool_ircam_audio_import),
+    ("caf_audio_import", operation_tool_caf_audio_import),
     ("au_import", operation_tool_au_import),
     ("surround_upmix", operation_tool_surround_upmix),
     ("flanger_effect", operation_tool_flanger_effect),
@@ -13505,6 +13639,11 @@ impl App for Desktop {
             let merged = crate::engine_cli::operation_fields(k, x, false)?;
             return crate::audio_declipping_media::operation(&merged, Some(cancel));
         }
+        if k == "four_xa_audio_import" {
+            crate::engine_cli::sync_memory_budget_settings()?;
+            let merged = crate::engine_cli::operation_fields(k, x, false)?;
+            return crate::four_xa_media::operation(&merged, Some(cancel));
+        }
         if k == "vc3_codec" {
             crate::engine_cli::sync_memory_budget_settings()?;
             let merged = crate::engine_cli::operation_fields(k, x, false)?;
@@ -13578,6 +13717,10 @@ impl App for Desktop {
             let merged = crate::engine_cli::operation_fields(k, x, false)?;
             return crate::ircam_audio_import::operation(&merged, cancel);
         }
+        if k == "caf_audio_import" {
+            let merged = crate::engine_cli::operation_fields(k, x, false)?;
+            return crate::caf_audio_import::operation(&merged, cancel);
+        }
         if k == "bloom_effect" {
             let merged = crate::engine_cli::operation_fields(k, x, false)?;
             return crate::engine_cli::bloom_operation(&merged, cancel);
@@ -13591,6 +13734,11 @@ impl App for Desktop {
             crate::engine_cli::sync_memory_budget_settings()?;
             let merged = crate::engine_cli::operation_fields(k, x, false)?;
             return crate::tga_sequence::operation_with_cancel(&merged, Some(cancel));
+        }
+        if k == "playback_preview_thumbnails" {
+            crate::engine_cli::sync_memory_budget_settings()?;
+            let merged = crate::engine_cli::operation_fields(k, x, false)?;
+            return crate::engine_cli::playback_preview_thumbnails_operation(&merged, Some(cancel));
         }
         if cancel.load(std::sync::atomic::Ordering::Relaxed) {
             return Err("Cancelled".into());
@@ -13813,7 +13961,10 @@ impl App for Desktop {
             "settings.set" => {
                 let key = x.get("key").and_then(V::as_str);
                 let changing_encode_device = key == Some("enc.device");
-                if changing_encode_device && self.jobs.lock().unwrap().iter().any(Job::active) {
+                let changing_target_height = key == Some("enc.target_height");
+                if (changing_encode_device || changing_target_height)
+                    && self.jobs.lock().unwrap().iter().any(Job::active)
+                {
                     return Err("Settings unlock when all jobs finish or stop.".into());
                 }
                 let changing_camera = key.is_some_and(|k| k.starts_with("output.virtual_camera_"));
@@ -13859,6 +14010,19 @@ impl App for Desktop {
                         let mut guard = self.cfg.lock().unwrap();
                         if let Some(cfg) = guard.as_mut() {
                             cfg.device = device.to_owned();
+                            *self.changed.lock().unwrap() = Some(cfg.clone());
+                        }
+                    }
+                }
+                if changing_target_height {
+                    if let Some(height) = result
+                        .get("value")
+                        .and_then(V::as_u64)
+                        .and_then(|v| u32::try_from(v).ok())
+                    {
+                        let mut guard = self.cfg.lock().unwrap();
+                        if let Some(cfg) = guard.as_mut() {
+                            cfg.height = height;
                             *self.changed.lock().unwrap() = Some(cfg.clone());
                         }
                     }
@@ -13981,9 +14145,11 @@ impl App for Desktop {
                 )
             }
             "get_configuration" => {
+                let disk = Config::load();
                 if home().join("settings").is_file() {
-                    c.device = Config::load().device;
+                    c.device = disk.device;
                 }
+                c.height = disk.height;
                 let mut v = settings(&c);
                 v["devices"] = V::Array(crate::accelerator::devices());
                 v["settings_locked"] = json!(self.jobs.lock().unwrap().iter().any(Job::active));
@@ -14005,8 +14171,22 @@ impl App for Desktop {
                 let mut guard = self.cfg.lock().unwrap();
                 let mut c = guard.clone().ok_or("No settings")?;
                 c.extra = Config::load().extra;
+                let previous_height = c.height;
                 change(&mut c, x)?;
                 crate::queue::save(&home().join("settings"), &c.data())?;
+                if !x["height"].is_null() || c.height != previous_height {
+                    if let Ok(mut reg) = crate::engine_cli::runtime_settings() {
+                        if reg
+                            .set_user(
+                                "enc.target_height",
+                                crate::settings_registry::SettingValue::Int(i128::from(c.height)),
+                            )
+                            .is_ok()
+                        {
+                            let _ = crate::engine_cli::save_runtime_settings(&reg);
+                        }
+                    }
+                }
                 *guard = Some(c.clone());
                 *self.changed.lock().unwrap() = Some(c.clone());
                 let mut v = settings(&c);
@@ -14030,6 +14210,8 @@ impl App for Desktop {
                 let mut reg = crate::engine_cli::runtime_settings()?;
                 if key == "enc.device" {
                     crate::engine_cli::sync_encode_device_from_settings(&mut reg);
+                } else if key == "enc.target_height" {
+                    crate::engine_cli::sync_target_height_from_settings(&mut reg);
                 } else if crate::engine_cli::is_daemon_endpoint_setting(key) {
                     crate::engine_cli::sync_daemon_endpoints_from_settings(&mut reg);
                 } else if matches!(
@@ -14116,7 +14298,10 @@ impl App for Desktop {
                     }));
                 }
                 let changing_encode_device = key == "enc.device";
-                if changing_encode_device && self.jobs.lock().unwrap().iter().any(Job::active) {
+                let changing_target_height = key == "enc.target_height";
+                if (changing_encode_device || changing_target_height)
+                    && self.jobs.lock().unwrap().iter().any(Job::active)
+                {
                     return Err("Settings unlock when all jobs finish or stop.".into());
                 }
                 let changing_camera = key.starts_with("output.virtual_camera_");
@@ -14330,7 +14515,14 @@ impl App for Desktop {
                 let encode_device = changing_encode_device
                     .then(|| applied.as_text())
                     .flatten();
-                crate::engine_cli::save_runtime_settings_and_encode_device(&reg, encode_device)?;
+                let target_height = changing_target_height
+                    .then(|| applied.as_int().and_then(|v| u32::try_from(v).ok()))
+                    .flatten();
+                crate::engine_cli::save_runtime_settings_with_sync(
+                    &reg,
+                    encode_device,
+                    target_height,
+                )?;
                 if key == "streaming_outputs" {
                     if let Some(raw) = applied.as_text() {
                         crate::engine_cli::prune_streaming_outputs_secrets_for_text(raw)?;
@@ -14344,6 +14536,13 @@ impl App for Desktop {
                     let mut guard = self.cfg.lock().unwrap();
                     if let Some(cfg) = guard.as_mut() {
                         cfg.device = device.to_owned();
+                        *self.changed.lock().unwrap() = Some(cfg.clone());
+                    }
+                }
+                if let Some(height) = target_height {
+                    let mut guard = self.cfg.lock().unwrap();
+                    if let Some(cfg) = guard.as_mut() {
+                        cfg.height = height;
                         *self.changed.lock().unwrap() = Some(cfg.clone());
                     }
                 }
