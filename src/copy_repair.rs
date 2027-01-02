@@ -2995,7 +2995,7 @@ fn non_mpeg2_report() -> Value {
     json!({
         "kind": "byte-level",
         "playable": null,
-        "note": "the built-in decoder covers MPEG-2 video; this file is checked at the sector level only",
+        "note": "the built-in decoder covers MPEG-2 video; this file is checked at the comparison block level only",
     })
 }
 

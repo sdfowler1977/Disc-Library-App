@@ -17,7 +17,8 @@ Every repaired region carries one of three explicit proofs:
    expected digest tied to the source (`expected_sha256` request field for a
    single file, or `<source>.sha256` beside the source file), per **NIST FIPS
    180-4** (§1, §6.2). If the source already matches its expected SHA-256
-   digest, every sector is reported `intact` and no candidate may overwrite it.
+   digest, every comparison block is reported `intact` and no candidate may
+   overwrite it.
    A candidate's adjacent `<copy>.sha256` file is never trusted because an
    arbitrary corrupted file can carry a self-consistent checksum.
 2. `consensus` — Strict multi-copy majority voting where at least two distinct
@@ -77,9 +78,9 @@ reports in the Operations panel (`src/ui_operation_tab.rs`):
   (`repaired`, `intact`, `unrecoverable` of `total`), bytes recovered, and
   repaired file count (for folder repairs).
 - Source and output paths, plus a `Settings:` summary line reporting the
-  comparison block size (`block_size` in bytes, displayed with the `sector`
-  prefix in the panel), minimum match percentage, worker count, and resource
-  mode.
+  comparison block size (`block_size` in bytes, displayed as
+  `comparison block <N> B` in the panel), minimum match percentage, worker
+  count, and resource mode.
 - Warnings, notes, and media verification metrics.
 - Every scanned candidate copy with agreement percentage, coverage, source
   digest status, and reason.

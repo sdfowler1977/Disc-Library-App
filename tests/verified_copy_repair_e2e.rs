@@ -1170,12 +1170,18 @@ fn operations_panel_documentation_describes_block_size() {
         .collect::<Vec<_>>()
         .join(" ");
     assert!(
-        !normalized.to_ascii_lowercase().contains("sector size"),
-        "Operations Panel Display section must not use stale 'sector size' wording: {normalized}"
+        !normalized.to_ascii_lowercase().contains("sector"),
+        "Operations Panel Display section must use 'comparison block' wording rather than 'sector': {normalized}"
     );
     assert!(
-        normalized.contains("block size") && normalized.contains("`block_size`"),
-        "Operations Panel Display section must document the reported block size: {normalized}"
+        normalized.contains("comparison block")
+            && normalized.contains("`block_size`")
+            && normalized.contains("`comparison block <N> B`"),
+        "Operations Panel Display section must document the reported comparison block size: {normalized}"
+    );
+    assert!(
+        !doc.contains("every sector is reported"),
+        "Repair Proof Rules must describe comparison blocks rather than sectors"
     );
     assert!(
         normalized.contains("Settings:")

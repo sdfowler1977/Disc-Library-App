@@ -15376,7 +15376,7 @@ fn format_copy_repair_lines(resp: &OperationValue) -> Vec<String> {
     push_wrapped(
         &mut lines,
         format!(
-            "Settings: sector {block_size} B  ·  min match {min_match}%  ·  {workers} worker(s)  ·  mode {resource_mode}"
+            "Settings: comparison block {block_size} B  ·  min match {min_match}%  ·  {workers} worker(s)  ·  mode {resource_mode}"
         ),
     );
     if let Some(note) = resp["note"].as_str().filter(|s| !s.is_empty()) {
@@ -58644,23 +58644,23 @@ mod operation_tests {
         let _lock = crate::overrides::test_env_lock();
         let data = crate::overrides::TestDataDir::new("copy-repair-panel");
 
-        // Build a 24-sector source with alternating damaged runs so the report
+        // Build a 24-block source with alternating damaged runs so the report
         // contains many distinct regions (intact, repaired, and unrecoverable)
         // that span multiple result pages in the native Operations panel.
         let mut intact = Vec::with_capacity(24 * 512);
-        for sector in 0..24u8 {
-            intact.extend(std::iter::repeat(sector.wrapping_mul(17).wrapping_add(3)).take(512));
+        for block in 0..24u8 {
+            intact.extend(std::iter::repeat(block.wrapping_mul(17).wrapping_add(3)).take(512));
         }
         let mut damaged = intact.clone();
-        for sector in [1usize, 3, 5, 7, 9, 11, 13, 15, 17, 19, 23] {
-            damaged[sector * 512..(sector + 1) * 512].fill(0);
+        for block in [1usize, 3, 5, 7, 9, 11, 13, 15, 17, 19, 23] {
+            damaged[block * 512..(block + 1) * 512].fill(0);
         }
         let source = data.path.join("source.bin");
         let copy_a = data.path.join("copy-a.bin");
         let copy_b = data.path.join("copy-b.bin");
         let output = data.path.join("repaired.bin");
         fs::write(&source, &damaged).unwrap();
-        // Truncate donors after sector 22 so sector 23 is unrecoverable.
+        // Truncate donors after block 22 so block 23 is unrecoverable.
         fs::write(&copy_a, &intact[..22 * 512]).unwrap();
         fs::write(&copy_b, &intact[..22 * 512]).unwrap();
 
@@ -58749,9 +58749,14 @@ mod operation_tests {
                 .expect("copy repair response reports resource_mode");
             assert!(
                 joined.contains(&format!(
-                    "Settings: sector {expected_block_size} B  ·  min match {expected_min_match}%  ·  {expected_workers} worker(s)  ·  mode {expected_mode}"
+                    "Settings: comparison block {expected_block_size} B  ·  min match {expected_min_match}%  ·  {expected_workers} worker(s)  ·  mode {expected_mode}"
                 )),
-                "Operations panel Settings line must report response block_size, min_match_percent, workers, and resource_mode: {joined}"
+                "Operations panel Settings line must report response block_size as a comparison block alongside min_match_percent, workers, and resource_mode: {joined}"
+            );
+            assert!(
+                !joined.contains("Settings: sector")
+                    && !joined.contains("at the sector level only"),
+                "Operations panel must not label arbitrary comparison blocks as sectors: {joined}"
             );
             assert!(joined.contains("proof: consensus"), "{joined}");
             assert!(
