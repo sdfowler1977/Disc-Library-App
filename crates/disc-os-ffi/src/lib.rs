@@ -12,6 +12,7 @@ pub mod encode_settings;
 pub mod dvd_css_io;
 pub mod fs;
 pub mod pipewire_audio;
+pub mod power;
 #[cfg(any(windows, test))]
 pub mod audio_sessions;
 #[cfg(target_os = "linux")]

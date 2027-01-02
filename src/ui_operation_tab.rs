@@ -17161,6 +17161,17 @@ impl OperationPanel {
             });
             return fields;
         }
+        if self.kind == "conversion_queue_completion_actions" {
+            fields.retain(|spec| match spec.split(':').next().unwrap_or_default() {
+                "id" => self.action == "cancel",
+                "offset" | "limit" => self.action == "status",
+                key => {
+                    self.action == "configure"
+                        && matches!(key, "power" | "countdown_seconds" | "failed_jobs" | "backend")
+                }
+            });
+            return fields;
+        }
         if self.kind == "save_locations" {
             fields.retain(|spec| match spec.split(':').next().unwrap_or_default() {
                 "audio_dir" | "video_dir" => self.action == "configure",
@@ -18978,6 +18989,7 @@ impl OperationPanel {
                 | "cineon_sequence_export"
                 | "adaptive_stream_export"
                 | "watch_folder_auto_convert"
+                | "conversion_queue_completion_actions"
                 | "bmp_sequence"
                 | "psd_sequence"
                 | "farbfeld_sequence"
@@ -22182,6 +22194,7 @@ impl App {
                 || value == "live_chapter_markers"
                 || value == "dlna"
                 || value == "watch_folder_auto_convert"
+                || value == "conversion_queue_completion_actions"
                 || value == "premiere_ingest"
                 || value == "radio_podcast"
                 || value == "stream_health"

@@ -726,12 +726,33 @@ fn run(input: &Value) -> R<Value> {
     let live = live(input)?;
     let report = scan_into(&live)?;
     let jobs = drain(&live)?;
-    let (_lock, guard) = live.queue.transaction()?;
-    Ok(json!({
-        "scan": scan_report_json(&report),
-        "jobs": jobs,
-        "counts": guard.counts(),
-    }))
+    let counts;
+    let mut response = {
+        let (_lock, guard) = live.queue.transaction()?;
+        counts = guard.counts();
+        json!({
+            "scan": scan_report_json(&report),
+            "jobs": jobs,
+            "counts": counts,
+        })
+    };
+    // The completion actions are an explicit opt-in: with the default power
+    // action `none` this adds nothing to the response. Any completion-hook
+    // error stays scoped to `completion` so completed conversions are never
+    // hidden behind bookkeeping failures.
+    match crate::queue_completion_actions::after_queue(&counts, None) {
+        Ok(Some(completion)) => {
+            response["completion"] = completion;
+        }
+        Ok(None) => {}
+        Err(error) => {
+            response["completion"] = json!({
+                "outcome": "error",
+                "error": error,
+            });
+        }
+    }
+    Ok(response)
 }
 
 /// Indefinite CLI watch entry: streams every scan and job event as JSONL to
@@ -984,6 +1005,24 @@ fn watch_with_options(
     let counts = guard.counts();
     drop(_lock);
 
+    // The completion actions are an explicit opt-in: with the default power
+    // action `none` this adds nothing to the summaries. A stop that ended the
+    // watch does not cancel the countdown; a stop requested while the
+    // countdown runs does. Any completion-hook error stays scoped so finished
+    // watch conversions are never hidden behind bookkeeping failures.
+    let countdown_stop = if cancelled_by_external {
+        None
+    } else {
+        external_stop
+    };
+    let completion = match crate::queue_completion_actions::after_queue(&counts, countdown_stop) {
+        Ok(completion) => completion,
+        Err(error) => Some(json!({
+            "outcome": "error",
+            "error": error,
+        })),
+    };
+
     let stats = stats
         .into_inner()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -998,7 +1037,7 @@ fn watch_with_options(
     drop(ownership_guard);
 
     if stream_only {
-        let summary = json!({
+        let mut summary = json!({
             "event": "watch_stopped",
             "session": event_log.session_id,
             "streaming": true,
@@ -1012,12 +1051,15 @@ fn watch_with_options(
             "last_job": stats.last_job,
             "counts": counts,
         });
+        if let Some(completion) = &completion {
+            summary["completion"] = completion.clone();
+        }
         let _ = event_log.emit_log_only(&summary);
         return Ok(summary);
     }
 
     let (scans, jobs) = event_log.read_session_events()?;
-    Ok(json!({
+    let mut summary = json!({
         "scans": scans,
         "jobs": jobs,
         "stopped": stopped_by_signal,
@@ -1029,7 +1071,11 @@ fn watch_with_options(
         "last_job": stats.last_job,
         "watch_log": event_log.path.display().to_string(),
         "counts": counts,
-    }))
+    });
+    if let Some(completion) = &completion {
+        summary["completion"] = completion.clone();
+    }
+    Ok(summary)
 }
 
 /// Cancel one job by `id`, or every queued and running job when no id is

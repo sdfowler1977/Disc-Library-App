@@ -8287,6 +8287,11 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         r#"{}"#,
     ),
     (
+        "conversion_queue_completion_actions",
+        "Completion actions for the watch-folder conversion queue (status, configure, start, cancel; power none sleep shutdown, countdown_seconds, failed_jobs skip proceed, backend os simulated, offset, limit)",
+        r#"{"power":"none","countdown_seconds":60,"failed_jobs":"skip","backend":"os"}"#,
+    ),
+    (
         "conversion_profiles",
         "Batch conversion profiles and NLE marker sidecars (list, load, save, validate, apply, export; profile, name, overrides, markers, source, output, reference, export_format, csv_delimiter, export_frame_rate). CFR, VBR 1/2-pass, CQP/CRF/CBR, intra-frame mezzanine codecs, lossless FFV1 and routed stems; markers as standard XML plus JSON manifest, JSON manifest only, streamed CSV or EDL",
         "{}",
