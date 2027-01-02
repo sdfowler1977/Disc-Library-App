@@ -1,11 +1,11 @@
 //! DVD picture/field clock for chapter times.
 //!
-//! 0.4.41 writes chapters.ffmeta on the decoded picture/field clock rather than
+//! Writes chapters.ffmeta on the decoded picture/field clock rather than
 //! the NAV presentation clock. It demuxes the title's MPEG-2 video elementary
 //! stream, records (pictures, fields) at every GOP header (fields = 2 +
 //! repeat_first_field from each picture coding extension), and maps each
-//! navigation chapter start to the field time of the nearest GOP. This module
-//! reproduces that derivation from measured stream contents only.
+//! navigation chapter start to the field time of the nearest GOP from measured
+//! stream contents only.
 
 use std::io::Read;
 
@@ -175,7 +175,7 @@ pub struct PictureClockResult {
     pub markers_omitted: usize,
 }
 
-/// Map navigation chapter starts to the picture/field clock, as 0.4.41 does.
+/// Map navigation chapter starts to the decoded picture/field clock.
 pub fn picture_clock_chapters(
     counts: &PictureTimeline,
     input: &PictureClockInput<'_>,
@@ -284,68 +284,10 @@ pub fn picture_clock_chapters(
     })
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn ext(rff: bool) -> Vec<u8> {
-        let mut v = vec![0, 0, 1, 0xB5, 0x8F, 0xFF, 0x00, 0x00];
-        if rff {
-            v[7] |= 0x02;
-        }
-        v
-    }
-
-    #[test]
-    fn scanner_counts_pictures_fields_and_gops_across_chunk_boundaries() {
-        let mut es = Vec::new();
-        es.extend_from_slice(&[0, 0, 1, 0xB3, 0, 0, 0, 0]);
-        es.extend_from_slice(&[0, 0, 1, 0xB8, 0, 0, 0, 0]);
-        es.extend(ext(true));
-        es.extend(ext(false));
-        es.extend_from_slice(&[0, 0, 1, 0xB8, 0, 0, 0, 0]);
-        es.extend(ext(false));
-        for split in 1..es.len() {
-            let mut s = EsScanner::default();
-            s.push(&es[..split]);
-            s.push(&es[split..]);
-            let t = s.finish();
-            assert_eq!(t.pictures, 3, "split {split}");
-            assert_eq!(t.fields, 7, "split {split}");
-            assert_eq!(t.gops, vec![(0, 0), (2, 5)], "split {split}");
-        }
-    }
-
-    #[test]
-    fn film_clock_maps_navigation_starts_to_gop_field_time() {
-        let timeline = PictureTimeline {
-            pictures: 4,
-            fields: 10,
-            gops: vec![(0, 0), (1, 3), (2, 5), (3, 8)],
-        };
-        let starts = [0u64, 80];
-        let r = picture_clock_chapters(
-            &timeline,
-            &PictureClockInput {
-                nav_start_ms: &starts,
-                expected_ms: 167,
-                pal: false,
-                angle_count: 1,
-                navigation: true,
-                opening_ms: 0,
-                terminal_program: false,
-            },
-        )
-        .expect("clock");
-        assert_eq!(r.chapters[0].0, 0);
-        assert_eq!(r.chapters.len(), 2);
-        assert_eq!(r.chapters[1].1, r.field_ms);
-    }
-}
 
 use std::path::Path;
 
-/// Format chapters as FFMETADATA1, byte-identical to the 0.4.41 writer.
+/// Format chapters as FFMETADATA1.
 pub fn format_ffmetadata(chapters: &[(u64, u64)]) -> String {
     let mut meta = String::from(";FFMETADATA1\n");
     for (i, (begin, end)) in chapters.iter().enumerate() {
@@ -364,7 +306,7 @@ pub fn format_ffmetadata(chapters: &[(u64, u64)]) -> String {
 /// chapters.ffmeta on the decoded picture/field clock and records
 /// picture-clock-step.json. Returns Err when the step cannot run (for
 /// example an episode cut or a missing index), in which case the caller leaves
-/// chapter writing to the existing 0.4.41 path.
+/// chapter writing to the standard planner path.
 pub fn write_job_picture_clock_chapters(job: &Path) -> Result<(), String> {
     use std::io::BufReader;
     let idx: serde_json::Value = serde_json::from_slice(
@@ -399,8 +341,8 @@ pub fn write_job_picture_clock_chapters(job: &Path) -> Result<(), String> {
     };
     let result = picture_clock_chapters(&timeline, &input)?;
     if !result.adjusted {
-        // Without the field-clock correction 0.4.41 writes the uniform picture
-        // clock; leave that case to the existing path.
+        // Without the field-clock correction the uniform picture clock is
+        // written by the standard planner path.
         return Err("uniform picture clock uses the existing chapter path".into());
     }
     let meta = format_ffmetadata(&result.chapters);

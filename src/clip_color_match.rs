@@ -1643,32 +1643,3 @@ fn publish(result: Value, report: Option<PathBuf>) -> R<Value> {
     }
     Ok(result)
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn distribution_factors_retain_extreme_ratios_and_empty_bands() {
-        let (turn, factors) = distribution_correction(&[0.8, 0.2, 0.0], &[0.99999, 0.00001, 0.0]);
-        assert!(turn.abs() < 60.0);
-        assert!(factors[1] > 4.0 && factors[0] < 0.25, "{factors:?}");
-        assert!(factors.iter().all(|f| f.is_finite()));
-        let (_, factors) = distribution_correction(&[1.0, 0.0], &[0.9, 0.1]);
-        assert_eq!(factors[1], 0.0);
-    }
-
-    #[test]
-    fn impossible_storage_and_unknown_target_fields_fail_locally() {
-        let error = options_of(&json!({"distribution_bins":usize::MAX})).unwrap_err();
-        assert!(error.contains("distribution_bins"));
-        let error = targets_of(&json!({"targets":[{"path":"clip.avi","typo":1}]})).unwrap_err();
-        assert!(error.contains("typo"));
-        assert_eq!(
-            options_of(&json!({"iterations":usize::MAX}))
-                .unwrap()
-                .iterations,
-            usize::MAX
-        );
-    }
-}

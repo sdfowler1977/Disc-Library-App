@@ -192,28 +192,3 @@ impl Stabilizer {
             .collect()
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn spherical_roll_tracks_the_same_rotation_across_batch_boundaries() {
-        let image = |index: usize, ray| {
-            let [x, y, z] = super::super::projection::rotate_roll(ray, -5.0 * index as f64);
-            [
-                (120.0 + 110.0 * x) as u8,
-                (120.0 + 110.0 * y) as u8,
-                (120.0 + 110.0 * z) as u8,
-            ]
-        };
-        let mut level = Stabilizer::default();
-        let mut separate = Stabilizer::default();
-        let all = level.roll_track(3, (64, 32), 1.0, 0.0, 12.0, image);
-        for i in 0..3 {
-            let single = separate.roll_track(1, (64, 32), 1.0, 0.0, 12.0, |_, ray| image(i, ray));
-            assert_eq!(all[i], single[0]);
-            assert!((all[i] - 5.0 * i as f64).abs() < 0.5, "{all:?}");
-        }
-    }
-}

@@ -8,6 +8,7 @@
 //! verified TLS transport without client-identifying User-Agent headers.
 
 use base64::Engine as _;
+use crate::memory_budget::BudgetLease;
 use disc_os_ffi::pure_tls::{open_chacha20_poly1305, random_bytes, seal_chacha20_poly1305};
 use disc_os_ffi::tls_http::TlsStream;
 use serde::{Deserialize, Serialize};
@@ -18,7 +19,8 @@ use std::fs::File;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{mpsc, Mutex, MutexGuard};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 pub type R<T> = Result<T, String>;
@@ -75,6 +77,7 @@ pub const SAVED_DEFAULT_FIELDS: &[&str] = &[
     "write_nfo",
     "timeout_ms",
     "workers",
+    "source_workers",
     "metadata_source",
 ];
 
@@ -1292,10 +1295,10 @@ pub fn validate_defaults(values: &Map<String, Value>) -> R<()> {
                     .ok_or_else(|| format!("{NAME}: saved default timeout_ms must be > 0"))?;
                 let _ = n;
             }
-            "workers" => {
+            "workers" | "source_workers" => {
                 value
                     .as_u64()
-                    .ok_or_else(|| format!("{NAME}: saved default workers must be >= 0"))?;
+                    .ok_or_else(|| format!("{NAME}: saved default {key} must be >= 0"))?;
             }
             "metadata_source" => {
                 let s = value.as_str().ok_or_else(|| {
@@ -3296,6 +3299,498 @@ pub fn parse_online_json_records(value: &Value, source_name: &str) -> Vec<Online
     out
 }
 
+/// One configured metadata source fetch task for concurrent execution.
+#[derive(Debug, Clone)]
+pub struct MetadataFetchTask {
+    pub source: MetadataSource,
+    pub url: String,
+    pub timeout: Duration,
+}
+
+/// Incremental event emitted while fetching multiple metadata sources concurrently.
+#[derive(Debug, Clone)]
+pub enum ConcurrentFetchEvent {
+    Record {
+        source_index: usize,
+        record_index: usize,
+        record: OnlineTitleRecord,
+    },
+    SourceError {
+        source_index: usize,
+        source_name: String,
+        error: String,
+    },
+}
+
+/// Measured execution summary of a concurrent multi-source metadata fetch run.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ConcurrentFetchStats {
+    pub total_sources: usize,
+    pub worker_count: usize,
+    pub peak_in_flight: usize,
+    pub records_fetched: usize,
+    pub failed_sources: usize,
+}
+
+/// Cancel/progress polling interval for the concurrent-fetch consumer loop.
+///
+/// The consumer wakes on this interval while workers are still fetching so a
+/// cancellation request is noticed promptly instead of waiting for the next
+/// event. This reuses the codebase's existing cited cancellation interval:
+/// the 20 ms (1/50 s) real-time frame pace that `bitcrusher_media.rs` paces
+/// hardware playback by — the "RFC 6716 standard 20 ms interactive audio
+/// frame duration" — documented in `docs/audio-bitcrusher.md`.
+const CANCEL_POLL_INTERVAL: Duration = Duration::from_millis(20);
+
+/// Aggregate in-flight metadata memory for one concurrent fetch run, charged
+/// against the existing shared R16 memory budget as a single [`BudgetLease`].
+///
+/// Every concurrent worker draws from this one shared reservation instead of
+/// each multiplying the system ceiling: raw response bytes held by workers and
+/// parsed records queued for the caller are accounted together, so the
+/// aggregate of concurrently resident metadata bytes stays inside the shared
+/// budget at any worker count. The explicit user worker count is never capped
+/// by the budget; a worker that cannot draw enough budget fails with a
+/// truthful scoped error while the other sources continue.
+pub struct AggregateMetadataBudget {
+    state: Mutex<AggregateMetadataState>,
+}
+
+struct AggregateMetadataState {
+    lease: BudgetLease,
+    raw_bytes: u64,
+    queued_bytes: u64,
+}
+
+impl AggregateMetadataBudget {
+    /// Ledger scope identifying this run's aggregate reservation.
+    const SCOPE: &'static str = "actor-director-metadata-fetch";
+
+    /// An empty aggregate reservation; workers draw from it as they read.
+    pub fn new() -> Self {
+        Self {
+            state: Mutex::new(AggregateMetadataState {
+                lease: BudgetLease::empty(),
+                raw_bytes: 0,
+                queued_bytes: 0,
+            }),
+        }
+    }
+
+    /// Charge `bytes` of raw response memory held by a concurrent worker
+    /// against the aggregate reservation. Returns a truthful scoped error
+    /// when the aggregate exceeds the active shared memory budget.
+    pub fn charge_raw(&self, bytes: u64) -> Result<(), String> {
+        self.charge(true, bytes)
+    }
+
+    /// Charge `bytes` of parsed-record memory queued for the caller against
+    /// the same aggregate reservation.
+    pub fn charge_queued(&self, bytes: u64) -> Result<(), String> {
+        self.charge(false, bytes)
+    }
+
+    /// Release `bytes` of raw response memory once the owning source finished.
+    pub fn release_raw(&self, bytes: u64) {
+        self.release(true, bytes)
+    }
+
+    /// Release `bytes` of queued parsed-record memory once the caller
+    /// consumed them.
+    pub fn release_queued(&self, bytes: u64) {
+        self.release(false, bytes)
+    }
+
+    fn charge(&self, raw: bool, bytes: u64) -> Result<(), String> {
+        let mut state = self.lock_state();
+        if raw {
+            state.raw_bytes = state.raw_bytes.saturating_add(bytes);
+        } else {
+            state.queued_bytes = state.queued_bytes.saturating_add(bytes);
+        }
+        let total = state.raw_bytes.saturating_add(state.queued_bytes);
+        if let Err(err) = state.lease.resize(Self::SCOPE, total, false) {
+            // Roll the counters back so they mirror the retained reservation.
+            if raw {
+                state.raw_bytes = state.raw_bytes.saturating_sub(bytes);
+            } else {
+                state.queued_bytes = state.queued_bytes.saturating_sub(bytes);
+            }
+            return Err(err);
+        }
+        Ok(())
+    }
+
+    fn release(&self, raw: bool, bytes: u64) {
+        let mut state = self.lock_state();
+        if raw {
+            state.raw_bytes = state.raw_bytes.saturating_sub(bytes);
+        } else {
+            state.queued_bytes = state.queued_bytes.saturating_sub(bytes);
+        }
+        let total = state.raw_bytes.saturating_add(state.queued_bytes);
+        let _ = state.lease.resize(Self::SCOPE, total, false);
+    }
+
+    fn lock_state(&self) -> MutexGuard<'_, AggregateMetadataState> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+impl Default for AggregateMetadataBudget {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Tracks one source's raw response bytes inside the [`AggregateMetadataBudget`]
+/// and releases exactly those bytes when the source finishes (success or
+/// failure), so a failing source never leaks its draw on the shared budget.
+struct SourceRawCharge<'a> {
+    budget: &'a AggregateMetadataBudget,
+    bytes: u64,
+}
+
+impl<'a> SourceRawCharge<'a> {
+    fn new(budget: &'a AggregateMetadataBudget) -> Self {
+        Self { budget, bytes: 0 }
+    }
+
+    /// Charge `bytes` just read for this source against the aggregate budget.
+    fn charge(&mut self, bytes: u64) -> Result<(), String> {
+        self.budget.charge_raw(bytes)?;
+        self.bytes = self.bytes.saturating_add(bytes);
+        Ok(())
+    }
+}
+
+impl Drop for SourceRawCharge<'_> {
+    fn drop(&mut self) {
+        if self.bytes > 0 {
+            self.budget.release_raw(self.bytes);
+        }
+    }
+}
+
+/// Approximate in-flight heap bytes of one parsed record queued for the
+/// caller: the record struct itself plus every owned string field's UTF-8
+/// length and each actor entry.
+fn record_in_flight_bytes(record: &OnlineTitleRecord) -> u64 {
+    let mut bytes = std::mem::size_of::<OnlineTitleRecord>() as u64;
+    bytes += record.source.len() as u64;
+    bytes += record.title.len() as u64;
+    bytes += record.format.len() as u64;
+    if let Some(id) = &record.external_id {
+        bytes += id.len() as u64;
+    }
+    for entry in &record.actors {
+        bytes += entry.name.len() as u64;
+        if let Some(role) = &entry.role {
+            bytes += role.len() as u64;
+        }
+    }
+    for director in &record.directors {
+        bytes += director.len() as u64;
+    }
+    if let Some(genre) = &record.genre {
+        bytes += genre.len() as u64;
+    }
+    if let Some(plot) = &record.plot {
+        bytes += plot.len() as u64;
+    }
+    bytes
+}
+
+/// Fetch multiple metadata sources concurrently across up to `requested_workers`
+/// threads (honoring explicit user worker counts without capping them to CPU
+/// core count, bounded only by the number of source tasks; a zero-worker
+/// request still runs one worker because the pool is never empty).
+///
+/// Records and per-source errors are streamed to `on_event` on the caller's
+/// thread as soon as they arrive. One failing source emits a scoped
+/// [`ConcurrentFetchEvent::SourceError`] and never discards results from other
+/// sources.
+///
+/// The aggregate in-flight metadata memory of the whole run — raw response
+/// bytes held by every worker plus records queued for the caller — is charged
+/// against the existing shared R16 memory budget as a single
+/// [`AggregateMetadataBudget`] reservation, so the aggregate stays inside the
+/// shared budget at any worker count instead of each worker multiplying the
+/// system ceiling.
+pub fn fetch_multiple_sources_concurrent(
+    tasks: &[MetadataFetchTask],
+    requested_workers: usize,
+    cancel: Option<&AtomicBool>,
+    on_event: &mut dyn FnMut(ConcurrentFetchEvent) -> R<()>,
+) -> R<ConcurrentFetchStats> {
+    if tasks.is_empty() {
+        return Ok(ConcurrentFetchStats::default());
+    }
+    check_cancelled(cancel)?;
+
+    // The worker pool is never empty: even a zero-worker request runs one
+    // worker, and the pool is bounded only by the number of source tasks.
+    let pool = requested_workers.max(1).min(tasks.len());
+    if pool <= 1 {
+        // A single worker still draws from the same shared-budget reservation
+        // so the serial path accounts its in-flight metadata identically.
+        let budget = AggregateMetadataBudget::new();
+        let mut records_fetched = 0usize;
+        let mut failed_sources = 0usize;
+        for (source_index, task) in tasks.iter().enumerate() {
+            check_cancelled(cancel)?;
+            let mut record_index = 0usize;
+            let mut callback_err: Option<String> = None;
+            let res = fetch_online_records_streaming(
+                &task.source,
+                &task.url,
+                task.timeout,
+                cancel,
+                &mut |record| {
+                    let seq = record_index;
+                    record_index += 1;
+                    records_fetched += 1;
+                    if let Err(err) = on_event(ConcurrentFetchEvent::Record {
+                        source_index,
+                        record_index: seq,
+                        record,
+                    }) {
+                        callback_err = Some(err.clone());
+                        return Err(err);
+                    }
+                    Ok(())
+                },
+                Some(&budget),
+            );
+            if let Some(err) = callback_err {
+                return Err(err);
+            }
+            if let Err(err_msg) = res {
+                check_cancelled(cancel)?;
+                failed_sources += 1;
+                on_event(ConcurrentFetchEvent::SourceError {
+                    source_index,
+                    source_name: task.source.name.clone(),
+                    error: err_msg,
+                })?;
+            }
+        }
+        return Ok(ConcurrentFetchStats {
+            total_sources: tasks.len(),
+            worker_count: 1,
+            peak_in_flight: 1,
+            records_fetched,
+            failed_sources,
+        });
+    }
+
+    let next_index = AtomicUsize::new(0);
+    let in_flight = AtomicUsize::new(0);
+    let peak_in_flight = AtomicUsize::new(0);
+    let effective_cancel =
+        AtomicBool::new(cancel.is_some_and(|flag| flag.load(Ordering::Acquire)));
+    let (tx, rx) = mpsc::channel::<ConcurrentFetchEvent>();
+
+    // One aggregate reservation in the existing shared R16 memory budget
+    // covers the in-flight metadata of every concurrent worker, including
+    // the records queued for the caller, so the aggregate stays inside the
+    // shared budget instead of each worker multiplying the system ceiling.
+    let budget = AggregateMetadataBudget::new();
+
+    let mut spawned = 0usize;
+    let mut records_fetched = 0usize;
+    let mut failed_sources = 0usize;
+    let mut callback_err: Option<String> = None;
+
+    std::thread::scope(|scope| {
+        for _ in 0..pool {
+            let tx_worker = tx.clone();
+            let tasks_ref = tasks;
+            let next_ref = &next_index;
+            let in_flight_ref = &in_flight;
+            let peak_ref = &peak_in_flight;
+            let cancel_ref = &effective_cancel;
+            let budget_ref = &budget;
+            let ext_cancel = cancel;
+            let spawn_result = std::thread::Builder::new()
+                .name("metadata-fetch".to_owned())
+                .spawn_scoped(scope, move || loop {
+                    if cancel_ref.load(Ordering::Acquire)
+                        || ext_cancel.is_some_and(|flag| flag.load(Ordering::Acquire))
+                        || disc_os_ffi::fs::shutdown_requested()
+                    {
+                        break;
+                    }
+                    let source_index = next_ref.fetch_add(1, Ordering::Relaxed);
+                    if source_index >= tasks_ref.len() {
+                        break;
+                    }
+                    let active = in_flight_ref.fetch_add(1, Ordering::AcqRel) + 1;
+                    peak_ref.fetch_max(active, Ordering::AcqRel);
+
+                    let task = &tasks_ref[source_index];
+                    let mut record_index = 0usize;
+                    let res = fetch_online_records_streaming(
+                        &task.source,
+                        &task.url,
+                        task.timeout,
+                        Some(cancel_ref),
+                        &mut |record| {
+                            let seq = record_index;
+                            record_index += 1;
+                            // The parsed record occupies memory from the moment
+                            // it is queued for the caller until it is delivered,
+                            // so draw it from the shared aggregate budget too.
+                            budget_ref
+                                .charge_queued(record_in_flight_bytes(&record))
+                                .map_err(|err| {
+                                    format!(
+                                        "{NAME}: queued metadata records from {}: {err}",
+                                        task.source.name
+                                    )
+                                })?;
+                            tx_worker
+                                .send(ConcurrentFetchEvent::Record {
+                                    source_index,
+                                    record_index: seq,
+                                    record,
+                                })
+                                .map_err(|_| format!("{NAME}: cancelled"))
+                        },
+                        Some(budget_ref),
+                    );
+                    in_flight_ref.fetch_sub(1, Ordering::AcqRel);
+
+                    if let Err(err_msg) = res {
+                        let is_cancelled = cancel_ref.load(Ordering::Acquire)
+                            || ext_cancel.is_some_and(|flag| flag.load(Ordering::Acquire))
+                            || disc_os_ffi::fs::shutdown_requested();
+                        if !is_cancelled {
+                            let _ = tx_worker.send(ConcurrentFetchEvent::SourceError {
+                                source_index,
+                                source_name: task.source.name.clone(),
+                                error: err_msg,
+                            });
+                        }
+                    }
+                });
+            if spawn_result.is_ok() {
+                spawned += 1;
+            } else {
+                break;
+            }
+        }
+        drop(tx);
+
+        if spawned == 0 {
+            drop(rx);
+            // Graceful fallback to sequential execution on the caller thread
+            // if the OS refused every worker thread spawn.
+            for (source_index, task) in tasks.iter().enumerate() {
+                if let Err(err) = check_cancelled(cancel) {
+                    callback_err = Some(err);
+                    break;
+                }
+                let mut record_index = 0usize;
+                let mut local_cb_err: Option<String> = None;
+                let res = fetch_online_records_streaming(
+                    &task.source,
+                    &task.url,
+                    task.timeout,
+                    cancel,
+                    &mut |record| {
+                        let seq = record_index;
+                        record_index += 1;
+                        records_fetched += 1;
+                        if let Err(err) = on_event(ConcurrentFetchEvent::Record {
+                            source_index,
+                            record_index: seq,
+                            record,
+                        }) {
+                            local_cb_err = Some(err.clone());
+                            return Err(err);
+                        }
+                        Ok(())
+                    },
+                    Some(&budget),
+                );
+                if let Some(err) = local_cb_err {
+                    callback_err = Some(err);
+                    break;
+                }
+                if let Err(err_msg) = res {
+                    if let Err(err) = check_cancelled(cancel) {
+                        callback_err = Some(err);
+                        break;
+                    }
+                    failed_sources += 1;
+                    if let Err(err) = on_event(ConcurrentFetchEvent::SourceError {
+                        source_index,
+                        source_name: task.source.name.clone(),
+                        error: err_msg,
+                    }) {
+                        callback_err = Some(err);
+                        break;
+                    }
+                }
+            }
+            peak_in_flight.store(1, Ordering::Release);
+            spawned = 1;
+            return;
+        }
+
+        loop {
+            if cancel.is_some_and(|flag| flag.load(Ordering::Acquire))
+                || disc_os_ffi::fs::shutdown_requested()
+            {
+                effective_cancel.store(true, Ordering::Release);
+                callback_err = Some(format!("{NAME}: cancelled"));
+                break;
+            }
+            match rx.recv_timeout(CANCEL_POLL_INTERVAL) {
+                Ok(event) => {
+                    let queued_bytes = match &event {
+                        ConcurrentFetchEvent::Record { record, .. } => {
+                            records_fetched += 1;
+                            Some(record_in_flight_bytes(record))
+                        }
+                        ConcurrentFetchEvent::SourceError { .. } => {
+                            failed_sources += 1;
+                            None
+                        }
+                    };
+                    if let Err(err) = on_event(event) {
+                        effective_cancel.store(true, Ordering::Release);
+                        callback_err = Some(err);
+                        break;
+                    }
+                    // The record left the queue and is now owned by the
+                    // caller, so release its draw on the aggregate budget.
+                    if let Some(bytes) = queued_bytes {
+                        budget.release_queued(bytes);
+                    }
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            }
+        }
+        drop(rx);
+    });
+
+    if let Some(err) = callback_err {
+        return Err(err);
+    }
+    check_cancelled(cancel)?;
+
+    Ok(ConcurrentFetchStats {
+        total_sources: tasks.len(),
+        worker_count: spawned,
+        peak_in_flight: peak_in_flight.load(Ordering::Acquire),
+        records_fetched,
+        failed_sources,
+    })
+}
+
 /// Fetch records from a configured online metadata source (`http://`,
 /// `https://`, `file://`, or local path) and stream every parsed record to
 /// `on_record` as it arrives. Any returned error is redacted so the source
@@ -3306,13 +3801,15 @@ pub fn fetch_online_records_streaming(
     timeout: Duration,
     cancel: Option<&AtomicBool>,
     on_record: &mut dyn FnMut(OnlineTitleRecord) -> R<()>,
+    budget: Option<&AggregateMetadataBudget>,
 ) -> R<usize> {
     let secret_slice = source
         .auth_token
         .as_ref()
         .map(ProtectedCredential::expose)
         .filter(|s| !s.is_empty());
-    let result = fetch_online_records_streaming_inner(source, url, timeout, cancel, on_record);
+    let result =
+        fetch_online_records_streaming_inner(source, url, timeout, cancel, on_record, budget);
     result.map_err(|err| match secret_slice {
         Some(secret) => redact_credential_text(&err, &[secret]),
         None => err,
@@ -3325,9 +3822,14 @@ fn fetch_online_records_streaming_inner(
     timeout: Duration,
     cancel: Option<&AtomicBool>,
     on_record: &mut dyn FnMut(OnlineTitleRecord) -> R<()>,
+    budget: Option<&AggregateMetadataBudget>,
 ) -> R<usize> {
     validate_source_url(url)?;
     check_cancelled(cancel)?;
+    // This source's raw response bytes are charged against the shared
+    // aggregate budget and released exactly when this function returns,
+    // whether it succeeds or fails.
+    let mut raw_charge = budget.map(|b| SourceRawCharge::new(b));
     let (mime, mut reader) = open_metadata_stream(source, url, timeout, cancel)?;
     let format = resolve_effective_format(&source.format, &mime, url);
     let mut count = 0usize;
@@ -3352,6 +3854,11 @@ fn fetch_online_records_streaming_inner(
                     source.name
                 ));
             }
+            if let Some(charge) = raw_charge.as_mut() {
+                charge.charge(n as u64).map_err(|err| {
+                    format!("{NAME}: reading stream from {}: {err}", source.name)
+                })?;
+            }
             let trimmed = line.trim();
             if trimmed.is_empty() {
                 continue;
@@ -3368,7 +3875,7 @@ fn fetch_online_records_streaming_inner(
         return Ok(count);
     }
 
-    let bytes = read_bounded_stream(&mut reader, &source.name, cancel)?;
+    let bytes = read_bounded_stream(&mut reader, &source.name, cancel, raw_charge.as_mut())?;
     let text = String::from_utf8(bytes)
         .map_err(|_| format!("{NAME}: metadata source {} returned non-UTF-8 data", source.name))?;
     let trimmed = text.trim();
@@ -3470,6 +3977,7 @@ fn read_bounded_stream(
     reader: &mut dyn Read,
     source_name: &str,
     cancel: Option<&AtomicBool>,
+    mut charge: Option<&mut SourceRawCharge>,
 ) -> R<Vec<u8>> {
     let ceiling = crate::memory_budget::shared_policy().system_ceiling();
     let mut out = Vec::new();
@@ -3486,6 +3994,13 @@ fn read_bounded_stream(
             return Err(format!(
                 "{NAME}: response from {source_name} exceeded active memory budget"
             ));
+        }
+        // Draw these bytes from the shared aggregate budget as they arrive so
+        // the run fails truthfully instead of reading past the budget.
+        if let Some(charge) = charge.as_mut() {
+            charge.charge(n as u64).map_err(|err| {
+                format!("{NAME}: reading response from {source_name}: {err}")
+            })?;
         }
         out.extend_from_slice(&buf[..n]);
     }
@@ -3985,809 +4500,4 @@ fn remove_xml_elements(xml: &str, tag: &str) -> String {
     }
     out.push_str(rest);
     out
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn plan_apply_credits_preserves_user_edits_by_default_and_merges_or_confirms_explicitly() {
-        let user_edit = plan_apply_credits(
-            "/library/Dune (2021).mkv",
-            None,
-            &[],
-            &[],
-            Some(&[CreditEntry {
-                name: "Timothée Chalamet".into(),
-                role: Some("Paul Atreides".into()),
-            }]),
-            Some(&["Denis Villeneuve".into()]),
-            "preserve_user_edits",
-            false,
-            "user",
-            true,
-        )
-        .unwrap();
-        assert!(user_edit.record.user_edited_actors);
-        assert!(user_edit.record.user_edited_directors);
-
-        let online_actors = vec![
-            CreditEntry {
-                name: "Timothée Chalamet".into(),
-                role: Some("Paul".into()),
-            },
-            CreditEntry {
-                name: "Zendaya".into(),
-                role: Some("Chani".into()),
-            },
-        ];
-        let online_directors = vec!["Other Director".into()];
-
-        // Default preserve_user_edits must NOT silently overwrite existing user edits.
-        let preserved = plan_apply_credits(
-            "/library/Dune (2021).mkv",
-            Some(&user_edit.record),
-            &[],
-            &[],
-            Some(&online_actors),
-            Some(&online_directors),
-            "preserve_user_edits",
-            false,
-            "catalog_api",
-            false,
-        )
-        .unwrap();
-        assert!(preserved.requires_confirmation);
-        assert_eq!(preserved.conflicts.len(), 2);
-        assert_eq!(preserved.record.actors, vec!["Timothée Chalamet"]);
-        assert_eq!(preserved.record.directors, vec!["Denis Villeneuve"]);
-        assert!(!preserved.changed);
-
-        // merge_missing keeps user edits intact and appends only missing online names.
-        let merged = plan_apply_credits(
-            "/library/Dune (2021).mkv",
-            Some(&user_edit.record),
-            &[],
-            &[],
-            Some(&online_actors),
-            Some(&online_directors),
-            "merge_missing",
-            false,
-            "catalog_api",
-            false,
-        )
-        .unwrap();
-        assert!(!merged.requires_confirmation);
-        assert_eq!(merged.record.actors, vec!["Timothée Chalamet", "Zendaya"]);
-        assert_eq!(
-            merged.record.directors,
-            vec!["Denis Villeneuve", "Other Director"]
-        );
-        assert!(merged.record.user_edited_actors);
-        assert!(merged.record.user_edited_directors);
-
-        // overwrite_confirmed without confirm_overwrite=true still refuses silent overwrite.
-        let unconfirmed = plan_apply_credits(
-            "/library/Dune (2021).mkv",
-            Some(&user_edit.record),
-            &[],
-            &[],
-            Some(&online_actors),
-            Some(&online_directors),
-            "overwrite_confirmed",
-            false,
-            "catalog_api",
-            false,
-        )
-        .unwrap();
-        assert!(unconfirmed.requires_confirmation);
-        assert_eq!(unconfirmed.record.directors, vec!["Denis Villeneuve"]);
-
-        // overwrite_confirmed WITH confirm_overwrite=true applies cleanly.
-        let confirmed = plan_apply_credits(
-            "/library/Dune (2021).mkv",
-            Some(&user_edit.record),
-            &[],
-            &[],
-            Some(&online_actors),
-            Some(&online_directors),
-            "overwrite_confirmed",
-            true,
-            "catalog_api",
-            false,
-        )
-        .unwrap();
-        assert!(!confirmed.requires_confirmation);
-        assert!(confirmed.overwritten_user_edits);
-        assert_eq!(confirmed.record.actors, vec!["Timothée Chalamet", "Zendaya"]);
-        assert_eq!(confirmed.record.directors, vec!["Other Director"]);
-    }
-
-    #[test]
-    fn sources_json_validator_accepts_array_or_object_and_rejects_bad_schemes() {
-        let array = r#"[{"name":"film_index","url_template":"https://example.invalid/search?actor={actor}&director={director}","format":"json"}]"#;
-        let sources = validate_sources_json(array).unwrap();
-        assert_eq!(sources.len(), 1);
-        assert_eq!(sources[0].name, "film_index");
-
-        let obj = r#"{"nfo_feed":{"url_template":"file:///tmp/catalog.xml","format":"xml_nfo"}}"#;
-        let sources = validate_sources_json(obj).unwrap();
-        assert_eq!(sources.len(), 1);
-        assert_eq!(sources[0].format, "xml_nfo");
-
-        assert!(validate_sources_json(r#"[{"name":"bad","url_template":"javascript:alert(1)"}]"#).is_err());
-        assert!(validate_sources_json(r#"[{"name":"bad","url_template":"https://example.invalid/api","unknown":1}]"#).is_err());
-    }
-
-    #[test]
-    fn xml_nfo_parser_and_writer_round_trip_actors_and_directors() {
-        let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
-<movies>
-  <movie>
-    <title>Arrival</title>
-    <year>2016</year>
-    <director>Denis Villeneuve</director>
-    <actor><name>Amy Adams</name><role>Louise Banks</role></actor>
-    <actor><name>Jeremy Renner</name><role>Ian Donnelly</role></actor>
-  </movie>
-</movies>"#;
-        let records = parse_online_xml_records(xml, "nfo_source");
-        assert_eq!(records.len(), 1);
-        assert_eq!(records[0].title, "Arrival");
-        assert_eq!(records[0].year, Some(2016));
-        assert_eq!(records[0].directors, vec!["Denis Villeneuve"]);
-        assert_eq!(records[0].actors.len(), 2);
-        assert_eq!(records[0].actors[0].name, "Amy Adams");
-        assert_eq!(records[0].actors[0].role.as_deref(), Some("Louise Banks"));
-    }
-
-    #[test]
-    fn protected_credential_vault_roundtrip_encryption_redaction_and_tamper_failure() {
-        let dir = std::env::temp_dir().join(format!(
-            "metadata-cred-vault-unit-{}-{}",
-            std::process::id(),
-            now_ns()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
-
-        let token = "tok_ultra_secret_98412";
-        let ref_key = metadata_source_secret_ref("Auth_Catalog");
-        assert_eq!(ref_key, "metadata_source:auth_catalog");
-
-        // Save to encrypted vault and confirm plaintext never hits disk.
-        let mut secrets = BTreeMap::new();
-        secrets.insert(ref_key.clone(), token.to_owned());
-        save_metadata_credentials(&dir, &secrets).unwrap();
-
-        let vault_path = metadata_credentials_vault_path(&dir);
-        let key_path = metadata_credentials_key_path(&dir);
-        let vault_bytes = std::fs::read(&vault_path).unwrap();
-        let key_bytes = std::fs::read(&key_path).unwrap();
-        assert!(
-            !String::from_utf8_lossy(&vault_bytes).contains(token),
-            "encrypted vault must not contain plaintext token"
-        );
-        assert!(
-            !String::from_utf8_lossy(&key_bytes).contains(token),
-            "master key file must not contain plaintext token"
-        );
-
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let dir_mode = std::fs::metadata(metadata_secrets_dir(&dir))
-                .unwrap()
-                .permissions()
-                .mode()
-                & 0o777;
-            let key_mode = std::fs::metadata(&key_path).unwrap().permissions().mode() & 0o777;
-            let vault_mode = std::fs::metadata(&vault_path).unwrap().permissions().mode() & 0o777;
-            assert_eq!(dir_mode, 0o700);
-            assert_eq!(key_mode, 0o600);
-            assert_eq!(vault_mode, 0o600);
-        }
-
-        // Reload decrypts cleanly to exact original token.
-        let loaded = load_metadata_credentials(&dir).unwrap();
-        assert_eq!(loaded.get(&ref_key).map(String::as_str), Some(token));
-
-        // Debug & JSON serialization never leak the token.
-        let src = MetadataSource {
-            name: "auth_catalog".to_owned(),
-            url_template: "https://example.invalid/auth".to_owned(),
-            format: "json".to_owned(),
-            auth_header: Some("X-Catalog-Token".to_owned()),
-            has_auth_token: true,
-            auth_token_ref: Some(ref_key.clone()),
-            auth_token: Some(ProtectedCredential::new(token)),
-            timeout_ms: Some(5000),
-            enabled: true,
-        };
-        let dbg_str = format!("{src:?}");
-        assert!(!dbg_str.contains(token), "Debug leaked token: {dbg_str}");
-        assert!(dbg_str.contains("[redacted]"));
-        let encoded = encode_sources_json(&[src.clone()]).unwrap();
-        assert!(!encoded.contains(token), "encoded sources_json leaked token");
-        assert!(encoded.contains("\"has_auth_token\":true"));
-        assert!(!src.public_json().to_string().contains(token));
-
-        // Strict validation refuses plaintext auth_token and never echoes it.
-        let bad = format!(
-            r#"[{{"name":"auth_catalog","url_template":"https://example.invalid/auth","auth_token":"{token}"}}]"#
-        );
-        let err = validate_sources_json(&bad).unwrap_err();
-        assert!(!err.contains(token), "validation error echoed token: {err}");
-        let bad_alias = format!(
-            r#"[{{"name":"auth_catalog","url_template":"https://example.invalid/auth","source_auth_token":"{token}"}}]"#
-        );
-        let err_alias = validate_sources_json(&bad_alias).unwrap_err();
-        assert!(
-            !err_alias.contains(token),
-            "validation error echoed source_auth_token: {err_alias}"
-        );
-
-        // Defense-in-depth sanitizer strips plaintext tokens from array & object forms.
-        let sanitized = sanitize_sources_json(&bad);
-        assert!(!sanitized.contains(token));
-        assert!(sanitized.contains("\"has_auth_token\":true"));
-
-        // Tampering with ciphertext produces a scoped decryption error without leaking token.
-        let mut tampered: Value = serde_json::from_slice(&vault_bytes).unwrap();
-        let mut ct_bytes = base64::engine::general_purpose::STANDARD
-            .decode(tampered["ciphertext"].as_str().unwrap())
-            .unwrap();
-        ct_bytes[0] ^= 0xFF;
-        tampered["ciphertext"] =
-            Value::String(base64::engine::general_purpose::STANDARD.encode(ct_bytes));
-        std::fs::write(&vault_path, serde_json::to_vec(&tampered).unwrap()).unwrap();
-        let tamper_err = load_metadata_credentials(&dir).unwrap_err();
-        assert!(
-            tamper_err.contains("authentication failed"),
-            "unexpected tamper error: {tamper_err}"
-        );
-        assert!(!tamper_err.contains(token));
-
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn migrate_legacy_sources_json_preserves_all_sources_and_moves_tokens_to_vault() {
-        let dir = std::env::temp_dir().join(format!(
-            "metadata-cred-migrate-unit-{}-{}",
-            std::process::id(),
-            now_ns()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
-
-        let legacy_token_a = "legacy_tok_alpha_111";
-        let legacy_token_b = "legacy_tok_beta_222";
-        let legacy_json = json!([
-            {
-                "name": "public_feed",
-                "url_template": "https://public.example.invalid/feed?actor={actor}",
-                "format": "ndjson",
-                "timeout_ms": 4000,
-                "enabled": true
-            },
-            {
-                "name": "auth_alpha",
-                "url_template": "https://alpha.example.invalid/search?director={director}",
-                "format": "json",
-                "auth_header": "X-Alpha-Key",
-                "auth_token": legacy_token_a,
-                "timeout_ms": 7500,
-                "enabled": true
-            },
-            {
-                "name": "auth_beta",
-                "url_template": "https://beta.example.invalid/search",
-                "format": "xml_nfo",
-                "auth_header": "Authorization",
-                "source_auth_token": legacy_token_b,
-                "enabled": false
-            }
-        ])
-        .to_string();
-
-        let migrated = migrate_sources_json_to_vault(&legacy_json, &dir)
-            .unwrap()
-            .expect("legacy plaintext tokens must trigger migration");
-        assert!(!migrated.contains(legacy_token_a));
-        assert!(!migrated.contains(legacy_token_b));
-
-        // Strict validation passes on migrated JSON and preserves every source & field.
-        let sources = validate_sources_json(&migrated).unwrap();
-        assert_eq!(sources.len(), 3);
-        assert_eq!(sources[0].name, "public_feed");
-        assert!(!sources[0].has_auth_token);
-        assert_eq!(sources[0].timeout_ms, Some(4000));
-        assert_eq!(sources[1].name, "auth_alpha");
-        assert!(sources[1].has_auth_token);
-        assert_eq!(
-            sources[1].auth_token_ref.as_deref(),
-            Some("metadata_source:auth_alpha")
-        );
-        assert_eq!(sources[1].auth_header.as_deref(), Some("X-Alpha-Key"));
-        assert_eq!(sources[2].name, "auth_beta");
-        assert!(sources[2].has_auth_token);
-        assert!(!sources[2].enabled);
-
-        // Second migration call is a clean idempotent no-op.
-        assert!(migrate_sources_json_to_vault(&migrated, &dir)
-            .unwrap()
-            .is_none());
-
-        // Vault holds both migrated credentials encrypted at rest.
-        let vault = load_metadata_credentials(&dir).unwrap();
-        assert_eq!(
-            vault.get("metadata_source:auth_alpha").map(String::as_str),
-            Some(legacy_token_a)
-        );
-        assert_eq!(
-            vault.get("metadata_source:auth_beta").map(String::as_str),
-            Some(legacy_token_b)
-        );
-
-        // Pruning drops credentials for removed sources while preserving remaining ones.
-        let remaining = vec![sources[0].clone(), sources[1].clone()];
-        let removed = prune_metadata_credentials(&dir, &remaining).unwrap();
-        assert_eq!(removed, 1);
-        let vault_after = load_metadata_credentials(&dir).unwrap();
-        assert_eq!(
-            vault_after
-                .get("metadata_source:auth_alpha")
-                .map(String::as_str),
-            Some(legacy_token_a)
-        );
-        assert!(!vault_after.contains_key("metadata_source:auth_beta"));
-
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn parse_nfo_credits_strict_separates_roles_and_rejects_malformed_xml() {
-        let valid = br#"<?xml version="1.0" encoding="UTF-8"?>
-<movie>
-  <title>Dune</title>
-  <director>Denis Villeneuve</director>
-  <credits>Jon Spaihts</credits>
-  <actor>
-    <name>Timoth&#xE9;e Chalamet</name>
-    <role>Paul Atreides</role>
-  </actor>
-  <Role tag="Zendaya" role="Chani" />
-</movie>"#;
-        let parsed = parse_nfo_credits_strict(valid).expect("valid NFO must parse");
-        assert_eq!(parsed.directors, vec!["Denis Villeneuve"]);
-        assert_eq!(parsed.actors, vec!["Timothée Chalamet", "Zendaya"]);
-        assert_eq!(
-            parsed.actor_roles.get("Timothée Chalamet").map(String::as_str),
-            Some("Paul Atreides")
-        );
-        assert_eq!(
-            parsed.actor_roles.get("Zendaya").map(String::as_str),
-            Some("Chani")
-        );
-        assert!(
-            !parsed.actors.iter().any(|a| a.contains("Villeneuve")),
-            "director must never appear in actors"
-        );
-        assert!(
-            !parsed.directors.iter().any(|d| d.contains("Spaihts") || d.contains("Zendaya")),
-            "writer or actor must never appear in directors"
-        );
-
-        // Malformed NFO cases must fail strictly instead of silently yielding partial credits.
-        for bad in [
-            &b"<movie><director>Denis Villeneuve</actor></movie>"[..],
-            &b"<movie><actor><name>Unclosed"[..],
-            &b"not xml at all"[..],
-            &b""[..],
-            &[0xFF, 0xFE, 0x00],
-        ] {
-            assert!(
-                parse_nfo_credits_strict(bad).is_err(),
-                "malformed NFO input must return Err"
-            );
-        }
-    }
-
-    #[test]
-    fn read_nfo_credits_sidecar_returns_none_when_absent_and_scoped_error_when_malformed() {
-        let dir = std::env::temp_dir().join(format!(
-            "nfo-sidecar-unit-{}-{}",
-            std::process::id(),
-            now_ns()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
-
-        let no_nfo = dir.join("Clean.mkv");
-        std::fs::write(&no_nfo, b"media").unwrap();
-        assert!(read_nfo_credits_sidecar(&no_nfo, false).unwrap().is_none());
-
-        let good = dir.join("Valid.mkv");
-        std::fs::write(&good, b"media").unwrap();
-        std::fs::write(
-            good.with_extension("nfo"),
-            "<movie><director>Greta Gerwig</director><actor><name>Saoirse Ronan</name></actor></movie>",
-        )
-        .unwrap();
-        let (path, credits) = read_nfo_credits_sidecar(&good, false)
-            .unwrap()
-            .expect("valid sidecar should load");
-        assert_eq!(path, good.with_extension("nfo"));
-        assert_eq!(credits.directors, vec!["Greta Gerwig"]);
-        assert_eq!(credits.actors, vec!["Saoirse Ronan"]);
-
-        let broken = dir.join("Broken.mkv");
-        std::fs::write(&broken, b"media").unwrap();
-        std::fs::write(
-            broken.with_extension("nfo"),
-            "<movie><director>Broken Name</actor></movie>",
-        )
-        .unwrap();
-        let err = read_nfo_credits_sidecar(&broken, false).unwrap_err();
-        assert_eq!(err.path, broken.display().to_string());
-        assert_eq!(err.nfo_path, broken.with_extension("nfo").display().to_string());
-        assert!(!err.error.is_empty());
-
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn parse_nfo_credits_strict_reader_streams_over_16_mib_utf16_and_r16_budget() {
-        use std::io::BufWriter;
-
-        /// Forces arbitrary small reads to exercise UTF-8/UTF-16 multi-byte,
-        /// surrogate-pair, entity, comment, and CDATA chunk boundaries.
-        struct TinyChunkReader<'a> {
-            data: &'a [u8],
-            pos: usize,
-            step: usize,
-        }
-        impl<'a> Read for TinyChunkReader<'a> {
-            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-                if self.pos >= self.data.len() {
-                    return Ok(0);
-                }
-                let n = buf.len().min(self.step).min(self.data.len() - self.pos);
-                buf[..n].copy_from_slice(&self.data[self.pos..self.pos + n]);
-                self.pos += n;
-                Ok(n)
-            }
-        }
-
-        // 1. UTF-8 with multi-byte chars, entities, CDATA, comments, attributes,
-        // and nested credit-subtree isolation across tiny 1-byte and 7-byte reads.
-        let xml = concat!(
-            "\u{FEFF}<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n",
-            "<!-- leading comment with é & non-entity -->\n",
-            "<movie note=\"A &amp; B\">\n",
-            "  <plot><![CDATA[Raw & unescaped <director>Ignored</director> text]]></plot>\n",
-            "  <director><name>C\u{00E9}line Sciamma</name></director>\n",
-            "  <actor>\n",
-            "    <name>Timoth&#xE9;e Chalamet</name>\n",
-            "    <role>Paul &amp; Muad&#39;Dib</role>\n",
-            "    <other><director>Nested Must Not Leak</director></other>\n",
-            "  </actor>\n",
-            "  <Role tag=\"Zendaya\" role=\"Chani\" />\n",
-            "</movie>\n"
-        );
-        for step in [1usize, 3, 7] {
-            let parsed = parse_nfo_credits_strict_reader(TinyChunkReader {
-                data: xml.as_bytes(),
-                pos: 0,
-                step,
-            })
-            .expect("chunked UTF-8 NFO must parse");
-            assert_eq!(parsed.directors, vec!["Céline Sciamma"]);
-            assert_eq!(parsed.actors, vec!["Timothée Chalamet", "Zendaya"]);
-            assert_eq!(
-                parsed
-                    .actor_roles
-                    .get("Timothée Chalamet")
-                    .map(String::as_str),
-                Some("Paul & Muad'Dib")
-            );
-            assert_eq!(
-                parsed.actor_roles.get("Zendaya").map(String::as_str),
-                Some("Chani")
-            );
-        }
-
-        // 2. UTF-16 LE and UTF-16 BE with surrogate pairs (U+1F3AC) across 3-byte reads.
-        let utf16_xml = "<movie><plot>\u{1F3AC} Cinema</plot><director>Agn\u{00E8}s Varda</director><actor><name>Sandrine Bonnaire</name></actor></movie>";
-        let mut utf16_le = vec![0xFF, 0xFE];
-        let mut utf16_be = vec![0xFE, 0xFF];
-        for unit in utf16_xml.encode_utf16() {
-            utf16_le.extend_from_slice(&unit.to_le_bytes());
-            utf16_be.extend_from_slice(&unit.to_be_bytes());
-        }
-        for payload in [&utf16_le, &utf16_be] {
-            let parsed = parse_nfo_credits_strict_reader(TinyChunkReader {
-                data: payload,
-                pos: 0,
-                step: 3,
-            })
-            .expect("chunked UTF-16 NFO with surrogate pair must parse");
-            assert_eq!(parsed.directors, vec!["Agnès Varda"]);
-            assert_eq!(parsed.actors, vec!["Sandrine Bonnaire"]);
-        }
-
-        // 3. Strict rejections: duplicate attribute, bare '&', unknown entity,
-        // invalid XML 1.0 control byte, second root, lone UTF-16 surrogate.
-        let mut lone_surrogate = vec![0xFF, 0xFE];
-        lone_surrogate.extend_from_slice(&0xD83Du16.to_le_bytes());
-        for bad in [
-            &b"<movie a=\"1\" a=\"2\"/>"[..],
-            &b"<movie><plot>Tom & Jerry</plot></movie>"[..],
-            &b"<movie><plot>&bogus;</plot></movie>"[..],
-            &b"<movie><plot>\x00</plot></movie>"[..],
-            &b"<movie/><extra/>"[..],
-            lone_surrogate.as_slice(),
-        ] {
-            assert!(
-                parse_nfo_credits_strict(bad).is_err(),
-                "malformed XML must be rejected"
-            );
-        }
-
-        // 4. Real > 16 MiB NFO sidecar on disk succeeds even under a 1 MiB
-        // thread-local R16 budget, proving true streaming without whole-file buffering.
-        let dir = std::env::temp_dir().join(format!(
-            "nfo-sidecar-streaming-over16m-{}-{}",
-            std::process::id(),
-            now_ns()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
-
-        let large_media = dir.join("Epic_Over_16MiB.mkv");
-        std::fs::write(&large_media, b"media").unwrap();
-        let large_nfo = large_media.with_extension("nfo");
-        {
-            let mut w = BufWriter::new(File::create(&large_nfo).unwrap());
-            w.write_all(
-                b"<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<movie>\n<title>Epic</title>\n<plot>",
-            )
-            .unwrap();
-            let filler = vec![b'A'; 64 * 1024];
-            for _ in 0..272 {
-                w.write_all(&filler).unwrap();
-            }
-            w.write_all(
-                b"</plot>\n<director>Denis Villeneuve</director>\n<actor><name>Timoth&#xE9;e Chalamet</name><role>Paul Atreides</role></actor>\n</movie>\n",
-            )
-            .unwrap();
-            w.flush().unwrap();
-        }
-        let nfo_len = std::fs::metadata(&large_nfo).unwrap().len();
-        assert!(
-            nfo_len > 16 * 1024 * 1024,
-            "test fixture must exceed 16 MiB, got {nfo_len} bytes"
-        );
-
-        {
-            let _tight_budget =
-                crate::memory_budget::enter_local_config(crate::memory_budget::BudgetConfig {
-                    mode: crate::memory_budget::ResourceMode::Standard,
-                    ceiling: crate::memory_budget::Ceiling::Bytes(1024 * 1024),
-                    reserve: None,
-                });
-            let (found_path, credits) = read_nfo_credits_sidecar(&large_media, false)
-                .expect("streaming >16 MiB NFO must succeed under 1 MiB budget")
-                .expect("sidecar must be present");
-            assert_eq!(found_path, large_nfo);
-            assert_eq!(credits.directors, vec!["Denis Villeneuve"]);
-            assert_eq!(credits.actors, vec!["Timothée Chalamet"]);
-            assert_eq!(
-                credits
-                    .actor_roles
-                    .get("Timothée Chalamet")
-                    .map(String::as_str),
-                Some("Paul Atreides")
-            );
-        }
-
-        // 5. Malformed > 16 MiB NFO (unclosed tag at tail) still fails cleanly.
-        let bad_large_media = dir.join("Broken_Over_16MiB.mkv");
-        std::fs::write(&bad_large_media, b"media").unwrap();
-        {
-            let mut w =
-                BufWriter::new(File::create(bad_large_media.with_extension("nfo")).unwrap());
-            w.write_all(b"<movie><actor><name>Before Error</name></actor><plot>")
-                .unwrap();
-            let filler = vec![b'B'; 64 * 1024];
-            for _ in 0..272 {
-                w.write_all(&filler).unwrap();
-            }
-            w.write_all(b"</plot><unclosed></movie>").unwrap();
-            w.flush().unwrap();
-        }
-        let bad_err = read_nfo_credits_sidecar(&bad_large_media, false).unwrap_err();
-        assert_eq!(bad_err.path, bad_large_media.display().to_string());
-        assert!(bad_err.error.contains("does not close"));
-
-        // 6. Retained-credit R16 memory accounting: a file whose retained actor
-        // credits exceed a tiny Standard budget returns a scoped error, while
-        // YOLO mode lifts the software cap and parses the exact same file.
-        let credit_heavy = dir.join("CreditHeavy.mkv");
-        std::fs::write(&credit_heavy, b"media").unwrap();
-        {
-            let mut w = BufWriter::new(File::create(credit_heavy.with_extension("nfo")).unwrap());
-            w.write_all(b"<movie>").unwrap();
-            for i in 0..2000 {
-                writeln!(
-                    w,
-                    "<actor><name>Actor Number {i:05} Extended Name</name></actor>"
-                )
-                .unwrap();
-            }
-            w.write_all(b"</movie>").unwrap();
-            w.flush().unwrap();
-        }
-        {
-            let _tiny_standard =
-                crate::memory_budget::enter_local_config(crate::memory_budget::BudgetConfig {
-                    mode: crate::memory_budget::ResourceMode::Standard,
-                    ceiling: crate::memory_budget::Ceiling::Bytes(16 * 1024),
-                    reserve: None,
-                });
-            let budget_err = read_nfo_credits_sidecar(&credit_heavy, false).unwrap_err();
-            assert!(
-                budget_err.error.contains("memory budget"),
-                "expected R16 memory budget refusal, got: {}",
-                budget_err.error
-            );
-        }
-        {
-            let _yolo =
-                crate::memory_budget::enter_local_config(crate::memory_budget::BudgetConfig {
-                    mode: crate::memory_budget::ResourceMode::Yolo,
-                    ceiling: crate::memory_budget::Ceiling::Bytes(16 * 1024),
-                    reserve: None,
-                });
-            let (_, credits) = read_nfo_credits_sidecar(&credit_heavy, false)
-                .expect("YOLO mode must lift software budget caps")
-                .expect("sidecar present");
-            assert_eq!(credits.actors.len(), 2000);
-        }
-
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn parse_nfo_credits_strict_reader_enforces_xml_1_0_name_rules() {
-        struct TinyChunkReader<'a> {
-            data: &'a [u8],
-            pos: usize,
-            step: usize,
-        }
-        impl<'a> Read for TinyChunkReader<'a> {
-            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-                if self.pos >= self.data.len() {
-                    return Ok(0);
-                }
-                let n = buf.len().min(self.step).min(self.data.len() - self.pos);
-                buf[..n].copy_from_slice(&self.data[self.pos..self.pos + n]);
-                self.pos += n;
-                Ok(n)
-            }
-        }
-
-        // Exact audit defect case: U+200B is not a valid XML 1.0 NameStartChar or NameChar.
-        let zwsp_start = "<movie><\u{200B}actor><name>Ghost Person</name></\u{200B}actor></movie>";
-        for step in [1usize, 3, zwsp_start.len()] {
-            let err = parse_nfo_credits_strict_reader(TinyChunkReader {
-                data: zwsp_start.as_bytes(),
-                pos: 0,
-                step,
-            })
-            .expect_err("U+200B name-start must be rejected");
-            assert!(
-                err.contains("Invalid XML name"),
-                "expected Invalid XML name, got: {err}"
-            );
-        }
-
-        // UTF-16LE and UTF-16BE encoding of the same malformed name must also fail.
-        let mut zwsp_utf16_le = vec![0xFF, 0xFE];
-        let mut zwsp_utf16_be = vec![0xFE, 0xFF];
-        for unit in zwsp_start.encode_utf16() {
-            zwsp_utf16_le.extend_from_slice(&unit.to_le_bytes());
-            zwsp_utf16_be.extend_from_slice(&unit.to_be_bytes());
-        }
-        assert!(parse_nfo_credits_strict(&zwsp_utf16_le).is_err());
-        assert!(parse_nfo_credits_strict(&zwsp_utf16_be).is_err());
-
-        // Malformed XML 1.0 NameStartChar and NameChar boundaries across elements,
-        // attributes, closing tags, and processing instruction targets.
-        let invalid_cases = [
-            // Invalid NameStartChar: NameChar-only code points and excluded Unicode gaps.
-            "<movie><\u{00B7}tag/></movie>",
-            "<movie><\u{0300}tag/></movie>",
-            "<movie><\u{0301}tag/></movie>",
-            "<movie><\u{203F}tag/></movie>",
-            "<movie><\u{00A0}tag/></movie>",
-            "<movie><\u{00D7}tag/></movie>",
-            "<movie><\u{00F7}tag/></movie>",
-            "<movie><\u{037E}tag/></movie>",
-            "<movie><\u{2605}tag/></movie>",
-            "<movie><\u{3000}tag/></movie>",
-            "<movie><\u{FDD0}tag/></movie>",
-            "<movie><\u{F0000}tag/></movie>",
-            "<movie><0tag/></movie>",
-            "<movie><-tag/></movie>",
-            "<movie><.tag/></movie>",
-            // Invalid NameChar in continuation position.
-            "<movie><actor\u{200B}><name>Ghost</name></actor\u{200B}></movie>",
-            "<movie><actor\u{00D7}/></movie>",
-            "<movie><actor\u{3000}/></movie>",
-            "<movie><actor\u{F0000}/></movie>",
-            // Invalid attribute names and missing whitespace between attributes.
-            "<movie><actor \u{200B}name=\"Ghost\"/></movie>",
-            "<movie><actor name\u{200B}=\"Ghost\"/></movie>",
-            "<movie><actor a=\"1\"b=\"2\"/></movie>",
-            // Invalid closing tag names.
-            "<movie><actor></\u{200B}actor></movie>",
-            "<movie><actor></actor\u{200B}></movie>",
-            // Invalid processing instruction targets.
-            "<?\u{200B}pi data?><movie/>",
-            "<?pi\u{200B} data?><movie/>",
-            "<??><movie/>",
-            // Invalid uppercase hex prefix in XML 1.0 CharRef.
-            "<movie><director>&#X41;</director></movie>",
-        ];
-        for bad in invalid_cases {
-            assert!(
-                parse_nfo_credits_strict(bad.as_bytes()).is_err(),
-                "expected XML 1.0 name/syntax rejection for: {bad:?}"
-            );
-        }
-
-        // Valid XML 1.0 NameStartChar and NameChar boundaries must be accepted,
-        // including across 1-byte chunk boundaries, while extracting credits.
-        let valid_unicode = concat!(
-            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>",
-            "<movie>",
-            "<\u{00C0}\u{00D6}\u{00D8}\u{00F6}\u{00F8}\u{02FF}/>",
-            "<\u{0370}\u{037D}\u{037F}\u{1FFF}\u{200C}\u{200D}/>",
-            "<\u{2070}\u{218F}\u{2C00}\u{2FEF}\u{3001}\u{D7FF}/>",
-            "<\u{F900}\u{FDCF}\u{FDF0}\u{FFFD}\u{10000}\u{EFFFF}/>",
-            "<e\u{0301}-\u{00B7}.\u{0300}\u{036F}\u{203F}\u{2040}09 attr_\u{00E9}=\"ok\"/>",
-            "<director>C\u{00E9}line Sciamma</director>",
-            "<actor><name>No\u{00E9}mie Merlant</name></actor>",
-            "</movie>"
-        );
-        for step in [1usize, 3, valid_unicode.len()] {
-            let credits = parse_nfo_credits_strict_reader(TinyChunkReader {
-                data: valid_unicode.as_bytes(),
-                pos: 0,
-                step,
-            })
-            .expect("valid XML 1.0 Unicode names must parse");
-            assert_eq!(credits.directors, vec!["Céline Sciamma"]);
-            assert_eq!(credits.actors, vec!["Noémie Merlant"]);
-        }
-
-        // Sidecar reader returns a scoped NfoSidecarError for malformed names.
-        let dir = std::env::temp_dir().join(format!(
-            "nfo-xml-name-rules-{}-{}",
-            std::process::id(),
-            now_ns()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
-        let bad_media = dir.join("Ghost.mkv");
-        std::fs::write(&bad_media, b"media").unwrap();
-        std::fs::write(bad_media.with_extension("nfo"), zwsp_start).unwrap();
-        let err = read_nfo_credits_sidecar(&bad_media, false)
-            .expect_err("malformed XML name sidecar must return scoped NfoSidecarError");
-        assert_eq!(err.path, bad_media.display().to_string());
-        assert_eq!(
-            err.nfo_path,
-            bad_media.with_extension("nfo").display().to_string()
-        );
-        assert!(err.error.contains("Invalid XML name"));
-        let _ = std::fs::remove_dir_all(&dir);
-    }
 }

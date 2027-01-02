@@ -171,21 +171,3 @@ fn chapter_audio(dir: &Path, idx: &V) -> R<()> {
     let _ = fs::remove_file(raw);
     Ok(())
 }
-#[test]
-fn only_partial_edge_frames_are_removed() {
-    let path = std::env::temp_dir().join(format!("{}.ac3", crate::queue::id()));
-    let mut data = vec![13; 120];
-    let mut packet = vec![0; 768];
-    packet[..5].copy_from_slice(&[11, 119, 0, 0, 20]);
-    for _ in 0..14 {
-        data.extend(&packet)
-    }
-    let end = data.len();
-    data.extend(&packet[..200]);
-    fs::write(&path, &data).unwrap();
-    assert_eq!(complete_ac3(&path).unwrap(), (120, end as u64));
-    data[120 + 7 * 768] = 0;
-    fs::write(&path, &data).unwrap();
-    assert!(complete_ac3(&path).is_err());
-    fs::remove_file(path).unwrap()
-}

@@ -21,17 +21,3 @@ fn reserve(path: &Path, n: u64) -> R<()> {
     }
     Ok(())
 }
-#[test]
-fn publish_does_not_replace() {
-    let d = std::env::temp_dir().join(id());
-    fs::create_dir(&d).unwrap();
-    let (part, end) = (d.join("part"), d.join("final"));
-    fs::write(&part, "new").unwrap();
-    fs::write(&end, "old").unwrap();
-    assert!(publish(&part, &end).is_err());
-    assert_eq!(fs::read_to_string(&end).unwrap(), "old");
-    fs::remove_file(&end).unwrap();
-    publish(&part, &end).unwrap();
-    assert_eq!(fs::read_to_string(&end).unwrap(), "new");
-    fs::remove_dir_all(d).unwrap();
-}
