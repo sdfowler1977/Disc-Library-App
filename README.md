@@ -328,8 +328,10 @@ The served `actor_director_tag_search` RPC/MCP operation accepts the same
 streaming responses. Worker count resolution follows explicit `source_workers`,
 then explicit `workers`, then `library.credits.source_workers`, then automatic
 multicore sizing. Results are assembled in deterministic source and record
-order, per-source failures are isolated in `source_errors` with
-`online_status` set to `"partial"` when any source succeeds, and in-flight
+order, per-source failures (including worker-thread panics) are isolated in
+`source_errors` with `online_status` set to `"partial"` when any source
+succeeds, `online_search` reports that all metadata sources failed together with
+each source's error when every targeted source fails, and in-flight
 metadata memory is accounted against the shared resident memory budget. Local
 library files remain untouched unless credits are explicitly applied.
 
