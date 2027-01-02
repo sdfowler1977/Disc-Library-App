@@ -239,7 +239,7 @@ pub mod media_pipeline {
     pub mod vp9;
 
     #[allow(unused_imports)]
-    pub use source::{probe, SourceKind};
+    pub use source::{probe, target_size_with_par, SourceKind};
     pub use topology::{active_memory_policy, active_topology};
     pub use types::{MarkerSpan, MediaTags};
 

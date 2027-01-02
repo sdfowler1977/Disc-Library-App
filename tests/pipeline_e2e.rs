@@ -171,7 +171,7 @@ mod media_pipeline {
     mod tests;
 
 #[allow(unused_imports)]
-pub use source::{probe, SourceKind};
+pub use source::{probe, target_size_with_par, SourceKind};
 pub use types::{MarkerSpan, MediaTags};
 // The legacy footage shim decodes AAC through the pipeline-level name.
 #[allow(unused_imports)]
