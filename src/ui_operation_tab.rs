@@ -5534,7 +5534,7 @@ fn format_audio_stem_separation_lines(response: &OperationValue) -> Vec<String> 
                 push_wrapped(
                     &mut lines,
                     format!(
-                        "Streaming window: {window_frames} STFT frames  ·  working set {working_mib:.1} MiB"
+                        "Streaming window: {window_frames} STFT frames  ·  STFT working set {working_mib:.1} MiB"
                     ),
                 );
             }
@@ -5609,7 +5609,7 @@ fn format_audio_stem_separation_lines(response: &OperationValue) -> Vec<String> 
                 push_wrapped(
                     &mut lines,
                     format!(
-                        "Streaming window: {window_frames} STFT frames  ·  working set {working_mib:.1} MiB"
+                        "Streaming window: {window_frames} STFT frames  ·  STFT working set {working_mib:.1} MiB"
                     ),
                 );
             }

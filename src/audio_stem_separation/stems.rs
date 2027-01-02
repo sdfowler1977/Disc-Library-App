@@ -1464,8 +1464,11 @@ pub struct StreamingSeparationReport {
 /// When `stream_block_samples > 0`, the window matches the caller-requested
 /// block size in STFT hops; otherwise it targets a ~10 MiB active chunk
 /// working set (64 STFT frames for default 4096-point stereo audio), keeping
-/// resident memory constant with respect to track duration while giving
-/// multicore workers plenty of independent frames per chunk.
+/// the separator's STFT working-set memory constant with respect to track
+/// duration while giving multicore workers plenty of independent frames per
+/// chunk. Total process memory stays constant only when the caller pairs this
+/// with a disk-streaming [`PcmFrameSource`] (such as RIFF WAVE); inputs that
+/// decode into an in-memory PCM buffer still retain that buffer separately.
 pub fn choose_stream_window_frames(
     total_stft_frames: usize,
     channels: usize,
@@ -1499,6 +1502,8 @@ pub fn choose_stream_window_frames(
 /// streaming window of `window_frames` STFT frames.
 ///
 /// Independent of total track duration once `total_stft_frames >= window_frames`.
+/// Covers only the separator's STFT/overlap-add working set and excludes any
+/// full-track PCM buffer retained by a decoded non-WAVE [`PcmFrameSource`].
 #[allow(clippy::too_many_arguments)]
 pub fn estimate_streaming_working_bytes(
     source_frames: usize,
@@ -1613,13 +1618,17 @@ struct FrameSpectra {
     im: Vec<f64>,
 }
 
-/// Streaming, constant-memory windowed audio stem separation.
+/// Windowed audio stem separation with a bounded, duration-independent
+/// separator working set.
 ///
 /// Processes any [`PcmFrameSource`] in bounded STFT frame windows while
 /// preserving exact leading/trailing padding, sample alignment, sliding median
 /// boundaries, stereo centre and spectral flatness evidence, four-stem and
 /// five-stem masks, optional streaming repetition analysis, and overlap-add
-/// energy normalisation.
+/// energy normalisation. Total memory is constant with respect to duration
+/// when `source` streams from disk (such as RIFF WAVE); decoded in-memory
+/// sources (such as compressed containers) still hold their decoded PCM
+/// buffer outside this working set.
 ///
 /// `on_chunk` is called in ascending sample order with `(src_chunk, stem_chunks)`:
 /// - `src_chunk`: interleaved `f32` source samples for this window

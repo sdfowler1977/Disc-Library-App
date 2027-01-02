@@ -1362,8 +1362,9 @@ impl PcmFrameSource for WavFrameSource {
 }
 
 /// Unified streaming audio source for `analyze` and `separate`: RIFF WAVE
-/// inputs stream directly from disk with O(1) memory, while compressed
-/// container inputs stream from their budgeted decoded [`Loaded`] track.
+/// inputs stream directly from disk with bounded O(1) I/O memory, while
+/// compressed and other non-WAVE inputs are currently fully decoded into a
+/// budgeted in-memory [`Loaded`] PCM track before windowed reads.
 enum StreamingInput {
     Wav {
         source: WavFrameSource,
@@ -1492,8 +1493,10 @@ impl PcmFrameSource for StreamingInput {
     }
 }
 
-/// Open an input file as a [`StreamingInput`], keeping RIFF WAVE inputs
-/// strictly on disk without allocating a full-file PCM buffer.
+/// Open an input file as a [`StreamingInput`], streaming RIFF WAVE inputs
+/// directly from disk without allocating a full-file PCM buffer. Compressed
+/// and other non-WAVE inputs are currently fully decoded via [`load`] into a
+/// budgeted in-memory [`Loaded`] track before windowed reads.
 fn open_streaming_source(path: &str, budget: &BudgetPolicy) -> R<StreamingInput> {
     reject_parent_dir(Path::new(path))?;
     let mut probe_file =
@@ -2831,7 +2834,11 @@ fn requested_stems(request: &StemRequest, mode: StemMode) -> R<Vec<Stem>> {
 }
 
 /// Report one input without writing any audio, using bounded-memory windowed
-/// streaming processing so memory stays constant with respect to duration.
+/// STFT processing. RIFF WAVE inputs stream directly from disk so total
+/// resident memory stays constant with respect to duration; compressed and
+/// other non-WAVE inputs are currently fully decoded into a budgeted in-memory
+/// PCM track before windowed analysis, so only the separator STFT working set
+/// (`estimated_working_bytes`) stays constant with respect to duration.
 fn analyze(request: &StemRequest) -> R<Value> {
     let path = request
         .input
@@ -2922,8 +2929,12 @@ fn analyze(request: &StemRequest) -> R<Value> {
     }))
 }
 
-/// Write the stems one request asks for using bounded-memory windowed
-/// streaming processing.
+/// Write the stems one request asks for using bounded-memory windowed STFT
+/// streaming processing. RIFF WAVE inputs stream directly from disk into
+/// staged WAVE outputs with constant total memory with respect to duration;
+/// compressed and other non-WAVE inputs are currently fully decoded into a
+/// budgeted in-memory PCM track before windowed separation, and non-WAVE
+/// outputs materialize one stem at a time during final encoding.
 ///
 /// Every destination is planned and checked before any audio is rendered, so a
 /// name collision, a symlink and an overwrite refusal fail fast without
@@ -3072,8 +3083,10 @@ fn separate(request: &StemRequest) -> R<Value> {
     let mut total_bytes = 0u64;
 
     let report = if out_format == OutputFormat::Wav && !peak_normalize {
-        // Single-pass O(1)-memory streaming separation directly into staged
-        // RIFF WAVE files with lockstep chunked reconstruction measurement.
+        // Single-pass bounded-window streaming separation directly into staged
+        // RIFF WAVE files with lockstep chunked reconstruction measurement
+        // (constant total memory for RIFF WAVE inputs; non-WAVE/compressed
+        // inputs retain their decoded source buffer until dropped).
         let mut writers: Vec<StreamingWavWriter> = Vec::with_capacity(plans.len());
         for plan in &plans {
             writers.push(StreamingWavWriter::create(
@@ -3118,10 +3131,12 @@ fn separate(request: &StemRequest) -> R<Value> {
         drop(analysis_lease);
         report
     } else if out_format == OutputFormat::Wav {
-        // Two-pass O(1)-memory peak-normalized WAV streaming: Pass 1 stages
-        // raw f32 PCM per stem and discovers peak; Pass 2 streams all stems
-        // in lockstep 64 KiB chunks into final WAVs while computing exact
-        // reconstruction covers against the rewound source.
+        // Two-pass bounded-window peak-normalized WAV streaming (constant total
+        // memory for RIFF WAVE inputs; non-WAVE/compressed inputs retain their
+        // decoded source buffer until dropped): Pass 1 stages raw f32 PCM per
+        // stem and discovers peak; Pass 2 streams all stems in lockstep 64 KiB
+        // chunks into final WAVs while computing exact reconstruction covers
+        // against the rewound source.
         let mut pcm_stages: Vec<StagedPcmStem> = Vec::with_capacity(plans.len());
         for plan in &plans {
             pcm_stages.push(StagedPcmStem::create(&plan.file_path, total_samples)?);
@@ -3223,9 +3238,10 @@ fn separate(request: &StemRequest) -> R<Value> {
         }
         report
     } else {
-        // Non-WAV output: Pass 1 runs O(1)-memory streaming separation once
-        // into per-stem sibling `.pcm` files; Pass 2 computes O(1) lockstep
-        // reconstruction covers and encodes one stem at a time.
+        // Non-WAV output: Pass 1 runs bounded-window streaming separation once
+        // into per-stem sibling `.pcm` files; Pass 2 computes bounded-memory
+        // lockstep reconstruction covers, drops the source, and encodes one
+        // materialized stem at a time.
         let mut pcm_stages: Vec<StagedPcmStem> = Vec::with_capacity(plans.len());
         for plan in &plans {
             pcm_stages.push(StagedPcmStem::create(&plan.file_path, total_samples)?);
