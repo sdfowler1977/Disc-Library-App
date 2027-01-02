@@ -65,7 +65,7 @@ pub const DEFAULT_MEDIA_EXTENSIONS: &[&str] = &[
     // Lossless & lossy audio formats
     "flac", "alac", "mp3", "mp2", "aac", "m4a", "m4b", "wav", "wave", "aif", "aiff", "aifc",
     "ogg", "oga", "opus", "wma", "ac3", "eac3", "dts", "mka", "caf", "wv", "ape", "mpc", "amr",
-    "pcm", "au", "snd", "pvf",
+    "pcm", "sf", "au", "snd", "pvf",
 ];
 
 /// The recognized container/bitstream signature read directly from file bytes.
@@ -125,6 +125,8 @@ pub enum MediaSignature {
     WavPack,
     /// Monkey's Audio lossless container (`.ape`).
     MonkeysAudio,
+    /// IRCAM sound file (`.sf`), big- or little-endian.
+    Ircam,
     /// Portable Voice Format voice file (`PVF1` binary or `PVF2` ASCII).
     Pvf,
     /// Sun/NeXT AU audio (`.au` / `.snd`): mu-law, A-law, big-endian PCM and
@@ -163,6 +165,7 @@ impl MediaSignature {
             Self::RealMedia => "rm",
             Self::WavPack => "wavpack",
             Self::MonkeysAudio => "ape",
+            Self::Ircam => "ircam-sf",
             Self::Pvf => "pvf",
             Self::Au => "au",
         }
@@ -197,6 +200,7 @@ impl MediaSignature {
             Self::RealMedia => "rm",
             Self::WavPack => "wv",
             Self::MonkeysAudio => "ape",
+            Self::Ircam => "sf",
             Self::Pvf => "pvf",
             Self::Au => "au",
         }
@@ -242,6 +246,18 @@ pub fn probe_magic(bytes: &[u8]) -> Option<MediaSignature> {
         && (&bytes[8..12] == b"AIFF" || &bytes[8..12] == b"AIFC")
     {
         return Some(MediaSignature::Aiff);
+    }
+    // IRCAM sound file: libsndfile's masked marker pair (`IRCAM_BE_MASK` =
+    // 0xFFFF00FF / `IRCAM_BE_MARKER` = 0x64A30000; `IRCAM_LE_MASK` =
+    // 0xFF00FFFF / `IRCAM_LE_MARKER` = 0x0000A364) ignores the varying byte
+    // (conventionally 0x01..=0x04), so the fixed disk-order bytes identify
+    // big-endian `64 A3 <xx> 00` versus little-endian `00 <xx> A3 64`.
+    if bytes.len() >= 4 {
+        if (bytes[0] == 0x64 && bytes[1] == 0xA3 && bytes[3] == 0x00)
+            || (bytes[0] == 0x00 && bytes[2] == 0xA3 && bytes[3] == 0x64)
+        {
+            return Some(MediaSignature::Ircam);
+        }
     }
     if bytes.len() >= 4 && &bytes[..4] == b"fLaC" {
         return Some(MediaSignature::Flac);
