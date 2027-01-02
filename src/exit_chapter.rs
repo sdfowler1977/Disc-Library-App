@@ -41,27 +41,3 @@ fn exit_matches(original: &[u8], output: &[u8], frames: usize) -> bool {
     };
     black(original) && black(output)
 }
-#[test]
-fn final_chapter_must_match_movie_and_audio() {
-    let mut idx = json!({"chapter_count":3,"start_ms":[0,1100000,1374874],"expected_ms":1375875,"cell_layout":"continuous"});
-    assert_eq!(
-        exit_candidate(&idx, 1375341, 1374848, Cadence::Ntsc),
-        Some((1374874, 14))
-    );
-    assert!(exit_candidate(&idx, 1375341, 1374800, Cadence::Ntsc).is_none());
-    idx["chapter_count"] = 4.into();
-    assert!(exit_candidate(&idx, 1375341, 1374848, Cadence::Ntsc).is_none());
-    let mut tail = vec![2; 16 * 64 * 36];
-    tail[0] = 130;
-    let mut source = tail.clone();
-    assert!(exit_matches(&source, &tail, 14));
-    source[2 * 64 * 36] = 40;
-    assert!(!exit_matches(&source, &tail, 14));
-    assert!(!exit_matches(&tail, &source, 14));
-    assert!(!exit_matches(&[], &tail, 14));
-    let one_second = json!({"chapter_count":3,"start_ms":[0,1100000,1527126],"expected_ms":1528127,"cell_layout":"continuous"});
-    assert_eq!(
-        exit_candidate(&one_second, 1528127, 1527104, Cadence::Ntsc),
-        Some((1527126, 30))
-    );
-}

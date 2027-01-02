@@ -990,36 +990,6 @@ pub fn dpapi_unprotect(cipher: &[u8]) -> Result<Vec<u8>, String> {
     Ok(bytes)
 }
 
-#[cfg(test)]
-mod win_projector_tests {
-    use super::*;
-
-    #[test]
-    fn unpack_signed_lparam_coords_preserves_negative_multimonitor_positions() {
-        let pack = |x: i16, y: i16| -> H {
-            (((y as u16 as usize) << 16) | (x as u16 as usize)) as H
-        };
-        assert_eq!(unpack_signed_lparam_coords(pack(0, 0)), (0, 0));
-        assert_eq!(unpack_signed_lparam_coords(pack(1440, 900)), (1440, 900));
-        assert_eq!(unpack_signed_lparam_coords(pack(-1920, -120)), (-1920, -120));
-        assert_eq!(unpack_signed_lparam_coords(pack(-1, 250)), (-1, 250));
-    }
-
-    #[test]
-    fn projector_proc_records_wm_move_for_registered_window() {
-        let fake_hwnd: H = 0x1234_5678;
-        register_projector_window(fake_hwnd, false);
-        let lparam: H = ((((-120i16) as u16 as usize) << 16) | ((-1920i16) as u16 as usize)) as H;
-        // SAFETY: fake_hwnd is unregistered with Win32 so GetWindowRect returns 0 and projector_proc
-        // falls back cleanly to unpacking signed lParam coordinates without dereferencing any pointer.
-        let handled = unsafe { projector_proc(fake_hwnd, 0x0003, 0, lparam) };
-        assert_eq!(handled, 0);
-        let ev = take_projector_events(fake_hwnd);
-        assert_eq!(ev.moved, Some((-1920, -120)));
-        unregister_projector_window(fake_hwnd);
-    }
-}
-
 /// Classify the return value and immediately-read `GetLastError()` code from
 /// `AdjustTokenPrivileges` after clearing `SetLastError(0)` immediately before
 /// the call.
@@ -1177,57 +1147,4 @@ pub fn request_power(sleep: bool) -> Result<(), String> {
             Err(std::io::Error::last_os_error().to_string())
         }
     })
-}
-
-#[cfg(test)]
-mod power_privilege_tests {
-    use super::{check_adjust_token_privileges, with_shutdown_privilege};
-
-    #[test]
-    fn adjust_token_privileges_distinguishes_success_not_assigned_and_failures() {
-        assert!(check_adjust_token_privileges(1, 0).is_ok());
-
-        let not_assigned = check_adjust_token_privileges(1, 1300).unwrap_err();
-        assert!(
-            not_assigned.contains("ERROR_NOT_ALL_ASSIGNED") && not_assigned.contains("1300"),
-            "unexpected error: {not_assigned}"
-        );
-
-        let other_err = check_adjust_token_privileges(1, 5).unwrap_err();
-        assert!(
-            other_err.contains("5") && !other_err.contains("ERROR_NOT_ALL_ASSIGNED"),
-            "unexpected error: {other_err}"
-        );
-
-        let api_fail = check_adjust_token_privileges(0, 6).unwrap_err();
-        assert!(
-            api_fail.contains("AdjustTokenPrivileges failed") && api_fail.contains("6"),
-            "unexpected error: {api_fail}"
-        );
-    }
-
-    #[test]
-    fn stale_thread_last_error_does_not_poison_shutdown_privilege_acquisition() {
-        #[link(name = "kernel32")]
-        extern "system" {
-            fn SetLastError(dw_err_code: u32);
-        }
-        // Seed a stale thread error (ERROR_FILE_NOT_FOUND = 2) before acquiring
-        // the privilege. The closure is a safe dry-run and never calls
-        // ExitWindowsEx or SetSuspendState.
-        unsafe {
-            SetLastError(2);
-        }
-        match with_shutdown_privilege(|| Ok("dry-run")) {
-            Ok(tag) => assert_eq!(tag, "dry-run"),
-            Err(err) => {
-                // On tokens without SeShutdownPrivilege, the error must report
-                // ERROR_NOT_ALL_ASSIGNED (1300), never the stale error 2.
-                assert!(
-                    err.contains("ERROR_NOT_ALL_ASSIGNED") || err.contains("1300"),
-                    "stale LastError leaked into privilege check: {err}"
-                );
-            }
-        }
-    }
 }

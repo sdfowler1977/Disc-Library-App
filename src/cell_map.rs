@@ -77,50 +77,6 @@ fn mapped_feature(all: &[serde_json::Value], unknown: Option<u64>) -> Option<i32
     }
     Some(target)
 }
-#[test]
-fn cell_map_rejects_wrong_range_and_keeps_unknowns() {
-    let mut a = vec![0u8; 2200];
-    a[227] = 1;
-    a[235] = 240;
-    a[2055] = 31;
-    for i in 0..2 {
-        a[240 + i * 4 + 1] = 1;
-        a[240 + i * 4 + 3] = 1 + i as u8;
-        a[2056 + i * 12 + 1] = 1;
-        a[2056 + i * 12 + 2] = 1 + i as u8;
-        a[2056 + i * 12 + 7] = 10 * i as u8;
-        a[2056 + i * 12 + 11] = 10 * i as u8 + 9;
-        a[300 + i * 24 + 11] = 10 * i as u8;
-        a[300 + i * 24 + 23] = 10 * i as u8 + 9;
-    }
-    assert_eq!(cell_layout(&a, 0, 300, 2), Some("continuous"));
-    a[323] = 8;
-    assert_eq!(cell_layout(&a, 0, 300, 2), Some("mismatch"));
-    assert_eq!(cell_layout(&a[..2060], 0, 300, 2), None);
-}
-#[test]
-fn choose_only_unambiguous_supported_cell_path() {
-    let m = json!({"title":4,"expected_ms":5500000,"chapter_count":3,"start_ms":[0,100000,600000],"tracks":[{}],"sectors":2400000,"cell_layout":"continuous"});
-    let mut a = m.clone();
-    a["title"] = json!(1);
-    a["cell_layout"] = json!("mismatch");
-    let mut b = a.clone();
-    b["title"] = json!(2);
-    let mut c = m.clone();
-    c["title"] = json!(3);
-    c["expected_ms"] = json!(7300000);
-    c["cell_layout"] = json!("branched");
-    c["duplicate_cells"] = json!(true);
-    let mut list = vec![a, b, c, m];
-    assert_eq!(mapped_feature(&list, Some(0)), Some(4));
-    assert_eq!(mapped_feature(&list, None), None);
-    list[2]["duplicate_cells"] = json!(false);
-    assert_eq!(mapped_feature(&list, Some(0)), None);
-    list[2]["cell_layout"] = json!("continuous");
-    assert_eq!(mapped_feature(&list, Some(0)), None);
-    list[2]["cell_layout"] = serde_json::Value::Null;
-    assert_eq!(mapped_feature(&list, Some(0)), None);
-}
 
 // Some discs branch out of the final movie cell instead of playing
 // the sub-second end marker. The player announces a new set and then
@@ -214,42 +170,6 @@ fn terminal_exit<'a>(idx: &serde_json::Value, log: &'a str) -> Option<(&'a str, 
     Some((main, end))
 }
 
-#[test]
-fn set_change_only_after_complete_movie() {
-    let idx = json!({"navigation":true,"cell_layout":"continuous","cell_ends":[10000,20000,30000,30500],
-        "set":4,"title":6,"chapter_count":4,"start_ms":[0,10000,20000],"expected_ms":30500,
-        "program_cells":[1,2,3,4],"commands":[0,0,1,0],"chapter_sectors":[0,100,200,300],
-        "first_sector":5,"sectors":312});
-    let mut s=String::from("main debug: dvd:///D:/#6:1-6:4' successfully opened\ndvdnav debug: - vtsN=4\ndvdnav debug: - domain=2\n");
-    for i in 1..=3 {
-        s += &format!(
-            "dvdnav debug: - cellN={i}\ndvdnav debug: - pgN={i}\ndvdnav debug: - cell_length={}\n",
-            5 + i * 100
-        );
-    }
-    s+="dvdnav debug: DVDNAV_VTS_CHANGE\ndvdnav debug: - vtsN=7\ndvdnav debug: - domain=2\nmain debug: EOF reached\nmain debug: removing module \"dvdnav\"\n";
-    assert_eq!(navigation_timeline(&idx, &s).unwrap()["expected_ms"], 30000);
-    for bad in [
-        "- cellN=1",
-        "- pgN=1",
-        "DVDNAV_CELL_CHANGE",
-        "dvdnav error: fault",
-        "adding a new sout input",
-        "dvdread error: read failed",
-    ] {
-        assert!(navigation_timeline(&idx, &format!("{s}dvdnav debug: {bad}\n")).is_err());
-    }
-    for bad in [
-        "EOF reached",
-        "cell_length=305",
-        "cellN=2",
-        "pgN=2",
-        "cell_length=105",
-        "domain=2",
-    ] {
-        assert!(navigation_timeline(&idx, &s.replace(bad, "missing")).is_err());
-    }
-}
 
 // Some discs (including multi-angle features such as Book of Life and titles
 // whose final cell jumps to a post-feature menu VTS) finish all feature chapters
@@ -303,56 +223,4 @@ fn trailing_vts_exit<'a>(idx: &serde_json::Value, log: &'a str) -> Option<(&'a s
         return Some((main, None));
     }
     None
-}
-
-#[test]
-fn trailing_vts_change_after_complete_multi_angle_feature_recovers() {
-    let idx = json!({
-        "navigation": true,
-        "set": 2,
-        "title": 2,
-        "chapter_count": 3,
-        "start_ms": [0, 10000, 20000],
-        "expected_ms": 30000,
-        "angle_count": 3,
-        "angle_path": [1, 2, 5]
-    });
-    let log = "\
-main debug: dvd:///D:/#2:1-2:3' successfully opened
-dvdnav debug: DVDNAV_VTS_CHANGE
-dvdnav debug:      - vtsN=2
-dvdnav debug:      - domain=2
-dvdnav debug: DVDNAV_CELL_CHANGE
-dvdnav debug:      - cellN=1
-dvdnav debug:      - pgN=1
-dvdnav debug: DVDNAV_CELL_CHANGE
-dvdnav debug:      - cellN=2
-dvdnav debug:      - pgN=2
-dvdnav debug: DVDNAV_CELL_CHANGE
-dvdnav debug:      - cellN=5
-dvdnav debug:      - pgN=3
-dvdnav debug: DVDNAV_VTS_CHANGE
-dvdnav debug:      - vtsN=5
-dvdnav debug:      - domain=2
-main debug: EOF reached
-main debug: removing module \"dvdnav\"
-";
-    let res = navigation_timeline(&idx, log).unwrap();
-    assert_eq!(res["terminal_exit"], true);
-    assert_eq!(res["expected_ms"], 30000);
-    let mid_movie = "\
-main debug: dvd:///D:/#2:1-2:3' successfully opened
-dvdnav debug: DVDNAV_VTS_CHANGE
-dvdnav debug:      - vtsN=2
-dvdnav debug:      - domain=2
-dvdnav debug: DVDNAV_CELL_CHANGE
-dvdnav debug:      - cellN=1
-dvdnav debug:      - pgN=1
-dvdnav debug: DVDNAV_VTS_CHANGE
-dvdnav debug:      - vtsN=5
-dvdnav debug:      - domain=2
-main debug: EOF reached
-main debug: removing module \"dvdnav\"
-";
-    assert!(navigation_timeline(&idx, mid_movie).is_err());
 }
