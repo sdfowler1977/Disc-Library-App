@@ -375,7 +375,7 @@ pub fn parse(bytes: &[u8]) -> Result<AuHeader, String> {
 /// Expand one ITU-T G.711 mu-law sample to 16-bit linear PCM. The stored byte
 /// is complemented on receipt; the sign, 3-bit exponent and 4-bit mantissa then
 /// reassemble the companded magnitude per ITU-T G.711 Table 2a/2b.
-fn ulaw_to_linear16(u: u8) -> i16 {
+pub(crate) fn ulaw_to_linear16(u: u8) -> i16 {
     let u = !u;
     let sign = (u & 0x80) != 0;
     let exponent = ((u >> 4) & 0x07) as i32;
@@ -393,7 +393,7 @@ fn ulaw_to_linear16(u: u8) -> i16 {
 /// unscrambled with `0x55`; per ITU-T G.711 Table 1a/1b bit 7 is 1 for positive
 /// samples and 0 for negative samples. Segment 0 is linear and the remaining
 /// segments are uniform with an exponent-driven shift.
-fn alaw_to_linear16(a: u8) -> i16 {
+pub(crate) fn alaw_to_linear16(a: u8) -> i16 {
     let u = a ^ 0x55;
     let positive = (u & 0x80) != 0;
     let exponent = ((u >> 4) & 0x07) as i32;
