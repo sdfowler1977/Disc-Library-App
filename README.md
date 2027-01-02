@@ -334,6 +334,17 @@ disc-client --discover
 
 JSON-RPC / MCP clients initialize with `initialize` + `notifications/initialized`, carry the returned `Mcp-Session-Id` header, discover operations via `tools/list`, invoke operations via `tools/call`, and optionally subscribe to `movie://queue` or `studio://events` via `resources/subscribe`.
 
+### Uploads
+
+`begin_upload` accepts the extensions `mp4`, `mkv`, `vob`, `m2ts`, `mov`, `ts`, `avi`, `wmv`, `m4v`, and `wav`, written without the leading dot, and `tools/list` advertises exactly that list. Any other extension is refused before a single byte is transferred. A `.wav` upload is an audio-only source: `get_movie_info` reports its PCM audio stream and duration with no picture geometry.
+
+```sh
+disc-client /path/to/worker.peer call begin_upload '{"size":96044,"sha256":"<sha256 of the file>","extension":"wav"}'
+disc-client /path/to/worker.peer call upload_video '{"upload_id":"<id>","offset":0,"data":"<base64>"}'
+disc-client /path/to/worker.peer call finish_upload '{"upload_id":"<id>"}'
+disc-client /path/to/worker.peer call get_movie_info '{"upload_id":"<id>"}'
+```
+
 ## Verification
 
 Run the repository quality gates:
