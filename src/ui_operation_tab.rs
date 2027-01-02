@@ -6766,6 +6766,16 @@ fn replay_gain_lines(response: &OperationValue) -> Vec<String> {
         {
             lines.push("No ReplayGain tags".into());
         }
+        if let Some(weighting) = row.get("channel_weighting") {
+            if let (Some(channels), Some(weight)) = (
+                weighting["channels"].as_u64(),
+                weighting["weight"].as_f64(),
+            ) {
+                lines.push(format!(
+                    "{channels} channels · no declared layout · weight {weight:.1} each"
+                ));
+            }
+        }
         let play = &row["playback"];
         if let Some(gain) = play["applied_gain_db"].as_f64() {
             let mode = play["used"].as_str().unwrap_or_default();
@@ -6887,6 +6897,25 @@ fn ircam_readout(response: &OperationValue) -> Vec<String> {
             response["encoding"].as_str().unwrap_or_default(),
             response["endianness"].as_str().unwrap_or_default(),
             response["gain_db"].as_f64().unwrap_or_default()),
+        format!("Track {} ch   ·   {} Hz   ·   {} frames   ·   {:.3} s",
+            response["channels"], response["sample_rate"], response["frames"],
+            response["duration_ms"].as_f64().unwrap_or_default() / 1000.0),
+        format!("{} audio tracks   ·   {} workers   ·   {} ms",
+            response["audio_tracks"], response["workers"], response["elapsed_ms"]),
+    ];
+    if let Some(output) = response["output"].as_str() {
+        push_wrapped(&mut lines, format!("Saved {}", stereo_filename(output)));
+    }
+    lines
+}
+
+fn caf_readout(response: &OperationValue) -> Vec<String> {
+    let mut lines = vec![
+        format!(
+            "CAF import   ·   {}   ·   gain {} dB",
+            response["encoding"].as_str().unwrap_or_default(),
+            response["gain_db"].as_f64().unwrap_or_default()
+        ),
         format!("Track {} ch   ·   {} Hz   ·   {} frames   ·   {:.3} s",
             response["channels"], response["sample_rate"], response["frames"],
             response["duration_ms"].as_f64().unwrap_or_default() / 1000.0),
@@ -14956,6 +14985,9 @@ fn operation_result_lines(
         if kind == "ircam_audio_import" {
             return Some((ircam_readout(resp), "Page"));
         }
+        if kind == "caf_audio_import" {
+            return Some((caf_readout(resp), "Page"));
+        }
         if kind == "audio_tremolo" {
             return Some((format_tremolo_lines(resp), "Page"));
         }
@@ -16725,6 +16757,7 @@ struct OperationPanel {
     generation: Option<std::sync::Arc<crate::generation_loss_operation::Progress>>,
     stereo_cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     ircam_cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    caf_cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     subtitle_search_cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     subtitle_library: Vec<OperationValue>,
     subtitle_cues: Vec<crate::captions_engine::Cue>,
@@ -16781,6 +16814,9 @@ impl Drop for OperationPanel {
             cancel.store(true, std::sync::atomic::Ordering::Release);
         }
         if let Some(cancel) = &self.ircam_cancel {
+            cancel.store(true, std::sync::atomic::Ordering::Release);
+        }
+        if let Some(cancel) = &self.caf_cancel {
             cancel.store(true, std::sync::atomic::Ordering::Release);
         }
         if let Some(cancel) = &self.subtitle_search_cancel {
@@ -16962,6 +16998,7 @@ impl Default for OperationPanel {
             generation: None,
             stereo_cancel: None,
             ircam_cancel: None,
+            caf_cancel: None,
             subtitle_search_cancel: None,
             subtitle_library: Vec::new(),
             subtitle_cues: Vec::new(),
@@ -17073,7 +17110,7 @@ impl OperationPanel {
                 "output" | "output_directory" | "overwrite" => {
                     editing && !self.effective_bool("in_place")
                 }
-                "workers" | "target_lufs" | "peak_mode" => {
+                "workers" | "target_lufs" | "peak_mode" | "undocumented_channels" => {
                     matches!(self.action, "analyze" | "write")
                 }
                 "playback_mode" | "preamp_db" | "prevent_clipping" | "hardware" => {
@@ -18731,6 +18768,8 @@ impl OperationPanel {
             self.remap_defaults[key].as_str().unwrap_or("")
         } else if raw.is_empty() && self.kind == "ircam_audio_import" {
             self.remap_defaults[key].as_str().unwrap_or("auto")
+        } else if raw.is_empty() && self.kind == "caf_audio_import" {
+            self.remap_defaults[key].as_str().unwrap_or("auto")
         } else if raw.is_empty() && self.kind == "conversion_profiles" {
             match key {
                 "export_format" => "xml",
@@ -18796,6 +18835,7 @@ impl OperationPanel {
                 | "generation_loss_detection"
                 | "audio_stereo_widening"
                 | "ircam_audio_import"
+                | "caf_audio_import"
         ) && editing == "output")
             || (self.kind == "replay_gain_tagging"
                 && matches!(editing.as_str(), "source" | "output" | "output_directory"))
@@ -21424,6 +21464,13 @@ impl App {
             }
             return Ok(());
         }
+        if key == "op:cancel-caf" {
+            if let Some(cancel) = &self.operation.caf_cancel {
+                cancel.store(true, std::sync::atomic::Ordering::Release);
+                self.operation.result = "Cancelling…".into();
+            }
+            return Ok(());
+        }
         if key == "op:cancel-faded-color" {
             if let Some(stop) = &self.operation.restoration_stop {
                 stop.store(true, std::sync::atomic::Ordering::Release);
@@ -22290,6 +22337,11 @@ impl App {
                 self.operation.workers.clear();
                 self.operation.bitrate.clear();
                 crate::engine_cli::ircam_panel_defaults()?
+            } else if value == "caf_audio_import" {
+                self.operation.output.clear();
+                self.operation.workers.clear();
+                self.operation.bitrate.clear();
+                crate::engine_cli::caf_panel_defaults()?
             } else if value == "audio_tremolo" {
                 self.operation.workers.clear();
                 self.operation.bitrate.clear();
@@ -24322,6 +24374,7 @@ impl App {
             let imported_audio = self.operation.kind == "four_xa_audio_import" && field == "output";
             let stereo = self.operation.kind == "audio_stereo_widening" && field == "output";
             let ircam_output = self.operation.kind == "ircam_audio_import" && field == "output";
+            let caf_output = self.operation.kind == "caf_audio_import" && field == "output";
             let album_folder =
                 self.operation.kind == "replay_gain_tagging" && field == "output_directory";
             let analysis_report = self.operation.kind == "combing_detection" && field == "report";
@@ -24378,7 +24431,7 @@ impl App {
                 "Choose the output folder".into()
             } else if stereo {
                 "Choose an output folder".into()
-            } else if ircam_output {
+            } else if ircam_output || caf_output {
                 "Choose the output file".into()
             } else if movie {
                 "Choose the movie folder".into()
@@ -24437,7 +24490,7 @@ impl App {
                     let ext = src.extension().and_then(|s| s.to_str()).unwrap_or("wav");
                     path.push(format!("{stem}-stereo.{ext}"));
                     self.operation.fields.remove("overwrite");
-                } else if ircam_output {
+                } else if ircam_output || caf_output {
                     let source = std::path::Path::new(&self.operation.source);
                     let stem = source.file_stem().and_then(|s| s.to_str()).unwrap_or("Audio");
                     let ext = match self.operation.display_choice("format") {
@@ -24610,6 +24663,7 @@ impl App {
                     | "generation_loss_detection"
                     | "audio_stereo_widening"
                     | "ircam_audio_import"
+                    | "caf_audio_import"
             ) {
                 // A retry must never silently replace a completed recording.
                 self.operation.fields.remove("overwrite");
@@ -24790,6 +24844,12 @@ impl App {
             } else if name == "ircam_audio_import" {
                 let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
                 self.operation.ircam_cancel = Some(cancel.clone());
+                thread::spawn(move || {
+                    let _ = tx.send(crate::engine_cli::operation_cancellable(&name, &payload, &cancel));
+                });
+            } else if name == "caf_audio_import" {
+                let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+                self.operation.caf_cancel = Some(cancel.clone());
                 thread::spawn(move || {
                     let _ = tx.send(crate::engine_cli::operation_cancellable(&name, &payload, &cancel));
                 });
@@ -25210,6 +25270,15 @@ impl App {
                 "workers" if default == 0 => "All available cores".into(),
                 _ => format!("Default   {default}"),
             }
+        } else if self.operation.kind == "caf_audio_import" {
+            let default = &self.operation.remap_defaults[key];
+            match key {
+                "source" => "Core Audio Format file (.caf)".into(),
+                "output" => "New file path".into(),
+                "bitrate_kbps" if default == 0 => "Automatic".into(),
+                "workers" if default == 0 => "All available cores".into(),
+                _ => format!("Default   {default}"),
+            }
         } else if self.operation.kind == "bloom_effect" {
             let default = &self.operation.remap_defaults[key];
             match key {
@@ -25443,6 +25512,7 @@ impl App {
                         | "generation_loss_detection"
                         | "audio_stereo_widening"
                         | "ircam_audio_import"
+                        | "caf_audio_import"
                 )
                 || (self.operation.kind == "library_export"
                     && self.operation.action != "embed_art"));
@@ -25509,8 +25579,10 @@ impl App {
                 &hint
             } else if let Some(path) = &compact_path {
                 path
-            } else if matches!(self.operation.kind, "audio_stereo_widening" | "ircam_audio_import")
-                && path_field
+            } else if matches!(
+                self.operation.kind,
+                "audio_stereo_widening" | "ircam_audio_import" | "caf_audio_import"
+            ) && path_field
                 && !active
                 && value.chars().count() as i32 * 10 > entry_width - 16
             {
@@ -26358,6 +26430,7 @@ impl App {
                 self.operation.versions.cancel = None;
                 self.operation.stereo_cancel = None;
                 self.operation.ircam_cancel = None;
+                self.operation.caf_cancel = None;
                 self.operation.restoration_stop = None;
                 self.operation.phaser_stop = None;
                 self.operation.bloom_cancel = None;
@@ -28531,7 +28604,8 @@ impl App {
                     let caption = if key == "hardware" { "Play on device" } else { "Replace output" };
                     format!("{caption}   ·   {}", if enabled { "On" } else { "Off" })
                 } else if (self.operation.kind == "audio_phaser"
-                    || self.operation.kind == "ircam_audio_import")
+                    || self.operation.kind == "ircam_audio_import"
+                    || self.operation.kind == "caf_audio_import")
                     && key == "overwrite"
                 {
                     format!("Replace existing file  ·  {}", if enabled { "On" } else { "Off" })
@@ -28706,9 +28780,14 @@ impl App {
                         ("audio_stereo_widening", "resource_mode") => "Resource mode".into(),
                         ("replay_gain_tagging", "resource_mode") => "Resource mode".into(),
                         ("replay_gain_tagging", "peak_mode") => "Peak measurement".into(),
+                        ("replay_gain_tagging", "undocumented_channels") => {
+                            "Unnamed channels".into()
+                        }
                         ("replay_gain_tagging", "playback_mode") => "Saved gain".into(),
                         ("ircam_audio_import", "format") => "Output format".into(),
                         ("ircam_audio_import", "resource_mode") => "Resource mode".into(),
+                        ("caf_audio_import", "format") => "Output format".into(),
+                        ("caf_audio_import", "resource_mode") => "Resource mode".into(),
                         ("audio_tremolo", "resource_mode") => "Resource mode".into(),
                         ("audio_tremolo", "mode") => "Effect".into(),
                         ("audio_tremolo", "waveform") => "Waveform".into(),
@@ -29537,6 +29616,13 @@ impl App {
                         "gain_db" => "Gain (dB)", "workers" => "CPU workers (0 = auto)",
                         _ => key,
                     }.to_owned()
+                } else if self.operation.kind == "caf_audio_import" {
+                    match key {
+                        "source" => "Source .caf file", "output" => "Output file",
+                        "format" => "Output format", "bitrate_kbps" => "Audio bitrate (kbps)",
+                        "gain_db" => "Gain (dB)", "workers" => "CPU workers (0 = auto)",
+                        _ => key,
+                    }.to_owned()
                 } else if self.operation.kind == "audio_phaser" {
                     match key {
                         "source" => "Source recording",
@@ -30108,6 +30194,7 @@ impl App {
                     | "generation_loss_detection"
                     | "audio_stereo_widening"
                     | "ircam_audio_import"
+                    | "caf_audio_import"
                     | "radio_song_history"
             );
             if numbered {
@@ -30264,6 +30351,8 @@ impl App {
                 if self.operation.action == "render" { "Save mix" } else { "Run preview" }
             } else if self.operation.kind == "ircam_audio_import" {
                 "Import audio"
+            } else if self.operation.kind == "caf_audio_import" {
+                "Import audio"
             } else if self.operation.kind == "target_quality_encoding" {
                 "Encode MP4"
             } else if self.operation.kind == "keyframe_restoration" {
@@ -30346,6 +30435,8 @@ impl App {
             self.btn(c, x + 198, submit_y, 160, 40, "op:cancel-stereo", "Cancel", 0);
         } else if self.operation.ircam_cancel.is_some() {
             self.btn(c, x + 198, submit_y, 160, 40, "op:cancel-ircam", "Cancel", 0);
+        } else if self.operation.caf_cancel.is_some() {
+            self.btn(c, x + 198, submit_y, 160, 40, "op:cancel-caf", "Cancel", 0);
         } else if self.operation.transfer_cancel.is_some() {
             self.btn(c, x + 198, submit_y, 160, 40, "op:cancel-transfer", "Cancel transfer", 0);
         } else if self.operation.bloom_cancel.is_some() {

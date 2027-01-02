@@ -24,6 +24,7 @@ use crate::quality::Quality;
 use crate::conversion_resources::{self, Profile};
 use crate::media_pipeline::compute::ConversionSchedule;
 use disc_library::audio_codecs::au;
+use disc_library::audio_codecs::caf;
 use disc_library::audio_codecs::flac::Md5;
 use disc_library::audio_codecs::ircam;
 mod pcm;
@@ -1769,6 +1770,45 @@ fn extract_audio_track(
                 channels,
                 samples: track.samples,
             },
+        });
+    }
+    // Apple Core Audio Format is recognized by its content, exactly like
+    // the library import path, so `--convert` accepts `.caf` sources.
+    if caf::looks_like_caf(&head) {
+        let bytes = conversion_resources::read(path)?;
+        let (track, file) = caf::decode_with_header(&bytes)?;
+        let channels = u16::try_from(file.format.channels).unwrap_or(1);
+        let job_bytes = (track.samples.len() * 4) as u64;
+        if let Some(job) = job {
+            job.ensure(job_bytes)?;
+        }
+        // Float sources keep the pipeline's float representation so no
+        // precision is invented or dropped early; integer sources quantize
+        // onto the grid that carries their full fidelity — 8- and 16-bit
+        // PCM and G.711 to the exact native 16-bit range, wider integers to
+        // the 24-bit ceiling the lossless path uses.
+        let (bits, float) = caf::encoding_fidelity(&file);
+        return Ok(if float {
+            ExtractedAudio::Float {
+                sample_rate: file.sample_rate_u32(),
+                channels,
+                samples: track.samples,
+            }
+        } else {
+            let (scale, low, high, bit_depth) = match bits {
+                Some(24) | Some(32) => (8_388_608.0f64, -8_388_608.0f64, 8_388_607.0f64, 24u16),
+                _ => (32_768.0f64, -32_768.0f64, 32_767.0f64, 16u16),
+            };
+            ExtractedAudio::Pcm {
+                sample_rate: file.sample_rate_u32(),
+                channels,
+                bit_depth,
+                samples: track
+                    .samples
+                    .iter()
+                    .map(|&s| (f64::from(s) * scale).round().clamp(low, high) as i32)
+                    .collect(),
+            }
         });
     }
     if disc_library::audio_codecs::pvf::looks_like_pvf(&head) {

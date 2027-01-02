@@ -240,6 +240,18 @@ pub fn measurement_weights(channels: usize) -> Vec<f64> {
     weights
 }
 
+/// The measurement weight of every channel of a layout a header never names.
+///
+/// An undocumented layout has no published surround and no named LFE, so
+/// there is nothing to down-weight or exclude: ReplayGain 2.0 and
+/// ITU-R BS.1770-4 Annex 1 weight each channel 1.0 and count all of them.
+/// Returning one weight per channel keeps the measurement truthful for
+/// layouts beyond the published 1–8 order, which [`measurement_weights`]
+/// answers with an empty vector rather than fabricating.
+pub fn undocumented_measurement_weights(channels: usize) -> Vec<f64> {
+    vec![1.0; channels]
+}
+
 /// The measurement weights of one programme layout.
 ///
 /// A standard layout takes the published weights of its channel order. Any

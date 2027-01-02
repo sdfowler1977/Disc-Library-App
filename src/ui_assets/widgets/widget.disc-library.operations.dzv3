@@ -4,7 +4,7 @@
   "id": "widget.disc-library.operations",
   "surface_identity": "page.disc-library.operations",
   "title": "Operations",
-  "content_digest": "sha256:15e8a263a1ed508081b65c378deed7c4a91dd4d66ae504d92278f107299e8565",
+  "content_digest": "sha256:f8b5af5a532ec7d40429b1d44af2d68de0690c41fdea2abe974bc017731777be",
   "controls": {
     "teletext_subtitles": {
       "label": "Teletext subtitles",
@@ -2043,6 +2043,7 @@
         "overwrite:bool",
         "target_lufs:float",
         "peak_mode:choice:sample|true_peak",
+        "undocumented_channels:choice:equal|require_layout",
         "playback_mode:choice:track|album|off",
         "preamp_db:float",
         "prevent_clipping:bool",
@@ -5302,6 +5303,19 @@
     },
     "ircam_audio_import": {
       "label": "IRCAM audio import",
+      "fields": [
+        "source:path",
+        "output:path",
+        "format:choice:auto|wav|flac|aiff|aifc|m4a|alac|mp3|mp2|aac|ac3|ogg|opus",
+        "bitrate_kbps:uint",
+        "gain_db:float",
+        "workers:uint",
+        "resource_mode:choice:auto|standard|performance|yolo",
+        "overwrite:bool"
+      ]
+    },
+    "caf_audio_import": {
+      "label": "CAF audio import",
       "fields": [
         "source:path",
         "output:path",
