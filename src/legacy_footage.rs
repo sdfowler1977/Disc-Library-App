@@ -631,11 +631,11 @@ fn read_avi_budgeted(
 
 fn read_flv(path: &Path) -> Result<Clip, String> {
     use disc_library::media_pipeline::flv_audio::{
-        format_fourcc, parse_enhanced_audio_tag, parse_on_metadata_audio_track_map,
-        FlvAudioTrackMeta, AUDIO_PACKET_CODED_FRAMES, AUDIO_PACKET_MULTICHANNEL_CONFIG,
-        AUDIO_PACKET_SEQUENCE_END, AUDIO_PACKET_SEQUENCE_START, LEGACY_SOUND_RATES_HZ,
-        SOUND_FORMAT_AAC, SOUND_FORMAT_EX_HEADER, SOUND_FORMAT_MP3, SOUND_FORMAT_PCM_BE,
-        SOUND_FORMAT_PCM_LE,
+        format_fourcc, parse_enhanced_audio_tag_scoped, parse_on_metadata_audio_track_map,
+        EnhancedAudioTagOutcome, FlvAudioTrackMeta, AUDIO_PACKET_CODED_FRAMES,
+        AUDIO_PACKET_MULTICHANNEL_CONFIG, AUDIO_PACKET_SEQUENCE_END, AUDIO_PACKET_SEQUENCE_START,
+        LEGACY_SOUND_RATES_HZ, SOUND_FORMAT_AAC, SOUND_FORMAT_EX_HEADER, SOUND_FORMAT_MP3,
+        SOUND_FORMAT_PCM_BE, SOUND_FORMAT_PCM_LE,
     };
 
     struct EnhancedFlvAudioTrack {
@@ -715,7 +715,10 @@ fn read_flv(path: &Path) -> Result<Clip, String> {
             let format = flags >> 4;
             match format {
                 SOUND_FORMAT_EX_HEADER => {
-                    let segments = parse_enhanced_audio_tag(payload)?;
+                    let segments = match parse_enhanced_audio_tag_scoped(payload)? {
+                        EnhancedAudioTagOutcome::Segments(segments) => segments,
+                        EnhancedAudioTagOutcome::MalformedSequenceEnd(_) => Vec::new(),
+                    };
                     for seg in segments {
                         if !matches!(
                             &seg.fourcc,

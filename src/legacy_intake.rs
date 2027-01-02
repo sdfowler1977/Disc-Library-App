@@ -1271,7 +1271,7 @@ fn read_flv_metadata(body: &[u8]) -> Option<FlvMetadata> {
 
 /// Decode sample rate and channel count from a 2-byte ISO 14496-3 AAC
 /// `AudioSpecificConfig`.
-fn aac_specific_config_info(asc: &[u8]) -> Option<(u32, u32)> {
+pub fn aac_specific_config_info(asc: &[u8]) -> Option<(u32, u32)> {
     const RATES: [u32; 13] = [
         96_000, 88_200, 64_000, 48_000, 44_100, 32_000, 24_000, 22_050, 16_000, 12_000, 11_025,
         8_000, 7_350,
@@ -1291,7 +1291,7 @@ fn aac_specific_config_info(asc: &[u8]) -> Option<(u32, u32)> {
 }
 
 /// The picture size an advanced video coding configuration record states.
-fn avc_config_size(body: &[u8]) -> Option<(u32, u32)> {
+pub fn avc_config_size(body: &[u8]) -> Option<(u32, u32)> {
     // A configuration record follows the five byte tag header of the tag.
     let record = body.get(5..)?;
     if record.len() < 10 || record[0] != 1 {
@@ -1780,38 +1780,46 @@ fn probe_flv(path: &Path, size: u64) -> R<LegacySurvey> {
                     let r = walker.read_body(&tag, &mut body);
                     budget.release(tag.size);
                     r?;
-                    if let Ok(segments) =
-                        crate::media_pipeline::flv_audio::parse_enhanced_audio_tag(&body)
+                    match crate::media_pipeline::flv_audio::parse_enhanced_audio_tag_scoped(&body)?
                     {
-                        for seg in segments {
-                            let track =
-                                enhanced_audio.entry(seg.track_id).or_insert_with(|| LegacyAudio {
-                                    codec: match &seg.fourcc {
-                                        b"mp4a" => LegacyCodec::Aac,
-                                        b"Opus" => LegacyCodec::Opus,
-                                        b".mp3" => LegacyCodec::Mp3,
-                                        b"ac-3" => LegacyCodec::Ac3,
-                                        _ => LegacyCodec::Other,
+                        crate::media_pipeline::flv_audio::EnhancedAudioTagOutcome::Segments(
+                            segments,
+                        ) => {
+                            for seg in segments {
+                                let track = enhanced_audio.entry(seg.track_id).or_insert_with(
+                                    || LegacyAudio {
+                                        codec: match &seg.fourcc {
+                                            b"mp4a" => LegacyCodec::Aac,
+                                            b"Opus" => LegacyCodec::Opus,
+                                            b".mp3" => LegacyCodec::Mp3,
+                                            b"ac-3" => LegacyCodec::Ac3,
+                                            _ => LegacyCodec::Other,
+                                        },
+                                        label: crate::media_pipeline::flv_audio::format_fourcc(
+                                            seg.fourcc,
+                                        ),
+                                        sample_rate: None,
+                                        channels: None,
+                                        // Standard decoded PCM bit depth for compressed FLV audio tracks.
+                                        bits: Some(16),
                                     },
-                                    label: crate::media_pipeline::flv_audio::format_fourcc(
-                                        seg.fourcc,
-                                    ),
-                                    sample_rate: None,
-                                    channels: None,
-                                    // Standard decoded PCM bit depth for compressed FLV audio tracks.
-                                    bits: Some(16),
-                                });
-                            if seg.packet_type
-                                == crate::media_pipeline::flv_audio::AUDIO_PACKET_SEQUENCE_START
-                                && &seg.fourcc == b"mp4a"
-                            {
-                                let cfg = &body[seg.body_offset..seg.body_offset + seg.body_len];
-                                if let Some((sr, ch)) = aac_specific_config_info(cfg) {
-                                    track.sample_rate = Some(sr);
-                                    track.channels = Some(ch);
+                                );
+                                if seg.packet_type
+                                    == crate::media_pipeline::flv_audio::AUDIO_PACKET_SEQUENCE_START
+                                    && &seg.fourcc == b"mp4a"
+                                {
+                                    let cfg =
+                                        &body[seg.body_offset..seg.body_offset + seg.body_len];
+                                    if let Some((sr, ch)) = aac_specific_config_info(cfg) {
+                                        track.sample_rate = Some(sr);
+                                        track.channels = Some(ch);
+                                    }
                                 }
                             }
                         }
+                        crate::media_pipeline::flv_audio::EnhancedAudioTagOutcome::MalformedSequenceEnd(
+                            _,
+                        ) => {}
                     }
                     continue;
                 }
@@ -1905,6 +1913,8 @@ fn demux_flv(path: &Path, size: u64) -> R<Vec<FramePacket>> {
         return Err("The Flash file states a header that is too short".into());
     }
     let mut walker = FlvWalker::new(path, data_offset, size)?;
+    let mut budget = IntakeBudgetTracker::from_active_policy();
+    let mut body = Vec::new();
     let mut packets = Vec::new();
     let mut video_frame = 0u64;
     let mut audio_frame = 0u64;
@@ -1959,34 +1969,50 @@ fn demux_flv(path: &Path, size: u64) -> R<Vec<FramePacket>> {
                 video_frame += 1;
             }
             8 => {
-                // Read the 7-byte Enhanced RTMP v2 multitrack header prefix (`ENHANCED_MULTITRACK_HEADER_LEN`).
-                let mut prefix =
-                    [0u8; crate::media_pipeline::flv_audio::ENHANCED_MULTITRACK_HEADER_LEN];
+                let mut prefix = [0u8; 1];
                 let got = walker.read_prefix(&tag, &mut prefix)?;
-                let track_idx = if got > 0
+                if got > 0
                     && (prefix[0] >> 4)
                         == crate::media_pipeline::flv_audio::SOUND_FORMAT_EX_HEADER
                 {
-                    if let Some((_, tid, _)) =
-                        crate::media_pipeline::flv_audio::peek_enhanced_audio_header(&prefix[..got])
+                    budget.reserve(tag.size, "FLV enhanced audio tag")?;
+                    let r = walker.read_body(&tag, &mut body);
+                    budget.release(tag.size);
+                    r?;
+                    match crate::media_pipeline::flv_audio::parse_enhanced_audio_tag_scoped(&body)?
                     {
-                        u32::from(tid)
-                    } else {
-                        0
+                        crate::media_pipeline::flv_audio::EnhancedAudioTagOutcome::Segments(
+                            segments,
+                        ) => {
+                            for seg in segments {
+                                packets.push(FramePacket::plain(
+                                    audio_frame,
+                                    PacketKind::Audio,
+                                    Some(u32::from(seg.track_id)),
+                                    tag.offset,
+                                    tag.size,
+                                    true,
+                                    Some(tag.timestamp_ms),
+                                ));
+                                audio_frame += 1;
+                            }
+                        }
+                        crate::media_pipeline::flv_audio::EnhancedAudioTagOutcome::MalformedSequenceEnd(
+                            _,
+                        ) => {}
                     }
                 } else {
-                    0
-                };
-                packets.push(FramePacket::plain(
-                    audio_frame,
-                    PacketKind::Audio,
-                    Some(track_idx),
-                    tag.offset,
-                    tag.size,
-                    true,
-                    Some(tag.timestamp_ms),
-                ));
-                audio_frame += 1;
+                    packets.push(FramePacket::plain(
+                        audio_frame,
+                        PacketKind::Audio,
+                        Some(0),
+                        tag.offset,
+                        tag.size,
+                        true,
+                        Some(tag.timestamp_ms),
+                    ));
+                    audio_frame += 1;
+                }
             }
             _ => {}
         }
@@ -7438,10 +7464,25 @@ fn build_streaming_plan(
                                 .map_err(|e| format!("Cannot read FLV audio tag: {e}"))?;
                             let got = read_partial(file, &mut tag_buf)?;
                             tag_buf.truncate(got);
-                            crate::media_pipeline::flv_audio::parse_enhanced_audio_tag(&tag_buf)
+                            crate::media_pipeline::flv_audio::parse_enhanced_audio_tag_scoped(
+                                &tag_buf,
+                            )
                         })();
                         let parsed = match parse_result {
-                            Ok(segs) => segs,
+                            Ok(
+                                crate::media_pipeline::flv_audio::EnhancedAudioTagOutcome::Segments(
+                                    segs,
+                                ),
+                            ) => segs,
+                            Ok(
+                                crate::media_pipeline::flv_audio::EnhancedAudioTagOutcome::MalformedSequenceEnd(
+                                    _,
+                                ),
+                            ) => {
+                                drop(tag_buf);
+                                budget.release(tag_len as u64);
+                                continue;
+                            }
                             Err(err) => {
                                 drop(tag_buf);
                                 budget.release(tag_len as u64);
