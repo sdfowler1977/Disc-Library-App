@@ -1,17 +1,18 @@
 //! Unified pure-Rust multi-format audio and media container I/O.
 //!
 //! Reads and writes the full supported audio and container union (WAV, FLAC,
-//! ALAC, M4A, MP3, MP2, AAC, AC-3, AIFF/AIFC, OGG Vorbis, Opus, MP4, MKV, MOV,
-//! plus legacy video/audio containers via `footage::read`), preserves all
-//! audio tracks with English ordered first and default, preserves video streams
-//! intact across MP4/MKV/MOV outputs, and verifies every written output's real
-//! container and codec bytes against its requested format and extension.
+//! ALAC, M4A, MP3, MP2, AAC, AC-3, AIFF/AIFC, IRCAM .sf, OGG Vorbis, Opus,
+//! MP4, MKV, MOV, plus legacy video/audio containers via `footage::read`),
+//! preserves all audio tracks with English ordered first and default,
+//! preserves video streams intact across MP4/MKV/MOV outputs, and verifies
+//! every written output's real container and codec bytes against its
+//! requested format and extension.
 
 use std::fs;
 use std::path::Path;
 
 use disc_library::audio_codecs::{
-    aiff, alac, au, flac, mpeg_audio, ogg, opus, order_english_first, pvf, resample_f32,
+    aiff, alac, au, flac, ircam, mpeg_audio, ogg, opus, order_english_first, pvf, resample_f32,
     AudioFormat,
     PcmTrack,
 };
@@ -24,7 +25,10 @@ use crate::media_pipeline::{
     containers,
     h264::{strip_non_playback_sei, RealH264Encoder},
     metadata,
-    mkv::{self, strip_hevc_non_playback_sei, MkvAudioTrack, MkvPacket, MkvVideoTrack},
+    mkv::{
+        self, strip_hevc_non_playback_sei, MkvAudioTrack, MkvPacket, MkvSubtitleTrack,
+        MkvVideoTrack,
+    },
     mp4::{self, AudioTrackSpec, Mp4Brand, Mp4Writer},
     types::MediaTags,
 };
@@ -312,12 +316,21 @@ pub(crate) fn render_loop(
         encoded.durations.fill(den);
         match format {
             Some(AudioFormat::Mp4) => {
-                write_isobmff(output, Mp4Brand::Isom, false, Some(&encoded), &audio, None, 0)?
+                write_isobmff(output, Mp4Brand::Isom, false, Some(&encoded), &audio, None, 0, None)?
             }
             Some(AudioFormat::Mov) => {
-                write_isobmff(output, Mp4Brand::QuickTime, true, Some(&encoded), &audio, None, 0)?
+                write_isobmff(
+                    output,
+                    Mp4Brand::QuickTime,
+                    true,
+                    Some(&encoded),
+                    &audio,
+                    None,
+                    0,
+                    None,
+                )?
             }
-            Some(AudioFormat::Mkv) => write_matroska(output, Some(&encoded), &audio, None)?,
+            Some(AudioFormat::Mkv) => write_matroska(output, Some(&encoded), &audio, None, None)?,
             _ => return Err("Select a movie container for the clip".into()),
         }
     }
@@ -906,7 +919,13 @@ fn read_media_inner(
         return finish_audio(vec![crate::footage::pcm_from_mp2(&bytes)?]);
     }
 
-    // 11. Portable Voice Format (PVF1 binary or PVF2 ASCII text header)
+    // 11. IRCAM sound file (masked marker pair, big- or little-endian)
+    if ircam::looks_like_ircam(prefix) {
+        let bytes = crate::conversion_resources::read(path)?;
+        return finish_audio(vec![pcm_to_soundtrack(ircam::decode_ircam(&bytes)?)]);
+    }
+
+    // 12. Portable Voice Format (PVF1 binary or PVF2 ASCII text header)
     if pvf::looks_like_pvf(prefix) {
         let bytes = crate::conversion_resources::read(path)?;
         return finish_audio(vec![pcm_to_soundtrack(pvf::decode_pvf(&bytes)?)]);
@@ -1000,6 +1019,7 @@ fn write_isobmff(
     tracks: &[Soundtrack],
     default_flags: Option<&[bool]>,
     bitrate_kbps: u32,
+    subtitle: SubtitleTrack<'_>,
 ) -> Result<(), String> {
     let (w, h, fps_int) = match video {
         Some(v) => {
@@ -1078,6 +1098,32 @@ fn write_isobmff(
         }
     }
 
+    if let Some((name, cues)) = subtitle {
+        let language = tracks.first().map(|track| track.language).unwrap_or(*b"und");
+        let idx = writer.add_text_subtitle(mp4::SubtitleTrackSpec {
+            name: name.to_owned(),
+            language_iso639_2: language,
+            width: w,
+            height: h,
+            palette_yuv: [0u8; 64],
+            enabled: true,
+        });
+        for (start_ms, end_ms, text) in cues {
+            // 3GPP TS 26.245 §5.17 tx3g timed-text sample begins with a 16-bit big-endian byte length.
+            let length = u16::try_from(text.len()).map_err(|_| {
+                format!(
+                    "The subtitle line at {start_ms} ms is wider than the timed-text record carries"
+                )
+            })?;
+            let mut sample = Vec::with_capacity(2 + text.len());
+            sample.extend_from_slice(&length.to_be_bytes());
+            sample.extend_from_slice(text.as_bytes());
+            // ISO/IEC 14496-12 stts requires a positive sample duration (>= 1 tick at 1000 Hz timescale).
+            let duration = end_ms.saturating_sub(*start_ms).max(1);
+            writer.write_subtitle_sample(idx, *start_ms, duration, &sample)?;
+        }
+    }
+
     writer.finish()
 }
 
@@ -1086,6 +1132,7 @@ fn write_matroska(
     video: Option<&CompressedVideo>,
     tracks: &[Soundtrack],
     default_flags: Option<&[bool]>,
+    subtitle: SubtitleTrack<'_>,
 ) -> Result<(), String> {
     let mkv_video = video.map(|v| {
         let mut ts_ticks = 0u64;
@@ -1164,7 +1211,30 @@ fn write_matroska(
         });
     }
 
-    mkv::write_mkv(path, mkv_video.as_ref(), &mkv_audio)
+    let mut mkv_subtitles = Vec::new();
+    if let Some((sub_name, cues)) = subtitle {
+        let mut packets = Vec::with_capacity(cues.len());
+        for (start_ms, end_ms, text) in cues {
+            // RFC 9559 §5.1.4.1.24 Matroska BlockDuration is positive (>= 1 tick at 1 ms TimestampScale).
+            let duration_ms = end_ms.saturating_sub(*start_ms).max(1);
+            packets.push(MkvPacket {
+                timestamp_ms: *start_ms,
+                duration_ms,
+                keyframe: true,
+                data: text.as_bytes().to_vec(),
+            });
+        }
+        mkv_subtitles.push(MkvSubtitleTrack {
+            codec_id: "S_TEXT/UTF8".to_owned(),
+            codec_private: Vec::new(),
+            language: *b"und",
+            name: clean_track_name(sub_name),
+            default_track: true,
+            packets,
+        });
+    }
+
+    mkv::write_mkv_with_subtitles(path, mkv_video.as_ref(), &mkv_audio, &mkv_subtitles)
 }
 
 /// Verified receipt returned after writing and re-probing an output media file on disk.
@@ -1427,7 +1497,41 @@ pub fn write_media(
     format_opt: Option<&str>,
     bitrate_kbps: u32,
 ) -> Result<WriteReceipt, String> {
-    write_media_scheduled(path, program, true, None, format_opt, bitrate_kbps)
+    write_media_scheduled(path, program, true, None, format_opt, bitrate_kbps, None)
+}
+
+/// Write a `MediaProgram` with one embedded timed-text subtitle track.
+///
+/// The subtitle track muxes as MP4/MOV `sbtl`/`tx3g` timed text or Matroska
+/// `S_TEXT/UTF8`; every other format refuses it. `subtitle` names the track
+/// and carries `(start_ms, end_ms, text)` triples in presentation order.
+pub fn write_media_with_subtitles(
+    path: &Path,
+    program: &MediaProgram,
+    subtitle_name: &str,
+    subtitle: &[(u64, u64, String)],
+    format_opt: Option<&str>,
+) -> Result<WriteReceipt, String> {
+    let format = AudioFormat::resolve_output(path, format_opt)?;
+    if !matches!(
+        format,
+        AudioFormat::Mp4 | AudioFormat::Mov | AudioFormat::Mkv
+    ) {
+        return Err(format!(
+            "A timed-text subtitle track muxes into MP4, MOV, or MKV, but {} resolves to {}",
+            path.display(),
+            format.extension()
+        ));
+    }
+    write_media_scheduled(
+        path,
+        program,
+        true,
+        None,
+        format_opt,
+        0,
+        Some((subtitle_name, subtitle)),
+    )
 }
 
 /// Write a `MediaProgram` while preserving the caller's exact track order and
@@ -1447,8 +1551,13 @@ pub fn write_media_preserving_order(
         Some(default_flags),
         format_opt,
         bitrate_kbps,
+        None,
     )
 }
+
+/// The optional timed-text subtitle track: its name and its
+/// `(start_ms, end_ms, text)` samples in presentation order.
+type SubtitleTrack<'a> = Option<(&'a str, &'a [(u64, u64, String)])>;
 
 fn write_media_scheduled(
     path: &Path,
@@ -1457,6 +1566,7 @@ fn write_media_scheduled(
     default_flags: Option<&[bool]>,
     format_opt: Option<&str>,
     bitrate_kbps: u32,
+    subtitle: SubtitleTrack<'_>,
 ) -> Result<WriteReceipt, String> {
     if crate::media_pipeline::compute::ConversionSchedule::current().is_none() {
         let bytes = program
@@ -1475,6 +1585,7 @@ fn write_media_scheduled(
                 default_flags,
                 format_opt,
                 bitrate_kbps,
+                subtitle,
             )
         });
     }
@@ -1485,6 +1596,7 @@ fn write_media_scheduled(
         default_flags,
         format_opt,
         bitrate_kbps,
+        subtitle,
     )
 }
 
@@ -1495,6 +1607,7 @@ fn write_media_inner(
     default_flags: Option<&[bool]>,
     format_opt: Option<&str>,
     bitrate_kbps: u32,
+    subtitle: SubtitleTrack<'_>,
 ) -> Result<WriteReceipt, String> {
     refuse_parent_dir_segments(path, "output")?;
     if path.exists() || path.symlink_metadata().is_ok() {
@@ -1577,6 +1690,7 @@ fn write_media_inner(
             &tracks,
             default_flags,
             bitrate_kbps,
+            subtitle,
         ),
         AudioFormat::M4a => write_isobmff(
             path,
@@ -1586,6 +1700,7 @@ fn write_media_inner(
             &tracks,
             default_flags,
             bitrate_kbps,
+            subtitle,
         ),
         AudioFormat::Mp3 => {
             let bytes = mpeg_audio::encode_mp3(&soundtrack_to_pcm(primary), bitrate_kbps)?;
@@ -1631,6 +1746,7 @@ fn write_media_inner(
             &tracks,
             default_flags,
             bitrate_kbps,
+            subtitle,
         ),
         AudioFormat::Mov => write_isobmff(
             path,
@@ -1640,8 +1756,15 @@ fn write_media_inner(
             &tracks,
             default_flags,
             bitrate_kbps,
+            subtitle,
         ),
-        AudioFormat::Mkv => write_matroska(path, encoded_video.as_ref(), &tracks, default_flags),
+        AudioFormat::Mkv => write_matroska(
+            path,
+            encoded_video.as_ref(),
+            &tracks,
+            default_flags,
+            subtitle,
+        ),
     };
 
     if let Err(err) = write_res {
@@ -1655,6 +1778,19 @@ fn write_media_inner(
             return Err(err);
         }
     };
+    if subtitle.is_some() && fmt == AudioFormat::Mkv {
+        let detail = match containers::probe_matroska_detail(path) {
+            Ok(detail) => detail,
+            Err(err) => {
+                let _ = fs::remove_file(path);
+                return Err(err);
+            }
+        };
+        if detail.subtitles == 0 {
+            let _ = fs::remove_file(path);
+            return Err("MKV output verification failed: missing timed-text subtitle track".into());
+        }
+    }
     Ok(WriteReceipt {
         format: fmt,
         audio_tracks: verified_tracks,

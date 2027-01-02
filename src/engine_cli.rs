@@ -3703,6 +3703,14 @@ list, show, plan, apply, status, save, duplicate, delete, import, export and pre
                 }
             }
         }
+        "subtitle_alignment" => {
+            let allowed = crate::subtitle_alignment::FIELDS;
+            for (key, _value) in fields {
+                if !allowed.contains(&key.as_str()) {
+                    return Err(format!("Unknown subtitle_alignment field {key:?}"));
+                }
+            }
+        }
         "flanger_effect" => {
             let allowed = crate::flanger_effect::FIELDS;
             for (key, _value) in fields {
@@ -9361,6 +9369,9 @@ fn operation_defaults_inner(
     if name == "audio_stereo_widening" {
         crate::stereo_media::validate_defaults(&values)?;
     }
+    if name == "ircam_audio_import" {
+        crate::ircam_audio_import::validate_defaults(&values)?;
+    }
     if name == "au_import" {
         crate::au_import::validate_defaults(&values)?;
     }
@@ -9375,6 +9386,9 @@ fn operation_defaults_inner(
     }
     if name == "surround_upmix" {
         crate::surround_upmix::validate_defaults(&values)?;
+    }
+    if name == "subtitle_alignment" {
+        crate::subtitle_alignment::validate_defaults(&values)?;
     }
     if name == "flanger_effect" {
         crate::flanger_effect::validate_defaults(&values)?;
@@ -10301,6 +10315,10 @@ pub fn operation_cancellable(
             let x = operation_input(name, input, false)?;
             crate::composition_outputs::operation(&x, Some(cancel))
         }
+        "ircam_audio_import" => {
+            let x = operation_input(name, input, false)?;
+            crate::ircam_audio_import::operation(&x, cancel)
+        }
         "combing_detection" => {
             sync_memory_budget_settings()?;
             let x = operation_input(name, input, false)?;
@@ -10648,6 +10666,10 @@ pub(crate) fn gui_generation_loss(
 
 pub(crate) fn stereo_panel_defaults() -> R<Value> {
     merged_operation_fields("audio_stereo_widening", &json!({}), true, true)
+}
+
+pub(crate) fn ircam_panel_defaults() -> R<Value> {
+    merged_operation_fields("ircam_audio_import", &json!({}), true, true)
 }
 
 pub(crate) fn keyframe_panel_defaults() -> R<Value> {
@@ -11292,6 +11314,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
                 | "audio_vibrato"
                 | "audio_phaser"
                 | "audio_stereo_widening"
+                | "ircam_audio_import"
                 | "audio_tremolo"
                 | "au_import"
                 | "media_version_grouping"
@@ -11349,6 +11372,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
             "scene_collections"
                 | "ab_compare"
                 | "audio_track_splitter"
+                | "subtitle_alignment"
                 | "music_video_rip"
                 | "conversion_profiles"
                 | "scene_cut"
@@ -11422,6 +11446,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
                 | "loudness_normalizer"
                 | "audio_reverb"
                 | "surround_upmix"
+                | "subtitle_alignment"
                 | "flanger_effect"
                 | "spectral_audio_editor"
                 | "audio_fingerprint"
@@ -11457,6 +11482,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
                 "loudness_normalizer" => crate::loudness_normalizer::SAVED_DEFAULT_FIELDS,
                 "audio_reverb" => crate::audio_reverb::SAVED_DEFAULT_FIELDS,
                 "surround_upmix" => crate::surround_upmix::SAVED_DEFAULT_FIELDS,
+                "subtitle_alignment" => crate::subtitle_alignment::SAVED_DEFAULT_FIELDS,
                 "flanger_effect" => crate::flanger_effect::SAVED_DEFAULT_FIELDS,
                 "spectral_audio_editor" => crate::spectral_audio_editor::SAVED_DEFAULT_FIELDS,
                 "audio_fingerprint" => crate::audio_fingerprint::SAVED_DEFAULT_FIELDS,
@@ -11490,6 +11516,9 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
             }
             if name == "surround_upmix" {
                 crate::surround_upmix::validate_defaults(&saved_map)?;
+            }
+            if name == "subtitle_alignment" {
+                crate::subtitle_alignment::validate_defaults(&saved_map)?;
             }
             if name == "flanger_effect" {
                 crate::flanger_effect::validate_defaults(&saved_map)?;
@@ -12843,6 +12872,9 @@ fn run_operation_inner(
         "audio_stereo_widening" => crate::stereo_media::operation(
             &x, &std::sync::atomic::AtomicBool::new(false),
         ),
+        "ircam_audio_import" => crate::ircam_audio_import::operation(
+            &x, &std::sync::atomic::AtomicBool::new(false),
+        ),
         "audio_tremolo" => {
             let stop = crate::net::operation_token().unwrap_or_default();
             crate::tremolo_media::operation(&x, &stop)
@@ -12850,6 +12882,10 @@ fn run_operation_inner(
         "surround_upmix" => {
             sync_memory_budget_settings()?;
             crate::surround_upmix::operation(&x)
+        }
+        "subtitle_alignment" => {
+            sync_memory_budget_settings()?;
+            crate::subtitle_alignment::operation(&x)
         }
         "flanger_effect" => {
             sync_memory_budget_settings()?;
