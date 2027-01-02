@@ -403,7 +403,7 @@ impl ExtraSettings {
             }
             match k.trim() {
                 "adv.accelerator"
-                    if matches!(v, "auto" | "npu" | "gpu" | "cpu" | "dsp")
+                    if matches!(v, "auto" | "npu" | "gpu" | "cpu" | "dsp" | "simd")
                         || ["gpu:", "npu:"].iter().any(|prefix| {
                             v.strip_prefix(prefix).is_some_and(|id| !id.is_empty())
                         }) =>
@@ -955,7 +955,7 @@ pub fn save_grain_mode(mode: &str) -> Result<(), String> {
 
 /// Persist the accelerator policy without changing other settings.
 fn valid_accelerator(value: &str) -> bool {
-    if matches!(value, "auto" | "npu" | "gpu" | "cpu" | "dsp") {
+    if matches!(value, "auto" | "npu" | "gpu" | "cpu" | "dsp" | "simd") {
         return true;
     }
     let Some((backend, id)) = value.split_once(':') else {

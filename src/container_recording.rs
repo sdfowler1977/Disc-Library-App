@@ -206,6 +206,46 @@ impl RecordingVideoCodec {
     #[allow(non_upper_case_globals)]
     pub const ProResHq: Self = Self::ProRes422Hq;
 
+    /// Every encoder profile [`Self::parse`] accepts, as canonical keys in
+    /// declaration order (one entry per distinct [`Self::key`]). This is the
+    /// shared encoder list: the operations widget generates its `video_codec`
+    /// choice field from it, the parse error message is derived from it, and
+    /// `--widget-diagnostics` verifies the shipped widget matches it.
+    pub const ALL_KEYS: &[&str] = &[
+        "h264",
+        "h264_intra",
+        "avc_intra",
+        "hevc",
+        "av1",
+        "prores_proxy",
+        "prores_lt",
+        "prores",
+        "prores_hq",
+        "dnxhr_hq",
+        "prores_4444",
+        "prores_4444_xq",
+        "dnxhr_lb",
+        "dnxhr_sq",
+        "dnxhr_hqx",
+        "dnxhr_444",
+        "dnxhd",
+        "dnxhd_10bit",
+        "ffv1",
+        "vc3_hd",
+        "vc3_hr",
+        "mjpeg",
+        "vp8",
+    ];
+
+    /// True when every [`Self::ALL_KEYS`] entry parses to the codec whose
+    /// canonical [`Self::key`] is that entry, so the shared list cannot drift
+    /// away from the parser and the `key` mapping.
+    pub fn all_keys_consistent() -> bool {
+        Self::ALL_KEYS
+            .iter()
+            .all(|key| Self::parse(key).is_ok_and(|codec| codec.key() == *key))
+    }
+
     pub fn prores_profile(self) -> Option<Profile422> {
         match self {
             Self::ProResProxy => Some(Profile422::Proxy),
@@ -268,13 +308,14 @@ impl RecordingVideoCodec {
             "dnxhr_hqx" | "dnx_hqx" => Ok(Self::Dnx(DnxProfile::DnxhrHqx)),
             "dnxhr_444" | "dnx_444" => Ok(Self::Dnx(DnxProfile::Dnxhr444)),
             "dnxhd" | "dnxhd_145" => Ok(Self::Dnx(DnxProfile::Dnxhd145)),
-            "dnxhd_220x" => Ok(Self::Dnx(DnxProfile::Dnxhd220x)),
+            "dnxhd_220x" | "dnxhd_10bit" => Ok(Self::Dnx(DnxProfile::Dnxhd220x)),
             "ffv1" | "v_ffv1" => Ok(Self::Ffv1),
             "vc3_hd" => Ok(Self::Vc3Hd),
             "vc3" | "vc3_hr" | "avdh" => Ok(Self::Vc3Hr),
             "mjpeg" | "jpeg" | "mjpg" => Ok(Self::Mjpeg),
             other => Err(format!(
-                "Unsupported video encoder {other:?} (expected auto, h264, h264_intra, avc_intra, hevc, av1, vp8, prores_proxy, prores_lt, prores, prores_422, prores_hq, prores_4444, prores_4444_xq, dnxhr_lb/sq/hq/hqx/444, ffv1, vc3, vc3_hd, vc3_hr, or mjpeg)"
+                "Unsupported video encoder {other:?} (expected auto or one of {})",
+                Self::ALL_KEYS.join(", ")
             )),
         }
     }

@@ -343,7 +343,7 @@ fn configure_inner(
     persistent: bool,
     verify_now: bool,
 ) -> Result<(), String> {
-    if !matches!(accelerator, "auto" | "npu" | "gpu" | "cpu" | "dsp")
+    if !matches!(accelerator, "auto" | "npu" | "gpu" | "cpu" | "dsp" | "simd")
         && (!accelerator
             .split_once(':')
             .is_some_and(|(kind, id)| matches!(kind, "gpu" | "npu") && !id.trim().is_empty())
@@ -436,6 +436,7 @@ fn selection(
     }
     match backend_name(&o.accelerator) {
         "cpu" => ("cpu", "CPU requested".into()),
+        "simd" => ("cpu", "SIMD vector kernels on the host CPU".into()),
         "npu" if npu => ("npu", "NPU available".into()),
         "npu" if gpu && !o.accelerator.contains(':') => {
             ("gpu", unavailable("NPU", compute.map(|c| &c.npu)))
@@ -818,7 +819,7 @@ pub fn hardware_selected() -> bool {
         return false;
     }
     match backend_name(&choice) {
-        "cpu" => false,
+        "cpu" | "simd" => false,
         "dsp" => signal_report().unsigned.is_ok(),
         "gpu" => compute_report().gpu.is_ok(),
         "npu" => {
@@ -996,7 +997,7 @@ fn process_frame(
     if let Some(request) = request {
         if !matches!(
             request.accelerator.as_str(),
-            "auto" | "cpu" | "gpu" | "npu" | "dsp"
+            "auto" | "cpu" | "gpu" | "npu" | "dsp" | "simd"
         ) && !request.accelerator.starts_with("gpu:")
             && !request.accelerator.starts_with("npu:")
         {

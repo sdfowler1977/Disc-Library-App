@@ -265,6 +265,9 @@ fn evaluate_policy(policy: &str) -> VideoDecodePolicy {
     };
     match backend.as_str() {
         "cpu" => VideoDecodePolicy::Disabled("CPU requested".to_owned()),
+        "simd" => VideoDecodePolicy::Disabled(
+            "SIMD requested; GPU hardware video decoder disabled".to_owned(),
+        ),
         "dsp" => VideoDecodePolicy::Disabled(
             "DSP requested; GPU hardware video decoder disabled".to_owned(),
         ),

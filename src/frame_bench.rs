@@ -288,7 +288,7 @@ fn fnv1a_update(mut hash: u64, bytes: &[u8]) -> u64 {
 
 fn validate_decode_accelerator(policy: &str) -> Result<String, String> {
     let trimmed = policy.trim();
-    if matches!(trimmed, "auto" | "npu" | "gpu" | "cpu" | "dsp") {
+    if matches!(trimmed, "auto" | "npu" | "gpu" | "cpu" | "dsp" | "simd") {
         return Ok(trimmed.to_owned());
     }
     if let Some((kind, id)) = trimmed.split_once(':') {

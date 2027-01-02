@@ -271,6 +271,65 @@ disc-client --discover
 
 JSON-RPC / MCP clients initialize with `initialize` + `notifications/initialized`, carry the returned `Mcp-Session-Id` header, discover operations via `tools/list`, invoke operations via `tools/call`, and optionally subscribe to `movie://queue` or `studio://events` via `resources/subscribe`.
 
+## Video colorization
+
+Choose **Operations → Video colorization** or run `--video-colorization` on the
+command line (and `video_colorization` over JSON-RPC/MCP) to colorize grayscale
+still images and videos while preserving source luminance and alpha.
+
+- **Still inputs and outputs**: grayscale/color PNG, PGM, PPM, JPEG, and BMP
+  inputs; 8/16-bit PNG (`cICP`), PPM, JPEG, BMP, Deflate TIFF, lossless WebP,
+  TGA, and QOI outputs.
+- **Video outputs and UI codecs**: MOV, MP4/M4V, MKV, WebM, MPEG-TS (`.ts`,
+  `.m2ts`), and FLV. The `video_codec` choice exposes every profile of the
+  shared recording encoder list — `auto`, `png`, `h264`, `h264_intra`,
+  `avc_intra`, `hevc`, `av1`, `prores_proxy`, `prores_lt`, `prores`,
+  `prores_hq`, `dnxhr_hq`, `prores_4444`, `prores_4444_xq`, `dnxhr_lb`,
+  `dnxhr_sq`, `dnxhr_hqx`, `dnxhr_444`, `dnxhd`, `dnxhd_10bit`, `ffv1`,
+  `vc3_hd`, `vc3_hr`, `mjpeg`, `vp8` — configurable from the UI, CLI, and RPC.
+  The declaration is generated from the shared encoder list and
+  `--widget-diagnostics` fails if the UI choices drift from the parser.
+  Existing destinations are never overwritten.
+- **Automatic, prompt-guided, and reference modes**: leave references empty for
+  instance-segmented automatic colorization with edge-preserving guided chroma
+  filtering, add a natural-language `prompt` (e.g.
+  `"blue sky, green foliage, red car"`) or localized `semantic_anchors` to
+  guide specific regions without AI, or supply one or more colored reference
+  frames (`reference`, `reference_frame`, `references`, `reference_selection`:
+  `blend`, `nearest`, `previous`) with aperture-aware occlusion-checked motion
+  propagation and persistent shot instance memory.
+- **Propose, critique, and refine**: set `action` to `propose`, `critique`, or
+  `refine` to inspect scene analysis, measured quality metrics (luma error,
+  gamut clipping, Hasler-Suesstrunk colorfulness index, edge bleed, composite
+  score), and a typed `parameter_diff` (`pending_acceptance`) before accepting
+  and executing deterministic export. Optional `ai_assist` queries any
+  user-configured provider when available and falls back cleanly without
+  blocking when no provider is configured.
+- **Scene-adaptive proposals**: deterministic scene analysis classifies every
+  frame as `exterior_daylight`, `interior_portrait`, `low_key_night`,
+  `architectural`, or `earth_horizon` (orbital Earth-limb material such as
+  NASA ISS camera footage, whose dark space band above a bright Earth surface
+  no longer misreads as masonry structure) and proposes initial parameters.
+- **Compute acceleration**: `accelerator` accepts `auto` (default), `gpu`,
+  `npu`, `simd`, or `cpu`. The shared accelerator path accepts `simd` and
+  routes it to multicore CPU vector/matrix kernels (AVX-512F, AVX2+FMA,
+  SSE4.1, Arm64 SME2/SME luma, SVE, NEON) with truthful per-kernel execution
+  receipts and scalar fallback.
+
+```sh
+# Colorize a grayscale still against a colored reference frame
+disc-library --video-colorization '{"source":"scan.pgm","reference":"key.ppm","output":"scan.png"}'
+
+# Colorize a video with a profile from the shared encoder list
+disc-library --video-colorization '{"source":"film.mov","output":"film-color.mov","video_codec":"prores_4444_xq"}'
+
+# Inspect scene analysis and proposed parameters before accepting
+disc-library --video-colorization '{"action":"propose","source":"scan.pgm"}'
+
+# Run on the host CPU SIMD vector kernels
+disc-library --video-colorization '{"source":"scan.pgm","output":"scan.png","accelerator":"simd"}'
+```
+
 ## Verification
 
 Run the repository quality gates:

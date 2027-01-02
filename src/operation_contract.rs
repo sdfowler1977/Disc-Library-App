@@ -714,7 +714,10 @@ fn properties_video_colorization(_name: &str, props: &mut Value) {
     props["accelerator"] = json!({"type":"string","enum":["auto","gpu","npu","simd","cpu"]});
     props["video_codec"] = json!({
         "type":"string",
-        "description":"Video codec for container export (auto, png, h264, h264_intra, avc_intra, hevc, av1, vp8, ffv1, prores, prores_hq, prores_4444, dnxhr_hq, mjpeg)"
+        "description":format!(
+            "Video codec for container export (auto, png, or {})",
+            crate::container_recording::RecordingVideoCodec::ALL_KEYS.join(", ")
+        )
     });
     props["bitrate_kbps"] = json!({"type":"integer","minimum":1,"maximum":u32::MAX});
     props["ai_assist"] = json!({"type":"boolean"});

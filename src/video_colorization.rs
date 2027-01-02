@@ -968,6 +968,7 @@ pub struct SceneAnalysis {
     pub interior_weight: f64,
     pub night_weight: f64,
     pub architectural_weight: f64,
+    pub orbital_weight: f64,
     pub sky_share: f64,
     pub foliage_share: f64,
     pub skin_share: f64,
@@ -1007,6 +1008,7 @@ impl SceneAnalysis {
                 "interior_portrait": self.interior_weight,
                 "low_key_night": self.night_weight,
                 "architectural": self.architectural_weight,
+                "earth_horizon": self.orbital_weight,
             },
             "material_shares": {
                 "sky": self.sky_share,
@@ -1635,6 +1637,22 @@ pub fn propose_deterministic_settings(
         reasons.insert(
             "refinement_passes".into(),
             "Increased edge-aware diffusion passes for uniform planar facades".into(),
+        );
+    } else if analysis.scene_class == "earth_horizon" {
+        proposed.saturation = (current.saturation.max(1.05)).min(1.25);
+        proposed.semantic_strength = (current.semantic_strength.max(1.15)).min(1.4);
+        proposed.refinement_passes = current.refinement_passes.max(2);
+        reasons.insert(
+            "saturation".into(),
+            "Orbital daylight over ocean and cloud decks supports richer natural chroma".into(),
+        );
+        reasons.insert(
+            "semantic_strength".into(),
+            "Strengthened sky, water, and earth semantic inference for the orbital horizon".into(),
+        );
+        reasons.insert(
+            "refinement_passes".into(),
+            "Edge-aware diffusion across the smooth atmospheric limb gradient".into(),
         );
     }
 
@@ -2512,6 +2530,12 @@ impl Reference {
         let mut h_energy = 0.0f64;
         let mut v_energy = 0.0f64;
         let mut iso_energy = 0.0f64;
+        let mut dark_rows = 0.0f64;
+        let mut dark_sum = 0.0f64;
+        let mut dark_sum_sq = 0.0f64;
+        let mut dark_count = 0u64;
+        let mut bright_rows = 0.0f64;
+        let mut bright_count = 0u64;
 
         for (i, p) in self.points.iter().enumerate() {
             if p.coverage <= 0.0 {
@@ -2521,6 +2545,16 @@ impl Reference {
             visible += 1;
             sum += y;
             sum_sq += y * y;
+            let row_frac = (i / self.width) as f64 / self.height as f64;
+            if y < 0.06 {
+                dark_rows += row_frac;
+                dark_sum += y;
+                dark_sum_sq += y * y;
+                dark_count += 1;
+            } else if y > 0.35 {
+                bright_rows += row_frac;
+                bright_count += 1;
+            }
             let bin = ((y * 255.0).round() as usize).min(255);
             hist[bin] += 1;
             let row = i / self.width;
@@ -2586,6 +2620,43 @@ impl Reference {
         let directional_bias = (horizontal_energy - vertical_energy).abs()
             / (horizontal_energy + vertical_energy + 1e-4);
 
+        // Orbital Earth-horizon signature: a near-black space zone sitting above a
+        // broadly brighter, daylight-lit Earth surface. Night cityscapes fail the
+        // mean-luma guard, interiors fail the centroid geometry, and letterboxed
+        // or sky-topped architecture keeps too little near-black coverage.
+        let space_share = dark_count as f64 / denom;
+        let bright_share = bright_count as f64 / denom;
+        let dark_centroid = if dark_count > 0 {
+            dark_rows / dark_count as f64
+        } else {
+            1.0
+        };
+        let dark_std = if dark_count > 0 {
+            let n = dark_count as f64;
+            let m = dark_sum / n;
+            ((dark_sum_sq / n) - m * m).max(0.0).sqrt()
+        } else {
+            1.0
+        };
+        let bright_centroid = if bright_count > 0 {
+            bright_rows / bright_count as f64
+        } else {
+            0.0
+        };
+        let orbital_geometry = space_share >= 0.05
+            && bright_share >= 0.25
+            && mean_luma >= 0.26
+            && dark_std <= 0.04
+            && ((dark_centroid < 0.45 && bright_centroid > 0.45)
+                || (dark_centroid > 0.55 && bright_centroid < 0.55));
+        let orbital_gate = if orbital_geometry {
+            ((space_share - 0.04) * 5.0).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let orbital_raw =
+            if orbital_gate > 0.0 { (0.3 + orbital_gate * 2.7).clamp(0.05, 3.0) } else { 0.05 };
+
         let top_half_rows = (self.height / 2).max(1);
         let top_bright = (0..top_half_rows)
             .map(|r| {
@@ -2614,19 +2685,30 @@ impl Reference {
         .clamp(0.05, 3.0);
         let night_raw =
             ((0.38 - mean_luma).max(0.0) * 4.5 + (0.55 - p75).max(0.0) * 2.0).clamp(0.05, 3.0);
+        // The orbital limb's single dominant horizon edge otherwise reads as
+        // directional masonry structure, so gate the architectural response by
+        // the orbital signature before it enters the normalized posterior.
         let arch_raw = (directional_bias * 2.5 + (horizontal_energy + vertical_energy) * 1.8)
-            .clamp(0.05, 3.0);
+            .clamp(0.05, 3.0)
+            * (1.0 - orbital_gate * 0.65);
         let interior_raw = ((1.0 - (top_bright - bottom_bright).abs() * 2.0).max(0.0)
             + (0.28 - isotropic_texture).max(0.0) * 2.0
             + (1.0 - (mean_luma - 0.48).abs() * 2.5).max(0.0))
         .clamp(0.05, 3.0);
-        let total_w = daylight_raw + night_raw + arch_raw + interior_raw;
+        let total_w = daylight_raw + night_raw + arch_raw + interior_raw + orbital_raw;
         let daylight_weight = daylight_raw / total_w;
         let night_weight = night_raw / total_w;
         let architectural_weight = arch_raw / total_w;
         let interior_weight = interior_raw / total_w;
+        let orbital_weight = orbital_raw / total_w;
 
-        let scene_class = if night_weight >= daylight_weight
+        let scene_class = if orbital_weight >= daylight_weight
+            && orbital_weight >= night_weight
+            && orbital_weight >= interior_weight
+            && orbital_weight >= architectural_weight
+        {
+            "earth_horizon"
+        } else if night_weight >= daylight_weight
             && night_weight >= interior_weight
             && night_weight >= architectural_weight
         {
@@ -2660,6 +2742,7 @@ impl Reference {
             interior_weight,
             night_weight,
             architectural_weight,
+            orbital_weight,
             sky_share: 0.0,
             foliage_share: 0.0,
             skin_share: 0.0,

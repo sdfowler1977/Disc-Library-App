@@ -1731,7 +1731,9 @@ impl Rule {
                 None => Err("tiff_sequence.channel_sample_formats must be text".to_owned()),
             },
             Rule::Accelerator => match value.as_text() {
-                Some(name) if matches!(name, "auto" | "cpu" | "gpu" | "npu" | "dsp") => Ok(()),
+                Some(name) if matches!(name, "auto" | "cpu" | "gpu" | "npu" | "dsp" | "simd") => {
+                    Ok(())
+                }
                 Some(name)
                     if ["gpu:", "npu:"].iter().any(|prefix| {
                         name.strip_prefix(prefix).is_some_and(|id| !id.is_empty())

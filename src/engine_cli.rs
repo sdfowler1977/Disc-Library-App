@@ -6789,7 +6789,7 @@ pub fn help() -> String {
          --audio-phaser SOURCE OUTPUT [--stages N] [--rate-hz HZ] [--depth 0..1] [--center-hz HZ] [--feedback GAIN] [--stereo-phase-deg DEG] [--mix 0..1] [--track INDEX] [--bitrate-kbps N] [--workers N] [--resource-mode MODE] [--overwrite]\n\
          --audio-master-check FILE [--loudness LUFS [--ceiling DB] [--dialogue]]\n\
          --audio-bitcrusher [render|preview] JSON    source, output, bit_depth, rate_divisor, downsample_hz, low_bit_mode, bit_op, bit_mask, bit_copy_source, in_gain_db, out_gain_db, smooth, scale, jitter, hp_cutoff_hz, lp_cutoff_hz, dither, seed, mix, track, workers, buffer_frames, resource_mode, bitrate_kbps, hardware, overwrite\n\
-         --accelerator auto|npu|gpu|cpu|dsp|gpu:ID|npu:ID [--accel-tile N] [--accel-halo N] [--accel-budget-ms MS]\n\
+         --accelerator auto|npu|gpu|cpu|dsp|simd|gpu:ID|npu:ID [--accel-tile N] [--accel-halo N] [--accel-budget-ms MS]\n\
          --memory-budget-mode standard|performance|yolo | --yolo    Select resource budget mode\n\
          --max-fanout-frames N | --max-buffer-frames N    Configure connected streaming ceilings (0 or --yolo = uncapped)\n\
          --serve [PORT]    JSON-RPC and tools/list at /mcp\n\
