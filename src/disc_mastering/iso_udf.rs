@@ -5,7 +5,7 @@
 //! headers with zero host/clock/provenance leaks.
 
 use sha2::{Digest, Sha256};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -28,6 +28,45 @@ const MAX_DIR_TREE_DEPTH: usize = 64;
 /// number of entries they hold, so a multi-gigabyte claim is a damaged image,
 /// not a real directory.
 const MAX_DIR_EXTENT_BYTES: u64 = 64 * 1024 * 1024;
+
+/// Validate an on-disc identifier before it can become a host path component.
+/// The same rules apply on every host so an image checked on Linux remains
+/// safe when staged on Windows.
+pub fn safe_image_component(name: &str) -> Result<(), String> {
+    if name.is_empty()
+        || name == "."
+        || name == ".."
+        || name.ends_with('.')
+        || name.ends_with(' ')
+        || name.chars().any(|c| {
+            c.is_control()
+                || matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|')
+        })
+    {
+        return Err(format!("Unsafe disc identifier {name:?}"));
+    }
+    let stem = name.split('.').next().unwrap_or("").to_ascii_uppercase();
+    if matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+        || (stem.len() == 4
+            && (stem.starts_with("COM") || stem.starts_with("LPT"))
+            && matches!(stem.as_bytes()[3], b'1'..=b'9'))
+    {
+        return Err(format!("Reserved disc identifier {name:?}"));
+    }
+    Ok(())
+}
+
+/// Validate a slash-separated on-disc relative path before staging it on a host
+/// filesystem.
+pub fn safe_image_path(path: &str) -> Result<(), String> {
+    if path.is_empty() || path.starts_with('/') || path.contains('\\') {
+        return Err(format!("Unsafe disc path {path:?}"));
+    }
+    for part in path.split('/') {
+        safe_image_component(part)?;
+    }
+    Ok(())
+}
 
 /// Supported optical disc filesystem layouts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2593,6 +2632,31 @@ fn validate_image_identifier(name: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Validate an ISO 9660 or Joliet directory-record file identifier.
+///
+/// Preserves lossy decoding and ECMA-119 trailing space padding accepted on
+/// real foreign images while rejecting malformed `;version` suffixes (such as
+/// `NAME.;1/ESCAPE`) and unsafe path-traversal or control-character components.
+fn parse_record_identifier(raw: &str, iso_trailing_dot: bool) -> Result<String, String> {
+    let base = match raw.split_once(';') {
+        Some((base, version)) => {
+            let trimmed_ver = version.trim_end_matches(' ');
+            if trimmed_ver.is_empty() || !trimmed_ver.bytes().all(|b| b.is_ascii_digit()) {
+                return Err(format!("Unsafe disc identifier {raw:?}"));
+            }
+            base
+        }
+        None => raw,
+    };
+    let clean = if iso_trailing_dot {
+        base.trim_end_matches('.')
+    } else {
+        base
+    };
+    validate_image_identifier(clean)?;
+    Ok(clean.to_owned())
+}
+
 fn parse_iso_dir_tree(
     file: &mut File,
     dir_lba: u32,
@@ -2611,6 +2675,7 @@ fn parse_iso_dir_tree(
         read_extent_bytes(file, dir_lba, u64::from(dir_len), MAX_DIR_EXTENT_BYTES)?;
     let mut pos = 0usize;
     let mut pending_multi: Option<(String, Vec<(u32, u32)>)> = None;
+    let mut seen_entries = BTreeSet::new();
     while pos < bytes.len() {
         let rec_len = bytes[pos] as usize;
         if rec_len == 0 {
@@ -2641,15 +2706,9 @@ fn parse_iso_dir_tree(
             continue;
         }
         let raw_name = String::from_utf8_lossy(id_bytes);
-        let clean = raw_name
-            .split(';')
-            .next()
-            .unwrap_or("")
-            .trim_end_matches('.')
-            .to_owned();
-        validate_image_identifier(&clean)?;
+        let clean = parse_record_identifier(&raw_name, true)?;
         let path = if prefix.is_empty() {
-            clean
+            clean.clone()
         } else {
             format!("{prefix}/{clean}")
         };
@@ -2665,6 +2724,9 @@ fn parse_iso_dir_tree(
                 return Err(format!(
                     "ISO 9660 multi-extent file record interrupted by directory {path:?}"
                 ));
+            }
+            if !seen_entries.insert(clean) {
+                return Err(format!("Duplicate ISO 9660 path {path:?}"));
             }
             if ancestors.contains(&(lba_le, len_le)) {
                 return Err(format!(
@@ -2699,6 +2761,9 @@ fn parse_iso_dir_tree(
                     "ISO 9660 multi-extent sequence for {prev_path:?} interrupted by {path:?}"
                 ));
             }
+            if !seen_entries.insert(clean) {
+                return Err(format!("Duplicate ISO 9660 path {path:?}"));
+            }
             exts.push((lba_le, len_le));
             let first_lba = exts[0].0;
             let total_len: u64 = exts.iter().map(|&(_, l)| u64::from(l)).sum();
@@ -2707,6 +2772,9 @@ fn parse_iso_dir_tree(
                 return Err(format!("Duplicate ISO 9660 path {path:?}"));
             }
         } else {
+            if !seen_entries.insert(clean) {
+                return Err(format!("Duplicate ISO 9660 path {path:?}"));
+            }
             let sha = sha256_extent(file, lba_le, u64::from(len_le))?;
             if out.insert(path.clone(), (lba_le, u64::from(len_le), sha)).is_some() {
                 return Err(format!("Duplicate ISO 9660 path {path:?}"));
@@ -2739,6 +2807,7 @@ fn parse_joliet_dir_tree(
         read_extent_bytes(file, dir_lba, u64::from(dir_len), MAX_DIR_EXTENT_BYTES)?;
     let mut pos = 0usize;
     let mut pending_multi: Option<(String, Vec<(u32, u32)>)> = None;
+    let mut seen_entries = BTreeSet::new();
     while pos < bytes.len() {
         let rec_len = bytes[pos] as usize;
         if rec_len == 0 {
@@ -2776,10 +2845,9 @@ fn parse_joliet_dir_tree(
             .map(|c| u16::from_be_bytes([c[0], c[1]]))
             .collect();
         let raw_name = String::from_utf16_lossy(&units);
-        let clean = raw_name.split(';').next().unwrap_or("").to_owned();
-        validate_image_identifier(&clean)?;
+        let clean = parse_record_identifier(&raw_name, false)?;
         let path = if prefix.is_empty() {
-            clean
+            clean.clone()
         } else {
             format!("{prefix}/{clean}")
         };
@@ -2795,6 +2863,9 @@ fn parse_joliet_dir_tree(
                 return Err(format!(
                     "Joliet multi-extent file record interrupted by directory {path:?}"
                 ));
+            }
+            if !seen_entries.insert(clean) {
+                return Err(format!("Duplicate Joliet path {path:?}"));
             }
             if ancestors.contains(&(lba_le, len_le)) {
                 return Err(format!(
@@ -2829,6 +2900,9 @@ fn parse_joliet_dir_tree(
                     "Joliet multi-extent sequence for {prev_path:?} interrupted by {path:?}"
                 ));
             }
+            if !seen_entries.insert(clean) {
+                return Err(format!("Duplicate Joliet path {path:?}"));
+            }
             exts.push((lba_le, len_le));
             let first_lba = exts[0].0;
             let total_len: u64 = exts.iter().map(|&(_, l)| u64::from(l)).sum();
@@ -2837,6 +2911,9 @@ fn parse_joliet_dir_tree(
                 return Err(format!("Duplicate Joliet path {path:?}"));
             }
         } else {
+            if !seen_entries.insert(clean) {
+                return Err(format!("Duplicate Joliet path {path:?}"));
+            }
             let sha = sha256_extent(file, lba_le, u64::from(len_le))?;
             if out.insert(path.clone(), (lba_le, u64::from(len_le), sha)).is_some() {
                 return Err(format!("Duplicate Joliet path {path:?}"));
@@ -2936,6 +3013,7 @@ fn parse_udf_dir_tree(
     fid_bytes.truncate(info_len as usize);
 
     let mut pos = 0usize;
+    let mut seen_entries = BTreeSet::new();
     while pos < fid_bytes.len() {
         let expected_loc = base_block + (pos / SECTOR_SIZE) as u32;
         if pos + 38 > fid_bytes.len() {
@@ -2961,11 +3039,15 @@ fn parse_udf_dir_tree(
             // Parent or deleted entry
             continue;
         }
+        validate_image_identifier(&name)?;
         let path = if prefix.is_empty() {
-            name
+            name.clone()
         } else {
             format!("{prefix}/{name}")
         };
+        if !seen_entries.insert(name) {
+            return Err(format!("Duplicate UDF path {path:?}"));
+        }
         if chars & 0x02 != 0 {
             if ancestors.contains(&child_fe) {
                 return Err(format!(
@@ -3013,7 +3095,9 @@ fn parse_udf_dir_tree(
                 return Err(format!("UDF file {path} extents shorter than information length"));
             }
             let sha = format!("{:x}", hasher.finalize());
-            out.insert(path, (first_lba, child_len, sha));
+            if out.insert(path.clone(), (first_lba, child_len, sha)).is_some() {
+                return Err(format!("Duplicate UDF path {path:?}"));
+            }
         }
     }
     Ok(())
