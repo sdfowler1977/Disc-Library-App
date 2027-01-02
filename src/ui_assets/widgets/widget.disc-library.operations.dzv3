@@ -4,7 +4,7 @@
   "id": "widget.disc-library.operations",
   "surface_identity": "page.disc-library.operations",
   "title": "Operations",
-  "content_digest": "sha256:9026773393d3d1e5f46ae90a00122b309515b9fd5ad739087f3616ed69f653f3",
+  "content_digest": "sha256:15e8a263a1ed508081b65c378deed7c4a91dd4d66ae504d92278f107299e8565",
   "controls": {
     "teletext_subtitles": {
       "label": "Teletext subtitles",
@@ -2240,6 +2240,21 @@
         "min_run:uint",
         "headroom_db:float",
         "max_lift_db:float",
+        "track:uint",
+        "workers:uint",
+        "resource_mode:choice:auto|standard|performance|yolo",
+        "overwrite:bool"
+      ]
+    },
+    "four_xa_audio_import": {
+      "label": "4X movie audio",
+      "actions": [
+        "render",
+        "analyze"
+      ],
+      "fields": [
+        "source:path",
+        "output:path",
         "track:uint",
         "workers:uint",
         "resource_mode:choice:auto|standard|performance|yolo",
