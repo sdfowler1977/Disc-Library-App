@@ -4,7 +4,7 @@
   "id": "widget.disc-library.operations",
   "surface_identity": "page.disc-library.operations",
   "title": "Operations",
-  "content_digest": "sha256:cdf928510b060033921fdf4d1d885db359b9a8efae3850767df7d67b9157effc",
+  "content_digest": "sha256:5a7a84a4ef634a7aa2519f117176ec449f59a8a33955715a2650c36bcdcd8e5d",
   "controls": {
     "teletext_subtitles": {
       "label": "Teletext subtitles",
@@ -3583,6 +3583,56 @@
         "yolo:bool"
       ]
     },
+    "subtitle_alignment": {
+      "label": "Subtitle alignment",
+      "actions": [
+        "analyze",
+        "apply",
+        "mux"
+      ],
+      "fields": [
+        "source:path",
+        "sources:list:source.path",
+        "subtitles:path",
+        "output:path",
+        "output_directory:path",
+        "media_output:path",
+        "name_template:text",
+        "report:path",
+        "offset_ms:float",
+        "source_fps:float",
+        "target_fps:float",
+        "detect_drift:bool",
+        "min_drift_scale:float",
+        "max_drift_scale:float",
+        "drift_threshold:float",
+        "detect_segments:bool",
+        "segment_gap_ms:float",
+        "min_segment_cues:uint",
+        "max_offset_ms:float",
+        "search_window_ms:float",
+        "max_candidates_per_cue:uint",
+        "offset_pair_budget:uint",
+        "offset_sample_cues:uint",
+        "max_offset_peaks:uint",
+        "passage_offset_peaks:uint",
+        "max_piecewise_peaks:uint",
+        "frame_ms:float",
+        "speech_margin_db:float",
+        "attack_ms:float",
+        "min_speech_ms:float",
+        "min_gap_ms:float",
+        "high_confidence_ratio:float",
+        "high_confidence_mad_ms:float",
+        "medium_confidence_ratio:float",
+        "medium_confidence_mad_ms:float",
+        "track:uint",
+        "format:choice:auto|srt|vtt|ass|ttml|scc|mcc",
+        "overwrite:bool",
+        "workers:uint",
+        "resource_mode:choice:auto|standard|performance|yolo"
+      ]
+    },
     "radio_recorder": {
       "label": "Radio recorder",
       "actions": [
@@ -5092,6 +5142,19 @@
         "report:path"
       ]
     },
+    "ircam_audio_import": {
+      "label": "IRCAM audio import",
+      "fields": [
+        "source:path",
+        "output:path",
+        "format:choice:auto|wav|flac|aiff|aifc|m4a|alac|mp3|mp2|aac|ac3|ogg|opus",
+        "bitrate_kbps:uint",
+        "gain_db:float",
+        "workers:uint",
+        "resource_mode:choice:auto|standard|performance|yolo",
+        "overwrite:bool"
+      ]
+    },
     "save_locations": {
       "label": "Save locations",
       "description": "Direct audio-only and video conversion outputs to separate folders. Empty locations keep the existing output location as the default.",
@@ -5255,7 +5318,7 @@
     },
     "au_import": {
       "label": "AU audio import",
-      "description": "Import Sun/NeXT AU audio (.au / .snd) detected by content: mu-law, A-law, linear PCM and float samples keep their sample rate, channel count and fidelity.",
+      "description": "Import Sun/NeXT AU audio (.au / .snd) detected by content: mu-law, A-law, linear PCM, float and G.726/G.722 ADPCM samples keep their sample rate, channel count and fidelity.",
       "fields": [
         "source:path",
         "output:path",

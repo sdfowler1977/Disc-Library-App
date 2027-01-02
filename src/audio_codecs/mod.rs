@@ -8,7 +8,9 @@
 pub mod aiff;
 pub mod alac;
 pub mod au;
+pub mod au_adpcm;
 pub mod flac;
+pub mod ircam;
 pub mod mpeg_audio;
 mod mpeg_tables;
 pub mod ogg;
