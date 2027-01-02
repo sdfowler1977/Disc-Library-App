@@ -24,10 +24,14 @@
 //! input: nothing is created, nothing is lost, and a stem is a real part of
 //! the recording rather than a separate render of it.
 
+use std::collections::VecDeque;
+
 use serde_json::{json, Map, Value};
 
 use super::stft::{
-    ceil_div, repetition_analysis, sliding_median, Spectrogram, StftPlan, WindowKind, R,
+    ceil_div, fft_worker_scratch_bytes, inverse_transform_in_place, padded_stft_frames,
+    repetition_analysis, sliding_median, transform_in_place, window_samples, Spectrogram, StftPlan,
+    StreamingRepetitionAccumulator, WindowKind, R,
 };
 
 /// The magnitude floor every ratio in this module divides by, so a silent
@@ -1346,4 +1350,1002 @@ pub fn validate_policy(
         repetition_max_lag,
         repetition_weight,
     })
+}
+
+/// Streaming source of interleaved `f32` audio frames in `[-1.0, 1.0]`.
+pub trait PcmFrameSource {
+    /// Sample rate in Hz.
+    fn sample_rate(&self) -> u32;
+    /// Channel count (`>= 1`).
+    fn channels(&self) -> usize;
+    /// Exact total number of per-channel audio frames in the source.
+    fn total_frames(&self) -> usize;
+    /// Append up to `max_frames` interleaved `f32` frames to `dst` and return
+    /// the number of frames appended (0 only at EOF).
+    fn read_frames(&mut self, max_frames: usize, dst: &mut Vec<f32>) -> R<usize>;
+    /// Rewind back to frame 0 for a second streaming pass.
+    fn rewind(&mut self) -> R<()>;
+}
+
+/// Slice-backed [`PcmFrameSource`] over an already-decoded interleaved buffer.
+pub struct SliceFrameSource<'a> {
+    samples: &'a [f32],
+    sample_rate: u32,
+    channels: usize,
+    total_frames: usize,
+    cursor_frames: usize,
+}
+
+impl<'a> SliceFrameSource<'a> {
+    /// Build a slice frame source validating frame alignment.
+    pub fn new(samples: &'a [f32], channels: usize, sample_rate: u32) -> R<Self> {
+        let channels = channels.max(1);
+        if samples.len() % channels != 0 {
+            return Err(format!(
+                "audio_stem_separation: {} samples are not a whole number of {}-channel frames",
+                samples.len(),
+                channels
+            ));
+        }
+        let total_frames = samples.len() / channels;
+        if total_frames == 0 {
+            return Err("audio_stem_separation: the input carries no audio frames".to_owned());
+        }
+        Ok(Self {
+            samples,
+            sample_rate,
+            channels,
+            total_frames,
+            cursor_frames: 0,
+        })
+    }
+}
+
+impl PcmFrameSource for SliceFrameSource<'_> {
+    fn sample_rate(&self) -> u32 {
+        self.sample_rate
+    }
+
+    fn channels(&self) -> usize {
+        self.channels
+    }
+
+    fn total_frames(&self) -> usize {
+        self.total_frames
+    }
+
+    fn read_frames(&mut self, max_frames: usize, dst: &mut Vec<f32>) -> R<usize> {
+        let remaining = self.total_frames.saturating_sub(self.cursor_frames);
+        let take = max_frames.min(remaining);
+        if take == 0 {
+            return Ok(0);
+        }
+        let lo = self.cursor_frames.saturating_mul(self.channels);
+        let hi = lo.saturating_add(take.saturating_mul(self.channels));
+        dst.extend_from_slice(&self.samples[lo..hi]);
+        self.cursor_frames += take;
+        Ok(take)
+    }
+
+    fn rewind(&mut self) -> R<()> {
+        self.cursor_frames = 0;
+        Ok(())
+    }
+}
+
+/// Summary of streaming repetition-based background analysis.
+#[derive(Debug, Clone)]
+pub struct StreamingRepetitionSummary {
+    /// Dominant repetition period in STFT frames (0 when disabled or undetected).
+    pub period_frames: usize,
+    /// Dominant repetition period in seconds (0.0 when disabled or undetected).
+    pub period_seconds: f64,
+    /// Mean repeating-background similarity across bins in `[0, 1]`.
+    pub mean_similarity: f64,
+    /// Per-bin repeating-background self-similarity in `[0, 1]`.
+    pub profile: Vec<f32>,
+}
+
+/// Structural summary produced by [`stream_separate`].
+#[derive(Debug, Clone)]
+pub struct StreamingSeparationReport {
+    /// Total padded STFT frames analysed.
+    pub frames_analysed: usize,
+    /// Positive-frequency bins per STFT frame.
+    pub bins: usize,
+    /// Bounded STFT frame window processed per streaming chunk.
+    pub window_frames: usize,
+    /// Repetition analysis summary.
+    pub repetition: StreamingRepetitionSummary,
+}
+
+/// Choose a bounded STFT frame window for streaming processing.
+///
+/// When `stream_block_samples > 0`, the window matches the caller-requested
+/// block size in STFT hops; otherwise it targets a ~10 MiB active chunk
+/// working set (64 STFT frames for default 4096-point stereo audio), keeping
+/// the separator's STFT working-set memory constant with respect to track
+/// duration while giving multicore workers plenty of independent frames per
+/// chunk. Total process memory stays constant only when the caller pairs this
+/// with a disk-streaming [`PcmFrameSource`] (such as RIFF WAVE); inputs that
+/// decode into an in-memory PCM buffer still retain that buffer separately.
+pub fn choose_stream_window_frames(
+    total_stft_frames: usize,
+    channels: usize,
+    policy: &SeparationPolicy,
+    workers: usize,
+    stream_block_samples: usize,
+) -> usize {
+    let total = total_stft_frames.max(1);
+    let ch = channels.max(1);
+    if stream_block_samples > 0 {
+        let block_frames = (stream_block_samples / ch).max(1);
+        return ceil_div(block_frames, policy.hop_size.max(1))
+            .max(1)
+            .min(total);
+    }
+    let bins = (policy.fft_size / 2 + 1).max(1);
+    // Per active frame: complex spectra per channel (16 B/bin) + mid (8 B/bin)
+    // + 4 f64 evidence planes (32 B/bin).
+    let per_frame_bytes = ch
+        .saturating_mul(bins)
+        .saturating_mul(16)
+        .saturating_add(bins.saturating_mul(40))
+        .max(1);
+    let target_bytes: usize = 10 * 1024 * 1024;
+    let floor_frames = workers.clamp(1, 16);
+    let auto_frames = (target_bytes / per_frame_bytes).clamp(floor_frames, 64);
+    auto_frames.min(total).max(1)
+}
+
+/// Peak resident working-set bytes held by [`stream_separate`] for a bounded
+/// streaming window of `window_frames` STFT frames.
+///
+/// Independent of total track duration once `total_stft_frames >= window_frames`.
+/// Covers only the separator's STFT/overlap-add working set and excludes any
+/// full-track PCM buffer retained by a decoded non-WAVE [`PcmFrameSource`].
+#[allow(clippy::too_many_arguments)]
+pub fn estimate_streaming_working_bytes(
+    source_frames: usize,
+    channels: usize,
+    policy: &SeparationPolicy,
+    stems_count: usize,
+    covers_count: usize,
+    workers: usize,
+    window_frames: usize,
+) -> u64 {
+    let ch = channels.max(1) as u64;
+    let n = policy.fft_size.max(2);
+    let hop = policy.hop_size.max(1);
+    let bins = (n / 2 + 1) as u64;
+    let total_stft = padded_stft_frames(source_frames.max(1), n, hop);
+    let win = window_frames.clamp(1, total_stft.max(1)) as u64;
+    let half_t = (policy.hpss_time_width / 2) as u64;
+    let stems_u64 = stems_count.max(1) as u64;
+
+    let held_spec = win.saturating_add(half_t).min(total_stft as u64);
+    let held_mid = win
+        .saturating_add(half_t.saturating_mul(2))
+        .min(total_stft as u64);
+    let spec_ring = held_spec
+        .saturating_mul(ch)
+        .saturating_mul(bins)
+        .saturating_mul(16);
+    let mid_ring = held_mid.saturating_mul(bins).saturating_mul(8);
+    // Chunk evidence: harmonic, percussive, flatness, voice (f64).
+    let evidence = win.saturating_mul(bins).saturating_mul(32);
+    // Overlap-add carry + energy buffers per (stem, channel).
+    let tail_len = n.saturating_sub(hop) as u64;
+    let carry = stems_u64
+        .saturating_mul(ch)
+        .saturating_mul(tail_len)
+        .saturating_mul(16);
+    // Sliding real PCM buffer covering lookahead + chunk + FFT frame.
+    let pcm_frames = win
+        .saturating_add(half_t)
+        .saturating_mul(hop as u64)
+        .saturating_add(n as u64)
+        .min(source_frames.max(1) as u64);
+    let pcm_buf = pcm_frames.saturating_mul(ch).saturating_mul(4);
+
+    // Parallel FFT / median / synthesis scratch.
+    let fft_scratch = fft_worker_scratch_bytes(n);
+    let workers_u64 = workers.clamp(1, held_spec.max(1) as usize) as u64;
+    let chunk_out_len = win
+        .saturating_sub(1)
+        .saturating_mul(hop as u64)
+        .saturating_add(n as u64);
+    let synth_workers = workers.clamp(1, win.max(1) as usize) as u64;
+    let synth_local = chunk_out_len
+        .saturating_add(synth_workers.saturating_mul(n as u64))
+        .saturating_mul(16);
+    let synth_scratch = chunk_out_len
+        .saturating_mul(16)
+        .saturating_add(synth_local)
+        .saturating_add(synth_workers.saturating_mul(fft_scratch));
+    let analysis_scratch = workers_u64.saturating_mul(fft_scratch);
+    let time_win = (policy.hpss_time_width.min(held_mid as usize) + 1) as u64;
+    let median_scratch = (workers.clamp(1, bins as usize) as u64)
+        .saturating_mul(held_mid.saturating_mul(2).saturating_add(time_win))
+        .saturating_mul(8);
+
+    // Per-chunk interleaved output slices for each stem + reconstruction sums.
+    let chunk_real_frames = win
+        .saturating_mul(hop as u64)
+        .saturating_add(n as u64)
+        .min(source_frames.max(1) as u64);
+    let output_chunks = chunk_real_frames
+        .saturating_mul(ch)
+        .saturating_mul(stems_u64.saturating_mul(4).saturating_add((covers_count as u64).saturating_mul(8)));
+
+    let pass2_bytes = spec_ring
+        .saturating_add(mid_ring)
+        .saturating_add(evidence)
+        .saturating_add(carry)
+        .saturating_add(pcm_buf)
+        .saturating_add(output_chunks)
+        .saturating_add(synth_scratch.max(analysis_scratch).max(median_scratch));
+
+    let pass1_bytes = if policy.repetition_separation {
+        let min_lag = ceil_div(n, hop).max(1);
+        let rep_bytes = StreamingRepetitionAccumulator::estimated_bytes(
+            total_stft,
+            bins as usize,
+            min_lag,
+            policy.repetition_max_lag,
+        );
+        let pass1_mid = win.saturating_mul(bins).saturating_mul(8);
+        let pass1_pcm = win
+            .saturating_mul(hop as u64)
+            .saturating_add(n as u64)
+            .min(source_frames.max(1) as u64)
+            .saturating_mul(ch)
+            .saturating_mul(4);
+        rep_bytes
+            .saturating_add(pass1_mid)
+            .saturating_add(pass1_pcm)
+            .saturating_add(workers_u64.saturating_mul(fft_scratch))
+    } else {
+        0
+    };
+
+    pass1_bytes.max(pass2_bytes)
+}
+
+/// One analysed STFT frame across all channels (`channel * bins + bin`).
+struct FrameSpectra {
+    re: Vec<f64>,
+    im: Vec<f64>,
+}
+
+/// Windowed audio stem separation with a bounded, duration-independent
+/// separator working set.
+///
+/// Processes any [`PcmFrameSource`] in bounded STFT frame windows while
+/// preserving exact leading/trailing padding, sample alignment, sliding median
+/// boundaries, stereo centre and spectral flatness evidence, four-stem and
+/// five-stem masks, optional streaming repetition analysis, and overlap-add
+/// energy normalisation. Total memory is constant with respect to duration
+/// when `source` streams from disk (such as RIFF WAVE); decoded in-memory
+/// sources (such as compressed containers) still hold their decoded PCM
+/// buffer outside this working set.
+///
+/// `on_chunk` is called in ascending sample order with `(src_chunk, stem_chunks)`:
+/// - `src_chunk`: interleaved `f32` source samples for this window
+/// - `stem_chunks`: one interleaved `f32` buffer per stem in `stems`, matching
+///   `src_chunk.len()` exactly.
+/// The concatenation of all `src_chunk` slices equals the entire source signal
+/// of `source.total_frames() * source.channels()` samples.
+pub fn stream_separate<S, F>(
+    source: &mut S,
+    policy: &SeparationPolicy,
+    stems: &[Stem],
+    workers: usize,
+    window_frames: usize,
+    mut on_chunk: F,
+) -> R<StreamingSeparationReport>
+where
+    S: PcmFrameSource,
+    F: FnMut(&[f32], &[Vec<f32>]) -> R<()>,
+{
+    let channels = source.channels().max(1);
+    let sample_rate = source.sample_rate().max(1);
+    let source_frames = source.total_frames();
+    if source_frames == 0 {
+        return Err("audio_stem_separation: the input carries no audio frames".to_owned());
+    }
+
+    let n = policy.fft_size;
+    let hop = policy.hop_size.max(1);
+    let pad = n.saturating_sub(hop);
+    let bins = n / 2 + 1;
+    let half_bins = n / 2;
+    let total_stft_frames = padded_stft_frames(source_frames, n, hop);
+    let chunk_frames = window_frames.clamp(1, total_stft_frames.max(1));
+    let window = window_samples(policy.window, policy.kaiser_beta, n);
+    let window_ref = &window;
+    let half_t = policy.hpss_time_width / 2;
+
+    // Optional Pass 1: streaming repetition autocorrelation over `mid`
+    // magnitudes only, releasing its tables before Pass 2 begins.
+    let (rep_period_frames, rep_profile) = if policy.repetition_separation {
+        let min_lag = ceil_div(n, hop).max(1);
+        let mut rep_acc = StreamingRepetitionAccumulator::new(
+            total_stft_frames,
+            bins,
+            min_lag,
+            policy.repetition_max_lag,
+        );
+        if rep_acc.is_active() {
+            let mut pcm_buf: Vec<f32> = Vec::new();
+            let mut pcm_base_frame: usize = 0;
+            let mut eof = false;
+            let mut f_start = 0usize;
+            while f_start < total_stft_frames {
+                let f_end = (f_start + chunk_frames).min(total_stft_frames);
+                let need_real_end = ((f_end - 1) * hop + n)
+                    .saturating_sub(pad)
+                    .min(source_frames);
+                while !eof && pcm_base_frame + pcm_buf.len() / channels < need_real_end {
+                    let want = need_real_end - (pcm_base_frame + pcm_buf.len() / channels);
+                    let got = source.read_frames(want, &mut pcm_buf)?;
+                    if got == 0 {
+                        eof = true;
+                    }
+                }
+                let count = f_end - f_start;
+                let pass_workers = workers.clamp(1, count.max(1));
+                let block = ceil_div(count, pass_workers).max(1);
+                let pcm_ref = &pcm_buf;
+                let mut chunk_mid: Vec<Vec<f64>> = (0..count).map(|_| vec![0.0f64; bins]).collect();
+
+                std::thread::scope(|scope| {
+                    let mut handles = Vec::with_capacity(pass_workers);
+                    let mut rest = &mut chunk_mid[..];
+                    let mut local_start = 0usize;
+                    while local_start < count {
+                        let local_end = (local_start + block).min(count);
+                        let (head, tail) = rest.split_at_mut(local_end - local_start);
+                        rest = tail;
+                        handles.push(scope.spawn(move || {
+                            let mut buf_re = vec![0.0f64; n];
+                            let mut buf_im = vec![0.0f64; n];
+                            let mut sum_re = vec![0.0f64; bins];
+                            let mut sum_im = vec![0.0f64; bins];
+                            let inv_ch = 1.0 / (channels as f64);
+                            for (offset, row) in head.iter_mut().enumerate() {
+                                let f = f_start + local_start + offset;
+                                let base = f * hop;
+                                sum_re.fill(0.0);
+                                sum_im.fill(0.0);
+                                for c in 0..channels {
+                                    for j in 0..n {
+                                        let padded_idx = base + j;
+                                        buf_re[j] = if padded_idx >= pad
+                                            && padded_idx < pad + source_frames
+                                        {
+                                            let sample = padded_idx - pad;
+                                            let rel = sample - pcm_base_frame;
+                                            window_ref[j]
+                                                * f64::from(pcm_ref[rel * channels + c])
+                                        } else {
+                                            0.0
+                                        };
+                                        buf_im[j] = 0.0;
+                                    }
+                                    transform_in_place(&mut buf_re, &mut buf_im);
+                                    for b in 0..bins {
+                                        sum_re[b] += buf_re[b];
+                                        sum_im[b] += buf_im[b];
+                                    }
+                                }
+                                for b in 0..bins {
+                                    row[b] =
+                                        (sum_re[b] * sum_re[b] + sum_im[b] * sum_im[b]).sqrt()
+                                            * inv_ch;
+                                }
+                            }
+                        }));
+                        local_start = local_end;
+                    }
+                    for handle in handles {
+                        let _ = handle.join();
+                    }
+                });
+
+                rep_acc.push_chunk(&chunk_mid, workers);
+                let drop_before = (f_end * hop).saturating_sub(pad).min(source_frames);
+                if drop_before > pcm_base_frame {
+                    let drop_frames = (drop_before - pcm_base_frame).min(pcm_buf.len() / channels);
+                    pcm_buf.drain(..drop_frames * channels);
+                    pcm_base_frame += drop_frames;
+                }
+                f_start = f_end;
+            }
+            source.rewind()?;
+            rep_acc.finish()
+        } else {
+            (0, vec![0.0f32; bins])
+        }
+    } else {
+        (0, vec![0.0f32; bins])
+    };
+
+    let rep_mean_similarity = if bins == 0 {
+        0.0
+    } else {
+        rep_profile.iter().map(|&v| f64::from(v)).sum::<f64>() / (bins as f64)
+    };
+    let rep_period_seconds = if rep_period_frames == 0 {
+        0.0
+    } else {
+        (rep_period_frames as f64 * hop as f64) / (sample_rate as f64)
+    };
+    let rep_scales: Vec<f64> = (0..bins)
+        .map(|b| {
+            if policy.repetition_separation && rep_period_frames > 0 {
+                let w = policy.repetition_weight.clamp(0.0, 1.0);
+                let rep = f64::from(rep_profile[b]).clamp(0.0, 1.0);
+                (1.0 - 0.5 * w) + w * rep
+            } else {
+                1.0
+            }
+        })
+        .collect();
+    let rep_scales_ref = &rep_scales;
+
+    // Pass 2: bounded sliding-window STFT -> HPSS -> evidence -> overlap-add synthesis.
+    let mut pcm_buf: Vec<f32> = Vec::new();
+    let mut pcm_base_frame: usize = 0;
+    let mut eof = false;
+
+    let mut spec_ring: VecDeque<FrameSpectra> = VecDeque::with_capacity(chunk_frames + half_t + 1);
+    let mut mid_ring: VecDeque<Vec<f64>> = VecDeque::with_capacity(chunk_frames + 2 * half_t + 1);
+    let mut spec_pool: Vec<FrameSpectra> = Vec::new();
+    let mut mid_pool: Vec<Vec<f64>> = Vec::new();
+    let mut mid_base_frame: usize = 0;
+    let mut next_analyze_frame: usize = 0;
+    let mut next_real_emit: usize = 0;
+
+    // Overlap-add carry per (stem, channel) of length `tail_len = n - hop`.
+    let tail_len = n.saturating_sub(hop);
+    let mut carry_re: Vec<Vec<Vec<f64>>> = (0..stems.len())
+        .map(|_| (0..channels).map(|_| vec![0.0f64; tail_len]).collect())
+        .collect();
+    let mut carry_en: Vec<Vec<Vec<f64>>> = (0..stems.len())
+        .map(|_| (0..channels).map(|_| vec![0.0f64; tail_len]).collect())
+        .collect();
+
+    // Reusable per-chunk evidence, overlap-add accumulation, and stem output buffers.
+    let mut harmonic: Vec<f64> = Vec::new();
+    let mut percussive: Vec<f64> = Vec::new();
+    let mut flatness: Vec<f64> = Vec::new();
+    let mut voice: Vec<f64> = Vec::new();
+    let mut acc_re: Vec<f64> = Vec::new();
+    let mut acc_en: Vec<f64> = Vec::new();
+    let mut stem_chunks: Vec<Vec<f32>> = (0..stems.len()).map(|_| Vec::new()).collect();
+    let bin_hz = sample_rate as f64 / n as f64;
+    let band_weights: Vec<f64> = (0..bins)
+        .map(|b| band_weight(b as f64 * bin_hz, policy.voice_band_low_hz, policy.voice_band_high_hz))
+        .collect();
+    let band_weights_ref = &band_weights;
+
+    let mut emit_start = 0usize;
+    while emit_start < total_stft_frames {
+        let emit_end = (emit_start + chunk_frames).min(total_stft_frames);
+        let count = emit_end - emit_start;
+        let mid_need_start = emit_start.saturating_sub(half_t);
+        let mid_need_end = (emit_end + half_t).min(total_stft_frames);
+
+        // 1. Analyse any new STFT frames `[next_analyze_frame .. mid_need_end)`.
+        if next_analyze_frame < mid_need_end {
+            let new_start = next_analyze_frame;
+            let new_count = mid_need_end - new_start;
+            let need_real_end = ((mid_need_end - 1) * hop + n)
+                .saturating_sub(pad)
+                .min(source_frames);
+            while !eof && pcm_base_frame + pcm_buf.len() / channels < need_real_end {
+                let want = need_real_end - (pcm_base_frame + pcm_buf.len() / channels);
+                let got = source.read_frames(want, &mut pcm_buf)?;
+                if got == 0 {
+                    eof = true;
+                }
+            }
+
+            let mut new_specs: Vec<FrameSpectra> = Vec::with_capacity(new_count);
+            let mut new_mids: Vec<Vec<f64>> = Vec::with_capacity(new_count);
+            for _ in 0..new_count {
+                let spec = spec_pool.pop().unwrap_or_else(|| FrameSpectra {
+                    re: vec![0.0f64; channels * bins],
+                    im: vec![0.0f64; channels * bins],
+                });
+                let mid_row = mid_pool.pop().unwrap_or_else(|| vec![0.0f64; bins]);
+                new_specs.push(spec);
+                new_mids.push(mid_row);
+            }
+
+            let stft_workers = workers.clamp(1, new_count.max(1));
+            let block = ceil_div(new_count, stft_workers).max(1);
+            let pcm_ref = &pcm_buf;
+            std::thread::scope(|scope| {
+                let mut handles = Vec::with_capacity(stft_workers);
+                let mut rest_specs = &mut new_specs[..];
+                let mut rest_mids = &mut new_mids[..];
+                let mut local_start = 0usize;
+                while local_start < new_count {
+                    let local_end = (local_start + block).min(new_count);
+                    let len = local_end - local_start;
+                    let (h_specs, t_specs) = rest_specs.split_at_mut(len);
+                    let (h_mids, t_mids) = rest_mids.split_at_mut(len);
+                    rest_specs = t_specs;
+                    rest_mids = t_mids;
+                    handles.push(scope.spawn(move || {
+                        let mut buf_re = vec![0.0f64; n];
+                        let mut buf_im = vec![0.0f64; n];
+                        let inv_ch = 1.0 / (channels as f64);
+                        for (offset, (spec, mid_row)) in
+                            h_specs.iter_mut().zip(h_mids.iter_mut()).enumerate()
+                        {
+                            let f = new_start + local_start + offset;
+                            let base = f * hop;
+                            for c in 0..channels {
+                                for j in 0..n {
+                                    let padded_idx = base + j;
+                                    buf_re[j] = if padded_idx >= pad
+                                        && padded_idx < pad + source_frames
+                                    {
+                                        let sample = padded_idx - pad;
+                                        let rel = sample - pcm_base_frame;
+                                        window_ref[j] * f64::from(pcm_ref[rel * channels + c])
+                                    } else {
+                                        0.0
+                                    };
+                                    buf_im[j] = 0.0;
+                                }
+                                transform_in_place(&mut buf_re, &mut buf_im);
+                                let dst = c * bins;
+                                spec.re[dst..dst + bins].copy_from_slice(&buf_re[..bins]);
+                                spec.im[dst..dst + bins].copy_from_slice(&buf_im[..bins]);
+                            }
+                            for b in 0..bins {
+                                let mut sre = 0.0;
+                                let mut sim = 0.0;
+                                for c in 0..channels {
+                                    let idx = c * bins + b;
+                                    sre += spec.re[idx];
+                                    sim += spec.im[idx];
+                                }
+                                mid_row[b] = (sre * sre + sim * sim).sqrt() * inv_ch;
+                            }
+                        }
+                    }));
+                    local_start = local_end;
+                }
+                for handle in handles {
+                    let _ = handle.join();
+                }
+            });
+
+            for (spec, mid_row) in new_specs.into_iter().zip(new_mids.into_iter()) {
+                spec_ring.push_back(spec);
+                mid_ring.push_back(mid_row);
+            }
+            next_analyze_frame = mid_need_end;
+        }
+
+        // Drop any old `mid_ring` frames strictly before `mid_need_start`.
+        while mid_base_frame < mid_need_start {
+            if let Some(old_mid) = mid_ring.pop_front() {
+                mid_pool.push(old_mid);
+            }
+            mid_base_frame += 1;
+        }
+
+        // 2. Compute chunk evidence (`harmonic`, `percussive`, `flatness`, `voice`).
+        let plane_len = count * bins;
+        harmonic.resize(plane_len, 0.0);
+        percussive.resize(plane_len, 0.0);
+        flatness.resize(plane_len, 0.0);
+        voice.resize(plane_len, 0.0);
+
+        let mid_span = mid_need_end - mid_need_start;
+        let emit_mid_offset = emit_start - mid_need_start;
+
+        // 2a. Harmonic time median across bins in parallel.
+        {
+            let h_workers = workers.clamp(1, bins.max(1));
+            let block = ceil_div(bins, h_workers).max(1);
+            let mid_ring_ref = &mid_ring;
+            let time_width = policy.hpss_time_width;
+            std::thread::scope(|scope| {
+                let mut handles = Vec::with_capacity(h_workers);
+                let mut b_start = 0usize;
+                while b_start < bins {
+                    let b_end = (b_start + block).min(bins);
+                    handles.push(scope.spawn(move || {
+                        let mut col = Vec::with_capacity(mid_span);
+                        let mut block_out = Vec::with_capacity((b_end - b_start) * count);
+                        for b in b_start..b_end {
+                            col.clear();
+                            for row_idx in 0..mid_span {
+                                col.push(mid_ring_ref[row_idx][b]);
+                            }
+                            let med = sliding_median(&col, time_width);
+                            block_out
+                                .extend_from_slice(&med[emit_mid_offset..emit_mid_offset + count]);
+                        }
+                        (b_start, block_out)
+                    }));
+                    b_start = b_end;
+                }
+                for handle in handles {
+                    if let Ok((b_start, block_out)) = handle.join() {
+                        for (idx, val) in block_out.into_iter().enumerate() {
+                            let b = b_start + idx / count;
+                            let local_f = idx % count;
+                            harmonic[local_f * bins + b] = val;
+                        }
+                    }
+                }
+            });
+        }
+
+        // 2b. Percussive frequency median, local spectral flatness, and voice
+        //     evidence per frame in parallel.
+        {
+            let p_workers = workers.clamp(1, count.max(1));
+            let block = ceil_div(count, p_workers).max(1);
+            let mid_ring_ref = &mid_ring;
+            let spec_ring_ref = &spec_ring;
+            let harmonic_ref = &harmonic;
+            let freq_width = policy.hpss_freq_width;
+            let mask_strength = policy.mask_strength;
+            let center_w = policy.voice_center_weight;
+            let tonal_w = policy.voice_tonality_weight;
+            std::thread::scope(|scope| {
+                let mut handles = Vec::with_capacity(p_workers);
+                let mut rest_p = &mut percussive[..];
+                let mut rest_fl = &mut flatness[..];
+                let mut rest_v = &mut voice[..];
+                let mut local_start = 0usize;
+                while local_start < count {
+                    let local_end = (local_start + block).min(count);
+                    let slice_len = (local_end - local_start) * bins;
+                    let (hp, tp) = rest_p.split_at_mut(slice_len);
+                    let (hfl, tfl) = rest_fl.split_at_mut(slice_len);
+                    let (hv, tv) = rest_v.split_at_mut(slice_len);
+                    rest_p = tp;
+                    rest_fl = tfl;
+                    rest_v = tv;
+                    handles.push(scope.spawn(move || {
+                        for (offset, local_f) in (local_start..local_end).enumerate() {
+                            let mid_row = &mid_ring_ref[emit_mid_offset + local_f];
+                            let p_med = sliding_median(mid_row, freq_width);
+                            let fl_row = local_flatness(mid_row, bins, bins);
+                            let spec = &spec_ring_ref[local_f];
+                            let out_base = offset * bins;
+                            let h_base = local_f * bins;
+                            hp[out_base..out_base + bins].copy_from_slice(&p_med);
+                            hfl[out_base..out_base + bins].copy_from_slice(&fl_row);
+                            for b in 0..bins {
+                                let tonality = 1.0 - fl_row[b];
+                                let centre = if channels > 1 {
+                                    let l_re = spec.re[b];
+                                    let l_im = spec.im[b];
+                                    let r_re = spec.re[bins + b];
+                                    let r_im = spec.im[bins + b];
+                                    let diff = ((l_re - r_re) * (l_re - r_re)
+                                        + (l_im - r_im) * (l_im - r_im))
+                                        .sqrt();
+                                    let total = (l_re * l_re + l_im * l_im).sqrt()
+                                        + (r_re * r_re + r_im * r_im).sqrt();
+                                    (1.0 - diff / (total + MAGNITUDE_FLOOR)).clamp(0.0, 1.0)
+                                } else {
+                                    let h = harmonic_ref[h_base + b];
+                                    let p = p_med[b];
+                                    sharpen(h / (h + p + MAGNITUDE_FLOOR), mask_strength)
+                                };
+                                hv[out_base + b] = voice_evidence(
+                                    band_weights_ref[b],
+                                    centre,
+                                    tonality,
+                                    center_w,
+                                    tonal_w,
+                                    mask_strength,
+                                );
+                            }
+                        }
+                    }));
+                    local_start = local_end;
+                }
+                for handle in handles {
+                    let _ = handle.join();
+                }
+            });
+        }
+
+        // 3. Parallel IFFT + overlap-add synthesis for every requested stem.
+        let chunk_out_len = (count - 1) * hop + n;
+        let is_last_chunk = emit_end == total_stft_frames;
+        let completed_len = if is_last_chunk {
+            chunk_out_len
+        } else {
+            count * hop
+        };
+        let padded_start = emit_start * hop;
+        let padded_end = padded_start + completed_len;
+        let seg_start = padded_start.max(pad);
+        let seg_end = padded_end.min(pad + source_frames);
+        let emit_real_frames = seg_end.saturating_sub(seg_start);
+
+        acc_re.resize(chunk_out_len, 0.0);
+        acc_en.resize(chunk_out_len, 0.0);
+
+        let harmonic_ref = &harmonic;
+        let percussive_ref = &percussive;
+        let flatness_ref = &flatness;
+        let voice_ref = &voice;
+        let spec_ring_ref = &spec_ring;
+
+        for (stem_idx, &stem) in stems.iter().enumerate() {
+            if emit_real_frames > 0 {
+                stem_chunks[stem_idx].resize(emit_real_frames * channels, 0.0);
+            } else {
+                stem_chunks[stem_idx].clear();
+            }
+            for c in 0..channels {
+                acc_re.fill(0.0);
+                acc_en.fill(0.0);
+                if tail_len > 0 {
+                    acc_re[..tail_len].copy_from_slice(&carry_re[stem_idx][c]);
+                    acc_en[..tail_len].copy_from_slice(&carry_en[stem_idx][c]);
+                }
+
+                let s_workers = workers.clamp(1, count.max(1));
+                let block = ceil_div(count, s_workers).max(1);
+                std::thread::scope(|scope| {
+                    let mut handles = Vec::with_capacity(s_workers);
+                    let mut w_start = 0usize;
+                    while w_start < count {
+                        let w_end = (w_start + block).min(count);
+                        handles.push(scope.spawn(move || {
+                            let w_count = w_end - w_start;
+                            let w_len = (w_count - 1) * hop + n;
+                            let mut local_re = vec![0.0f64; w_len];
+                            let mut local_en = vec![0.0f64; w_len];
+                            let mut buf_re = vec![0.0f64; n];
+                            let mut buf_im = vec![0.0f64; n];
+                            for local_f in w_start..w_end {
+                                let spec = &spec_ring_ref[local_f];
+                                let spec_base = c * bins;
+                                let ev_base = local_f * bins;
+                                for b in 0..bins {
+                                    let g = stem_gain_for_policy(
+                                        stem,
+                                        policy,
+                                        b,
+                                        sample_rate,
+                                        harmonic_ref[ev_base + b],
+                                        percussive_ref[ev_base + b],
+                                        voice_ref[ev_base + b],
+                                        flatness_ref[ev_base + b],
+                                        rep_scales_ref[b],
+                                    );
+                                    buf_re[b] = spec.re[spec_base + b] * g;
+                                    buf_im[b] = spec.im[spec_base + b] * g;
+                                }
+                                for b in 1..=half_bins {
+                                    buf_re[n - b] = buf_re[b];
+                                    buf_im[n - b] = -buf_im[b];
+                                }
+                                inverse_transform_in_place(&mut buf_re, &mut buf_im);
+                                let dst_base = (local_f - w_start) * hop;
+                                for j in 0..n {
+                                    let w = window_ref[j];
+                                    local_re[dst_base + j] += w * buf_re[j];
+                                    local_en[dst_base + j] += w * w;
+                                }
+                            }
+                            (w_start * hop, local_re, local_en)
+                        }));
+                        w_start = w_end;
+                    }
+                    for handle in handles {
+                        if let Ok((base, local_re, local_en)) = handle.join() {
+                            for i in 0..local_re.len() {
+                                acc_re[base + i] += local_re[i];
+                                acc_en[base + i] += local_en[i];
+                            }
+                        }
+                    }
+                });
+
+                if emit_real_frames > 0 {
+                    let out = &mut stem_chunks[stem_idx];
+                    for p in seg_start..seg_end {
+                        let k = p - padded_start;
+                        let rel = p - seg_start;
+                        out[rel * channels + c] = (acc_re[k] / acc_en[k].max(1.0e-8)) as f32;
+                    }
+                }
+                if !is_last_chunk && tail_len > 0 {
+                    carry_re[stem_idx][c]
+                        .copy_from_slice(&acc_re[completed_len..completed_len + tail_len]);
+                    carry_en[stem_idx][c]
+                        .copy_from_slice(&acc_en[completed_len..completed_len + tail_len]);
+                }
+            }
+        }
+
+        // 4. Emit real aligned source + stem chunks to caller.
+        if emit_real_frames > 0 {
+            let real_start = seg_start - pad;
+            let real_end = seg_end - pad;
+            let lo = (real_start - pcm_base_frame) * channels;
+            let hi = (real_end - pcm_base_frame) * channels;
+            on_chunk(&pcm_buf[lo..hi], &stem_chunks)?;
+            next_real_emit = real_end;
+        }
+
+        // 5. Recycle consumed `spec_ring` frames and drain consumed PCM.
+        for _ in 0..count {
+            if let Some(old_spec) = spec_ring.pop_front() {
+                spec_pool.push(old_spec);
+            }
+        }
+        let next_stft_real = (next_analyze_frame * hop).saturating_sub(pad);
+        let safe_drop = next_real_emit.min(next_stft_real).min(source_frames);
+        if safe_drop > pcm_base_frame {
+            let drop_frames = (safe_drop - pcm_base_frame).min(pcm_buf.len() / channels);
+            pcm_buf.drain(..drop_frames * channels);
+            pcm_base_frame += drop_frames;
+        }
+
+        emit_start = emit_end;
+    }
+
+    Ok(StreamingSeparationReport {
+        frames_analysed: total_stft_frames,
+        bins,
+        window_frames: chunk_frames,
+        repetition: StreamingRepetitionSummary {
+            period_frames: rep_period_frames,
+            period_seconds: rep_period_seconds,
+            mean_similarity: rep_mean_similarity,
+            profile: rep_profile,
+        },
+    })
+}
+
+/// Streaming measurement of per-stem written-signal levels and informational
+/// whole-signal reconstruction covers, holding only one bounded window in RAM.
+pub fn analyze_streaming<S: PcmFrameSource>(
+    source: &mut S,
+    policy: &SeparationPolicy,
+    stems: &[Stem],
+    workers: usize,
+    window_frames: usize,
+) -> R<(
+    StreamingSeparationReport,
+    Vec<StemLevelSummary>,
+    Vec<ReconstructionCover>,
+)> {
+    let source_frames = source.total_frames();
+    let channels = source.channels().max(1);
+    let total_samples = source_frames.saturating_mul(channels);
+
+    let mut peaks = vec![0.0f64; stems.len()];
+    let mut sum_sqs = vec![0.0f64; stems.len()];
+    let mut unclipped_peaks = vec![0.0f64; stems.len()];
+    let mut clipped_counts = vec![0u64; stems.len()];
+
+    let active_covers: Vec<(&'static [Stem], Vec<usize>)> = policy
+        .stem_mode
+        .partition_covers()
+        .iter()
+        .filter_map(|&cover| {
+            let mut indices = Vec::with_capacity(cover.len());
+            for &required in cover {
+                let pos = stems.iter().position(|&s| s == required)?;
+                indices.push(pos);
+            }
+            Some((cover, indices))
+        })
+        .collect();
+
+    let mut cover_max_err = vec![0.0f64; active_covers.len()];
+    let mut cover_sum_err_sq = vec![0.0f64; active_covers.len()];
+    let mut sum_src_sq = 0.0f64;
+    let mut cover_sums: Vec<Vec<f64>> = vec![Vec::new(); active_covers.len()];
+
+    let report = stream_separate(
+        source,
+        policy,
+        stems,
+        workers,
+        window_frames,
+        |src_chunk, stem_chunks| {
+            let len = src_chunk.len();
+            for buf in &mut cover_sums {
+                buf.clear();
+                buf.resize(len, 0.0f64);
+            }
+            for (stem_idx, chunk) in stem_chunks.iter().enumerate() {
+                for (i, &raw_f32) in chunk.iter().enumerate() {
+                    let raw = f64::from(raw_f32);
+                    let raw_abs = raw.abs();
+                    if raw_abs.is_finite() && raw_abs > unclipped_peaks[stem_idx] {
+                        unclipped_peaks[stem_idx] = raw_abs;
+                    }
+                    let written = if raw.is_finite() {
+                        if raw_abs > 1.0 {
+                            clipped_counts[stem_idx] += 1;
+                        }
+                        raw.clamp(-1.0, 1.0)
+                    } else {
+                        clipped_counts[stem_idx] += 1;
+                        0.0
+                    };
+                    let w_abs = written.abs();
+                    if w_abs > peaks[stem_idx] {
+                        peaks[stem_idx] = w_abs;
+                    }
+                    sum_sqs[stem_idx] += written * written;
+                    for (cover_idx, (_, indices)) in active_covers.iter().enumerate() {
+                        if indices.contains(&stem_idx) {
+                            cover_sums[cover_idx][i] += written;
+                        }
+                    }
+                }
+            }
+            for (i, &src_sample) in src_chunk.iter().enumerate() {
+                let s = f64::from(src_sample);
+                sum_src_sq += s * s;
+                for (cover_idx, sum_buf) in cover_sums.iter().enumerate() {
+                    let diff = sum_buf[i] - s;
+                    let err = diff.abs();
+                    if err > cover_max_err[cover_idx] {
+                        cover_max_err[cover_idx] = err;
+                    }
+                    cover_sum_err_sq[cover_idx] += diff * diff;
+                }
+            }
+            Ok(())
+        },
+    )?;
+
+    let denom = total_samples.max(1) as f64;
+    let levels = stems
+        .iter()
+        .enumerate()
+        .map(|(idx, &stem)| StemLevelSummary {
+            stem,
+            peak: peaks[idx],
+            rms: (sum_sqs[idx] / denom).sqrt(),
+            unclipped_peak: unclipped_peaks[idx],
+            clipped: clipped_counts[idx] > 0,
+            clipped_samples: clipped_counts[idx],
+        })
+        .collect();
+
+    let covers = active_covers
+        .iter()
+        .enumerate()
+        .map(|(idx, (cover, _))| {
+            let max_abs_error = cover_max_err[idx];
+            let relative_rms_error = if sum_src_sq > 0.0 {
+                (cover_sum_err_sq[idx] / sum_src_sq).sqrt()
+            } else {
+                0.0
+            };
+            ReconstructionCover {
+                stems: cover.iter().map(|s| s.name()).collect(),
+                max_abs_error,
+                relative_rms_error,
+                within_tolerance: max_abs_error <= RECONSTRUCTION_TOLERANCE,
+            }
+        })
+        .collect();
+
+    Ok((report, levels, covers))
 }

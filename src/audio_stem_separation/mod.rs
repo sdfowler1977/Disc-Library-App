@@ -52,7 +52,11 @@ use crate::memory_budget::{
 };
 
 use filter::VoiceIsolateFilter;
-use stems::{ReconstructionCover, Separation, SeparationPolicy, Stem, StemMode};
+use stems::{
+    analyze_streaming, choose_stream_window_frames, estimate_streaming_working_bytes,
+    stream_separate, PcmFrameSource, ReconstructionCover, SeparationPolicy, Stem, StemMode,
+    StreamingRepetitionSummary,
+};
 use stft::WindowKind;
 
 pub mod filter;
@@ -1278,6 +1282,7 @@ struct Loaded {
 /// Streaming WAV header geometry parsed without loading the sample payload.
 struct StreamingWav {
     file: std::fs::File,
+    data_offset: u64,
     format_code: u16,
     channels: usize,
     sample_rate: u32,
@@ -1286,6 +1291,246 @@ struct StreamingWav {
     sample_bytes: usize,
     frame_bytes: usize,
     complete_frames: usize,
+}
+
+/// [`PcmFrameSource`] streaming linear PCM or IEEE float frames directly from
+/// an open RIFF WAVE file using a bounded 64 KiB read buffer.
+struct WavFrameSource {
+    wav: StreamingWav,
+    path: String,
+    frames_read: usize,
+    raw_buf: Vec<u8>,
+}
+
+impl WavFrameSource {
+    fn new(wav: StreamingWav, path: String) -> Self {
+        let max_chunk_frames = (STREAM_READ_BUFFER_BYTES / wav.frame_bytes.max(1)).max(1);
+        let raw_buf = vec![0u8; max_chunk_frames * wav.frame_bytes];
+        Self {
+            wav,
+            path,
+            frames_read: 0,
+            raw_buf,
+        }
+    }
+}
+
+impl PcmFrameSource for WavFrameSource {
+    fn sample_rate(&self) -> u32 {
+        self.wav.sample_rate.max(1)
+    }
+
+    fn channels(&self) -> usize {
+        self.wav.channels.max(1)
+    }
+
+    fn total_frames(&self) -> usize {
+        self.wav.complete_frames
+    }
+
+    fn read_frames(&mut self, max_frames: usize, dst: &mut Vec<f32>) -> R<usize> {
+        let mut remaining = max_frames.min(self.wav.complete_frames.saturating_sub(self.frames_read));
+        let mut total_read = 0usize;
+        let max_chunk = (self.raw_buf.len() / self.wav.frame_bytes.max(1)).max(1);
+        while remaining > 0 {
+            let take = remaining.min(max_chunk);
+            let byte_count = take * self.wav.frame_bytes;
+            self.wav
+                .file
+                .read_exact(&mut self.raw_buf[..byte_count])
+                .map_err(|e| format!("Cannot read {}: {e}", self.path))?;
+            for frame in self.raw_buf[..byte_count].chunks_exact(self.wav.frame_bytes) {
+                for ch in frame.chunks_exact(self.wav.sample_bytes) {
+                    dst.push(decode_wav_sample(self.wav.format_code, self.wav.bit_depth, ch)?);
+                }
+            }
+            self.frames_read += take;
+            total_read += take;
+            remaining -= take;
+        }
+        Ok(total_read)
+    }
+
+    fn rewind(&mut self) -> R<()> {
+        self.wav
+            .file
+            .seek(SeekFrom::Start(self.wav.data_offset))
+            .map_err(|e| format!("Cannot seek {}: {e}", self.path))?;
+        self.frames_read = 0;
+        Ok(())
+    }
+}
+
+/// Unified streaming audio source for `analyze` and `separate`: RIFF WAVE
+/// inputs stream directly from disk with bounded O(1) I/O memory, while
+/// compressed and other non-WAVE inputs are currently fully decoded into a
+/// budgeted in-memory [`Loaded`] PCM track before windowed reads.
+enum StreamingInput {
+    Wav {
+        source: WavFrameSource,
+        path: String,
+        bit_depth: u8,
+        float: bool,
+        pcm_bytes: u64,
+        _io_lease: BudgetLease,
+    },
+    Decoded {
+        loaded: Loaded,
+        cursor_frames: usize,
+    },
+}
+
+impl StreamingInput {
+    fn path(&self) -> &str {
+        match self {
+            Self::Wav { path, .. } => path,
+            Self::Decoded { loaded, .. } => &loaded.path,
+        }
+    }
+
+    fn format(&self) -> InputFormat {
+        match self {
+            Self::Wav { .. } => InputFormat::Wav,
+            Self::Decoded { loaded, .. } => loaded.format,
+        }
+    }
+
+    fn codec(&self) -> Option<&str> {
+        match self {
+            Self::Wav { .. } => None,
+            Self::Decoded { loaded, .. } => loaded.codec.as_deref(),
+        }
+    }
+
+    fn tags(&self) -> TrackTags {
+        match self {
+            Self::Wav { .. } => TrackTags::default(),
+            Self::Decoded { loaded, .. } => loaded.tags.clone(),
+        }
+    }
+
+    fn bit_depth(&self) -> u8 {
+        match self {
+            Self::Wav { bit_depth, .. } => *bit_depth,
+            Self::Decoded { loaded, .. } => loaded.track.bit_depth,
+        }
+    }
+
+    fn is_float(&self) -> bool {
+        match self {
+            Self::Wav { float, .. } => *float,
+            Self::Decoded { loaded, .. } => loaded.track.float,
+        }
+    }
+
+    fn pcm_bytes(&self) -> u64 {
+        match self {
+            Self::Wav { pcm_bytes, .. } => *pcm_bytes,
+            Self::Decoded { loaded, .. } => loaded.pcm_bytes,
+        }
+    }
+
+    fn language(&self) -> [u8; 3] {
+        match self {
+            Self::Wav { .. } => *b"und",
+            Self::Decoded { loaded, .. } => loaded.track.language,
+        }
+    }
+}
+
+impl PcmFrameSource for StreamingInput {
+    fn sample_rate(&self) -> u32 {
+        match self {
+            Self::Wav { source, .. } => source.sample_rate(),
+            Self::Decoded { loaded, .. } => loaded.track.sample_rate.max(1),
+        }
+    }
+
+    fn channels(&self) -> usize {
+        match self {
+            Self::Wav { source, .. } => source.channels(),
+            Self::Decoded { loaded, .. } => loaded.track.channels.max(1),
+        }
+    }
+
+    fn total_frames(&self) -> usize {
+        match self {
+            Self::Wav { source, .. } => source.total_frames(),
+            Self::Decoded { loaded, .. } => loaded.track.frames(),
+        }
+    }
+
+    fn read_frames(&mut self, max_frames: usize, dst: &mut Vec<f32>) -> R<usize> {
+        match self {
+            Self::Wav { source, .. } => source.read_frames(max_frames, dst),
+            Self::Decoded {
+                loaded,
+                cursor_frames,
+            } => {
+                let channels = loaded.track.channels.max(1);
+                let total = loaded.track.frames();
+                let take = max_frames.min(total.saturating_sub(*cursor_frames));
+                if take == 0 {
+                    return Ok(0);
+                }
+                let lo = (*cursor_frames).saturating_mul(channels);
+                let hi = lo.saturating_add(take.saturating_mul(channels));
+                dst.extend_from_slice(&loaded.track.samples[lo..hi]);
+                *cursor_frames += take;
+                Ok(take)
+            }
+        }
+    }
+
+    fn rewind(&mut self) -> R<()> {
+        match self {
+            Self::Wav { source, .. } => source.rewind(),
+            Self::Decoded { cursor_frames, .. } => {
+                *cursor_frames = 0;
+                Ok(())
+            }
+        }
+    }
+}
+
+/// Open an input file as a [`StreamingInput`], streaming RIFF WAVE inputs
+/// directly from disk without allocating a full-file PCM buffer. Compressed
+/// and other non-WAVE inputs are currently fully decoded via [`load`] into a
+/// budgeted in-memory [`Loaded`] track before windowed reads.
+fn open_streaming_source(path: &str, budget: &BudgetPolicy) -> R<StreamingInput> {
+    reject_parent_dir(Path::new(path))?;
+    let mut probe_file =
+        std::fs::File::open(path).map_err(|e| format!("Cannot read {path}: {e}"))?;
+    let mut head = [0u8; 64];
+    let head_len = probe_file
+        .read(&mut head)
+        .map_err(|e| format!("Cannot read {path}: {e}"))?;
+    drop(probe_file);
+    if detect_format(&head[..head_len]) == Some(InputFormat::Wav) {
+        let wav = open_streaming_wav(path)?;
+        let total_samples = wav
+            .complete_frames
+            .checked_mul(wav.channels)
+            .ok_or("WAVE sample count overflow")?;
+        let pcm_bytes = (total_samples as u64).saturating_mul(4);
+        let bit_depth = wav.bit_depth;
+        let float = wav.float;
+        let io_lease = acquire_budget(budget, "input", STREAM_READ_BUFFER_BYTES as u64)?;
+        let source = WavFrameSource::new(wav, path.to_owned());
+        return Ok(StreamingInput::Wav {
+            source,
+            path: path.to_owned(),
+            bit_depth,
+            float,
+            pcm_bytes,
+            _io_lease: io_lease,
+        });
+    }
+    let loaded = load(path, budget)?;
+    Ok(StreamingInput::Decoded {
+        loaded,
+        cursor_frames: 0,
+    })
 }
 
 const STREAM_READ_BUFFER_BYTES: usize = 64 * 1024;
@@ -1887,6 +2132,9 @@ fn open_streaming_wav(path: &str) -> R<StreamingWav> {
         .metadata()
         .map_err(|e| format!("Cannot read {path}: {e}"))?
         .len();
+    if file_len < 12 {
+        return Err(format!("{path}: RIFF WAVE header is truncated"));
+    }
     let mut riff = [0u8; 12];
     file.read_exact(&mut riff)
         .map_err(|e| format!("Cannot read {path}: {e}"))?;
@@ -1907,9 +2155,13 @@ fn open_streaming_wav(path: &str) -> R<StreamingWav> {
         let id = &hdr[0..4];
         let size = u32::from_le_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]) as u64;
         let body_start = pos + 8;
-        let body_end = body_start.saturating_add(size).min(file_len);
+        let declared_end = body_start.saturating_add(size);
+        let body_end = declared_end.min(file_len);
         let avail = (body_end - body_start) as usize;
         if id == b"fmt " {
+            if declared_end > file_len {
+                return Err(format!("{path}: WAVE fmt chunk is truncated"));
+            }
             let read_len = avail.min(64);
             let mut chunk = vec![0u8; read_len];
             file.read_exact(&mut chunk)
@@ -1932,6 +2184,12 @@ fn open_streaming_wav(path: &str) -> R<StreamingWav> {
             }
             fmt = Some((format_code, channels, sample_rate, bits));
         } else if id == b"data" {
+            if size != u64::from(u32::MAX) && declared_end > file_len {
+                let present = file_len.saturating_sub(body_start);
+                return Err(format!(
+                    "{path}: WAVE data chunk is truncated (declared {size} bytes, only {present} bytes present)"
+                ));
+            }
             data_span = Some((body_start, body_end - body_start));
         }
         pos = body_end.saturating_add(size & 1);
@@ -1972,6 +2230,7 @@ fn open_streaming_wav(path: &str) -> R<StreamingWav> {
         .map_err(|e| format!("Cannot seek {path}: {e}"))?;
     Ok(StreamingWav {
         file,
+        data_offset,
         format_code,
         channels,
         sample_rate,
@@ -2316,54 +2575,238 @@ fn reconstruction_json(covers: &[ReconstructionCover]) -> Value {
 }
 
 /// Format repetition-based background separation summary for JSON output.
-fn repetition_json(policy: &SeparationPolicy, separation: &Separation) -> Value {
+fn streaming_repetition_json(
+    policy: &SeparationPolicy,
+    rep: &StreamingRepetitionSummary,
+) -> Value {
     json!({
         "enabled": policy.repetition_separation,
         "max_lag_frames": policy.repetition_max_lag,
         "weight": policy.repetition_weight,
-        "period_frames": separation.repetition_period_frames(),
-        "period_seconds": separation.repetition_period_seconds(),
-        "mean_similarity": separation.repetition_mean_similarity(),
+        "period_frames": rep.period_frames,
+        "period_seconds": rep.period_seconds,
+        "mean_similarity": rep.mean_similarity,
     })
 }
 
-/// Compute informational whole-signal reconstruction metrics comparing summed
-/// written cover buffers against the source mixture.
-fn evaluate_cover_sums(
-    source_samples: &[f32],
-    covers: &[(&'static [Stem], Vec<f64>)],
-) -> Vec<ReconstructionCover> {
-    let mut sum_src_sq = 0.0f64;
-    for &sample in source_samples {
-        let s = f64::from(sample);
-        sum_src_sq += s * s;
-    }
-    covers
-        .iter()
-        .map(|(stems, summed)| {
-            let mut max_abs_error = 0.0f64;
-            let mut sum_err_sq = 0.0f64;
-            for (&sum_v, &src_v) in summed.iter().zip(source_samples.iter()) {
-                let diff = sum_v - f64::from(src_v);
-                let err = diff.abs();
-                if err > max_abs_error {
-                    max_abs_error = err;
-                }
-                sum_err_sq += diff * diff;
-            }
-            let relative_rms_error = if sum_src_sq > 0.0 {
-                (sum_err_sq / sum_src_sq).sqrt()
-            } else {
-                0.0
-            };
-            ReconstructionCover {
-                stems: stems.iter().map(|s| s.name()).collect(),
-                max_abs_error,
-                relative_rms_error,
-                within_tolerance: max_abs_error <= RECONSTRUCTION_TOLERANCE,
-            }
+/// Staged raw `f32` PCM file for one stem during streaming two-pass
+/// normalization or non-WAV encoding.
+struct StagedPcmStem {
+    file: std::fs::File,
+    _guard: TempFileGuard,
+    target_display: String,
+    write_buf: Vec<u8>,
+    total_samples: usize,
+    written_samples: usize,
+    peak: f64,
+}
+
+impl StagedPcmStem {
+    fn create(target: &Path, total_samples: usize) -> R<Self> {
+        let (file, guard) = create_sibling_temp(target, "pcm")?;
+        Ok(Self {
+            file,
+            _guard: guard,
+            target_display: target.display().to_string(),
+            write_buf: Vec::with_capacity(STREAM_WRITE_BUFFER_BYTES + 16),
+            total_samples,
+            written_samples: 0,
+            peak: 0.0,
         })
-        .collect()
+    }
+
+    fn write_samples(&mut self, samples: &[f32]) -> R<()> {
+        let remaining = self.total_samples.saturating_sub(self.written_samples);
+        let take = samples.len().min(remaining);
+        for &sample in &samples[..take] {
+            let mag = f64::from(sample.abs());
+            if mag.is_finite() && mag > self.peak {
+                self.peak = mag;
+            }
+            self.write_buf.extend_from_slice(&sample.to_le_bytes());
+            if self.write_buf.len() >= STREAM_WRITE_BUFFER_BYTES {
+                self.file
+                    .write_all(&self.write_buf)
+                    .map_err(|e| format!("Cannot stage {}: {e}", self.target_display))?;
+                self.write_buf.clear();
+            }
+        }
+        self.written_samples += take;
+        Ok(())
+    }
+
+    fn flush_and_rewind(&mut self) -> R<()> {
+        while self.written_samples < self.total_samples {
+            self.write_buf.extend_from_slice(&0.0f32.to_le_bytes());
+            self.written_samples += 1;
+            if self.write_buf.len() >= STREAM_WRITE_BUFFER_BYTES {
+                self.file
+                    .write_all(&self.write_buf)
+                    .map_err(|e| format!("Cannot stage {}: {e}", self.target_display))?;
+                self.write_buf.clear();
+            }
+        }
+        if !self.write_buf.is_empty() {
+            self.file
+                .write_all(&self.write_buf)
+                .map_err(|e| format!("Cannot stage {}: {e}", self.target_display))?;
+            self.write_buf.clear();
+        }
+        self.file
+            .seek(SeekFrom::Start(0))
+            .map_err(|e| format!("Cannot rewind staged PCM for {}: {e}", self.target_display))?;
+        Ok(())
+    }
+
+    fn read_chunk_f32(&mut self, count: usize, raw_buf: &mut Vec<u8>, out: &mut Vec<f32>) -> R<()> {
+        let byte_len = count.saturating_mul(4);
+        raw_buf.resize(byte_len, 0);
+        self.file
+            .read_exact(&mut raw_buf[..byte_len])
+            .map_err(|e| format!("Cannot read staged PCM for {}: {e}", self.target_display))?;
+        out.clear();
+        out.reserve(count);
+        for bytes in raw_buf[..byte_len].chunks_exact(4) {
+            out.push(f32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]));
+        }
+        Ok(())
+    }
+
+    fn read_all_f32(&mut self) -> R<Vec<f32>> {
+        self.file
+            .seek(SeekFrom::Start(0))
+            .map_err(|e| format!("Cannot rewind staged PCM for {}: {e}", self.target_display))?;
+        let mut out = Vec::new();
+        out.try_reserve_exact(self.total_samples)
+            .map_err(|_| format!("Cannot allocate {} PCM samples for stem encode", self.total_samples))?;
+        let chunk_samples = (STREAM_WRITE_BUFFER_BYTES / 4).max(1);
+        let mut raw_buf = vec![0u8; chunk_samples * 4];
+        let mut remaining = self.total_samples;
+        while remaining > 0 {
+            let take = remaining.min(chunk_samples);
+            let byte_len = take * 4;
+            self.file
+                .read_exact(&mut raw_buf[..byte_len])
+                .map_err(|e| format!("Cannot read staged PCM for {}: {e}", self.target_display))?;
+            for bytes in raw_buf[..byte_len].chunks_exact(4) {
+                out.push(f32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]));
+            }
+            remaining -= take;
+        }
+        Ok(out)
+    }
+}
+
+/// Incremental bounded-memory reconstruction error tracker for all active
+/// full partition covers.
+struct CoverErrorAccumulator {
+    covers: Vec<(&'static [Stem], Vec<usize>)>,
+    max_abs_err: Vec<f64>,
+    sum_err_sq: Vec<f64>,
+    sum_src_sq: f64,
+    chunk_sums: Vec<Vec<f64>>,
+}
+
+impl CoverErrorAccumulator {
+    fn new(mode: StemMode, stems: &[Stem]) -> Self {
+        let covers: Vec<(&'static [Stem], Vec<usize>)> = mode
+            .partition_covers()
+            .iter()
+            .filter_map(|&cover| {
+                let mut indices = Vec::with_capacity(cover.len());
+                for &required in cover {
+                    let pos = stems.iter().position(|&s| s == required)?;
+                    indices.push(pos);
+                }
+                Some((cover, indices))
+            })
+            .collect();
+        let n = covers.len();
+        Self {
+            covers,
+            max_abs_err: vec![0.0f64; n],
+            sum_err_sq: vec![0.0f64; n],
+            sum_src_sq: 0.0,
+            chunk_sums: vec![Vec::new(); n],
+        }
+    }
+
+    fn count(&self) -> usize {
+        self.covers.len()
+    }
+
+    fn begin_chunk(&mut self, sample_count: usize) {
+        for buf in &mut self.chunk_sums {
+            buf.clear();
+            buf.resize(sample_count, 0.0f64);
+        }
+    }
+
+    fn add_written_sample(&mut self, stem_idx: usize, offset: usize, written: f32) {
+        let v = f64::from(written);
+        for (cover_idx, (_, indices)) in self.covers.iter().enumerate() {
+            if indices.contains(&stem_idx) && offset < self.chunk_sums[cover_idx].len() {
+                self.chunk_sums[cover_idx][offset] += v;
+            }
+        }
+    }
+
+    fn finish_chunk(&mut self, src_chunk: &[f32]) {
+        if self.covers.is_empty() {
+            return;
+        }
+        for (i, &src_sample) in src_chunk.iter().enumerate() {
+            let s = f64::from(src_sample);
+            self.sum_src_sq += s * s;
+            for (cover_idx, sum_buf) in self.chunk_sums.iter().enumerate() {
+                let diff = sum_buf[i] - s;
+                let err = diff.abs();
+                if err > self.max_abs_err[cover_idx] {
+                    self.max_abs_err[cover_idx] = err;
+                }
+                self.sum_err_sq[cover_idx] += diff * diff;
+            }
+        }
+    }
+
+    fn finish(self) -> Vec<ReconstructionCover> {
+        self.covers
+            .iter()
+            .enumerate()
+            .map(|(idx, (cover, _))| {
+                let max_abs_error = self.max_abs_err[idx];
+                let relative_rms_error = if self.sum_src_sq > 0.0 {
+                    (self.sum_err_sq[idx] / self.sum_src_sq).sqrt()
+                } else {
+                    0.0
+                };
+                ReconstructionCover {
+                    stems: cover.iter().map(|s| s.name()).collect(),
+                    max_abs_error,
+                    relative_rms_error,
+                    within_tolerance: max_abs_error <= RECONSTRUCTION_TOLERANCE,
+                }
+            })
+            .collect()
+    }
+}
+
+/// Peak working-set bytes held while encoding one non-WAV stem after streaming
+/// separation has staged its raw PCM to disk.
+fn estimate_non_wav_encode_bytes(
+    frames: usize,
+    channels: usize,
+    sample_rate: u32,
+    bytes_per_sample: u64,
+    bitrate_kbps: u32,
+) -> u64 {
+    let pcm_samples = (frames as u64).saturating_mul(channels.max(1) as u64);
+    let rendered_pcm = pcm_samples.saturating_mul(4);
+    let raw_payload = pcm_samples.saturating_mul(bytes_per_sample.max(1));
+    let bitrate_payload = estimated_bitrate_payload_bytes(frames, sample_rate, bitrate_kbps);
+    rendered_pcm
+        .saturating_add(raw_payload.max(bitrate_payload))
+        .saturating_add(65_536)
 }
 
 /// The stems one request names, resolved in the active [`StemMode`].
@@ -2390,7 +2833,12 @@ fn requested_stems(request: &StemRequest, mode: StemMode) -> R<Vec<Stem>> {
     Ok(names)
 }
 
-/// Report one input without writing any audio.
+/// Report one input without writing any audio, using bounded-memory windowed
+/// STFT processing. RIFF WAVE inputs stream directly from disk so total
+/// resident memory stays constant with respect to duration; compressed and
+/// other non-WAVE inputs are currently fully decoded into a budgeted in-memory
+/// PCM track before windowed analysis, so only the separator STFT working set
+/// (`estimated_working_bytes`) stays constant with respect to duration.
 fn analyze(request: &StemRequest) -> R<Value> {
     let path = request
         .input
@@ -2399,50 +2847,44 @@ fn analyze(request: &StemRequest) -> R<Value> {
         .filter(|text| !text.is_empty())
         .ok_or("audio_stem_separation: the analyze action needs an input file")?;
     let budget = memory_budget::shared_system_policy();
-    let loaded = load(path, &budget)?;
-    let input_path = loaded.path.clone();
-    let input_format = loaded.format;
-    let rate = loaded.track.sample_rate.max(1);
-    let channels = loaded.track.channels.max(1);
-    let bit_depth = loaded.track.bit_depth;
-    let is_float = loaded.track.float;
-    let pcm_bytes = loaded.pcm_bytes;
+    let mut source = open_streaming_source(path, &budget)?;
+    let input_path = source.path().to_owned();
+    let input_format = source.format();
+    let rate = source.sample_rate();
+    let channels = source.channels();
+    let bit_depth = source.bit_depth();
+    let is_float = source.is_float();
+    let pcm_bytes = source.pcm_bytes();
+    let frames = source.total_frames();
     let policy = policy_from(request, rate)?;
     let stems = policy.stem_mode.stems();
-    let frames = loaded.track.frames();
     let stft_frames = stft::padded_stft_frames(frames, policy.fft_size, policy.hop_size);
-    let bins = policy.fft_size / 2 + 1;
     let workers = worker_count(&budget, request.workers, stft_frames);
-    let _analysis = acquire_budget(
-        &budget,
-        "analysis",
-        estimate_separation_retained_bytes(channels, stft_frames, bins, policy.fft_size),
-    )?;
-    let analysis_scratch = acquire_budget(
-        &budget,
-        "analysis_scratch",
-        estimate_separation_scratch_bytes_for_policy(stft_frames, bins, &policy, workers),
-    )?;
-    let separation =
-        Separation::analyse(&loaded.track.samples, channels, rate, &policy, workers)?;
-    // Release transient analysis scratch before measuring trimmed stem levels
-    // and informational whole-signal reconstruction against the source PCM.
-    drop(analysis_scratch);
-    let _levels_lease = acquire_budget(
-        &budget,
-        "stem",
-        estimate_resynth_chunk_bytes_for_frames(
-            policy.fft_size,
-            policy.hop_size,
-            stft_frames,
-            workers,
-        ),
-    )?;
-    let (levels, reconstruction) =
-        separation.measure_stems_and_reconstruction(&loaded.track.samples, stems, workers);
-    drop(loaded);
+    let stream_block_samples = request.stream_block_samples.unwrap_or(DEFAULT_STREAM_BLOCK_SAMPLES);
+    let window_frames = choose_stream_window_frames(
+        stft_frames,
+        channels,
+        &policy,
+        workers,
+        stream_block_samples,
+    );
+    let covers_count = policy.stem_mode.partition_covers().len();
+    let working_bytes = estimate_streaming_working_bytes(
+        frames,
+        channels,
+        &policy,
+        stems.len(),
+        covers_count,
+        workers,
+        window_frames,
+    );
+    let _analysis = acquire_budget(&budget, "analysis", working_bytes)?;
+    let (report, levels, reconstruction) =
+        analyze_streaming(&mut source, &policy, stems, workers, window_frames)?;
+    drop(source);
     Ok(json!({
         "action": "analyze",
+        "processing_mode": "streaming",
         "input": input_path,
         "format": input_format.name(),
         "stem_mode": policy.stem_mode.name(),
@@ -2468,9 +2910,11 @@ fn analyze(request: &StemRequest) -> R<Value> {
         "repetition_separation": policy.repetition_separation,
         "repetition_max_lag": policy.repetition_max_lag,
         "repetition_weight": policy.repetition_weight,
-        "repetition": repetition_json(&policy, &separation),
-        "frames_analysed": separation.frames(),
-        "bins": separation.bins(),
+        "repetition": streaming_repetition_json(&policy, &report.repetition),
+        "frames_analysed": report.frames_analysed,
+        "bins": report.bins,
+        "window_frames": report.window_frames,
+        "estimated_working_bytes": working_bytes,
         "stems": stems.iter().map(|stem| stem.name()).collect::<Vec<_>>(),
         "levels": levels.iter().map(|lvl| json!({
             "stem": lvl.stem.name(),
@@ -2485,7 +2929,12 @@ fn analyze(request: &StemRequest) -> R<Value> {
     }))
 }
 
-/// Write the stems one request asks for.
+/// Write the stems one request asks for using bounded-memory windowed STFT
+/// streaming processing. RIFF WAVE inputs stream directly from disk into
+/// staged WAVE outputs with constant total memory with respect to duration;
+/// compressed and other non-WAVE inputs are currently fully decoded into a
+/// budgeted in-memory PCM track before windowed separation, and non-WAVE
+/// outputs materialize one stem at a time during final encoding.
 ///
 /// Every destination is planned and checked before any audio is rendered, so a
 /// name collision, a symlink and an overwrite refusal fail fast without
@@ -2500,10 +2949,15 @@ fn separate(request: &StemRequest) -> R<Value> {
         .filter(|text| !text.is_empty())
         .ok_or("audio_stem_separation: the separate action needs an input file")?;
     let budget = memory_budget::shared_system_policy();
-    let loaded = load(path, &budget)?;
-    let rate = loaded.track.sample_rate.max(1);
-    let channels = loaded.track.channels.max(1);
-    let frames = loaded.track.frames();
+    let mut source_stream = open_streaming_source(path, &budget)?;
+    let input_path = source_stream.path().to_owned();
+    let input_format = source_stream.format();
+    let input_codec = source_stream.codec().map(str::to_owned);
+    let input_tags = source_stream.tags();
+    let track_language = source_stream.language();
+    let rate = source_stream.sample_rate();
+    let channels = source_stream.channels();
+    let frames = source_stream.total_frames();
     let policy = policy_from(request, rate)?;
     let stems = requested_stems(request, policy.stem_mode)?;
 
@@ -2511,11 +2965,11 @@ fn separate(request: &StemRequest) -> R<Value> {
         Some(value) => OutputFormat::from_option(value)?,
         None => OutputFormat::from_option(DEFAULT_OUTPUT_FORMAT)?,
     };
-    let out_format = resolve_output_format(requested, loaded.format, loaded.codec.as_deref())?;
+    let out_format = resolve_output_format(requested, input_format, input_codec.as_deref())?;
 
     let out_dir = match request.output_dir.as_deref() {
         Some(dir) if !dir.trim().is_empty() => PathBuf::from(dir.trim()),
-        _ => Path::new(&loaded.path)
+        _ => Path::new(&input_path)
             .parent()
             .filter(|parent| !parent.as_os_str().is_empty())
             .map(Path::to_path_buf)
@@ -2523,7 +2977,7 @@ fn separate(request: &StemRequest) -> R<Value> {
     };
     ensure_output_dir(&out_dir)?;
 
-    let source = file_stem(&loaded.path);
+    let source = file_stem(&input_path);
     let template = request
         .stem_template
         .clone()
@@ -2547,12 +3001,11 @@ fn separate(request: &StemRequest) -> R<Value> {
 
     // Build and check every destination before any audio is rendered.
     struct StemPlan {
-        stem: Stem,
         file_path: PathBuf,
         tags: TrackTags,
         receipt: Value,
     }
-    let source_path = Path::new(&loaded.path);
+    let source_path = Path::new(&input_path);
     let mut plans: Vec<StemPlan> = Vec::with_capacity(stems.len());
     let mut seen_paths: BTreeMap<PathBuf, String> = BTreeMap::new();
     for (index, stem) in stems.iter().enumerate() {
@@ -2568,7 +3021,7 @@ fn separate(request: &StemRequest) -> R<Value> {
         ensure_writable_output(&file_path, source_path)?;
         let mut tags = TrackTags::default();
         if write_tags {
-            tags = loaded.tags.clone();
+            tags = input_tags.clone();
             tags.track_number = Some((index + 1) as u16);
             tags.track_total = Some(stems.len() as u16);
         }
@@ -2583,7 +3036,6 @@ fn separate(request: &StemRequest) -> R<Value> {
             "clipped_samples": 0u64,
         });
         plans.push(StemPlan {
-            stem: *stem,
             file_path,
             tags,
             receipt,
@@ -2597,104 +3049,75 @@ fn separate(request: &StemRequest) -> R<Value> {
     }
 
     let out_dir_existed = out_dir.exists();
-    let input_path = loaded.path.clone();
-    let input_format = loaded.format;
-    let track_language = loaded.track.language;
     let stft_frames = stft::padded_stft_frames(frames, policy.fft_size, policy.hop_size);
-    let bins = policy.fft_size / 2 + 1;
     let workers = worker_count(&budget, request.workers, stft_frames);
-    let _analysis = acquire_budget(
-        &budget,
-        "analysis",
-        estimate_separation_retained_bytes(channels, stft_frames, bins, policy.fft_size),
-    )?;
-    let analysis_scratch = acquire_budget(
-        &budget,
-        "analysis_scratch",
-        estimate_separation_scratch_bytes_for_policy(stft_frames, bins, &policy, workers),
-    )?;
-    let separation =
-        Separation::analyse(&loaded.track.samples, channels, rate, &policy, workers)?;
-    // Release transient analysis scratch before rendering and encoding stems.
-    drop(analysis_scratch);
+    let stream_block_samples = request.stream_block_samples.unwrap_or(DEFAULT_STREAM_BLOCK_SAMPLES);
+    let window_frames = choose_stream_window_frames(
+        stft_frames,
+        channels,
+        &policy,
+        workers,
+        stream_block_samples,
+    );
+    let mut cover_acc = CoverErrorAccumulator::new(policy.stem_mode, &stems);
+    let streaming_io_overhead = (plans.len() as u64).saturating_mul(STREAM_WRITE_BUFFER_BYTES as u64);
+    let working_bytes = estimate_streaming_working_bytes(
+        frames,
+        channels,
+        &policy,
+        plans.len(),
+        cover_acc.count(),
+        workers,
+        window_frames,
+    )
+    .saturating_add(streaming_io_overhead);
 
-    // Prepare informational reconstruction accumulators for any full partition
-    // covers contained in the requested stems. Reconstruction reporting is
-    // strictly informational and never blocks output.
-    let active_cover_defs: Vec<&'static [Stem]> = policy
-        .stem_mode
-        .partition_covers()
-        .iter()
-        .copied()
-        .filter(|cover| cover.iter().all(|req| stems.contains(req)))
-        .collect();
-    let total_samples = frames.saturating_mul(channels);
-    let _recon_lease = if !active_cover_defs.is_empty() {
-        Some(acquire_budget(
-            &budget,
-            "reconstruction",
-            (active_cover_defs.len() as u64)
-                .saturating_mul(loaded.pcm_bytes)
-                .saturating_mul(2),
-        )?)
-    } else {
-        None
-    };
-    let mut cover_sums: Vec<(&'static [Stem], Vec<f64>)> = active_cover_defs
-        .into_iter()
-        .map(|cover| (cover, vec![0.0f64; total_samples]))
-        .collect();
+    let analysis_lease = acquire_budget(&budget, "analysis", working_bytes)?;
 
     std::fs::create_dir_all(&out_dir)
         .map_err(|e| format!("Cannot create {}: {e}", out_dir.display()))?;
 
+    let total_samples = frames.saturating_mul(channels);
     let mut staged = StagedSet::new(plans.len());
     let mut receipts = Vec::with_capacity(plans.len());
     let mut total_bytes = 0u64;
-    for plan in plans.iter_mut() {
-        let _stem_lease = acquire_budget(
-            &budget,
-            "stem",
-            estimate_stem_working_bytes_for_run(
-                frames,
-                channels,
-                rate,
-                bytes_per_sample,
-                bitrate_kbps,
-                out_format,
-                &policy,
-                workers,
-                peak_normalize,
-            ),
-        )?;
-        let stem_id = plan.stem;
-        if out_format == OutputFormat::Wav {
-            let mut publisher = StreamingWavPublisher::create(
+
+    let report = if out_format == OutputFormat::Wav && !peak_normalize {
+        // Single-pass bounded-window streaming separation directly into staged
+        // RIFF WAVE files with lockstep chunked reconstruction measurement
+        // (constant total memory for RIFF WAVE inputs; non-WAVE/compressed
+        // inputs retain their decoded source buffer until dropped).
+        let mut writers: Vec<StreamingWavWriter> = Vec::with_capacity(plans.len());
+        for plan in &plans {
+            writers.push(StreamingWavWriter::create(
                 &plan.file_path,
                 rate,
                 channels,
                 frames,
                 bit_depth,
                 float,
-                peak_normalize,
-                peak_target,
-            )?;
-            separation.render_trimmed_chunked(plan.stem, frames, workers, |chunk| {
-                publisher.write_samples_with_observer(chunk, |sample_idx, written| {
-                    for (cover_stems, sum_buf) in &mut cover_sums {
-                        if cover_stems.contains(&stem_id) && sample_idx < sum_buf.len() {
-                            sum_buf[sample_idx] += f64::from(written);
-                        }
-                    }
-                })
-            })?;
-            let streamed = publisher.finish_with_observer(|sample_idx, written| {
-                for (cover_stems, sum_buf) in &mut cover_sums {
-                    if cover_stems.contains(&stem_id) && sample_idx < sum_buf.len() {
-                        sum_buf[sample_idx] += f64::from(written);
-                    }
+            )?);
+        }
+        let report = stream_separate(
+            &mut source_stream,
+            &policy,
+            &stems,
+            workers,
+            window_frames,
+            |src_chunk, stem_chunks| {
+                cover_acc.begin_chunk(src_chunk.len());
+                for (stem_idx, chunk) in stem_chunks.iter().enumerate() {
+                    let base_sample = writers[stem_idx].written_samples;
+                    writers[stem_idx].write_samples_with_observer(chunk, |sample_idx, written| {
+                        cover_acc.add_written_sample(stem_idx, sample_idx - base_sample, written);
+                    })?;
                 }
-            })?;
+                cover_acc.finish_chunk(src_chunk);
+                Ok(())
+            },
+        )?;
+        for (plan, writer) in plans.iter_mut().zip(writers.into_iter()) {
+            let streamed = writer.finish_with_observer(|_, _| {})?;
             total_bytes = total_bytes.saturating_add(streamed.bytes);
             plan.receipt["bytes"] = json!(streamed.bytes);
             plan.receipt["peak"] = json!(streamed.stats.peak);
@@ -2704,19 +3127,212 @@ fn separate(request: &StemRequest) -> R<Value> {
             plan.receipt["clipped_samples"] = json!(streamed.stats.clipped_samples);
             receipts.push(plan.receipt.clone());
             staged.push(streamed.tmp_path, plan.file_path.clone());
-        } else {
-            let mut samples = separation.render_trimmed(plan.stem, frames, workers);
+        }
+        drop(analysis_lease);
+        report
+    } else if out_format == OutputFormat::Wav {
+        // Two-pass bounded-window peak-normalized WAV streaming (constant total
+        // memory for RIFF WAVE inputs; non-WAVE/compressed inputs retain their
+        // decoded source buffer until dropped): Pass 1 stages raw f32 PCM per
+        // stem and discovers peak; Pass 2 streams all stems in lockstep 64 KiB
+        // chunks into final WAVs while computing exact reconstruction covers
+        // against the rewound source.
+        let mut pcm_stages: Vec<StagedPcmStem> = Vec::with_capacity(plans.len());
+        for plan in &plans {
+            pcm_stages.push(StagedPcmStem::create(&plan.file_path, total_samples)?);
+        }
+        let report = stream_separate(
+            &mut source_stream,
+            &policy,
+            &stems,
+            workers,
+            window_frames,
+            |_src_chunk, stem_chunks| {
+                for (stem_idx, chunk) in stem_chunks.iter().enumerate() {
+                    pcm_stages[stem_idx].write_samples(chunk)?;
+                }
+                Ok(())
+            },
+        )?;
+        drop(analysis_lease);
+
+        let pass2_bytes = (plans.len() as u64)
+            .saturating_mul(STREAM_WRITE_BUFFER_BYTES as u64)
+            .saturating_mul(3);
+        let _pass2_lease = acquire_budget(&budget, "stem", pass2_bytes)?;
+
+        for stage in &mut pcm_stages {
+            stage.flush_and_rewind()?;
+        }
+        let gains: Vec<f32> = pcm_stages
+            .iter()
+            .map(|stage| {
+                if stage.peak > 0.0 {
+                    (peak_target / stage.peak) as f32
+                } else {
+                    1.0f32
+                }
+            })
+            .collect();
+        let mut writers: Vec<StreamingWavWriter> = Vec::with_capacity(plans.len());
+        for plan in &plans {
+            writers.push(StreamingWavWriter::create(
+                &plan.file_path,
+                rate,
+                channels,
+                frames,
+                bit_depth,
+                float,
+            )?);
+        }
+
+        let need_recon = cover_acc.count() > 0;
+        if need_recon {
+            source_stream.rewind()?;
+        }
+        let chunk_frames = (STREAM_WRITE_BUFFER_BYTES / (4 * channels.max(1))).max(1);
+        let mut src_buf: Vec<f32> = Vec::with_capacity(chunk_frames * channels);
+        let mut raw_buf: Vec<u8> = Vec::with_capacity(chunk_frames * channels * 4);
+        let mut f32_buf: Vec<f32> = Vec::with_capacity(chunk_frames * channels);
+        let mut remaining_frames = frames;
+        while remaining_frames > 0 {
+            let take_frames = remaining_frames.min(chunk_frames);
+            let take_samples = take_frames * channels;
+            if need_recon {
+                src_buf.clear();
+                source_stream.read_frames(take_frames, &mut src_buf)?;
+                cover_acc.begin_chunk(take_samples);
+            }
+            for stem_idx in 0..plans.len() {
+                pcm_stages[stem_idx].read_chunk_f32(take_samples, &mut raw_buf, &mut f32_buf)?;
+                let gain = gains[stem_idx];
+                if pcm_stages[stem_idx].peak > 0.0 {
+                    for sample in &mut f32_buf {
+                        *sample *= gain;
+                    }
+                }
+                let base_sample = writers[stem_idx].written_samples;
+                writers[stem_idx].write_samples_with_observer(&f32_buf, |sample_idx, written| {
+                    if need_recon {
+                        cover_acc.add_written_sample(stem_idx, sample_idx - base_sample, written);
+                    }
+                })?;
+            }
+            if need_recon {
+                cover_acc.finish_chunk(&src_buf);
+            }
+            remaining_frames -= take_frames;
+        }
+        drop(pcm_stages);
+        for (plan, writer) in plans.iter_mut().zip(writers.into_iter()) {
+            let streamed = writer.finish_with_observer(|_, _| {})?;
+            total_bytes = total_bytes.saturating_add(streamed.bytes);
+            plan.receipt["bytes"] = json!(streamed.bytes);
+            plan.receipt["peak"] = json!(streamed.stats.peak);
+            plan.receipt["rms"] = json!(streamed.stats.rms);
+            plan.receipt["unclipped_peak"] = json!(streamed.stats.unclipped_peak);
+            plan.receipt["clipped"] = json!(streamed.stats.clipped);
+            plan.receipt["clipped_samples"] = json!(streamed.stats.clipped_samples);
+            receipts.push(plan.receipt.clone());
+            staged.push(streamed.tmp_path, plan.file_path.clone());
+        }
+        report
+    } else {
+        // Non-WAV output: Pass 1 runs bounded-window streaming separation once
+        // into per-stem sibling `.pcm` files; Pass 2 computes bounded-memory
+        // lockstep reconstruction covers, drops the source, and encodes one
+        // materialized stem at a time.
+        let mut pcm_stages: Vec<StagedPcmStem> = Vec::with_capacity(plans.len());
+        for plan in &plans {
+            pcm_stages.push(StagedPcmStem::create(&plan.file_path, total_samples)?);
+        }
+        let report = stream_separate(
+            &mut source_stream,
+            &policy,
+            &stems,
+            workers,
+            window_frames,
+            |_src_chunk, stem_chunks| {
+                for (stem_idx, chunk) in stem_chunks.iter().enumerate() {
+                    pcm_stages[stem_idx].write_samples(chunk)?;
+                }
+                Ok(())
+            },
+        )?;
+        drop(analysis_lease);
+
+        for stage in &mut pcm_stages {
+            stage.flush_and_rewind()?;
+        }
+        if cover_acc.count() > 0 {
+            source_stream.rewind()?;
+            let gains: Vec<f32> = pcm_stages
+                .iter()
+                .map(|stage| {
+                    if peak_normalize && stage.peak > 0.0 {
+                        (peak_target / stage.peak) as f32
+                    } else {
+                        1.0f32
+                    }
+                })
+                .collect();
+            let chunk_frames = (STREAM_WRITE_BUFFER_BYTES / (4 * channels.max(1))).max(1);
+            let mut src_buf: Vec<f32> = Vec::with_capacity(chunk_frames * channels);
+            let mut raw_buf: Vec<u8> = Vec::with_capacity(chunk_frames * channels * 4);
+            let mut f32_buf: Vec<f32> = Vec::with_capacity(chunk_frames * channels);
+            let mut remaining_frames = frames;
+            while remaining_frames > 0 {
+                let take_frames = remaining_frames.min(chunk_frames);
+                let take_samples = take_frames * channels;
+                src_buf.clear();
+                source_stream.read_frames(take_frames, &mut src_buf)?;
+                cover_acc.begin_chunk(take_samples);
+                for stem_idx in 0..plans.len() {
+                    pcm_stages[stem_idx].read_chunk_f32(
+                        take_samples,
+                        &mut raw_buf,
+                        &mut f32_buf,
+                    )?;
+                    let gain = gains[stem_idx];
+                    for (offset, &raw_sample) in f32_buf.iter().enumerate() {
+                        let scaled = if peak_normalize && pcm_stages[stem_idx].peak > 0.0 {
+                            raw_sample * gain
+                        } else {
+                            raw_sample
+                        };
+                        let written = if scaled.is_finite() {
+                            scaled.clamp(-1.0, 1.0)
+                        } else {
+                            0.0
+                        };
+                        cover_acc.add_written_sample(stem_idx, offset, written);
+                    }
+                }
+                cover_acc.finish_chunk(&src_buf);
+                remaining_frames -= take_frames;
+            }
+        }
+        // Release source PCM before materialising each encoded stem one at a time.
+        drop(source_stream);
+
+        for (plan, mut stage) in plans.iter_mut().zip(pcm_stages.into_iter()) {
+            let _stem_lease = acquire_budget(
+                &budget,
+                "stem",
+                estimate_non_wav_encode_bytes(
+                    frames,
+                    channels,
+                    rate,
+                    bytes_per_sample,
+                    bitrate_kbps,
+                ),
+            )?;
+            let mut samples = stage.read_all_f32()?;
+            drop(stage);
             if peak_normalize {
                 normalize_peak(&mut samples, peak_target);
             }
             let stats = clamp_and_measure_written(&mut samples);
-            for (cover_stems, sum_buf) in &mut cover_sums {
-                if cover_stems.contains(&stem_id) {
-                    for (slot, &written) in sum_buf.iter_mut().zip(samples.iter()) {
-                        *slot += f64::from(written);
-                    }
-                }
-            }
             let mut track = PcmTrack::new(rate, channels, samples);
             track.bit_depth = bit_depth;
             track.float = float;
@@ -2733,13 +3349,11 @@ fn separate(request: &StemRequest) -> R<Value> {
             receipts.push(plan.receipt.clone());
             staged.push(tmp, plan.file_path.clone());
         }
-    }
-    staged.commit()?;
+        report
+    };
 
-    let reconstruction = evaluate_cover_sums(&loaded.track.samples, &cover_sums);
-    drop(cover_sums);
-    drop(_recon_lease);
-    drop(loaded);
+    staged.commit()?;
+    let reconstruction = cover_acc.finish();
 
     if !out_dir_existed {
         // The folder was made for this run; leave it in place, it holds the
@@ -2748,6 +3362,7 @@ fn separate(request: &StemRequest) -> R<Value> {
 
     Ok(json!({
         "action": "separate",
+        "processing_mode": "streaming",
         "input": input_path,
         "format": input_format.name(),
         "output_format": out_format.name(),
@@ -2773,7 +3388,9 @@ fn separate(request: &StemRequest) -> R<Value> {
         "repetition_separation": policy.repetition_separation,
         "repetition_max_lag": policy.repetition_max_lag,
         "repetition_weight": policy.repetition_weight,
-        "repetition": repetition_json(&policy, &separation),
+        "repetition": streaming_repetition_json(&policy, &report.repetition),
+        "window_frames": report.window_frames,
+        "estimated_working_bytes": working_bytes,
         "stems_written": receipts.len(),
         "total_bytes": total_bytes,
         "stems": receipts,
@@ -3148,6 +3765,7 @@ fn status() -> R<Value> {
     }, 0)?;
     Ok(json!({
         "action": "status",
+        "processing_mode": "streaming",
         "stem_mode": policy.stem_mode.name(),
         "stem_modes": STEM_MODE_CHOICES.to_vec(),
         "stems": Stem::FOUR_STEM_ALL.iter().map(|stem| stem.name()).collect::<Vec<_>>(),
