@@ -3824,6 +3824,7 @@ impl App {
                     Ok(_) => {
                         self.cs_slideshow_deck_buf =
                             self.capture_studio.slideshow_deck().to_owned();
+                        self.cap_mode = crate::capture::CaptureMode::Studio;
                         self.pro_scene_frame_cache.clear();
                         self.sync_selected_widget_source();
                         self.status =
@@ -4012,7 +4013,12 @@ impl App {
                     }
                 } else {
                     self.pro_confirm_stop_record = false;
-                    if !self.is_professional() && !self.capture_details {
+                    let has_studio_scene_source = matches!(
+                        self.capture_studio.selected_source().kind,
+                        crate::capture_studio_widgets::SourceKind::Slideshow
+                            | crate::capture_studio_widgets::SourceKind::WebPage
+                    );
+                    if !self.is_professional() && !self.capture_details && !has_studio_scene_source {
                         return self.guided_action("record");
                     }
                     if let Err(e) = self.start_real_studio_capture() {

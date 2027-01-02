@@ -296,6 +296,7 @@ impl App {
                     }
                     let _ = self.capture_studio.configure_slideshow(&target, Some(&name));
                     self.cs_slideshow_deck_buf = self.capture_studio.slideshow_deck().to_owned();
+                    self.cap_mode = crate::capture::CaptureMode::Studio;
                 }
                 self.pro_scene_frame_cache.clear();
                 self.src_mgr_note = format!(
