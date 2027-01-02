@@ -151,7 +151,7 @@ Supported encodings:
 
 The ADPCM family (codes 23–26 and `0x37323632`) is mono and expands in pure Rust to 16-bit linear PCM (G.726 2/3/4/5-bit LSB-first codewords and G.722 64 kbit/s dual-band adaptive predictor with 12-tap QMF synthesis). Float64 sources retain exact 64-bit samples through writers that support them.
 
-Request fields: `source` (required), `output` (required), `track` (default `0`; single-track only), `format` (default `auto`), `bitrate_kbps` (default `0`), `workers` (default `0` for automatic multicore chunked decoding; ADPCM decodes sequentially on one core), `resource_mode` (`auto`, `standard`, `performance`, or `yolo`), and `overwrite` (default `false`). Standing preferences can be set via `au_import.*` settings (e.g., `--settings-set au_import.workers=4`); explicit request fields override saved defaults. Malformed, truncated, misaligned, or unsupported inputs return scoped errors, self-replacement (`output` equal to `source`) is refused, and symlinked output ancestors are rejected before decoding starts.
+Request fields: `source` (required), `output` (required), `track` (default `0`; single-track only), `format` (default `auto`), `bitrate_kbps` (default `0`), `workers` (default `0` for automatic multicore chunked decoding; ADPCM decodes sequentially on one core), `resource_mode` (`auto`, `standard`, `performance`, or `yolo`), and `overwrite` (default `false`). The import report records `decode_workers_used` for the measured AU decode stage (`1` for sequential ADPCM regardless of payload size) and `workers_used` for peak worker participation across the full import job (decode plus output encoding). Standing preferences can be set via `au_import.*` settings (e.g., `--settings-set au_import.workers=4`); explicit request fields override saved defaults. Malformed, truncated, misaligned, or unsupported inputs return scoped errors, self-replacement (`output` equal to `source`) is refused, and symlinked output ancestors are rejected before decoding starts.
 
 ### Delivery Presets
 
@@ -165,7 +165,28 @@ Supported actions are `list`, `catalog`, `plan`, `add`, `replace`, `remove`, `im
 
 In **Operations → Actor & director tag search**, choose **Online search** or enable `online` on **Search** to query multiple configured metadata sources in parallel. Pass `metadata_sources` as a JSON array or a comma-, semicolon-, pipe-, or newline-separated list of source names or explicit URLs. Set `source_workers` to `0` for automatic multicore worker selection, or pass any positive count to run that many worker threads across the requested sources (`--settings-set library.credits.source_workers=4`).
 
-The served `actor_director_tag_search` RPC/MCP operation accepts the same `metadata_sources` and `source_workers` fields and supports cancellation while streaming responses. Worker count resolution follows explicit `source_workers`, then explicit `workers`, then `library.credits.source_workers`, then automatic multicore sizing. Results are assembled in deterministic source and record order, per-source failures are isolated in `source_errors` with `online_status` set to `"partial"` when any source succeeds, and in-flight metadata memory is accounted against the shared resident memory budget. Local library files remain untouched unless credits are explicitly applied.
+The served `actor_director_tag_search` RPC/MCP operation accepts the same `metadata_sources` and `source_workers` fields and supports cancellation while streaming responses. Worker count resolution follows explicit `source_workers`, then explicit `workers`, then `library.credits.source_workers`, then automatic multicore sizing. Results are assembled in deterministic source and record order, per-source failures (including worker-thread panics) are isolated in `source_errors` with `online_status` set to `"partial"` when any source succeeds, `online_search` reports that all metadata sources failed together with each source's error when every targeted source fails, and in-flight metadata memory is accounted against the shared resident memory budget. Local library files remain untouched unless credits are explicitly applied.
+
+### NFO Sidecar XML Validation
+
+When `include_nfo` is enabled in `library_search` or `actor_director_tag_search` (across the desktop UI, CLI, and JSON-RPC/MCP), sibling `<stem>.nfo` and single-movie folder `movie.nfo` credit sidecars are streamed and strictly validated against W3C XML 1.0 (Fifth Edition). In accordance with XML 1.0 Section 4.1 (`[66] CharRef`), hexadecimal numeric character references require a lowercase `x` prefix, so uppercase `&#X...;` references are rejected (for example, `&#x41;` is valid and `&#X41;` is invalid; hexadecimal digits `0-9`, `a-f`, and `A-F` after `&#x` remain accepted). Any malformed NFO sidecar is reported as a scoped entry in `nfo_errors`—including the complete offending character reference and reason—without blocking valid sibling NFO files or other library results.
+
+### Audio Stem Separation and Voice Isolation
+
+In **Operations → Audio Stem Separation**, split mixed audio into complementary stems or run the streaming live voice-isolate filter (`--audio-stem-separation` on CLI, `audio_stem_separation` over JSON-RPC/MCP) without external models or third-party runtime tools.
+
+- **Four-stem mode (`stem_mode: "four_stem"`, default)**: separates `vocals`, `music`, `drums`, and `residual` with complementary masks summing to one at every time-frequency bin.
+- **Five-stem mode (`stem_mode: "five_stem"`)**: separates `vocals`, `instrumental` (exact vocal complement), `drums`, `bass` (configurable `bass_band_low_hz` / `bass_band_high_hz`), and `other`.
+- **Repetition-based background separation (`repetition_separation: true`)**: autocorrelation of the spectrogram magnitude envelope (`repetition_max_lag`, `repetition_weight`) identifies periodic background beds and drum loops and reports the detected period and mean similarity.
+- **Live voice isolation (`action: "voice_isolate"`)**: block-streaming STFT filter with padded overlap-add synthesis and bounded memory leases.
+- **Truthful receipts and informational reconstruction**: `analyze`, `separate`, and `voice_isolate` report written-file `peak`, `rms`, `unclipped_peak`, `clipped`, and `clipped_samples`. `analyze` and `separate` also report whole-signal informational `reconstruction` cover metrics (`max_abs_error`, `relative_rms_error`, `within_tolerance`) without blocking output.
+
+```sh
+disc-library --audio-stem-separation '{"action":"analyze","input":"mix.wav","stem_mode":"five_stem","repetition_separation":true}'
+disc-library --audio-stem-separation '{"action":"separate","input":"mix.wav","output_dir":"stems","stem_mode":"five_stem","repetition_separation":true}'
+disc-library --audio-stem-separation '{"action":"voice_isolate","input":"mix.wav","output_dir":"vocals"}'
+disc-library --settings-set audio_stem_separation.stem_mode=five_stem
+```
 
 ### Conversion Queue Completion Actions
 
