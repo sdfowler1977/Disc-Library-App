@@ -23,6 +23,8 @@ pub struct PsStreamInfo {
     /// Picture size in pixels, when the video sequence header was seen.
     pub width: u32,
     pub height: u32,
+    /// Pixel aspect ratio numerator and denominator from the sequence header.
+    pub par: (u32, u32),
     /// Frame rate numerator and denominator.
     pub fps: (u32, u32),
     /// Detected audio sample rate in hertz.
@@ -68,6 +70,7 @@ pub struct PsDemuxer {
     saw_mp2: bool,
     width: u32,
     height: u32,
+    par: (u32, u32),
     fps: (u32, u32),
     sample_rate: u32,
     channels: u16,
@@ -116,6 +119,7 @@ impl PsDemuxer {
             saw_mp2: false,
             width: 0,
             height: 0,
+            par: (1, 1),
             fps: (25, 1),
             sample_rate: 48_000,
             channels: 0,
@@ -156,6 +160,7 @@ impl PsDemuxer {
             has_mp2: demuxer.saw_mp2,
             width: demuxer.width,
             height: demuxer.height,
+            par: demuxer.par,
             fps: demuxer.fps,
             sample_rate: demuxer.sample_rate,
             channels: demuxer.channels,
@@ -178,6 +183,7 @@ impl PsDemuxer {
             has_mp2: demuxer.saw_mp2,
             width: demuxer.width,
             height: demuxer.height,
+            par: demuxer.par,
             fps: demuxer.fps,
             sample_rate: demuxer.sample_rate,
             channels: demuxer.channels,
@@ -413,6 +419,7 @@ impl PsDemuxer {
                     if let Some(info) = super::mpeg2::find_sequence_header(&joined) {
                         self.width = info.width as u32;
                         self.height = info.height as u32;
+                        self.par = info.pixel_aspect();
                         self.fps = (info.frame_rate_num, info.frame_rate_den);
                     }
                     self.sequence_tail = joined[joined.len().saturating_sub(256)..].to_vec();

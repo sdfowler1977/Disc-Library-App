@@ -137,12 +137,17 @@ impl PlaybackProfile {
         } else {
             (par_n, par_d)
         };
-        let aspect = w as f64 * par_n as f64 / h as f64 / par_d as f64;
-        if !(0.25..=4.0).contains(&aspect) {
+        let coded_aspect = w as f64 / h as f64;
+        let display_aspect = coded_aspect * par_n as f64 / par_d as f64;
+        let aspect = if (0.25..=4.0).contains(&display_aspect) {
+            display_aspect
+        } else if (0.25..=4.0).contains(&coded_aspect) {
+            coded_aspect
+        } else {
             return Err(format!(
-                "Invalid display aspect {aspect:.3}:1; the pipeline carries aspects from a quarter to four."
+                "Invalid display aspect {display_aspect:.3}:1; the pipeline carries aspects from a quarter to four."
             ));
-        }
+        };
         let frame_rate = match source.frame_rate {
             Some((n, d)) if n > 0 && d > 0 && n as f64 / d as f64 <= 120.0 => (n, d),
             Some((n, d)) => {

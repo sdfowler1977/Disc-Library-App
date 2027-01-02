@@ -135,10 +135,15 @@ fn geometry(i: &Info, height: u32) -> R<((u32, u32), (u32, u32), (u32, u32))> {
     if height == 0 {
         return Ok((i.size, par, fps));
     }
-    let aspect = w as f64 * par.0 as f64 / h as f64 / par.1 as f64;
-    if !(0.25..=4.0).contains(&aspect) {
+    let coded_aspect = w as f64 / h as f64;
+    let display_aspect = coded_aspect * par.0 as f64 / par.1 as f64;
+    let aspect = if (0.25..=4.0).contains(&display_aspect) {
+        display_aspect
+    } else if (0.25..=4.0).contains(&coded_aspect) {
+        coded_aspect
+    } else {
         return Err("Invalid aspect ratio".into());
-    }
+    };
     let even = |x: f64| (x * 0.5).round() as u32 * 2;
     let oh = (height as f64).min(height as f64 * 16.0 / 9.0 / aspect);
     Ok(((even(oh * aspect), even(oh)), (1, 1), fps))

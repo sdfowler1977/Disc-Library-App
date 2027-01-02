@@ -145,6 +145,7 @@ impl<'a> EncodeRequest<'a> {
 }
 
 /// The output picture size for a source of the given geometry.
+#[allow(dead_code)]
 pub fn target_size(size: (u32, u32), height: u32) -> R<(u32, u32)> {
     target_size_with_par(size, (1, 1), height)
 }
@@ -153,10 +154,6 @@ pub fn target_size(size: (u32, u32), height: u32) -> R<(u32, u32)> {
 ///
 /// A request that names the size it wants is taken at its word. Otherwise the
 /// size follows from the output height and the shape of the source.
-fn output_size(request: &EncodeRequest, source: (u32, u32)) -> R<(u32, u32)> {
-    output_size_with_par(request, source, (1, 1))
-}
-
 fn output_size_with_par(
     request: &EncodeRequest,
     source: (u32, u32),
@@ -1329,8 +1326,11 @@ pub(crate) fn encode_program_stream(
         }
     };
     let fps = frame_rate((rate_num, rate_den));
-    let (scaled_width, scaled_height) =
-        output_size(request, (stream_info.width, stream_info.height))?;
+    let (scaled_width, scaled_height) = output_size_with_par(
+        request,
+        (stream_info.width, stream_info.height),
+        stream_info.par,
+    )?;
     let ((width, height), pad) = padded_size(request, (scaled_width, scaled_height));
     let total = std::fs::metadata(request.source)
         .map(|m| m.len())
@@ -1377,6 +1377,10 @@ pub(crate) fn encode_program_stream(
     )?;
     writer.set_picture_rate(rate_num, rate_den)?;
     writer.set_video_config(encoder.avcc_record());
+    if request.height == 0 && request.target.is_none() && pad.is_none() && stream_info.par != (1, 1)
+    {
+        writer.set_pixel_aspect(stream_info.par.0, stream_info.par.1);
+    }
     let mut pre_synced_ac3 = false;
     if let Some(restore) = sound.filter(|_| audio_info.has_ac3) {
         let synced = ps::extract_synced_ac3_stream_opt(
@@ -2669,6 +2673,9 @@ fn encode_mpeg2_elementary(request: &mut EncodeRequest) -> R<String> {
     )?;
     writer.set_picture_rate(rate_num, rate_den)?;
     writer.set_video_config(encoder.avcc_record());
+    if request.height == 0 && request.target.is_none() && pad.is_none() && info.par != (1, 1) {
+        writer.set_pixel_aspect(info.par.0, info.par.1);
+    }
 
     let mut reader = Mpeg2Reader::resilient();
     let mut state = PictureState::new(request.detail, request.grain.clone(), request.neural.take())
@@ -3406,7 +3413,11 @@ pub fn remux_mp4(
     } else {
         (video.timescale / video.sample_delta.max(1)).max(1)
     };
-    let (width, height) = output_size(request, (video.width, video.height))?;
+    let (width, height) = output_size_with_par(
+        request,
+        (video.width, video.height),
+        video.pixel_aspect.unwrap_or((1, 1)),
+    )?;
     let tags = metadata::playback_tags(&request.tags);
     let src_chapters = if request.chapters.is_empty() {
         mp4::read_chapters(request.source).unwrap_or_default()
@@ -3424,8 +3435,10 @@ pub fn remux_mp4(
     if video.timescale > 0 && video.sample_delta > 0 {
         writer.set_picture_rate(video.timescale, video.sample_delta)?;
     }
-    if let Some((h_spacing, v_spacing)) = video.pixel_aspect {
-        writer.set_pixel_aspect(h_spacing, v_spacing);
+    if request.height == 0 && request.target.is_none() {
+        if let Some((h_spacing, v_spacing)) = video.pixel_aspect {
+            writer.set_pixel_aspect(h_spacing, v_spacing);
+        }
     }
     match video.codec.as_str() {
         "av01" => writer.set_video_codec(*b"av01", *b"av1C", video.avcc_record.clone()),

@@ -80,6 +80,64 @@ fn elem_f64(id: u32, val: f64) -> Vec<u8> {
     elem_bytes(id, &val.to_be_bytes())
 }
 
+fn gcd_u64(mut a: u64, mut b: u64) -> u64 {
+    while b != 0 {
+        let r = a % b;
+        a = b;
+        b = r;
+    }
+    a.max(1)
+}
+
+/// Derive Matroska `(DisplayWidth, DisplayHeight, DisplayUnit)` elements for a
+/// non-square pixel aspect ratio so that `par_from_display_size` recovers the
+/// exact rational ratio. Returns `None` for square or invalid ratios.
+fn mkv_display_dimensions(pixel_w: u32, pixel_h: u32, par: (u32, u32)) -> Option<(u32, u32, u64)> {
+    if pixel_w == 0 || pixel_h == 0 || par.0 == 0 || par.1 == 0 {
+        return None;
+    }
+    let g = gcd_u64(u64::from(par.0), u64::from(par.1));
+    let ph = u64::from(par.0) / g;
+    let pv = u64::from(par.1) / g;
+    if ph == pv {
+        return None;
+    }
+    let pw = u64::from(pixel_w);
+    let pht = u64::from(pixel_h);
+    // Prefer exact pixel dimensions (DisplayUnit = 0) when divisible.
+    if let Some(num) = pw.checked_mul(ph) {
+        if num % pv == 0 {
+            if let Ok(dw) = u32::try_from(num / pv) {
+                if dw > 0 {
+                    return Some((dw, pixel_h, 0));
+                }
+            }
+        }
+    }
+    if let Some(num) = pht.checked_mul(pv) {
+        if num % ph == 0 {
+            if let Ok(dh) = u32::try_from(num / ph) {
+                if dh > 0 {
+                    return Some((pixel_w, dh, 0));
+                }
+            }
+        }
+    }
+    // Otherwise encode exact reduced display aspect ratio (DisplayUnit = 3).
+    if let (Some(dar_n), Some(dar_d)) = (pw.checked_mul(ph), pht.checked_mul(pv)) {
+        let dg = gcd_u64(dar_n, dar_d);
+        if let (Ok(dw), Ok(dh)) = (u32::try_from(dar_n / dg), u32::try_from(dar_d / dg)) {
+            if dw > 0 && dh > 0 {
+                return Some((dw, dh, 3));
+            }
+        }
+    }
+    let rounded = ((pw as f64 * ph as f64) / pv as f64)
+        .round()
+        .clamp(1.0, u32::MAX as f64) as u32;
+    Some((rounded, pixel_h, 0))
+}
+
 fn elem_str(id: u32, val: &str) -> Vec<u8> {
     elem_bytes(id, val.as_bytes())
 }
@@ -300,6 +358,7 @@ impl MkvWriter {
             &[],
             &[],
             &[],
+            &[],
             &meta.attachments,
             false,
             "matroska",
@@ -314,6 +373,29 @@ impl MkvWriter {
     /// Start a Matroska file that carries no tags.
     pub fn create(output: &Path, title: &str, tracks: &[MkvTrackSpec]) -> R<Self> {
         Self::create_with_tags(output, title, tracks, &[])
+    }
+
+    /// Start a Matroska file carrying per-track video pixel aspect ratios.
+    pub fn create_with_video_pixel_aspects(
+        output: &Path,
+        title: &str,
+        tracks: &[MkvTrackSpec],
+        video_pixel_aspects: &[(u64, (u32, u32))],
+    ) -> R<Self> {
+        let file = File::create(output)
+            .map_err(|e| format!("Cannot create Matroska file {}: {e}", output.display()))?;
+        Self::with_file(
+            file,
+            title,
+            tracks,
+            &[],
+            video_pixel_aspects,
+            &[],
+            &[],
+            false,
+            "matroska",
+            None,
+        )
     }
 
     /// Start a Matroska file that carries the given tags.
@@ -341,20 +423,31 @@ impl MkvWriter {
     ) -> R<Self> {
         let file = File::create(output)
             .map_err(|e| format!("Cannot create Matroska file {}: {e}", output.display()))?;
-        Self::with_file(file, title, tracks, &[], tags, attachments, false, "matroska", None)
+        Self::with_file(
+            file,
+            title,
+            tracks,
+            &[],
+            &[],
+            tags,
+            attachments,
+            false,
+            "matroska",
+            None,
+        )
     }
 
     /// Start a WebM file (`DocType = "webm"`).
     pub fn create_webm(output: &Path, title: &str, tracks: &[MkvTrackSpec]) -> R<Self> {
         let file = File::create(output)
             .map_err(|e| format!("Cannot create WebM file {}: {e}", output.display()))?;
-        Self::with_file(file, title, tracks, &[], &[], &[], false, "webm", None)
+        Self::with_file(file, title, tracks, &[], &[], &[], &[], false, "webm", None)
     }
 
     /// A seekable output owned by the caller. Emit each block directly in
     /// its own sized cluster instead of buffering copies of media payloads.
     pub fn streaming(file: File, title: &str, tracks: &[MkvTrackSpec]) -> R<Self> {
-        Self::with_file(file, title, tracks, &[], &[], &[], true, "matroska", None)
+        Self::with_file(file, title, tracks, &[], &[], &[], &[], true, "matroska", None)
     }
 
     /// Create a Matroska or WebM writer over a caller-owned seekable file,
@@ -373,6 +466,7 @@ impl MkvWriter {
             title,
             tracks,
             audio_bit_depths,
+            &[],
             tags,
             attachments,
             false,
@@ -431,7 +525,18 @@ impl MkvWriter {
             return Err("Incomplete Matroska track descriptions".into());
         }
         layout.entries = tracks;
-        let writer = Self::with_file(file, "", &[], &[], &[], &meta.attachments, false, "matroska", Some(layout))?;
+        let writer = Self::with_file(
+            file,
+            "",
+            &[],
+            &[],
+            &[],
+            &[],
+            &meta.attachments,
+            false,
+            "matroska",
+            Some(layout),
+        )?;
         Ok((writer, meta, number))
     }
 
@@ -470,6 +575,7 @@ impl MkvWriter {
         title: &str,
         tracks: &[MkvTrackSpec],
         audio_bit_depths: &[(u64, u16)],
+        video_pixel_aspects: &[(u64, (u32, u32))],
         tags: &[(String, String)],
         attachments: &[MkvAttachment],
         direct_blocks: bool,
@@ -565,6 +671,18 @@ impl MkvWriter {
                     let mut vbody = Vec::new();
                     vbody.extend_from_slice(&elem_uint(0xB0, u64::from(*width)));
                     vbody.extend_from_slice(&elem_uint(0xBA, u64::from(*height)));
+                    if let Some(&(_, par)) = video_pixel_aspects
+                        .iter()
+                        .find(|&&(num, _)| num == tr.track_number)
+                    {
+                        if let Some((dw, dh, unit)) = mkv_display_dimensions(*width, *height, par) {
+                            vbody.extend_from_slice(&elem_uint(0x54B0, u64::from(dw)));
+                            vbody.extend_from_slice(&elem_uint(0x54BA, u64::from(dh)));
+                            if unit != 0 {
+                                vbody.extend_from_slice(&elem_uint(0x54B2, unit));
+                            }
+                        }
+                    }
                     if tr.codec_id == "V_FFV1"
                         && super::ffv1::Ffv1Config::parse_configuration_record(
                             &tr.codec_private,
@@ -1154,6 +1272,7 @@ pub fn remux_transport_to_mkv_with_chapters(
     let mut avcc_pps: Option<Vec<u8>> = None;
     let mut detected_w = width_hint;
     let mut detected_h = height_hint;
+    let mut detected_par: Option<(u32, u32)> = None;
 
     for pkt in probe_buf.chunks_exact(pkt_size) {
         let p = &pkt[pkt_prefix..pkt_prefix + 188];
@@ -1213,6 +1332,17 @@ pub fn remux_transport_to_mkv_with_chapters(
                             if let Some(pp) = pps {
                                 avcc_pps = Some(pp);
                             }
+                        } else if kind == TsStreamKind::Mpeg2 && detected_par.is_none() {
+                            if let Some(seq) = super::mpeg2::find_sequence_header(body) {
+                                if detected_w == 0 || detected_h == 0 {
+                                    detected_w = seq.width as u32;
+                                    detected_h = seq.height as u32;
+                                }
+                                let par = seq.pixel_aspect();
+                                if par != (1, 1) {
+                                    detected_par = Some(par);
+                                }
+                            }
                         }
                     }
                 }
@@ -1236,6 +1366,17 @@ pub fn remux_transport_to_mkv_with_chapters(
                     if let Some(pp) = pps {
                         avcc_pps = Some(pp);
                     }
+                } else if kind == TsStreamKind::Mpeg2 && detected_par.is_none() {
+                    if let Some(seq) = super::mpeg2::find_sequence_header(body) {
+                        if detected_w == 0 || detected_h == 0 {
+                            detected_w = seq.width as u32;
+                            detected_h = seq.height as u32;
+                        }
+                        let par = seq.pixel_aspect();
+                        if par != (1, 1) {
+                            detected_par = Some(par);
+                        }
+                    }
                 }
             }
         }
@@ -1243,6 +1384,16 @@ pub fn remux_transport_to_mkv_with_chapters(
 
     if discovered.is_empty() {
         return Err("Transport stream has no discoverable tracks for MKV remux".into());
+    }
+
+    if detected_par.is_none() {
+        if let Some(sps) = avcc_sps.as_deref() {
+            if let Some(par) = super::h264::parse_sps_pixel_aspect(sps) {
+                if par != (1, 1) {
+                    detected_par = Some(par);
+                }
+            }
+        }
     }
 
     let avcc_private = match (avcc_sps.as_deref(), avcc_pps.as_deref()) {
@@ -1277,6 +1428,7 @@ pub fn remux_transport_to_mkv_with_chapters(
 
     let mut metas = Vec::new();
     let mut specs = Vec::new();
+    let mut video_pixel_aspects = Vec::new();
     let mut first_audio_marked = false;
     let default_dur_ns = if fps_hint.0 > 0 && fps_hint.1 > 0 {
         (1_000_000_000u64 * u64::from(fps_hint.1)) / u64::from(fps_hint.0)
@@ -1291,6 +1443,9 @@ pub fn remux_transport_to_mkv_with_chapters(
             track_number,
         });
         let (mkv_kind, default_track, codec_private, name) = if kind.is_video() {
+            if let Some(par) = detected_par {
+                video_pixel_aspects.push((track_number, par));
+            }
             (
                 MkvTrackKind::Video {
                     width: detected_w.max(16),
@@ -1346,7 +1501,8 @@ pub fn remux_transport_to_mkv_with_chapters(
         .iter()
         .map(|m| (m.pid, (m.track_number, m.kind)))
         .collect();
-    let mut mkv = MkvWriter::create(output, title, &specs)?;
+    let mut mkv =
+        MkvWriter::create_with_video_pixel_aspects(output, title, &specs, &video_pixel_aspects)?;
 
     // Pass 2 (streaming 4 MB chunks): copy every video, audio, and PGS Display Set cleanly.
     let schedule = super::compute::ConversionSchedule::current();
@@ -1506,6 +1662,7 @@ pub fn remux_mp4_to_mkv(
     };
     let mut specs = Vec::new();
     let mut track_map = Vec::new();
+    let mut video_pixel_aspects = Vec::new();
     for (idx, tr) in tracks.iter().enumerate() {
         let track_number = (specs.len() + 1) as u64;
         if tr.is_video() {
@@ -1519,6 +1676,11 @@ pub fn remux_mp4_to_mkv(
                 "mpg2" => "V_MPEG2",
                 other => return Err(format!("Unsupported Matroska video sample type {other:?}")),
             };
+            if let Some(par) = tr.pixel_aspect {
+                if par.0 > 0 && par.1 > 0 && par.0 != par.1 {
+                    video_pixel_aspects.push((track_number, par));
+                }
+            }
             specs.push(MkvTrackSpec {
                 track_number,
                 codec_id: codec_id.into(),
@@ -1566,7 +1728,8 @@ pub fn remux_mp4_to_mkv(
             track_map.push((idx, track_number));
         }
     }
-    let mut mkv = MkvWriter::create(output, title, &specs)?;
+    let mut mkv =
+        MkvWriter::create_with_video_pixel_aspects(output, title, &specs, &video_pixel_aspects)?;
     let total_samples: usize = track_map
         .iter()
         .map(|&(idx, _)| tracks[idx].sizes.len())
@@ -3686,6 +3849,9 @@ pub fn remux_mkv_to_mp4(
     )?;
     if !video.codec_private.is_empty() {
         writer.set_video_config(video.codec_private.clone());
+    }
+    if let Some((h_spacing, v_spacing)) = video.pixel_aspect {
+        writer.set_pixel_aspect(h_spacing, v_spacing);
     }
 
     let mut audio_map: BTreeMap<u64, (usize, bool)> = BTreeMap::new();

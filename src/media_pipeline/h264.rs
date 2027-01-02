@@ -13639,6 +13639,17 @@ pub fn inspect_vcl_nal_header(
     (starts_new, field_pic_flag)
 }
 
+/// Parse ITU-T H.264 Annex E VUI sample aspect ratio from an SPS NAL unit.
+#[allow(dead_code)]
+pub fn parse_sps_pixel_aspect(sps_nal: &[u8]) -> Option<(u32, u32)> {
+    if sps_nal.is_empty() || (sps_nal[0] & 0x1F) != 7 {
+        return None;
+    }
+    let rbsp = ebsp_to_rbsp(sps_nal);
+    let sps = parse_sps_rbsp(&rbsp).ok()?;
+    sps.vui_pixel_aspect
+}
+
 /// Parse ITU-T H.264 Annex E VUI timing information from an SPS NAL unit.
 pub fn parse_sps_timing_info(sps_nal: &[u8]) -> Option<H264TimingInfo> {
     if sps_nal.is_empty() || (sps_nal[0] & 0x1F) != 7 {
@@ -14106,6 +14117,7 @@ pub(crate) struct SpsData {
     pub(crate) cpb_removal_delay_bits: u8,
     pub(crate) dpb_output_delay_bits: u8,
     pub(crate) pic_struct_present: bool,
+    pub(crate) vui_pixel_aspect: Option<(u32, u32)>,
     pub(crate) vui_full_range: Option<bool>,
     pub(crate) vui_matrix_coefficients: Option<u8>,
     pub(crate) vui_primaries: Option<u8>,
@@ -14323,6 +14335,7 @@ pub(crate) fn parse_sps_rbsp(rbsp: &[u8]) -> Result<SpsData, String> {
         cpb_removal_delay_bits: vui.cpb_removal_delay_bits,
         dpb_output_delay_bits: vui.dpb_output_delay_bits,
         pic_struct_present: vui.pic_struct_present,
+        vui_pixel_aspect: vui.pixel_aspect,
         vui_full_range: vui.full_range,
         vui_matrix_coefficients: vui.matrix_coefficients,
         vui_primaries: vui.primaries,
@@ -14339,6 +14352,7 @@ struct SpsVuiInfo {
     cpb_removal_delay_bits: u8,
     dpb_output_delay_bits: u8,
     pic_struct_present: bool,
+    pixel_aspect: Option<(u32, u32)>,
     full_range: Option<bool>,
     matrix_coefficients: Option<u8>,
     primaries: Option<u8>,
@@ -14356,6 +14370,7 @@ impl Default for SpsVuiInfo {
             cpb_removal_delay_bits: 24,
             dpb_output_delay_bits: 24,
             pic_struct_present: false,
+            pixel_aspect: None,
             full_range: None,
             matrix_coefficients: None,
             primaries: None,
@@ -14399,11 +14414,36 @@ fn parse_sps_vui(br: &mut BitReader<'_>) -> SpsVuiInfo {
         let Ok(idc) = br.read_bits(8) else {
             return info;
         };
-        if idc == 255
-            && (br.read_bits(16).is_err() || br.read_bits(16).is_err())
-        {
-            return info;
-        }
+        info.pixel_aspect = match idc {
+            1 => Some((1, 1)),
+            2 => Some((12, 11)),
+            3 => Some((10, 11)),
+            4 => Some((16, 11)),
+            5 => Some((40, 33)),
+            6 => Some((24, 11)),
+            7 => Some((20, 11)),
+            8 => Some((32, 11)),
+            9 => Some((80, 33)),
+            10 => Some((18, 11)),
+            11 => Some((15, 11)),
+            12 => Some((64, 33)),
+            13 => Some((160, 99)),
+            14 => Some((4, 3)),
+            15 => Some((3, 2)),
+            16 => Some((2, 1)),
+            255 => {
+                let (Ok(sw), Ok(sh)) = (br.read_bits(16), br.read_bits(16)) else {
+                    return info;
+                };
+                if sw > 0 && sh > 0 {
+                    let g = gcd_u64(u64::from(sw), u64::from(sh)) as u32;
+                    Some((sw / g, sh / g))
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        };
     }
     let Ok(overscan_present) = br.read_bit() else {
         return info;

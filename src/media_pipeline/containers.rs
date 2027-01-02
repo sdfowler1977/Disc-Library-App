@@ -1070,6 +1070,25 @@ fn riff_chunks(reader: &mut Reader, start: u64, end: u64) -> R<Vec<Chunk>> {
     Ok(chunks)
 }
 
+fn reduced_par(num: u64, den: u64) -> (u32, u32) {
+    if num == 0 || den == 0 {
+        return (1, 1);
+    }
+    let g = gcd_u64(num, den);
+    match (u32::try_from(num / g), u32::try_from(den / g)) {
+        (Ok(n), Ok(d)) if n > 0 && d > 0 => (n, d),
+        _ => (1, 1),
+    }
+}
+
+fn par_from_pels_per_meter(x_ppm: i32, y_ppm: i32) -> Option<(u32, u32)> {
+    if x_ppm > 0 && y_ppm > 0 {
+        Some(reduced_par(y_ppm as u64, x_ppm as u64))
+    } else {
+        None
+    }
+}
+
 /// Read what an AVI file holds.
 pub fn probe_avi(path: &Path) -> R<Info> {
     let mut reader = Reader::open(path)?;
@@ -1088,9 +1107,9 @@ pub fn probe_avi(path: &Path) -> R<Info> {
     let mut height = 0u32;
     let mut fps = 0u32;
     let mut frames = 0u32;
-    let mut sample_rate = 0u32;
-    let mut channels = 0u16;
     let mut audio = 0u32;
+    let mut vprp_dar: Option<(u32, u32)> = None;
+    let mut bih_par: Option<(u32, u32)> = None;
 
     for chunk in riff_chunks(&mut reader, 12, end)? {
         if &chunk.name != b"LIST" {
@@ -1142,17 +1161,50 @@ pub fn probe_avi(path: &Path) -> R<Info> {
                                 fps = (rate / scale).max(1);
                             }
                         }
+                    } else if &stream.name == b"strf" && kind_of_stream == b"vids" {
+                        let format = reader.read_at(stream.data, 40)?;
+                        if format.len() >= 40 {
+                            if width == 0 {
+                                let bw = i32::from_le_bytes([
+                                    format[4], format[5], format[6], format[7],
+                                ]);
+                                if bw > 0 {
+                                    width = bw as u32;
+                                }
+                            }
+                            if height == 0 {
+                                let bh = i32::from_le_bytes([
+                                    format[8], format[9], format[10], format[11],
+                                ]);
+                                if bh != 0 {
+                                    height = bh.unsigned_abs();
+                                }
+                            }
+                            let x_ppm = i32::from_le_bytes([
+                                format[24], format[25], format[26], format[27],
+                            ]);
+                            let y_ppm = i32::from_le_bytes([
+                                format[28], format[29], format[30], format[31],
+                            ]);
+                            if bih_par.is_none() {
+                                bih_par = par_from_pels_per_meter(x_ppm, y_ppm);
+                            }
+                        }
+                    } else if &stream.name == b"vprp" && kind_of_stream == b"vids" {
+                        let vprp = reader.read_at(stream.data, 24)?;
+                        if vprp.len() >= 24 {
+                            let dar =
+                                u32::from_le_bytes([vprp[20], vprp[21], vprp[22], vprp[23]]);
+                            let dar_x = dar >> 16;
+                            let dar_y = dar & 0xFFFF;
+                            if dar_x > 0 && dar_y > 0 {
+                                vprp_dar = Some((dar_x, dar_y));
+                            }
+                        }
                     } else if &stream.name == b"strf" && kind_of_stream == b"auds" {
                         let format = reader.read_at(stream.data, 16)?;
                         if format.len() >= 16 {
                             let tag = u16::from_le_bytes([format[0], format[1]]);
-                            channels = u16::from_le_bytes([format[2], format[3]]);
-                            sample_rate = u32::from_le_bytes([
-                                format[4],
-                                format[5],
-                                format[6],
-                                format[7],
-                            ]);
                             audio = match tag {
                                 0x0050 => AUDIO_MP2,
                                 0x2000 => AUDIO_AC3,
@@ -1165,6 +1217,11 @@ pub fn probe_avi(path: &Path) -> R<Info> {
         }
     }
 
+    let par = if let Some((dar_x, dar_y)) = vprp_dar {
+        par_from_display_size(width, height, dar_x, dar_y, 3)
+    } else {
+        bih_par.unwrap_or((1, 1))
+    };
     let ticks = if fps > 0 {
         (u64::from(frames) * 10_000_000) / u64::from(fps)
     } else {
@@ -1172,17 +1229,11 @@ pub fn probe_avi(path: &Path) -> R<Info> {
     };
     Ok(Info {
         size: (width, height),
-        par: (1, 1),
+        par,
         fps: (fps.max(1), 1),
         ticks,
         video: if width > 0 { VIDEO_H264 } else { 0 },
         audio,
-    })
-    .map(|mut info| {
-        if info.audio != 0 && sample_rate > 0 && channels > 0 {
-            info.par = (1, 1);
-        }
-        info
     })
 }
 
@@ -1196,12 +1247,129 @@ const ASF_FILE_PROPERTIES: [u8; 16] = [
 const ASF_STREAM_PROPERTIES: [u8; 16] = [
     0x91, 0x07, 0xDC, 0xB7, 0xB7, 0xA9, 0xCF, 0x11, 0x8E, 0xE6, 0x00, 0xC0, 0x0C, 0x20, 0x53, 0x65,
 ];
+const ASF_HEADER_EXTENSION: [u8; 16] = [
+    0xB5, 0x03, 0xBF, 0x5F, 0x2E, 0xA9, 0xCF, 0x11, 0x8E, 0xE3, 0x00, 0xC0, 0x0C, 0x20, 0x53, 0x65,
+];
+const ASF_METADATA: [u8; 16] = [
+    0xEA, 0xCB, 0xF8, 0xC5, 0xAF, 0x5B, 0x77, 0x48, 0x84, 0x67, 0xAA, 0x8C, 0x44, 0xFA, 0x4C, 0xCA,
+];
+const ASF_METADATA_LIBRARY: [u8; 16] = [
+    0x94, 0x1C, 0x23, 0x44, 0x98, 0x94, 0xD1, 0x49, 0xA1, 0x41, 0x1D, 0x13, 0x4E, 0x45, 0x70, 0x54,
+];
+const ASF_EXTENDED_CONTENT_DESCRIPTION: [u8; 16] = [
+    0x40, 0xA4, 0xD0, 0xD2, 0x07, 0xE3, 0xD2, 0x11, 0x97, 0xF0, 0x00, 0xA0, 0xC9, 0x5E, 0xA8, 0x50,
+];
 const ASF_VIDEO_MEDIA: [u8; 16] = [
     0xC0, 0xEF, 0x19, 0xBC, 0x4D, 0x5B, 0x11, 0xCF, 0xA8, 0xFD, 0x00, 0x80, 0x5F, 0x5C, 0x44, 0x2B,
 ];
 const ASF_AUDIO_MEDIA: [u8; 16] = [
     0x40, 0x9E, 0x69, 0xF8, 0x4D, 0x5B, 0x11, 0xCF, 0xA8, 0xFD, 0x00, 0x80, 0x5F, 0x5C, 0x44, 0x2B,
 ];
+
+fn asf_utf16le_name(bytes: &[u8]) -> String {
+    let units: Vec<u16> = bytes
+        .chunks_exact(2)
+        .map(|c| u16::from_le_bytes([c[0], c[1]]))
+        .collect();
+    let trimmed = match units.iter().rposition(|&u| u != 0) {
+        Some(last) => &units[..=last],
+        None => &[],
+    };
+    String::from_utf16_lossy(trimmed)
+}
+
+fn asf_parse_u32_value(data_type: u16, data: &[u8]) -> Option<u32> {
+    match data_type {
+        3 if data.len() >= 4 => Some(u32::from_le_bytes([data[0], data[1], data[2], data[3]])),
+        5 if data.len() >= 2 => Some(u32::from(u16::from_le_bytes([data[0], data[1]]))),
+        4 if data.len() >= 8 => {
+            u32::try_from(u64::from_le_bytes(data[..8].try_into().ok()?)).ok()
+        }
+        0 => asf_utf16le_name(data).trim().parse::<u32>().ok(),
+        _ => None,
+    }
+}
+
+fn asf_collect_metadata_records(payload: &[u8], out: &mut Vec<(u16, String, u32)>) {
+    if payload.len() < 2 {
+        return;
+    }
+    let count = u16::from_le_bytes([payload[0], payload[1]]) as usize;
+    let mut pos = 2usize;
+    for _ in 0..count {
+        if pos + 12 > payload.len() {
+            break;
+        }
+        let stream_num = u16::from_le_bytes([payload[pos + 2], payload[pos + 3]]);
+        let name_len = u16::from_le_bytes([payload[pos + 4], payload[pos + 5]]) as usize;
+        let data_type = u16::from_le_bytes([payload[pos + 6], payload[pos + 7]]);
+        let data_len = u32::from_le_bytes([
+            payload[pos + 8],
+            payload[pos + 9],
+            payload[pos + 10],
+            payload[pos + 11],
+        ]) as usize;
+        let name_start = pos + 12;
+        let Some(data_start) = name_start.checked_add(name_len) else {
+            break;
+        };
+        let Some(next) = data_start.checked_add(data_len) else {
+            break;
+        };
+        if next > payload.len() {
+            break;
+        }
+        let name = asf_utf16le_name(&payload[name_start..data_start]);
+        if matches!(name.as_str(), "AspectRatioX" | "AspectRatioY") {
+            if let Some(val) = asf_parse_u32_value(data_type, &payload[data_start..next]) {
+                if val > 0 {
+                    out.push((stream_num, name, val));
+                }
+            }
+        }
+        pos = next;
+    }
+}
+
+fn asf_collect_extended_content(payload: &[u8], out: &mut Vec<(u16, String, u32)>) {
+    if payload.len() < 2 {
+        return;
+    }
+    let count = u16::from_le_bytes([payload[0], payload[1]]) as usize;
+    let mut pos = 2usize;
+    for _ in 0..count {
+        if pos + 2 > payload.len() {
+            break;
+        }
+        let name_len = u16::from_le_bytes([payload[pos], payload[pos + 1]]) as usize;
+        let name_start = pos + 2;
+        let Some(meta_start) = name_start.checked_add(name_len) else {
+            break;
+        };
+        if meta_start + 4 > payload.len() {
+            break;
+        }
+        let data_type = u16::from_le_bytes([payload[meta_start], payload[meta_start + 1]]);
+        let data_len =
+            u16::from_le_bytes([payload[meta_start + 2], payload[meta_start + 3]]) as usize;
+        let data_start = meta_start + 4;
+        let Some(next) = data_start.checked_add(data_len) else {
+            break;
+        };
+        if next > payload.len() {
+            break;
+        }
+        let name = asf_utf16le_name(&payload[name_start..meta_start]);
+        if matches!(name.as_str(), "AspectRatioX" | "AspectRatioY") {
+            if let Some(val) = asf_parse_u32_value(data_type, &payload[data_start..next]) {
+                if val > 0 {
+                    out.push((0, name, val));
+                }
+            }
+        }
+        pos = next;
+    }
+}
 
 /// Read what an advanced systems format file holds.
 pub fn probe_asf(path: &Path) -> R<Info> {
@@ -1220,6 +1388,10 @@ pub fn probe_asf(path: &Path) -> R<Info> {
     let mut duration = 0u64;
     let mut preroll = 0u64;
     let mut audio = 0u32;
+    let mut video_stream_number: Option<u16> = None;
+    let mut bih_par: Option<(u32, u32)> = None;
+    let mut aspect_records: Vec<(u16, String, u32)> = Vec::new();
+    const MAX_ASF_META_READ: usize = 256 * 1024;
 
     let mut position = 30u64;
     while position + 24 <= end {
@@ -1242,31 +1414,96 @@ pub fn probe_asf(path: &Path) -> R<Info> {
             let payload = reader.read_at(payload_start, 56)?;
             if payload.len() >= 56 {
                 duration = u64::from_le_bytes(payload[40..48].try_into().unwrap_or([0; 8]));
-                preroll = u64::from_le_bytes(payload[56..64.min(payload.len())].try_into().unwrap_or([0; 8]));
+                preroll = u64::from_le_bytes(
+                    payload[56..64.min(payload.len())].try_into().unwrap_or([0; 8]),
+                );
             }
         } else if &object[..16] == ASF_STREAM_PROPERTIES {
             let payload = reader.read_at(payload_start, 54)?;
             if payload.len() >= 54 {
                 if payload[..16] == ASF_VIDEO_MEDIA {
-                    let header = reader.read_at(payload_start + 54, 40)?;
-                    if header.len() >= 40 {
-                        width = u32::from_le_bytes([
-                            header[4],
-                            header[5],
-                            header[6],
-                            header[7],
-                        ]);
-                        height = u32::from_le_bytes([
-                            header[8],
-                            header[9],
-                            header[10],
-                            header[11],
-                        ]);
+                    let stream_num = u16::from_le_bytes([payload[48], payload[49]]) & 0x7F;
+                    if video_stream_number.is_none() && stream_num > 0 {
+                        video_stream_number = Some(stream_num);
+                    }
+                    let tsd_len = payload_end.saturating_sub(payload_start + 54).min(512) as usize;
+                    let tsd = reader.read_at(payload_start + 54, tsd_len)?;
+                    // Standard ASF Video Media Type: 4B width, 4B height, 1B flags,
+                    // 2B format data size, followed by a 40-byte BITMAPINFOHEADER.
+                    let is_standard_asf_video = tsd.len() >= 51 && {
+                        let fmt_size = usize::from(u16::from_le_bytes([tsd[9], tsd[10]]));
+                        let bi_size =
+                            u32::from_le_bytes([tsd[11], tsd[12], tsd[13], tsd[14]]) as usize;
+                        fmt_size >= 40 && bi_size >= 40 && bi_size <= fmt_size
+                    };
+                    if is_standard_asf_video {
+                        width = u32::from_le_bytes([tsd[0], tsd[1], tsd[2], tsd[3]]);
+                        height = u32::from_le_bytes([tsd[4], tsd[5], tsd[6], tsd[7]]);
+                        let x_ppm = i32::from_le_bytes([tsd[35], tsd[36], tsd[37], tsd[38]]);
+                        let y_ppm = i32::from_le_bytes([tsd[39], tsd[40], tsd[41], tsd[42]]);
+                        if bih_par.is_none() {
+                            bih_par = par_from_pels_per_meter(x_ppm, y_ppm);
+                        }
+                    } else if tsd.len() >= 40 {
+                        width = u32::from_le_bytes([tsd[4], tsd[5], tsd[6], tsd[7]]);
+                        height = u32::from_le_bytes([tsd[8], tsd[9], tsd[10], tsd[11]]);
+                        let x_ppm = i32::from_le_bytes([tsd[24], tsd[25], tsd[26], tsd[27]]);
+                        let y_ppm = i32::from_le_bytes([tsd[28], tsd[29], tsd[30], tsd[31]]);
+                        if bih_par.is_none() {
+                            bih_par = par_from_pels_per_meter(x_ppm, y_ppm);
+                        }
                     }
                 } else if payload[..16] == ASF_AUDIO_MEDIA {
                     audio = AUDIO_AAC;
                 }
             }
+        } else if &object[..16] == ASF_HEADER_EXTENSION {
+            let preamble = reader.read_at(payload_start, 22)?;
+            if preamble.len() >= 22 {
+                let ext_size = u64::from(u32::from_le_bytes([
+                    preamble[18],
+                    preamble[19],
+                    preamble[20],
+                    preamble[21],
+                ]));
+                let ext_start = payload_start + 22;
+                let ext_end = ext_start.saturating_add(ext_size).min(payload_end);
+                let mut sub = ext_start;
+                while sub + 24 <= ext_end {
+                    let sub_hdr = reader.read_at(sub, 24)?;
+                    if sub_hdr.len() < 24 {
+                        break;
+                    }
+                    let sub_size =
+                        u64::from_le_bytes(sub_hdr[16..24].try_into().unwrap_or([0; 8]));
+                    if sub_size < 24 {
+                        break;
+                    }
+                    let Some(sub_end) = sub.checked_add(sub_size) else {
+                        break;
+                    };
+                    if sub_end > ext_end {
+                        break;
+                    }
+                    let sub_payload_len = (sub_size - 24).min(MAX_ASF_META_READ as u64) as usize;
+                    if &sub_hdr[..16] == ASF_METADATA || &sub_hdr[..16] == ASF_METADATA_LIBRARY {
+                        let sub_payload = reader.read_at(sub + 24, sub_payload_len)?;
+                        asf_collect_metadata_records(&sub_payload, &mut aspect_records);
+                    } else if &sub_hdr[..16] == ASF_EXTENDED_CONTENT_DESCRIPTION {
+                        let sub_payload = reader.read_at(sub + 24, sub_payload_len)?;
+                        asf_collect_extended_content(&sub_payload, &mut aspect_records);
+                    }
+                    sub = sub_end;
+                }
+            }
+        } else if &object[..16] == ASF_METADATA || &object[..16] == ASF_METADATA_LIBRARY {
+            let meta_len = (size - 24).min(MAX_ASF_META_READ as u64) as usize;
+            let meta_payload = reader.read_at(payload_start, meta_len)?;
+            asf_collect_metadata_records(&meta_payload, &mut aspect_records);
+        } else if &object[..16] == ASF_EXTENDED_CONTENT_DESCRIPTION {
+            let meta_len = (size - 24).min(MAX_ASF_META_READ as u64) as usize;
+            let meta_payload = reader.read_at(payload_start, meta_len)?;
+            asf_collect_extended_content(&meta_payload, &mut aspect_records);
         }
         position = payload_end;
     }
@@ -1275,10 +1512,37 @@ pub fn probe_asf(path: &Path) -> R<Info> {
         return Err("ASF container carries no valid video or audio streams".into());
     }
 
+    let find_aspect_pair = |target_stream: Option<u16>| -> Option<(u32, u32)> {
+        let mut ax = None;
+        let mut ay = None;
+        for (sn, name, val) in &aspect_records {
+            let matches_stream = match target_stream {
+                Some(want) => *sn == want,
+                None => true,
+            };
+            if !matches_stream {
+                continue;
+            }
+            if name == "AspectRatioX" && ax.is_none() {
+                ax = Some(*val);
+            } else if name == "AspectRatioY" && ay.is_none() {
+                ay = Some(*val);
+            }
+        }
+        ax.zip(ay)
+    };
+    let par = video_stream_number
+        .and_then(|sn| find_aspect_pair(Some(sn)))
+        .or_else(|| find_aspect_pair(Some(0)))
+        .or_else(|| find_aspect_pair(None))
+        .map(|(ax, ay)| reduced_par(u64::from(ax), u64::from(ay)))
+        .or(bih_par)
+        .unwrap_or((1, 1));
+
     let ticks = duration.saturating_sub(preroll.saturating_mul(10_000)).max(0);
     Ok(Info {
         size: (width, height),
-        par: (1, 1),
+        par,
         fps: (25, 1),
         ticks,
         video: if width > 0 { VIDEO_H264 } else { 0 },

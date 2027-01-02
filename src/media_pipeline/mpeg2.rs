@@ -904,11 +904,79 @@ pub struct SequenceInfo {
     pub width: usize,
     pub height: usize,
     pub aspect: VideoAspect,
+    pub aspect_ratio_code: u8,
+    pub is_mpeg2: bool,
+    pub display_size: Option<(usize, usize)>,
     pub frame_rate_num: u32,
     pub frame_rate_den: u32,
     pub color_primaries: Option<u8>,
     pub transfer_characteristics: Option<u8>,
     pub matrix_coefficients: Option<u8>,
+}
+
+impl SequenceInfo {
+    /// Derive the reduced pixel aspect ratio `(horizontal, vertical)` signalled
+    /// by this sequence header (ISO/IEC 13818-2 Table 6-3 for MPEG-2, or
+    /// ISO/IEC 11172-2 Table 2-2 for MPEG-1).
+    #[allow(dead_code)]
+    pub fn pixel_aspect(&self) -> (u32, u32) {
+        fn reduce(num: u64, den: u64) -> (u32, u32) {
+            if num == 0 || den == 0 {
+                return (1, 1);
+            }
+            let mut a = num;
+            let mut b = den;
+            while b != 0 {
+                let r = a % b;
+                a = b;
+                b = r;
+            }
+            let g = a.max(1);
+            match (u32::try_from(num / g), u32::try_from(den / g)) {
+                (Ok(n), Ok(d)) if n > 0 && d > 0 => (n, d),
+                _ => (1, 1),
+            }
+        }
+        if self.width == 0 || self.height == 0 {
+            return (1, 1);
+        }
+        if self.is_mpeg2 {
+            let (ref_w, ref_h) = self
+                .display_size
+                .filter(|&(w, h)| w > 0 && h > 0)
+                .unwrap_or((self.width, self.height));
+            match self.aspect_ratio_code {
+                1 => (1, 1),
+                2 => reduce(4u64.saturating_mul(ref_h as u64), 3u64.saturating_mul(ref_w as u64)),
+                3 => reduce(16u64.saturating_mul(ref_h as u64), 9u64.saturating_mul(ref_w as u64)),
+                4 => reduce(
+                    221u64.saturating_mul(ref_h as u64),
+                    100u64.saturating_mul(ref_w as u64),
+                ),
+                _ => (1, 1),
+            }
+        } else {
+            // ISO/IEC 11172-2 Table 2-2 encodes pel_aspect_ratio as height/width;
+            // invert to obtain horizontal/vertical pixel aspect ratio.
+            match self.aspect_ratio_code {
+                1 => (1, 1),
+                2 => reduce(10_000, 6_735),
+                3 => reduce(10_000, 7_031),
+                4 => reduce(10_000, 7_615),
+                5 => reduce(10_000, 8_055),
+                6 => reduce(10_000, 8_437),
+                7 => reduce(10_000, 8_935),
+                8 => reduce(10_000, 9_157),
+                9 => reduce(10_000, 9_815),
+                10 => reduce(10_000, 10_255),
+                11 => reduce(10_000, 10_695),
+                12 => reduce(10_000, 10_950),
+                13 => reduce(10_000, 11_575),
+                14 => reduce(10_000, 12_015),
+                _ => (1, 1),
+            }
+        }
+    }
 }
 
 /// The frame rates MPEG-2 can signal, as numerator and denominator.
@@ -951,7 +1019,8 @@ impl Sequence {
         let mut b = BitReader::new(data);
         let width = b.bits(12)? as usize;
         let height = b.bits(12)? as usize;
-        let aspect = if b.bits(4)? == 3 {
+        let aspect_ratio_code = b.bits(4)? as u8;
+        let aspect = if aspect_ratio_code == 3 {
             VideoAspect::Ratio16x9
         } else {
             VideoAspect::Ratio4x3
@@ -974,6 +1043,9 @@ impl Sequence {
                 width,
                 height,
                 aspect,
+                aspect_ratio_code,
+                is_mpeg2: false,
+                display_size: None,
                 frame_rate_num,
                 frame_rate_den,
                 color_primaries: None,
@@ -999,6 +1071,7 @@ impl Sequence {
         b.skip(9)?;
         self.info.frame_rate_num *= 1 + b.bits(2)?;
         self.info.frame_rate_den *= 1 + b.bits(5)?;
+        self.info.is_mpeg2 = true;
         Ok(())
     }
     fn display_extension(&mut self, b: &mut BitReader) -> VideoResult<()> {
@@ -1011,6 +1084,11 @@ impl Sequence {
             self.info.color_primaries = Some(primaries);
             self.info.transfer_characteristics = Some(transfer);
             self.info.matrix_coefficients = Some(matrix);
+        }
+        if let (Ok(dw), Ok(1), Ok(dh)) = (b.bits(14), b.bit(), b.bits(14)) {
+            if dw > 0 && dh > 0 {
+                self.info.display_size = Some((dw as usize, dh as usize));
+            }
         }
         Ok(())
     }
@@ -2846,13 +2924,23 @@ pub fn find_sequence_header(es: &[u8]) -> Option<SequenceInfo> {
     let start = es.windows(4).position(|v| v == [0, 0, 1, 0xb3])?;
     let data = &es[start + 4..];
     let mut seq = Sequence::parse(data).ok()?;
-    if let Some(i) = prefix(data) {
-        if data.get(i + 3) == Some(&0xb5) {
-            let mut b = BitReader::new(&data[i + 4..]);
-            if b.bits(4).ok()? == 1 {
-                seq.extension(&mut b).ok()?
+    let mut pos = 0usize;
+    while let Some(rel) = prefix(&data[pos..]) {
+        let i = pos + rel;
+        if data.get(i + 3) != Some(&0xb5) {
+            break;
+        }
+        let mut b = BitReader::new(&data[i + 4..]);
+        if let Ok(ext_id) = b.bits(4) {
+            match ext_id {
+                1 => seq.extension(&mut b).ok()?,
+                2 => {
+                    let _ = seq.display_extension(&mut b);
+                }
+                _ => {}
             }
         }
+        pos = i + 4;
     }
     seq.size().ok()?;
     Some(seq.info)
@@ -3979,6 +4067,9 @@ mod tests {
                 width: 192,
                 height: 80,
                 aspect: VideoAspect::Ratio4x3,
+                aspect_ratio_code: 2,
+                is_mpeg2: true,
+                display_size: None,
                 frame_rate_num: 25,
                 frame_rate_den: 1,
                 color_primaries: None,

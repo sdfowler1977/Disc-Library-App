@@ -1811,6 +1811,7 @@ mod tests {
             cpb_removal_delay_bits: 0,
             dpb_output_delay_bits: 0,
             pic_struct_present: false,
+            vui_pixel_aspect: None,
             vui_full_range: None,
             vui_matrix_coefficients: None,
             vui_primaries: None,

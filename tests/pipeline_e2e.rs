@@ -302,27 +302,18 @@ impl<'a> EncodeRequest<'a> {
 
 /// The output picture size for a source of the given geometry.
 pub fn target_size(size: (u32, u32), height: u32) -> R<(u32, u32)> {
-    let (width, source_height) = size;
-    if width < 16 || source_height < 16 || width > 8192 || source_height > 4320 {
-        return Err("Unsupported picture size".into());
-    }
-    if height == 0 {
-        return Ok((width & !1, source_height & !1));
-    }
-    let aspect = f64::from(width) / f64::from(source_height);
-    if !(0.25..=4.0).contains(&aspect) {
-        return Err("Invalid aspect ratio".into());
-    }
-    let even = |x: f64| (x * 0.5).round() as u32 * 2;
-    let out_height = f64::from(height).min(f64::from(height) * 16.0 / 9.0 / aspect);
-    Ok((even(out_height * aspect), even(out_height)))
+    target_size_with_par(size, (1, 1), height)
 }
 
 /// The output picture size for a request.
 ///
 /// A request that names the size it wants is taken at its word. Otherwise the
 /// size follows from the output height and the shape of the source.
-fn output_size(request: &EncodeRequest, source: (u32, u32)) -> R<(u32, u32)> {
+fn output_size_with_par(
+    request: &EncodeRequest,
+    source: (u32, u32),
+    par: (u32, u32),
+) -> R<(u32, u32)> {
     match request.target {
         Some((width, height)) => {
             if width < 16 || height < 16 || width > 8192 || height > 4320 {
@@ -330,7 +321,7 @@ fn output_size(request: &EncodeRequest, source: (u32, u32)) -> R<(u32, u32)> {
             }
             Ok((width & !1, height & !1))
         }
-        None => target_size(source, request.height),
+        None => target_size_with_par(source, par, request.height),
     }
 }
 
@@ -1136,8 +1127,12 @@ fn encode_with_pool_inner(
                 || request.reframe.is_some()
                 || mp4::read_tracks(request.source).ok().is_some_and(|tracks| {
                     tracks.iter().find(|t| t.is_video()).is_some_and(|v| {
-                        output_size(request, (v.width, v.height))
-                            .is_ok_and(|out| out != (v.width & !1, v.height & !1))
+                        output_size_with_par(
+                            request,
+                            (v.width, v.height),
+                            v.pixel_aspect.unwrap_or((1, 1)),
+                        )
+                        .is_ok_and(|out| out != (v.width & !1, v.height & !1))
                     })
                 });
             if needs_transcode {
@@ -1443,8 +1438,11 @@ fn encode_program_stream(
         }
     };
     let fps = frame_rate((rate_num, rate_den));
-    let (scaled_width, scaled_height) =
-        output_size(request, (stream_info.width, stream_info.height))?;
+    let (scaled_width, scaled_height) = output_size_with_par(
+        request,
+        (stream_info.width, stream_info.height),
+        stream_info.par,
+    )?;
     let ((width, height), pad) = padded_size(request, (scaled_width, scaled_height));
     let total = std::fs::metadata(request.source)
         .map(|m| m.len())
@@ -1491,6 +1489,10 @@ fn encode_program_stream(
     )?;
     writer.set_picture_rate(rate_num, rate_den)?;
     writer.set_video_config(encoder.avcc_record());
+    if request.height == 0 && request.target.is_none() && pad.is_none() && stream_info.par != (1, 1)
+    {
+        writer.set_pixel_aspect(stream_info.par.0, stream_info.par.1);
+    }
     let (audio_track, mut mp2_transcode) = if audio_info.has_ac3 {
         (
             Some(writer.add_audio(AudioTrackSpec::ac3(
@@ -2692,7 +2694,7 @@ fn encode_mpeg2_elementary(request: &mut EncodeRequest) -> R<String> {
         }
     };
     let fps = frame_rate((rate_num, rate_den));
-    let (scaled_width, scaled_height) = target_size(info.size, request.height)?;
+    let (scaled_width, scaled_height) = output_size_with_par(request, info.size, info.par)?;
     let ((width, height), pad) = padded_size(request, (scaled_width, scaled_height));
     let topology = active_topology(false);
     let mut enc_cfg = H264EncoderConfig::new(
@@ -2714,6 +2716,9 @@ fn encode_mpeg2_elementary(request: &mut EncodeRequest) -> R<String> {
     )?;
     writer.set_picture_rate(rate_num, rate_den)?;
     writer.set_video_config(encoder.avcc_record());
+    if request.height == 0 && request.target.is_none() && pad.is_none() && info.par != (1, 1) {
+        writer.set_pixel_aspect(info.par.0, info.par.1);
+    }
 
     let mut reader = Mpeg2Reader::new();
     let mut state = PictureState::new(request.detail, request.grain.clone(), request.neural.take())
@@ -2844,7 +2849,11 @@ fn encode_movie(
         video.timescale.max(1),
         video.sample_delta.max(1),
     ));
-    let (scaled_width, scaled_height) = output_size(request, (video.width, video.height))?;
+    let (scaled_width, scaled_height) = output_size_with_par(
+        request,
+        (video.width, video.height),
+        video.pixel_aspect.unwrap_or((1, 1)),
+    )?;
     let ((width, height), pad) = padded_size(request, (scaled_width, scaled_height));
     let topology = active_topology(false);
     let mut enc_cfg = H264EncoderConfig::new(
@@ -2871,6 +2880,11 @@ fn encode_movie(
     )?;
     writer.set_picture_rate(video.timescale, video.sample_delta)?;
     writer.set_video_config(encoder.avcc_record());
+    if request.height == 0 && request.target.is_none() && pad.is_none() {
+        if let Some((h_spacing, v_spacing)) = video.pixel_aspect {
+            writer.set_pixel_aspect(h_spacing, v_spacing);
+        }
+    }
     let mut mp2_aac_encoders: Vec<Option<aac::AacEncoder>> = Vec::new();
     let mut audio_tracks: Vec<usize> = Vec::new();
     for track in &sounds {
@@ -3061,7 +3075,11 @@ fn encode_matroska_from(
     } else {
         24
     };
-    let (scaled_width, scaled_height) = output_size(request, (video.width.max(16), video.height.max(16)))?;
+    let (scaled_width, scaled_height) = output_size_with_par(
+        request,
+        (video.width.max(16), video.height.max(16)),
+        video.pixel_aspect.unwrap_or((1, 1)),
+    )?;
     let ((width, height), pad) = padded_size(request, (scaled_width, scaled_height));
     let topology = active_topology(false);
     let mut enc_cfg = H264EncoderConfig::new(
@@ -3087,6 +3105,11 @@ fn encode_matroska_from(
         chapters,
     )?;
     writer.set_video_config(encoder.avcc_record());
+    if request.height == 0 && request.target.is_none() && pad.is_none() {
+        if let Some((h_spacing, v_spacing)) = video.pixel_aspect {
+            writer.set_pixel_aspect(h_spacing, v_spacing);
+        }
+    }
 
     // Preserve AC-3 and AAC audio tracks directly; transcode MP2 audio to AAC-LC.
     let mut audio_map: std::collections::BTreeMap<u64, (usize, String)> =
@@ -3402,7 +3425,11 @@ fn remux_mp4(request: &mut EncodeRequest) -> R<String> {
     } else {
         (video.timescale / video.sample_delta.max(1)).max(1)
     };
-    let (width, height) = output_size(request, (video.width, video.height))?;
+    let (width, height) = output_size_with_par(
+        request,
+        (video.width, video.height),
+        video.pixel_aspect.unwrap_or((1, 1)),
+    )?;
     let tags = metadata::playback_tags(&request.tags);
     let src_chapters = if request.chapters.is_empty() {
         mp4::read_chapters(request.source).unwrap_or_default()
@@ -3419,6 +3446,11 @@ fn remux_mp4(request: &mut EncodeRequest) -> R<String> {
     )?;
     if video.timescale > 0 && video.sample_delta > 0 {
         writer.set_picture_rate(video.timescale, video.sample_delta)?;
+    }
+    if request.height == 0 && request.target.is_none() {
+        if let Some((h_spacing, v_spacing)) = video.pixel_aspect {
+            writer.set_pixel_aspect(h_spacing, v_spacing);
+        }
     }
     match video.codec.as_str() {
         "av01" => writer.set_video_codec(*b"av01", *b"av1C", video.avcc_record.clone()),

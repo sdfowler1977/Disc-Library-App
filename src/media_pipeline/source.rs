@@ -259,6 +259,7 @@ pub(super) fn probe_transport_detail(path: &Path) -> R<(Info, u64, u64)> {
         };
         let info = Info {
             size: (sequence.width as u32, sequence.height as u32),
+            par: sequence.pixel_aspect(),
             fps: (sequence.frame_rate_num, sequence.frame_rate_den),
             ticks,
             video: video_code,
@@ -267,9 +268,11 @@ pub(super) fn probe_transport_detail(path: &Path) -> R<(Info, u64, u64)> {
         };
         Ok((info, audio_count as u64, sub_count as u64))
     } else if let Some(video) = tracks.iter().find(|track| track.codec == Codec::H264) {
-        let (width, height) = probe_annexb_h264_size(&video.bytes).unwrap_or((1920, 1080));
+        let (width, height, par) =
+            probe_annexb_h264_geometry(&video.bytes).unwrap_or((1920, 1080, (1, 1)));
         let info = Info {
             size: (width, height),
+            par,
             fps: (24000, 1001),
             ticks,
             video: VIDEO_H264,
@@ -383,7 +386,7 @@ fn probe_transport_duration_ticks(path: &Path, head_buf: &[u8]) -> u64 {
     (delta_90k * 1000) / 9
 }
 
-fn probe_annexb_h264_size(bytes: &[u8]) -> Option<(u32, u32)> {
+fn probe_annexb_h264_geometry(bytes: &[u8]) -> Option<(u32, u32, (u32, u32))> {
     let mut i = 0usize;
     while i + 4 < bytes.len() {
         let start_len = if bytes[i..].starts_with(&[0, 0, 0, 1]) {
@@ -406,12 +409,13 @@ fn probe_annexb_h264_size(bytes: &[u8]) -> Option<(u32, u32)> {
         }
         let nal = &bytes[nal_start..nal_end];
         if !nal.is_empty() && (nal[0] & 0x1F) == 7 && nal.len() >= 4 {
+            let par = super::h264::parse_sps_pixel_aspect(nal).unwrap_or((1, 1));
             let mut avcc = vec![1, nal[1], nal[2], nal[3], 0xFF, 0xE1];
             avcc.extend_from_slice(&(nal.len() as u16).to_be_bytes());
             avcc.extend_from_slice(nal);
             avcc.push(0);
             if let Ok(dec) = super::h264::BaselineH264Decoder::from_avcc(&avcc) {
-                return Some((dec.width() as u32, dec.height() as u32));
+                return Some((dec.width() as u32, dec.height() as u32, par));
             }
         }
         i = nal_end;
@@ -421,6 +425,7 @@ fn probe_annexb_h264_size(bytes: &[u8]) -> Option<(u32, u32)> {
 
 /// The output picture size for a source of the given coded geometry and
 /// pixel aspect ratio (`(horizontal, vertical)`).
+#[allow(dead_code)]
 pub fn target_size_with_par(size: (u32, u32), par: (u32, u32), height: u32) -> R<(u32, u32)> {
     let (width, source_height) = size;
     if width < 16 || source_height < 16 || width > 8192 || source_height > 4320 {
@@ -429,16 +434,20 @@ pub fn target_size_with_par(size: (u32, u32), par: (u32, u32), height: u32) -> R
     if height == 0 {
         return Ok((width & !1, source_height & !1));
     }
+    let coded_aspect = f64::from(width) / f64::from(source_height);
     let (par_n, par_d) = if par.0 == 0 || par.1 == 0 {
         (1, 1)
     } else {
         par
     };
-    let aspect =
-        f64::from(width) * f64::from(par_n) / f64::from(source_height) / f64::from(par_d);
-    if !(0.25..=4.0).contains(&aspect) {
+    let display_aspect = coded_aspect * f64::from(par_n) / f64::from(par_d);
+    let aspect = if (0.25..=4.0).contains(&display_aspect) {
+        display_aspect
+    } else if (0.25..=4.0).contains(&coded_aspect) {
+        coded_aspect
+    } else {
         return Err("Invalid aspect ratio".into());
-    }
+    };
     let even = |x: f64| (x * 0.5).round() as u32 * 2;
     let out_height = f64::from(height).min(f64::from(height) * 16.0 / 9.0 / aspect);
     Ok((even(out_height * aspect), even(out_height)))
@@ -573,7 +582,7 @@ fn probe_program_stream(path: &Path) -> R<Info> {
         } else {
             (0, 0)
         },
-        par: (1, 1),
+        par: info.par,
         fps,
         ticks,
         video: if info.has_video { VIDEO_MPEG2 } else { 0 },
@@ -596,7 +605,7 @@ fn probe_mpeg2_elementary(path: &Path) -> R<Info> {
     };
     Ok(Info {
         size: (rect.width, rect.height),
-        par: (1, 1),
+        par: sequence.pixel_aspect(),
         fps: (sequence.frame_rate_num, sequence.frame_rate_den),
         ticks: 0,
         video,
