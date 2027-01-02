@@ -9387,6 +9387,14 @@ fn operation_tool_actor_director_tag_search(entry: &mut V) {
         ("directory", json!({"type": "string"})),
         ("digest", json!({"type": ["boolean", "null"]})),
         ("workers", json!({"type": "integer", "minimum": 0})),
+        (
+            "source_workers",
+            json!({
+                "type": "integer",
+                "minimum": 0,
+                "description": "0 for automatic source worker count (falls back to library.credits.source_workers, then library.credits.workers, then the multicore default)"
+            }),
+        ),
         ("refresh", json!({"type": ["string", "boolean"]})),
         (
             "include_nfo",
@@ -9411,6 +9419,7 @@ fn operation_tool_actor_director_tag_search(entry: &mut V) {
         ("offset", json!({"type": "integer", "minimum": 0})),
         ("online", json!({"type": "boolean"})),
         ("metadata_source", json!({"type": "string"})),
+        ("metadata_sources", json!({"type": ["array", "string"]})),
         ("source_url", json!({"type": "string"})),
         ("source_format", json!({"type": "string", "enum": crate::actor_director_tag_search::SOURCE_FORMATS})),
         ("source_auth_header", json!({"type": "string"})),
