@@ -3743,6 +3743,7 @@ mod tests {
 
     #[test]
     fn batch_memory_coordinator_enforces_aggregate_ceiling_and_refuses_oversized_before_read() {
+        let _env_lock = crate::overrides::test_env_lock();
         let dir = crate::overrides::TestDataDir::new("loudness-normalizer-batch-memory");
         let samples = tone(2.0, 48_000, 2, 1000.0, 0.1);
         let mut sources = Vec::new();
@@ -3827,6 +3828,7 @@ mod tests {
 
     #[test]
     fn overwrite_failure_preserves_existing_destination_intact() {
+        let _env_lock = crate::overrides::test_env_lock();
         let dir = crate::overrides::TestDataDir::new("loudness-normalizer-overwrite-preserve");
         let src = dir.path.join("src.wav");
         let preserve_wav = dir.path.join("preserve.wav");
@@ -3887,6 +3889,7 @@ mod tests {
 
     #[test]
     fn batch_cross_index_collision_is_refused_before_writing_anything() {
+        let _env_lock = crate::overrides::test_env_lock();
         let dir = crate::overrides::TestDataDir::new("loudness-normalizer-batch-collision");
         let a_wav = dir.path.join("a.wav");
         let a_norm_wav = dir.path.join("a_norm.wav");
@@ -3965,6 +3968,7 @@ mod tests {
 
     #[test]
     fn lossy_true_peak_ceiling_is_enforced_before_publishing() {
+        let _env_lock = crate::overrides::test_env_lock();
         let dir = crate::overrides::TestDataDir::new("loudness-normalizer-lossy-ceiling");
         let src = dir.path.join("hot.wav");
         // Two-tone hot fixture (1000 Hz @ 0.52 + 250 Hz @ 0.47) at 48 kHz stereo.

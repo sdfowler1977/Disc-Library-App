@@ -12,6 +12,7 @@ mod unified_pipeline;
 mod guided;
 mod audio_io;
 mod ircam_audio_import;
+mod caf_audio_import;
 mod preview_audio;
 mod bitcrusher_media;
 mod audio_declipping_media;

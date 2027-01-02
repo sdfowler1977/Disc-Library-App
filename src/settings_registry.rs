@@ -7716,6 +7716,11 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         r#"{"format":"auto","bitrate_kbps":0,"gain_db":0,"workers":0,"resource_mode":"auto","overwrite":false}"#,
     ),
     (
+        "caf_audio_import",
+        "Import of an Apple Core Audio Format file (.caf) into the library audio pipeline: the in-house pure-Rust CAF parser reads the file header and chunks (desc, data, pakt, chan, info, kuki) and decodes linear PCM (8/16/24/32-bit signed integers and 32/64-bit floats, both endiannesses) across all CPU cores by default, with G.711 mu-law, G.711 A-law, Apple Lossless, MPEG Layer II/III and AAC-LC through their in-house decoders. Output extension selects the format unless format overrides it; bitrate_kbps 0 keeps the format default; gain_db trims the imported level; workers 0 uses the automatic budget-driven multicore count. (source, output, format, bitrate_kbps, gain_db, workers, resource_mode, overwrite)",
+        r#"{"format":"auto","bitrate_kbps":0,"gain_db":0,"workers":0,"resource_mode":"auto","overwrite":false}"#,
+    ),
+    (
         "audio_tremolo",
         "Tremolo and automatic stereo panning for audio and video soundtracks. Set mode, waveform, rate_hz, depth and mix (0–1), phase_deg, stereo_offset_deg, and square_smoothing (fraction of a cycle per edge). Track is zero-based, omit it for all tracks. Active panning expands mono to stereo. Choose source, output, format, bitrate_kbps, overwrite, workers, buffer_frames and resource_mode.",
         r#"{"mode":"tremolo","waveform":"sine","rate_hz":5,"depth":0.5,"phase_deg":0,"stereo_offset_deg":0,"mix":1,"square_smoothing":0.05,"format":"auto","bitrate_kbps":0,"workers":0,"buffer_frames":0,"resource_mode":"auto"}"#,

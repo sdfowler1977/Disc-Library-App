@@ -1064,6 +1064,7 @@ pub(crate) fn enrich_tool(entry: &mut V) {
                 | "audio_vibrato"
                 | "audio_stereo_widening"
                 | "ircam_audio_import"
+                | "caf_audio_import"
                 | "surround_upmix"
                 | "flanger_effect"
                 | "library_export"
