@@ -70,13 +70,9 @@ pub mod legacy_compat {
 pub const CAPTURE_STUDIO_WIDGET: &str = "widget.disc-library.capture-studio";
 /// The capture studio declaration's path in the work tree.
 pub const CAPTURE_STUDIO_DOCUMENT_PATH: &str =
-    concat!("design", "/widgets/widget.disc-library.capture-studio.dzv3");
+    "src/ui_assets/widgets/widget.disc-library.capture-studio.dzv3";
 /// The capture studio declaration, embedded at build time.
-pub const CAPTURE_STUDIO_SOURCE: &str = include_str!(concat!(
-    "../",
-    "design",
-    "/widgets/widget.disc-library.capture-studio.dzv3"
-));
+pub const CAPTURE_STUDIO_SOURCE: &str = include_str!("ui_assets/widgets/widget.disc-library.capture-studio.dzv3");
 
 /// The macro pad widget identity (neutral active identifier).
 pub const MACRO_PAD_WIDGET: &str = "widget.disc-library.macro-pad";
@@ -84,10 +80,10 @@ pub const MACRO_PAD_WIDGET: &str = "widget.disc-library.macro-pad";
 pub const STREAM_DECK_PAD_WIDGET: &str = MACRO_PAD_WIDGET;
 /// The macro pad declaration's path in the work tree.
 pub const STREAM_DECK_PAD_DOCUMENT_PATH: &str =
-    concat!("design", "/widgets/widget.disc-library.macro-pad.dzv3");
+    "src/ui_assets/widgets/widget.disc-library.macro-pad.dzv3";
 /// The macro pad declaration, embedded at build time.
 pub const STREAM_DECK_PAD_SOURCE: &str =
-    include_str!(concat!("../", "design", "/widgets/widget.disc-library.macro-pad.dzv3"));
+    include_str!("ui_assets/widgets/widget.disc-library.macro-pad.dzv3");
 
 /// The commands the capture studio binding answers.
 pub const CAPTURE_STUDIO_COMMANDS: [&str; 14] = [
@@ -1181,7 +1177,7 @@ pub fn resolve_widget_document_path_in(
     let parent_dir = relative_path
         .parent()
         .filter(|path| !path.as_os_str().is_empty());
-    let widgets_dir = std::path::Path::new("design").join("widgets");
+    let widgets_dir = std::path::Path::new("src/ui_assets").join("widgets");
     for root in roots {
         let candidate = root.join(relative_path);
         if path_entry_exists(&candidate)

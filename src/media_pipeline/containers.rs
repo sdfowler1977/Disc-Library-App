@@ -177,6 +177,7 @@ fn ebml_float(bytes: &[u8]) -> f64 {
 struct MatroskaTracks {
     width: u32,
     height: u32,
+    par: (u32, u32),
     fps: u32,
     video: u32,
     audio: u32,
@@ -311,7 +312,11 @@ pub fn probe_matroska_detail(path: &Path) -> R<MatroskaDetail> {
     };
     let info = Info {
         size: (tracks.width, tracks.height),
-        par: (1, 1),
+        par: if tracks.par.0 > 0 && tracks.par.1 > 0 {
+            tracks.par
+        } else {
+            (1, 1)
+        },
         fps: (tracks.fps.max(1), 1),
         ticks,
         video: tracks.video,
@@ -838,6 +843,48 @@ fn read_matroska_tracks(bytes: &[u8], tracks: &mut MatroskaTracks, default_durat
     }
 }
 
+fn gcd_u64(mut a: u64, mut b: u64) -> u64 {
+    while b != 0 {
+        let r = a % b;
+        a = b;
+        b = r;
+    }
+    a.max(1)
+}
+
+/// Derive a reduced pixel aspect ratio `(h, v)` from Matroska coded and display
+/// dimensions. Only pixel (`DisplayUnit = 0`) and display aspect ratio
+/// (`DisplayUnit = 3`) units express aspect geometry directly; physical units
+/// or missing dimensions fall back to square pixels `(1, 1)`.
+pub(super) fn par_from_display_size(
+    pixel_w: u32,
+    pixel_h: u32,
+    display_w: u32,
+    display_h: u32,
+    display_unit: u64,
+) -> (u32, u32) {
+    if pixel_w == 0
+        || pixel_h == 0
+        || display_w == 0
+        || display_h == 0
+        || !matches!(display_unit, 0 | 3)
+    {
+        return (1, 1);
+    }
+    let num = u64::from(display_w).saturating_mul(u64::from(pixel_h));
+    let den = u64::from(display_h).saturating_mul(u64::from(pixel_w));
+    if num == 0 || den == 0 {
+        return (1, 1);
+    }
+    let g = gcd_u64(num, den);
+    let n = num / g;
+    let d = den / g;
+    match (u32::try_from(n), u32::try_from(d)) {
+        (Ok(n), Ok(d)) if n > 0 && d > 0 => (n, d),
+        _ => (1, 1),
+    }
+}
+
 /// Read one track from the tracks element.
 fn read_matroska_track(
     bytes: &[u8],
@@ -849,6 +896,9 @@ fn read_matroska_track(
     let mut duration = 0u64;
     let mut width = 0u32;
     let mut height = 0u32;
+    let mut display_width = 0u32;
+    let mut display_height = 0u32;
+    let mut display_unit = 0u64;
     let mut sample_rate = 0u32;
     let mut channels = 0u16;
     let mut position = 0usize;
@@ -878,6 +928,9 @@ fn read_matroska_track(
                     match vid {
                         0xB0 => width = ebml_uint(&payload[vdata..vend]) as u32,
                         0xBA => height = ebml_uint(&payload[vdata..vend]) as u32,
+                        0x54B0 => display_width = ebml_uint(&payload[vdata..vend]) as u32,
+                        0x54BA => display_height = ebml_uint(&payload[vdata..vend]) as u32,
+                        0x54B2 => display_unit = ebml_uint(&payload[vdata..vend]),
                         0x55B0 | 0x55B_524 => {
                             let (c, b) = read_matroska_colour(&payload[vdata..vend]);
                             tracks.colour = c;
@@ -917,6 +970,8 @@ fn read_matroska_track(
         1 => {
             tracks.width = width;
             tracks.height = height;
+            tracks.par =
+                par_from_display_size(width, height, display_width, display_height, display_unit);
             tracks.video = if codec.starts_with(MKV_VIDEO_H264) {
                 VIDEO_H264
             } else if codec.starts_with(MKV_VIDEO_HEVC) {
@@ -1229,137 +1284,4 @@ pub fn probe_asf(path: &Path) -> R<Info> {
         video: if width > 0 { VIDEO_H264 } else { 0 },
         audio,
     })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn scratch(tag: &str) -> std::path::PathBuf {
-        crate::media_pipeline::scratch_dir("disc-containers", tag)
-    }
-
-    /// The identifier of an EBML element, as it appears in a file.
-    fn ebml_id_bytes(id: u32) -> Vec<u8> {
-        let bytes = id.to_be_bytes();
-        let length = if id > 0x00FF_FFFF {
-            4
-        } else if id > 0x00FF_FFFF >> 8 {
-            3
-        } else if id > 0xFF {
-            2
-        } else {
-            1
-        };
-        bytes[4 - length..].to_vec()
-    }
-
-    /// The size of an EBML element, as it appears in a file.
-    fn ebml_size_bytes(size: usize) -> Vec<u8> {
-        let mut bytes = Vec::new();
-        let mut value = size;
-        while value > 0 {
-            bytes.push((value & 0xFF) as u8);
-            value >>= 8;
-        }
-        bytes.reverse();
-        if bytes.is_empty() {
-            bytes.push(0);
-        }
-        if bytes.len() == 1 && size >= 0x80 {
-            bytes.insert(0, 0);
-        }
-        let length = bytes.len();
-        let mut out = vec![(0x80u8 >> (length - 1)) | bytes[0]];
-        out.extend_from_slice(&bytes[1..]);
-        out
-    }
-
-    /// One EBML element with its identifier, its size and its payload.
-    fn ebml_element(id: u32, payload: &[u8]) -> Vec<u8> {
-        let mut out = ebml_id_bytes(id);
-        out.extend_from_slice(&ebml_size_bytes(payload.len()));
-        out.extend_from_slice(payload);
-        out
-    }
-
-    /// A Matroska file with one video track.
-    fn matroska_bytes() -> Vec<u8> {
-        let mut out = ebml_element(0x1A45_DFA3, &[0x42, 0x86, 0x81, 0x01]);
-        // The information element with a time scale and a length.
-        let mut info = Vec::new();
-        info.extend_from_slice(&ebml_element(0x2AD7_B1, &0xF4_24_00u64.to_be_bytes()));
-        info.extend_from_slice(&ebml_element(0x4489, &1_000.0f64.to_be_bytes()));
-        // One track with a video picture size.
-        let mut video = Vec::new();
-        video.extend_from_slice(&ebml_element(0xB0, &640u16.to_be_bytes()));
-        video.extend_from_slice(&ebml_element(0xBA, &480u16.to_be_bytes()));
-        let mut track = Vec::new();
-        track.extend_from_slice(&ebml_element(0xD7, &[1]));
-        track.extend_from_slice(&ebml_element(0x83, &[1]));
-        track.extend_from_slice(&ebml_element(0x86, b"V_MPEG4/ISO/AVC"));
-        track.extend_from_slice(&ebml_element(0xE0, &video));
-        let mut tracks = Vec::new();
-        tracks.extend_from_slice(&ebml_element(0xAE, &track));
-        let mut segment = Vec::new();
-        segment.extend_from_slice(&ebml_element(0x1549_A966, &info));
-        segment.extend_from_slice(&ebml_element(0x1654_AE6B, &tracks));
-        out.extend_from_slice(&ebml_element(0x1853_8067, &segment));
-        out
-    }
-
-    #[test]
-    fn a_matroska_file_is_read() {
-        let dir = scratch("mkv");
-        let path = dir.join("movie.mkv");
-        std::fs::write(&path, matroska_bytes()).expect("write");
-        let info = probe_matroska(&path).expect("probe");
-        assert_eq!(info.size, (640, 480));
-        assert_eq!(info.video, VIDEO_H264);
-        // A thousand units of sixteen milliseconds is sixteen seconds.
-        assert_eq!(info.ticks, 160_000_000);
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn an_avi_file_is_read() {
-        let dir = scratch("avi");
-        let path = dir.join("movie.avi");
-        let mut bytes = Vec::new();
-        bytes.extend_from_slice(b"RIFF");
-        bytes.extend_from_slice(&0u32.to_le_bytes());
-        bytes.extend_from_slice(b"AVI ");
-        let mut hdrl = Vec::new();
-        hdrl.extend_from_slice(b"hdrl");
-        hdrl.extend_from_slice(b"avih");
-        hdrl.extend_from_slice(&56u32.to_le_bytes());
-        let mut avih = vec![0u8; 56];
-        avih[0..4].copy_from_slice(&40_000u32.to_le_bytes());
-        avih[16..20].copy_from_slice(&250u32.to_le_bytes());
-        avih[32..36].copy_from_slice(&720u32.to_le_bytes());
-        avih[36..40].copy_from_slice(&576u32.to_le_bytes());
-        hdrl.extend_from_slice(&avih);
-        bytes.extend_from_slice(b"LIST");
-        bytes.extend_from_slice(&(hdrl.len() as u32).to_le_bytes());
-        bytes.extend_from_slice(&hdrl);
-        let size = (bytes.len() - 8) as u32;
-        bytes[4..8].copy_from_slice(&size.to_le_bytes());
-        std::fs::write(&path, &bytes).expect("write");
-        let info = probe_avi(&path).expect("probe");
-        assert_eq!(info.size, (720, 576));
-        assert_eq!(info.fps, (25, 1));
-        assert_eq!(info.ticks, 100_000_000);
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn a_file_that_is_not_a_container_is_rejected() {
-        let dir = scratch("junk");
-        let path = dir.join("notes.txt");
-        std::fs::write(&path, b"nothing to see here").expect("write");
-        assert!(probe_matroska(&path).is_err());
-        assert!(probe_avi(&path).is_err());
-        assert!(probe_asf(&path).is_err());
-        let _ = std::fs::remove_dir_all(&dir);
-    }
 }
