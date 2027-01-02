@@ -2168,7 +2168,7 @@ fn format_label(kind: &SourceKind) -> &'static str {
             crate::media_pipeline::legacy::Legacy::Bink1 => "bink1",
             crate::media_pipeline::legacy::Legacy::Bink2 => "bink2",
             crate::media_pipeline::legacy::Legacy::Smacker => "smacker",
-            _ => "legacy",
+            crate::media_pipeline::legacy::Legacy::Cdxl => "cdxl",
         },
     }
 }

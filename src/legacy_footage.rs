@@ -2883,6 +2883,31 @@ pub fn read(path: &Path) -> Result<Clip, String> {
         crate::media_pipeline::source::SourceKind::Legacy(
             crate::media_pipeline::legacy::Legacy::Flv,
         ) => read_flv(path),
+        crate::media_pipeline::source::SourceKind::Legacy(
+            crate::media_pipeline::legacy::Legacy::Cdxl,
+        ) => {
+            let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
+            let container = disc_library::cdxl::parse(&bytes)?;
+            let decoded = disc_library::cdxl::decode(&bytes, &container, None, None, 0, None)?;
+            let mut audio = Vec::new();
+            if !decoded.audio_samples.is_empty() && decoded.audio_channels > 0 {
+                let mut track = Soundtrack::new(
+                    decoded.timing.sample_rate,
+                    decoded.audio_channels,
+                    decoded.audio_samples,
+                );
+                track.source_pcm_bits = Some(8);
+                track.name = "CDXL PCM".to_owned();
+                audio.push(track);
+            }
+            Ok(Clip {
+                width: decoded.width,
+                height: decoded.height,
+                fps: decoded.timing.fps,
+                frames: decoded.frames,
+                audio,
+            })
+        }
         kind => Err(format!(
             "The {:?} source has no supported owned picture and sound decoder",
             kind

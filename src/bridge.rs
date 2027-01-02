@@ -11134,6 +11134,11 @@ fn operation_tool_au_import(entry: &mut V) {
 }
 
 #[inline(never)]
+fn operation_tool_cdxl_video_import(entry: &mut V) {
+    entry["inputSchema"] = crate::cdxl_video_import::schema();
+}
+
+#[inline(never)]
 fn operation_tool_audio_phaser(entry: &mut V) {
                 entry["inputSchema"] = json!({
                     "type":"object", "additionalProperties":false,
@@ -13425,6 +13430,7 @@ static OPERATION_TOOL_SCHEMAS: &[(&str, fn(&mut V))] = &[
     ("ircam_audio_import", operation_tool_ircam_audio_import),
     ("caf_audio_import", operation_tool_caf_audio_import),
     ("au_import", operation_tool_au_import),
+    ("cdxl_video_import", operation_tool_cdxl_video_import),
     ("surround_upmix", operation_tool_surround_upmix),
     ("flanger_effect", operation_tool_flanger_effect),
     ("clip_color_match", operation_tool_clip_color_match),
@@ -13720,6 +13726,11 @@ impl App for Desktop {
         if k == "caf_audio_import" {
             let merged = crate::engine_cli::operation_fields(k, x, false)?;
             return crate::caf_audio_import::operation(&merged, cancel);
+        }
+        if k == "cdxl_video_import" {
+            crate::engine_cli::sync_memory_budget_settings()?;
+            let merged = crate::engine_cli::operation_fields(k, x, false)?;
+            return crate::cdxl_video_import::operation(&merged, Some(cancel));
         }
         if k == "bloom_effect" {
             let merged = crate::engine_cli::operation_fields(k, x, false)?;

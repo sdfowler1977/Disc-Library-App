@@ -57,7 +57,8 @@ pub const DEFAULT_MEDIA_EXTENSIONS: &[&str] = &[
     "mp4", "m4v", "mkv", "mov", "webm", "ts", "m2ts", "mts", "m2t", "flv", "f4v", "mxf", "ogv",
     "3gp", "3g2", "ivf", "y4m",
     // Legacy, tape, disc, broadcast and game video formats
-    "avi", "wmv", "asf", "dv", "dif", "vob", "ifo", "bup", "bik", "bk2", "smk", "mpg", "mpeg",
+    "avi", "wmv", "asf", "dv", "dif", "vob", "ifo", "bup", "bik", "bk2", "smk", "cdxl", "xl",
+    "mpg", "mpeg",
     "m2v", "m1v", "m2p", "mpv", "mod", "tod", "trp", "tp", "wtv", "dvr-ms", "rm", "rmvb", "divx",
     "xvid", "nut", "r3d", "braw",
     // Raw video elementary bitstreams

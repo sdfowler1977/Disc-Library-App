@@ -7932,6 +7932,11 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         r#"{"workers":0,"resource_mode":"auto"}"#,
     ),
     (
+        "cdxl_video_import",
+        "Import an Amiga CDXL video stream (.cdxl / .xl). Analyze or render a source to a supported video or audio container (mp4, mov, mkv, avi, wav, flac, aiff, aifc, m4a, alac, mp3, mp2, aac, ac3, ogg, opus). Decodes bit-planar, bit-line, chunky, byte-planar, and byte-line frames (RGB, HAM6, HAM8, EHB, YUV, 12-bit and 24-bit palettes) across CPU cores and preserves frame timing and interleaved 8-bit signed PCM audio. Sample rate 0 and fps 0 select automatic timing from the header or audio clock; workers 0 uses all available cores.",
+        r#"{"format":"auto","sample_rate":0,"fps":0.0,"bitrate_kbps":0,"workers":0,"resource_mode":"auto"}"#,
+    ),
+    (
         "audio_dereverberation",
         "Late room echo suppression for studio sources and recorded soundtracks (action, source, output, source_id, strength, decay_mode, decay_s, early_ms, analysis_ms, smoothing_ms, bands, mix, track, format, bitrate_kbps, overwrite, workers, resource_mode)",
         r#"{"strength":0.9,"mix":1.0,"decay_mode":"auto","decay_s":0.6,"early_ms":50,"analysis_ms":10,"smoothing_ms":5,"bands":32,"workers":0,"resource_mode":"auto","format":"auto"}"#,

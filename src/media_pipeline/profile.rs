@@ -134,6 +134,7 @@ pub fn profile(path: &Path) -> R<Profile> {
                 super::legacy::Legacy::Smacker => super::legacy::probe_smacker(path)?,
                 super::legacy::Legacy::Flv => super::legacy::probe_flv(path)?,
                 super::legacy::Legacy::Dv => super::legacy::probe_dv(path)?,
+                super::legacy::Legacy::Cdxl => super::legacy::probe_cdxl(path)?,
             };
             Ok(Profile {
                 width: info.size.0,

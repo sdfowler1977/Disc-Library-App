@@ -6928,6 +6928,49 @@ fn caf_readout(response: &OperationValue) -> Vec<String> {
     lines
 }
 
+fn cdxl_readout(response: &OperationValue) -> Vec<String> {
+    let enc = response["video_encoding"].as_str().unwrap_or_default();
+    let pix = response["pixel_format"].as_str().unwrap_or_default();
+    let pal = response["palette_format"].as_str().unwrap_or_default();
+    let mut lines = vec![
+        format!(
+            "CDXL {}   ·   {}×{}   ·   {} bpp   ·   {} / {} ({})",
+            response["action"].as_str().unwrap_or("render"),
+            response["width"],
+            response["height"],
+            response["bpp"],
+            enc,
+            pix,
+            pal,
+        ),
+        format!(
+            "{} frames   ·   {} fps ({})   ·   {:.3} s",
+            response["frames"],
+            response["fps"],
+            response["timing_source"].as_str().unwrap_or_default(),
+            response["duration_ms"].as_f64().unwrap_or_default() / 1000.0,
+        ),
+    ];
+    if response["has_audio"] == true {
+        lines.push(format!(
+            "Audio {} ch   ·   {} Hz   ·   {} samples   ·   {} workers",
+            response["audio_channels"],
+            response["sample_rate"],
+            response["audio_frames"],
+            response["workers"],
+        ));
+    } else {
+        lines.push(format!(
+            "Video only   ·   {} workers   ·   {} ms",
+            response["workers"], response["elapsed_ms"],
+        ));
+    }
+    if let Some(output) = response["output"].as_str() {
+        push_wrapped(&mut lines, format!("Saved {}", stereo_filename(output)));
+    }
+    lines
+}
+
 fn format_tremolo_lines(response: &OperationValue) -> Vec<String> {
     let mut lines = Vec::new();
     let mode = if response["mode"] == "auto_pan" {
@@ -14988,6 +15031,9 @@ fn operation_result_lines(
         if kind == "caf_audio_import" {
             return Some((caf_readout(resp), "Page"));
         }
+        if kind == "cdxl_video_import" {
+            return Some((cdxl_readout(resp), "Page"));
+        }
         if kind == "audio_tremolo" {
             return Some((format_tremolo_lines(resp), "Page"));
         }
@@ -16758,6 +16804,7 @@ struct OperationPanel {
     stereo_cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     ircam_cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     caf_cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    cdxl_cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     subtitle_search_cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     subtitle_library: Vec<OperationValue>,
     subtitle_cues: Vec<crate::captions_engine::Cue>,
@@ -16817,6 +16864,9 @@ impl Drop for OperationPanel {
             cancel.store(true, std::sync::atomic::Ordering::Release);
         }
         if let Some(cancel) = &self.caf_cancel {
+            cancel.store(true, std::sync::atomic::Ordering::Release);
+        }
+        if let Some(cancel) = &self.cdxl_cancel {
             cancel.store(true, std::sync::atomic::Ordering::Release);
         }
         if let Some(cancel) = &self.subtitle_search_cancel {
@@ -16999,6 +17049,7 @@ impl Default for OperationPanel {
             stereo_cancel: None,
             ircam_cancel: None,
             caf_cancel: None,
+            cdxl_cancel: None,
             subtitle_search_cancel: None,
             subtitle_library: Vec::new(),
             subtitle_cues: Vec::new(),
@@ -18770,6 +18821,8 @@ impl OperationPanel {
             self.remap_defaults[key].as_str().unwrap_or("auto")
         } else if raw.is_empty() && self.kind == "caf_audio_import" {
             self.remap_defaults[key].as_str().unwrap_or("auto")
+        } else if raw.is_empty() && self.kind == "cdxl_video_import" {
+            self.remap_defaults[key].as_str().unwrap_or("auto")
         } else if raw.is_empty() && self.kind == "conversion_profiles" {
             match key {
                 "export_format" => "xml",
@@ -18836,6 +18889,7 @@ impl OperationPanel {
                 | "audio_stereo_widening"
                 | "ircam_audio_import"
                 | "caf_audio_import"
+                | "cdxl_video_import"
         ) && editing == "output")
             || (self.kind == "replay_gain_tagging"
                 && matches!(editing.as_str(), "source" | "output" | "output_directory"))
@@ -18892,6 +18946,7 @@ impl OperationPanel {
                 | "audio_ducking"
                 | "audio_declipping"
                 | "four_xa_audio_import"
+                | "cdxl_video_import"
                 | "audio_dereverberation"
                 | "desktop_audio_loopback"
                 | "spectral_audio_editor"
@@ -21471,6 +21526,13 @@ impl App {
             }
             return Ok(());
         }
+        if key == "op:cancel-cdxl" {
+            if let Some(cancel) = &self.operation.cdxl_cancel {
+                cancel.store(true, std::sync::atomic::Ordering::Release);
+                self.operation.result = "Cancelling…".into();
+            }
+            return Ok(());
+        }
         if key == "op:cancel-faded-color" {
             if let Some(stop) = &self.operation.restoration_stop {
                 stop.store(true, std::sync::atomic::Ordering::Release);
@@ -22342,6 +22404,11 @@ impl App {
                 self.operation.workers.clear();
                 self.operation.bitrate.clear();
                 crate::engine_cli::caf_panel_defaults()?
+            } else if value == "cdxl_video_import" {
+                self.operation.output.clear();
+                self.operation.workers.clear();
+                self.operation.bitrate.clear();
+                crate::engine_cli::cdxl_panel_defaults()?
             } else if value == "audio_tremolo" {
                 self.operation.workers.clear();
                 self.operation.bitrate.clear();
@@ -24375,6 +24442,7 @@ impl App {
             let stereo = self.operation.kind == "audio_stereo_widening" && field == "output";
             let ircam_output = self.operation.kind == "ircam_audio_import" && field == "output";
             let caf_output = self.operation.kind == "caf_audio_import" && field == "output";
+            let cdxl_output = self.operation.kind == "cdxl_video_import" && field == "output";
             let album_folder =
                 self.operation.kind == "replay_gain_tagging" && field == "output_directory";
             let analysis_report = self.operation.kind == "combing_detection" && field == "report";
@@ -24431,7 +24499,7 @@ impl App {
                 "Choose the output folder".into()
             } else if stereo {
                 "Choose an output folder".into()
-            } else if ircam_output || caf_output {
+            } else if ircam_output || caf_output || cdxl_output {
                 "Choose the output file".into()
             } else if movie {
                 "Choose the movie folder".into()
@@ -24498,6 +24566,12 @@ impl App {
                         format => format,
                     };
                     path.push(format!("{stem}-import.{ext}"));
+                    self.operation.fields.remove("overwrite");
+                } else if cdxl_output {
+                    path.push(crate::cdxl_video_import::output_name(
+                        std::path::Path::new(&self.operation.source),
+                        self.operation.display_choice("format"),
+                    ));
                     self.operation.fields.remove("overwrite");
                 } else if self.operation.kind == "keyframe_restoration" && movie {
                     let stem = std::path::Path::new(&self.operation.source)
@@ -24664,6 +24738,7 @@ impl App {
                     | "audio_stereo_widening"
                     | "ircam_audio_import"
                     | "caf_audio_import"
+                    | "cdxl_video_import"
             ) {
                 // A retry must never silently replace a completed recording.
                 self.operation.fields.remove("overwrite");
@@ -24850,6 +24925,12 @@ impl App {
             } else if name == "caf_audio_import" {
                 let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
                 self.operation.caf_cancel = Some(cancel.clone());
+                thread::spawn(move || {
+                    let _ = tx.send(crate::engine_cli::operation_cancellable(&name, &payload, &cancel));
+                });
+            } else if name == "cdxl_video_import" {
+                let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+                self.operation.cdxl_cancel = Some(cancel.clone());
                 thread::spawn(move || {
                     let _ = tx.send(crate::engine_cli::operation_cancellable(&name, &payload, &cancel));
                 });
@@ -25279,6 +25360,17 @@ impl App {
                 "workers" if default == 0 => "All available cores".into(),
                 _ => format!("Default   {default}"),
             }
+        } else if self.operation.kind == "cdxl_video_import" {
+            let default = &self.operation.remap_defaults[key];
+            match key {
+                "source" => "Amiga CDXL file (.cdxl / .xl)".into(),
+                "output" => "New video or audio path".into(),
+                "sample_rate" if default == 0 => "Auto (header or 11025 Hz)".into(),
+                "fps" if default.as_f64() == Some(0.0) => "Auto (header, audio, or 15 fps)".into(),
+                "bitrate_kbps" if default == 0 => "Automatic".into(),
+                "workers" if default == 0 => "All available cores".into(),
+                _ => format!("Default   {default}"),
+            }
         } else if self.operation.kind == "bloom_effect" {
             let default = &self.operation.remap_defaults[key];
             match key {
@@ -25513,6 +25605,7 @@ impl App {
                         | "audio_stereo_widening"
                         | "ircam_audio_import"
                         | "caf_audio_import"
+                        | "cdxl_video_import"
                 )
                 || (self.operation.kind == "library_export"
                     && self.operation.action != "embed_art"));
@@ -25581,7 +25674,10 @@ impl App {
                 path
             } else if matches!(
                 self.operation.kind,
-                "audio_stereo_widening" | "ircam_audio_import" | "caf_audio_import"
+                "audio_stereo_widening"
+                    | "ircam_audio_import"
+                    | "caf_audio_import"
+                    | "cdxl_video_import"
             ) && path_field
                 && !active
                 && value.chars().count() as i32 * 10 > entry_width - 16
@@ -26431,6 +26527,7 @@ impl App {
                 self.operation.stereo_cancel = None;
                 self.operation.ircam_cancel = None;
                 self.operation.caf_cancel = None;
+                self.operation.cdxl_cancel = None;
                 self.operation.restoration_stop = None;
                 self.operation.phaser_stop = None;
                 self.operation.bloom_cancel = None;
@@ -28605,7 +28702,8 @@ impl App {
                     format!("{caption}   ·   {}", if enabled { "On" } else { "Off" })
                 } else if (self.operation.kind == "audio_phaser"
                     || self.operation.kind == "ircam_audio_import"
-                    || self.operation.kind == "caf_audio_import")
+                    || self.operation.kind == "caf_audio_import"
+                    || self.operation.kind == "cdxl_video_import")
                     && key == "overwrite"
                 {
                     format!("Replace existing file  ·  {}", if enabled { "On" } else { "Off" })
@@ -28788,6 +28886,8 @@ impl App {
                         ("ircam_audio_import", "resource_mode") => "Resource mode".into(),
                         ("caf_audio_import", "format") => "Output format".into(),
                         ("caf_audio_import", "resource_mode") => "Resource mode".into(),
+                        ("cdxl_video_import", "format") => "Output format".into(),
+                        ("cdxl_video_import", "resource_mode") => "Resource mode".into(),
                         ("audio_tremolo", "resource_mode") => "Resource mode".into(),
                         ("audio_tremolo", "mode") => "Effect".into(),
                         ("audio_tremolo", "waveform") => "Waveform".into(),
@@ -29623,6 +29723,17 @@ impl App {
                         "gain_db" => "Gain (dB)", "workers" => "CPU workers (0 = auto)",
                         _ => key,
                     }.to_owned()
+                } else if self.operation.kind == "cdxl_video_import" {
+                    match key {
+                        "source" => "Source .cdxl file",
+                        "output" => "Output file",
+                        "format" => "Output format",
+                        "sample_rate" => "Audio rate Hz (0 = auto)",
+                        "fps" => "Frame rate (0 = auto)",
+                        "bitrate_kbps" => "Bitrate kbps (0 = auto)",
+                        "workers" => "CPU workers (0 = auto)",
+                        _ => key,
+                    }.to_owned()
                 } else if self.operation.kind == "audio_phaser" {
                     match key {
                         "source" => "Source recording",
@@ -30195,6 +30306,7 @@ impl App {
                     | "audio_stereo_widening"
                     | "ircam_audio_import"
                     | "caf_audio_import"
+                    | "cdxl_video_import"
                     | "radio_song_history"
             );
             if numbered {
@@ -30353,6 +30465,12 @@ impl App {
                 "Import audio"
             } else if self.operation.kind == "caf_audio_import" {
                 "Import audio"
+            } else if self.operation.kind == "cdxl_video_import" {
+                if self.operation.action == "analyze" {
+                    "Analyze CDXL"
+                } else {
+                    "Import video"
+                }
             } else if self.operation.kind == "target_quality_encoding" {
                 "Encode MP4"
             } else if self.operation.kind == "keyframe_restoration" {
@@ -30437,6 +30555,8 @@ impl App {
             self.btn(c, x + 198, submit_y, 160, 40, "op:cancel-ircam", "Cancel", 0);
         } else if self.operation.caf_cancel.is_some() {
             self.btn(c, x + 198, submit_y, 160, 40, "op:cancel-caf", "Cancel", 0);
+        } else if self.operation.cdxl_cancel.is_some() {
+            self.btn(c, x + 198, submit_y, 160, 40, "op:cancel-cdxl", "Cancel", 0);
         } else if self.operation.transfer_cancel.is_some() {
             self.btn(c, x + 198, submit_y, 160, 40, "op:cancel-transfer", "Cancel transfer", 0);
         } else if self.operation.bloom_cancel.is_some() {

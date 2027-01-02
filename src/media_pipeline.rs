@@ -1016,6 +1016,7 @@ fn encode_with_pool_inner(
             legacy::Legacy::Smacker => "This Smacker video cannot be decoded in process",
             legacy::Legacy::Flv => "This Flash video cannot be decoded in process",
             legacy::Legacy::Dv => "This DV footage cannot be decoded in process",
+            legacy::Legacy::Cdxl => "Import Amiga CDXL sources via cdxl_video_import",
         }
         .into()),
     }
@@ -1125,6 +1126,7 @@ fn transcode_with_pool_inner(
             legacy::Legacy::Smacker => "This Smacker video cannot be decoded in process",
             legacy::Legacy::Flv => "This Flash video cannot be decoded in process",
             legacy::Legacy::Dv => "This DV footage cannot be decoded in process",
+            legacy::Legacy::Cdxl => "Import Amiga CDXL sources via cdxl_video_import",
         }
         .into()),
     }

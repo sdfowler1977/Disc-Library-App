@@ -103,6 +103,7 @@ pub(crate) fn detect_ingest_kind(path: &Path) -> R<IngestSourceKind> {
         SourceKind::Legacy(Legacy::Flv) => Ok(IngestSourceKind::Flv),
         SourceKind::Legacy(Legacy::Bink1 | Legacy::Bink2) => Ok(IngestSourceKind::ProbeOnly("bink")),
         SourceKind::Legacy(Legacy::Smacker) => Ok(IngestSourceKind::ProbeOnly("smacker")),
+        SourceKind::Legacy(Legacy::Cdxl) => Ok(IngestSourceKind::ProbeOnly("cdxl")),
     }
 }
 

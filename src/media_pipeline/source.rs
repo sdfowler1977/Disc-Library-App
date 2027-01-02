@@ -102,6 +102,7 @@ pub const VIDEO_MPEG4: u32 = 0x3456_504D; // 'MP4V'
 pub const VIDEO_VC1: u32 = 0x3156_4357; // 'WVC1'
 pub const VIDEO_CINEPAK: u32 = 0x6469_7663; // 'cvid'
 pub const VIDEO_INDEO: u32 = 0x3233_5649; // 'IV32'
+pub const VIDEO_CDXL: u32 = 0x4C58_4443; // 'CDXL'
 
 /// The name a codec is known by.
 ///
@@ -128,6 +129,7 @@ pub fn codec_name(code: u32) -> &'static str {
         VIDEO_VC1 => "vc1",
         VIDEO_CINEPAK => "cvid",
         VIDEO_INDEO => "iv32",
+        VIDEO_CDXL => "cdxl",
         AUDIO_MP2 => "mp2",
         AUDIO_MP3 => "mp3",
         AUDIO_AAC => "aac",
@@ -210,6 +212,9 @@ pub fn detect(path: &Path) -> R<SourceKind> {
     // own bytes. None of them is refused by name.
     if let Some(kind) = super::legacy::detect(&bytes) {
         return Ok(SourceKind::Legacy(kind));
+    }
+    if super::legacy::detect_cdxl_file(path) {
+        return Ok(SourceKind::Legacy(super::legacy::Legacy::Cdxl));
     }
     // A bare MPEG-2 elementary stream starts with a sequence header.
     let window = head(path, 64 * 1024)?;
@@ -471,6 +476,7 @@ pub fn probe(path: &Path) -> R<Info> {
             super::legacy::Legacy::Smacker => super::legacy::probe_smacker(path),
             super::legacy::Legacy::Flv => super::legacy::probe_flv(path),
             super::legacy::Legacy::Dv => super::legacy::probe_dv(path),
+            super::legacy::Legacy::Cdxl => super::legacy::probe_cdxl(path),
         },
     }
 }

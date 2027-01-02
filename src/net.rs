@@ -1068,6 +1068,7 @@ pub(crate) fn enrich_tool(entry: &mut V) {
                 | "audio_stereo_widening"
                 | "ircam_audio_import"
                 | "caf_audio_import"
+                | "cdxl_video_import"
                 | "surround_upmix"
                 | "custom_capture_profiles"
                 | "flanger_effect"

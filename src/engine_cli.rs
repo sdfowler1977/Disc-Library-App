@@ -8105,6 +8105,9 @@ fn operation_defaults_inner(
     if name == "four_xa_audio_import" {
         crate::four_xa_media::validate_defaults(&values)?;
     }
+    if name == "cdxl_video_import" {
+        crate::cdxl_video_import::validate_defaults(&values)?;
+    }
     if name == "audio_dereverberation" {
         crate::dereverberation::validate_defaults(&values)?;
     }
@@ -9085,6 +9088,11 @@ pub fn operation_cancellable(
             let x = operation_input(name, input, false)?;
             crate::caf_audio_import::operation(&x, cancel)
         }
+        "cdxl_video_import" => {
+            sync_memory_budget_settings()?;
+            let x = operation_input(name, input, false)?;
+            crate::cdxl_video_import::operation(&x, Some(cancel))
+        }
         "combing_detection" => {
             sync_memory_budget_settings()?;
             let x = operation_input(name, input, false)?;
@@ -9505,6 +9513,10 @@ pub(crate) fn ircam_panel_defaults() -> R<Value> {
 
 pub(crate) fn caf_panel_defaults() -> R<Value> {
     merged_operation_fields("caf_audio_import", &json!({}), true, true)
+}
+
+pub(crate) fn cdxl_panel_defaults() -> R<Value> {
+    merged_operation_fields("cdxl_video_import", &json!({}), true, true)
 }
 
 pub(crate) fn keyframe_panel_defaults() -> R<Value> {
@@ -10212,6 +10224,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
                 | "bloom_effect"
                 | "audio_declipping"
                 | "four_xa_audio_import"
+                | "cdxl_video_import"
                 | "watch_state"
                 | "subtitle_search"
                 | "dvd_nav"
@@ -11802,6 +11815,10 @@ fn run_operation_inner(
         "four_xa_audio_import" => {
             sync_memory_budget_settings()?;
             crate::four_xa_media::operation(&x, crate::net::operation_token().as_deref())
+        }
+        "cdxl_video_import" => {
+            sync_memory_budget_settings()?;
+            crate::cdxl_video_import::operation(&x, crate::net::operation_token().as_deref())
         }
         "audio_dereverberation" => {
             sync_memory_budget_settings()?;

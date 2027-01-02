@@ -32,6 +32,8 @@ pub enum Legacy {
     Flv,
     /// A DV frame stream.
     Dv,
+    /// An Amiga CDXL interleaved video stream.
+    Cdxl,
 }
 
 /// Read the first bytes of a file.
@@ -337,6 +339,119 @@ pub fn probe_mpeg1(path: &Path) -> R<Info> {
     })
 }
 
+/// Read what an Amiga CDXL video stream holds.
+pub fn probe_cdxl(path: &Path) -> R<Info> {
+    let bytes = std::fs::read(path).map_err(|e| format!("Cannot read the source: {e}"))?;
+    let container = crate::cdxl::parse(&bytes)?;
+    let timing = crate::cdxl::resolve_timing(&container, None, None)?;
+    let ticks = u64::from(timing.duration_ms).saturating_mul(10_000);
+    Ok(Info {
+        size: (u32::from(container.width), u32::from(container.height)),
+        par: (1, 1),
+        fps: timing.fps,
+        ticks,
+        video: super::source::VIDEO_CDXL,
+        audio: if container.has_audio {
+            super::source::AUDIO_PCM
+        } else {
+            0
+        },
+    })
+}
+
+/// Detect an Amiga CDXL file by verifying its PAN chunk chain on disk.
+pub fn detect_cdxl_file(path: &Path) -> bool {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    let file_len = meta.len();
+    if file_len < crate::cdxl::HEADER_SIZE as u64 {
+        return false;
+    }
+    let Ok(mut file) = File::open(path) else {
+        return false;
+    };
+    let mut first_hdr = [0u8; crate::cdxl::HEADER_SIZE];
+    if file.read_exact(&mut first_hdr).is_err() {
+        return false;
+    }
+    let file_type = first_hdr[0];
+    if file_type > 2 {
+        return false;
+    }
+    let info = first_hdr[1];
+    let encoding = info & 0x07;
+    if encoding > 2 {
+        return false;
+    }
+    let pixel_format = info & 0xE0;
+    if !matches!(pixel_format, 0x00 | 0x20 | 0x40 | 0x80 | 0xC0) {
+        return false;
+    }
+    let current_size = u32::from_be_bytes([first_hdr[2], first_hdr[3], first_hdr[4], first_hdr[5]]);
+    let prev_size = u32::from_be_bytes([first_hdr[6], first_hdr[7], first_hdr[8], first_hdr[9]]);
+    let width = u16::from_be_bytes([first_hdr[14], first_hdr[15]]);
+    let height = u16::from_be_bytes([first_hdr[16], first_hdr[17]]);
+    let bpp = first_hdr[19];
+    let palette_size = u16::from_be_bytes([first_hdr[20], first_hdr[21]]);
+    let audio_size = u16::from_be_bytes([first_hdr[22], first_hdr[23]]);
+    if prev_size != 0 || current_size < 32 || u64::from(current_size) > file_len || width == 0 || height == 0 {
+        return false;
+    }
+    let channels = if (info & 0x10) != 0 { 2u64 } else { 1u64 };
+    let video_bytes = match pixel_format {
+        0x00 | 0x80 => {
+            if bpp > 8 {
+                return false;
+            }
+            let row = (u64::from(width) + 15) / 16 * 2;
+            row.saturating_mul(u64::from(height)).saturating_mul(u64::from(bpp))
+        }
+        0x20 | 0x40 | 0xC0 => {
+            if !matches!(bpp, 0 | 8 | 24) {
+                return false;
+            }
+            u64::from(width)
+                .saturating_mul(u64::from(height))
+                .saturating_mul(u64::from(bpp / 8))
+        }
+        _ => return false,
+    };
+    let min_chunk = 32u64
+        .saturating_add(u64::from(palette_size))
+        .saturating_add(video_bytes)
+        .saturating_add(u64::from(audio_size).saturating_mul(channels));
+    if min_chunk > u64::from(current_size) {
+        return false;
+    }
+    if u64::from(current_size) == file_len {
+        if file_type == 1 && (first_hdr[18] != 0 || first_hdr[24..32].iter().any(|&b| b != 0)) {
+            return false;
+        }
+        return bpp > 0 || audio_size > 0;
+    }
+    // Multi-frame stream: verify second chunk header links back to chunk 0.
+    use std::io::{Seek, SeekFrom};
+    if file.seek(SeekFrom::Start(u64::from(current_size))).is_err() {
+        return false;
+    }
+    let mut second_hdr = [0u8; crate::cdxl::HEADER_SIZE];
+    if file.read_exact(&mut second_hdr).is_err() {
+        return false;
+    }
+    let s_type = second_hdr[0];
+    let s_cur = u32::from_be_bytes([second_hdr[2], second_hdr[3], second_hdr[4], second_hdr[5]]);
+    let s_prev = u32::from_be_bytes([second_hdr[6], second_hdr[7], second_hdr[8], second_hdr[9]]);
+    let s_w = u16::from_be_bytes([second_hdr[14], second_hdr[15]]);
+    let s_h = u16::from_be_bytes([second_hdr[16], second_hdr[17]]);
+    s_type <= 2
+        && s_prev == current_size
+        && s_cur >= 32
+        && u64::from(current_size).saturating_add(u64::from(s_cur)) <= file_len
+        && s_w == width
+        && s_h == height
+}
+
 /// Read what an older source holds.
 pub fn probe(path: &Path) -> R<Info> {
     let bytes = head(path, 64)?;
@@ -345,6 +460,8 @@ pub fn probe(path: &Path) -> R<Info> {
         Some(Legacy::Smacker) => probe_smacker(path),
         Some(Legacy::Flv) => probe_flv(path),
         Some(Legacy::Dv) => probe_dv(path),
+        Some(Legacy::Cdxl) => probe_cdxl(path),
+        None if detect_cdxl_file(path) => probe_cdxl(path),
         None => Err("The source is not one of the older formats".into()),
     }
 }
