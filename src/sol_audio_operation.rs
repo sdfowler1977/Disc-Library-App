@@ -133,20 +133,55 @@ pub fn schema() -> Value {
     })
 }
 
+fn parse_usize_field(x: &Value, key: &str) -> R<usize> {
+    match x.get(key) {
+        None | Some(Value::Null) => Ok(0),
+        Some(value) => value
+            .as_u64()
+            .and_then(|n| usize::try_from(n).ok())
+            .ok_or_else(|| format!("Invalid {key}")),
+    }
+}
+
+fn parse_u32_field(x: &Value, key: &str) -> R<u32> {
+    match x.get(key) {
+        None | Some(Value::Null) => Ok(0),
+        Some(value) => value
+            .as_u64()
+            .and_then(|n| u32::try_from(n).ok())
+            .ok_or_else(|| format!("Invalid {key}")),
+    }
+}
+
+fn parse_bool_field(x: &Value, key: &str) -> R<bool> {
+    match x.get(key) {
+        None | Some(Value::Null) => Ok(false),
+        Some(value) => value.as_bool().ok_or_else(|| format!("Invalid {key}")),
+    }
+}
+
 fn parse_controls(x: &Value) -> R<()> {
-    match x["action"].as_str().unwrap_or("analyze") {
-        "analyze" | "import" => (),
-        _ => return Err("Unknown SOL import action".into()),
+    match x.get("action") {
+        None | Some(Value::Null) => (),
+        Some(value) => match value.as_str() {
+            Some("analyze" | "import") => (),
+            _ => return Err("Unknown SOL import action".into()),
+        },
     }
-    if let Some(value) = x["pcm_endianness"].as_str() {
-        PcmEndianness::from_option(value)?;
+    match x.get("pcm_endianness") {
+        None | Some(Value::Null) => (),
+        Some(value) => {
+            let text = value
+                .as_str()
+                .ok_or_else(|| "Invalid pcm_endianness".to_string())?;
+            PcmEndianness::from_option(text)?;
+        }
     }
-    usize::try_from(x["record_index"].as_u64().unwrap_or(0))
-        .map_err(|_| "Invalid record_index".to_string())?;
-    usize::try_from(x["workers"].as_u64().unwrap_or(0))
-        .map_err(|_| "Invalid workers".to_string())?;
-    u32::try_from(x["bitrate_kbps"].as_u64().unwrap_or(0))
-        .map_err(|_| "Invalid bitrate_kbps".to_string())?;
+    parse_usize_field(x, "record_index")?;
+    parse_usize_field(x, "workers")?;
+    parse_u32_field(x, "bitrate_kbps")?;
+    parse_bool_field(x, "overwrite")?;
+    parse_bool_field(x, "low_pass_filter")?;
     Ok(())
 }
 
@@ -281,34 +316,36 @@ pub(crate) fn operation(input: &Value, stop: Option<&AtomicBool>) -> R<Value> {
     check(cancel)?;
     crate::engine_cli::sync_memory_budget_settings()?;
     let limits = memory_budget::shared_system_policy().runtime_limits();
-    let endianness = match input["pcm_endianness"].as_str() {
-        Some(value) => PcmEndianness::from_option(value)?,
-        None => PcmEndianness::default(),
+    let endianness = match input.get("pcm_endianness") {
+        None | Some(Value::Null) => PcmEndianness::default(),
+        Some(value) => PcmEndianness::from_option(
+            value
+                .as_str()
+                .ok_or_else(|| "Invalid pcm_endianness".to_string())?,
+        )?,
     };
-    let record_index = usize::try_from(input["record_index"].as_u64().unwrap_or(0))
-        .map_err(|_| "Invalid record_index")?;
-    let workers =
-        usize::try_from(input["workers"].as_u64().unwrap_or(0)).map_err(|_| "Invalid workers")?;
+    let record_index = parse_usize_field(input, "record_index")?;
+    let workers = parse_usize_field(input, "workers")?;
     let workers = if workers == 0 {
         limits.cpu_cores
     } else {
         workers
     };
-    let replace = input["overwrite"].as_bool().unwrap_or(false);
-    let low_pass_filter = input["low_pass_filter"].as_bool().unwrap_or(false);
-    let bitrate = u32::try_from(input["bitrate_kbps"].as_u64().unwrap_or(0))
-        .map_err(|_| "Invalid bitrate_kbps")?;
-    let action = input["action"].as_str().unwrap_or("analyze");
+    let replace = parse_bool_field(input, "overwrite")?;
+    let low_pass_filter = parse_bool_field(input, "low_pass_filter")?;
+    let bitrate = parse_u32_field(input, "bitrate_kbps")?;
+    let action = match input.get("action") {
+        None | Some(Value::Null) => "analyze",
+        Some(value) => value
+            .as_str()
+            .ok_or_else(|| "Unknown SOL import action".to_string())?,
+    };
     let source = path(input, "source")?;
     let output = match action {
-        // The registry defaults always carry workers and a zero bitrate, so
-        // the guard looks at what the caller actually asked for, not at key
-        // presence alone.
-        "analyze"
-            if input.get("output").is_some()
-                || input["overwrite"].as_bool().unwrap_or(false)
-                || input["bitrate_kbps"].as_u64().unwrap_or(0) != 0 =>
-        {
+        // Saved encoding-only bitrate_kbps defaults are omitted during request
+        // merge for analyze, while explicit request values still arrive here
+        // and are rejected.
+        "analyze" if input.get("output").is_some() || replace || bitrate != 0 => {
             return Err("Analysis does not write output".into())
         }
         "analyze" => None,

@@ -891,6 +891,12 @@ pub struct Av1SequenceHeader {
     pub obu: Vec<u8>,
 }
 
+// SAFETY: `Av1SequenceHeader` owns `color_config` and `timing_info` by value;
+// the raw pointers inside `sequence_header` are always stored as null and only
+// bound transiently to `&self` inside `std_sequence_header(&self)`.
+unsafe impl Send for Av1SequenceHeader {}
+unsafe impl Sync for Av1SequenceHeader {}
+
 impl Av1SequenceHeader {
     /// Build a `StdVideoAV1SequenceHeader` whose `p_color_config` and
     /// `p_timing_info` pointers point directly at `&self.color_config` and

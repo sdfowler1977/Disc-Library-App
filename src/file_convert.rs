@@ -357,6 +357,7 @@ pub fn is_convertible_input(path: &Path) -> bool {
             | "au"
             | "snd"
             | "m4a"
+            | "aac"
             | "ac3"
             | "sol"
             | "aud"
@@ -1872,6 +1873,15 @@ fn extract_audio_track(
             samples,
         });
     }
+    if let Some(adts_offset) = detect_adts_input(path, &head)? {
+        let (sample_rate, channels, asc, samples) = parse_adts_file(path, adts_offset, job)?;
+        return Ok(ExtractedAudio::Aac {
+            samples,
+            sample_rate,
+            channels,
+            asc,
+        });
+    }
 
     let wanted = track_index.unwrap_or(0);
     match source::detect(path)? {
@@ -1953,7 +1963,11 @@ fn extract_audio_track(
                 })?;
                 Ok(ExtractedAudio::Aac {
                     samples,
-                    sample_rate: audio.sample_rate.max(48_000),
+                    sample_rate: if audio.sample_rate == 0 {
+                        48_000
+                    } else {
+                        audio.sample_rate
+                    },
                     channels: audio.channels.max(1),
                     asc: audio.audio_specific_config,
                 })
@@ -1975,7 +1989,11 @@ fn extract_audio_track(
             })?;
             let tnum = audio.track_number;
             let codec_id = audio.codec_id.clone();
-            let sr = audio.sample_rate.max(48_000);
+            let sr = if audio.sample_rate == 0 {
+                48_000
+            } else {
+                audio.sample_rate
+            };
             let ch = audio.channels.max(1);
             let codec_priv = audio.codec_private.clone();
             if codec_id == "A_AC3" {
@@ -2000,7 +2018,7 @@ fn extract_audio_track(
                 let asc = if codec_priv.len() >= 2 {
                     [codec_priv[0], codec_priv[1]]
                 } else {
-                    [0x11, 0x90]
+                    aac_lc_asc(sr, ch)
                 };
                 Ok(ExtractedAudio::Aac {
                     samples,
@@ -2049,12 +2067,18 @@ fn extract_audio_track(
             match audio.codec {
                 media_pipeline::transport::Codec::Ac3 => Ok(ExtractedAudio::Ac3(audio.bytes)),
                 media_pipeline::transport::Codec::MpegAudio => Ok(ExtractedAudio::Mp2(audio.bytes)),
-                media_pipeline::transport::Codec::Aac => Ok(ExtractedAudio::Aac {
-                    samples: split_adts_frames(&audio.bytes),
-                    sample_rate: 48_000,
-                    channels: 2,
-                    asc: [0x11, 0x90],
-                }),
+                media_pipeline::transport::Codec::Aac => {
+                    let offset = find_adts_sync(&audio.bytes)
+                        .ok_or("Transport AAC has no valid ADTS channel configuration")?;
+                    let (sample_rate, channels, asc, samples) =
+                        parse_adts_stream(&audio.bytes[offset..])?;
+                    Ok(ExtractedAudio::Aac {
+                        samples,
+                        sample_rate,
+                        channels,
+                        asc,
+                    })
+                }
                 _ => unreachable!(),
             }
         }
@@ -2062,24 +2086,205 @@ fn extract_audio_track(
     }
 }
 
-fn split_adts_frames(bytes: &[u8]) -> Vec<Vec<u8>> {
-    let mut frames = Vec::new();
-    let mut i = 0usize;
-    while i + 7 <= bytes.len() {
-        if bytes[i] == 0xFF && (bytes[i + 1] & 0xF0) == 0xF0 {
-            let hdr_len = if (bytes[i + 1] & 1) == 0 { 9 } else { 7 };
-            let frame_len = ((usize::from(bytes[i + 3] & 0x03) << 11)
-                | (usize::from(bytes[i + 4]) << 3)
-                | (usize::from(bytes[i + 5]) >> 5)) as usize;
-            if frame_len >= hdr_len && i + frame_len <= bytes.len() {
-                frames.push(bytes[i + hdr_len..i + frame_len].to_vec());
-                i += frame_len;
-                continue;
+const ADTS_SAMPLE_RATES: [u32; 13] = [
+    96_000, 88_200, 64_000, 48_000, 44_100, 32_000, 24_000, 22_050, 16_000, 12_000, 11_025, 8_000,
+    7_350,
+];
+
+fn aac_lc_asc(sample_rate: u32, channels: u16) -> [u8; 2] {
+    let index = ADTS_SAMPLE_RATES
+        .iter()
+        .position(|&r| r == sample_rate)
+        .unwrap_or(3) as u8;
+    let ch_cfg: u8 = match channels {
+        1..=6 => channels as u8,
+        8 => 7,
+        _ => 2,
+    };
+    [(2 << 3) | (index >> 1), ((index & 1) << 7) | (ch_cfg << 3)]
+}
+
+fn adts_header(head: &[u8]) -> Option<(u32, u16, [u8; 2], usize, usize)> {
+    if head.len() < 7 || head[0] != 0xff || head[1] & 0xf6 != 0xf0 {
+        return None;
+    }
+    if (head[6] & 0x03) != 0 {
+        return None;
+    }
+    let header_len = if head[1] & 1 == 0 { 9 } else { 7 };
+    if head.len() < header_len {
+        return None;
+    }
+    let index = ((head[2] >> 2) & 0x0f) as usize;
+    let rate = *ADTS_SAMPLE_RATES.get(index)?;
+    let raw_channels = (u16::from(head[2] & 1) << 2) | u16::from(head[3] >> 6);
+    if raw_channels == 0 || raw_channels > 7 {
+        return None;
+    }
+    let channels = if raw_channels == 7 { 8 } else { raw_channels };
+    let frame_len = (usize::from(head[3] & 3) << 11)
+        | (usize::from(head[4]) << 3)
+        | usize::from(head[5] >> 5);
+    if frame_len <= header_len {
+        return None;
+    }
+    let object = ((head[2] >> 6) & 3) + 1;
+    if object != 2 {
+        return None;
+    }
+    let asc = [
+        (object << 3) | ((index as u8) >> 1),
+        (((index as u8) & 1) << 7) | ((raw_channels as u8) << 3),
+    ];
+    Some((rate, channels, asc, header_len, frame_len))
+}
+
+fn id3v2_tag_len(head: &[u8]) -> Option<u64> {
+    if head.len() < 10
+        || &head[..3] != b"ID3"
+        || head[3] == 0xff
+        || head[4] == 0xff
+        || head[6..10].iter().any(|&b| b >= 0x80)
+    {
+        return None;
+    }
+    let size = (u64::from(head[6]) << 21)
+        | (u64::from(head[7]) << 14)
+        | (u64::from(head[8]) << 7)
+        | u64::from(head[9]);
+    let footer = if head[5] & 0x10 != 0 { 10 } else { 0 };
+    Some(10 + size + footer)
+}
+
+fn detect_adts_input(path: &Path, head: &[u8]) -> R<Option<u64>> {
+    use std::io::{Read, Seek, SeekFrom};
+
+    if adts_header(head).is_some() {
+        return Ok(Some(0));
+    }
+    let is_aac_ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("aac"));
+    if let Some(offset) = id3v2_tag_len(head) {
+        let mut f = File::open(path).map_err(|e| format!("Open AAC {}: {e}", path.display()))?;
+        if f.seek(SeekFrom::Start(offset)).is_ok() {
+            let mut probe = [0u8; 9];
+            let n = f.read(&mut probe).unwrap_or(0);
+            if adts_header(&probe[..n]).is_some() {
+                return Ok(Some(offset));
             }
         }
-        i += 1;
+        if is_aac_ext {
+            return Ok(Some(offset));
+        }
     }
-    frames
+    let looks_like_mp4 = head.len() >= 8 && &head[4..8] == b"ftyp";
+    if is_aac_ext && !looks_like_mp4 {
+        return Ok(Some(0));
+    }
+    Ok(None)
+}
+
+fn find_adts_sync(bytes: &[u8]) -> Option<usize> {
+    let mut first_candidate = None;
+    for i in 0..bytes.len() {
+        let Some((_, _, _, _, frame_len)) = adts_header(&bytes[i..]) else {
+            continue;
+        };
+        if first_candidate.is_none() {
+            first_candidate = Some(i);
+        }
+        let next = i + frame_len;
+        if next == bytes.len() || (next < bytes.len() && adts_header(&bytes[next..]).is_some()) {
+            return Some(i);
+        }
+    }
+    first_candidate
+}
+
+fn read_exact_or_eof(reader: &mut impl std::io::Read, mut dst: &mut [u8]) -> R<bool> {
+    while !dst.is_empty() {
+        match reader.read(dst) {
+            Ok(0) => return Ok(false),
+            Ok(n) => dst = &mut dst[n..],
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(format!("Read AAC ADTS stream: {e}")),
+        }
+    }
+    Ok(true)
+}
+
+fn parse_adts_reader<Rd: std::io::Read>(
+    mut reader: Rd,
+    job: Option<&conversion_resources::Job>,
+) -> R<(u32, u16, [u8; 2], Vec<Vec<u8>>)> {
+    let mut layout = None;
+    let mut samples = Vec::new();
+    let mut total_payload = 0u64;
+    let mut hdr = [0u8; 9];
+    loop {
+        let first = loop {
+            match reader.read(&mut hdr[..1]) {
+                Ok(n) => break n,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(format!("Read AAC ADTS stream: {e}")),
+            }
+        };
+        if first == 0 {
+            break;
+        }
+        if !read_exact_or_eof(&mut reader, &mut hdr[1..7])? {
+            return Err("Truncated AAC ADTS frame".into());
+        }
+        if hdr[0] != 0xff || hdr[1] & 0xf6 != 0xf0 {
+            return Err("Invalid or non-contiguous AAC ADTS frame".into());
+        }
+        let has_crc = (hdr[1] & 1) == 0;
+        let hdr_len = if has_crc { 9 } else { 7 };
+        if has_crc && !read_exact_or_eof(&mut reader, &mut hdr[7..9])? {
+            return Err("Truncated AAC ADTS frame".into());
+        }
+        let (rate, channels, asc, _, frame_len) = adts_header(&hdr[..hdr_len])
+            .ok_or("Invalid or non-contiguous AAC ADTS frame")?;
+        if let Some(previous) = layout {
+            if previous != (rate, channels, asc) {
+                return Err("AAC ADTS layout changes mid-stream".into());
+            }
+        }
+        layout = Some((rate, channels, asc));
+        let payload_len = frame_len - hdr_len;
+        total_payload = total_payload.saturating_add(payload_len as u64);
+        if let Some(job) = job {
+            job.ensure(total_payload)?;
+        }
+        let mut payload = vec![0u8; payload_len];
+        if !read_exact_or_eof(&mut reader, &mut payload)? {
+            return Err("Truncated AAC ADTS frame".into());
+        }
+        samples.push(payload);
+    }
+    let (rate, channels, asc) = layout.ok_or("Empty AAC ADTS stream")?;
+    Ok((rate, channels, asc, samples))
+}
+
+fn parse_adts_file(
+    path: &Path,
+    offset: u64,
+    job: Option<&conversion_resources::Job>,
+) -> R<(u32, u16, [u8; 2], Vec<Vec<u8>>)> {
+    use std::io::{BufReader, Seek, SeekFrom};
+
+    let mut file = File::open(path).map_err(|e| format!("Read AAC {}: {e}", path.display()))?;
+    if offset > 0 {
+        file.seek(SeekFrom::Start(offset))
+            .map_err(|e| format!("Seek AAC {}: {e}", path.display()))?;
+    }
+    parse_adts_reader(BufReader::with_capacity(64 * 1024, file), job)
+}
+
+fn parse_adts_stream(bytes: &[u8]) -> R<(u32, u16, [u8; 2], Vec<Vec<u8>>)> {
+    parse_adts_reader(std::io::Cursor::new(bytes), None)
 }
 
 /// Decodes extracted audio into normalized interleaved `f32` samples (`[-1.0, 1.0]`)

@@ -447,6 +447,7 @@ impl App {
             return Ok(());
         }
         let changing_encode_device = key == "enc.device";
+        let changing_target_height = key == "enc.target_height";
         let changing_camera = key.starts_with("output.virtual_camera_");
         let changing_remote = key.starts_with("studio.remote_");
         let previous_settings = (changing_camera || changing_remote).then(|| self.studio_settings.clone());
@@ -529,9 +530,18 @@ impl App {
         let encode_device = changing_encode_device
             .then(|| self.studio_settings.get_text("enc.device").ok())
             .flatten();
-        if let Err(err) = crate::engine_cli::save_runtime_settings_and_encode_device(
+        let target_height = changing_target_height
+            .then(|| {
+                self.studio_settings
+                    .get_int("enc.target_height")
+                    .ok()
+                    .and_then(|v| u32::try_from(v).ok())
+            })
+            .flatten();
+        if let Err(err) = crate::engine_cli::save_runtime_settings_with_sync(
             &self.studio_settings,
             encode_device.as_deref(),
+            target_height,
         ) {
             if let Some(prev) = previous_settings {
                 self.studio_settings = prev;
@@ -552,6 +562,13 @@ impl App {
             self.edit.device = device.clone();
             self.cfg.device = device;
             self.connect();
+        }
+        if let Some(height) = target_height {
+            self.edit.height = height;
+            self.cfg.height = height;
+            if !self.lib.convert_lossless {
+                self.lib.convert_height = height;
+            }
         }
         if key == "disc.movie_folder" {
             if let Ok(folder) = self.studio_settings.get_text("disc.movie_folder") {
@@ -1733,6 +1750,8 @@ impl App {
                     | crate::settings_registry::Rule::CineonSourcesJson
                     | crate::settings_registry::Rule::SgiSourcesJson
                     | crate::settings_registry::Rule::SgiNamePattern
+                    | crate::settings_registry::Rule::PlainFileName
+                    | crate::settings_registry::Rule::PreviewIndexName
                     | crate::settings_registry::Rule::AudioTrackLanguages
                     | crate::settings_registry::Rule::RationalFrameRate
                     | crate::settings_registry::Rule::TiffChannelBits

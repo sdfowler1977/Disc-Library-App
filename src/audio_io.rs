@@ -190,7 +190,7 @@ pub(crate) fn render_loop(
             video = Some(pictures);
             reader.read_audio_tracks()?
         }
-        Ok(kind) if kind != SourceKind::Ac3Elementary => {
+        Ok(kind) if !matches!(kind, SourceKind::Ac3Elementary | SourceKind::Wav) => {
             let mut clip = crate::footage::read(source)?;
             if movie && !clip.frames.is_empty() {
                 let range = picture_range(start, end, clip.fps, clip.frames.len())?;
@@ -401,6 +401,24 @@ fn pcm_to_soundtrack(tr: PcmTrack) -> Soundtrack {
     s.language = tr.language;
     s.name = tr.name;
     s
+}
+
+/// Decode every audio stream a 4X movie container carries into soundtracks.
+fn four_xa_soundtracks(bytes: &[u8]) -> Result<Vec<Soundtrack>, String> {
+    let container = disc_library::four_xa::parse(bytes)?;
+    let mut audio = Vec::new();
+    for track in container.populated() {
+        let decoded = disc_library::four_xa::decode(bytes, &container, track.id, 0, None)?;
+        let mut soundtrack =
+            Soundtrack::new(decoded.sample_rate, decoded.channels, decoded.samples);
+        soundtrack.source_pcm_bits = Some(decoded.bit_depth);
+        soundtrack.name = format!("4X audio stream {}", u64::from(track.id) + 1);
+        audio.push(soundtrack);
+    }
+    if audio.is_empty() {
+        return Err("4X movie container carries no audio segments".into());
+    }
+    Ok(audio)
 }
 
 fn soundtrack_to_pcm(s: &Soundtrack) -> PcmTrack {
@@ -833,6 +851,12 @@ fn read_media_inner(
         let defaults = (0..audio.len()).map(|idx| idx == 0).collect();
         Ok((MediaProgram::audio_only(audio), defaults))
     };
+
+    // 0. 4X movie audio (RIFF....4XMV), which shares the RIFF header with WAV
+    if disc_library::four_xa::opens(prefix) {
+        let bytes = crate::conversion_resources::read(path)?;
+        return finish_audio(four_xa_soundtracks(&bytes)?);
+    }
 
     // 1. WAV (RIFF....WAVE or EBU Tech 3306 RF64....WAVE)
     if prefix.len() >= 12
