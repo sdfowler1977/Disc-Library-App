@@ -2779,7 +2779,37 @@ fn library_search_finds_nfo_only_actor_and_director_credits_via_cli_and_served_r
         .expect("re-enable library.credits.include_nfo");
     assert!(set_on.status.success());
 
-    // Served RPC E2E: schema advertises include_nfo, ordinary success + scoped failure pass.
+    // CLI --settings-get and --settings-describe publish the accurate F4 label.
+    const EXPECTED_INCLUDE_NFO_LABEL: &str = "Include sibling NFO and single-movie folder movie.nfo actor and director credits during search (library_search and actor_director_tag_search)";
+    let cli_get = bin_cmd(scratch.path())
+        .args(["--settings-get", "library.credits.include_nfo"])
+        .output()
+        .expect("settings-get library.credits.include_nfo");
+    assert!(
+        cli_get.status.success(),
+        "--settings-get failed: {}",
+        String::from_utf8_lossy(&cli_get.stderr)
+    );
+    let cli_get_json: Value = serde_json::from_slice(&cli_get.stdout).unwrap();
+    assert_eq!(cli_get_json["key"], "library.credits.include_nfo");
+    assert_eq!(cli_get_json["label"], EXPECTED_INCLUDE_NFO_LABEL);
+
+    let cli_desc = bin_cmd(scratch.path())
+        .args(["--settings-describe"])
+        .output()
+        .expect("settings-describe");
+    assert!(cli_desc.status.success());
+    let cli_desc_json: Value = serde_json::from_slice(&cli_desc.stdout).unwrap();
+    let desc_row = cli_desc_json
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["key"] == "library.credits.include_nfo")
+        .expect("library.credits.include_nfo in --settings-describe");
+    assert_eq!(desc_row["label"], EXPECTED_INCLUDE_NFO_LABEL);
+
+    // Served RPC E2E: schema advertises include_nfo with accurate description,
+    // settings_get publishes the accurate label, and ordinary success + scoped failure pass.
     let harness = ServeHarness::start(scratch.path());
     let tools = harness.list_tools();
     let lib_tool = tools
@@ -2791,6 +2821,51 @@ fn library_search_finds_nfo_only_actor_and_director_credits_via_cli_and_served_r
     assert_eq!(
         lib_tool["inputSchema"]["properties"]["include_nfo"]["type"],
         json!(["boolean", "null"])
+    );
+    let lib_nfo_desc = lib_tool["inputSchema"]["properties"]["include_nfo"]["description"]
+        .as_str()
+        .expect("library_search include_nfo description");
+    assert!(
+        lib_nfo_desc.contains("sibling NFO")
+            && lib_nfo_desc.contains("single-movie folder movie.nfo")
+            && lib_nfo_desc.contains("during search")
+            && lib_nfo_desc.contains("library.credits.include_nfo"),
+        "unexpected library_search include_nfo description: {lib_nfo_desc}"
+    );
+    let ad_tool = tools
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["name"] == "actor_director_tag_search")
+        .expect("actor_director_tag_search published");
+    assert_eq!(
+        ad_tool["inputSchema"]["properties"]["include_nfo"]["type"],
+        json!("boolean")
+    );
+    let ad_nfo_desc = ad_tool["inputSchema"]["properties"]["include_nfo"]["description"]
+        .as_str()
+        .expect("actor_director_tag_search include_nfo description");
+    assert!(
+        ad_nfo_desc.contains("sibling NFO")
+            && ad_nfo_desc.contains("single-movie folder movie.nfo")
+            && ad_nfo_desc.contains("during search")
+            && ad_nfo_desc.contains("library.credits.include_nfo"),
+        "unexpected actor_director_tag_search include_nfo description: {ad_nfo_desc}"
+    );
+
+    let rpc_setting = harness.call_tool(
+        "settings_get",
+        json!({"key": "library.credits.include_nfo"}),
+    );
+    assert_eq!(
+        rpc_setting["isError"],
+        false,
+        "{}",
+        rpc_error_text(&rpc_setting)
+    );
+    assert_eq!(
+        rpc_setting["structuredContent"]["label"],
+        EXPECTED_INCLUDE_NFO_LABEL
     );
 
     let rpc_director = harness.call_tool(

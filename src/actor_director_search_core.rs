@@ -1619,9 +1619,9 @@ pub struct NfoCredits {
     pub actor_roles: BTreeMap<String, String>,
 }
 
-/// Scoped failure recorded when one item's sibling NFO sidecar cannot be read
-/// or fails XML validation. Does not prevent other library items from being
-/// indexed or found.
+/// Scoped failure recorded when one item's sibling NFO or single-movie folder
+/// `movie.nfo` sidecar cannot be read or fails XML validation. Does not prevent
+/// other library items from being searched or found.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NfoSidecarError {
     pub path: String,

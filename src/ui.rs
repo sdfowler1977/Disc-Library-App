@@ -11901,6 +11901,100 @@ audio_mute track=3 mute=true
         );
         assert!(restored_view.notice.is_none());
     }
+
+    #[test]
+    fn settings_ui_displays_accurate_library_credits_include_nfo_label() {
+        const EXPECTED_LABEL: &str = "Include sibling NFO and single-movie folder movie.nfo actor and director credits during search (library_search and actor_director_tag_search)";
+
+        let _env_lock = crate::overrides::test_env_lock();
+        let _data = crate::overrides::TestDataDir::new("nfo-setting-label-ui");
+        let mut app = App::try_new(start(true)).expect("load fresh app");
+        app.page = Page::Settings;
+
+        // Visible in Tab 4 (Disc, Tape & Compute) and Tab 5 (All Settings) with the accurate label.
+        for tab in [4usize, 5usize] {
+            let views = app.settings_category_keys(tab);
+            let row = views
+                .iter()
+                .find(|v| v.key == "library.credits.include_nfo")
+                .unwrap_or_else(|| panic!("library.credits.include_nfo missing from settings tab {tab}"));
+            assert_eq!(row.label, EXPECTED_LABEL);
+            assert_eq!(
+                row.value,
+                crate::settings_registry::SettingValue::Bool(true)
+            );
+        }
+
+        // Settings search matches by key and by every new accurate label phrase.
+        app.settings_tab = 4;
+        for needle in [
+            "library.credits.include_nfo",
+            "during search",
+            "movie.nfo",
+            "library_search",
+            "actor_director_tag_search",
+        ] {
+            app.action("cfg:search_clear").unwrap();
+            app.action("cfg:search").unwrap();
+            app.input(needle);
+            let matched = app.settings_category_keys(4);
+            assert!(
+                matched
+                    .iter()
+                    .any(|v| v.key == "library.credits.include_nfo" && v.label == EXPECTED_LABEL),
+                "settings search for {needle:?} must surface library.credits.include_nfo"
+            );
+        }
+
+        // Filter directly to the setting and render Tab 4 at 1280x720 and 1440x900,
+        // verifying clean hit geometry, toggle control wiring, and full label visibility.
+        app.action("cfg:search_clear").unwrap();
+        app.action("cfg:search").unwrap();
+        app.input("library.credits.include_nfo");
+        for (tag, cw, ch) in [("1280x720", 1280, 720), ("1440x900", 1440, 900)] {
+            let mut canvas = Canvas::new(cw, ch);
+            app.draw(&mut canvas);
+            assert_clean_hit_geometry(&app, cw, ch, &format!("nfo-setting-label-tab4-{tag}"));
+            assert!(
+                app.hits
+                    .iter()
+                    .any(|h| h.action == "cfg:toggle:library.credits.include_nfo"),
+                "library.credits.include_nfo toggle missing at {tag}"
+            );
+            // Tab 4 geometry: full_w = cw - 36, iw = full_w - 24, label_w = (iw - 340).max(150).
+            let label_w = (cw - 36 - 24 - 340).max(150);
+            let (measured_px, _) = canvas.text_size(EXPECTED_LABEL, label_w, 12, true);
+            let avail_px = canvas.px(label_w);
+            assert!(
+                measured_px <= avail_px,
+                "library.credits.include_nfo label ({measured_px}px) must fit within Tab 4 label_w ({avail_px}px) at {tag}"
+            );
+        }
+
+        // Toggling and clearing the setting through native Settings UI still works unchanged.
+        app.action("cfg:toggle:library.credits.include_nfo").unwrap();
+        assert_eq!(
+            app.studio_settings
+                .view("library.credits.include_nfo")
+                .unwrap()
+                .value,
+            crate::settings_registry::SettingValue::Bool(false)
+        );
+        app.action("cfg:clear:library.credits.include_nfo").unwrap();
+        let restored = app
+            .studio_settings
+            .view("library.credits.include_nfo")
+            .unwrap();
+        assert_eq!(
+            restored.value,
+            crate::settings_registry::SettingValue::Bool(true)
+        );
+        assert_eq!(
+            restored.origin,
+            crate::settings_registry::Origin::BuiltInDefault
+        );
+        assert_eq!(restored.label, EXPECTED_LABEL);
+    }
 }
 
 include!("conversion_controls.rs");

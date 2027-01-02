@@ -15631,7 +15631,7 @@ static STUDIO_SPECS_19: &[DescriptorSpec] = &[
     ),
     DescriptorSpec::new(
         "library.credits.include_nfo",
-        "Include sibling NFO actor and director credits when indexing local library items",
+        "Include sibling NFO and single-movie folder movie.nfo actor and director credits during search (library_search and actor_director_tag_search)",
         ValueType::Bool,
         Unit::None,
         DefaultSpec::Bool(true),

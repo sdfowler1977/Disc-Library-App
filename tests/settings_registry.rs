@@ -5299,3 +5299,96 @@ fn save_locations_settings_are_folder_settings_with_closed_validation() {
         .iter()
         .any(|&(name, _, _)| name == "save_locations"));
 }
+
+#[test]
+fn library_credits_include_nfo_label_accurately_describes_search_time_scope_and_sources() {
+    const EXPECTED_LABEL: &str = "Include sibling NFO and single-movie folder movie.nfo actor and director credits during search (library_search and actor_director_tag_search)";
+
+    let mut reg = SettingsRegistry::new();
+    let desc = reg
+        .descriptor("library.credits.include_nfo")
+        .expect("library.credits.include_nfo descriptor");
+    assert_eq!(desc.key, "library.credits.include_nfo");
+    assert_eq!(desc.label, EXPECTED_LABEL);
+    assert_eq!(desc.default, SettingValue::Bool(true));
+    assert_eq!(
+        settings_registry::setting_category(desc.key),
+        "disc_tape_compute"
+    );
+
+    // Semantic checks guarding against all three F4 regressions.
+    let lower = desc.label.to_ascii_lowercase();
+    assert!(
+        lower.contains("during search"),
+        "label must state credits are applied during search: {}",
+        desc.label
+    );
+    assert!(
+        !lower.contains("when indexing"),
+        "label must not claim credits are applied when indexing: {}",
+        desc.label
+    );
+    assert!(
+        lower.contains("sibling nfo") && lower.contains("single-movie folder movie.nfo"),
+        "label must cover both sibling NFO files and single-movie folder movie.nfo: {}",
+        desc.label
+    );
+    assert!(
+        desc.label.contains("library_search")
+            && desc.label.contains("actor_director_tag_search"),
+        "label must cover both library_search and actor_director_tag_search: {}",
+        desc.label
+    );
+
+    // View JSON, CLI dispatch, and RPC dispatch all publish the exact same label.
+    let view = reg.view("library.credits.include_nfo").unwrap();
+    assert_eq!(view.label, EXPECTED_LABEL);
+    let view_json = settings_registry::view_to_json(&view);
+    assert_eq!(view_json["label"], EXPECTED_LABEL);
+
+    let cli_get = settings_registry::cli_dispatch(
+        &[
+            "--settings-get".to_owned(),
+            "library.credits.include_nfo".to_owned(),
+        ],
+        &mut reg,
+    );
+    match cli_get {
+        settings_registry::CliOutcome::Got(v) => assert_eq!(v.label, EXPECTED_LABEL),
+        other => panic!("expected CliOutcome::Got, got {other:?}"),
+    }
+
+    let cli_desc =
+        settings_registry::cli_dispatch(&["--settings-describe".to_owned()], &mut reg);
+    match cli_desc {
+        settings_registry::CliOutcome::Described(rows) => {
+            let row = rows
+                .iter()
+                .find(|r| r.key == "library.credits.include_nfo")
+                .expect("library.credits.include_nfo in --settings-describe");
+            assert_eq!(row.label, EXPECTED_LABEL);
+        }
+        other => panic!("expected CliOutcome::Described, got {other:?}"),
+    }
+
+    let rpc_get: Value = serde_json::from_str(&settings_registry::rpc_dispatch(
+        &mut reg,
+        r#"{"method":"settings.get","key":"library.credits.include_nfo"}"#,
+    ))
+    .unwrap();
+    assert_eq!(rpc_get["ok"], true);
+    assert_eq!(rpc_get["result"]["label"], EXPECTED_LABEL);
+
+    // Behavior stays unchanged: toggling works and invalid input fails locally without corrupting state.
+    assert!(reg.get_bool("library.credits.include_nfo").unwrap());
+    assert!(reg
+        .set_user(
+            "library.credits.include_nfo",
+            SettingValue::Text("invalid".into())
+        )
+        .is_err());
+    assert!(reg.get_bool("library.credits.include_nfo").unwrap());
+    reg.set_user("library.credits.include_nfo", SettingValue::Bool(false))
+        .unwrap();
+    assert!(!reg.get_bool("library.credits.include_nfo").unwrap());
+}
