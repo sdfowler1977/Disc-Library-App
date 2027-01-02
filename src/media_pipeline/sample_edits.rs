@@ -266,7 +266,6 @@ fn sanitize_track_sample(t: &Mp4Track, buf: &mut Vec<u8>, isolated: bool) -> R<(
     Ok(())
 }
 
-
 fn verify_track_sample_clean(t: &Mp4Track, sample: &[u8]) -> R<()> {
     if t.is_video() && matches!(t.codec.as_str(), "avc1" | "avc3") {
         let nal_len_size = avcc_nal_length_size(&t.avcc_record);

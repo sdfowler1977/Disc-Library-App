@@ -177,6 +177,7 @@ fn ebml_float(bytes: &[u8]) -> f64 {
 struct MatroskaTracks {
     width: u32,
     height: u32,
+    par: (u32, u32),
     fps: u32,
     video: u32,
     audio: u32,
@@ -311,7 +312,11 @@ pub fn probe_matroska_detail(path: &Path) -> R<MatroskaDetail> {
     };
     let info = Info {
         size: (tracks.width, tracks.height),
-        par: (1, 1),
+        par: if tracks.par.0 > 0 && tracks.par.1 > 0 {
+            tracks.par
+        } else {
+            (1, 1)
+        },
         fps: (tracks.fps.max(1), 1),
         ticks,
         video: tracks.video,
@@ -838,6 +843,48 @@ fn read_matroska_tracks(bytes: &[u8], tracks: &mut MatroskaTracks, default_durat
     }
 }
 
+fn gcd_u64(mut a: u64, mut b: u64) -> u64 {
+    while b != 0 {
+        let r = a % b;
+        a = b;
+        b = r;
+    }
+    a.max(1)
+}
+
+/// Derive a reduced pixel aspect ratio `(h, v)` from Matroska coded and display
+/// dimensions. Only pixel (`DisplayUnit = 0`) and display aspect ratio
+/// (`DisplayUnit = 3`) units express aspect geometry directly; physical units
+/// or missing dimensions fall back to square pixels `(1, 1)`.
+pub(super) fn par_from_display_size(
+    pixel_w: u32,
+    pixel_h: u32,
+    display_w: u32,
+    display_h: u32,
+    display_unit: u64,
+) -> (u32, u32) {
+    if pixel_w == 0
+        || pixel_h == 0
+        || display_w == 0
+        || display_h == 0
+        || !matches!(display_unit, 0 | 3)
+    {
+        return (1, 1);
+    }
+    let num = u64::from(display_w).saturating_mul(u64::from(pixel_h));
+    let den = u64::from(display_h).saturating_mul(u64::from(pixel_w));
+    if num == 0 || den == 0 {
+        return (1, 1);
+    }
+    let g = gcd_u64(num, den);
+    let n = num / g;
+    let d = den / g;
+    match (u32::try_from(n), u32::try_from(d)) {
+        (Ok(n), Ok(d)) if n > 0 && d > 0 => (n, d),
+        _ => (1, 1),
+    }
+}
+
 /// Read one track from the tracks element.
 fn read_matroska_track(
     bytes: &[u8],
@@ -849,6 +896,9 @@ fn read_matroska_track(
     let mut duration = 0u64;
     let mut width = 0u32;
     let mut height = 0u32;
+    let mut display_width = 0u32;
+    let mut display_height = 0u32;
+    let mut display_unit = 0u64;
     let mut sample_rate = 0u32;
     let mut channels = 0u16;
     let mut position = 0usize;
@@ -878,6 +928,9 @@ fn read_matroska_track(
                     match vid {
                         0xB0 => width = ebml_uint(&payload[vdata..vend]) as u32,
                         0xBA => height = ebml_uint(&payload[vdata..vend]) as u32,
+                        0x54B0 => display_width = ebml_uint(&payload[vdata..vend]) as u32,
+                        0x54BA => display_height = ebml_uint(&payload[vdata..vend]) as u32,
+                        0x54B2 => display_unit = ebml_uint(&payload[vdata..vend]),
                         0x55B0 | 0x55B_524 => {
                             let (c, b) = read_matroska_colour(&payload[vdata..vend]);
                             tracks.colour = c;
@@ -917,6 +970,8 @@ fn read_matroska_track(
         1 => {
             tracks.width = width;
             tracks.height = height;
+            tracks.par =
+                par_from_display_size(width, height, display_width, display_height, display_unit);
             tracks.video = if codec.starts_with(MKV_VIDEO_H264) {
                 VIDEO_H264
             } else if codec.starts_with(MKV_VIDEO_HEVC) {

@@ -4,7 +4,7 @@
   "id": "widget.disc-library.operations",
   "surface_identity": "page.disc-library.operations",
   "title": "Operations",
-  "content_digest": "sha256:7d2acc5622d82d7b32f75386f5171d7d49cb6de204df23a07ee401b42b97f95d",
+  "content_digest": "sha256:1d346fe7fb00ed4007a10ab15c2671a2b5770f88d9c43f96a99d47a3acebc9c1",
   "controls": {
     "teletext_subtitles": {
       "label": "Teletext subtitles",
@@ -3288,6 +3288,40 @@
         "markers:list:kind.text|frame.uint|end_frame.uint|label.text"
       ]
     },
+    "delivery_presets": {
+      "label": "Delivery presets",
+      "actions": [
+        "list",
+        "catalog",
+        "plan",
+        "add",
+        "replace",
+        "remove",
+        "import",
+        "export"
+      ],
+      "fields": [
+        "preset:text",
+        "duration_seconds:float",
+        "file:path",
+        "output:path",
+        "overwrite:bool",
+        "id:text",
+        "label:text",
+        "target:choice:file|dvd|bluray|bluray-uhd",
+        "container:text",
+        "video.width:uint",
+        "video.height:uint",
+        "video.frame_rate:text",
+        "video.codec:text",
+        "video.bitrate_bps:uint",
+        "video.gop_seconds:float",
+        "audio.codec:text",
+        "audio.channels:uint",
+        "audio.sample_rate_hz:uint",
+        "audio.bitrate_bps:uint"
+      ]
+    },
     "live_chapter_markers": {
       "label": "Chapter markers",
       "actions": [
@@ -4186,6 +4220,7 @@
         "year_max:int",
         "online:bool",
         "metadata_source:text",
+        "metadata_sources:array",
         "source_url:text",
         "source_format:text",
         "source_auth_header:text",
@@ -4204,6 +4239,7 @@
         "limit:uint",
         "offset:uint",
         "workers:uint",
+        "source_workers:uint",
         "refresh:text",
         "source_action:text",
         "source_name:text",
@@ -5286,7 +5322,7 @@
     },
     "au_import": {
       "label": "AU audio import",
-      "description": "Import Sun/NeXT AU audio (.au / .snd) detected by content: mu-law, A-law, linear PCM and float samples keep their sample rate, channel count and fidelity.",
+      "description": "Import Sun/NeXT AU audio (.au / .snd) detected by content: mu-law, A-law, linear PCM, float and G.726/G.722 ADPCM samples keep their sample rate, channel count and fidelity.",
       "fields": [
         "source:path",
         "output:path",

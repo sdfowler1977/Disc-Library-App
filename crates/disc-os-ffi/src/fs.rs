@@ -1236,16 +1236,20 @@ pub fn install_shutdown_handler() {
     static INSTALLED: Once = Once::new();
     INSTALLED.call_once(|| {
         let _ = shutdown_wait::ensure_pipe();
-        extern "C" {
-            fn signal(sig: i32, handler: extern "C" fn(i32)) -> usize;
-        }
+        use crate::stop_signal::signal;
         const SIGINT: i32 = 2;
         const SIGTERM: i32 = 15;
         // SAFETY: handle_unix_shutdown_signal only executes an async-signal-safe
         // atomic store and non-blocking `write(2)` to the shutdown self-pipe.
         unsafe {
-            signal(SIGINT, handle_unix_shutdown_signal);
-            signal(SIGTERM, handle_unix_shutdown_signal);
+            signal(
+                SIGINT,
+                handle_unix_shutdown_signal as extern "C" fn(i32) as *const () as usize,
+            );
+            signal(
+                SIGTERM,
+                handle_unix_shutdown_signal as extern "C" fn(i32) as *const () as usize,
+            );
         }
     });
 }

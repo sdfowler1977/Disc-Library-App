@@ -666,6 +666,7 @@ pub struct Mp4Writer {
     video_config_fourcc: [u8; 4],
     video_sample_depth: u16,
     field_order: Option<(u8, u8)>,
+    pixel_aspect: Option<(u32, u32)>,
     color_nclx: Option<(u16, u16, u16, bool)>,
     color_icc: Option<Vec<u8>>,
     /// The boxes of the visual sample entry that carry the high dynamic
@@ -815,6 +816,7 @@ impl Mp4Writer {
             video_config_fourcc: *b"avcC",
             video_sample_depth: 0x0018,
             field_order: None,
+            pixel_aspect: None,
             color_nclx: None,
             color_icc: None,
             hdr_boxes: Vec::new(),
@@ -918,6 +920,13 @@ impl Mp4Writer {
     /// Carry the field count and temporal ordering of a captured picture.
     pub fn set_field_order(&mut self, fields: u8, ordering: u8) {
         self.field_order = Some((fields, ordering));
+    }
+
+    /// Supply an ISO BMFF `pasp` pixel aspect ratio box for the video track.
+    pub fn set_pixel_aspect(&mut self, h_spacing: u32, v_spacing: u32) {
+        if h_spacing > 0 && v_spacing > 0 {
+            self.pixel_aspect = Some((h_spacing, v_spacing));
+        }
     }
 
     /// Select the container brand written into the leading `ftyp` box (`isom`, `M4A `, or `qt  `).
@@ -1992,6 +2001,12 @@ impl Mp4Writer {
         vis_body.extend_from_slice(&cfg_box);
         if let Some((count, order)) = self.field_order {
             vis_body.extend_from_slice(&box_wrap(b"fiel", &[count, order]));
+        }
+        if let Some((h_spacing, v_spacing)) = self.pixel_aspect {
+            let mut pasp_body = Vec::with_capacity(8);
+            pasp_body.extend_from_slice(&h_spacing.to_be_bytes());
+            pasp_body.extend_from_slice(&v_spacing.to_be_bytes());
+            vis_body.extend_from_slice(&box_wrap(b"pasp", &pasp_body));
         }
         vis_body.extend_from_slice(&self.spherical_boxes);
         if let Some((primaries, transfer, matrix, full_range)) = self.color_nclx {
@@ -3076,6 +3091,9 @@ pub struct Mp4Track {
     pub codec: String,
     pub width: u32,
     pub height: u32,
+    /// Pixel aspect ratio (`(h_spacing, v_spacing)`) from the visual sample
+    /// entry's `pasp` box, when present and non-zero.
+    pub pixel_aspect: Option<(u32, u32)>,
     pub sample_rate: u32,
     pub channels: u16,
     pub avcc_record: Vec<u8>,
@@ -5298,6 +5316,7 @@ fn read_track_budgeted(trak: &[u8], yolo: bool) -> R<Option<(Mp4Track, Vec<Budge
     };
     let width = parsed.width;
     let height = parsed.height;
+    let pixel_aspect = parsed.pixel_aspect;
     let field_order = parsed.field_order;
     let color_nclx = parsed.color_nclx;
     let color_description = parsed.color_description;
@@ -5573,6 +5592,7 @@ fn read_track_budgeted(trak: &[u8], yolo: bool) -> R<Option<(Mp4Track, Vec<Budge
         codec,
         width,
         height,
+        pixel_aspect,
         sample_rate,
         channels,
         avcc_record,
@@ -5679,6 +5699,7 @@ struct ParsedStsd<'a> {
     codec_override: Option<&'static str>,
     width: u32,
     height: u32,
+    pixel_aspect: Option<(u32, u32)>,
     avcc: AvccSlice<'a>,
     field_order: Option<(u8, u8)>,
     color_nclx: Option<(u16, u16, u16, bool)>,
@@ -5703,6 +5724,7 @@ fn parse_stsd<'a>(stsd: &'a [u8], video: bool) -> Option<ParsedStsd<'a>> {
     let mut codec_override: Option<&'static str> = None;
     let mut width = 0u32;
     let mut height = 0u32;
+    let mut pixel_aspect = None;
     let mut avcc = AvccSlice::Empty;
     let mut field_order = None;
     let mut color_nclx = None;
@@ -5796,6 +5818,15 @@ fn parse_stsd<'a>(stsd: &'a [u8], video: bool) -> Option<ParsedStsd<'a>> {
                             Some((primaries, transfer, matrix, full_range.unwrap_or(false)));
                     } else if colr.len() > 4 && matches!(&colr[0..4], b"rICC" | b"prof") {
                         color_icc = Some(&colr[4..]);
+                    }
+                } else if &tag == b"pasp" {
+                    let pasp = &children[cstart..cend];
+                    if pasp.len() >= 8 {
+                        let h = u32::from_be_bytes([pasp[0], pasp[1], pasp[2], pasp[3]]);
+                        let v = u32::from_be_bytes([pasp[4], pasp[5], pasp[6], pasp[7]]);
+                        if h > 0 && v > 0 {
+                            pixel_aspect = Some((h, v));
+                        }
                     }
                 }
             }
@@ -5934,12 +5965,22 @@ fn parse_stsd<'a>(stsd: &'a [u8], video: bool) -> Option<ParsedStsd<'a>> {
         body.get(..28)?;
         width = u32::from(u16::from_be_bytes([body[24], body[25]]));
         height = u32::from(u16::from_be_bytes([body[26], body[27]]));
+        if let Some(pasp) = find_child_box(body, 78, b"pasp") {
+            if pasp.len() >= 8 {
+                let h = u32::from_be_bytes([pasp[0], pasp[1], pasp[2], pasp[3]]);
+                let v = u32::from_be_bytes([pasp[4], pasp[5], pasp[6], pasp[7]]);
+                if h > 0 && v > 0 {
+                    pixel_aspect = Some((h, v));
+                }
+            }
+        }
     }
     Some(ParsedStsd {
         codec_code: code,
         codec_override,
         width,
         height,
+        pixel_aspect,
         avcc,
         field_order,
         color_nclx,

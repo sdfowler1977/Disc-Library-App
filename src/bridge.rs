@@ -9332,6 +9332,14 @@ fn operation_tool_actor_director_tag_search(entry: &mut V) {
         ("directory", json!({"type": "string"})),
         ("digest", json!({"type": ["boolean", "null"]})),
         ("workers", json!({"type": "integer", "minimum": 0})),
+        (
+            "source_workers",
+            json!({
+                "type": "integer",
+                "minimum": 0,
+                "description": "0 for automatic source worker count (falls back to library.credits.source_workers, then library.credits.workers, then the multicore default)"
+            }),
+        ),
         ("refresh", json!({"type": ["string", "boolean"]})),
         (
             "include_nfo",
@@ -9356,6 +9364,7 @@ fn operation_tool_actor_director_tag_search(entry: &mut V) {
         ("offset", json!({"type": "integer", "minimum": 0})),
         ("online", json!({"type": "boolean"})),
         ("metadata_source", json!({"type": "string"})),
+        ("metadata_sources", json!({"type": ["array", "string"]})),
         ("source_url", json!({"type": "string"})),
         ("source_format", json!({"type": "string", "enum": crate::actor_director_tag_search::SOURCE_FORMATS})),
         ("source_auth_header", json!({"type": "string"})),
@@ -11557,8 +11566,40 @@ fn operation_tool_dlna(entry: &mut V) {
 }
 
 #[inline(never)]
-fn operation_tool_audio_track_splitter(entry: &mut V) {
+fn operation_tool_delivery_presets(entry: &mut V) {
+                entry["inputSchema"]["additionalProperties"] = json!(false);
+                entry["inputSchema"]["properties"] = json!({
+                    "input": {"type": ["object", "string"], "format": "multiline"},
+                    "action": {
+                        "type": "string",
+                        "enum": [
+                            "list",
+                            "catalog",
+                            "plan",
+                            "add",
+                            "replace",
+                            "remove",
+                            "import",
+                            "export"
+                        ]
+                    },
+                    "preset": {"type": ["string", "object"], "format": "multiline"},
+                    "duration_seconds": {"type": "number", "exclusiveMinimum": 0.0},
+                    "file": {"type": "string"},
+                    "output": {"type": "string"},
+                    "overwrite": {"type": "boolean"},
+                    "catalog": {"type": ["string", "object"], "minLength": 0, "format": "multiline"},
+                    "overrides": {
+                        "type": ["array", "string"],
+                        "minLength": 0,
+                        "format": "multiline",
+                        "items": {"type": "string"}
+                    }
+                });
+}
 
+#[inline(never)]
+fn operation_tool_audio_track_splitter(entry: &mut V) {
                 entry["inputSchema"]["additionalProperties"] = json!(false);
                 entry["inputSchema"]["properties"] = json!({
                     "action": {
@@ -13089,6 +13130,7 @@ static OPERATION_TOOL_SCHEMAS: &[(&str, fn(&mut V))] = &[
     ("podcast_hub", operation_tool_podcast_hub),
     ("audiobook_hub", operation_tool_audiobook_hub),
     ("dlna", operation_tool_dlna),
+    ("delivery_presets", operation_tool_delivery_presets),
     ("audio_track_splitter", operation_tool_audio_track_splitter),
     ("music_video_rip", operation_tool_music_video_rip),
     ("spectral_audio_editor", operation_tool_spectral_audio_editor),

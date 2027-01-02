@@ -10,7 +10,8 @@
 //!   - Genuine RFC 9639 Fixed-LPC (orders 0..=4) + Mid-Side Stereo + Rice/Rice2 compressed
 //!     FLAC encoder & decoder with RFC 1321 STREAMINFO MD5, CRC-8, and CRC-16 (16-bit & 24-bit).
 //!   - 16-bit & 24-bit Hi-Res RIFF WAVE reader & writer (plus 32-bit float WAV input).
-//!   - Sun/NeXT AU (`.au`/`.snd`) G.711 mu-law, A-law, linear PCM and float decoding,
+//!   - Sun/NeXT AU (`.au`/`.snd`) G.711 mu-law, A-law, linear PCM, float and
+//!     G.726/G.722 ADPCM decoding,
 //!     detected by content, preserving sample rate, channels and sample fidelity.
 //!   - ITU-R BS.1770 / EBU R128 loudness mastering + 4x oversampled true-peak look-ahead
 //!     limiting via `crate::audio_mastering`.
@@ -837,7 +838,7 @@ fn convert_inner(
         req.height
     } else {
         let (sw, sh) = (info.size.0 & !1, info.size.1 & !1);
-        match media_pipeline::target_size(info.size, req.height) {
+        match media_pipeline::target_size_with_par(info.size, info.par, req.height) {
             Ok((tw, th)) if tw < sw || th < sh || (tw == sw && th == sh) => 0,
             _ => req.height,
         }
@@ -912,7 +913,7 @@ fn convert_inner(
 
     // 2. Full AI-enhanced transcode / upscale via quality::encode_with_upscale_mode
     //    (ParallelNeuralPool + never-downgrade resolution floor + 8K bitrate tier).
-    let (w, h) = media_pipeline::target_size(info.size, eff_height)?;
+    let (w, h) = media_pipeline::target_size_with_par(info.size, info.par, eff_height)?;
     // Reference pictures, reconstruction, scale planes, and independent
     // entropy-coding scratch. Never reduce resolution or alter the slice map.
     let pixels = u64::from(w.max(info.size.0)) * u64::from(h.max(info.size.1));
@@ -1142,7 +1143,11 @@ fn encode_video_with_export_settings(
     let (target_w, target_h) = if eff_height == 0 {
         ((clip.width as u32) & !1, (clip.height as u32) & !1)
     } else {
-        media_pipeline::target_size((clip.width as u32, clip.height as u32), eff_height)?
+        media_pipeline::target_size_with_par(
+            (clip.width as u32, clip.height as u32),
+            info.par,
+            eff_height,
+        )?
     };
     let (src_fps_num, src_fps_den) = if clip.fps.0 > 0 && clip.fps.1 > 0 {
         clip.fps

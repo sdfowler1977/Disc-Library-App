@@ -1,15 +1,19 @@
 //! Pure-Rust Sun/NeXT AU (`.au` / `.snd`) import.
 //!
 //! The operation detects the format by content (the `.snd` magic), decodes
-//! G.711 mu-law, A-law, big-endian linear PCM (8/16/24/32-bit) and IEEE
-//! floating-point (32/64-bit) samples while preserving the declared sample
-//! rate, channel count and sample fidelity, carries the annotation title
-//! through to the output track, and writes the result to any existing output
-//! format. Per-sample decoding is spread across the host CPU cores by default
-//! (`workers: 0` uses every core); the conversion schedule bounds concurrency
-//! and I/O. Malformed, truncated or non-AU input is reported as a scoped error
-//! rather than guessed at. The source and an existing output are never
-//! overwritten unless `overwrite` is explicitly requested.
+//! G.711 mu-law, A-law, big-endian linear PCM (8/16/24/32-bit), IEEE
+//! floating-point (32/64-bit) and the ADPCM family the NeXT table reserves
+//! (G.726 at 2/3/4/5 bits per sample and G.722 64 kbit/s sub-band ADPCM)
+//! while preserving the declared sample rate, channel count and sample
+//! fidelity, carries the annotation title through to the output track, and
+//! writes the result to any existing output format. Per-sample decoding is
+//! spread across the host CPU cores by default (`workers: 0` uses every core);
+//! an ADPCM payload is the one exception, decoding as a single sequential
+//! range because its predictor state carries across every codeword. The
+//! conversion schedule bounds concurrency and I/O. Malformed, truncated or
+//! non-AU input is reported as a scoped error rather than guessed at. The
+//! source and an existing output are never overwritten unless `overwrite` is
+//! explicitly requested.
 
 use crate::audio_io::{self, MediaProgram};
 use crate::audio_mastering::Soundtrack;
@@ -185,29 +189,39 @@ fn validate_destination(source: &Path, output: &Path, replace: bool) -> R<()> {
 
 /// Decode the AU payload across the schedule's worker pool. Each worker
 /// decodes one frame-aligned byte range; concatenating the ranges in order
-/// reproduces a whole-file decode bit-for-bit.
+/// reproduces a whole-file decode bit-for-bit. An ADPCM payload is decoded as
+/// one sequential range: its predictor state carries across every codeword, so
+/// splitting the payload across workers would change the result.
 fn decode_parallel(
     bytes: &[u8],
     header: &au::AuHeader,
     workers: usize,
     schedule: &ConversionSchedule,
 ) -> R<Vec<f32>> {
-    let frame_bytes = header.bytes_per_sample.saturating_mul(header.channels);
     let total = header.data_size as usize;
-    if total == 0 || frame_bytes == 0 {
+    if total == 0 {
         return Ok(Vec::new());
     }
-    let total_frames = total / frame_bytes;
-    let chunks = workers.max(1).min(total_frames);
-    let frames_per_chunk = total_frames.div_ceil(chunks);
-    let mut ranges = Vec::with_capacity(chunks);
-    let mut start_frame = 0usize;
-    while start_frame < total_frames {
-        let end_frame = (start_frame + frames_per_chunk).min(total_frames);
-        ranges.push((start_frame * frame_bytes, end_frame * frame_bytes));
-        start_frame = end_frame;
-    }
-    let mut samples = Vec::with_capacity(total / header.bytes_per_sample.max(1));
+    let ranges: Vec<(usize, usize)> = if header.adpcm.is_some() {
+        vec![(0, total)]
+    } else {
+        let frame_bytes = header.bytes_per_sample.saturating_mul(header.channels);
+        if frame_bytes == 0 {
+            return Ok(Vec::new());
+        }
+        let total_frames = total / frame_bytes;
+        let chunks = workers.max(1).min(total_frames);
+        let frames_per_chunk = total_frames.div_ceil(chunks);
+        let mut ranges = Vec::with_capacity(chunks);
+        let mut start_frame = 0usize;
+        while start_frame < total_frames {
+            let end_frame = (start_frame + frames_per_chunk).min(total_frames);
+            ranges.push((start_frame * frame_bytes, end_frame * frame_bytes));
+            start_frame = end_frame;
+        }
+        ranges
+    };
+    let mut samples = Vec::with_capacity(header.frames().saturating_mul(header.channels));
     for part in schedule.ordered(ranges.len(), |index| {
         au::decode_range(bytes, header, ranges[index].0, ranges[index].1)
     }) {
@@ -276,7 +290,7 @@ pub fn operation(x: &Value) -> R<Value> {
     schedule.memory_bytes = policy.system_ceiling();
 
     let (bits, float) = au::encoding_fidelity(header.encoding);
-    let frames = header.data_size as usize / (header.bytes_per_sample * header.channels);
+    let frames = header.frames();
     let duration_seconds = frames as f64 / f64::from(header.sample_rate.max(1));
 
     let (receipt, out_bytes) = schedule.run(|| {
