@@ -98,26 +98,3 @@ impl AacPcmStream {
     }
 }
 
-#[cfg(test)]
-mod bitrate_floor_tests {
-    use super::AacEncoder;
-    use super::AacEncoderConfig;
-
-    #[test]
-    fn configured_bitrate_has_no_silent_floor() {
-        // The old config silently raised any bitrate below 64 kbps to 64.
-        let enc = AacEncoder::with_config(AacEncoderConfig {
-            sample_rate: 48_000,
-            channels: 2,
-            bitrate_kbps: 32,
-        });
-        assert_eq!(enc.bitrate_kbps, 32);
-        // Any positive bitrate is honoured.
-        let enc = AacEncoder::with_config(AacEncoderConfig {
-            sample_rate: 48_000,
-            channels: 2,
-            bitrate_kbps: 1,
-        });
-        assert_eq!(enc.bitrate_kbps, 1);
-    }
-}

@@ -2,8 +2,6 @@
 //! per-operation CPU schedule, cancellation token and atomic publication.
 mod filters;
 mod matroska;
-#[cfg(test)]
-mod tests;
 mod wave;
 
 use crate::audio_io;

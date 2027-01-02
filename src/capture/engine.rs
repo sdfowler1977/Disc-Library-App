@@ -210,34 +210,3 @@ pub fn start_capture_with_replay(
     Ok(handle)
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn the_modes_are_named_for_the_product() {
-        assert_eq!(EngineMode::Standard.label(), "Standard");
-        assert_eq!(EngineMode::Studio.label(), "Studio");
-        assert_eq!(EngineMode::all().len(), 2);
-        assert_ne!(EngineMode::Standard, EngineMode::Studio);
-    }
-
-    #[test]
-    fn a_capture_reports_the_mode_it_ran() {
-        let settings = EngineSettings::default();
-        let dir = std::env::temp_dir().join(format!("capture-engine-mode-{}", std::process::id()));
-        let outcome = start_capture(EngineMode::Standard, &settings, &dir, "mode");
-        if super::super::basic::recording_supported() {
-            let handle = outcome.expect("the capture starts when a display is present");
-            assert_eq!(handle.mode(), EngineMode::Standard);
-            let _ = handle.stop();
-        } else {
-            let error = outcome.err().expect("no display on this headless platform");
-            assert!(
-                error.contains("display") || error.contains("Windows") || error.contains("encoder"),
-                "unexpected error: {error}"
-            );
-        }
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-}

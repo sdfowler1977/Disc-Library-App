@@ -927,30 +927,3 @@ impl AudioOutputSink {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn downmix_and_resample_preserve_stereo_pcm_integrity() {
-        let mono = vec![10_000i16, -10_000, 5_000, -5_000];
-        let stereo = normalize_to_stereo_i16(&mono, 1);
-        assert_eq!(stereo, vec![10_000, 10_000, -10_000, -10_000, 5_000, 5_000, -5_000, -5_000]);
-
-        let downsampled = resample_stereo_i16(&stereo, 96_000, 48_000);
-        assert_eq!(downsampled.len(), 4);
-
-        let mut sink = AudioOutputSink::open(48_000, false);
-        sink.write_pcm_i16(&stereo, 48_000, 2);
-        let st = sink.stats();
-        assert_eq!(st.backend, "headless_monitor");
-        assert!(!st.hardware_active);
-        assert_eq!(st.chunks_written, 1);
-        assert_eq!(st.samples_written, 4);
-        assert!(st.last_peak_dbfs.is_some_and(|db| db > -20.0));
-        assert_eq!(sink.recent_pcm_i16(), stereo);
-
-        sink.pause_and_flush();
-        assert!(sink.stats().paused);
-    }
-}

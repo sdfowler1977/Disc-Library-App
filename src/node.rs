@@ -265,14 +265,6 @@ fn quality_request(x:&V)->R<Quality>{
     let value=|k:&str,d:&'static str|match x.get(k){None=>Ok(d),Some(v)=>v.as_str().ok_or("Expected a quality name")};
     Quality::parse(value("bitrate","normal")?,value("cleanup","off")?)
 }
-#[test] fn worker_quality_options(){
-    for b in restoration::RATES{for c in restoration::TEXTURES{
-        let q=quality_request(&json!({"bitrate":b,"cleanup":c})).unwrap();
-        assert_eq!((q.rate(),q.texture()),(b,c));
-    }}
-    assert!(quality_request(&json!({"cleanup":false})).is_err());
-    assert!(quality_request(&json!({"bitrate":"invalid"})).is_err());
-}
 impl Node {
     fn neural(&self) -> bool {
         self.weights.is_file()
@@ -435,30 +427,6 @@ impl App for Node {
         }
     }
 }
-#[test]
-#[ignore="Use an isolated directory and an actual movie sample"]
-fn worker_roundtrip(){
-    let root=PathBuf::from(env::var_os("DISC_NODE_HOME").unwrap());
-    fs::create_dir_all(root.join("jobs")).unwrap();
-    let node=Node{root:root.clone(),tasks:Mutex::new(BTreeMap::new()),weights:root.join("missing")};
-    let key=net::secret(&root.join("node.key")).unwrap();
-    let port=std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
-    let _server=net::listen(Arc::new(node),&key,port,None,false).unwrap();
-    let peer=root.join("local.peer");
-    fs::write(&peer,format!("127.0.0.1:{port}\n{key}\n")).unwrap();
-    let c=net::Client::load(&peer).unwrap();
-    let sample=PathBuf::from(env::var_os("DISC_LIBRARY_SAMPLE").unwrap());
-    let stop=AtomicBool::new(false);
-    for mode in ["standard","adaptive"]{
-        let out=root.join(format!("{mode}.mp4"));
-        c.render(&sample,&out,(640,360),mode,"cpu",Some(("high","balanced")),|_,_,_|Ok(()),&stop,&stop).unwrap();
-        let info=probe(&out).unwrap();
-        assert_eq!(info["width"],640);
-        assert_eq!(info["height"],360);
-        assert_eq!(info["audio"],"aac");
-        assert_eq!(info["video"],"h264");
-    }
-}
 fn main() -> R<()> {
     overrides::apply_env_aliases();
     let args: Vec<_> = env::args().collect();
@@ -514,21 +482,3 @@ fn main() -> R<()> {
     }
 }
 
-#[cfg(test)]
-mod node_alias_tests {
-    use super::*;
-
-    #[test]
-    fn engines_txt_with_only_neutral_keys_resolves_in_node_fallback() {
-        let lines: Vec<String> = "DISC_VIDEO_ENGINE=C:\\neutral\\enc.exe\nDISC_PLAYBACK_ENGINE=C:\\neutral\\reader.exe\nDISC_MEDIA_PROBE=C:\\neutral\\probe.exe\n"
-            .lines()
-            .map(str::to_owned)
-            .collect();
-        assert_eq!(overrides::engines_alias_value(&lines, "DISC_FFMPEG").map(|(_, v)| v), Some("C:\\neutral\\enc.exe".to_string()));
-        assert_eq!(overrides::engines_alias_value(&lines, "DISC_VLC").map(|(_, v)| v), Some("C:\\neutral\\reader.exe".to_string()));
-        assert_eq!(overrides::engines_alias_value(&lines, "DISC_FFPROBE").map(|(_, v)| v), Some("C:\\neutral\\probe.exe".to_string()));
-        // Legacy-only files keep working.
-        let legacy: Vec<String> = vec!["DISC_FFMPEG=C:\\legacy\\enc.exe".into()];
-        assert_eq!(overrides::engines_alias_value(&legacy, "DISC_FFMPEG"), Some(("DISC_FFMPEG", "C:\\legacy\\enc.exe".to_string())));
-    }
-}

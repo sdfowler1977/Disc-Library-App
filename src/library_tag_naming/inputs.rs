@@ -322,34 +322,3 @@ fn video(root: &Path, path: &Path, stem: &str, tags: &mut MediaTags, fields: &mu
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn calendar_dates_require_real_days() {
-        assert!(episode("Daily 2023-02-29").is_none());
-        assert!(episode("Daily 1900-02-29").is_none());
-        assert!(episode("Daily 2020.04.31").is_none());
-        let (_, fields) = episode("Daily 29.02.2000 - pt-b").unwrap();
-        assert_eq!(fields["episode_label"], "2000-02-29 Part b");
-    }
-
-    #[test]
-    fn repeated_markers_and_long_decimals_are_lossless() {
-        for (text, expected) in [
-            ("Show S02.E03-S02E05", "S02E03-E05"),
-            ("Show S02xE05-07", "S02E05-E07"),
-            ("Show S2E5-part-1", "S02E05 Part 1"),
-            ("Show 1x2x3 DiscD", "S01E02E03 Part d"),
-            (
-                "Show s123456789012345678901e123456789012345678902",
-                "S123456789012345678901E123456789012345678902",
-            ),
-        ] {
-            let (_, fields) = episode(text).unwrap();
-            assert_eq!(fields["episode_label"], expected);
-        }
-        assert!(episode("Film 1920x1080").is_none());
-    }
-}

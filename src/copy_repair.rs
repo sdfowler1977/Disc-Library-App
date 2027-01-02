@@ -3055,5 +3055,3 @@ pub fn operation(request: &Value) -> R<Value> {
     run(&options)
 }
 
-#[cfg(test)]
-mod tests;

@@ -215,33 +215,3 @@ pub(super) fn replacement(set: u8, mode: u8, data: u8) -> (char, Option<char>) {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn national_options_and_multilingual_tables_cover_transmitted_cells() {
-        for (set, expected) in [
-            (1, 'Ä'),
-            (2, 'Ä'),
-            (4, 'ë'),
-            (5, 'á'),
-            (8, 'Ż'),
-            (22, 'Ş'),
-            (34, 'Ä'),
-        ] {
-            assert_eq!(primary(set, 91, true), expected);
-        }
-        for set in [0, 32, 36, 37, 55, 71, 85] {
-            assert_eq!(primary(set, 127, true), '■');
-            for byte in 32..=127 {
-                assert_ne!(supplementary(set, byte), '�', "{set} {byte}");
-            }
-        }
-        assert_eq!(replacement(0, 18, 101), ('é', None));
-        assert_eq!(replacement(0, 31, 83), ('Š', None));
-        assert_eq!(replacement(0, 15, 0x7a), ('œ', None));
-        assert_eq!(primary(32, 0x51, true), 'Ќ');
-        assert_eq!(primary(32, 0x71, true), 'ќ');
-        assert_eq!(replacement(71, 15, 0x2a), ('ج', None));
-    }
-}

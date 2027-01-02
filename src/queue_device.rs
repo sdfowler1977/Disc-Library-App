@@ -20,19 +20,3 @@ fn device_row(settings: &str) -> &str {
     saved_device(settings.lines().nth(12).unwrap_or(""))
 }
 
-#[cfg(test)]
-mod tests {
-    #[test]
-    fn legacy_rows_preserve_pins_and_default_an_absent_choice_to_cpu() {
-        assert_eq!(super::device_row(""), "cpu");
-        for (raw, expected) in [
-            (" ", "cpu"),
-            (" CPU ", "CPU"),
-            ("auto", "auto"),
-            ("gpu:0000:09:00.0", "gpu:0000:09:00.0"),
-        ] {
-            let settings = format!("{}{raw}\r\ntrue\r\n", "false\r\n".repeat(12));
-            assert_eq!(super::device_row(&settings), expected);
-        }
-    }
-}

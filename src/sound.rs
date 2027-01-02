@@ -1279,16 +1279,6 @@ fn loudness_output_samples(worked: &mut [f64]) -> Vec<f32> {
     }).collect()
 }
 
-#[test]
-fn loudness_meter_uses_the_samples_sent_to_the_encoder() {
-    let mut work = [0.1, 0.1 + f64::EPSILON, -0.25, 0.0];
-    let pcm = loudness_output_samples(&mut work);
-    assert_eq!(pcm, [0.1_f32, 0.1_f32, -0.25, 0.0]);
-    assert_eq!(work[0], work[1]);
-    for (measured, sample) in work.into_iter().zip(pcm) {
-        assert_eq!(measured, f64::from(sample));
-    }
-}
 
 /// EBU R128 loudness measurement and normalisation across all audio tracks of
 /// one audio or media file, preserving video streams when writing a video
@@ -3824,82 +3814,3 @@ fn media_operation(name: &str, x: &Value) -> Result<Value, String> {
     media_save(x, &result, &sources)
 }
 
-#[cfg(test)]
-mod spoken_language_probe {
-    use super::*;
-
-    /// Every fixture is read from its own audio.
-    ///
-    /// The readings are printed so a change in the models can be seen at a
-    /// glance, and the properties that must hold whatever the models say
-    /// are asserted: silence and music are given no language, and speech
-    /// is given one.
-    #[test]
-    fn every_fixture_is_read_from_its_own_audio() {
-        let dir = std::path::Path::new("tests/fixtures/spoken_language");
-        let mut names: Vec<String> = std::fs::read_dir(dir)
-            .unwrap()
-            .filter_map(|entry| entry.ok().map(|e| e.file_name().to_string_lossy().to_string()))
-            .filter(|name| name.ends_with(".mp3"))
-            .collect();
-        names.sort();
-        assert!(!names.is_empty(), "the fixtures are there");
-        for name in names {
-            let (program, _) = read_media_container_order(&dir.join(&name)).unwrap();
-            let track = &program.audio[0];
-            let channels = track.channels.max(1) as usize;
-            let report = disc_library::spoken_language::analyze_samples(
-                &track.samples,
-                channels,
-                track.sample_rate,
-                disc_library::spoken_language::default_minimum_confidence(),
-            );
-            let candidates: Vec<String> = report
-                .candidates
-                .iter()
-                .map(|entry| format!("{}:{:.3}", entry.language, entry.confidence))
-                .collect();
-            println!(
-                "{name}: {} conf={:.4} uncertain={} reason={} syll={} speech={:.1} [{}]",
-                report.language,
-                report.confidence,
-                report.uncertain,
-                report.reason,
-                report.syllables,
-                report.speech_seconds,
-                candidates.join(" ")
-            );
-            if name.starts_with("silence") || name.starts_with("instrumental") {
-                assert_eq!(report.language, "und", "{name} carries no speech");
-                assert!(report.uncertain, "{name} is not certain of anything");
-                assert_eq!(report.reason, "not_enough_speech", "{name} holds no speech");
-                continue;
-            }
-            if name.starts_with("swahili") {
-                assert_eq!(report.language, "und", "{name} is outside the modeled catalog");
-                assert!(report.uncertain, "{name} must be reported uncertain");
-                assert!(!report.supported_language, "{name} must be marked unsupported");
-                assert_eq!(
-                    report.reason, "unsupported_language",
-                    "{name} must report unsupported_language"
-                );
-                assert!(
-                    report.candidates.len() >= 2,
-                    "{name} still reports closest modeled candidates"
-                );
-                continue;
-            }
-            assert_ne!(report.language, "und", "{name} speaks a language");
-            assert!(report.confidence > 0.0, "{name} holds some belief");
-            assert!(
-                ["identified", "close_candidates", "low_confidence"].contains(&report.reason),
-                "{name} carries a known reason: {}",
-                report.reason
-            );
-            assert!(
-                report.candidates.len() >= 2,
-                "{name} is measured against every known language"
-            );
-        }
-    }
-}

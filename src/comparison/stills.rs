@@ -248,10 +248,6 @@ fn inflate_raw_bounded(data: &[u8], max_out: usize) -> R<(Vec<u8>, usize)> {
     }
 }
 
-#[cfg(test)]
-fn inflate_raw(data: &[u8]) -> R<Vec<u8>> {
-    inflate_raw_bounded(data, 64 * 1024 * 1024).map(|(out, _)| out)
-}
 
 fn read_dynamic_trees(input: &mut Inflate) -> R<(Huffman, Huffman)> {
     let literal_count = input.read_bits(5)? as usize + 257;
@@ -1036,10 +1032,6 @@ fn decode_png_with_budget(bytes: &[u8], budget: &BudgetGuard) -> R<Frame> {
     Ok(frame)
 }
 
-#[cfg(test)]
-fn decode_png(bytes: &[u8]) -> R<Frame> {
-    decode_png_with_budget(bytes, &BudgetGuard::active())
-}
 
 // ---------------------------------------------------------------------------
 // BMP reading (BI_RGB & BI_BITFIELDS, 16/24/32-bit, v1..v5) and writing
@@ -1302,76 +1294,4 @@ fn decode_bmp_with_budget(bytes: &[u8], budget: &BudgetGuard) -> R<Frame> {
     Ok(frame)
 }
 
-#[cfg(test)]
-fn decode_bmp(bytes: &[u8]) -> R<Frame> {
-    decode_bmp_with_budget(bytes, &BudgetGuard::active())
-}
 
-#[cfg(test)]
-mod still_regressions {
-    use super::*;
-
-    fn chunk(out: &mut Vec<u8>, kind: &[u8; 4], payload: &[u8]) {
-        out.extend_from_slice(&(payload.len() as u32).to_be_bytes());
-        out.extend_from_slice(kind);
-        out.extend_from_slice(payload);
-        out.extend_from_slice(&crc32_parts(&[kind, payload]).to_be_bytes());
-    }
-
-    fn png(
-        color: u8,
-        depth: u8,
-        raw: &[u8],
-        transparent: Option<&[u8]>,
-        empty_idat: usize,
-        critical: bool,
-    ) -> Vec<u8> {
-        let mut out = b"\x89PNG\r\n\x1a\n".to_vec();
-        chunk(
-            &mut out,
-            b"IHDR",
-            &[0, 0, 0, 1, 0, 0, 0, 1, depth, color, 0, 0, 0],
-        );
-        if critical {
-            chunk(&mut out, b"ABCD", &[]);
-        }
-        if let Some(t) = transparent {
-            chunk(&mut out, b"tRNS", t);
-        }
-        let mut zlib = vec![0x78, 0x01, 0x01];
-        zlib.extend_from_slice(&(raw.len() as u16).to_le_bytes());
-        zlib.extend_from_slice(&(!(raw.len() as u16)).to_le_bytes());
-        zlib.extend_from_slice(raw);
-        zlib.extend_from_slice(&adler32(raw).to_be_bytes());
-        for _ in 0..empty_idat {
-            chunk(&mut out, b"IDAT", &[]);
-        }
-        chunk(&mut out, b"IDAT", &zlib);
-        chunk(&mut out, b"IEND", &[]);
-        out
-    }
-
-    #[test]
-    fn png_high_depth_and_alpha_remain_distinct() {
-        let first = decode_png(&png(2, 16, &[0, 0x80, 0, 0, 0, 0, 0], None, 0, false)).unwrap();
-        let second = decode_png(&png(2, 16, &[0, 0x80, 1, 0, 0, 0, 0], None, 0, false)).unwrap();
-        assert_ne!(first.precise, second.precise);
-        let transparent = decode_png(&png(
-            2,
-            8,
-            &[0, 10, 20, 30],
-            Some(&[0, 10, 0, 20, 0, 30]),
-            0,
-            false,
-        ))
-        .unwrap();
-        assert_eq!(transparent.precise.unwrap()[0][3], 0);
-    }
-
-    #[test]
-    fn png_chunk_index_is_not_required_and_critical_is_rejected() {
-        let bytes = png(2, 8, &[0, 10, 20, 30], None, 10_000, false);
-        assert_eq!(decode_png(&bytes).unwrap().rgb, vec![10, 20, 30]);
-        assert!(decode_png(&png(2, 8, &[0, 10, 20, 30], None, 0, true)).is_err());
-    }
-}

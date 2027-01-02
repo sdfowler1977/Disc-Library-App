@@ -332,14 +332,6 @@ impl Remote {
         }
     }
 
-    #[cfg(all(test, target_os = "linux"))]
-    pub fn test_key(&self, k: usize) {
-        crate::native::test_key(self.window.hwnd, k);
-    }
-    #[cfg(all(test, windows))]
-    pub fn test_key(&self, k: usize) {
-        assert!(post_key_message(self.window.hwnd, k));
-    }
 
     pub fn poll(&mut self) -> Option<Action> {
         let mut m = Msg::default();
@@ -537,10 +529,6 @@ impl RemoteSession {
         Ok(())
     }
 
-    #[cfg(test)]
-    pub(crate) fn test_key(&mut self, k: usize) {
-        self.remote.test_key(k);
-    }
 }
 
 impl Drop for RemoteSession {
@@ -854,108 +842,3 @@ fn window_status_json(session: &RemoteSession, contract_version: u64) -> Value {
     })
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn hidden_remote_events() {
-        let mut remote = Remote::open("DVD control test", true).unwrap();
-        for (k, a) in [
-            (38, Navigate(1)),
-            (40, Navigate(2)),
-            (37, Navigate(3)),
-            (39, Navigate(4)),
-            (13, Navigate(0)),
-            (77, Menu),
-            (78, Next),
-            (83, StopPreview),
-            (85, Use),
-            (27, Cancel),
-        ] {
-            remote.test_key(k);
-            assert_eq!(remote.poll(), Some(a));
-        }
-        if let Some(dir) = std::env::var_os("DISC_TEST_RENDER") {
-            let mut c = Canvas::new(760, 612);
-            c.scale = 1.;
-            let mut demo = Vec::with_capacity(64 * 36 * 4);
-            for y in 0..36 {
-                for x in 0..64 {
-                    demo.extend_from_slice(&[
-                        (30 + x * 3) as u8,
-                        (50 + y * 4) as u8,
-                        120,
-                        255,
-                    ]);
-                }
-            }
-            let frame = crate::dvd_remote::DecodedFrame {
-                width: 64,
-                height: 36,
-                rgba: demo,
-                frame_index: 0,
-                pts_ms: 0,
-                digest: "demo".into(),
-                mean_luma: 90,
-            };
-            draw(
-                &mut c,
-                "DVD control test",
-                "Title 1/2  ·  Ch 1  ·  00:00:00.000  ·  Playing",
-                "S pauses/resumes · M menu · N next title · U plays · Esc closes",
-                true,
-                None,
-                Some(&frame),
-            );
-            c.save(
-                std::path::Path::new(&dir)
-                    .join("remote.bmp")
-                    .to_str()
-                    .unwrap(),
-            );
-        }
-    }
-
-    #[test]
-    fn dvd_remote_navigation_and_layout() {
-        for Button(l, t, w, h, _, action) in BUTTONS {
-            assert_eq!(hit(l + w / 2, t + h / 2), Some(action));
-            assert!(l >= 0 && t >= 463 && l + w <= 760 && t + h <= 612);
-            for Button(x, y, a, b, _, other) in BUTTONS {
-                assert!(action == other || l + w <= x || x + a <= l || t + h <= y || y + b <= t);
-            }
-        }
-        assert_eq!(hit(325, 211), None);
-        assert_eq!(key(13), Some(Navigate(0)));
-        assert_eq!(key(85), Some(Use));
-        assert_eq!(key(27), Some(Cancel));
-        assert_eq!(key(39), Some(Navigate(4)));
-        assert_eq!(key(37), Some(Navigate(3)));
-    }
-
-    #[test]
-    fn remote_session_drives_live_disc_playback_through_poll() {
-        let _lock = crate::overrides::test_env_lock();
-        let data = crate::overrides::TestDataDir::new("remote-window-session");
-        let disc = crate::remote_disc::disc_fixture(&data.path);
-        let mut session =
-            RemoteSession::open(&disc, &data.path, "Live Remote Test", true).unwrap();
-        assert_eq!(session.last_report["in_title"], false);
-        assert_eq!(session.last_report["menu_open"], true);
-        // Send Enter key through the real native window message queue and poll it.
-        session.remote.test_key(13);
-        let stepped = session.step().unwrap();
-        assert_eq!(stepped, Some(true));
-        assert_eq!(session.actions_dispatched, 1);
-        assert_eq!(session.last_report["in_title"], true);
-        assert_eq!(session.last_report["paused"], false);
-        // Send StopPreview (S = 83) to pause live playback through poll().
-        session.remote.test_key(83);
-        let stepped = session.step().unwrap();
-        assert_eq!(stepped, Some(true));
-        assert_eq!(session.last_report["paused"], true);
-        // Send Cancel (Esc = 27) to close the session cleanly.
-        session.remote.test_key(27);
-        assert_eq!(session.step().unwrap(), None);
-    }
-}

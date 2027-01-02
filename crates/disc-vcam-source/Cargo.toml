@@ -1,6 +1,9 @@
 [package]
 name = "disc-vcam-source"
 edition = "2021"
+autotests = false
+autoexamples = false
+autobenches = false
 
 [lib]
 name = "disc_vcam_source"

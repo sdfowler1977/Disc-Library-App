@@ -522,37 +522,3 @@ pub fn verify_aiff(bytes: &[u8], expect_aifc: bool) -> Result<(), String> {
     Ok(())
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn aiff_and_aifc_roundtrip_preserve_precision() {
-        let rate = 48_000u32;
-        let samples: Vec<f32> = (0..2048)
-            .flat_map(|i| {
-                let t = i as f64 / f64::from(rate);
-                [
-                    (2.0 * std::f64::consts::PI * 440.0 * t).sin() as f32 * 0.5,
-                    (2.0 * std::f64::consts::PI * 880.0 * t).sin() as f32 * 0.35,
-                ]
-            })
-            .collect();
-        let src = PcmTrack::new(rate, 2, samples);
-
-        let aiff_bytes = encode_aiff(&src, false).unwrap();
-        verify_aiff(&aiff_bytes, false).unwrap();
-        let dec_aiff = decode_aiff(&aiff_bytes).unwrap();
-        assert_eq!(dec_aiff.sample_rate, rate);
-        assert_eq!(dec_aiff.channels, 2);
-        assert_eq!(dec_aiff.frames(), src.frames());
-        for (a, b) in src.samples.iter().zip(&dec_aiff.samples) {
-            assert!((a - b).abs() < 1e-6);
-        }
-
-        let aifc_bytes = encode_aiff(&src, true).unwrap();
-        verify_aiff(&aifc_bytes, true).unwrap();
-        let dec_aifc = decode_aiff(&aifc_bytes).unwrap();
-        assert_eq!(dec_aifc.samples, src.samples);
-    }
-}

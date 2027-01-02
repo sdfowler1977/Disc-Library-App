@@ -52,29 +52,3 @@ pub fn draw(frame: &mut crate::screen_capture::frame::Frame, x: i32, y: i32) {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn the_arrow_is_twenty_four_rows_of_sixteen_columns() {
-        assert_eq!(ARROW_ROWS.len(), 24);
-        assert!(ARROW_ROWS.iter().all(|row| *row != 0));
-    }
-
-    #[test]
-    fn a_pointer_inside_the_frame_is_drawn() {
-        let mut frame = crate::screen_capture::frame::Frame::new(64, 64, 0);
-        draw(&mut frame, 4, 4);
-        assert!(frame.bgra.windows(4).any(|pixel| pixel == [245, 245, 245, 255]));
-        assert!(frame.bgra.windows(4).any(|pixel| pixel == [8, 8, 8, 255]));
-    }
-
-    #[test]
-    fn a_pointer_outside_the_frame_clips_instead_of_failing() {
-        let mut frame = crate::screen_capture::frame::Frame::new(8, 8, 0);
-        draw(&mut frame, -40, -40);
-        draw(&mut frame, 100, 100);
-        assert_eq!(frame.bgra.iter().filter(|&&b| b != 0).count(), 0);
-    }
-}

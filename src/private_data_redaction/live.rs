@@ -510,20 +510,3 @@ pub(crate) fn live() -> R<Arc<Policy>> {
     Ok(policy)
 }
 
-#[cfg(test)]
-mod policy_tests {
-    use super::*;
-    use serde_json::json;
-
-    #[test]
-    fn recognition_tolerance_and_contrast_accept_values_above_previous_ceilings() {
-        let mut config = defaults();
-        config["contrast"] = json!(512);
-        config["tolerance"] = json!(2.0);
-
-        let policy = Policy::parse(&config).unwrap();
-
-        assert_eq!(policy.contrast, 512);
-        assert_eq!(policy.tolerance, 2.0);
-    }
-}

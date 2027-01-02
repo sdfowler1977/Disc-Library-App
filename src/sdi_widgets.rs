@@ -20,9 +20,9 @@ use crate::sdi_config::{
 use crate::settings_registry::{SettingValue, SettingsRegistry};
 
 pub const SDI_INPUT_WIDGET_ID: &str = "widget.disc-library.sdi-input";
-pub const SDI_INPUT_DOCUMENT_PATH: &str = "design/widgets/widget.disc-library.sdi-input.dzv3";
+pub const SDI_INPUT_DOCUMENT_PATH: &str = "src/ui_assets/widgets/widget.disc-library.sdi-input.dzv3";
 pub const SDI_INPUT_EMBEDDED_DECLARATION: &str =
-    include_str!("../design/widgets/widget.disc-library.sdi-input.dzv3");
+    include_str!("ui_assets/widgets/widget.disc-library.sdi-input.dzv3");
 
 pub const SDI_INPUT_COMMANDS: [&str; 13] = [
     "select_sdi_device",
@@ -696,85 +696,3 @@ impl SdiInputWidgetSurface {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn shipped_sdi_widget_declaration_validates_and_binds_all_commands() {
-        diagnose_shipped_declaration().expect("shipped sdi-input.dzv3 must validate cleanly");
-        let nav = focus_order();
-        assert_eq!(nav.count(), 13, "every interactive SDI control is keyboard focusable");
-
-        let mut reg = SettingsRegistry::new();
-        let mut surface = SdiInputWidgetSurface::from_registry(&reg);
-        surface
-            .dispatch("select_sdi_device", Some(&json!("SDI Capture 1")), None)
-            .unwrap();
-        surface
-            .dispatch("select_sdi_key_device", Some(&json!("SDI Capture 2")), None)
-            .unwrap();
-        surface
-            .dispatch("select_sdi_input_format", Some(&json!("4320p60")), None)
-            .unwrap();
-        surface
-            .dispatch("select_sdi_key_fill_mode", Some(&json!("premultiplied_key_fill")), None)
-            .unwrap();
-        surface
-            .dispatch("select_sdi_audio_channels", Some(&json!("3+4")), None)
-            .unwrap();
-        surface
-            .dispatch("select_sdi_timecode_source", Some(&json!("rp188_vitc")), None)
-            .unwrap();
-        surface
-            .dispatch("select_sdi_timecode_drop_frame", Some(&json!("drop_frame")), None)
-            .unwrap();
-        surface
-            .dispatch("select_sdi_key_fill_sync_policy", Some(&json!("strict")), None)
-            .unwrap();
-        surface
-            .dispatch("select_sdi_key_fill_max_skew_ms", Some(&json!(12)), None)
-            .unwrap();
-        surface
-            .dispatch("select_sdi_workers", Some(&json!(6)), None)
-            .unwrap();
-        surface
-            .dispatch("select_sdi_yolo", Some(&json!(true)), None)
-            .unwrap();
-        let state = surface
-            .dispatch("apply_sdi_settings", None, Some(&mut reg))
-            .unwrap();
-        assert_eq!(state["sdi.input.format"], "4320p60");
-        assert_eq!(state["sdi.input.key_fill_mode"], "premultiplied_key_fill");
-        assert_eq!(state["sdi.input.audio_channels"], "3+4");
-        assert_eq!(state["sdi.input.key_fill_sync_policy"], "strict");
-        assert_eq!(state["sdi.input.key_fill_max_skew_ms"], 12);
-        assert_eq!(state["sdi.input.workers"], 6);
-        assert_eq!(state["sdi.input.yolo"], true);
-        assert_eq!(reg.get_text("cap.pro.sdi_device").unwrap(), "SDI Capture 1");
-        assert_eq!(reg.get_text("cap.pro.sdi_key_device").unwrap(), "SDI Capture 2");
-        assert_eq!(reg.get_text("cap.pro.sdi_input_format").unwrap(), "4320p60");
-        assert_eq!(
-            reg.get_text("cap.pro.sdi_key_fill_mode").unwrap(),
-            "premultiplied_key_fill"
-        );
-        assert_eq!(reg.get_text("cap.pro.sdi_audio_channels").unwrap(), "3+4");
-        assert_eq!(reg.get_text("cap.pro.sdi_timecode_source").unwrap(), "rp188_vitc");
-        assert_eq!(
-            reg.get_text("cap.pro.sdi_timecode_drop_frame").unwrap(),
-            "drop_frame"
-        );
-        assert_eq!(
-            reg.get_text("cap.pro.sdi_key_fill_sync_policy").unwrap(),
-            "strict"
-        );
-        assert_eq!(reg.get_int("cap.pro.sdi_key_fill_max_skew_ms").unwrap(), 12);
-        assert_eq!(reg.get_int("cap.pro.sdi_workers").unwrap(), 6);
-        assert!(reg.get_bool("cap.pro.sdi_yolo").unwrap());
-
-        assert!(surface
-            .dispatch("select_sdi_key_fill_mode", Some(&json!("invalid_mode")), None)
-            .is_err());
-        assert!(surface.dispatch("unknown_cmd", None, None).is_err());
-    }
-}

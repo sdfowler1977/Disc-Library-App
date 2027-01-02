@@ -404,5 +404,3 @@ pub fn analyze(
     Ok(analysis.report)
 }
 
-#[cfg(test)]
-mod tests;

@@ -385,11 +385,3 @@ pub fn read(path: &Path) -> Result<Option<Mapping>, String> {
     parse(movie.as_slice(), aux)
 }
 
-#[cfg(test)]
-pub fn read_spherical_meta(bytes: &[u8]) -> Option<SphericalMeta> {
-    let movie = child(bytes, b"moov")?;
-    let aux = xmp_extent(movie).and_then(|(offset, len)| {
-        xmp_layout(bytes.get(offset as usize..offset.checked_add(len)? as usize)?)
-    });
-    parse(movie, aux).ok().flatten().map(|m| m.layout)
-}

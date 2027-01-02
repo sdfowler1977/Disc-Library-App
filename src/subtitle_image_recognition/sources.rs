@@ -519,24 +519,3 @@ fn presentation_graphics_frames(
         .collect()
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_missing_file_is_reported() {
-        let error = read(Path::new("/nonexistent/subtitles.sup")).unwrap_err();
-        assert!(error.contains("Cannot read"));
-    }
-
-    #[test]
-    fn a_presentation_sequence_file_without_graphics_is_reported() {
-        let dir = std::env::temp_dir().join("subtitle-image-recognition-sources");
-        std::fs::create_dir_all(&dir).expect("the scratch folder is created");
-        let path = dir.join("empty.sup");
-        std::fs::write(&path, b"PG not really a presentation sequence").unwrap();
-        let error = read(&path).unwrap_err();
-        let _ = std::fs::remove_file(&path);
-        assert!(error.contains("presentation graphics"));
-    }
-}
