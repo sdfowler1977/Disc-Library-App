@@ -114,6 +114,9 @@ disc-library --playback-preview-thumbnails '{"action":"lookup","source":"movie.m
 disc-library --playback-preview-thumbnails '{"action":"export","source":"movie.mov","sheet_rows":4,"sheet_columns":5}'
 disc-library --playback-preview-thumbnails '{"action":"cancel","source":"movie.mov"}'
 
+# Measure and write ReplayGain tags without re-encoding the audio
+disc-library --replay-gain-tagging '{"action":"analyze","source":"track.wav"}'
+
 # Configure opt-in sleep or orderly shutdown after the conversion queue finishes
 disc-library --conversion-queue-completion-actions '{"action":"status"}'
 disc-library --conversion-queue-completion-actions '{"action":"configure","power":"sleep","countdown_seconds":60,"failed_jobs":"skip","backend":"os"}'
@@ -169,6 +172,12 @@ The ADPCM family (codes 23–26 and `0x37323632`) is mono and expands in pure Ru
 
 Request fields: `source` (required), `output` (required), `track` (default `0`; single-track only), `format` (default `auto`), `bitrate_kbps` (default `0`), `workers` (default `0` for automatic multicore chunked decoding; ADPCM decodes sequentially on one core), `resource_mode` (`auto`, `standard`, `performance`, or `yolo`), and `overwrite` (default `false`). The import report records `decode_workers_used` for the measured AU decode stage (`1` for sequential ADPCM regardless of payload size) and `workers_used` for peak worker participation across the full import job (decode plus output encoding). Standing preferences can be set via `au_import.*` settings (e.g., `--settings-set au_import.workers=4`); explicit request fields override saved defaults. Malformed, truncated, misaligned, or unsupported inputs return scoped errors, self-replacement (`output` equal to `source`) is refused, and symlinked output ancestors are rejected before decoding starts.
 
+### Core Audio Format (CAF) Audio Import
+
+Open **Operations → CAF audio import**, select a `.caf` file and choose an output path, or run `--caf-audio-import` on the command line (and `caf_audio_import` over JSON-RPC/MCP). The pure-Rust CAF reader detects files by the `caff` header, parses `'desc'`, `'data'`, `'pakt'`, `'chan'`, `'kuki'`, and `'info'` chunks (supporting both indexed `CAFStringID` offset tables and sequential NUL-terminated key/value strings), decodes linear PCM (`lpcm`, `twos`, `sowt` — 8/12/16/18/20/24/32-bit signed integers and 32/64-bit floats, big- and little-endian, packed and high-aligned unpacked) across the multicore CPU pool, and decodes G.711 mu-law/A-law, ALAC, MPEG Layer II/III, and AAC-LC sequentially.
+
+Request fields: `source` (required), `output` (required), `format` (default `auto`), `bitrate_kbps` (default `0`), `gain_db` (default `0`), `workers` (default `0` for automatic budget-driven multicore selection), `resource_mode` (`auto`, `standard`, `performance`, or `yolo`), and `overwrite` (default `false`). Parsed `'info'` metadata is returned in the import response, exposed to library indexing and `--media-metadata`, and carries `title` to the output track. Malformed or truncated chunks return scoped errors without writing partial outputs.
+
 ### Delivery Presets
 
 Choose **Operations → Delivery presets** or run `--delivery-presets` on the command line (and `delivery_presets` over JSON-RPC/MCP) to browse, customize, and validate delivery target presets without altering existing playback delivery profiles (`delivery_profiles`).
@@ -214,6 +223,14 @@ The served `actor_director_tag_search` RPC/MCP operation accepts the same `metad
 ### NFO Sidecar XML Validation
 
 When `include_nfo` is enabled in `library_search` or `actor_director_tag_search` (across the desktop UI, CLI, and JSON-RPC/MCP), sibling `<stem>.nfo` and single-movie folder `movie.nfo` credit sidecars are streamed and strictly validated against W3C XML 1.0 (Fifth Edition). In accordance with XML 1.0 Section 4.1 (`[66] CharRef`), hexadecimal numeric character references require a lowercase `x` prefix, so uppercase `&#X...;` references are rejected (for example, `&#x41;` is valid and `&#X41;` is invalid; hexadecimal digits `0-9`, `a-f`, and `A-F` after `&#x` remain accepted). Any malformed NFO sidecar is reported as a scoped entry in `nfo_errors`—including the complete offending character reference and reason—without blocking valid sibling NFO files or other library results.
+
+### ReplayGain Tagging
+
+Open **Operations → ReplayGain tagging** or run `--replay-gain-tagging` on the command line (and `replay_gain_tagging` over JSON-RPC/MCP) to measure and write ReplayGain tags without re-encoding the audio. Actions are `analyze`, `write`, `read`, `remove`, and `playback`. The measurement applies ITU-R BS.1770 K-weighting and speaker weights over gated 400 ms blocks, and writes `REPLAYGAIN_TRACK_GAIN`, `REPLAYGAIN_TRACK_PEAK`, `REPLAYGAIN_ALBUM_GAIN`, and `REPLAYGAIN_ALBUM_PEAK` losslessly into the container's own metadata (Vorbis comments for FLAC and Ogg, ID3 or APEv2 for MPEG audio, WAVE, and AIFF, freeform items for MP4 and M4A).
+
+Request fields: `action`, `source` or `sources`, `output`, `output_directory`, `in_place`, `overwrite`, `target_lufs` (default −18 LUFS), `peak_mode` (`sample` or `true_peak`), `undocumented_channels` (`equal` or `require_layout`), `playback_mode` (`track`, `album`, or `off`), `preamp_db`, `prevent_clipping`, `hardware`, `workers` (default `0` for automatic multicore sizing), and `resource_mode`. Saved defaults live under `replay_gain_tagging.*` settings; explicit request values take precedence.
+
+**Undocumented channel layouts.** A channel mask declared in the file header always decides the weights. When a track declares nothing usable past the published 1–8 channel orders, no surround is documented and no LFE is named, so ReplayGain 2.0 and ITU-R BS.1770-4 Annex 1 leave every channel at weight 1.0 and drop none: each channel counts once, and nine such channels measure 10 log10(9) ≈ 9.54 LU above the same tone on one channel because the standard sums channel powers rather than averaging them. Every such track reports `channel_weighting` beside its measurement, naming the mode, the channel count, the weight each unnamed channel received, the dropped-channel count, and the reference behind those weights. No gain is ever fabricated: a file whose layout the header never names is measured with all of its channels, or refused with a scoped error that names the channel count under `undocumented_channels: "require_layout"`. Declared layouts are unaffected either way.
 
 ### Audio Stem Separation and Voice Isolation
 

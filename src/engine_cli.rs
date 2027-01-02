@@ -8103,6 +8103,9 @@ fn operation_defaults_inner(
     if name == "audio_declipping" {
         crate::audio_declipping_media::validate_defaults(&values)?;
     }
+    if name == "four_xa_audio_import" {
+        crate::four_xa_media::validate_defaults(&values)?;
+    }
     if name == "audio_dereverberation" {
         crate::dereverberation::validate_defaults(&values)?;
     }
@@ -8111,6 +8114,9 @@ fn operation_defaults_inner(
     }
     if name == "ircam_audio_import" {
         crate::ircam_audio_import::validate_defaults(&values)?;
+    }
+    if name == "caf_audio_import" {
+        crate::caf_audio_import::validate_defaults(&values)?;
     }
     if name == "au_import" {
         crate::au_import::validate_defaults(&values)?;
@@ -9009,6 +9015,11 @@ pub fn operation_cancellable(
             let x = operation_input(name, input, false)?;
             crate::audio_declipping_media::operation(&x, Some(cancel))
         }
+        "four_xa_audio_import" => {
+            sync_memory_budget_settings()?;
+            let x = operation_input(name, input, false)?;
+            crate::four_xa_media::operation(&x, Some(cancel))
+        }
         "audio_dereverberation" => {
             sync_memory_budget_settings()?;
             let x = operation_input(name, input, false)?;
@@ -9074,6 +9085,10 @@ pub fn operation_cancellable(
         "ircam_audio_import" => {
             let x = operation_input(name, input, false)?;
             crate::ircam_audio_import::operation(&x, cancel)
+        }
+        "caf_audio_import" => {
+            let x = operation_input(name, input, false)?;
+            crate::caf_audio_import::operation(&x, cancel)
         }
         "combing_detection" => {
             sync_memory_budget_settings()?;
@@ -9499,6 +9514,10 @@ pub(crate) fn stereo_panel_defaults() -> R<Value> {
 
 pub(crate) fn ircam_panel_defaults() -> R<Value> {
     merged_operation_fields("ircam_audio_import", &json!({}), true, true)
+}
+
+pub(crate) fn caf_panel_defaults() -> R<Value> {
+    merged_operation_fields("caf_audio_import", &json!({}), true, true)
 }
 
 pub(crate) fn keyframe_panel_defaults() -> R<Value> {
@@ -10198,12 +10217,14 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
                 | "audio_phaser"
                 | "audio_stereo_widening"
                 | "ircam_audio_import"
+                | "caf_audio_import"
                 | "audio_tremolo"
                 | "au_import"
                 | "media_version_grouping"
                 | "portable_device_transfer"
                 | "bloom_effect"
                 | "audio_declipping"
+                | "four_xa_audio_import"
                 | "watch_state"
                 | "subtitle_search"
                 | "dvd_nav"
@@ -11791,6 +11812,10 @@ fn run_operation_inner(
             sync_memory_budget_settings()?;
             crate::audio_declipping_media::operation(&x, crate::net::operation_token().as_deref())
         }
+        "four_xa_audio_import" => {
+            sync_memory_budget_settings()?;
+            crate::four_xa_media::operation(&x, crate::net::operation_token().as_deref())
+        }
         "audio_dereverberation" => {
             sync_memory_budget_settings()?;
             crate::dereverberation::operation(&x, crate::net::operation_token().as_deref())
@@ -11800,6 +11825,9 @@ fn run_operation_inner(
             &x, &std::sync::atomic::AtomicBool::new(false),
         ),
         "ircam_audio_import" => crate::ircam_audio_import::operation(
+            &x, &std::sync::atomic::AtomicBool::new(false),
+        ),
+        "caf_audio_import" => crate::caf_audio_import::operation(
             &x, &std::sync::atomic::AtomicBool::new(false),
         ),
         "audio_tremolo" => {

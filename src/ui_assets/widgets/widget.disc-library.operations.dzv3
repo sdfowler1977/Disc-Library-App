@@ -4,7 +4,7 @@
   "id": "widget.disc-library.operations",
   "surface_identity": "page.disc-library.operations",
   "title": "Operations",
-  "content_digest": "sha256:6a4e16df5c69ae8276c841a4576c765ebbe372988a89eee3a6360bcc201760ac",
+  "content_digest": "sha256:8ae87e664f57fd32c60ff83645c65e170ad03949e7ee3cf06f699ea2a0ea7c3b",
   "controls": {
     "teletext_subtitles": {
       "label": "Teletext subtitles",
@@ -2043,6 +2043,7 @@
         "overwrite:bool",
         "target_lufs:float",
         "peak_mode:choice:sample|true_peak",
+        "undocumented_channels:choice:equal|require_layout",
         "playback_mode:choice:track|album|off",
         "preamp_db:float",
         "prevent_clipping:bool",
@@ -2240,6 +2241,21 @@
         "min_run:uint",
         "headroom_db:float",
         "max_lift_db:float",
+        "track:uint",
+        "workers:uint",
+        "resource_mode:choice:auto|standard|performance|yolo",
+        "overwrite:bool"
+      ]
+    },
+    "four_xa_audio_import": {
+      "label": "4X movie audio",
+      "actions": [
+        "render",
+        "analyze"
+      ],
+      "fields": [
+        "source:path",
+        "output:path",
         "track:uint",
         "workers:uint",
         "resource_mode:choice:auto|standard|performance|yolo",
@@ -5305,6 +5321,19 @@
     },
     "ircam_audio_import": {
       "label": "IRCAM audio import",
+      "fields": [
+        "source:path",
+        "output:path",
+        "format:choice:auto|wav|flac|aiff|aifc|m4a|alac|mp3|mp2|aac|ac3|ogg|opus",
+        "bitrate_kbps:uint",
+        "gain_db:float",
+        "workers:uint",
+        "resource_mode:choice:auto|standard|performance|yolo",
+        "overwrite:bool"
+      ]
+    },
+    "caf_audio_import": {
+      "label": "CAF audio import",
       "fields": [
         "source:path",
         "output:path",

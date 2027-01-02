@@ -11088,6 +11088,21 @@ fn operation_tool_audio_declipping(entry: &mut V) {
 }
 
 #[inline(never)]
+fn operation_tool_four_xa_audio_import(entry: &mut V) {
+    entry["inputSchema"]["additionalProperties"] = json!(false);
+    entry["inputSchema"]["properties"] = json!({
+        "input": {"type": ["object", "string"]},
+        "action": {"type":"string","enum":["render","analyze"]},
+        "source": {"type":"string","minLength":1},
+        "output": {"type":"string","minLength":1},
+        "track": {"type":"integer","minimum":0,"description":"Published soundtrack number (0 by default), omitted for every stream"},
+        "workers": {"type":"integer","minimum":0},
+        "resource_mode": {"type":"string","enum":["auto","standard","performance","yolo"]},
+        "overwrite": {"type":"boolean"}
+    });
+}
+
+#[inline(never)]
 fn operation_tool_audio_dereverberation(entry: &mut V) {
                 entry["inputSchema"]["additionalProperties"] = json!(false);
                 entry["inputSchema"]["properties"] = crate::dereverberation::properties();
@@ -11106,6 +11121,11 @@ fn operation_tool_audio_stereo_widening(entry: &mut V) {
 #[inline(never)]
 fn operation_tool_ircam_audio_import(entry: &mut V) {
     entry["inputSchema"] = crate::ircam_audio_import::schema();
+}
+
+#[inline(never)]
+fn operation_tool_caf_audio_import(entry: &mut V) {
+    entry["inputSchema"] = crate::caf_audio_import::schema();
 }
 
 #[inline(never)]
@@ -13397,11 +13417,13 @@ static OPERATION_TOOL_SCHEMAS: &[(&str, fn(&mut V))] = &[
     ("replay_gain_tagging", operation_tool_replay_gain_tagging),
     ("loudness_normalizer", operation_tool_loudness_normalizer),
     ("audio_declipping", operation_tool_audio_declipping),
+    ("four_xa_audio_import", operation_tool_four_xa_audio_import),
     ("audio_phaser", operation_tool_audio_phaser),
     ("audio_reverb", operation_tool_audio_reverb),
     ("audio_dereverberation", operation_tool_audio_dereverberation),
     ("audio_stereo_widening", operation_tool_audio_stereo_widening),
     ("ircam_audio_import", operation_tool_ircam_audio_import),
+    ("caf_audio_import", operation_tool_caf_audio_import),
     ("au_import", operation_tool_au_import),
     ("surround_upmix", operation_tool_surround_upmix),
     ("flanger_effect", operation_tool_flanger_effect),
@@ -13617,6 +13639,11 @@ impl App for Desktop {
             let merged = crate::engine_cli::operation_fields(k, x, false)?;
             return crate::audio_declipping_media::operation(&merged, Some(cancel));
         }
+        if k == "four_xa_audio_import" {
+            crate::engine_cli::sync_memory_budget_settings()?;
+            let merged = crate::engine_cli::operation_fields(k, x, false)?;
+            return crate::four_xa_media::operation(&merged, Some(cancel));
+        }
         if k == "vc3_codec" {
             crate::engine_cli::sync_memory_budget_settings()?;
             let merged = crate::engine_cli::operation_fields(k, x, false)?;
@@ -13694,6 +13721,10 @@ impl App for Desktop {
         if k == "ircam_audio_import" {
             let merged = crate::engine_cli::operation_fields(k, x, false)?;
             return crate::ircam_audio_import::operation(&merged, cancel);
+        }
+        if k == "caf_audio_import" {
+            let merged = crate::engine_cli::operation_fields(k, x, false)?;
+            return crate::caf_audio_import::operation(&merged, cancel);
         }
         if k == "bloom_effect" {
             let merged = crate::engine_cli::operation_fields(k, x, false)?;
