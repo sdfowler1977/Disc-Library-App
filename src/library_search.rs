@@ -1821,7 +1821,7 @@ fn index_entry(entry: &CatalogEntry, selection: &FieldSelection) -> SearchDoc {
                 other,
                 "mp3" | "mp2" | "flac" | "aac" | "ogg" | "oga" | "opus" | "wav" | "wave"
                 | "wma" | "aif" | "aiff" | "aifc" | "mka" | "amr" | "au" | "snd" | "caf"
-                | "ac3" | "eac3" | "dts" | "wv" | "ape" | "mpc" | "pcm" | "pvf"
+                | "ac3" | "eac3" | "dts" | "wv" | "ape" | "mpc" | "pcm" | "pvf" | "sf"
             ) {
                 doc.format = "audio".to_owned();
             } else if crate::media_metadata::IMAGE_EXTENSIONS.contains(&other) {

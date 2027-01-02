@@ -8,6 +8,7 @@
 //! verified TLS transport without client-identifying User-Agent headers.
 
 use base64::Engine as _;
+use crate::memory_budget::BudgetLease;
 use disc_os_ffi::pure_tls::{open_chacha20_poly1305, random_bytes, seal_chacha20_poly1305};
 use disc_os_ffi::tls_http::TlsStream;
 use serde::{Deserialize, Serialize};
@@ -18,7 +19,8 @@ use std::fs::File;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{mpsc, Mutex, MutexGuard};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 pub type R<T> = Result<T, String>;
@@ -75,6 +77,7 @@ pub const SAVED_DEFAULT_FIELDS: &[&str] = &[
     "write_nfo",
     "timeout_ms",
     "workers",
+    "source_workers",
     "metadata_source",
 ];
 
@@ -1292,10 +1295,10 @@ pub fn validate_defaults(values: &Map<String, Value>) -> R<()> {
                     .ok_or_else(|| format!("{NAME}: saved default timeout_ms must be > 0"))?;
                 let _ = n;
             }
-            "workers" => {
+            "workers" | "source_workers" => {
                 value
                     .as_u64()
-                    .ok_or_else(|| format!("{NAME}: saved default workers must be >= 0"))?;
+                    .ok_or_else(|| format!("{NAME}: saved default {key} must be >= 0"))?;
             }
             "metadata_source" => {
                 let s = value.as_str().ok_or_else(|| {
@@ -3296,6 +3299,498 @@ pub fn parse_online_json_records(value: &Value, source_name: &str) -> Vec<Online
     out
 }
 
+/// One configured metadata source fetch task for concurrent execution.
+#[derive(Debug, Clone)]
+pub struct MetadataFetchTask {
+    pub source: MetadataSource,
+    pub url: String,
+    pub timeout: Duration,
+}
+
+/// Incremental event emitted while fetching multiple metadata sources concurrently.
+#[derive(Debug, Clone)]
+pub enum ConcurrentFetchEvent {
+    Record {
+        source_index: usize,
+        record_index: usize,
+        record: OnlineTitleRecord,
+    },
+    SourceError {
+        source_index: usize,
+        source_name: String,
+        error: String,
+    },
+}
+
+/// Measured execution summary of a concurrent multi-source metadata fetch run.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ConcurrentFetchStats {
+    pub total_sources: usize,
+    pub worker_count: usize,
+    pub peak_in_flight: usize,
+    pub records_fetched: usize,
+    pub failed_sources: usize,
+}
+
+/// Cancel/progress polling interval for the concurrent-fetch consumer loop.
+///
+/// The consumer wakes on this interval while workers are still fetching so a
+/// cancellation request is noticed promptly instead of waiting for the next
+/// event. This reuses the codebase's existing cited cancellation interval:
+/// the 20 ms (1/50 s) real-time frame pace that `bitcrusher_media.rs` paces
+/// hardware playback by — the "RFC 6716 standard 20 ms interactive audio
+/// frame duration" — documented in `docs/audio-bitcrusher.md`.
+const CANCEL_POLL_INTERVAL: Duration = Duration::from_millis(20);
+
+/// Aggregate in-flight metadata memory for one concurrent fetch run, charged
+/// against the existing shared R16 memory budget as a single [`BudgetLease`].
+///
+/// Every concurrent worker draws from this one shared reservation instead of
+/// each multiplying the system ceiling: raw response bytes held by workers and
+/// parsed records queued for the caller are accounted together, so the
+/// aggregate of concurrently resident metadata bytes stays inside the shared
+/// budget at any worker count. The explicit user worker count is never capped
+/// by the budget; a worker that cannot draw enough budget fails with a
+/// truthful scoped error while the other sources continue.
+pub struct AggregateMetadataBudget {
+    state: Mutex<AggregateMetadataState>,
+}
+
+struct AggregateMetadataState {
+    lease: BudgetLease,
+    raw_bytes: u64,
+    queued_bytes: u64,
+}
+
+impl AggregateMetadataBudget {
+    /// Ledger scope identifying this run's aggregate reservation.
+    const SCOPE: &'static str = "actor-director-metadata-fetch";
+
+    /// An empty aggregate reservation; workers draw from it as they read.
+    pub fn new() -> Self {
+        Self {
+            state: Mutex::new(AggregateMetadataState {
+                lease: BudgetLease::empty(),
+                raw_bytes: 0,
+                queued_bytes: 0,
+            }),
+        }
+    }
+
+    /// Charge `bytes` of raw response memory held by a concurrent worker
+    /// against the aggregate reservation. Returns a truthful scoped error
+    /// when the aggregate exceeds the active shared memory budget.
+    pub fn charge_raw(&self, bytes: u64) -> Result<(), String> {
+        self.charge(true, bytes)
+    }
+
+    /// Charge `bytes` of parsed-record memory queued for the caller against
+    /// the same aggregate reservation.
+    pub fn charge_queued(&self, bytes: u64) -> Result<(), String> {
+        self.charge(false, bytes)
+    }
+
+    /// Release `bytes` of raw response memory once the owning source finished.
+    pub fn release_raw(&self, bytes: u64) {
+        self.release(true, bytes)
+    }
+
+    /// Release `bytes` of queued parsed-record memory once the caller
+    /// consumed them.
+    pub fn release_queued(&self, bytes: u64) {
+        self.release(false, bytes)
+    }
+
+    fn charge(&self, raw: bool, bytes: u64) -> Result<(), String> {
+        let mut state = self.lock_state();
+        if raw {
+            state.raw_bytes = state.raw_bytes.saturating_add(bytes);
+        } else {
+            state.queued_bytes = state.queued_bytes.saturating_add(bytes);
+        }
+        let total = state.raw_bytes.saturating_add(state.queued_bytes);
+        if let Err(err) = state.lease.resize(Self::SCOPE, total, false) {
+            // Roll the counters back so they mirror the retained reservation.
+            if raw {
+                state.raw_bytes = state.raw_bytes.saturating_sub(bytes);
+            } else {
+                state.queued_bytes = state.queued_bytes.saturating_sub(bytes);
+            }
+            return Err(err);
+        }
+        Ok(())
+    }
+
+    fn release(&self, raw: bool, bytes: u64) {
+        let mut state = self.lock_state();
+        if raw {
+            state.raw_bytes = state.raw_bytes.saturating_sub(bytes);
+        } else {
+            state.queued_bytes = state.queued_bytes.saturating_sub(bytes);
+        }
+        let total = state.raw_bytes.saturating_add(state.queued_bytes);
+        let _ = state.lease.resize(Self::SCOPE, total, false);
+    }
+
+    fn lock_state(&self) -> MutexGuard<'_, AggregateMetadataState> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+impl Default for AggregateMetadataBudget {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Tracks one source's raw response bytes inside the [`AggregateMetadataBudget`]
+/// and releases exactly those bytes when the source finishes (success or
+/// failure), so a failing source never leaks its draw on the shared budget.
+struct SourceRawCharge<'a> {
+    budget: &'a AggregateMetadataBudget,
+    bytes: u64,
+}
+
+impl<'a> SourceRawCharge<'a> {
+    fn new(budget: &'a AggregateMetadataBudget) -> Self {
+        Self { budget, bytes: 0 }
+    }
+
+    /// Charge `bytes` just read for this source against the aggregate budget.
+    fn charge(&mut self, bytes: u64) -> Result<(), String> {
+        self.budget.charge_raw(bytes)?;
+        self.bytes = self.bytes.saturating_add(bytes);
+        Ok(())
+    }
+}
+
+impl Drop for SourceRawCharge<'_> {
+    fn drop(&mut self) {
+        if self.bytes > 0 {
+            self.budget.release_raw(self.bytes);
+        }
+    }
+}
+
+/// Approximate in-flight heap bytes of one parsed record queued for the
+/// caller: the record struct itself plus every owned string field's UTF-8
+/// length and each actor entry.
+fn record_in_flight_bytes(record: &OnlineTitleRecord) -> u64 {
+    let mut bytes = std::mem::size_of::<OnlineTitleRecord>() as u64;
+    bytes += record.source.len() as u64;
+    bytes += record.title.len() as u64;
+    bytes += record.format.len() as u64;
+    if let Some(id) = &record.external_id {
+        bytes += id.len() as u64;
+    }
+    for entry in &record.actors {
+        bytes += entry.name.len() as u64;
+        if let Some(role) = &entry.role {
+            bytes += role.len() as u64;
+        }
+    }
+    for director in &record.directors {
+        bytes += director.len() as u64;
+    }
+    if let Some(genre) = &record.genre {
+        bytes += genre.len() as u64;
+    }
+    if let Some(plot) = &record.plot {
+        bytes += plot.len() as u64;
+    }
+    bytes
+}
+
+/// Fetch multiple metadata sources concurrently across up to `requested_workers`
+/// threads (honoring explicit user worker counts without capping them to CPU
+/// core count, bounded only by the number of source tasks; a zero-worker
+/// request still runs one worker because the pool is never empty).
+///
+/// Records and per-source errors are streamed to `on_event` on the caller's
+/// thread as soon as they arrive. One failing source emits a scoped
+/// [`ConcurrentFetchEvent::SourceError`] and never discards results from other
+/// sources.
+///
+/// The aggregate in-flight metadata memory of the whole run — raw response
+/// bytes held by every worker plus records queued for the caller — is charged
+/// against the existing shared R16 memory budget as a single
+/// [`AggregateMetadataBudget`] reservation, so the aggregate stays inside the
+/// shared budget at any worker count instead of each worker multiplying the
+/// system ceiling.
+pub fn fetch_multiple_sources_concurrent(
+    tasks: &[MetadataFetchTask],
+    requested_workers: usize,
+    cancel: Option<&AtomicBool>,
+    on_event: &mut dyn FnMut(ConcurrentFetchEvent) -> R<()>,
+) -> R<ConcurrentFetchStats> {
+    if tasks.is_empty() {
+        return Ok(ConcurrentFetchStats::default());
+    }
+    check_cancelled(cancel)?;
+
+    // The worker pool is never empty: even a zero-worker request runs one
+    // worker, and the pool is bounded only by the number of source tasks.
+    let pool = requested_workers.max(1).min(tasks.len());
+    if pool <= 1 {
+        // A single worker still draws from the same shared-budget reservation
+        // so the serial path accounts its in-flight metadata identically.
+        let budget = AggregateMetadataBudget::new();
+        let mut records_fetched = 0usize;
+        let mut failed_sources = 0usize;
+        for (source_index, task) in tasks.iter().enumerate() {
+            check_cancelled(cancel)?;
+            let mut record_index = 0usize;
+            let mut callback_err: Option<String> = None;
+            let res = fetch_online_records_streaming(
+                &task.source,
+                &task.url,
+                task.timeout,
+                cancel,
+                &mut |record| {
+                    let seq = record_index;
+                    record_index += 1;
+                    records_fetched += 1;
+                    if let Err(err) = on_event(ConcurrentFetchEvent::Record {
+                        source_index,
+                        record_index: seq,
+                        record,
+                    }) {
+                        callback_err = Some(err.clone());
+                        return Err(err);
+                    }
+                    Ok(())
+                },
+                Some(&budget),
+            );
+            if let Some(err) = callback_err {
+                return Err(err);
+            }
+            if let Err(err_msg) = res {
+                check_cancelled(cancel)?;
+                failed_sources += 1;
+                on_event(ConcurrentFetchEvent::SourceError {
+                    source_index,
+                    source_name: task.source.name.clone(),
+                    error: err_msg,
+                })?;
+            }
+        }
+        return Ok(ConcurrentFetchStats {
+            total_sources: tasks.len(),
+            worker_count: 1,
+            peak_in_flight: 1,
+            records_fetched,
+            failed_sources,
+        });
+    }
+
+    let next_index = AtomicUsize::new(0);
+    let in_flight = AtomicUsize::new(0);
+    let peak_in_flight = AtomicUsize::new(0);
+    let effective_cancel =
+        AtomicBool::new(cancel.is_some_and(|flag| flag.load(Ordering::Acquire)));
+    let (tx, rx) = mpsc::channel::<ConcurrentFetchEvent>();
+
+    // One aggregate reservation in the existing shared R16 memory budget
+    // covers the in-flight metadata of every concurrent worker, including
+    // the records queued for the caller, so the aggregate stays inside the
+    // shared budget instead of each worker multiplying the system ceiling.
+    let budget = AggregateMetadataBudget::new();
+
+    let mut spawned = 0usize;
+    let mut records_fetched = 0usize;
+    let mut failed_sources = 0usize;
+    let mut callback_err: Option<String> = None;
+
+    std::thread::scope(|scope| {
+        for _ in 0..pool {
+            let tx_worker = tx.clone();
+            let tasks_ref = tasks;
+            let next_ref = &next_index;
+            let in_flight_ref = &in_flight;
+            let peak_ref = &peak_in_flight;
+            let cancel_ref = &effective_cancel;
+            let budget_ref = &budget;
+            let ext_cancel = cancel;
+            let spawn_result = std::thread::Builder::new()
+                .name("metadata-fetch".to_owned())
+                .spawn_scoped(scope, move || loop {
+                    if cancel_ref.load(Ordering::Acquire)
+                        || ext_cancel.is_some_and(|flag| flag.load(Ordering::Acquire))
+                        || disc_os_ffi::fs::shutdown_requested()
+                    {
+                        break;
+                    }
+                    let source_index = next_ref.fetch_add(1, Ordering::Relaxed);
+                    if source_index >= tasks_ref.len() {
+                        break;
+                    }
+                    let active = in_flight_ref.fetch_add(1, Ordering::AcqRel) + 1;
+                    peak_ref.fetch_max(active, Ordering::AcqRel);
+
+                    let task = &tasks_ref[source_index];
+                    let mut record_index = 0usize;
+                    let res = fetch_online_records_streaming(
+                        &task.source,
+                        &task.url,
+                        task.timeout,
+                        Some(cancel_ref),
+                        &mut |record| {
+                            let seq = record_index;
+                            record_index += 1;
+                            // The parsed record occupies memory from the moment
+                            // it is queued for the caller until it is delivered,
+                            // so draw it from the shared aggregate budget too.
+                            budget_ref
+                                .charge_queued(record_in_flight_bytes(&record))
+                                .map_err(|err| {
+                                    format!(
+                                        "{NAME}: queued metadata records from {}: {err}",
+                                        task.source.name
+                                    )
+                                })?;
+                            tx_worker
+                                .send(ConcurrentFetchEvent::Record {
+                                    source_index,
+                                    record_index: seq,
+                                    record,
+                                })
+                                .map_err(|_| format!("{NAME}: cancelled"))
+                        },
+                        Some(budget_ref),
+                    );
+                    in_flight_ref.fetch_sub(1, Ordering::AcqRel);
+
+                    if let Err(err_msg) = res {
+                        let is_cancelled = cancel_ref.load(Ordering::Acquire)
+                            || ext_cancel.is_some_and(|flag| flag.load(Ordering::Acquire))
+                            || disc_os_ffi::fs::shutdown_requested();
+                        if !is_cancelled {
+                            let _ = tx_worker.send(ConcurrentFetchEvent::SourceError {
+                                source_index,
+                                source_name: task.source.name.clone(),
+                                error: err_msg,
+                            });
+                        }
+                    }
+                });
+            if spawn_result.is_ok() {
+                spawned += 1;
+            } else {
+                break;
+            }
+        }
+        drop(tx);
+
+        if spawned == 0 {
+            drop(rx);
+            // Graceful fallback to sequential execution on the caller thread
+            // if the OS refused every worker thread spawn.
+            for (source_index, task) in tasks.iter().enumerate() {
+                if let Err(err) = check_cancelled(cancel) {
+                    callback_err = Some(err);
+                    break;
+                }
+                let mut record_index = 0usize;
+                let mut local_cb_err: Option<String> = None;
+                let res = fetch_online_records_streaming(
+                    &task.source,
+                    &task.url,
+                    task.timeout,
+                    cancel,
+                    &mut |record| {
+                        let seq = record_index;
+                        record_index += 1;
+                        records_fetched += 1;
+                        if let Err(err) = on_event(ConcurrentFetchEvent::Record {
+                            source_index,
+                            record_index: seq,
+                            record,
+                        }) {
+                            local_cb_err = Some(err.clone());
+                            return Err(err);
+                        }
+                        Ok(())
+                    },
+                    Some(&budget),
+                );
+                if let Some(err) = local_cb_err {
+                    callback_err = Some(err);
+                    break;
+                }
+                if let Err(err_msg) = res {
+                    if let Err(err) = check_cancelled(cancel) {
+                        callback_err = Some(err);
+                        break;
+                    }
+                    failed_sources += 1;
+                    if let Err(err) = on_event(ConcurrentFetchEvent::SourceError {
+                        source_index,
+                        source_name: task.source.name.clone(),
+                        error: err_msg,
+                    }) {
+                        callback_err = Some(err);
+                        break;
+                    }
+                }
+            }
+            peak_in_flight.store(1, Ordering::Release);
+            spawned = 1;
+            return;
+        }
+
+        loop {
+            if cancel.is_some_and(|flag| flag.load(Ordering::Acquire))
+                || disc_os_ffi::fs::shutdown_requested()
+            {
+                effective_cancel.store(true, Ordering::Release);
+                callback_err = Some(format!("{NAME}: cancelled"));
+                break;
+            }
+            match rx.recv_timeout(CANCEL_POLL_INTERVAL) {
+                Ok(event) => {
+                    let queued_bytes = match &event {
+                        ConcurrentFetchEvent::Record { record, .. } => {
+                            records_fetched += 1;
+                            Some(record_in_flight_bytes(record))
+                        }
+                        ConcurrentFetchEvent::SourceError { .. } => {
+                            failed_sources += 1;
+                            None
+                        }
+                    };
+                    if let Err(err) = on_event(event) {
+                        effective_cancel.store(true, Ordering::Release);
+                        callback_err = Some(err);
+                        break;
+                    }
+                    // The record left the queue and is now owned by the
+                    // caller, so release its draw on the aggregate budget.
+                    if let Some(bytes) = queued_bytes {
+                        budget.release_queued(bytes);
+                    }
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            }
+        }
+        drop(rx);
+    });
+
+    if let Some(err) = callback_err {
+        return Err(err);
+    }
+    check_cancelled(cancel)?;
+
+    Ok(ConcurrentFetchStats {
+        total_sources: tasks.len(),
+        worker_count: spawned,
+        peak_in_flight: peak_in_flight.load(Ordering::Acquire),
+        records_fetched,
+        failed_sources,
+    })
+}
+
 /// Fetch records from a configured online metadata source (`http://`,
 /// `https://`, `file://`, or local path) and stream every parsed record to
 /// `on_record` as it arrives. Any returned error is redacted so the source
@@ -3306,13 +3801,15 @@ pub fn fetch_online_records_streaming(
     timeout: Duration,
     cancel: Option<&AtomicBool>,
     on_record: &mut dyn FnMut(OnlineTitleRecord) -> R<()>,
+    budget: Option<&AggregateMetadataBudget>,
 ) -> R<usize> {
     let secret_slice = source
         .auth_token
         .as_ref()
         .map(ProtectedCredential::expose)
         .filter(|s| !s.is_empty());
-    let result = fetch_online_records_streaming_inner(source, url, timeout, cancel, on_record);
+    let result =
+        fetch_online_records_streaming_inner(source, url, timeout, cancel, on_record, budget);
     result.map_err(|err| match secret_slice {
         Some(secret) => redact_credential_text(&err, &[secret]),
         None => err,
@@ -3325,9 +3822,14 @@ fn fetch_online_records_streaming_inner(
     timeout: Duration,
     cancel: Option<&AtomicBool>,
     on_record: &mut dyn FnMut(OnlineTitleRecord) -> R<()>,
+    budget: Option<&AggregateMetadataBudget>,
 ) -> R<usize> {
     validate_source_url(url)?;
     check_cancelled(cancel)?;
+    // This source's raw response bytes are charged against the shared
+    // aggregate budget and released exactly when this function returns,
+    // whether it succeeds or fails.
+    let mut raw_charge = budget.map(|b| SourceRawCharge::new(b));
     let (mime, mut reader) = open_metadata_stream(source, url, timeout, cancel)?;
     let format = resolve_effective_format(&source.format, &mime, url);
     let mut count = 0usize;
@@ -3352,6 +3854,11 @@ fn fetch_online_records_streaming_inner(
                     source.name
                 ));
             }
+            if let Some(charge) = raw_charge.as_mut() {
+                charge.charge(n as u64).map_err(|err| {
+                    format!("{NAME}: reading stream from {}: {err}", source.name)
+                })?;
+            }
             let trimmed = line.trim();
             if trimmed.is_empty() {
                 continue;
@@ -3368,7 +3875,7 @@ fn fetch_online_records_streaming_inner(
         return Ok(count);
     }
 
-    let bytes = read_bounded_stream(&mut reader, &source.name, cancel)?;
+    let bytes = read_bounded_stream(&mut reader, &source.name, cancel, raw_charge.as_mut())?;
     let text = String::from_utf8(bytes)
         .map_err(|_| format!("{NAME}: metadata source {} returned non-UTF-8 data", source.name))?;
     let trimmed = text.trim();
@@ -3470,6 +3977,7 @@ fn read_bounded_stream(
     reader: &mut dyn Read,
     source_name: &str,
     cancel: Option<&AtomicBool>,
+    mut charge: Option<&mut SourceRawCharge>,
 ) -> R<Vec<u8>> {
     let ceiling = crate::memory_budget::shared_policy().system_ceiling();
     let mut out = Vec::new();
@@ -3486,6 +3994,13 @@ fn read_bounded_stream(
             return Err(format!(
                 "{NAME}: response from {source_name} exceeded active memory budget"
             ));
+        }
+        // Draw these bytes from the shared aggregate budget as they arrive so
+        // the run fails truthfully instead of reading past the budget.
+        if let Some(charge) = charge.as_mut() {
+            charge.charge(n as u64).map_err(|err| {
+                format!("{NAME}: reading response from {source_name}: {err}")
+            })?;
         }
         out.extend_from_slice(&buf[..n]);
     }

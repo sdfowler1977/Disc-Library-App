@@ -5942,6 +5942,26 @@ impl SettingsRegistry {
                 },
             )?;
         }
+        if descriptor.key == "delivery_presets" {
+            let text = value.as_text().ok_or_else(|| RegistryError::Refused {
+                key: descriptor.key.to_owned(),
+                reason: "delivery_presets: saved defaults must be a JSON object string".into(),
+            })?;
+            crate::delivery_presets::validate_defaults_json(text).map_err(|reason| {
+                RegistryError::Refused {
+                    key: descriptor.key.to_owned(),
+                    reason,
+                }
+            })?;
+        }
+        if let Some(field) = descriptor.key.strip_prefix("delivery_presets.") {
+            crate::delivery_presets::validate_default_field(field, value.to_json()).map_err(
+                |reason| RegistryError::Refused {
+                    key: descriptor.key.to_owned(),
+                    reason,
+                },
+            )?;
+        }
         if let Some(field) = descriptor.key.strip_prefix("intro_credits_markers.") {
             crate::intro_credits_markers::validate_default_field(field, value.to_json())
                 .map_err(|reason| RegistryError::Refused {
@@ -6348,6 +6368,32 @@ impl SettingsRegistry {
                     });
                 }
             }
+            if d.key == "delivery_presets" {
+                match d.default.as_text() {
+                    Some(text) => {
+                        if let Err(reason) = crate::delivery_presets::validate_defaults_json(text) {
+                            findings.push(AuditFinding {
+                                key: d.key.to_owned(),
+                                reason: format!("the built-in default breaks the rule: {reason}"),
+                            });
+                        }
+                    }
+                    None => findings.push(AuditFinding {
+                        key: d.key.to_owned(),
+                        reason: "the built-in default breaks the rule: expected text".to_owned(),
+                    }),
+                }
+            }
+            if let Some(field) = d.key.strip_prefix("delivery_presets.") {
+                if let Err(reason) =
+                    crate::delivery_presets::validate_default_field(field, d.default.to_json())
+                {
+                    findings.push(AuditFinding {
+                        key: d.key.to_owned(),
+                        reason: format!("the built-in default breaks the rule: {reason}"),
+                    });
+                }
+            }
         }
         for (key, count) in counts {
             if count > 1 {
@@ -6414,6 +6460,31 @@ impl SettingsRegistry {
                         }
                         if let Some(field) = d.key.strip_prefix("audio_ducking.") {
                             if let Err(reason) = crate::audio_ducking::validate_default_field(
+                                field,
+                                value.to_json(),
+                            ) {
+                                findings.push(AuditFinding {
+                                    key: key.clone(),
+                                    reason: format!("the {label} layer breaks the rule: {reason}"),
+                                });
+                            }
+                        }
+                        if d.key == "delivery_presets" {
+                            if let Some(text) = value.as_text() {
+                                if let Err(reason) =
+                                    crate::delivery_presets::validate_defaults_json(text)
+                                {
+                                    findings.push(AuditFinding {
+                                        key: key.clone(),
+                                        reason: format!(
+                                            "the {label} layer breaks the rule: {reason}"
+                                        ),
+                                    });
+                                }
+                            }
+                        }
+                        if let Some(field) = d.key.strip_prefix("delivery_presets.") {
+                            if let Err(reason) = crate::delivery_presets::validate_default_field(
                                 field,
                                 value.to_json(),
                             ) {
@@ -7672,7 +7743,7 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
     ),
     (
         "au_import",
-        "Import Sun/NeXT AU audio (.au / .snd) detected by content: G.711 mu-law, A-law, big-endian linear PCM (8/16/24/32-bit) and IEEE float (32/64-bit) samples, preserving sample rate, channel count and sample fidelity with annotation titles, decoded across all CPU cores by default and written to any existing output format (source, output, track, format, bitrate_kbps, overwrite, workers, resource_mode)",
+        "Import Sun/NeXT AU audio (.au / .snd) detected by content: G.711 mu-law, A-law, big-endian linear PCM (8/16/24/32-bit), IEEE float (32/64-bit) and the ADPCM family the NeXT table reserves (G.726 at 2/3/4/5 bits per sample, G.722 64 kbit/s sub-band ADPCM) samples, preserving sample rate, channel count and sample fidelity with annotation titles, decoded across all CPU cores by default — an ADPCM payload is the one exception, decoding as a single sequential range — and written to any existing output format (source, output, track, format, bitrate_kbps, overwrite, workers, resource_mode)",
         r#"{"track":0,"format":"auto","bitrate_kbps":0,"workers":0,"resource_mode":"auto","overwrite":false}"#,
     ),
     (
@@ -7709,6 +7780,11 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         "audio_stereo_widening",
         "Stereo widening of an audio file or video soundtrack. Render, preview in stereo or check in mono. Width and low/mid/high multipliers use 1 for unity and 0 for mono. Bass centering uses Hz (0 off), mix ranges from 0 dry to 1 wet. Track numbers start at 0 in file order. Output extension selects the format. Workers 0 uses all available cores.",
         r#"{"width":1.25,"low_width":1.0,"mid_width":1.0,"high_width":1.0,"low_crossover_hz":250,"high_crossover_hz":2500,"bass_mono_hz":0,"mix":1.0,"meter_window_ms":400,"workers":0,"resource_mode":"auto"}"#,
+    ),
+    (
+        "ircam_audio_import",
+        "Stream import of an IRCAM sound file (.sf) into the library audio pipeline: the in-house multicore decoder reads the masked-marker header (big- or little-endian, 16-bit PCM, 32-bit PCM, 32-bit float, mu-law or A-law) and publishes the audio through the verified library writer. Output extension selects the format unless format overrides it; bitrate_kbps 0 keeps the format default; gain_db trims the imported level; workers 0 uses the automatic budget-driven multicore count. (source, output, format, bitrate_kbps, gain_db, workers, resource_mode, overwrite)",
+        r#"{"format":"auto","bitrate_kbps":0,"gain_db":0,"workers":0,"resource_mode":"auto","overwrite":false}"#,
     ),
     (
         "audio_tremolo",
@@ -7986,6 +8062,11 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         "{}",
     ),
     (
+        "delivery_presets",
+        "Delivery presets and compatibility estimation (list, catalog, plan, add, replace, remove, import, export; preset, duration_seconds, file, output, overwrite, catalog, overrides)",
+        r#"{}"#,
+    ),
+    (
         "captions",
         "Closed captions (source, output, format, frame rates, offset, overlap policy, line limits, CEA channel)",
         r#"{}"#,
@@ -8139,8 +8220,8 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
     ),
     (
         "actor_director_tag_search",
-        "Search library media by actor and director (local catalog default with optional user-triggered online metadata search through configurable sources, streaming matches, and conflict-safe credit application that preserves user edits; search, online_search, apply_credits, edit_credits, list_edits, clear_edits, sources, index, reindex)",
-        r#"{"online":false,"role":"any","match_mode":"contains","conflict_policy":"preserve_user_edits","include_nfo":true,"write_nfo":false,"timeout_ms":15000,"workers":0}"#,
+        "Search library media by actor and director (local catalog default with optional user-triggered concurrent online metadata search through configurable sources, streaming matches, and conflict-safe credit application that preserves user edits; search, online_search, apply_credits, edit_credits, list_edits, clear_edits, sources, index, reindex)",
+        r#"{"online":false,"role":"any","match_mode":"contains","conflict_policy":"preserve_user_edits","include_nfo":true,"write_nfo":false,"timeout_ms":15000,"workers":0,"source_workers":0}"#,
     ),
     (
         "media_metadata",
@@ -13429,6 +13510,26 @@ static STUDIO_SPECS_15: &[DescriptorSpec] = &[
         BOTH_MODES,
         1,
     ),
+    DescriptorSpec::new(
+        "delivery_presets.catalog",
+        "Delivery presets added or replaced at runtime",
+        ValueType::Text,
+        Unit::None,
+        DefaultSpec::Text(""),
+        Rule::Text,
+        BOTH_MODES,
+        1,
+    ),
+    DescriptorSpec::new(
+        "delivery_presets.overrides",
+        "Delivery preset override tokens saved as defaults",
+        ValueType::Text,
+        Unit::None,
+        DefaultSpec::Text(""),
+        Rule::Text,
+        BOTH_MODES,
+        1,
+    ),
 ];
 
 static STUDIO_TYPED_24: &[(&str, &str, ValueType, Unit, DefaultSpec, Rule)] = &[
@@ -14488,7 +14589,7 @@ static STUDIO_SPECS_18: &[DescriptorSpec] = &[
         "Recognized media extensions (comma-separated)",
         ValueType::Text,
         Unit::None,
-        DefaultSpec::Text("mp4,m4v,mkv,mov,webm,ts,m2ts,mts,m2t,flv,f4v,mxf,ogv,3gp,3g2,ivf,y4m,avi,wmv,asf,dv,dif,vob,ifo,bup,bik,bk2,smk,mpg,mpeg,m2v,m1v,m2p,mpv,mod,tod,trp,tp,wtv,dvr-ms,rm,rmvb,divx,xvid,nut,r3d,braw,h264,264,h265,265,hevc,av1,flac,alac,mp3,mp2,aac,m4a,m4b,wav,wave,aif,aiff,aifc,ogg,oga,opus,wma,ac3,eac3,dts,mka,caf,wv,ape,mpc,amr,pcm,au,snd,pvf"),
+        DefaultSpec::Text("mp4,m4v,mkv,mov,webm,ts,m2ts,mts,m2t,flv,f4v,mxf,ogv,3gp,3g2,ivf,y4m,avi,wmv,asf,dv,dif,vob,ifo,bup,bik,bk2,smk,mpg,mpeg,m2v,m1v,m2p,mpv,mod,tod,trp,tp,wtv,dvr-ms,rm,rmvb,divx,xvid,nut,r3d,braw,h264,264,h265,265,hevc,av1,flac,alac,mp3,mp2,aac,m4a,m4b,wav,wave,aif,aiff,aifc,ogg,oga,opus,wma,ac3,eac3,dts,mka,caf,wv,ape,mpc,amr,pcm,sf,au,snd,pvf"),
         Rule::Text,
         BOTH_MODES,
         4,
@@ -15746,6 +15847,16 @@ static STUDIO_SPECS_19: &[DescriptorSpec] = &[
     DescriptorSpec::new(
         "library.credits.workers",
         "Parallel workers for actor and director tag indexing and search (zero for automatic)",
+        ValueType::Int,
+        Unit::Count,
+        DefaultSpec::Int(0),
+        Rule::NonNegative,
+        BOTH_MODES,
+        3,
+    ),
+    DescriptorSpec::new(
+        "library.credits.source_workers",
+        "Parallel workers for concurrent online metadata source fetching (zero uses automatic or library.credits.workers)",
         ValueType::Int,
         Unit::Count,
         DefaultSpec::Int(0),

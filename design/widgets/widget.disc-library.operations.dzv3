@@ -4,7 +4,7 @@
   "id": "widget.disc-library.operations",
   "surface_identity": "page.disc-library.operations",
   "title": "Operations",
-  "content_digest": "sha256:e19f1a74c88a7aeb2a4c48b6bda878954c5513f1f9e0e43b523cb0e15455c1d7",
+  "content_digest": "sha256:8ed4aed201c920c79d4206783cedd0a1b325cc1543781d5fa16afea080178e46",
   "controls": {
     "teletext_subtitles": {
       "label": "Teletext subtitles",
@@ -3299,6 +3299,40 @@
         "markers:list:kind.text|frame.uint|end_frame.uint|label.text"
       ]
     },
+    "delivery_presets": {
+      "label": "Delivery presets",
+      "actions": [
+        "list",
+        "catalog",
+        "plan",
+        "add",
+        "replace",
+        "remove",
+        "import",
+        "export"
+      ],
+      "fields": [
+        "preset:text",
+        "duration_seconds:float",
+        "file:path",
+        "output:path",
+        "overwrite:bool",
+        "id:text",
+        "label:text",
+        "target:choice:file|dvd|bluray|bluray-uhd",
+        "container:text",
+        "video.width:uint",
+        "video.height:uint",
+        "video.frame_rate:text",
+        "video.codec:text",
+        "video.bitrate_bps:uint",
+        "video.gop_seconds:float",
+        "audio.codec:text",
+        "audio.channels:uint",
+        "audio.sample_rate_hz:uint",
+        "audio.bitrate_bps:uint"
+      ]
+    },
     "live_chapter_markers": {
       "label": "Chapter markers",
       "actions": [
@@ -4197,6 +4231,7 @@
         "year_max:int",
         "online:bool",
         "metadata_source:text",
+        "metadata_sources:array",
         "source_url:text",
         "source_format:text",
         "source_auth_header:text",
@@ -4215,6 +4250,7 @@
         "limit:uint",
         "offset:uint",
         "workers:uint",
+        "source_workers:uint",
         "refresh:text",
         "source_action:text",
         "source_name:text",
@@ -5121,6 +5157,19 @@
         "report:path"
       ]
     },
+    "ircam_audio_import": {
+      "label": "IRCAM audio import",
+      "fields": [
+        "source:path",
+        "output:path",
+        "format:choice:auto|wav|flac|aiff|aifc|m4a|alac|mp3|mp2|aac|ac3|ogg|opus",
+        "bitrate_kbps:uint",
+        "gain_db:float",
+        "workers:uint",
+        "resource_mode:choice:auto|standard|performance|yolo",
+        "overwrite:bool"
+      ]
+    },
     "save_locations": {
       "label": "Save locations",
       "description": "Direct audio-only and video conversion outputs to separate folders. Empty locations keep the existing output location as the default.",
@@ -5284,7 +5333,7 @@
     },
     "au_import": {
       "label": "AU audio import",
-      "description": "Import Sun/NeXT AU audio (.au / .snd) detected by content: mu-law, A-law, linear PCM and float samples keep their sample rate, channel count and fidelity.",
+      "description": "Import Sun/NeXT AU audio (.au / .snd) detected by content: mu-law, A-law, linear PCM, float and G.726/G.722 ADPCM samples keep their sample rate, channel count and fidelity.",
       "fields": [
         "source:path",
         "output:path",

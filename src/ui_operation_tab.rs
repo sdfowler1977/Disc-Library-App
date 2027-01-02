@@ -1263,6 +1263,204 @@ fn format_recording_pause_lines(response: &OperationValue) -> Vec<String> {
     lines
 }
 
+fn format_delivery_presets_lines(response: &OperationValue) -> Vec<String> {
+    let mut lines = Vec::new();
+    let action = response["action"].as_str().unwrap_or("list");
+    let count = response["count"].as_u64().unwrap_or_default();
+    match action {
+        "list" | "catalog" => {
+            push_wrapped(
+                &mut lines,
+                format!("Delivery presets: {count} in the catalog."),
+            );
+            for preset in response["presets"].as_array().into_iter().flatten() {
+                push_wrapped(&mut lines, format_delivery_preset_line(preset));
+            }
+        }
+        "plan" => {
+            let preset = response.get("preset").filter(|value| value.is_object());
+            let length = response["estimate"]["duration_seconds"]
+                .as_f64()
+                .map(|seconds| format!("{seconds} seconds"))
+                .unwrap_or_else(|| "an unknown length".to_owned());
+            push_wrapped(
+                &mut lines,
+                format!(
+                    "Plan for {} over {length}.",
+                    preset
+                        .and_then(|value| value["label"].as_str())
+                        .unwrap_or("a preset")
+                ),
+            );
+            if let Some(preset) = preset {
+                push_wrapped(&mut lines, format_delivery_preset_line(preset));
+            }
+            if let Some(estimate) = response.get("estimate").filter(|value| value.is_object()) {
+                push_wrapped(
+                    &mut lines,
+                    format!(
+                        "Size: {} picture, {} soundtrack, {} total; {} frames in a picture group.",
+                        format_byte_count(estimate["video_bytes"].as_u64().unwrap_or_default()),
+                        format_byte_count(estimate["audio_bytes"].as_u64().unwrap_or_default()),
+                        format_byte_count(estimate["total_bytes"].as_u64().unwrap_or_default()),
+                        estimate["gop_frames"].as_u64().unwrap_or_default(),
+                    ),
+                );
+            }
+            if let Some(report) = response.get("compatibility").filter(|value| value.is_object()) {
+                let verdict = if report["compatible"].as_bool().unwrap_or(false) {
+                    "carries every published limit"
+                } else {
+                    "reaches past a published limit"
+                };
+                push_wrapped(
+                    &mut lines,
+                    format!(
+                        "{}: {verdict}.",
+                        report["preset"].as_str().unwrap_or("the delivery")
+                    ),
+                );
+                for check in report["checks"].as_array().into_iter().flatten() {
+                    let state = if check["compatible"].as_bool().unwrap_or(false) {
+                        "carried"
+                    } else {
+                        "past"
+                    };
+                    push_wrapped(
+                        &mut lines,
+                        format!(
+                            "  {} ({state}): {}",
+                            check["field"].as_str().unwrap_or("a field"),
+                            check["detail"].as_str().unwrap_or("")
+                        ),
+                    );
+                }
+            }
+        }
+        "add" | "replace" | "remove" => {
+            let preset = response.get("preset").filter(|value| value.is_object());
+            let (verb, tail) = match action {
+                "add" => ("added", "in the catalog"),
+                "replace" => ("replaced", "in the catalog"),
+                _ => ("removed", "left in the catalog"),
+            };
+            push_wrapped(
+                &mut lines,
+                format!(
+                    "Delivery preset {verb}: {} — {count} {tail}.",
+                    preset
+                        .and_then(|value| value["label"].as_str())
+                        .unwrap_or("a preset")
+                ),
+            );
+            if let Some(preset) = preset {
+                push_wrapped(&mut lines, format_delivery_preset_line(preset));
+            }
+        }
+        "import" => {
+            let imported = response["imported"].as_u64().unwrap_or_else(|| {
+                let before = response["count_before"].as_u64().unwrap_or(count);
+                count.saturating_sub(before)
+            });
+            push_wrapped(
+                &mut lines,
+                format!(
+                    "Delivery presets imported from {}: {imported} presets loaded, {count} in the catalog.",
+                    response["file"].as_str().unwrap_or("the catalog file"),
+                ),
+            );
+        }
+        "export" => {
+            if let Some(output) = response["output"]
+                .as_str()
+                .filter(|path| !path.trim().is_empty())
+            {
+                push_wrapped(
+                    &mut lines,
+                    format!(
+                        "Delivery presets exported to {output}: {} bytes, {count} presets.",
+                        response["bytes"].as_u64().unwrap_or_default(),
+                    ),
+                );
+            } else {
+                let catalog_text = response["catalog"].as_str().unwrap_or("");
+                let bytes = response["bytes"]
+                    .as_u64()
+                    .unwrap_or(catalog_text.len() as u64);
+                push_wrapped(
+                    &mut lines,
+                    format!(
+                        "Delivery presets exported inline ({count} presets, {bytes} bytes)."
+                    ),
+                );
+                if let Ok(parsed) = serde_json::from_str::<OperationValue>(catalog_text) {
+                    for preset in parsed["presets"].as_array().into_iter().flatten() {
+                        push_wrapped(&mut lines, format_delivery_preset_line(preset));
+                    }
+                }
+            }
+        }
+        _ => {
+            push_wrapped(
+                &mut lines,
+                format!("Delivery presets: {count} in the catalog."),
+            );
+        }
+    }
+    lines
+}
+
+fn format_delivery_preset_line(preset: &OperationValue) -> String {
+    let video = preset.get("video").filter(|value| value.is_object());
+    let audio = preset.get("audio").filter(|value| value.is_object());
+    format!(
+        "  {} — {} · {} · {} · {}×{} @ {} · {} at {} · {} {} channels at {} · GOP {} seconds",
+        preset["id"].as_str().unwrap_or("a preset"),
+        preset["label"].as_str().unwrap_or("unnamed"),
+        preset["target"].as_str().unwrap_or("a target"),
+        preset["container"].as_str().unwrap_or("a container"),
+        video
+            .and_then(|value| value["width"].as_u64())
+            .unwrap_or_default(),
+        video
+            .and_then(|value| value["height"].as_u64())
+            .unwrap_or_default(),
+        video
+            .and_then(|value| value["frame_rate"].as_str())
+            .unwrap_or("a frame rate"),
+        video
+            .and_then(|value| value["codec"].as_str())
+            .unwrap_or("a codec"),
+        format_delivery_bitrate(
+            video
+                .and_then(|value| value["bitrate_bps"].as_u64())
+                .unwrap_or_default()
+        ),
+        audio
+            .and_then(|value| value["codec"].as_str())
+            .unwrap_or("a codec"),
+        audio
+            .and_then(|value| value["channels"].as_u64())
+            .unwrap_or_default(),
+        format_delivery_bitrate(
+            audio
+                .and_then(|value| value["bitrate_bps"].as_u64())
+                .unwrap_or_default()
+        ),
+        video
+            .and_then(|value| value["gop_seconds"].as_f64())
+            .unwrap_or_default(),
+    )
+}
+
+fn format_delivery_bitrate(bitrate_bps: u64) -> String {
+    if bitrate_bps >= 1_000_000 {
+        format!("{:.1} Mbit/s", bitrate_bps as f64 / 1_000_000.0)
+    } else {
+        format!("{:.0} kbit/s", bitrate_bps as f64 / 1_000.0)
+    }
+}
+
 fn format_studio_status_lines(response: &OperationValue) -> Vec<String> {
     let mut lines = Vec::new();
     let mode = response
@@ -6534,6 +6732,24 @@ fn wave64_readout(response: &OperationValue) -> Vec<String> {
         if let Some(output) = response["output"].as_str() {
             push_wrapped(&mut lines, format!("Saved {}", stereo_filename(output)));
         }
+    }
+    lines
+}
+
+fn ircam_readout(response: &OperationValue) -> Vec<String> {
+    let mut lines = vec![
+        format!("IRCAM import   ·   {}   ·   {} endian   ·   gain {} dB",
+            response["encoding"].as_str().unwrap_or_default(),
+            response["endianness"].as_str().unwrap_or_default(),
+            response["gain_db"].as_f64().unwrap_or_default()),
+        format!("Track {} ch   ·   {} Hz   ·   {} frames   ·   {:.3} s",
+            response["channels"], response["sample_rate"], response["frames"],
+            response["duration_ms"].as_f64().unwrap_or_default() / 1000.0),
+        format!("{} audio tracks   ·   {} workers   ·   {} ms",
+            response["audio_tracks"], response["workers"], response["elapsed_ms"]),
+    ];
+    if let Some(output) = response["output"].as_str() {
+        push_wrapped(&mut lines, format!("Saved {}", stereo_filename(output)));
     }
     lines
 }
@@ -13280,6 +13496,23 @@ fn operation_result_lines(
                             "Scope: {scope}   ·   Local matches: {matched}   ·   Online matches: {online_matched}   ·   Streamed: {streamed}   ·   Workers: {workers}"
                         ),
                     );
+                    let active_source_workers = resp["active_source_workers"].as_u64().unwrap_or(0);
+                    if active_source_workers > 0 {
+                        let source_workers = resp["source_workers"].as_u64().unwrap_or(workers);
+                        let peak_concurrent =
+                            resp["peak_concurrent_sources"].as_u64().unwrap_or(0);
+                        let queried_count = resp["queried_sources"]
+                            .as_array()
+                            .map(|a| a.len())
+                            .unwrap_or(0);
+                        let status = resp["online_status"].as_str().unwrap_or("queried");
+                        push_wrapped(
+                            &mut lines,
+                            format!(
+                                "Sources: {queried_count} ({status})   ·   Source workers: {source_workers} ({active_source_workers} active, peak {peak_concurrent} concurrent)"
+                            ),
+                        );
+                    }
                     for err in resp["source_errors"].as_array().into_iter().flatten() {
                         let src = err["source"].as_str().unwrap_or("source");
                         let msg = err["error"].as_str().unwrap_or("error");
@@ -14345,6 +14578,9 @@ fn operation_result_lines(
         if kind == "wave64_import" {
             return Some((wave64_readout(resp), "Page"));
         }
+        if kind == "ircam_audio_import" {
+            return Some((ircam_readout(resp), "Page"));
+        }
         if kind == "audio_tremolo" {
             return Some((format_tremolo_lines(resp), "Page"));
         }
@@ -14599,6 +14835,12 @@ fn operation_result_lines(
         }
         if kind == "video_stabilizer" {
             let lines = format_video_stabilizer_lines(resp);
+            if !lines.is_empty() {
+                return Some((lines, "Details"));
+            }
+        }
+        if kind == "delivery_presets" {
+            let lines = format_delivery_presets_lines(resp);
             if !lines.is_empty() {
                 return Some((lines, "Details"));
             }
@@ -15025,6 +15267,7 @@ fn operation_result_lines(
                 | "animated_gif"
                 | "render_delay"
                 | "source_scroll"
+                | "delivery_presets"
                 | "streaming_outputs"
                 | "transport_rist"
                 | "stream_health"
@@ -16099,6 +16342,7 @@ struct OperationPanel {
     generation: Option<std::sync::Arc<crate::generation_loss_operation::Progress>>,
     stereo_cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     wave64_cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    ircam_cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     subtitle_search_cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     subtitle_library: Vec<OperationValue>,
     subtitle_cues: Vec<crate::captions_engine::Cue>,
@@ -16155,6 +16399,9 @@ impl Drop for OperationPanel {
             cancel.store(true, std::sync::atomic::Ordering::Release);
         }
         if let Some(cancel) = &self.wave64_cancel {
+            cancel.store(true, std::sync::atomic::Ordering::Release);
+        }
+        if let Some(cancel) = &self.ircam_cancel {
             cancel.store(true, std::sync::atomic::Ordering::Release);
         }
         if let Some(cancel) = &self.subtitle_search_cancel {
@@ -16336,6 +16583,7 @@ impl Default for OperationPanel {
             generation: None,
             stereo_cancel: None,
             wave64_cancel: None,
+            ircam_cancel: None,
             subtitle_search_cancel: None,
             subtitle_library: Vec::new(),
             subtitle_cues: Vec::new(),
@@ -17408,6 +17656,52 @@ impl OperationPanel {
             let allowed = crate::library_playlists::allowed_fields_for_action(self.action)
                 .unwrap_or_default();
             fields.retain(|spec| allowed.contains(&spec.split(':').next().unwrap_or_default()));
+        } else if self.kind == "delivery_presets" {
+            fields.retain(|spec| {
+                let key = spec.split(':').next().unwrap_or_default();
+                match self.action {
+                    "list" | "catalog" => false,
+                    "plan" => matches!(
+                        key,
+                        "preset"
+                            | "duration_seconds"
+                            | "label"
+                            | "target"
+                            | "container"
+                            | "video.width"
+                            | "video.height"
+                            | "video.frame_rate"
+                            | "video.codec"
+                            | "video.bitrate_bps"
+                            | "video.gop_seconds"
+                            | "audio.codec"
+                            | "audio.channels"
+                            | "audio.sample_rate_hz"
+                            | "audio.bitrate_bps"
+                    ),
+                    "add" | "replace" => matches!(
+                        key,
+                        "id"
+                            | "label"
+                            | "target"
+                            | "container"
+                            | "video.width"
+                            | "video.height"
+                            | "video.frame_rate"
+                            | "video.codec"
+                            | "video.bitrate_bps"
+                            | "video.gop_seconds"
+                            | "audio.codec"
+                            | "audio.channels"
+                            | "audio.sample_rate_hz"
+                            | "audio.bitrate_bps"
+                    ),
+                    "remove" => key == "preset",
+                    "import" => key == "file",
+                    "export" => matches!(key, "output" | "overwrite"),
+                    _ => false,
+                }
+            });
         } else if self.kind == "disc_mastering" {
             fields.retain(|spec| {
                 let key = spec.split(':').next().unwrap_or_default();
@@ -17911,7 +18205,9 @@ impl OperationPanel {
             self.remap_defaults[key].as_str().unwrap_or("")
         } else if raw.is_empty() && self.kind == "audio_vibrato" {
             self.remap_defaults[key].as_str().unwrap_or("")
-        } else if raw.is_empty() && self.kind == "wave64_import" {
+        } else if raw.is_empty()
+            && (self.kind == "wave64_import" || self.kind == "ircam_audio_import")
+        {
             self.remap_defaults[key].as_str().unwrap_or("auto")
         } else if raw.is_empty() && self.kind == "conversion_profiles" {
             match key {
@@ -17977,6 +18273,7 @@ impl OperationPanel {
                 | "generation_loss_detection"
                 | "audio_stereo_widening"
                 | "wave64_import"
+                | "ircam_audio_import"
         ) && editing == "output")
             || (self.kind == "replay_gain_tagging"
                 && matches!(editing.as_str(), "source" | "output" | "output_directory"))
@@ -18062,6 +18359,7 @@ impl OperationPanel {
                 | "media_version_grouping"
                 | "library_tag_naming"
                 | "portable_device_transfer"
+                | "delivery_presets"
                 | "captions"
                 | "timecode_slate"
                 | "animated_gif"
@@ -18360,7 +18658,7 @@ impl OperationPanel {
                 "choice" if self.kind == "library_export" && key == "kinds" => {
                     OperationValue::String(raw.to_owned())
                 }
-                "array" if self.kind == "actor_director_tag_search" && matches!(key, "actors" | "directors") => {
+                "array" if self.kind == "actor_director_tag_search" && matches!(key, "actors" | "directors" | "metadata_sources") => {
                     if raw.trim_start().starts_with('[') {
                         serde_json::from_str::<OperationValue>(raw)
                             .map_err(|e| format!("{key} must be valid JSON array or comma-separated names: {e}"))?
@@ -18735,6 +19033,52 @@ impl OperationPanel {
                             | "genre"
                             | "year"
                     ),
+                    _ => false,
+                };
+                if !keep {
+                    continue;
+                }
+            }
+            if self.kind == "delivery_presets" {
+                let keep = match self.action {
+                    "plan" => matches!(
+                        key,
+                        "preset"
+                            | "duration_seconds"
+                            | "label"
+                            | "target"
+                            | "container"
+                            | "video.width"
+                            | "video.height"
+                            | "video.frame_rate"
+                            | "video.codec"
+                            | "video.bitrate_bps"
+                            | "video.gop_seconds"
+                            | "audio.codec"
+                            | "audio.channels"
+                            | "audio.sample_rate_hz"
+                            | "audio.bitrate_bps"
+                    ),
+                    "add" | "replace" => matches!(
+                        key,
+                        "id"
+                            | "label"
+                            | "target"
+                            | "container"
+                            | "video.width"
+                            | "video.height"
+                            | "video.frame_rate"
+                            | "video.codec"
+                            | "video.bitrate_bps"
+                            | "video.gop_seconds"
+                            | "audio.codec"
+                            | "audio.channels"
+                            | "audio.sample_rate_hz"
+                            | "audio.bitrate_bps"
+                    ),
+                    "remove" => key == "preset",
+                    "import" => key == "file",
+                    "export" => matches!(key, "output" | "overwrite"),
                     _ => false,
                 };
                 if !keep {
@@ -19355,6 +19699,90 @@ impl OperationPanel {
                     }
                 }
                 values.insert("timecode".into(), OperationValue::Object(timecode));
+            }
+        }
+        if self.kind == "delivery_presets" {
+            // The panel carries one flat field per preset property. A plan
+            // turns every property the operator filled in into an override
+            // token on the preset it names; an add or a replace assembles the
+            // properties back into the nested preset object the catalog reads.
+            const PRESET_FIELDS: [&str; 13] = [
+                "label",
+                "target",
+                "container",
+                "video.width",
+                "video.height",
+                "video.frame_rate",
+                "video.codec",
+                "video.bitrate_bps",
+                "video.gop_seconds",
+                "audio.codec",
+                "audio.channels",
+                "audio.sample_rate_hz",
+                "audio.bitrate_bps",
+            ];
+            match self.action {
+                "plan" => {
+                    let preset = values
+                        .remove("preset")
+                        .and_then(|value| value.as_str().map(str::to_owned))
+                        .filter(|id| !id.trim().is_empty())
+                        .ok_or("Enter the preset the plan estimates")?;
+                    let duration = values
+                        .remove("duration_seconds")
+                        .ok_or("Enter the program length the plan estimates")?;
+                    let mut overrides = Vec::new();
+                    for field in PRESET_FIELDS {
+                        if let Some(value) = values.remove(field) {
+                            let rendered = match value.as_str() {
+                                Some(text) => text.to_owned(),
+                                None => value.to_string(),
+                            };
+                            overrides.push(OperationValue::from(format!(
+                                "{preset}.{field}={rendered}"
+                            )));
+                        }
+                    }
+                    values.clear();
+                    values.insert("action".into(), OperationValue::from("plan"));
+                    values.insert("preset".into(), OperationValue::from(preset));
+                    values.insert("duration_seconds".into(), duration);
+                    if !overrides.is_empty() {
+                        values.insert("overrides".into(), OperationValue::Array(overrides));
+                    }
+                }
+                "add" | "replace" => {
+                    let mut preset = serde_json::Map::new();
+                    for field in ["id", "label", "target", "container"] {
+                        if let Some(value) = values.remove(field) {
+                            preset.insert(field.to_owned(), value);
+                        }
+                    }
+                    let blocks: [(&str, &[&str]); 2] = [
+                        ("video", &PRESET_FIELDS[3..9]),
+                        ("audio", &PRESET_FIELDS[9..]),
+                    ];
+                    for (block, fields) in blocks {
+                        let mut nested = serde_json::Map::new();
+                        for field in fields {
+                            if let Some(value) = values.remove(*field) {
+                                let leaf =
+                                    field.rsplit_once('.').map_or(*field, |(_, tail)| tail);
+                                nested.insert(leaf.to_owned(), value);
+                            }
+                        }
+                        if !nested.is_empty() {
+                            preset.insert(block.to_owned(), OperationValue::Object(nested));
+                        }
+                    }
+                    values.clear();
+                    values.insert("action".into(), OperationValue::from(self.action));
+                    values.insert("preset".into(), OperationValue::Object(preset));
+                }
+                // A list and a catalog carry no fields; a remove carries the
+                // preset it names, an import the file it reads and an export
+                // the file it writes.
+                _ => {}
             }
         }
         if self.kind == "hotkey_macros" {
@@ -20308,6 +20736,13 @@ impl App {
             }
             return Ok(());
         }
+        if key == "op:cancel-ircam" {
+            if let Some(cancel) = &self.operation.ircam_cancel {
+                cancel.store(true, std::sync::atomic::Ordering::Release);
+                self.operation.result = "Cancelling…".into();
+            }
+            return Ok(());
+        }
         if key == "op:cancel-faded-color" {
             if let Some(stop) = &self.operation.restoration_stop {
                 stop.store(true, std::sync::atomic::Ordering::Release);
@@ -21066,7 +21501,8 @@ impl App {
                 "probe"
             } else if matches!(
                 value,
-                "streaming_outputs"
+                "delivery_presets"
+                    | "streaming_outputs"
                     | "restore_presets"
                     | "scene_collections"
                     | "conversion_profiles"
@@ -21171,6 +21607,11 @@ impl App {
                 self.operation.workers.clear();
                 self.operation.bitrate.clear();
                 crate::engine_cli::wave64_panel_defaults()?
+            } else if value == "ircam_audio_import" {
+                self.operation.output.clear();
+                self.operation.workers.clear();
+                self.operation.bitrate.clear();
+                crate::engine_cli::ircam_panel_defaults()?
             } else if value == "audio_tremolo" {
                 self.operation.workers.clear();
                 self.operation.bitrate.clear();
@@ -22939,6 +23380,10 @@ impl App {
                 "measure" => "measure",
                 "grade" => "grade",
                 "export_lut" => "export_lut",
+                "catalog" => "catalog",
+                "replace" => "replace",
+                "import" => "import",
+                "export" => "export",
                 "targets" => "targets",
                 "open" => "open",
                 "render_frame" => "render_frame",
@@ -22986,6 +23431,11 @@ impl App {
                     None => return Err("Unknown action".into()),
                 },
             };
+            if self.operation.kind == "delivery_presets" {
+                self.operation.fields.clear();
+                self.operation.id.clear();
+                self.operation.output.clear();
+            }
             self.operation.action_explicit = true;
             if self.operation.kind == "job_notifications" && value == "history" {
                 return self.operation_action_inner("op:execute");
@@ -23169,6 +23619,7 @@ impl App {
             ) && field == "output";
             let declipped = self.operation.kind == "audio_declipping" && field == "output";
             let stereo = self.operation.kind == "audio_stereo_widening" && field == "output";
+            let ircam_output = self.operation.kind == "ircam_audio_import" && field == "output";
             let album_folder =
                 self.operation.kind == "replay_gain_tagging" && field == "output_directory";
             let analysis_report = self.operation.kind == "combing_detection" && field == "report";
@@ -23224,6 +23675,8 @@ impl App {
                 "Choose the output folder".into()
             } else if stereo {
                 "Choose an output folder".into()
+            } else if ircam_output {
+                "Choose the output file".into()
             } else if movie {
                 "Choose the movie folder".into()
             } else if color_report || timecode_report || generation_report || analysis_report {
@@ -23275,6 +23728,15 @@ impl App {
                     let stem = src.file_stem().and_then(|s| s.to_str()).unwrap_or("Audio");
                     let ext = src.extension().and_then(|s| s.to_str()).unwrap_or("wav");
                     path.push(format!("{stem}-stereo.{ext}"));
+                    self.operation.fields.remove("overwrite");
+                } else if ircam_output {
+                    let source = std::path::Path::new(&self.operation.source);
+                    let stem = source.file_stem().and_then(|s| s.to_str()).unwrap_or("Audio");
+                    let ext = match self.operation.display_choice("format") {
+                        "" | "auto" => "wav",
+                        format => format,
+                    };
+                    path.push(format!("{stem}-import.{ext}"));
                     self.operation.fields.remove("overwrite");
                 } else if self.operation.kind == "keyframe_restoration" && movie {
                     let stem = std::path::Path::new(&self.operation.source)
@@ -23439,6 +23901,7 @@ impl App {
                     | "generation_loss_detection"
                     | "audio_stereo_widening"
                     | "wave64_import"
+                    | "ircam_audio_import"
             ) {
                 // A retry must never silently replace a completed recording.
                 self.operation.fields.remove("overwrite");
@@ -23623,6 +24086,12 @@ impl App {
                     let result = crate::engine_cli::operation_input(&name, &payload, true)
                         .and_then(|x| crate::wave64::operation(&x, &cancel));
                     let _ = tx.send(result);
+                });
+            } else if name == "ircam_audio_import" {
+                let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+                self.operation.ircam_cancel = Some(cancel.clone());
+                thread::spawn(move || {
+                    let _ = tx.send(crate::engine_cli::operation_cancellable(&name, &payload, &cancel));
                 });
             } else if name == "faded_color_restoration" {
                 let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -24042,6 +24511,15 @@ impl App {
                 "overwrite" => "Keep the existing file".into(),
                 _ => format!("Default   {default}"),
             }
+        } else if self.operation.kind == "ircam_audio_import" {
+            let default = &self.operation.remap_defaults[key];
+            match key {
+                "source" => "IRCAM sound file (.sf)".into(),
+                "output" => "New file path".into(),
+                "bitrate_kbps" if default == 0 => "Automatic".into(),
+                "workers" if default == 0 => "All available cores".into(),
+                _ => format!("Default   {default}"),
+            }
         } else if self.operation.kind == "bloom_effect" {
             let default = &self.operation.remap_defaults[key];
             match key {
@@ -24274,6 +24752,7 @@ impl App {
                         | "generation_loss_detection"
                         | "audio_stereo_widening"
                         | "wave64_import"
+                        | "ircam_audio_import"
                 )
                 || (self.operation.kind == "library_export"
                     && self.operation.action != "embed_art"));
@@ -24340,7 +24819,7 @@ impl App {
                 &hint
             } else if let Some(path) = &compact_path {
                 path
-            } else if self.operation.kind == "audio_stereo_widening"
+            } else if matches!(self.operation.kind, "audio_stereo_widening" | "ircam_audio_import")
                 && path_field
                 && !active
                 && value.chars().count() as i32 * 10 > entry_width - 16
@@ -25193,6 +25672,7 @@ impl App {
                 self.operation.versions.cancel = None;
                 self.operation.stereo_cancel = None;
                 self.operation.wave64_cancel = None;
+                self.operation.ircam_cancel = None;
                 self.operation.restoration_stop = None;
                 self.operation.phaser_stop = None;
                 self.operation.bloom_cancel = None;
@@ -26459,7 +26939,7 @@ impl App {
         // says it rather than repeating the chooser's own instruction.
         let hint = match (self.operation.kind, self.operation.action) {
             ("keyframe_restoration", _) => "Choose keyframes or start at each shot. Corrections follow motion until the next scene cut.",
-            ("actor_director_tag_search", "online_search") => "Query a configured metadata source explicitly by actor, director or title. Local library files remain untouched.",
+            ("actor_director_tag_search", "online_search") => "Query configured metadata sources concurrently by actor, director or title. Local library files remain untouched.",
             ("actor_director_tag_search", "apply_credits") => "Apply selected online credits to a library item. Existing user edits are preserved unless overwrite is explicitly confirmed.",
             ("actor_director_tag_search", "edit_credits") => "Save manual actor and director credits on a library item and mark them as protected user edits.",
             ("actor_director_tag_search", "sources") => "List, add or remove configured online metadata sources for optional credit lookup.",
@@ -27349,16 +27829,12 @@ impl App {
                 } else if self.operation.kind == "audio_stereo_widening" {
                     let caption = if key == "hardware" { "Play on device" } else { "Replace output" };
                     format!("{caption}   ·   {}", if enabled { "On" } else { "Off" })
-                } else if self.operation.kind == "audio_phaser" && key == "overwrite" {
-                    format!(
-                        "Replace existing file  ·  {}",
-                        if enabled { "On" } else { "Off" }
-                    )
-                } else if self.operation.kind == "wave64_import" && key == "overwrite" {
-                    format!(
-                        "Replace existing file  ·  {}",
-                        if enabled { "On" } else { "Off" }
-                    )
+                } else if (self.operation.kind == "audio_phaser"
+                    || self.operation.kind == "wave64_import"
+                    || self.operation.kind == "ircam_audio_import")
+                    && key == "overwrite"
+                {
+                    format!("Replace existing file  ·  {}", if enabled { "On" } else { "Off" })
                 } else if self.operation.kind == "audio_tremolo" {
                     format!(
                         "Replace existing file  ·  {}",
@@ -27525,6 +28001,8 @@ impl App {
                         ("replay_gain_tagging", "resource_mode") => "Resource mode".into(),
                         ("replay_gain_tagging", "peak_mode") => "Peak measurement".into(),
                         ("replay_gain_tagging", "playback_mode") => "Saved gain".into(),
+                        ("ircam_audio_import", "format") => "Output format".into(),
+                        ("ircam_audio_import", "resource_mode") => "Resource mode".into(),
                         ("audio_tremolo", "resource_mode") => "Resource mode".into(),
                         ("audio_tremolo", "mode") => "Effect".into(),
                         ("audio_tremolo", "waveform") => "Waveform".into(),
@@ -28346,6 +28824,13 @@ impl App {
                         "workers" => "CPU workers (0 = auto)", "bitrate_kbps" => "Lossy output (kbps)",
                         _ => key,
                     }.to_owned()
+                } else if self.operation.kind == "ircam_audio_import" {
+                    match key {
+                        "source" => "Source .sf file", "output" => "Output file",
+                        "format" => "Output format", "bitrate_kbps" => "Audio bitrate (kbps)",
+                        "gain_db" => "Gain (dB)", "workers" => "CPU workers (0 = auto)",
+                        _ => key,
+                    }.to_owned()
                 } else if self.operation.kind == "audio_phaser" {
                     match key {
                         "source" => "Source recording",
@@ -28925,6 +29410,7 @@ impl App {
                     | "audio_bitcrusher"
                     | "generation_loss_detection"
                     | "audio_stereo_widening"
+                    | "ircam_audio_import"
                     | "radio_song_history"
             );
             if numbered {
@@ -29081,6 +29567,8 @@ impl App {
                 if self.operation.action == "render" { "Save mix" } else { "Run preview" }
             } else if self.operation.kind == "wave64_import" {
                 if self.operation.action == "convert" { "Convert audio" } else { "Read layout" }
+            } else if self.operation.kind == "ircam_audio_import" {
+                "Import audio"
             } else if self.operation.kind == "target_quality_encoding" {
                 "Encode MP4"
             } else if self.operation.kind == "keyframe_restoration" {
@@ -29163,6 +29651,8 @@ impl App {
             self.btn(c, x + 198, submit_y, 160, 40, "op:cancel-stereo", "Cancel", 0);
         } else if self.operation.wave64_cancel.is_some() {
             self.btn(c, x + 198, submit_y, 160, 40, "op:cancel-wave64", "Cancel", 0);
+        } else if self.operation.ircam_cancel.is_some() {
+            self.btn(c, x + 198, submit_y, 160, 40, "op:cancel-ircam", "Cancel", 0);
         } else if self.operation.transfer_cancel.is_some() {
             self.btn(c, x + 198, submit_y, 160, 40, "op:cancel-transfer", "Cancel transfer", 0);
         } else if self.operation.bloom_cancel.is_some() {
@@ -45919,6 +46409,136 @@ mod operation_tests {
         assert_eq!(result["monitor"]["mono"], true);
         assert_eq!(result["monitor"]["samples_written"], 48000);
         assert_eq!(fs::read(&out).unwrap(), original);
+    }
+
+    /// One synthetic IRCAM sound file: masked marker pair, the three header
+    /// fields in the file's endianness, then `frames` interleaved 16-bit PCM
+    /// frames that ramp deterministically across every channel.
+    fn build_ircam_file(big: bool, sample_rate: f32, channels: u32, frames: usize) -> Vec<u8> {
+        let mut head = vec![0u8; disc_library::audio_codecs::ircam::HEADER_SIZE];
+        if big {
+            head[0] = 0x64;
+            head[1] = 0xA3;
+            head[2] = 0x02;
+            head[3] = 0x00;
+        } else {
+            head[0] = 0x00;
+            head[1] = 0x03;
+            head[2] = 0xA3;
+            head[3] = 0x64;
+        }
+        let order = |value: u32| if big { value.to_be_bytes() } else { value.to_le_bytes() };
+        head[4..8].copy_from_slice(&order(sample_rate.to_bits()));
+        head[8..12].copy_from_slice(&order(channels));
+        head[12..16].copy_from_slice(&order(0x0000_0002));
+        for frame in 0..frames {
+            for channel in 0..channels as usize {
+                let value = ((((frame * 37 + channel * 101) % 4001) as i32) - 2000) as i16;
+                let bytes = if big { value.to_be_bytes() } else { value.to_le_bytes() };
+                head.extend_from_slice(&bytes);
+            }
+        }
+        head
+    }
+
+    #[test]
+    fn ircam_audio_import_panel_renders_fields_imports_cancels_and_recovers() {
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("ircam-panel");
+        crate::engine_cli::settings_command(&[
+            "--settings-set".into(),
+            r#"ircam_audio_import={"gain_db":3,"workers":1}"#.into(),
+        ]).unwrap();
+        let source = data.path.join("field.sf");
+        fs::write(&source, build_ircam_file(true, 44_100.0, 2, 1_000)).unwrap();
+        let out = data.path.join("import.wav");
+        let mut app = App::new(start(true));
+        let mut canvas = Canvas::new(1440, 900);
+        app.action("operations_page").unwrap();
+        app.action("op:kind:ircam_audio_import").unwrap();
+        // The saved controls fill the panel's defaults.
+        assert_eq!(app.operation.remap_defaults["gain_db"], 3);
+        assert_eq!(app.operation.remap_defaults["workers"], 1);
+        assert_eq!(app.operation.remap_defaults["format"], "auto");
+        let snapshot = |c: &mut Canvas, name: &str| {
+            if let Some(root) = std::env::var_os("DISC_IRCAM_PANEL_SNAPSHOTS") {
+                fs::write(PathBuf::from(root).join(name),
+                    crate::snapshot_png::encode(1440, 900, c.data(), &[])).unwrap();
+            }
+        };
+        // Every widget field renders, with the choice fields cycling.
+        let mut hits = BTreeSet::new();
+        for page in 0..2 {
+            app.action(&format!("op:fields:{page}")).unwrap();
+            app.draw(&mut canvas);
+            hits.extend(app.hits.iter().map(|h| h.action.clone()));
+        }
+        for key in ["source", "output", "bitrate_kbps", "gain_db", "workers"] {
+            assert!(hits.contains(&format!("op:field:{key}")), "{key}");
+        }
+        assert!(hits.iter().any(|hit| hit.starts_with("op:choice:format:")));
+        assert!(hits.iter().any(|hit| hit.starts_with("op:choice:resource_mode:")));
+        for action in ["op:toggle:overwrite", "op:execute"] {
+            assert!(hits.contains(action), "{action}");
+        }
+        snapshot(&mut canvas, "ircam-settings.png");
+        // The explicit worker count outranks the saved one; the saved gain
+        // trim applies to the import.
+        app.action("op:fields:0").unwrap();
+        app.action("op:field:source").unwrap();
+        app.input(source.to_str().unwrap());
+        app.action("op:field:output").unwrap();
+        app.input(out.to_str().unwrap());
+        app.action("op:field:workers").unwrap();
+        app.input("2");
+        execute(&mut app, &mut canvas);
+        assert!(out.is_file(), "{}", app.operation.result);
+        let result = app.operation.last_response.as_ref().unwrap();
+        assert_eq!(result["workers"], 2);
+        assert_eq!(result["gain_db"], 3.0);
+        assert_eq!(result["format"], "wav");
+        assert_eq!(result["encoding"], "16-bit PCM");
+        assert_eq!(result["endianness"], "big");
+        let (lines, _) = operation_result_lines(
+            "ircam_audio_import",
+            Some(result),
+            &app.operation.result,
+        )
+        .unwrap();
+        assert!(lines[0].contains("16-bit PCM"), "{lines:?}");
+        assert!(lines.last().unwrap().contains("import.wav"), "{lines:?}");
+        app.draw(&mut canvas);
+        snapshot(&mut canvas, "ircam-result.png");
+        // A larger import can be cancelled mid-flight: the completed output
+        // stays untouched and the panel recovers.
+        let big_source = data.path.join("big.sf");
+        fs::write(&big_source, build_ircam_file(true, 44_100.0, 2, 2_000_000)).unwrap();
+        let original = fs::read(&out).unwrap();
+        app.action("op:field:source").unwrap();
+        app.input(&"\u{8}".repeat(source.to_str().unwrap().len()));
+        app.input(big_source.to_str().unwrap());
+        app.action("op:toggle:overwrite").unwrap();
+        app.action("op:execute").unwrap();
+        assert!(app.operation.ircam_cancel.is_some());
+        app.action("op:cancel-ircam").unwrap();
+        wait_for_operation(&mut app, &mut canvas);
+        assert!(app.operation.result.contains("Cancelled"), "{}", app.operation.result);
+        assert!(app.operation.last_response.is_none());
+        assert_eq!(fs::read(&out).unwrap(), original);
+        // A non-IRCAM source fails cleanly into a new output.
+        let plain = data.path.join("plain.wav");
+        fs::write(&plain, b"RIFF\0\0\0\0WAVEfmt ").unwrap();
+        let plain_out = data.path.join("plain-out.wav");
+        app.action("op:field:source").unwrap();
+        app.input(&"\u{8}".repeat(big_source.to_str().unwrap().len()));
+        app.input(plain.to_str().unwrap());
+        app.action("op:field:output").unwrap();
+        app.input(&"\u{8}".repeat(out.to_str().unwrap().len()));
+        app.input(plain_out.to_str().unwrap());
+        execute(&mut app, &mut canvas);
+        assert!(app.operation.last_response.is_none());
+        assert!(app.operation.result.contains("not an IRCAM"), "{}", app.operation.result);
+        assert!(!plain_out.exists());
     }
 
     #[test]
