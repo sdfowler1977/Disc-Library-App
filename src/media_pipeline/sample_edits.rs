@@ -277,6 +277,7 @@ fn sanitize_track_sample_clears_only_an_isolated_subtitle_gap() {
         codec: "tx3g".into(),
         width: 0,
         height: 0,
+        pixel_aspect: None,
         sample_rate: 0,
         channels: 0,
         avcc_record: Vec::new(),
