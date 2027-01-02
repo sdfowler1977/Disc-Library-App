@@ -4561,6 +4561,24 @@
         "id:uint"
       ]
     },
+    "conversion_queue_completion_actions": {
+      "label": "Queue completion actions",
+      "actions": [
+        "status",
+        "configure",
+        "start",
+        "cancel"
+      ],
+      "fields": [
+        "power:choice:none|sleep|shutdown",
+        "countdown_seconds:uint",
+        "failed_jobs:choice:skip|proceed",
+        "backend:choice:os|simulated",
+        "id:uint",
+        "offset:uint",
+        "limit:uint"
+      ]
+    },
     "spectral_audio_editor": {
       "label": "Spectral Audio Editor",
       "actions": [

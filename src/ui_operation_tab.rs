@@ -16747,6 +16747,17 @@ impl OperationPanel {
             });
             return fields;
         }
+        if self.kind == "conversion_queue_completion_actions" {
+            fields.retain(|spec| match spec.split(':').next().unwrap_or_default() {
+                "id" => self.action == "cancel",
+                "offset" | "limit" => self.action == "status",
+                key => {
+                    self.action == "configure"
+                        && matches!(key, "power" | "countdown_seconds" | "failed_jobs" | "backend")
+                }
+            });
+            return fields;
+        }
         if self.kind == "save_locations" {
             fields.retain(|spec| match spec.split(':').next().unwrap_or_default() {
                 "audio_dir" | "video_dir" => self.action == "configure",
@@ -18408,6 +18419,7 @@ impl OperationPanel {
                 | "cineon_sequence_export"
                 | "adaptive_stream_export"
                 | "watch_folder_auto_convert"
+                | "conversion_queue_completion_actions"
                 | "bmp_sequence"
                 | "psd_sequence"
                 | "farbfeld_sequence"
@@ -21447,6 +21459,7 @@ impl App {
                 || value == "live_chapter_markers"
                 || value == "dlna"
                 || value == "watch_folder_auto_convert"
+                || value == "conversion_queue_completion_actions"
                 || value == "premiere_ingest"
                 || value == "radio_podcast"
                 || value == "stream_health"
@@ -59397,6 +59410,106 @@ mod operation_tests {
         );
         assert!(dest.join("Track").join("Renamed.wav").is_file());
         assert!(dest.join("Track").join("Renamed.srt").is_file());
+    }
+
+    #[test]
+    fn conversion_queue_completion_actions_gui_panel_scopes_fields_and_persists_policy() {
+        let _lock = crate::overrides::test_env_lock();
+        let _data = crate::overrides::TestDataDir::new("queue-completion-gui");
+
+        let mut app = App::new(start(true));
+        let mut canvas = Canvas::new(1440, 900);
+        app.action("operations_page").unwrap();
+        app.action("op:kind:conversion_queue_completion_actions")
+            .unwrap();
+        app.draw(&mut canvas);
+        let status_hits: BTreeSet<String> = app.hits.iter().map(|h| h.action.clone()).collect();
+        assert!(status_hits.contains("op:execute"), "{status_hits:?}");
+        assert!(status_hits.contains("op:field:offset"), "{status_hits:?}");
+        assert!(status_hits.contains("op:field:limit"), "{status_hits:?}");
+        assert!(!status_hits.contains("op:field:id"), "{status_hits:?}");
+        assert!(
+            !status_hits.contains("op:field:countdown_seconds"),
+            "{status_hits:?}"
+        );
+
+        app.action("op:action:configure").unwrap();
+        app.draw(&mut canvas);
+        let configure_hits: BTreeSet<String> = app.hits.iter().map(|h| h.action.clone()).collect();
+        assert!(
+            configure_hits.contains("op:field:countdown_seconds"),
+            "{configure_hits:?}"
+        );
+        assert!(
+            configure_hits.contains("op:choice:power:sleep"),
+            "{configure_hits:?}"
+        );
+        assert!(
+            configure_hits.contains("op:choice:failed_jobs:proceed"),
+            "{configure_hits:?}"
+        );
+        assert!(
+            configure_hits.contains("op:choice:backend:simulated"),
+            "{configure_hits:?}"
+        );
+        assert!(
+            !configure_hits.contains("op:field:id"),
+            "{configure_hits:?}"
+        );
+        assert!(
+            !configure_hits.contains("op:field:offset"),
+            "{configure_hits:?}"
+        );
+        assert!(
+            !configure_hits.contains("op:field:limit"),
+            "{configure_hits:?}"
+        );
+
+        app.action("op:choice:power:sleep").unwrap();
+        app.action("op:choice:failed_jobs:proceed").unwrap();
+        app.action("op:choice:backend:simulated").unwrap();
+        app.operation
+            .fields
+            .insert("countdown_seconds".into(), "100000".into());
+        execute(&mut app, &mut canvas);
+        let configured = app
+            .operation
+            .last_response
+            .as_ref()
+            .expect(&app.operation.result);
+        assert_eq!(configured["action"], "configure", "{configured}");
+        assert_eq!(configured["policy"]["power"], "sleep", "{configured}");
+        assert_eq!(
+            configured["policy"]["countdown_seconds"], 100_000,
+            "{configured}"
+        );
+        assert_eq!(configured["policy"]["backend"], "simulated", "{configured}");
+
+        app.action("op:action:cancel").unwrap();
+        app.draw(&mut canvas);
+        let cancel_hits: BTreeSet<String> = app.hits.iter().map(|h| h.action.clone()).collect();
+        assert!(cancel_hits.contains("op:field:id"), "{cancel_hits:?}");
+        assert!(
+            !cancel_hits.contains("op:field:countdown_seconds"),
+            "{cancel_hits:?}"
+        );
+
+        app.action("op:action:status").unwrap();
+        app.operation.fields.insert("offset".into(), "0".into());
+        app.operation.fields.insert("limit".into(), "10".into());
+        execute(&mut app, &mut canvas);
+        let status = app
+            .operation
+            .last_response
+            .as_ref()
+            .expect(&app.operation.result);
+        assert_eq!(status["action"], "status", "{status}");
+        assert_eq!(status["policy"]["power"], "sleep", "{status}");
+        assert_eq!(status["policy"]["countdown_seconds"], 100_000, "{status}");
+        assert_eq!(status["policy"]["backend"], "simulated", "{status}");
+        assert_eq!(status["offset"], 0, "{status}");
+        assert_eq!(status["limit"], 10, "{status}");
+        assert_eq!(status["has_more"], false, "{status}");
     }
 
     #[test]

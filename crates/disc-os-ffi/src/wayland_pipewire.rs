@@ -1466,12 +1466,14 @@ mod linux_impl {
             Self::connect(&addr_str)
         }
 
+        /// Connect to any D-Bus endpoint given by its address, session or
+        /// system alike.
         fn connect(addr_str: &str) -> R<Self> {
             let parsed = dbus::parse_bus_address(addr_str)?;
             // SAFETY: create Unix domain stream socket.
             let raw_fd = unsafe { socket(AF_UNIX, SOCK_STREAM, 0) };
             if raw_fd < 0 {
-                return Err("socket(AF_UNIX) failed for session D-Bus".into());
+                return Err("socket(AF_UNIX) failed for D-Bus".into());
             }
             let fd = OwnedFd(raw_fd);
             let mut sun = SockAddrUn {
@@ -1974,26 +1976,33 @@ mod linux_impl {
         Ok(())
     }
 
-    /// Ask the OS session manager to respect authorization and inhibitors.
-    /// No interactive privilege prompt, forced power transition or shell fallback.
+    pub fn open_folder_via_dbus(path: &Path) -> R<()> {
+        open_directory_portal(path)
+    }
+
+    /// Ask the login manager over the D-Bus system bus
+    /// (`/run/dbus/system_bus_socket`) to suspend or power off the machine via
+    /// the `org.freedesktop.login1(5)` `org.freedesktop.login1.Manager`
+    /// interface (`Suspend(b interactive)` / `PowerOff(b interactive)`).
+    /// The `interactive` flag stays `false` so the request honours existing
+    /// authorization and inhibitors without blocking on interactive prompts or
+    /// forcing applications closed.
     pub fn request_power(sleep: bool) -> R<()> {
         let mut client = DbusClient::connect("unix:path=/run/dbus/system_bus_socket")?;
+        let mut body = Writer::new();
+        body.bool_val(false);
         let (_, fds) = client.call(
             "org.freedesktop.login1",
             "/org/freedesktop/login1",
             "org.freedesktop.login1.Manager",
             if sleep { "Suspend" } else { "PowerOff" },
             "b",
-            &0u32.to_le_bytes(),
+            &body.buf,
         )?;
         for fd in fds {
             drop(OwnedFd(fd));
         }
         Ok(())
-    }
-
-    pub fn open_folder_via_dbus(path: &Path) -> R<()> {
-        open_directory_portal(path)
     }
 
     // ---- Strategy 1: Pure-Rust Wayland `zwlr_screencopy_manager_v1` Client ----
