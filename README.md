@@ -114,6 +114,9 @@ disc-library --playback-preview-thumbnails '{"action":"lookup","source":"movie.m
 disc-library --playback-preview-thumbnails '{"action":"export","source":"movie.mov","sheet_rows":4,"sheet_columns":5}'
 disc-library --playback-preview-thumbnails '{"action":"cancel","source":"movie.mov"}'
 
+# Measure and write ReplayGain tags without re-encoding the audio
+disc-library --replay-gain-tagging '{"action":"analyze","source":"track.wav"}'
+
 # Query multiple metadata sources concurrently for actor/director credits
 disc-library --actor-director-tag-search '{"action":"online_search","director":"Denis Villeneuve","metadata_sources":["catalog_a","catalog_b"],"source_workers":4}'
 
@@ -216,6 +219,14 @@ The served `actor_director_tag_search` RPC/MCP operation accepts the same `metad
 ### NFO Sidecar XML Validation
 
 When `include_nfo` is enabled in `library_search` or `actor_director_tag_search` (across the desktop UI, CLI, and JSON-RPC/MCP), sibling `<stem>.nfo` and single-movie folder `movie.nfo` credit sidecars are streamed and strictly validated against W3C XML 1.0 (Fifth Edition). In accordance with XML 1.0 Section 4.1 (`[66] CharRef`), hexadecimal numeric character references require a lowercase `x` prefix, so uppercase `&#X...;` references are rejected (for example, `&#x41;` is valid and `&#X41;` is invalid; hexadecimal digits `0-9`, `a-f`, and `A-F` after `&#x` remain accepted). Any malformed NFO sidecar is reported as a scoped entry in `nfo_errors`—including the complete offending character reference and reason—without blocking valid sibling NFO files or other library results.
+
+### ReplayGain Tagging
+
+Open **Operations → ReplayGain tagging** or run `--replay-gain-tagging` on the command line (and `replay_gain_tagging` over JSON-RPC/MCP) to measure and write ReplayGain tags without re-encoding the audio. Actions are `analyze`, `write`, `read`, `remove`, and `playback`. The measurement applies ITU-R BS.1770 K-weighting and speaker weights over gated 400 ms blocks, and writes `REPLAYGAIN_TRACK_GAIN`, `REPLAYGAIN_TRACK_PEAK`, `REPLAYGAIN_ALBUM_GAIN`, and `REPLAYGAIN_ALBUM_PEAK` losslessly into the container's own metadata (Vorbis comments for FLAC and Ogg, ID3 or APEv2 for MPEG audio, WAVE, and AIFF, freeform items for MP4 and M4A).
+
+Request fields: `action`, `source` or `sources`, `output`, `output_directory`, `in_place`, `overwrite`, `target_lufs` (default −18 LUFS), `peak_mode` (`sample` or `true_peak`), `undocumented_channels` (`equal` or `require_layout`), `playback_mode` (`track`, `album`, or `off`), `preamp_db`, `prevent_clipping`, `hardware`, `workers` (default `0` for automatic multicore sizing), and `resource_mode`. Saved defaults live under `replay_gain_tagging.*` settings; explicit request values take precedence.
+
+**Undocumented channel layouts.** A channel mask declared in the file header always decides the weights. When a track declares nothing usable past the published 1–8 channel orders, no surround is documented and no LFE is named, so ReplayGain 2.0 and ITU-R BS.1770-4 Annex 1 leave every channel at weight 1.0 and drop none: each channel counts once, and nine such channels measure 10 log10(9) ≈ 9.54 LU above the same tone on one channel because the standard sums channel powers rather than averaging them. Every such track reports `channel_weighting` beside its measurement, naming the mode, the channel count, the weight each unnamed channel received, the dropped-channel count, and the reference behind those weights. No gain is ever fabricated: a file whose layout the header never names is measured with all of its channels, or refused with a scoped error that names the channel count under `undocumented_channels: "require_layout"`. Declared layouts are unaffected either way.
 
 ### Audio Stem Separation and Voice Isolation
 
