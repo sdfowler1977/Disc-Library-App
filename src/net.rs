@@ -1063,6 +1063,7 @@ pub(crate) fn enrich_tool(entry: &mut V) {
                 | "audio_dereverberation"
                 | "audio_vibrato"
                 | "audio_stereo_widening"
+                | "ircam_audio_import"
                 | "surround_upmix"
                 | "flanger_effect"
                 | "library_export"
@@ -1106,6 +1107,9 @@ pub(crate) fn enrich_tool(entry: &mut V) {
                 "bindings_file" => props["bindings"] = json!({"type":"object"}),
                 "ignore_suffixes" => props[key] = json!({"type":"array","items":{"type":"string"}}),
                 "sources" if name == "legacy_intake" => {
+                    props[key] = json!({"type":"array","items":{"type":"string","minLength":1}})
+                }
+                "sources" if name == "subtitle_alignment" => {
                     props[key] = json!({"type":"array","items":{"type":"string","minLength":1}})
                 }
                 _ => props[key] = match kind {

@@ -407,7 +407,7 @@ impl Profile {
         o.video_codec = if self.codec == "dnxhr_hq" {
             RecordingVideoCodec::DnxHrHq
         } else {
-            RecordingVideoCodec::parse(&self.codec)?
+            RecordingVideoCodec::parse_for_container(&self.codec, container)?
         };
         o.rate_control = self.rate_control.clone();
         o.max_bitrate_kbps =

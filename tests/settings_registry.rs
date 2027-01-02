@@ -2327,6 +2327,149 @@ fn audio_json_whip_tracks_and_track_languages_reject_malformed_inputs() {
 }
 
 #[test]
+fn source_filter_loudness_fields_validate_types_ranges_and_unknown_names() {
+    let mut registry = SettingsRegistry::new();
+
+    // Valid loudness chains must be accepted, including the range edges: the
+    // knobs are runtime-configurable with no artificial caps inside them.
+    for good_filters in [
+        r#"{"desktop":{"loudness_enabled":true}}"#,
+        r#"{"mic":{"loudness_response_ms":30000,"loudness_ceiling_dbtp":-71,"loudness_target_lufs":-100}}"#,
+        r#"{"desktop":{"loudness_enabled":true,"loudness_target_lufs":-23.0,"loudness_ceiling_dbtp":-1.0,"loudness_response_ms":400.0,"loudness_bypass":false}}"#,
+        r#"{"mic":{"loudness_enabled":true,"loudness_target_lufs":-99.0,"loudness_ceiling_dbtp":-70.0,"loudness_response_ms":0.0}}"#,
+        r#"{"track:3":{"loudness_target_lufs":12.0,"loudness_ceiling_dbtp":0.0,"loudness_response_ms":5000.0,"loudness_bypass":true}}"#,
+        r#"{"scene-src-1":{"gain_db":-3.0,"loudness_enabled":true,"loudness_target_lufs":-16.0}}"#,
+        r#"{"desktop":{"loudness_channel_positions":[{"azimuth_degrees":-90,"elevation_degrees":0},{"azimuth_degrees":90,"elevation_degrees":0}],"loudness_render_context":{"loudspeaker_configuration":"2+5+0","rendering_algorithm":"rendered PCM"}}}"#,
+    ] {
+        registry
+            .set_user(
+                "audio.source_filters_json",
+                SettingValue::Text(good_filters.into()),
+            )
+            .unwrap_or_else(|e| panic!("audio.source_filters_json must accept {good_filters:?}: {e}"));
+    }
+
+    // Malformed loudness chains must be rejected.
+    for bad_filters in [
+        r#"{"desktop":{"loudness_enabled":"yes"}}"#,
+        r#"{"desktop":{"loudness_bypass":1}}"#,
+        r#"{"desktop":{"loudness_target_lufs":"loud"}}"#,
+        r#"{"desktop":{"loudness_target_lufs":1e300}}"#,
+        r#"{"desktop":{"loudness_ceiling_dbtp":0.5}}"#,
+        r#"{"desktop":{"loudness_response_ms":-1.0}}"#,
+        r#"{"desktop":{"loudness_channel_positions":[{"azimuth_degrees":181,"elevation_degrees":0}]}}"#,
+        r#"{"desktop":{"loudness_channel_positions":[{"azimuth_degrees":0}]}}"#,
+        r#"{"desktop":{"loudness_render_context":{"loudspeaker_configuration":"","rendering_algorithm":"rendered PCM"}}}"#,
+        r#"{"desktop":{"loudness_channel_positions":[]}}"#,
+        r#"{"desktop":{"loudness_targett_lufs":-23.0}}"#,
+        r#"{"desktop":{"loudness":{"target":-23.0}}}"#,
+    ] {
+        assert!(
+            registry
+                .set_user(
+                    "audio.source_filters_json",
+                    SettingValue::Text(bad_filters.into())
+                )
+                .is_err(),
+            "audio.source_filters_json must reject {bad_filters:?}"
+        );
+    }
+
+    // The descriptor documents the loudness fields so the RPC surface and the
+    // Settings tab can present them.
+    let descriptor = settings_registry::built_in_descriptors()
+        .into_iter()
+        .find(|d| d.key == "audio.source_filters_json")
+        .expect("the source filters setting is registered");
+    assert!(
+        descriptor.label.contains("loudness_enabled"),
+        "the descriptor must document loudness_enabled: {}",
+        descriptor.label
+    );
+    assert!(
+        descriptor.label.contains("loudness_bypass"),
+        "the descriptor must document loudness_bypass: {}",
+        descriptor.label
+    );
+    assert!(
+        descriptor.label.contains("loudness_channel_positions")
+            && descriptor.label.contains("loudness_render_context"),
+        "the descriptor must document advanced layout and object render metadata: {}",
+        descriptor.label
+    );
+}
+
+#[test]
+fn voice_loudness_channel_positions_validate_and_round_trip() {
+    let mut registry = SettingsRegistry::new();
+    assert_eq!(
+        registry
+            .get_text("audio.voice_loudness_channel_positions")
+            .unwrap(),
+        ""
+    );
+
+    // An empty value leaves the published weights of the channel count in
+    // charge, so it is not an error.
+    registry
+        .set_user(
+            "audio.voice_loudness_channel_positions",
+            SettingValue::Text("".into()),
+        )
+        .unwrap();
+
+    for good in [
+        r#"[{"azimuth_degrees":-90,"elevation_degrees":0}]"#,
+        r#"[{"azimuth_degrees":0,"elevation_degrees":0,"low_frequency_effect":true},{"azimuth_degrees":120,"elevation_degrees":0}]"#,
+        r#"[{"azimuth_degrees":-180,"elevation_degrees":-90},{"azimuth_degrees":180,"elevation_degrees":90}]"#,
+    ] {
+        registry
+            .set_user(
+                "audio.voice_loudness_channel_positions",
+                SettingValue::Text(good.into()),
+            )
+            .unwrap_or_else(|e| {
+                panic!("audio.voice_loudness_channel_positions must accept {good:?}: {e}")
+            });
+        assert_eq!(
+            registry
+                .get_text("audio.voice_loudness_channel_positions")
+                .unwrap(),
+            good
+        );
+    }
+
+    for bad in [
+        "not-json",
+        r#"{"azimuth_degrees":0}"#,
+        r#"[{"azimuth_degrees":181,"elevation_degrees":0}]"#,
+        r#"[{"azimuth_degrees":0,"elevation_degrees":91}]"#,
+        r#"[{"elevation_degrees":0}]"#,
+        r#"[{"azimuth_degrees":0,"elevation_degrees":0,"low_frequency_effect":"yes"}]"#,
+    ] {
+        assert!(
+            registry
+                .set_user(
+                    "audio.voice_loudness_channel_positions",
+                    SettingValue::Text(bad.into())
+                )
+                .is_err(),
+            "audio.voice_loudness_channel_positions must reject {bad:?}"
+        );
+    }
+
+    let descriptor = settings_registry::built_in_descriptors()
+        .into_iter()
+        .find(|d| d.key == "audio.voice_loudness_channel_positions")
+        .expect("the rendered speaker positions setting is registered");
+    assert!(
+        descriptor.label.contains("live voice loudness"),
+        "the descriptor must say what the positions are for: {}",
+        descriptor.label
+    );
+}
+
+#[test]
 fn audio_balance_pan_law_mono_and_source_balance_sync_settings_validate_and_round_trip() {
     let mut reg = SettingsRegistry::new();
     assert_eq!(reg.get_float("audio.balance").unwrap(), 0.0);
@@ -3912,6 +4055,28 @@ fn composition_outputs_registers_one_operation_over_the_saved_show() {
         "broadcast_output",
         "the {key} operation is not filed with the outputs"
     );
+}
+
+#[test]
+fn ircam_audio_import_settings_retain_gain_and_requested_workers() {
+    let key = "ircam_audio_import";
+    let mut registry = SettingsRegistry::new();
+    let mut settings: Value = serde_json::from_str(&registry.get_text(key).unwrap()).unwrap();
+    assert_eq!(settings["format"], "auto");
+    assert_eq!(settings["bitrate_kbps"], 0);
+    assert_eq!(settings["gain_db"], 0);
+    assert_eq!(settings["workers"], 0);
+    assert_eq!(settings["resource_mode"], "auto");
+    assert_eq!(settings["overwrite"], false);
+    settings["gain_db"] = json!(4.5);
+    settings["bitrate_kbps"] = json!(192);
+    settings["resource_mode"] = json!("performance");
+    settings["workers"] = json!(513);
+    settings["overwrite"] = json!(true);
+    registry.set_user(key, SettingValue::Text(settings.to_string())).unwrap();
+    let loaded = SettingsRegistry::from_json(&registry.to_json_string()).unwrap();
+    let saved: Value = serde_json::from_str(&loaded.get_text(key).unwrap()).unwrap();
+    assert_eq!(settings, saved);
 }
 
 #[test]

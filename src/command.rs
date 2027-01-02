@@ -833,6 +833,12 @@ fn cli_capture_test(a: &[String]) -> R<String> {
         ));
     }
     settings.validate()?;
+    let effective_codec = settings.basic.effective_video_codec(resolved_container);
+    crate::container_recording::RecordingVideoCodec::parse_for_container(
+        &effective_codec,
+        resolved_container,
+    )?
+    .validate_for_container(resolved_container)?;
     let sources = crate::capture::list_sources();
     let displays = crate::capture_select::list_displays();
     let src = crate::capture::resolve_source_for_selection(&sources, &cap_select.source, &displays)

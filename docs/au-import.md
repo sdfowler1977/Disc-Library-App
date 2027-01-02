@@ -15,9 +15,14 @@ Malformed, truncated or non-AU input is refused with a scoped error naming the o
 | 32-bit signed big-endian linear PCM | 5 | 32 |
 | 32-bit big-endian IEEE float | 6 | 32 |
 | 64-bit big-endian IEEE float | 7 | 64 |
+| G.726 4-bit ADPCM | 23 | 16 |
+| G.722 64 kbit/s sub-band ADPCM | 24 | 16 |
+| G.726 3-bit ADPCM | 25 | 16 |
+| G.726 5-bit ADPCM | 26 | 16 |
 | 8-bit ISDN A-law (G.711) | 27 | 16 |
+| G.726 2-bit ADPCM (`7262` private tag) | 0x37323632 | 16 |
 
-The G.722 and G.726 ADPCM families the NeXT table reserves (codes 23–26 and `0x37323632`) are recognized and named in the refusal, but not expanded. All sample data is big-endian. G.711 samples expand to 16-bit linear PCM. A Float64 source keeps its exact 64-bit samples through to writers that support them; every other encoding reports the significant bit depth it carried so fidelity survives retiming and re-encoding.
+The ADPCM family the NeXT table reserves (codes 23–26 and `0x37323632`) expands in pure Rust: G.726 at 2, 3, 4 and 5 bits per sample follows ITU-T G.726 section 4 with little-endian codeword packing, and G.722 64 kbit/s follows the ITU-T G.722 dual-band adaptive predictor with its 12-tap QMF synthesis, where every octet expands to two samples. The family is mono; a multi-channel ADPCM file is refused by name, as is a payload whose size is not a whole number of codeword frames. All sample data is big-endian. G.711 samples and every ADPCM codeword expand to 16-bit linear PCM. A Float64 source keeps its exact 64-bit samples through to writers that support them; every other encoding reports the significant bit depth it carried so fidelity survives retiming and re-encoding.
 
 ## Command line and served requests
 
@@ -44,7 +49,7 @@ The served tool `au_import` accepts the same object. Use `--settings-set au_impo
 
 The source is never overwritten, and the output must differ from it. An existing output is protected: without `overwrite` the import refuses and leaves it untouched, and even with `overwrite` a self-replacement (`output` equal to `source`) is refused as its own error. Symlinked output ancestors are rejected before any decoding starts, so a bad symlink cannot redirect the write.
 
-Per-sample decoding is split into frame-aligned chunks that decode independently and concatenate bit-exactly, so the worker count never changes the result. The conversion schedule bounds concurrency and I/O against the measured memory budget, and the report states both the requested `workers` and the observed `workers_used`.
+Per-sample decoding is split into frame-aligned chunks that decode independently and concatenate bit-exactly, so the worker count never changes the result. The ADPCM payload is the one exception: its predictor state carries across every codeword, so it decodes as a single sequential range on one core. The conversion schedule bounds concurrency and I/O against the measured memory budget, and the report states both the requested `workers` and the observed `workers_used`.
 
 ## Reading the result
 

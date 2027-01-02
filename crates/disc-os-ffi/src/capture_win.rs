@@ -4582,6 +4582,12 @@ impl Mp4SinkWriter {
     /// constant frame rate recording an editor-safe one, and an H.264 stream
     /// is held at the High profile so an editor takes it without a transcode.
     pub fn configure_video(&mut self, settings: &VideoEncodeSettings) -> R<()> {
+        if settings.codec == EncodeVideoCodec::Vp8 {
+            return Err(
+                "VP8 must be encoded through the WebM/MKV container writer, not the Media Foundation MP4 sink"
+                    .into(),
+            );
+        }
         if matches!(
             settings.codec,
             EncodeVideoCodec::ProResProxy

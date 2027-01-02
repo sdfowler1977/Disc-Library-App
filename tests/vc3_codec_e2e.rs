@@ -1287,6 +1287,102 @@ fn write_interlaced_picture(path: &Path, width: usize, height: usize, frames: us
     out
 }
 
+/// Write a real interlaced 4:2:0 picture whose luma and chroma planes carry
+/// high spatial-frequency detail (8-pixel DCT-block checkerboard plus
+/// deterministic LCG grain) on top of field-distinct ramps, so that quantized
+/// coefficients are produced across the entire 8x8 zigzag scan order in both
+/// luma and chroma.
+///
+/// Sample ranges follow Recommendation ITU-R BT.709-6 (06/2015), Section 4.6,
+/// Table 4 (cited as a normative reference in SMPTE ST 2019-1:2026-07 Clause 3,
+/// page 8): 8-bit narrow-range luma spans `16..=235` (220 levels) and 8-bit
+/// narrow-range color-difference channels span `16..=240` (225 levels).
+fn write_textured_interlaced_picture(
+    path: &Path,
+    width: usize,
+    height: usize,
+    frames: usize,
+) -> Vec<u8> {
+    assert!(
+        width > 0 && width % 2 == 0 && height > 0 && height % 2 == 0,
+        "4:2:0 interlaced test picture requires positive even dimensions, got {width}x{height}"
+    );
+    // ITU-R BT.709-6 Section 4.6 Table 4 8-bit narrow-range sample bounds.
+    const BT709_LUMA_BLACK: usize = 16;
+    const BT709_LUMA_LEVELS: usize = 220; // 16..=235
+    const BT709_CHROMA_MIN: usize = 16;
+    const BT709_CHROMA_LEVELS: usize = 225; // 16..=240
+
+    // SMPTE ST 2019-1:2026-07 Clause 10.3.9.2 (page 64): 8x8 DCT block side.
+    const DCT_BLOCK_SIDE: usize = 8;
+
+    let luma_bytes = width * height;
+    let cw = width / 2;
+    let ch = height / 2;
+    let mut out = Vec::with_capacity(frames * (luma_bytes + 2 * cw * ch));
+    // Deterministic 64-bit LCG (Knuth, TAOCP Vol. 2, 3rd ed., Section 3.3.4, Table 1).
+    let mut noise = 0x2545_F491_4F6C_DD1Du64;
+    for index in 0..frames {
+        let mut y = vec![0u8; luma_bytes];
+        for row in 0..height {
+            let is_bottom = (row & 1) == 1;
+            for col in 0..width {
+                // Field-distinct base so field interleaving bugs stay visible.
+                // Since `col < width`, `col * 160 / width < 160 < 200`.
+                let base = if is_bottom {
+                    200 - (col * 160 / width)
+                } else {
+                    24 + (col * 160 / width) + (row * 24 / height)
+                };
+                // 8-pixel checkerboard aligned to the 8x8 DCT block grid.
+                let checker = if ((col / DCT_BLOCK_SIDE) + (row / DCT_BLOCK_SIDE)) % 2 == 0 {
+                    26
+                } else {
+                    0
+                };
+                // Deterministic per-pixel grain excites mid- and high-frequency AC terms.
+                noise = noise
+                    .wrapping_mul(6_364_136_223_846_793_005)
+                    .wrapping_add(1_442_695_040_888_963_407);
+                let grain = ((noise >> 33) % 17) as usize;
+                y[row * width + col] = (BT709_LUMA_BLACK
+                    + (base + checker + grain + index * 5) % BT709_LUMA_LEVELS)
+                    as u8;
+            }
+        }
+        let mut u = vec![0u8; cw * ch];
+        let mut v = vec![0u8; cw * ch];
+        for row in 0..ch {
+            for col in 0..cw {
+                let checker = if ((col / DCT_BLOCK_SIDE) + (row / DCT_BLOCK_SIDE)) % 2 == 0 {
+                    18
+                } else {
+                    0
+                };
+                noise = noise
+                    .wrapping_mul(6_364_136_223_846_793_005)
+                    .wrapping_add(1_442_695_040_888_963_407);
+                let grain_u = ((noise >> 33) % 15) as usize;
+                noise = noise
+                    .wrapping_mul(6_364_136_223_846_793_005)
+                    .wrapping_add(1_442_695_040_888_963_407);
+                let grain_v = ((noise >> 33) % 15) as usize;
+                u[row * cw + col] = (BT709_CHROMA_MIN
+                    + (64 + (col * 96 / cw) + checker + grain_u + index * 3) % BT709_CHROMA_LEVELS)
+                    as u8;
+                v[row * cw + col] = (BT709_CHROMA_MIN
+                    + (64 + (row * 96 / ch) + checker + grain_v + index * 3) % BT709_CHROMA_LEVELS)
+                    as u8;
+            }
+        }
+        out.extend_from_slice(&y);
+        out.extend_from_slice(&u);
+        out.extend_from_slice(&v);
+    }
+    fs::write(path, &out).unwrap();
+    out
+}
+
 /// Independent in-house Rust SMPTE ST 2019-1 (VC-3) parser/decoder, QuickTime
 /// MOV box parser, and 1080i CID 1243 reference writer for cross-verification
 /// without any external tools.
@@ -1302,20 +1398,20 @@ mod smpte_vc3_ref {
     const ROW_TABLE_OFFSET: usize = 0x170;
     const HEADER_SIZE: usize = 0x280;
 
-    const ZIGZAG: [usize; 64] = [
+    pub const ZIGZAG: [usize; 64] = [
         0, 1, 8, 16, 9, 2, 3, 10, 17, 24, 32, 25, 18, 11, 4, 5, 12, 19, 26, 33, 40, 48, 41, 34,
         27, 20, 13, 6, 7, 14, 21, 28, 35, 42, 49, 56, 57, 50, 43, 36, 29, 22, 15, 23, 30, 37, 44,
         51, 58, 59, 52, 45, 38, 31, 39, 46, 53, 60, 61, 54, 47, 55, 62, 63,
     ];
 
-    struct RefCodebook {
+    struct RefCodebook<'a> {
         dc_tree: VlcTree,
         ac_tree: VlcTree,
         run_tree: VlcTree,
         ac_info: &'static [u8],
         run_values: &'static [u8],
-        luma_weight: &'static [u8],
-        chroma_weight: &'static [u8],
+        luma_weight: &'a [u8],
+        chroma_weight: &'a [u8],
         index_bits: u8,
         eob_index: usize,
         level_bias: i32,
@@ -1362,7 +1458,7 @@ mod smpte_vc3_ref {
         }
     }
 
-    fn codebook_for(cid: u32, wire_bit_depth: u8) -> Result<RefCodebook, String> {
+    fn codebook_for(cid: u32, wire_bit_depth: u8) -> Result<RefCodebook<'static>, String> {
         let (
             dc_codes,
             dc_bits,
@@ -1439,6 +1535,31 @@ mod smpte_vc3_ref {
                 &tables::CHROMA_WEIGHT_1243,
                 4,
                 4,
+                32,
+                6,
+            ),
+            // SMPTE ST 2019-1:2026-07 (Approved July 8, 2026):
+            // - Annex C, Table C.1 (page 74): CID 1244 uses Quantization Table D.7
+            //   and VLC Tables E.4 to E.6 with QRID 1 (8-bit).
+            // - Annex D, Table D.7 (page 78) + Clause 10.3.7 Figure 50 (page 62):
+            //   LUMA_WEIGHT_1244 / CHROMA_WEIGHT_1244 derived from 8x8 W(u,v) matrices.
+            // - Annex A, Clause A.2 (page 68): 8-bit sampling uses 4-bit index P (`index_bits = 4`).
+            // - Annex E.3, Table E.4 (page 86): EOB codeword `101` is 0-based entry `3`.
+            // - Clause 10.3.8, Formula (10.1) (page 63): inverse quantization `p = 32`
+            //   (`level_bias = 32`, `level_shift = 6` since `2 * p = 64 = 2^6`).
+            1244 => (
+                &tables::DC_CODES_8BIT,
+                &tables::DC_BITS_8BIT,
+                &tables::AC_CODES_LB,
+                &tables::AC_BITS_LB,
+                &tables::AC_INFO_LB,
+                &tables::RUN_CODES_LB,
+                &tables::RUN_BITS_LB,
+                &tables::RUN_VALUES_LB,
+                &tables::LUMA_WEIGHT_1244,
+                &tables::CHROMA_WEIGHT_1244,
+                4,
+                3,
                 32,
                 6,
             ),
@@ -1798,7 +1919,7 @@ mod smpte_vc3_ref {
     }
 
     fn decode_block(
-        cb: &RefCodebook,
+        cb: &RefCodebook<'_>,
         reader: &mut MsbBitReader<'_>,
         last_dc: &mut i32,
         is_chroma: bool,
@@ -1859,11 +1980,19 @@ mod smpte_vc3_ref {
         Ok(coeffs)
     }
 
-    fn decode_cu(bytes: &[u8], hdr: &CuHeader) -> Result<DecodedCu, String> {
+    fn decode_cu(
+        bytes: &[u8],
+        hdr: &CuHeader,
+        weight_override: Option<(&[u8; 64], &[u8; 64])>,
+    ) -> Result<DecodedCu, String> {
         if hdr.alpha_present && hdr.lossless_alpha {
             return Err("reference VC-3 parser: unexpected lossless alpha flag".into());
         }
-        let cb = codebook_for(hdr.cid, hdr.wire_bit_depth)?;
+        let mut cb = codebook_for(hdr.cid, hdr.wire_bit_depth)?;
+        if let Some((luma_w, chroma_w)) = weight_override {
+            cb.luma_weight = luma_w;
+            cb.chroma_weight = chroma_w;
+        }
         let cos = cos_table();
         let width = hdr.width;
         let height = hdr.alpf;
@@ -2075,12 +2204,22 @@ mod smpte_vc3_ref {
     /// or single access unit, verifying headers, row offset tables, EOF markers,
     /// field interleaving, and inline DCT alpha macroblocks.
     pub fn decode_vc3_stream(bytes: &[u8]) -> Result<Vec<RefDecodedFrame>, String> {
+        decode_vc3_stream_with_weights(bytes, None)
+    }
+
+    /// Decode a VC-3 stream while substituting explicit 64-entry zigzag weight
+    /// tables (used by sensitivity tests to prove quantization weights affect
+    /// decoded luma and chroma planes).
+    pub fn decode_vc3_stream_with_weights(
+        bytes: &[u8],
+        weight_override: Option<(&[u8; 64], &[u8; 64])>,
+    ) -> Result<Vec<RefDecodedFrame>, String> {
         let mut frames = Vec::new();
         let mut pos = 0usize;
         while pos < bytes.len() {
             let hdr0 = parse_cu_header(&bytes[pos..])?;
             let cu0_slice = &bytes[pos..pos + hdr0.cu_len];
-            let cu0 = decode_cu(cu0_slice, &hdr0)?;
+            let cu0 = decode_cu(cu0_slice, &hdr0, weight_override)?;
             pos += hdr0.cu_len;
 
             if hdr0.ffc == 0x02 {
@@ -2100,7 +2239,7 @@ mod smpte_vc3_ref {
                     ));
                 }
                 let cu1_slice = &bytes[pos..pos + hdr1.cu_len];
-                let cu1 = decode_cu(cu1_slice, &hdr1)?;
+                let cu1 = decode_cu(cu1_slice, &hdr1, weight_override)?;
                 pos += hdr1.cu_len;
 
                 let cw = if hdr0.wire_444 {
@@ -2836,6 +2975,273 @@ fn interlaced_1080i_field_coding_round_trips_and_decodes_independently() {
     assert!(
         psnr > 30.0,
         "Disc Library decode of independent 1080i reference had low PSNR: {psnr:.2} dB"
+    );
+}
+
+/// Regression: verify that the CID 1244 luma and chroma quantization weighting
+/// vectors in `tests/support/vc3_reference.rs` are derived directly from the
+/// normative 8x8 `W(u, v)` matrices in SMPTE ST 2019-1:2026-07 (Approved July 8,
+/// 2026), Annex D, Table D.7 (page 78 of 124) via Clause 10.3.7, Figure 50
+/// (page 62 of 124), and are distinct from all other CID weight tables.
+#[test]
+fn cid_1244_table_d7_provenance_and_zigzag_mapping() {
+    // 1. Figure 50 (page 62) is an exact inverse of `smpte_vc3_ref::ZIGZAG`.
+    let mut seen = [false; 64];
+    for v in 0..8usize {
+        for u in 0..8usize {
+            let r = usize::from(reference::ZIGZAG_ORDER_MATRIX[v][u]);
+            assert!(r < 64 && !seen[r], "Figure 50 duplicate/out-of-range r={r}");
+            seen[r] = true;
+            assert_eq!(
+                smpte_vc3_ref::ZIGZAG[r],
+                v * 8 + u,
+                "Figure 50 mismatch at (v={v}, u={u}, r={r})"
+            );
+            assert_eq!(
+                reference::LUMA_WEIGHT_1244[r],
+                reference::LUMA_WEIGHT_MATRIX_1244[v][u],
+                "Table D.7 luma weight mismatch at (v={v}, u={u}, r={r})"
+            );
+            assert_eq!(
+                reference::CHROMA_WEIGHT_1244[r],
+                reference::CHROMA_WEIGHT_MATRIX_1244[v][u],
+                "Table D.7 chroma weight mismatch at (v={v}, u={u}, r={r})"
+            );
+        }
+    }
+    assert!(
+        seen.iter().all(|&x| x),
+        "Figure 50 must cover all 64 indices"
+    );
+
+    // 2. Normative corner anchors and exact sums from SMPTE ST 2019-1:2026-07
+    //    Table D.7 (page 78) and Clause 10.3.8 (page 63, DC unscaled).
+    assert_eq!(reference::LUMA_WEIGHT_MATRIX_1244[0][0], 0);
+    assert_eq!(reference::CHROMA_WEIGHT_MATRIX_1244[0][0], 0);
+    assert_eq!(reference::LUMA_WEIGHT_MATRIX_1244[0][1], 32);
+    assert_eq!(reference::CHROMA_WEIGHT_MATRIX_1244[0][1], 32);
+    assert_eq!(reference::LUMA_WEIGHT_MATRIX_1244[0][7], 53);
+    assert_eq!(reference::CHROMA_WEIGHT_MATRIX_1244[0][7], 45);
+    assert_eq!(reference::LUMA_WEIGHT_MATRIX_1244[7][0], 36);
+    assert_eq!(reference::CHROMA_WEIGHT_MATRIX_1244[7][0], 46);
+    assert_eq!(reference::LUMA_WEIGHT_MATRIX_1244[7][7], 54);
+    assert_eq!(reference::CHROMA_WEIGHT_MATRIX_1244[7][7], 58);
+
+    let luma_sum: u32 = reference::LUMA_WEIGHT_1244
+        .iter()
+        .map(|&w| u32::from(w))
+        .sum();
+    let chroma_sum: u32 = reference::CHROMA_WEIGHT_1244
+        .iter()
+        .map(|&w| u32::from(w))
+        .sum();
+    assert_eq!(luma_sum, 2731, "Table D.7 luma weight sum");
+    assert_eq!(chroma_sum, 2897, "Table D.7 chroma weight sum");
+
+    // 3. Table D.7 weights are distinct from every other CID weighting table.
+    for other in [
+        &reference::LUMA_WEIGHT_LB,
+        &reference::LUMA_WEIGHT_HQ,
+        &reference::LUMA_WEIGHT_HQX,
+        &reference::LUMA_WEIGHT_1241,
+        &reference::LUMA_WEIGHT_1242,
+        &reference::LUMA_WEIGHT_1243,
+    ] {
+        assert_ne!(
+            &reference::LUMA_WEIGHT_1244,
+            other,
+            "Table D.7 luma weights must remain distinct from other CID tables"
+        );
+    }
+    for other in [
+        &reference::CHROMA_WEIGHT_LB,
+        &reference::CHROMA_WEIGHT_HQ,
+        &reference::CHROMA_WEIGHT_HQX,
+        &reference::CHROMA_WEIGHT_1241,
+        &reference::CHROMA_WEIGHT_1242,
+        &reference::CHROMA_WEIGHT_1243,
+    ] {
+        assert_ne!(
+            &reference::CHROMA_WEIGHT_1244,
+            other,
+            "Table D.7 chroma weights must remain distinct from other CID tables"
+        );
+    }
+}
+
+/// Regression: CID 1244 (1440x1080 8-bit 4:2:2 field-coded HD Profile Level TR,
+/// SMPTE ST 2019-1:2026-07 Table C.1 page 74 & Table D.7 page 78) encodes real
+/// textured interlaced material to exact normative frame size (`606,208` bytes
+/// per frame), decodes through the independent ST 2019-1:2026-07 decoder using
+/// Table D.7 weights bit-for-bit identically to the product decoder on Y, Cb,
+/// and Cr, and is actively sensitive to both luma and chroma Table D.7 weights.
+#[test]
+fn cid_1244_independent_reference_decode_matches_product_bit_for_bit() {
+    let scratch = ScratchDir::new("cid_1244_reference");
+    // SMPTE ST 2019-1:2026-07 Annex C, Table C.1 (page 74): CID 1244 raster is
+    // 1440 samples/line x 540 active lines/field (1080 lines/frame), 8-bit
+    // (QRID 1), 4:2:2 interlaced, 606,208 compressed bytes/frame (303,104 bytes
+    // per field coding unit). Annex G, Table G.1 (page 119): 120 Mbps at 25 fps.
+    const CID_1244_WIDTH: usize = 1440;
+    const CID_1244_HEIGHT: usize = 1080;
+    const CID_1244_COMPRESSED_FRAME_BYTES: usize = 606_208;
+    const TEST_FRAMES: usize = 2;
+
+    let source = scratch.path().join("src_1440x1080i.yuv");
+    write_textured_interlaced_picture(&source, CID_1244_WIDTH, CID_1244_HEIGHT, TEST_FRAMES);
+
+    let stream = scratch.path().join("cid_1244.vc3");
+    let enc = cli_ok(
+        scratch.path(),
+        &json!({
+            "action": "encode",
+            "source": source.to_string_lossy(),
+            "output": stream.to_string_lossy(),
+            "frames": TEST_FRAMES,
+            "family": "vc3_hd",
+            "width": CID_1244_WIDTH,
+            "height": CID_1244_HEIGHT,
+            "bit_depth": 8,
+            "chroma": "422",
+            "interlaced": true,
+            "bitrate_mbps": 120,
+            "frame_rate": 25,
+        }),
+    );
+    assert_eq!(
+        enc["report"]["frames"],
+        json!(TEST_FRAMES),
+        "CID 1244 frame count"
+    );
+    assert_eq!(
+        enc["report"]["frames_detail"][0]["cid"],
+        json!(1244),
+        "CID 1244 selection"
+    );
+    assert_eq!(
+        enc["report"]["frames_detail"][0]["interlaced"],
+        json!(true),
+        "CID 1244 interlaced flag"
+    );
+
+    let raw = fs::read(&stream).unwrap();
+    assert_eq!(
+        raw.len(),
+        TEST_FRAMES * CID_1244_COMPRESSED_FRAME_BYTES,
+        "CID 1244 compressed stream length must match SMPTE ST 2019-1:2026-07 Table C.1 (606,208 bytes/frame)"
+    );
+
+    // Independent in-house SMPTE ST 2019-1:2026-07 bitstream parse & decode.
+    let ref_frames = smpte_vc3_ref::decode_vc3_stream(&raw)
+        .unwrap_or_else(|e| panic!("independent SMPTE VC-3 decode failed: {e}"));
+    assert_eq!(
+        ref_frames.len(),
+        TEST_FRAMES,
+        "independent parser frame count"
+    );
+
+    // Product decode of the very same stream.
+    let decoded = scratch.path().join("cid_1244.raw");
+    let dec = cli_ok(
+        scratch.path(),
+        &json!({
+            "action": "decode",
+            "source": stream.to_string_lossy(),
+            "output": decoded.to_string_lossy(),
+            "reference": source.to_string_lossy(),
+        }),
+    );
+    assert_eq!(
+        dec["frames"],
+        json!(TEST_FRAMES),
+        "product decode frame count"
+    );
+    assert_eq!(dec["width"], json!(CID_1244_WIDTH), "product decode width");
+    assert_eq!(
+        dec["height"],
+        json!(CID_1244_HEIGHT),
+        "product decode height"
+    );
+    assert_eq!(dec["interlaced"], json!(true), "product decode interlaced");
+
+    let product = fs::read(&decoded).unwrap();
+    let luma_len = CID_1244_WIDTH * CID_1244_HEIGHT;
+    let chroma_len = (CID_1244_WIDTH / 2) * CID_1244_HEIGHT;
+    let frame_len = luma_len + 2 * chroma_len;
+    assert_eq!(
+        product.len(),
+        TEST_FRAMES * frame_len,
+        "product raw byte length"
+    );
+
+    for (index, rf) in ref_frames.iter().enumerate() {
+        assert_eq!(rf.width, CID_1244_WIDTH, "frame {index} width");
+        assert_eq!(rf.height, CID_1244_HEIGHT, "frame {index} height");
+        assert_eq!(rf.cid, 1244, "frame {index} CID");
+        assert_eq!(rf.wire_bit_depth, 8, "frame {index} wire bit depth");
+        assert!(
+            rf.interlaced,
+            "frame {index} must be field-coded interlaced"
+        );
+        assert!(!rf.alpha_present, "frame {index} must not declare alpha");
+        assert_eq!(rf.y_u8.len(), luma_len, "frame {index} luma length");
+        assert_eq!(rf.cb_u8.len(), chroma_len, "frame {index} cb length");
+        assert_eq!(rf.cr_u8.len(), chroma_len, "frame {index} cr length");
+
+        let base = index * frame_len;
+        assert_eq!(
+            &product[base..base + luma_len],
+            &rf.y_u8[..],
+            "frame {index} luma differs from the independent decode"
+        );
+        assert_eq!(
+            &product[base + luma_len..base + luma_len + chroma_len],
+            &rf.cb_u8[..],
+            "frame {index} cb differs from the independent decode"
+        );
+        assert_eq!(
+            &product[base + luma_len + chroma_len..base + frame_len],
+            &rf.cr_u8[..],
+            "frame {index} cr differs from the independent decode"
+        );
+    }
+
+    // Weight-sensitivity verification: perturbing a Table D.7 luma weight by +1
+    // must change decoded luma (leaving chroma untouched), and perturbing a
+    // Table D.7 chroma weight by +1 must change decoded chroma (leaving luma
+    // untouched), proving the real CID 1244 stream actively exercises both
+    // Table D.7 weighting matrices.
+    let mut perturbed_luma = reference::LUMA_WEIGHT_1244;
+    perturbed_luma[10] += 1;
+    let luma_perturbed = smpte_vc3_ref::decode_vc3_stream_with_weights(
+        &raw,
+        Some((&perturbed_luma, &reference::CHROMA_WEIGHT_1244)),
+    )
+    .expect("perturbed luma reference decode");
+    assert_ne!(
+        luma_perturbed[0].y_u8, ref_frames[0].y_u8,
+        "perturbing a Table D.7 luma AC weight must change decoded CID 1244 luma"
+    );
+    assert_eq!(
+        luma_perturbed[0].cb_u8, ref_frames[0].cb_u8,
+        "perturbing a Table D.7 luma AC weight must not alter decoded Cb"
+    );
+
+    let mut perturbed_chroma = reference::CHROMA_WEIGHT_1244;
+    perturbed_chroma[4] += 1;
+    let chroma_perturbed = smpte_vc3_ref::decode_vc3_stream_with_weights(
+        &raw,
+        Some((&reference::LUMA_WEIGHT_1244, &perturbed_chroma)),
+    )
+    .expect("perturbed chroma reference decode");
+    assert_eq!(
+        chroma_perturbed[0].y_u8, ref_frames[0].y_u8,
+        "perturbing a Table D.7 chroma AC weight must not alter decoded luma"
+    );
+    assert!(
+        chroma_perturbed[0].cb_u8 != ref_frames[0].cb_u8
+            || chroma_perturbed[0].cr_u8 != ref_frames[0].cr_u8,
+        "perturbing a Table D.7 chroma AC weight must change decoded CID 1244 chroma"
     );
 }
 
