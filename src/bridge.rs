@@ -11612,8 +11612,40 @@ fn operation_tool_dlna(entry: &mut V) {
 }
 
 #[inline(never)]
-fn operation_tool_audio_track_splitter(entry: &mut V) {
+fn operation_tool_delivery_presets(entry: &mut V) {
+                entry["inputSchema"]["additionalProperties"] = json!(false);
+                entry["inputSchema"]["properties"] = json!({
+                    "input": {"type": ["object", "string"], "format": "multiline"},
+                    "action": {
+                        "type": "string",
+                        "enum": [
+                            "list",
+                            "catalog",
+                            "plan",
+                            "add",
+                            "replace",
+                            "remove",
+                            "import",
+                            "export"
+                        ]
+                    },
+                    "preset": {"type": ["string", "object"], "format": "multiline"},
+                    "duration_seconds": {"type": "number", "exclusiveMinimum": 0.0},
+                    "file": {"type": "string"},
+                    "output": {"type": "string"},
+                    "overwrite": {"type": "boolean"},
+                    "catalog": {"type": ["string", "object"], "minLength": 0, "format": "multiline"},
+                    "overrides": {
+                        "type": ["array", "string"],
+                        "minLength": 0,
+                        "format": "multiline",
+                        "items": {"type": "string"}
+                    }
+                });
+}
 
+#[inline(never)]
+fn operation_tool_audio_track_splitter(entry: &mut V) {
                 entry["inputSchema"]["additionalProperties"] = json!(false);
                 entry["inputSchema"]["properties"] = json!({
                     "action": {
@@ -13144,6 +13176,7 @@ static OPERATION_TOOL_SCHEMAS: &[(&str, fn(&mut V))] = &[
     ("podcast_hub", operation_tool_podcast_hub),
     ("audiobook_hub", operation_tool_audiobook_hub),
     ("dlna", operation_tool_dlna),
+    ("delivery_presets", operation_tool_delivery_presets),
     ("audio_track_splitter", operation_tool_audio_track_splitter),
     ("music_video_rip", operation_tool_music_video_rip),
     ("spectral_audio_editor", operation_tool_spectral_audio_editor),

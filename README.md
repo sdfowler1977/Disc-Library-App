@@ -309,6 +309,33 @@ MOV also accepts `h264`. Use `--settings-describe` to inspect the `slideshow.*`
 defaults and `--settings-set slideshow.duration_ms=5000` to change the hold time.
 Explicit request fields take priority over saved preferences.
 
+## Delivery presets
+
+Choose **Operations → Delivery presets** or run `--delivery-presets` on the
+command line (and `delivery_presets` over JSON-RPC/MCP) to browse, customize,
+and validate delivery target presets without altering existing playback
+delivery profiles (`delivery_profiles`).
+
+Built-in presets cover archival mastering (`archival-master`), broadcast
+mastering (`broadcast-mastering`), web streaming (`web-streaming`), VOD upload
+(`vod-upload-1080p`), live broadcast (`live-broadcast-1080p60`), mobile
+playback (`mobile-playback`), optical disc targets (`optical-dvd`,
+`optical-bluray`), and editing intermediate (`editing-intermediate`).
+
+Supported actions are `list`, `catalog`, `plan`, `add`, `replace`, `remove`,
+`import`, and `export`. `plan` estimates total, video, and audio byte sizes and
+reports target compatibility checks (including DVD and HD/UHD Blu-ray picture,
+bitrate, and GOP limits) without clamping override values. Write actions
+(`add`, `replace`, `remove`, `import`) persist the updated catalog in
+`delivery_presets.catalog`, while `delivery_presets.overrides` and
+`delivery_presets` store optional default override tokens and request defaults.
+
+```sh
+disc-library --delivery-presets '{"action":"list"}'
+disc-library --delivery-presets '{"action":"plan","preset":"vod-upload-1080p","duration_seconds":60}'
+disc-library --delivery-presets '{"action":"export","output":"presets.json"}'
+```
+
 ## Quick Build & Verification
 
 See **[Build.md](Build.md)** for Windows and Linux build, cross-compilation, and test commands.
