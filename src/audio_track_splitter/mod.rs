@@ -3156,6 +3156,18 @@ mod tests {
     #[test]
     fn r16_budget_enforces_standard_ceiling_batches_and_yolo_lifts_caps() {
         let _lock = budget_test_lock();
+        // The Standard-mode worker ceiling follows the runtime
+        // compute.parallel_encodes limit, which scales with the host's core
+        // count; pin it so the cap assertion states the invariant instead of
+        // the machine it ran on.
+        let saved_parallel = crate::memory_budget::set_shared_parallel_encodes(Some(2));
+        struct RestoreParallel(Option<usize>);
+        impl Drop for RestoreParallel {
+            fn drop(&mut self) {
+                crate::memory_budget::set_shared_parallel_encodes(self.0);
+            }
+        }
+        let _restore_parallel = RestoreParallel(saved_parallel);
         let saved = crate::memory_budget::shared_config();
         struct Restore(crate::memory_budget::BudgetConfig);
         impl Drop for Restore {

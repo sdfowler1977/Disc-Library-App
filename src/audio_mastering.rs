@@ -236,7 +236,7 @@ pub struct Soundtrack {
     pub source_pcm_bits: Option<u16>,
     /// Whether the decoded source carried IEEE floating-point PCM samples.
     pub source_pcm_float: bool,
-    /// Exact 64-bit IEEE floating-point samples when the source carried Float64 PCM.
+    /// Exact samples when the source PCM has more precision than f32.
     pub source_f64_samples: Option<Vec<f64>>,
     pub channels: usize,
     /// Optional explicit WAVEFORMATEXTENSIBLE speaker channel mask (`dwChannelMask`).
@@ -1908,6 +1908,24 @@ pub fn read_wave(path: &Path) -> R<Soundtrack> {
 }
 
 pub(crate) fn decode_wave(bytes: &[u8]) -> R<Soundtrack> {
+    let wave = wave_payload(bytes)?;
+    let mut track = decode_samples(&bytes[wave.sound], wave.channels, wave.rate, wave.bits, wave.code)?;
+    track.channel_mask = wave.mask;
+    Ok(track)
+}
+
+pub(crate) struct WavePayload {
+    pub sound: std::ops::Range<usize>,
+    pub channels: usize,
+    pub rate: u32,
+    pub bits: u16,
+    pub code: u16,
+    pub mask: Option<u32>,
+}
+
+/// Locate the original PCM without losing speaker layout, loop points or
+/// precision when a sample-for-sample edit keeps the original WAVE format.
+pub(crate) fn wave_payload(bytes: &[u8]) -> R<WavePayload> {
     let mut reader = std::io::Cursor::new(bytes);
     let mut header = [0u8; 12];
     take(&mut reader, &mut header)?;
@@ -1916,7 +1934,7 @@ pub(crate) fn decode_wave(bytes: &[u8]) -> R<Soundtrack> {
         return Err("The file is not a wave file".into());
     }
     let mut format: Option<(u16, usize, u32, u16, Option<u32>)> = None;
-    let mut sound: Option<&[u8]> = None;
+    let mut sound = None;
     let mut ds64_data_size: Option<u64> = None;
     loop {
         let mut chunk = [0u8; 8];
@@ -1942,7 +1960,7 @@ pub(crate) fn decode_wave(bytes: &[u8]) -> R<Soundtrack> {
                 ]));
             }
             b"fmt " => format = Some(parse_format(body)?),
-            b"data" => sound = Some(body),
+            b"data" => sound = Some(start..end),
             _ => {}
         }
         if size % 2 == 1 {
@@ -1951,10 +1969,8 @@ pub(crate) fn decode_wave(bytes: &[u8]) -> R<Soundtrack> {
         }
     }
     let (code, channels, rate, bits, mask) = format.ok_or("The wave file carries no format")?;
-    let body = sound.ok_or("The wave file carries no sound")?;
-    let mut track = decode_samples(body, channels, rate, bits, code)?;
-    track.channel_mask = mask;
-    Ok(track)
+    let sound = sound.ok_or("The wave file carries no sound")?;
+    Ok(WavePayload { sound, channels, rate, bits, code, mask })
 }
 
 /// Stream at most `max_frames` frames from a WAV file without reading the full
@@ -2068,7 +2084,7 @@ pub fn read_wave_bounded(path: &Path, max_frames: usize) -> R<(Soundtrack, u64)>
     Ok((track, bytes_read))
 }
 
-fn wave_sample_stride(code: u16, bits: u16) -> R<usize> {
+pub(crate) fn wave_sample_stride(code: u16, bits: u16) -> R<usize> {
     match (code, bits) {
         (1, 8) => Ok(1),
         (1, 16) => Ok(2),
@@ -2082,7 +2098,7 @@ fn wave_sample_stride(code: u16, bits: u16) -> R<usize> {
     }
 }
 
-fn decode_samples_into(
+pub(crate) fn decode_samples_into(
     body: &[u8],
     channels: usize,
     bits: u16,
@@ -2147,7 +2163,7 @@ fn take(reader: &mut impl Read, buffer: &mut [u8]) -> R<()> {
 }
 
 /// Read the format chunk of a wave file.
-fn parse_format(body: &[u8]) -> R<(u16, usize, u32, u16, Option<u32>)> {
+pub(crate) fn parse_format(body: &[u8]) -> R<(u16, usize, u32, u16, Option<u32>)> {
     if body.len() < 16 {
         return Err("The format chunk is too short".into());
     }

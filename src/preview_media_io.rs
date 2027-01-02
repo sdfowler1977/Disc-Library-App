@@ -1807,6 +1807,27 @@ pub fn read_source_frame_with_chunk(
         frame.decode.peak_bytes = frame.decode.peak_bytes.max(peak_with_file);
         return Ok(frame);
     }
+    if crate::media_pipeline::vc3_mezzanine::has_vc3_prefix(&magic[..head_len]) {
+        let mut file = std::fs::File::open(path).map_err(io_error)?;
+        let index = crate::media_pipeline::vc3_mezzanine::Vc3StreamIndex::read(
+            &mut file, false, 0, None,
+        )?;
+        // An elementary stream has no clock. Use the viewport's standalone
+        // playback cadence solely for time seeking and timeline labels.
+        let fps = (24, 1);
+        let frame = resolve_frame_index(selector, fps, index.len(), None)?;
+        let cadence = Cadence::from_parts(fps.0, fps.1);
+        let size = index.sample_size(frame);
+        check_preview_allocation(size, resident_bytes)?;
+        let _sample = crate::memory_budget::BudgetLease::reserve("VC-3 preview packet", size as u64, false)?;
+        let bytes = index.sample(&mut file, frame)?;
+        let dec = crate::mezzanine_codecs::decode_dnx_frame_within_budget(
+            &bytes, resident_bytes.saturating_add(size),
+        )?;
+        let count = index.len() as u64;
+        return mezzanine_to_frame(dec, "vc3", frame as u64, count, fps,
+            cadence.time_at(frame as u64), cadence.time_at(count), resident_bytes);
+    }
     if head_len >= 5 && magic[0..5] == [0x00, 0x00, 0x02, 0x80, 0x01] {
         let bytes = reserve_file_within_budget(path, resident_bytes)?;
         let file_len = bytes.len();
@@ -1869,6 +1890,63 @@ fn mezzanine_to_frame(
     duration_ms: u64,
     resident_bytes: usize,
 ) -> Result<FrameData, String> {
+    mezzanine_to_frame_with_source_color(
+        dec,
+        container,
+        frame_index,
+        frame_count,
+        fps,
+        time_ms,
+        duration_ms,
+        resident_bytes,
+        None,
+        (1, 1),
+    )
+}
+
+fn preview_color_to_cicp(color: &ColorMetadata) -> crate::time_remap::ColorMetadata {
+    let primaries = match color.primaries.as_str() {
+        "bt2020" => 9,
+        "display_p3" => 12,
+        "bt601" => 6,
+        _ => 1,
+    };
+    let transfer_characteristics = match color.transfer.as_str() {
+        "pq" => 16,
+        "hlg" => 18,
+        "linear" => 8,
+        "srgb" => 13,
+        "bt601" => 6,
+        _ => 1,
+    };
+    let matrix_coefficients = match color.matrix.as_str() {
+        "bt2020nc" => 9,
+        "bt2020c" => 10,
+        "bt601" => 6,
+        "rgb" => 0,
+        _ => 1,
+    };
+    crate::time_remap::ColorMetadata {
+        primaries,
+        transfer_characteristics,
+        matrix_coefficients,
+        full_range: color.range == "full",
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn mezzanine_to_frame_with_source_color(
+    dec: crate::mezzanine_codecs::DecodedMezzanineFrame,
+    container: &str,
+    frame_index: u64,
+    frame_count: u64,
+    fps: (u32, u32),
+    time_ms: u64,
+    duration_ms: u64,
+    resident_bytes: usize,
+    source_color: Option<&ColorMetadata>,
+    par: (u32, u32),
+) -> Result<FrameData, String> {
     let primaries = match dec.primaries {
         9 => "bt2020",
         12 => "display_p3",
@@ -1880,10 +1958,12 @@ fn mezzanine_to_frame(
         18 => "hlg",
         8 => "linear",
         13 => "srgb",
+        6 => "bt601",
         _ => "bt709",
     };
     let matrix = match dec.matrix {
-        9 | 10 => "bt2020nc",
+        9 => "bt2020nc",
+        10 => "bt2020c",
         5 | 6 => "bt601",
         0 => "rgb",
         _ => "bt709",
@@ -1895,9 +1975,16 @@ fn mezzanine_to_frame(
         primaries: primaries.to_owned(),
         matrix: matrix.to_owned(),
         range: if dec.full_range { "full" } else { "limited" }.to_owned(),
-        hdr,
-        content_peak_nits: if hdr { 1000.0 } else { 100.0 },
-        display_peak_nits: if hdr { 1000.0 } else { 100.0 },
+        hdr: source_color.map_or(hdr, |c| c.hdr || hdr),
+        content_peak_nits: source_color
+            .map(|c| c.content_peak_nits)
+            .unwrap_or(if hdr { 1000.0 } else { 100.0 }),
+        display_peak_nits: source_color
+            .map(|c| c.display_peak_nits)
+            .unwrap_or(if hdr { 1000.0 } else { 100.0 }),
+        mastering_max_nits: source_color.and_then(|c| c.mastering_max_nits),
+        max_cll: source_color.and_then(|c| c.max_cll),
+        max_fall: source_color.and_then(|c| c.max_fall),
         target_space: primaries.to_owned(),
         target_transfer: transfer.to_owned(),
         ..Default::default()
@@ -1918,7 +2005,7 @@ fn mezzanine_to_frame(
         frame_count,
         duration_ms,
         fps,
-        pixel_aspect: (1, 1),
+        pixel_aspect: par,
         time_ms,
         timecode: format_smpte_timecode(frame_index, fps),
         interlaced: dec.interlaced,
@@ -2171,6 +2258,12 @@ fn read_media_frame(
     resident_bytes: usize,
 ) -> Result<FrameData, String> {
     let prof = profile::profile(path).ok();
+    let container_color_explicit = prof.as_ref().is_some_and(|p| {
+        p.colour.primaries.is_some()
+            || p.colour.transfer.is_some()
+            || p.colour.space.is_some()
+            || p.colour.range.is_some()
+    });
     let color = prof
         .as_ref()
         .map(|p| ColorMetadata::from_profile(&p.colour))
@@ -2187,8 +2280,26 @@ fn read_media_frame(
     let interlaced = prof.as_ref().is_some_and(|p| p.interlaced);
 
     match kind {
-        SourceKind::Mp4 => read_mp4_frame(path, selector, resident_bytes, color, bit_depth, par, interlaced),
-        SourceKind::Matroska => read_mkv_frame(path, selector, resident_bytes, color, bit_depth, par, interlaced),
+        SourceKind::Mp4 => read_mp4_frame(
+            path,
+            selector,
+            resident_bytes,
+            color,
+            container_color_explicit,
+            bit_depth,
+            par,
+            interlaced,
+        ),
+        SourceKind::Matroska => read_mkv_frame(
+            path,
+            selector,
+            resident_bytes,
+            color,
+            container_color_explicit,
+            bit_depth,
+            par,
+            interlaced,
+        ),
         SourceKind::ProgramStream => {
             read_mpeg2_frame(path, true, selector, resident_bytes, color, bit_depth, par, interlaced)
         }
@@ -2226,12 +2337,14 @@ fn read_media_frame(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn read_mp4_frame(
     path: &Path,
     selector: &FrameSelector,
     resident_bytes: usize,
     color: ColorMetadata,
-    bit_depth: u8,
+    container_color_explicit: bool,
+    mut bit_depth: u8,
     par: (u32, u32),
     interlaced: bool,
 ) -> Result<FrameData, String> {
@@ -2337,14 +2450,34 @@ fn read_mp4_frame(
                 resident_bytes,
             );
         }
-        "AVdn" => {
+        "AVdn" | "AVdh" => {
             let sample = read_mp4_sample_budgeted(&mut file, video, target_decode_idx, resident_bytes)?;
-            let dec = crate::mezzanine_codecs::decode_dnx_frame_within_budget(
+            let container_cicp = video
+                .color_nclx
+                .map(|(p, t, m, f)| crate::time_remap::ColorMetadata {
+                    primaries: p,
+                    transfer_characteristics: t,
+                    matrix_coefficients: m,
+                    full_range: f,
+                })
+                .or_else(|| {
+                    video.color_description.map(|(p, t, m, f)| {
+                        crate::time_remap::ColorMetadata {
+                            primaries: p,
+                            transfer_characteristics: t,
+                            matrix_coefficients: m,
+                            full_range: f.unwrap_or(false),
+                        }
+                    })
+                })
+                .or_else(|| container_color_explicit.then(|| preview_color_to_cicp(&color)));
+            let dec = crate::mezzanine_codecs::decode_dnx_frame_within_budget_with_color(
                 &sample,
                 resident_bytes.saturating_add(sample.len()),
+                container_cicp,
             )?;
             drop(sample);
-            return mezzanine_to_frame(
+            return mezzanine_to_frame_with_source_color(
                 dec,
                 "mov",
                 display_idx as u64,
@@ -2353,6 +2486,8 @@ fn read_mp4_frame(
                 time_ms,
                 duration_ms,
                 resident_bytes,
+                (container_cicp.is_some() || container_color_explicit).then_some(&color),
+                par,
             );
         }
         "FFV1" => {
@@ -2608,14 +2743,36 @@ fn read_mp4_frame(
             }
         }
         other => {
-            return crate::preview_av_codecs::decode_via_os_media_reader(
-                path,
-                selector,
-                Some(color),
-                "mp4",
-                other,
-                resident_bytes,
-            );
+            let Some(chroma) = crate::planar_video::yuv16_chroma_for_fourcc(other.as_bytes()) else {
+                return crate::preview_av_codecs::decode_via_os_media_reader(
+                    path, selector, Some(color), "mp4", other, resident_bytes,
+                );
+            };
+            // Use the same planar sample layout and transfer metadata as
+            // the precision reader. Narrow only at the display boundary.
+            let sample = read_mp4_sample_budgeted(&mut file, video, target_decode_idx, resident_bytes)?;
+            let (w, h) = (video.width as usize, video.height as usize);
+            let pixels = w.checked_mul(h).ok_or("Planar picture size overflow")?;
+            let _workspace = reserve_preview_memory(
+                pixels.checked_mul(20).ok_or("Planar picture size overflow")?,
+                resident_bytes.saturating_add(sample.len()),
+            )?;
+            let metadata = video.color_nclx
+                .map(|(primaries, transfer_characteristics, matrix_coefficients, full_range)| {
+                    crate::time_remap::ColorMetadata {
+                        primaries, transfer_characteristics, matrix_coefficients, full_range,
+                    }
+                })
+                .unwrap_or_else(crate::time_remap::ColorMetadata::bt709);
+            let frame = crate::planar_video::unpack_yuv16(&sample, w, h, chroma, metadata)?;
+            let picture = frame.to_picture16();
+            let mut rgba = Vec::new();
+            rgba.try_reserve_exact(pixels * 4).map_err(|e| e.to_string())?;
+            for p in picture.pixels() {
+                rgba.extend_from_slice(&[p.r, p.g, p.b, u16::MAX]);
+            }
+            bit_depth = 16;
+            (video.width, video.height, rgba, other.to_owned())
         }
     };
 
@@ -2647,11 +2804,13 @@ fn read_mp4_frame(
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn read_mkv_frame(
     path: &Path,
     selector: &FrameSelector,
     resident_bytes: usize,
     color: ColorMetadata,
+    container_color_explicit: bool,
     bit_depth: u8,
     par: (u32, u32),
     interlaced: bool,
@@ -2999,13 +3158,19 @@ fn read_mkv_frame(
                     resident_bytes,
                 );
             }
-            if qt_fourcc.as_ref() == Some(b"AVdn")
+            if matches!(qt_fourcc.as_ref(), Some(b"AVdn" | b"AVdh"))
+                || crate::media_pipeline::vc3_mezzanine::has_vc3_prefix(&pkt)
                 || (pkt.len() >= 5 && pkt[0..5] == [0x00, 0x00, 0x02, 0x80, 0x01])
             {
-                let dec =
-                    crate::mezzanine_codecs::decode_dnx_frame_within_budget(&pkt, res_with_pkt)?;
+                let container_cicp =
+                    container_color_explicit.then(|| preview_color_to_cicp(&color));
+                let dec = crate::mezzanine_codecs::decode_dnx_frame_within_budget_with_color(
+                    &pkt,
+                    res_with_pkt,
+                    container_cicp,
+                )?;
                 drop(pkt);
-                return mezzanine_to_frame(
+                return mezzanine_to_frame_with_source_color(
                     dec,
                     "mkv",
                     display_idx as u64,
@@ -3014,6 +3179,8 @@ fn read_mkv_frame(
                     time_ms,
                     duration_ms,
                     resident_bytes,
+                    container_color_explicit.then_some(&color),
+                    par,
                 );
             }
             if matches!(qt_fourcc.as_ref(), Some(b"jpeg" | b"mjpa" | b"mjpg" | b"AVDJ")) {
@@ -3190,11 +3357,17 @@ fn read_mkv_frame(
         "V_MS/VFW/FOURCC" => {
             let pkt = read_pkt(&mut file, target_decode_idx, resident_bytes)?;
             let res_with_pkt = resident_bytes.saturating_add(pkt.len());
-            if pkt.len() >= 5 && pkt[0..5] == [0x00, 0x00, 0x02, 0x80, 0x01] {
-                let dec =
-                    crate::mezzanine_codecs::decode_dnx_frame_within_budget(&pkt, res_with_pkt)?;
+            if crate::media_pipeline::vc3_mezzanine::has_vc3_prefix(&pkt)
+                || (pkt.len() >= 5 && pkt[0..5] == [0x00, 0x00, 0x02, 0x80, 0x01]) {
+                let container_cicp =
+                    container_color_explicit.then(|| preview_color_to_cicp(&color));
+                let dec = crate::mezzanine_codecs::decode_dnx_frame_within_budget_with_color(
+                    &pkt,
+                    res_with_pkt,
+                    container_cicp,
+                )?;
                 drop(pkt);
-                return mezzanine_to_frame(
+                return mezzanine_to_frame_with_source_color(
                     dec,
                     "mkv",
                     display_idx as u64,
@@ -3203,6 +3376,8 @@ fn read_mkv_frame(
                     time_ms,
                     duration_ms,
                     resident_bytes,
+                    container_color_explicit.then_some(&color),
+                    par,
                 );
             }
             if pkt.len() >= 8 && &pkt[4..8] == b"icpf" {
@@ -4334,7 +4509,7 @@ impl HuffTable {
     }
 }
 
-pub(crate) fn inflate_zlib_into_public(
+pub fn inflate_zlib_into_public(
     data: &[u8],
     out: &mut Vec<u8>,
     max_bytes: usize,
@@ -7406,5 +7581,83 @@ mod tests {
 
         let _ = std::fs::remove_file(&mkv_path);
         let _ = std::fs::remove_file(&webm_path);
+    }
+
+    #[test]
+    fn vc3_preview_preserves_raw_and_mov_container_color_metadata() {
+        use crate::media_pipeline::mp4::{self, Mp4Writer};
+        use crate::media_pipeline::vc3_mezzanine::{
+            Vc3Chroma, Vc3Encoder, Vc3Family, Vc3Picture, Vc3Settings,
+        };
+
+        let dir = std::env::temp_dir().join(format!(
+            "disc-vc3-preview-color-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // 1. Raw .vc3 elementary stream with BT.2020 + PQ + full range tags.
+        let raw_path = dir.join("bt2020_pq.vc3");
+        let raw_settings = Vc3Settings {
+            family: Vc3Family::Hr,
+            width: 32,
+            height: 16,
+            bit_depth: 10,
+            chroma: Vc3Chroma::Yuv422,
+            bitrate_mbps: 220,
+            color_primaries: Some(9),
+            color_transfer: Some(16),
+            color_matrix: Some(9),
+            full_range: Some(true),
+            ..Vc3Settings::default()
+        };
+        let pic = Vc3Picture::uniform(32, 16, 10, Vc3Chroma::Yuv422, false);
+        let raw_frame = Vc3Encoder::new(&raw_settings)
+            .unwrap()
+            .encode_frame(&pic)
+            .unwrap();
+        std::fs::write(&raw_path, &raw_frame.bytes).unwrap();
+        let preview_raw = read_source_frame(&raw_path, &FrameSelector::default(), 0).unwrap();
+        assert_eq!(preview_raw.color.primaries, "bt2020");
+        assert_eq!(preview_raw.color.transfer, "pq");
+        assert_eq!(preview_raw.color.matrix, "bt2020nc");
+        assert_eq!(preview_raw.color.range, "full");
+        assert!(preview_raw.color.hdr);
+
+        // 2. MOV container with nclx `colr` (Display-P3 primaries=12, HLG transfer=18, BT.2020nc matrix=9, full range)
+        // wrapping an untagged VC-3 frame.
+        let mov_path = dir.join("display_p3_hlg.mov");
+        let untagged_settings = Vc3Settings {
+            family: Vc3Family::Hr,
+            width: 32,
+            height: 16,
+            bit_depth: 10,
+            chroma: Vc3Chroma::Yuv422,
+            bitrate_mbps: 220,
+            ..Vc3Settings::default()
+        };
+        let untagged_frame = Vc3Encoder::new(&untagged_settings)
+            .unwrap()
+            .encode_frame(&pic)
+            .unwrap();
+        let mut writer =
+            Mp4Writer::create(&mov_path, 32, 16, 25, &crate::media_pipeline::MediaTags::default(), &[])
+                .unwrap();
+        writer.set_video_codec(*b"AVdh", [0; 4], Vec::new());
+        writer.set_color_info(12, 18, 9, true);
+        writer.write_video_sample(&untagged_frame.bytes, true).unwrap();
+        writer.finish().unwrap();
+
+        let tracks = mp4::read_tracks(&mov_path).unwrap();
+        assert_eq!(tracks[0].color_nclx, Some((12, 18, 9, true)));
+        let preview_mov = read_source_frame(&mov_path, &FrameSelector::default(), 0).unwrap();
+        assert_eq!(preview_mov.color.primaries, "display_p3");
+        assert_eq!(preview_mov.color.transfer, "hlg");
+        assert_eq!(preview_mov.color.matrix, "bt2020nc");
+        assert_eq!(preview_mov.color.range, "full");
+        assert!(preview_mov.color.hdr);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -113,6 +113,7 @@ fn profile_ceiling(profile: &str) -> Option<f64> {
 // ---------------------------------------------------------------------------
 
 /// One two-pole section of a biquad, in direct form one.
+#[derive(Clone)]
 struct TwoPole {
     b0: f64,
     b1: f64,
@@ -152,13 +153,14 @@ impl TwoPole {
 }
 
 /// The K-weighting filter: the high shelf followed by the high-pass removal.
-struct KWeighting {
+#[derive(Clone)]
+pub(crate) struct KWeighting {
     shelf: TwoPole,
     rumble: TwoPole,
 }
 
 impl KWeighting {
-    fn new(sample_rate: u32) -> Self {
+    pub(crate) fn new(sample_rate: u32) -> Self {
         let (shelf, rumble) = k_weighting_coefficients(sample_rate);
         Self {
             shelf: TwoPole::new(shelf),
@@ -166,7 +168,7 @@ impl KWeighting {
         }
     }
 
-    fn process(&mut self, x: f64) -> f64 {
+    pub(crate) fn process(&mut self, x: f64) -> f64 {
         self.rumble.process(self.shelf.process(x))
     }
 }
@@ -204,6 +206,11 @@ fn rumble_coefficients(sample_rate: f64) -> [f64; 5] {
     ]
 }
 
+/// The shelf corner must lie below the signal's Nyquist frequency.
+pub(crate) fn supports_weighting(sample_rate: u32) -> bool {
+    f64::from(sample_rate) > 2.0 * SHELF_CUTOFF
+}
+
 /// The weighting coefficients at one rate. The published pair is held at
 /// forty-eight kilohertz; every other rate is derived from the published
 /// constants.
@@ -220,8 +227,8 @@ fn k_weighting_coefficients(sample_rate: u32) -> ([f64; 5], [f64; 5]) {
 /// order the recommendation and the wave format extension both use: fronts and
 /// centre carry one, surrounds carry the surround weight, and the low frequency
 /// effects channel carries nothing.
-fn measurement_weights(channels: usize) -> Vec<f64> {
-    match channels {
+fn measurement_weights(channels: usize) -> R<Vec<f64>> {
+    let weights = match channels {
         1 => vec![1.0],
         2 => vec![1.0, 1.0],
         3 => vec![1.0, 1.0, 1.0],
@@ -241,8 +248,29 @@ fn measurement_weights(channels: usize) -> Vec<f64> {
             SURROUND_WEIGHT,
             SURROUND_WEIGHT,
         ],
-        other => vec![1.0; other],
+        other => crate::audio_restoration::measurement_weights(other),
+    };
+    if weights.len() == channels {
+        Ok(weights)
+    } else {
+        Err(format!(
+            "ITU-R BS.1770-6 Annex 3 needs speaker positions for a {channels}-channel programme"
+        ))
     }
+}
+
+/// The part one channel plays in a measurement of the requested layout. A
+/// programme whose channels were given explicit positions is measured on those
+/// positions, which is the only way a layout past the standard channel counts
+/// can be measured at all.
+fn measurement_weights_for(
+    channels: usize,
+    positions: &[crate::audio_restoration::LoudnessChannelPosition],
+) -> R<Vec<f64>> {
+    if positions.is_empty() {
+        return measurement_weights(channels);
+    }
+    crate::audio_restoration::measurement_weights_for(channels, Some(positions))
 }
 
 /// The loudness a mean square reads, in loudness units.
@@ -1069,6 +1097,10 @@ pub struct MeasureSettings {
     pub oversample: usize,
     pub peak_kernel_half: usize,
     pub peak_kernel_window: f64,
+    /// The rendered position of every channel of the programme, for a layout
+    /// no standard channel order covers. Left empty, the published weights of
+    /// the channel count are used.
+    pub channel_positions: Vec<crate::audio_restoration::LoudnessChannelPosition>,
 }
 
 impl Default for MeasureSettings {
@@ -1085,6 +1117,7 @@ impl Default for MeasureSettings {
             oversample: 4,
             peak_kernel_half: 8,
             peak_kernel_window: 8.5,
+            channel_positions: Vec::new(),
         }
     }
 }
@@ -1211,7 +1244,7 @@ fn percentile(sorted: &[f64], fraction: f64) -> Option<f64> {
 /// mean-square power of the Stage 1 survivors, minus `relative_gate_lu` (10 LU).
 /// Stage 2 drops every block below the relative threshold, and integrated
 /// loudness is computed from the linear mean power of the Stage 2 survivors.
-fn gate_integrated_powers(block_powers: &[f64], settings: &MeasureSettings) -> (Option<f64>, usize) {
+pub(crate) fn gate_integrated_powers(block_powers: &[f64], settings: &MeasureSettings) -> (Option<f64>, usize) {
     let abs_passing: Vec<f64> = block_powers
         .iter()
         .copied()
@@ -1306,7 +1339,7 @@ fn measure_planes(
     settings: &MeasureSettings,
     peaks: Peaks,
 ) -> R<Measurement> {
-    let weights = measurement_weights(channels);
+    let weights = measurement_weights_for(channels, &settings.channel_positions)?;
     let power = frame_power(planes, &weights);
     let frames = power.len();
     let momentary = ((sample_rate as u64 * settings.momentary_ms) / 1000).max(1) as usize;
@@ -1399,6 +1432,10 @@ pub fn check_measure_settings(settings: &MeasureSettings) -> R<()> {
         return Err(
             "the loudness-range low percentile must sit below the high percentile".to_string(),
         );
+    }
+    if !settings.channel_positions.is_empty() {
+        crate::audio_restoration::speaker_measurement_weights(&settings.channel_positions)
+            .map_err(|e| format!("the rendered speaker positions are invalid: {e}"))?;
     }
     Ok(())
 }
@@ -1885,7 +1922,7 @@ fn normalize_once(
         samples.iter().map(|value| *value * gain).collect()
     };
     let planes = weighted_planes(&boosted, channels, sample_rate, topology)?;
-    let weights = measurement_weights(channels);
+    let weights = measurement_weights_for(channels, &request.measure.channel_positions)?;
     let power = frame_power(&planes, &weights);
     let peaks = peaks_of(&boosted, channels, &request.measure, topology)?;
     let boosted_reading =
@@ -2054,6 +2091,7 @@ pub const FIELDS: &[&str] = &[
     "profile",
     "track",
     "downmix",
+    "channel_positions",
     "format",
     "bitrate_kbps",
     "overwrite",
@@ -2112,6 +2150,7 @@ pub const SAVED_DEFAULT_FIELDS: &[&str] = &[
     "format",
     "bitrate_kbps",
     "downmix",
+    "channel_positions",
     "overwrite",
     "strip_metadata",
     "workers",
@@ -2364,6 +2403,41 @@ fn request_of(input: &Value) -> R<Request> {
         }
         process.peak_kernel_window = value;
         measure.peak_kernel_window = value;
+    }
+    if let Some(value) = input.get("channel_positions").filter(|value| !value.is_null()) {
+        let Value::Array(entries) = value else {
+            return Err(
+                "channel_positions must be a JSON array of rendered speaker positions".to_string()
+            );
+        };
+        measure.channel_positions = entries
+            .iter()
+            .enumerate()
+            .map(|(index, entry)| {
+                let object = entry.as_object().ok_or_else(|| {
+                    format!("channel_positions entry {index} must be a JSON object")
+                })?;
+                let angle = |name: &str| -> R<f64> {
+                    object.get(name).and_then(Value::as_f64).ok_or_else(|| {
+                        format!("channel_positions entry {index} needs a {name}")
+                    })
+                };
+                let low_frequency_effect = match object.get("low_frequency_effect") {
+                    None => false,
+                    Some(Value::Bool(flag)) => *flag,
+                    Some(other) => {
+                        return Err(format!(
+                            "channel_positions entry {index} low_frequency_effect must be true or false, it is {other}"
+                        ));
+                    }
+                };
+                Ok(crate::audio_restoration::LoudnessChannelPosition {
+                    azimuth_degrees: angle("azimuth_degrees")?,
+                    elevation_degrees: angle("elevation_degrees")?,
+                    low_frequency_effect,
+                })
+            })
+            .collect::<R<Vec<_>>>()?;
     }
     check_measure_settings(&measure)?;
     let workers_u64 = count_of(input, "workers")?.unwrap_or(0);
@@ -3436,6 +3510,79 @@ mod tests {
         let measurement = measure(&samples, 2, 48000, &MeasureSettings::default(), 0).unwrap();
         assert!(measurement.gated_blocks < measurement.blocks);
         assert!(measurement.gated_blocks > 0);
+    }
+
+    /// Ten speakers spread round the listener, a layout no published channel
+    /// order covers.
+    fn ten_speaker_positions() -> Vec<crate::audio_restoration::LoudnessChannelPosition> {
+        (0..10)
+            .map(|index| crate::audio_restoration::LoudnessChannelPosition {
+                azimuth_degrees: -180.0 + 36.0 * index as f64,
+                elevation_degrees: 0.0,
+                low_frequency_effect: false,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_request_can_declare_the_positions_of_a_layout_past_eight_channels() {
+        let positions = ten_speaker_positions();
+        let declared: Vec<Value> = positions
+            .iter()
+            .map(|position| {
+                json!({
+                    "azimuth_degrees": position.azimuth_degrees,
+                    "elevation_degrees": position.elevation_degrees,
+                })
+            })
+            .collect();
+        let request = request_of(&json!({
+            "source": "mem.wav",
+            "output": "out.wav",
+            "target_lufs": -23.0,
+            "channel_positions": declared,
+        }))
+        .expect("the request carries a declared layout");
+        assert_eq!(request.measure.channel_positions, positions);
+
+        // A ten-channel programme has no published channel order, so the
+        // request has to be the thing that says how it is measured.
+        let samples = tone(2.0, 48000, 10, 997.0, 0.4);
+        let topology = measurement_topology(0, false);
+        let (result, delivered) =
+            normalize_programme(&samples, 10, 48000, &request, &topology).unwrap();
+        assert_eq!(delivered.len(), samples.len());
+        let after = result.after.integrated_lufs.expect("the normalised programme measures");
+        assert!(
+            (after - (-23.0)).abs() < 0.6,
+            "the normalised loudness reads {after}, target -23"
+        );
+
+        // The same request without the declared layout is refused rather than
+        // measured on weights nobody chose.
+        let bare = request_of(&json!({
+            "source": "mem.wav",
+            "output": "out.wav",
+            "target_lufs": -23.0,
+        }))
+        .expect("the request itself is valid");
+        assert!(bare.measure.channel_positions.is_empty());
+        assert!(
+            measure(&samples, 10, 48000, &bare.measure, 0).is_err(),
+            "ten channels without positions have no published weights"
+        );
+
+        // A position outside the legal sphere is refused when the request is
+        // read, not when the measurement runs.
+        let bad = request_of(&json!({
+            "source": "mem.wav",
+            "output": "out.wav",
+            "target_lufs": -23.0,
+            "channel_positions": [
+                {"azimuth_degrees": 181.0, "elevation_degrees": 0.0}
+            ],
+        }));
+        assert!(bad.is_err(), "an azimuth outside the sphere must be refused");
     }
 
     #[test]

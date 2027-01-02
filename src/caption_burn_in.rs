@@ -5106,6 +5106,13 @@ impl PacketSink for CaptionBurnInPacketSink {
                         let mut burned = packet.clone();
                         guard.burn_into_capture_packet(&mut burned, self.width, self.height)?;
                         drop(guard);
+                        let policy = crate::private_data_redaction::live()?;
+                        if policy.enabled {
+                            let mut frame = CaptureFrame::from_bgra(self.width, self.height,
+                                burned.pts_ms, std::mem::take(&mut burned.bytes))?;
+                            policy.source_text(&mut frame)?;
+                            burned.bytes = frame.bgra;
+                        }
                         return self.inner.write_packet(&burned);
                     }
                     guard.record_unburned_packet(packet.pts_ms);
@@ -5474,6 +5481,8 @@ pub fn burn_active_live_preview_frame(frame: &mut CaptureFrame, pts_ms: u64) -> 
     let mut guard = session.lock().unwrap_or_else(|error| error.into_inner());
     let _ =
         guard.burn_into_bgra_counted(frame.width, frame.height, &mut frame.bgra, pts_ms, false)?;
+    drop(guard);
+    crate::private_data_redaction::live()?.source_text(frame)?;
     Ok(())
 }
 
@@ -8046,7 +8055,7 @@ mod tests {
             while !done_watch.load(std::sync::atomic::Ordering::Acquire) {
                 if Instant::now() >= deadline {
                     panic!(
-                        "DEADLOCK DETECTED: concurrent live SEI ingest, counter sync, and RPC calls did not complete within 20s"
+                        "DEADLOCK DETECTED: concurrent live caption packet ingest, counter sync, and RPC calls did not complete within 20s"
                     );
                 }
                 std::thread::sleep(Duration::from_millis(25));
@@ -8111,7 +8120,7 @@ mod tests {
             }
         });
 
-        t1.join().expect("SEI ingest thread completed");
+        t1.join().expect("caption packet ingest thread completed");
         t2.join().expect("RPC thread completed");
         t3.join().expect("counter sync thread completed");
         done.store(true, std::sync::atomic::Ordering::Release);
@@ -8135,7 +8144,7 @@ mod tests {
     #[test]
     fn persisted_sei_ingest_is_incremental_proportional_and_lossless_across_compaction() {
         let _guard = LIVE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let _data = ScopedDataDir::new("incremental-sei");
+        let _data = ScopedDataDir::new("incremental-captions");
 
         let started = operation_with_runtime(
             &json!({
@@ -8191,7 +8200,7 @@ mod tests {
         // 1. Zero full checkpoint reloads during all 400 sustained in-process SEI ingests.
         assert_eq!(
             checkpoint_loads, 0,
-            "hot persisted SEI ingest must not reload/replay the checkpoint on every packet"
+            "hot persisted caption packet ingest must not reload/replay the checkpoint on every packet"
         );
         // 2. Every SEI ingest was an incremental journal append, and geometric
         //    compaction ran multiple times rather than letting the journal grow forever.
@@ -8206,7 +8215,7 @@ mod tests {
         let bytes_second_half = total_bytes_written.saturating_sub(bytes_after_first_half);
         assert!(
             bytes_second_half <= bytes_after_first_half.saturating_mul(2) + 4096,
-            "persisted SEI writes must scale linearly, not quadratically (first={bytes_after_first_half}, second={bytes_second_half})"
+            "persisted caption packet writes must scale linearly, not quadratically (first={bytes_after_first_half}, second={bytes_second_half})"
         );
         let state_len = std::fs::metadata(live_session_state_path()).unwrap().len();
         let journal_len = std::fs::metadata(live_session_journal_path()).unwrap().len();

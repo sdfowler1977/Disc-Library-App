@@ -292,8 +292,12 @@ impl CaptureHandle {
             .map(|controller| controller.status())
     }
     pub fn stop(mut self) -> R<CaptureSummary> {
-        crate::recording_pause::clear_active(&self.pause);
+        let end = Instant::now();
+        if let Ok(mut clock) = self.pause.lock() {
+            clock.finish_recording(end);
+        }
         self.stop.store(true, Ordering::SeqCst);
+        crate::recording_pause::clear_active(&self.pause);
         match self.worker.take() {
             Some(j) => j.join().map_err(|_| "Capture worker panicked".to_string())?,
             None => Err("Capture already stopped".into()),
@@ -600,19 +604,22 @@ pub fn qpc_delta_to_hns(delta_ticks: i64, freq: i64) -> i64 {
 }
 
 #[cfg(not(windows))]
-pub fn list_sources() -> Vec<CaptureSource> {
-    let mut out = Vec::new();
-    for display in crate::capture_select::list_displays() {
+pub(crate) fn sources_from_inventory(
+    displays: &[crate::capture_select::DisplayRecord],
+    windows: &[crate::capture_select::WindowRecord],
+) -> Vec<CaptureSource> {
+    let mut out = Vec::with_capacity(displays.len() + windows.len());
+    for display in displays {
         out.push(CaptureSource {
             id: format!("monitor:{}", display.index),
-            label: display.name,
+            label: display.name.clone(),
             hwnd: -(display.index as isize),
         });
     }
-    for window in crate::capture_select::list_windows() {
+    for window in windows {
         out.push(CaptureSource {
             id: format!("hwnd:{}", window.id),
-            label: window.title,
+            label: window.title.clone(),
             hwnd: window.id as isize,
         });
     }
@@ -624,6 +631,12 @@ pub fn list_sources() -> Vec<CaptureSource> {
         });
     }
     out
+}
+
+#[cfg(not(windows))]
+pub fn list_sources() -> Vec<CaptureSource> {
+    let (displays, windows) = crate::capture_select::list_displays_and_windows();
+    sources_from_inventory(&displays, &windows)
 }
 
 fn cfr_slot_time_ns(slot: u64, fps_num: u128, fps_den: u128) -> u128 {
@@ -641,6 +654,7 @@ fn cfr_final_frame_target(elapsed_ns: u128, fps_num: u128, fps_den: u128) -> u64
 
 #[cfg(not(windows))]
 trait CaptureMediaOutput {
+    fn video_write_time(&self) -> Duration { Duration::ZERO }
     fn request_keyframe(&mut self);
     fn push_bgra(&mut self, bgra: &[u8]) -> R<()>;
     fn push_duplicate_frame(&mut self) -> R<()>;
@@ -663,6 +677,10 @@ trait CaptureMediaOutput {
 
 #[cfg(not(windows))]
 impl CaptureMediaOutput for crate::container_recording::ContainerMediaSink {
+    fn video_write_time(&self) -> Duration {
+        crate::container_recording::ContainerMediaSink::video_write_time(self)
+    }
+
     fn request_keyframe(&mut self) {
         crate::container_recording::ContainerMediaSink::request_keyframe(self);
     }
@@ -752,11 +770,14 @@ impl LoopbackAudioFifo {
         self.fifo.clear();
     }
 
+    /// Pull one frame's worth of audio, zero-padding a starved ring. The
+    /// second element reports whether the ring could not supply the whole
+    /// block: one honest underrun event per starved pull.
     fn pull_block<S: Pcm48kStereoSource>(
         &mut self,
         source: Option<&mut S>,
         frames: usize,
-    ) -> Vec<f32> {
+    ) -> (Vec<f32>, bool) {
         let needed = frames * self.channels;
         if let Some(cap) = source {
             let bytes = cap.drain_stereo_48k_pcm();
@@ -788,10 +809,11 @@ impl LoopbackAudioFifo {
         let mut block = Vec::with_capacity(needed);
         let take = needed.min(self.fifo.len());
         block.extend(self.fifo.drain(..take));
-        if block.len() < needed {
+        let underrun = block.len() < needed;
+        if underrun {
             block.resize(needed, 0.0f32);
         }
-        block
+        (block, underrun)
     }
 }
 
@@ -803,14 +825,18 @@ fn emit_container_audio<O: CaptureMediaOutput, S: Pcm48kStereoSource>(
     audio_emitted: &mut u64,
     target_frames: u64,
     reference_video_us: u64,
-) -> R<()> {
+) -> R<u64> {
+    let mut underruns = 0;
     if fifo.sample_rate > 0 && fifo.channels > 0 && target_frames > *audio_emitted {
         let delta = (target_frames - *audio_emitted) as usize;
-        let block = fifo.pull_block(source, delta);
+        let (block, starved) = fifo.pull_block(source, delta);
+        if starved {
+            underruns = 1;
+        }
         sink.push_audio_with_video_pts(&block, reference_video_us)?;
         *audio_emitted = target_frames;
     }
-    Ok(())
+    Ok(underruns)
 }
 
 #[cfg(not(windows))]
@@ -822,6 +848,10 @@ struct CaptureLoopConfig {
     audio_channels: usize,
 }
 
+/// Run one direct capture loop into a container sink.
+///
+/// Time video conversion separately from the muxer's writes. Duplicate
+/// fills and zero-padded audio blocks report losses without stopping capture.
 #[cfg(not(windows))]
 fn run_non_windows_capture_loop<O, S, F>(
     sink: &mut O,
@@ -831,6 +861,7 @@ fn run_non_windows_capture_loop<O, S, F>(
     pause_c: &Arc<Mutex<PauseController>>,
     mut audio_source: Option<S>,
     mut grab_fitted: F,
+    mut perf: Option<&mut crate::capture_performance::PerformanceSession>,
 ) -> R<(u64, u64)>
 where
     O: CaptureMediaOutput,
@@ -865,6 +896,7 @@ where
                 sink.request_keyframe();
             }
             let capture_elapsed = active;
+            let mut dropped = 0u64;
             if count > 0 {
                 let slots_before =
                     cfr_elapsed_slots(capture_elapsed.as_nanos(), cfg.fps_num, cfg.fps_den);
@@ -872,10 +904,18 @@ where
                     sink.push_duplicate_frame()?;
                     count += 1;
                     frames_c.store(count, Ordering::Relaxed);
+                    dropped += 1;
                 }
             }
+            let render_started = Instant::now();
             let bgra = grab_fitted(capture_elapsed.as_millis() as u64)?;
+            let render_ms = render_started.elapsed().as_secs_f64() * 1000.0;
+            let before = sink.video_write_time();
+            let write_started = Instant::now();
             sink.push_bgra(&bgra)?;
+            let timing = crate::capture_performance::FrameMetrics::video(
+                render_ms, write_started, before, sink.video_write_time(),
+            );
             count += 1;
             frames_c.store(count, Ordering::Relaxed);
 
@@ -883,7 +923,7 @@ where
                 ((u128::from(count) * u128::from(cfg.audio_rate) * cfg.fps_den) / cfg.fps_num)
                     as u64;
             let video_pts_us = ((u128::from(count) * 1_000_000 * cfg.fps_den) / cfg.fps_num) as u64;
-            emit_container_audio(
+            let underruns = emit_container_audio(
                 sink,
                 audio_source.as_mut(),
                 &mut audio_fifo,
@@ -891,6 +931,13 @@ where
                 target_audio,
                 video_pts_us,
             )?;
+            if let Some(session) = perf.as_deref_mut() {
+                session.frame(crate::capture_performance::FrameMetrics {
+                    dropped_frames: dropped,
+                    audio_underruns: underruns,
+                    ..timing
+                });
+            }
         }
 
         if pause_c.lock().is_ok_and(|controller| controller.is_paused()) {
@@ -901,23 +948,39 @@ where
             .map(|controller| controller.recorded_duration())
             .unwrap_or_default();
         if count == 0 {
+            let render_started = Instant::now();
             let bgra = grab_fitted(0)?;
+            let render_ms = render_started.elapsed().as_secs_f64() * 1000.0;
+            let before = sink.video_write_time();
+            let write_started = Instant::now();
             sink.push_bgra(&bgra)?;
+            let timing = crate::capture_performance::FrameMetrics::video(
+                render_ms, write_started, before, sink.video_write_time(),
+            );
             count = 1;
             frames_c.store(1, Ordering::Relaxed);
+            if let Some(session) = perf.as_deref_mut() {
+                session.frame(crate::capture_performance::FrameMetrics {
+                    dropped_frames: 0,
+                    audio_underruns: 0,
+                    ..timing
+                });
+            }
         }
         let final_target =
             cfr_final_frame_target(final_elapsed.as_nanos(), cfg.fps_num, cfg.fps_den);
+        let mut dropped = 0u64;
         while count < final_target {
             sink.push_duplicate_frame()?;
             count += 1;
             frames_c.store(count, Ordering::Relaxed);
+            dropped += 1;
         }
         let target_audio =
             ((u128::from(count) * u128::from(cfg.audio_rate) * cfg.fps_den) / cfg.fps_num) as u64;
         let final_video_pts_us =
             ((u128::from(count) * 1_000_000 * cfg.fps_den) / cfg.fps_num) as u64;
-        emit_container_audio(
+        let underruns = emit_container_audio(
             sink,
             audio_source.as_mut(),
             &mut audio_fifo,
@@ -925,8 +988,11 @@ where
             target_audio,
             final_video_pts_us,
         )?;
+        if let Some(session) = perf.as_deref_mut() {
+            session.tail(dropped, underruns);
+        }
     } else {
-        let mut pending: Option<(Vec<u8>, u64)> = None;
+        let mut pending: Option<(Vec<u8>, u64, f64)> = None;
         let mut last_capture_ns: u128 = 0;
 
         while !stop_c.load(Ordering::Relaxed) {
@@ -954,16 +1020,23 @@ where
                 elapsed.as_micros() as u64
             };
             last_capture_ns = elapsed.as_nanos();
+            let render_started = Instant::now();
             let bgra = grab_fitted(elapsed.as_millis() as u64)?;
-            if let Some((prev_bgra, prev_pts_us)) = pending.replace((bgra, capture_pts_us)) {
+            let render_ms = render_started.elapsed().as_secs_f64() * 1000.0;
+            if let Some((prev_bgra, prev_pts_us, render_ms)) = pending.replace((bgra, capture_pts_us, render_ms)) {
                 let dur_us = capture_pts_us.saturating_sub(prev_pts_us).max(1_000);
+                let before = sink.video_write_time();
+                let write_started = Instant::now();
                 sink.push_bgra_vfr(&prev_bgra, prev_pts_us, dur_us)?;
+                let timing = crate::capture_performance::FrameMetrics::video(
+                    render_ms, write_started, before, sink.video_write_time(),
+                );
                 count += 1;
                 frames_c.store(count, Ordering::Relaxed);
                 let target_audio = (u128::from(prev_pts_us.saturating_add(dur_us))
                     * u128::from(cfg.audio_rate)
                     / 1_000_000) as u64;
-                emit_container_audio(
+                let underruns = emit_container_audio(
                     sink,
                     audio_source.as_mut(),
                     &mut audio_fifo,
@@ -971,6 +1044,13 @@ where
                     target_audio,
                     prev_pts_us.saturating_add(dur_us),
                 )?;
+                if let Some(session) = perf.as_deref_mut() {
+                    session.frame(crate::capture_performance::FrameMetrics {
+                        dropped_frames: 0,
+                        audio_underruns: underruns,
+                        ..timing
+                    });
+                }
             }
         }
 
@@ -982,18 +1062,24 @@ where
             .map(|controller| controller.recorded_duration().as_micros() as u64)
             .unwrap_or_else(|_| start_time.elapsed().as_micros() as u64);
         if pending.is_none() {
+            let started = Instant::now();
             let bgra = grab_fitted(0)?;
-            pending = Some((bgra, 0));
+            pending = Some((bgra, 0, started.elapsed().as_secs_f64() * 1000.0));
         }
-        if let Some((last_bgra, last_pts_us)) = pending {
+        if let Some((last_bgra, last_pts_us, render_ms)) = pending {
             let dur_us = end_us.saturating_sub(last_pts_us).max(min_frame_us);
+            let before = sink.video_write_time();
+            let write_started = Instant::now();
             sink.push_bgra_vfr(&last_bgra, last_pts_us, dur_us)?;
+            let timing = crate::capture_performance::FrameMetrics::video(
+                render_ms, write_started, before, sink.video_write_time(),
+            );
             count += 1;
             frames_c.store(count, Ordering::Relaxed);
             let target_audio = (u128::from(last_pts_us.saturating_add(dur_us))
                 * u128::from(cfg.audio_rate)
                 / 1_000_000) as u64;
-            emit_container_audio(
+            let underruns = emit_container_audio(
                 sink,
                 audio_source.as_mut(),
                 &mut audio_fifo,
@@ -1001,6 +1087,13 @@ where
                 target_audio,
                 last_pts_us.saturating_add(dur_us),
             )?;
+            if let Some(session) = perf.as_deref_mut() {
+                session.frame(crate::capture_performance::FrameMetrics {
+                    dropped_frames: 0,
+                    audio_underruns: underruns,
+                    ..timing
+                });
+            }
         }
     }
 
@@ -1009,6 +1102,27 @@ where
         .map(|controller| controller.recorded_duration().as_millis() as u64)
         .unwrap_or_else(|_| start_time.elapsed().as_millis() as u64);
     Ok((count, duration_ms))
+}
+
+/// Snapshot the capture loop's timeline and track plan before closing the
+/// writer. Verification reads the finalized file without affecting the save.
+fn finish_capture(
+    sink: crate::container_recording::ContainerMediaSink,
+    output: &std::path::Path,
+    job: &str,
+    frames: u64,
+    duration_ms: u64,
+    primary_audio: bool,
+) -> R<()> {
+    use crate::post_save_verification::{verify_after_save, CaptureExpectation, Reference};
+    let expected = CaptureExpectation {
+        frames,
+        duration_ms,
+        audio_tracks: usize::from(primary_audio) + sink.extra_audio_tracks_carried(),
+    };
+    sink.finish()?;
+    verify_after_save(output, Reference::Capture(expected), job);
+    Ok(())
 }
 
 #[cfg(not(windows))]
@@ -1139,7 +1253,10 @@ pub fn start_capture_with_container(
     }
     opts.container = container;
     opts.cfr = cfr;
-    opts.video_codec = crate::container_recording::RecordingVideoCodec::parse(video.codec.as_str())?;
+    opts.video_codec = crate::container_recording::RecordingVideoCodec::parse_for_container(
+        video.codec.as_str(),
+        container,
+    )?;
     opts.rate_control = video.rate_control.as_str().to_owned();
     if video.keyframe_interval_frames > 0 {
         opts.keyframe_interval_frames = video.keyframe_interval_frames;
@@ -1152,6 +1269,7 @@ pub fn start_capture_with_container(
         .collect();
 
     let out_c = crate::container_recording::with_container_extension(&out, container);
+    let primary_audio = opts.audio_format.is_some();
     let mut sink = crate::recording_recovery_prompt::open_container(&out_c, opts)?;
 
     let stop = Arc::new(AtomicBool::new(false));
@@ -1161,6 +1279,15 @@ pub fn start_capture_with_container(
     let frames_c = frames.clone();
     let pause_c = pause.clone();
     let out_worker = out_c.clone();
+
+    // Use the actual frame interval, including fractional frame rates.
+    let budget_ms = 1000.0 * fps_den as f64 / fps_num as f64;
+    let mut perf = match registry {
+        Some(reg) => {
+            crate::capture_performance::PerformanceSession::from_registry(reg, budget_ms)
+        }
+        None => crate::capture_performance::PerformanceSession::start(budget_ms),
+    };
 
     let worker = thread::spawn(move || -> R<CaptureSummary> {
         let (a_rate, a_ch) = audio_fmt.unwrap_or((0, 0));
@@ -1292,6 +1419,7 @@ pub fn start_capture_with_container(
             &pause_c,
             linux_audio,
             grab_fitted,
+            perf.as_mut(),
         )?;
         #[cfg(target_os = "linux")]
         for (idx, extra) in linux_extra_audio.iter().enumerate() {
@@ -1302,7 +1430,13 @@ pub fn start_capture_with_container(
                 }
             }
         }
-        sink.finish()?;
+        finish_capture(sink, &out_worker, "capture", count, duration_ms, primary_audio)?;
+        // Close the performance record: the diagnostic summary rides next
+        // to the media when the operator asked for one, and a monitoring
+        // error never reaches back into the recording.
+        if let Some(session) = perf.as_mut() {
+            let _summary = session.finish(Some(&out_worker));
+        }
         #[cfg(target_os = "linux")]
         let display_backend = {
             let method_label = match active_method {
@@ -1481,7 +1615,10 @@ pub fn start_capture_with_framing_and_container(
         }
         opts.container = container;
         opts.cfr = cfr;
-        opts.video_codec = crate::container_recording::RecordingVideoCodec::parse(video.codec.as_str())?;
+        opts.video_codec = crate::container_recording::RecordingVideoCodec::parse_for_container(
+            video.codec.as_str(),
+            container,
+        )?;
         opts.rate_control = video.rate_control.as_str().to_owned();
         if video.keyframe_interval_frames > 0 {
             opts.keyframe_interval_frames = video.keyframe_interval_frames;
@@ -1492,6 +1629,7 @@ pub fn start_capture_with_framing_and_container(
             .map(|t| t.source.clone())
             .collect();
         let (fps_num, fps_den) = (u128::from(opts.fps.0.max(1)), u128::from(opts.fps.1.max(1)));
+        let primary_audio = opts.audio_format.is_some();
         let mut sink = crate::recording_recovery_prompt::open_container(&out, opts)?;
         let stop = Arc::new(AtomicBool::new(false));
         let frames = Arc::new(AtomicU64::new(0));
@@ -1500,6 +1638,11 @@ pub fn start_capture_with_framing_and_container(
         let frames_c = frames.clone();
         let pause_c = pause.clone();
         let out_c = out.clone();
+        let budget_ms = 1000.0 * fps_den as f64 / fps_num as f64;
+        let mut perf = match registry {
+            Some(reg) => crate::capture_performance::PerformanceSession::from_registry(reg, budget_ms),
+            None => crate::capture_performance::PerformanceSession::start(budget_ms),
+        };
         let worker = thread::spawn(move || -> R<CaptureSummary> {
             enum WinExtraAudio {
                 Loopback(ffi::WasapiLoopback),
@@ -1701,6 +1844,7 @@ pub fn start_capture_with_framing_and_container(
                         sink.request_keyframe();
                     }
                     let capture_elapsed = active;
+                    let previous = v_idx;
                     if v_idx > 0 {
                         let slots_before =
                             cfr_elapsed_slots(capture_elapsed.as_nanos(), fps_num, fps_den);
@@ -1710,8 +1854,16 @@ pub fn start_capture_with_framing_and_container(
                             frames_c.store(v_idx, Ordering::Relaxed);
                         }
                     }
+                    let render = Instant::now();
                     grab_into(&mut bgra, capture_elapsed.as_millis() as u64)?;
+                    let render_ms = render.elapsed().as_secs_f64() * 1000.0;
+                    let before = sink.video_write_time();
+                    let started = Instant::now();
                     sink.push_bgra(&bgra)?;
+                    let mut metrics = crate::capture_performance::FrameMetrics::video(
+                        render_ms, started, before, sink.video_write_time(),
+                    );
+                    metrics.dropped_frames = v_idx - previous;
                     v_idx += 1;
                     frames_c.store(v_idx, Ordering::Relaxed);
                     let ref_video_us =
@@ -1720,8 +1872,11 @@ pub fn start_capture_with_framing_and_container(
                         let pcm = wa.read_stereo_48k_pcm(resample_stereo_i16);
                         if !pcm.is_empty() {
                             sink.push_audio_i16_le_with_pts(&pcm, ref_video_us)?;
+                        } else if a_fmt.is_some() {
+                            metrics.audio_underruns += 1;
                         }
                     }
+                    if let Some(session) = perf.as_mut() { session.frame(metrics); }
                     for (idx, cap) in extra_caps.iter().enumerate() {
                         if let Some(c) = cap {
                             let pcm = c.read_pcm();
@@ -1736,19 +1891,31 @@ pub fn start_capture_with_framing_and_container(
                     .map(|controller| controller.recorded_duration())
                     .unwrap_or_default();
                 if v_idx == 0 {
+                    let render = Instant::now();
                     grab_into(&mut bgra, 0)?;
+                    let render_ms = render.elapsed().as_secs_f64() * 1000.0;
+                    let before = sink.video_write_time();
+                    let started = Instant::now();
                     sink.push_bgra(&bgra)?;
+                    if let Some(session) = perf.as_mut() {
+                        session.frame(crate::capture_performance::FrameMetrics::video(
+                            render_ms, started, before, sink.video_write_time(),
+                        ));
+                    }
                     v_idx = 1;
                     frames_c.store(1, Ordering::Relaxed);
                 }
                 let final_target = cfr_final_frame_target(final_elapsed.as_nanos(), fps_num, fps_den);
+                if let Some(session) = perf.as_mut() {
+                    session.tail(final_target.saturating_sub(v_idx), 0);
+                }
                 while v_idx < final_target {
                     sink.push_duplicate_frame()?;
                     v_idx += 1;
                     frames_c.store(v_idx, Ordering::Relaxed);
                 }
             } else {
-                let mut pending: Option<(Vec<u8>, u64)> = None;
+                let mut pending: Option<(Vec<u8>, u64, f64, u64)> = None;
                 let mut last_capture_ns: u128 = 0;
                 while !stop_c.load(Ordering::Relaxed) {
                     if pending.is_some()
@@ -1781,11 +1948,16 @@ pub fn start_capture_with_framing_and_container(
                         elapsed.as_micros() as u64
                     };
                     last_capture_ns = elapsed.as_nanos();
+                    let render = Instant::now();
                     grab_into(&mut bgra, capture_pts_us / 1_000)?;
+                    let render_ms = render.elapsed().as_secs_f64() * 1000.0;
+                    let mut underruns = 0;
                     if let Some(ref wa) = wasapi {
                         let pcm = wa.read_stereo_48k_pcm(resample_stereo_i16);
                         if !pcm.is_empty() {
                             sink.push_audio_i16_le_with_pts(&pcm, capture_pts_us)?;
+                        } else if a_fmt.is_some() {
+                            underruns += 1;
                         }
                     }
                     for (idx, cap) in extra_caps.iter().enumerate() {
@@ -1796,11 +1968,20 @@ pub fn start_capture_with_framing_and_container(
                             }
                         }
                     }
-                    if let Some((prev_bgra, prev_pts_us)) =
-                        pending.replace((bgra.clone(), capture_pts_us))
+                    if let Some((prev_bgra, prev_pts_us, render_ms, underruns)) =
+                        pending.replace((bgra.clone(), capture_pts_us, render_ms, underruns))
                     {
                         let dur_us = capture_pts_us.saturating_sub(prev_pts_us).max(1_000);
+                        let before = sink.video_write_time();
+                        let started = Instant::now();
                         sink.push_bgra_vfr(&prev_bgra, prev_pts_us, dur_us)?;
+                        if let Some(session) = perf.as_mut() {
+                            let mut metrics = crate::capture_performance::FrameMetrics::video(
+                                render_ms, started, before, sink.video_write_time(),
+                            );
+                            metrics.audio_underruns = underruns;
+                            session.frame(metrics);
+                        }
                         v_idx += 1;
                         frames_c.store(v_idx, Ordering::Relaxed);
                     }
@@ -1810,21 +1991,34 @@ pub fn start_capture_with_framing_and_container(
                     .map(|controller| controller.recorded_duration().as_micros() as u64)
                     .unwrap_or_else(|_| start_time.elapsed().as_micros() as u64);
                 if pending.is_none() {
+                    let started = Instant::now();
                     grab_into(&mut bgra, 0)?;
-                    pending = Some((bgra.clone(), 0));
+                    pending = Some((bgra.clone(), 0, started.elapsed().as_secs_f64() * 1000.0, 0));
                 }
-                if let Some((last_bgra, last_pts_us)) = pending {
+                if let Some((last_bgra, last_pts_us, render_ms, underruns)) = pending {
                     let dur_us = end_us.saturating_sub(last_pts_us).max(min_frame_us);
+                    let before = sink.video_write_time();
+                    let started = Instant::now();
                     sink.push_bgra_vfr(&last_bgra, last_pts_us, dur_us)?;
+                    if let Some(session) = perf.as_mut() {
+                        let mut metrics = crate::capture_performance::FrameMetrics::video(
+                            render_ms, started, before, sink.video_write_time(),
+                        );
+                        metrics.audio_underruns = underruns;
+                        session.frame(metrics);
+                    }
                     v_idx += 1;
                     frames_c.store(v_idx, Ordering::Relaxed);
                 }
             }
-            sink.finish()?;
             let duration_ms = pause_c
                 .lock()
                 .map(|controller| controller.recorded_duration().as_millis() as u64)
                 .unwrap_or_else(|_| start_time.elapsed().as_millis() as u64);
+            finish_capture(sink, &out_c, "recording", v_idx, duration_ms, primary_audio)?;
+            if let Some(session) = perf.as_mut() {
+                session.finish(Some(&out_c));
+            }
             let fallback_suffix = active_fallback
                 .as_deref()
                 .map(|r| format!(" [fallback: {r}]"))
@@ -2258,6 +2452,44 @@ mod tests {
     use super::*;
 
     #[test]
+    fn post_save_verification_checks_finalized_capture_frames_without_blocking_the_save() {
+        use crate::container_recording::{ContainerEncodeOptions, ContainerMediaSink, RecordingContainer};
+        use crate::post_save_verification::operation;
+        use serde_json::json;
+
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("capture-verification");
+        for (container, file, submitted) in [
+            (RecordingContainer::Mp4, "full.mp4", 5),
+            (RecordingContainer::Matroska, "full.mkv", 5),
+            (RecordingContainer::Mp4, "short.mp4", 6),
+        ] {
+            let output = data.path.join(file);
+            let options = ContainerEncodeOptions::basic_default(container, 64, 48, (10, 1), 256, None);
+            let mut sink = ContainerMediaSink::create(&output, options).unwrap();
+            let picture = vec![128; 64 * 48 * 4];
+            for _ in 0..5 {
+                sink.push_bgra(&picture).unwrap();
+            }
+            // A missing frame is shorter than the default runtime tolerance.
+            // The exact submission count must still expose the short save.
+            finish_capture(sink, &output, "capture", submitted, submitted * 100, false).unwrap();
+            assert!(output.is_file());
+            let listing = operation(&json!({"action": "list"})).unwrap();
+            let record = listing["records"].as_array().unwrap().iter()
+                .find(|r| r["output"] == json!(output)).unwrap();
+            assert!(record["source"].is_null());
+            let expected_status = if submitted == 5 { "passed" } else { "issues" };
+            let full = operation(&json!({"action": "reverify", "id": record["id"]})).unwrap();
+            assert_eq!(record["status"], expected_status, "{full}");
+            assert_eq!(full["status"], expected_status, "{full}");
+            assert_eq!(full["capture"]["frames"], submitted);
+            assert_eq!(full["checks"][0]["measured"], 5);
+            assert!(full["quality"].is_null());
+        }
+    }
+
+    #[test]
     fn bgra_to_nv12_converts_pure_colors() {
         let mut bgra = vec![0u8; 4 * 4 * 4];
         for px in bgra.chunks_exact_mut(4) {
@@ -2653,6 +2885,7 @@ mod tests {
                     }
                     Ok(vec![0u8; 4 * 4 * 4])
                 },
+                None,
             )
         });
 
@@ -2757,5 +2990,48 @@ mod tests {
             let expected = ((c as i16) + 1) * 1500;
             assert!((dst[200 * 8 + c] - expected).abs() <= 1, "channel {c} drifted");
         }
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn sources_from_inventory_reuses_displays_and_windows_with_headless_fallback() {
+        let empty = sources_from_inventory(&[], &[]);
+        assert_eq!(empty.len(), 1);
+        assert_eq!(empty[0].id, "screen:0");
+        assert_eq!(empty[0].label, "Primary Display");
+        assert_eq!(empty[0].hwnd, 0);
+
+        let displays = vec![crate::capture_select::DisplayRecord {
+            id: "x11-output-0".into(),
+            index: 0,
+            name: "DP-1".into(),
+            x: 0,
+            y: 0,
+            width: 1920,
+            height: 1080,
+            primary: true,
+            scale_percent: 100,
+            dpi_x1000: 96_000,
+            bounds_are_logical: false,
+        }];
+        let windows = vec![crate::capture_select::WindowRecord {
+            id: 42,
+            title: "Preview".into(),
+            pid: 7,
+            x: 10,
+            y: 20,
+            width: 800,
+            height: 600,
+            visible: true,
+            monitor_index: Some(0),
+        }];
+        let populated = sources_from_inventory(&displays, &windows);
+        assert_eq!(populated.len(), 2);
+        assert_eq!(populated[0].id, "monitor:0");
+        assert_eq!(populated[0].label, "DP-1");
+        assert_eq!(populated[0].hwnd, 0);
+        assert_eq!(populated[1].id, "hwnd:42");
+        assert_eq!(populated[1].label, "Preview");
+        assert_eq!(populated[1].hwnd, 42);
     }
 }

@@ -361,13 +361,18 @@ fn connect_unix_socket(addr: &DisplayAddress) -> Option<UnixStream> {
     None
 }
 
+/// Reuse the existing 5-second X11 handshake socket timeout for synchronous
+/// request/reply round-trips so a stalled X11 server cannot block probe calls
+/// indefinitely, while keeping blocking event reads (`XNextEvent`) unbounded.
+const X11_SYNC_TIMEOUT: Duration = Duration::from_secs(5);
+
 fn try_handshake(
     addr: &DisplayAddress,
     auth: Option<&(Vec<u8>, Vec<u8>)>,
 ) -> Option<(UnixStream, SetupReply)> {
     let mut stream = connect_unix_socket(addr)?;
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
-    let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+    let _ = stream.set_read_timeout(Some(X11_SYNC_TIMEOUT));
+    let _ = stream.set_write_timeout(Some(X11_SYNC_TIMEOUT));
     let req = match auth {
         Some((name, data)) => x11_wire::encode_setup_request(name, data),
         None => x11_wire::encode_setup_request(&[], &[]),
@@ -518,6 +523,25 @@ impl X11Connection {
     }
 
     fn round_trip(&mut self, req: &[u8]) -> Result<([u8; 32], Vec<u8>), u8> {
+        self.round_trip_with_timeout(req, X11_SYNC_TIMEOUT)
+    }
+
+    fn round_trip_with_timeout(
+        &mut self,
+        req: &[u8],
+        timeout: Duration,
+    ) -> Result<([u8; 32], Vec<u8>), u8> {
+        let prev_read = self.stream.read_timeout().ok().flatten();
+        let prev_write = self.stream.write_timeout().ok().flatten();
+        let _ = self.stream.set_read_timeout(Some(timeout));
+        let _ = self.stream.set_write_timeout(Some(timeout));
+        let result = self.round_trip_inner(req);
+        let _ = self.stream.set_read_timeout(prev_read);
+        let _ = self.stream.set_write_timeout(prev_write);
+        result
+    }
+
+    fn round_trip_inner(&mut self, req: &[u8]) -> Result<([u8; 32], Vec<u8>), u8> {
         let target_seq = self.send(req).map_err(|_| 0u8)?;
         self.flush().map_err(|_| 0u8)?;
         loop {
@@ -950,6 +974,18 @@ pub fn safe_XRaiseWindow(d: P, w: H) -> i32 {
         1
     })
     .unwrap_or(0)
+}
+
+/// Reset the server's idle timer and restore the visible root drawable.
+pub fn reset_screen_saver(d: P) -> bool {
+    with_conn(d, |c| {
+        // Core ForceScreenSaver, mode Reset, one four-byte request unit.
+        if c.send(&[115, 0, 1, 0]).is_err() {
+            return false;
+        }
+        c.sync(false);
+        true
+    }).unwrap_or(false)
 }
 
 pub fn safe_XSync(d: P, discard: i32) -> i32 {
@@ -2081,5 +2117,56 @@ mod x11_abi_tests {
         assert_eq!(offset_of!(XImageHeader, red_mask), 56);
         assert_eq!(offset_of!(XImageHeader, green_mask), 64);
         assert_eq!(offset_of!(XImageHeader, blue_mask), 72);
+    }
+
+    #[test]
+    fn x11_round_trip_times_out_on_stalled_peer_and_restores_socket_timeouts() {
+        let (client, _stalled_server) = UnixStream::pair().expect("unix stream pair");
+        assert!(client.read_timeout().unwrap().is_none());
+        assert!(client.write_timeout().unwrap().is_none());
+        let mut conn = X11Connection {
+            stream: client,
+            setup: SetupReply {
+                resource_id_base: 0,
+                resource_id_mask: 0x001f_ffff,
+                maximum_request_length: 65_535,
+                image_byte_order: 0,
+                bitmap_bit_order: 0,
+                bitmap_scanline_unit: 32,
+                bitmap_scanline_pad: 32,
+                min_keycode: 8,
+                max_keycode: 255,
+                default_screen: 0,
+                screens: Vec::new(),
+            },
+            xids: XidAllocator::new(0, 0x001f_ffff),
+            seq: 0,
+            default_gcs: Vec::new(),
+            visuals: Vec::new().into_boxed_slice(),
+            cursor_font: None,
+            atoms: HashMap::new(),
+            keymap: KeyboardMap::default(),
+            randr_opcode: None,
+            xfixes_opcode: None,
+            composite_opcode: None,
+            events: VecDeque::new(),
+            clipboard_owner: None,
+            clipboard_text: String::new(),
+            clipboard_atom: 0,
+            utf8_atom: 0,
+            targets_atom: 0,
+            string_atom: 31,
+        };
+        assert_eq!(X11_SYNC_TIMEOUT, Duration::from_secs(5));
+        let req = x11_wire::encode_get_input_focus();
+        // Probe with 1/100th of X11_SYNC_TIMEOUT (50 ms) to verify timeout
+        // enforcement without waiting the full 5-second handshake timeout.
+        let probe_timeout = X11_SYNC_TIMEOUT / 100;
+        let started = std::time::Instant::now();
+        let err = conn.round_trip_with_timeout(&req, probe_timeout);
+        assert_eq!(err, Err(0));
+        assert!(started.elapsed() < X11_SYNC_TIMEOUT);
+        assert!(conn.stream.read_timeout().unwrap().is_none());
+        assert!(conn.stream.write_timeout().unwrap().is_none());
     }
 }

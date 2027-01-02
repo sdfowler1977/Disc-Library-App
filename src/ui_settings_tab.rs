@@ -543,6 +543,10 @@ impl App {
             if let Ok(raw) = self.studio_settings.get_text("streaming_outputs") {
                 let _ = crate::engine_cli::prune_streaming_outputs_secrets_for_text(&raw);
             }
+        } else if key == "library.credits.sources_json" {
+            if let Ok(raw) = self.studio_settings.get_text("library.credits.sources_json") {
+                let _ = crate::engine_cli::prune_metadata_credentials_for_sources_json(&raw);
+            }
         }
         if let Some(device) = encode_device {
             self.edit.device = device.clone();
@@ -1483,14 +1487,32 @@ impl App {
             let peer_setting = view.key == "autopilot" && !is_json_tab;
             let label = if peer_setting { "Autopilot peer access" } else { view.label };
             c.txt(ix + 8, ry + 3, label_w, label, 12, true, if view.visible { WHITE } else { MUTED });
+            let origin_text = if self.scene_options().is_some()
+                && view.origin == crate::settings_registry::Origin::BuiltInDefault
+            {
+                "Global"
+            } else {
+                view.origin.label()
+            };
+            let sub_text = match view.notice {
+                Some(notice) => format!("{}  ·  {}  ·  {}", view.key, origin_text, notice),
+                None => format!("{}  ·  {}", view.key, origin_text),
+            };
+            let sub_col = if view.notice.is_some()
+                && view.origin == crate::settings_registry::Origin::BuiltInDefault
+            {
+                AMBER
+            } else {
+                origin_col
+            };
             c.txt(
                 ix + 8,
                 ry + 17,
                 label_w,
-                &format!("{}  ·  {}", view.key, if self.scene_options().is_some() && view.origin == crate::settings_registry::Origin::BuiltInDefault { "Global" } else { view.origin.label() }),
+                &sub_text,
                 10,
                 false,
-                origin_col,
+                sub_col,
             );
 
             let ctrl_x = ix + iw - 324;
@@ -1506,9 +1528,16 @@ impl App {
                 crate::settings_registry::SettingValue::Int(n) => n.to_string(),
                 crate::settings_registry::SettingValue::Float(f) => format!("{f:.2}"),
                 crate::settings_registry::SettingValue::Text(s) => {
-                    if s.is_empty() { "(empty)".into() }
-                    else if view.key.starts_with("video.transition_") && !view.key.ends_with("_path") { s.replace('_', " ") }
-                    else { s.chars().take(24).collect() }
+                    let display = if view.key == "library.credits.sources_json" {
+                        disc_library::actor_director_search_core::sanitize_sources_json(s)
+                    } else if view.key == "streaming_outputs" {
+                        crate::streaming_outputs::sanitize_state_text(s)
+                    } else {
+                        s.clone()
+                    };
+                    if display.is_empty() { "(empty)".into() }
+                    else if view.key.starts_with("video.transition_") && !view.key.ends_with("_path") { display.replace('_', " ") }
+                    else { display.chars().take(24).collect() }
                 }
             };
 
@@ -1542,6 +1571,10 @@ impl App {
                             if on { "Enabled" } else { "Disabled" },
                             if on { 2 } else { 0 },
                         );
+                        if view.notice.is_some() {
+                            let badge = if on { "FLV multitrack" } else { "FLV single-track" };
+                            c.txt(ctrl_x + 118, ry + 9, 132, badge, 10, true, AMBER);
+                        }
                     }
                     crate::settings_registry::Rule::Choice(_) if view.key == "memory_budget.mode" => {
                         let cur_mode = view.value.as_text().unwrap_or("standard");
@@ -1620,6 +1653,7 @@ impl App {
                     | crate::settings_registry::Rule::PictureSizeOrKeep
                     | crate::settings_registry::Rule::Port
                     | crate::settings_registry::Rule::Fraction
+                    | crate::settings_registry::Rule::PositiveFraction
                     | crate::settings_registry::Rule::Percentage
                     | crate::settings_registry::Rule::SoundLevel
                     | crate::settings_registry::Rule::SilenceThresholdDb
@@ -1690,15 +1724,20 @@ impl App {
                     | crate::settings_registry::Rule::WhipAudioTracks
                     | crate::settings_registry::Rule::EqBandsJson
                     | crate::settings_registry::Rule::SourceFiltersJson
+                    | crate::settings_registry::Rule::VoiceLoudnessChannelPositions
+                    | crate::settings_registry::Rule::MetadataSourcesJson
                     | crate::settings_registry::Rule::SourceBalanceSyncJson
                     | crate::settings_registry::Rule::RenderDelaySourcesJson
+                    | crate::settings_registry::Rule::ScrollSourcesJson
+                    | crate::settings_registry::Rule::ScrollBoundsJson
                     | crate::settings_registry::Rule::CineonSourcesJson
                     | crate::settings_registry::Rule::SgiSourcesJson
                     | crate::settings_registry::Rule::SgiNamePattern
                     | crate::settings_registry::Rule::AudioTrackLanguages
                     | crate::settings_registry::Rule::RationalFrameRate
                     | crate::settings_registry::Rule::TiffChannelBits
-                    | crate::settings_registry::Rule::TiffChannelSampleFormats => {
+                    | crate::settings_registry::Rule::TiffChannelSampleFormats
+                    | crate::settings_registry::Rule::PositiveIntList => {
                         let editing = self.settings_editing.as_ref().is_some_and(|(k, _)| k == view.key);
                         let shown = self
                             .settings_editing
@@ -1841,10 +1880,17 @@ impl App {
                         crate::settings_registry::SettingValue::Int(n) => n.to_string(),
                         crate::settings_registry::SettingValue::Float(f) => format!("{f:.2}"),
                         crate::settings_registry::SettingValue::Text(s) => {
-                            if s.is_empty() {
+                            let display = if item.key == "library.credits.sources_json" {
+                                disc_library::actor_director_search_core::sanitize_sources_json(s)
+                            } else if item.key == "streaming_outputs" {
+                                crate::streaming_outputs::sanitize_state_text(s)
+                            } else {
+                                s.clone()
+                            };
+                            if display.is_empty() {
                                 "(empty)".to_owned()
                             } else {
-                                s.chars().take(28).collect()
+                                display.chars().take(28).collect()
                             }
                         }
                     };
@@ -2073,6 +2119,7 @@ impl App {
                         .clear_layer(crate::settings_registry::Origin::CliOrServeSession, cap_key);
                 }
                 return Some(crate::engine_cli::save_runtime_settings(&self.studio_settings).and_then(|()| {
+                    let _ = crate::engine_cli::prune_metadata_credentials_for_sources_json("");
                     self.mcp.sync_remote(&self.studio_settings)?;
                     self.mcp.sync_camera()?;
                     self.load_cap_selection();
@@ -2289,7 +2336,8 @@ impl App {
                         0.25
                     } else {
                         match rule {
-                            crate::settings_registry::Rule::Fraction => 0.05,
+                            crate::settings_registry::Rule::Fraction
+                            | crate::settings_registry::Rule::PositiveFraction => 0.05,
                             crate::settings_registry::Rule::SignedUnit => 0.1,
                             crate::settings_registry::Rule::DisplayDpi => 24.0,
                             _ => 1.0,
@@ -2304,6 +2352,8 @@ impl App {
                         next = next.clamp(0.0, 1.0);
                     } else if rule == crate::settings_registry::Rule::SignedUnit {
                         next = ((next * 100.0).round() / 100.0).clamp(-1.0, 1.0);
+                    } else if rule == crate::settings_registry::Rule::PositiveFraction {
+                        next = next.clamp(0.05, 1.0);
                     } else if rule == crate::settings_registry::Rule::Percentage {
                         next = next.clamp(0.0, 100.0);
                     } else if rule == crate::settings_registry::Rule::DisplayDpi {
@@ -2352,7 +2402,15 @@ impl App {
             let cur = match self.editor_value(setting_key) {
                 Ok(crate::settings_registry::SettingValue::Int(n)) => n.to_string(),
                 Ok(crate::settings_registry::SettingValue::Float(f)) => format!("{f}"),
-                Ok(crate::settings_registry::SettingValue::Text(s)) => s,
+                Ok(crate::settings_registry::SettingValue::Text(s)) => {
+                    if setting_key == "library.credits.sources_json" {
+                        disc_library::actor_director_search_core::sanitize_sources_json(&s)
+                    } else if setting_key == "streaming_outputs" {
+                        crate::streaming_outputs::sanitize_state_text(&s)
+                    } else {
+                        s
+                    }
+                }
                 Ok(crate::settings_registry::SettingValue::Bool(b)) => b.to_string(),
                 Err(e) => return Some(Err(e.to_string())),
             };
@@ -2494,6 +2552,9 @@ impl App {
                 _ => {}
             }
             return Some(crate::engine_cli::save_runtime_settings(&self.studio_settings).map(|()| {
+                if setting_key == "library.credits.sources_json" {
+                    let _ = crate::engine_cli::prune_metadata_credentials_for_sources_json("");
+                }
                 if crate::capture_select::is_capture_setting_key(setting_key) {
                     self.load_cap_selection();
                 }

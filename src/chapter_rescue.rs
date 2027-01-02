@@ -1052,6 +1052,7 @@ impl Job {
                 pad: None,
                 neural: None,
                 reframe: None,
+                picture_hook: None,
                 progress: &mut render_report,
             };
             match parallel_pool.as_ref() {
@@ -1502,6 +1503,8 @@ pub fn resume_chapters(id: &str) -> R<String> {
     let _ = printer.join();
     job.persist()?;
     crate::reliability::finish(&job);
+    drop(_owner);
+    job.notify_outcome();
     result.map(|p| p.display().to_string())
 }
 #[test]

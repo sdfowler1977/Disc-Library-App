@@ -727,10 +727,13 @@ struct ConversionPool {
 
 impl ConversionPool {
     fn start(workers: usize) -> Option<Self> {
+        let mut threads = Vec::new();
+        threads.try_reserve_exact(workers).ok()?;
         let mut group = Self {
             pool: ThreadPool::empty(workers),
-            threads: Vec::with_capacity(workers),
+            threads,
         };
+        group.threads.try_reserve_exact(workers).ok()?;
         for lane in 1..=workers {
             let pool = group.pool.clone();
             let thread = std::thread::Builder::new()
@@ -807,8 +810,28 @@ impl ConversionSchedule {
         work()
     }
 
+    /// An explicit worker request must be satisfiable before starting a render.
+    /// Automatic jobs can still use the dispatcher's ordinary CPU fallback.
+    pub fn prepare_workers(&self) -> Result<(), String> {
+        if self.workers > 1 && self.pool.get_or_init(|| ConversionPool::start(self.workers - 1)).is_none() {
+            return Err(format!("Could not start the requested pool of {} workers", self.workers));
+        }
+        Ok(())
+    }
+
     pub fn observed_workers(&self) -> usize {
         self.participants.load(Ordering::Relaxed)
+    }
+
+    /// Jobs that require the requested pool size can report a resource
+    /// failure instead of silently running the entire job on one thread.
+    pub(crate) fn require_workers(&self) -> Result<(), String> {
+        if self.workers > 1
+            && self.pool.get_or_init(|| ConversionPool::start(self.workers - 1)).is_none()
+        {
+            return Err(format!("Could not start {} processing workers", self.workers));
+        }
+        Ok(())
     }
 
     pub fn observed_transfer(&self) -> usize {
@@ -836,19 +859,34 @@ impl ConversionSchedule {
 
     /// Run one window, collecting each result at its logical index.
     pub fn ordered<T: Send + Sync>(&self, tasks: usize, f: impl Fn(usize) -> T + Sync) -> Vec<T> {
+        self.ordered_measured(tasks, f).0
+    }
+
+    /// Run one window, collecting each result at its logical index and
+    /// returning the measured number of OS threads that executed work.
+    pub fn ordered_measured<T: Send + Sync>(
+        &self,
+        tasks: usize,
+        f: impl Fn(usize) -> T + Sync,
+    ) -> (Vec<T>, usize) {
+        if tasks == 0 {
+            return (Vec::new(), 0);
+        }
         let slots: Vec<OnceLock<T>> = (0..tasks).map(|_| OnceLock::new()).collect();
         let work = |i: usize| {
             slots[i].get_or_init(|| f(i));
         };
-        if NESTED_JOB.with(Cell::get) {
+        let participated = if NESTED_JOB.with(Cell::get) {
             (0..tasks).for_each(work);
+            1
         } else {
-            let _ = self.dispatch(tasks, work);
-        }
-        slots
+            self.dispatch(tasks, work)
+        };
+        let values = slots
             .into_iter()
             .map(|slot| slot.into_inner().expect("completed stripe"))
-            .collect()
+            .collect();
+        (values, participated)
     }
 
     fn dispatch(&self, tasks: usize, f: impl Fn(usize) + Sync) -> usize {

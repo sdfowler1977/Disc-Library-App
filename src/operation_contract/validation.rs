@@ -36,14 +36,25 @@ fn check(schema: &V, value: &V, path: &str, root: &V) -> Result<(), String> {
                         "Unknown audio_reverb action {value}. It reads render, monitor."
                     ));
                 }
+                "flanger_effect.action" => {
+                    return Err(format!(
+                        "Unknown flanger_effect action {value}. It reads render, monitor."
+                    ));
+                }
                 "recording_recovery_prompt.action"
                 | "radio_recorder.action"
+                | "radio_song_history.action"
                 | "podcast_manager.action" => {
                     let op = path.split_once('.').map_or(path, |(op, _)| op);
                     return Err(format!("{op}: unknown action {value}"));
                 }
                 "radio_recorder.output_format" | "podcast_manager.output_format" => {
                     return Err(format!("Unsupported audio output format {value} ({path})"));
+                }
+                "conversion_profiles.export_format" => {
+                    return Err(format!(
+                        "Unknown marker export format {value}; use xml, json, csv or edl ({path})"
+                    ));
                 }
                 "dvd_remote.keymap" | "dvd_remote.window" => {
                     return Err(format!("Unknown {field} mode {value}"));
@@ -184,6 +195,16 @@ fn check(schema: &V, value: &V, path: &str, root: &V) -> Result<(), String> {
                     return Err(format!("Missing {key} ({path}.{key})"));
                 }
             }
+            if path.starts_with("live_private_data_redaction.regions[") {
+                if let Some(end_ms) = fields.get("end_ms").and_then(V::as_u64) {
+                    let start_ms = fields.get("start_ms").and_then(V::as_u64).unwrap_or(0);
+                    if end_ms <= start_ms {
+                        return Err(format!(
+                            "Invalid end_ms: end_ms ({end_ms}) must be greater than start_ms ({start_ms}) ({path}.end_ms)"
+                        ));
+                    }
+                }
+            }
         }
         Some("array") => {
             let array = value.as_array().ok_or_else(invalid)?;
@@ -203,6 +224,16 @@ fn check(schema: &V, value: &V, path: &str, root: &V) -> Result<(), String> {
             }
         }
         Some("null") if value.is_null() => {}
+        // This count has no upper bound. Other integer fields still use
+        // their existing machine ranges and schema limits.
+        Some("integer") if path == "kaleidoscope.segments" => {
+            if !value
+                .as_number()
+                .is_some_and(disc_library::kaleidoscope::is_segment_count)
+            {
+                return Err(invalid());
+            }
+        }
         Some(_) if !super::matches_schema_type(schema, value) => {
             if let (Some(text), Some(limit)) = (value.as_str(), schema["maxLength"].as_u64()) {
                 if text.len() as u64 > limit {

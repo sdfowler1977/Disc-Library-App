@@ -98,6 +98,8 @@ pub enum EncodeVideoCodec {
     Hevc,
     /// The newest codec.
     Av1,
+    /// VP8 video codec (WebM / Matroska).
+    Vp8,
     /// SMPTE RDD 36 422 Proxy (10-bit 4:2:2 intraframe mezzanine, `apco`).
     ProResProxy,
     /// SMPTE RDD 36 422 LT (10-bit 4:2:2 intraframe mezzanine, `apcs`).
@@ -119,6 +121,7 @@ impl EncodeVideoCodec {
             Self::H264 | Self::H264Intra => u32::from_le_bytes(*b"H264"),
             Self::Hevc => u32::from_le_bytes(*b"H265"),
             Self::Av1 => u32::from_le_bytes(*b"AV01"),
+            Self::Vp8 => u32::from_le_bytes(*b"VP80"),
             Self::ProResProxy => u32::from_le_bytes(*b"apco"),
             Self::ProResLt => u32::from_le_bytes(*b"apcs"),
             Self::ProRes422 => u32::from_le_bytes(*b"apcn"),
@@ -135,6 +138,7 @@ impl EncodeVideoCodec {
             Self::H264Intra => "H.264 All-Intra",
             Self::Hevc => "HEVC",
             Self::Av1 => "AV1",
+            Self::Vp8 => "VP8",
             Self::ProResProxy => "SMPTE RDD 36 422 Proxy",
             Self::ProResLt => "SMPTE RDD 36 422 LT",
             Self::ProRes422 => "SMPTE RDD 36 422",
@@ -151,6 +155,7 @@ impl EncodeVideoCodec {
             Self::H264Intra => "h264_intra",
             Self::Hevc => "hevc",
             Self::Av1 => "av1",
+            Self::Vp8 => "vp8",
             Self::ProResProxy => "prores_proxy",
             Self::ProResLt => "prores_lt",
             Self::ProRes422 => "prores_422",
@@ -169,6 +174,7 @@ impl EncodeVideoCodec {
             }
             "hevc" | "h265" | "h.265" => Some(Self::Hevc),
             "av1" | "av01" => Some(Self::Av1),
+            "vp8" | "vp08" => Some(Self::Vp8),
             "prores_proxy" | "prores-proxy" | "apco" => Some(Self::ProResProxy),
             "prores_lt" | "prores-lt" | "apcs" => Some(Self::ProResLt),
             "prores" | "prores_422" | "prores-422" | "prores422" | "apcn" => Some(Self::ProRes422),
@@ -184,11 +190,12 @@ impl EncodeVideoCodec {
     }
 
     /// Every codec, in the order the product prefers them.
-    pub const ALL: [Self; 10] = [
+    pub const ALL: [Self; 11] = [
         Self::Hevc,
         Self::Av1,
         Self::H264,
         Self::H264Intra,
+        Self::Vp8,
         Self::ProRes4444Xq,
         Self::ProRes4444,
         Self::ProRes422Hq,
@@ -428,6 +435,7 @@ mod tests {
         assert_eq!(EncodeVideoCodec::H264.fourcc(), u32::from_le_bytes(*b"H264"));
         assert_eq!(EncodeVideoCodec::Hevc.fourcc(), u32::from_le_bytes(*b"H265"));
         assert_eq!(EncodeVideoCodec::Av1.fourcc(), u32::from_le_bytes(*b"AV01"));
+        assert_eq!(EncodeVideoCodec::Vp8.fourcc(), u32::from_le_bytes(*b"VP80"));
         assert_eq!(EncodePixelFormat::Nv12.fourcc(), u32::from_le_bytes(*b"NV12"));
         assert_eq!(EncodePixelFormat::P010.fourcc(), u32::from_le_bytes(*b"P010"));
         assert_eq!(EncodeAudioCodec::Aac.fourcc(), 0x1610);

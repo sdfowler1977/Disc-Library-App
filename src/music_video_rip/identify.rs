@@ -139,7 +139,7 @@ pub(super) fn from_tags(path: &Path, catalog_dir: Option<&Path>, tags: &TrackTag
 
 /// The tags a recording carries inside itself, read from container headers
 /// without loading full media payloads into memory.
-pub(super) fn read_tags(path: &Path) -> R<TrackTags> {
+pub fn read_tags(path: &Path) -> R<TrackTags> {
     use crate::audio_track_splitter::stream::InputFormat;
     use crate::media_pipeline::mp4;
     use crate::audio_track_splitter::tags::CoverImage;

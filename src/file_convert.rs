@@ -6,10 +6,13 @@
 //!   with bit-exact lossless remuxing, `ParallelNeuralPool` AI upscaling, HDR/10-bit EBML
 //!   preservation, Blu-ray PGS -> VobSub subtitle preservation, and never-downgrade floor.
 //! - Hi-Res Lossless & Lossy Audio extraction/conversion (`.flac`, `.wav`, `.m4a`, `.ac3`)
-//!   from any supported video OR audio source (`.wav`, `.flac`, `.ac3`, `.m4a`):
+//!   from any supported video OR audio source (`.wav`, `.flac`, `.au`/`.snd`, `.ac3`, `.m4a`):
 //!   - Genuine RFC 9639 Fixed-LPC (orders 0..=4) + Mid-Side Stereo + Rice/Rice2 compressed
 //!     FLAC encoder & decoder with RFC 1321 STREAMINFO MD5, CRC-8, and CRC-16 (16-bit & 24-bit).
 //!   - 16-bit & 24-bit Hi-Res RIFF WAVE reader & writer (plus 32-bit float WAV input).
+//!   - Sun/NeXT AU (`.au`/`.snd`) G.711 mu-law, A-law, linear PCM, float and
+//!     G.726/G.722 ADPCM decoding,
+//!     detected by content, preserving sample rate, channels and sample fidelity.
 //!   - ITU-R BS.1770 / EBU R128 loudness mastering + 4x oversampled true-peak look-ahead
 //!     limiting via `crate::audio_mastering`.
 //!   - Per-track audio selection and batch folder conversion.
@@ -20,7 +23,9 @@ use crate::media_pipeline::{self, aac, aac_lc, ac3, mkv, mp2, mp4, profile, ps, 
 use crate::quality::Quality;
 use crate::conversion_resources::{self, Profile};
 use crate::media_pipeline::compute::ConversionSchedule;
+use disc_library::audio_codecs::au;
 use disc_library::audio_codecs::flac::Md5;
+use disc_library::audio_codecs::ircam;
 mod pcm;
 use std::fs::{self, File};
 use std::io::Write;
@@ -317,6 +322,14 @@ pub struct BatchConvertReport {
     pub outputs: Vec<PathBuf>,
     pub errors: Vec<String>,
     pub parallel_files: usize,
+    /// The audio and video save locations in force during the run, `null`
+    /// when the operator has not configured that location.
+    pub audio_directory: Option<String>,
+    pub video_directory: Option<String>,
+    /// The save-location routing of every completed output, in batch order:
+    /// the requested path, the destination it received, the output kind,
+    /// the rule that decided it, and whether a collision forced a free name.
+    pub routes: Vec<serde_json::Value>,
 }
 
 /// Returns true if a file extension is recognized as a convertible video or audio input.
@@ -341,8 +354,12 @@ pub fn is_convertible_input(path: &Path) -> bool {
             | "m2v"
             | "wav"
             | "flac"
+            | "au"
+            | "snd"
             | "m4a"
             | "ac3"
+            | "sf"
+            | "pvf"
     )
 }
 
@@ -413,6 +430,59 @@ pub fn convert_batch(
     }
 
     let mut report = BatchConvertReport::default();
+    // Route every planned output through the configured save locations: an
+    // audio-only output goes to the audio save location and a video output
+    // to the video save location. When neither location is configured the
+    // destination folder stays the default, and a routed destination that
+    // already exists is never silently replaced.
+    let save_locations = crate::save_locations::SaveLocations::load()?;
+    report.audio_directory = save_locations
+        .audio_dir
+        .as_ref()
+        .map(|dir| dir.display().to_string());
+    report.video_directory = save_locations
+        .video_dir
+        .as_ref()
+        .map(|dir| dir.display().to_string());
+    let mut reservations: Vec<PathBuf> = Vec::new();
+    let mut planned_routes: Vec<serde_json::Value> = Vec::with_capacity(total);
+    for out in planned_outputs.iter_mut() {
+        let requested = out.clone();
+        let plan = crate::save_locations::route(out, false, &save_locations)?;
+        let destination = match plan.rule {
+            crate::save_locations::DestinationRule::AudioSaveLocation
+            | crate::save_locations::DestinationRule::VideoSaveLocation => {
+                // Two outputs of one batch can route onto the same name;
+                // keep every routed destination unique before any file is
+                // written, without replacing anything that already exists.
+                crate::save_locations::reserve_in_use(&plan.destination, &mut reservations)
+            }
+            _ => plan.destination.clone(),
+        };
+        let renamed = destination.file_name() != requested.file_name();
+        let explanation = if destination != plan.destination {
+            format!(
+                "{} collides with another output in this batch in the {} save location, so the output is saved as {} instead of being silently overwritten",
+                requested
+                    .file_name()
+                    .unwrap_or_default()
+                    .to_string_lossy(),
+                plan.kind.label(),
+                destination.display()
+            )
+        } else {
+            plan.explanation
+        };
+        planned_routes.push(serde_json::json!({
+            "requested": requested.display().to_string(),
+            "destination": destination.display().to_string(),
+            "kind": plan.kind.label(),
+            "rule": plan.rule.label(),
+            "renamed": renamed,
+            "explanation": explanation,
+        }));
+        *out = destination;
+    }
     let mut requests = Vec::with_capacity(total);
     let mut destinations = std::collections::BTreeSet::new();
     let mut independent = !template.split_chapters && !same_dir;
@@ -473,12 +543,14 @@ pub fn convert_batch(
                 handles.push(
                     std::thread::Builder::new()
                         .spawn_scoped(scope, move || {
-                            convert_scheduled(req, local, |f| {
+                            let outcome = convert_scheduled(req, local, |f| {
                                 sender
                                     .send((index, f))
                                     .map_err(|_| "Conversion cancelled".to_owned())
                             })
-                            .map(|_| ())
+                            .map(|_| ());
+                            disc_library::job_notifications::conversion(&req.source, &outcome);
+                            outcome
                         })
                         .map_err(|e| format!("Start conversion: {e}"))?,
                 );
@@ -508,6 +580,7 @@ pub fn convert_batch(
                 Ok(()) => {
                     report.converted += 1;
                     report.outputs.push(group[index].output.clone());
+                    report.routes.push(planned_routes[start + index].clone());
                 }
                 Err(err) => {
                     report.failed += 1;
@@ -533,7 +606,9 @@ pub fn convert_file(
     req: &ConvertRequest,
     progress: impl FnMut(f32) -> R<()>,
 ) -> R<String> {
-    convert_file_with_receipt(req, progress).map(|receipt| receipt.summary)
+    let outcome = convert_file_with_receipt(req, progress).map(|receipt| receipt.summary);
+    disc_library::job_notifications::conversion(&req.source, &outcome);
+    outcome
 }
 
 /// Converts any supported local media file and returns a structured, truthful
@@ -551,8 +626,10 @@ pub fn convert_measured(
     req: &ConvertRequest,
     progress: impl FnMut(f32) -> R<()>,
 ) -> R<(String, serde_json::Value)> {
-    convert_scheduled(req, Profile::current(req.resources), progress)
-        .map(|(receipt, resources)| (receipt.summary, resources))
+    let outcome = convert_scheduled(req, Profile::current(req.resources), progress)
+        .map(|(receipt, resources)| (receipt.summary, resources));
+    disc_library::job_notifications::conversion(&req.source, &outcome);
+    outcome
 }
 
 fn convert_scheduled(
@@ -663,6 +740,18 @@ fn convert_scheduled(
         let _ = fs::remove_dir(&dir);
         result
     })?;
+    // Keep the published path in the review queue. The temporary conversion
+    // directory no longer exists when the user requests another measurement.
+    let job_name = if req.tags.title.trim().is_empty() {
+        req.source.file_stem().and_then(|stem| stem.to_str()).unwrap_or("conversion")
+    } else {
+        req.tags.title.trim()
+    };
+    crate::post_save_verification::verify_after_save(
+        &req.output,
+        crate::post_save_verification::Reference::Media(&req.source),
+        job_name,
+    );
     Ok((receipt, job.receipt()))
 }
 
@@ -673,8 +762,7 @@ fn stream_wave(
     progress: impl FnMut(f32) -> R<()>,
 ) -> R<String> {
     let (sr, ch, bits) = (wave.rate, wave.channels, req.bit_depth);
-    let tags = effective_tags(req);
-    let tags = (!tags.is_empty()).then_some(&tags);
+    let tags = (!req.tags.is_empty()).then_some(&req.tags);
     if fmt == TargetFormat::Wav {
         write_wav_input(
             &req.output,
@@ -799,6 +887,7 @@ fn convert_inner(
             audio_out: None,
             neural: None,
             reframe: None,
+            picture_hook: None,
             progress: &mut |fraction| progress(fraction).inspect_err(|e| cancelled = Some(e.clone())),
         };
         if let Ok(desc) = media_pipeline::remux(&mut remux_req) {
@@ -1568,7 +1657,7 @@ fn encode_video_with_export_settings(
 }
 
 // ---------------------------------------------------------------------------
-// Pure-Rust Audio Extraction, Decoding & Mastering (WAV / FLAC / M4A / AC-3)
+// Pure-Rust Audio Extraction, Decoding & Mastering (WAV / FLAC / AU / M4A / AC-3)
 // ---------------------------------------------------------------------------
 
 enum ExtractedAudio {
@@ -1586,6 +1675,14 @@ enum ExtractedAudio {
         bit_depth: u16,
         samples: Vec<i32>,
     },
+    /// Normalized float samples at full scale 1.0, for sources whose native
+    /// representation is float (IRCAM 32-bit float) or exceeds the integer
+    /// path's 24-bit range (IRCAM 32-bit PCM).
+    Float {
+        sample_rate: u32,
+        channels: u16,
+        samples: Vec<f32>,
+    },
 }
 
 /// Inspect the selected source soundtrack using the same extraction path as
@@ -1593,7 +1690,9 @@ enum ExtractedAudio {
 pub fn source_audio_channels(path: &Path, track_index: Option<usize>) -> R<u16> {
     let extracted = extract_audio_track(path, track_index, None)?;
     Ok(match extracted {
-        ExtractedAudio::Aac { channels, .. } | ExtractedAudio::Pcm { channels, .. } => channels,
+        ExtractedAudio::Aac { channels, .. }
+        | ExtractedAudio::Pcm { channels, .. }
+        | ExtractedAudio::Float { channels, .. } => channels,
         other => decode_audio(other)?.channels,
     })
 }
@@ -1633,6 +1732,98 @@ fn extract_audio_track(
             sample_rate: sr,
             channels: ch,
             bit_depth: bps,
+            samples,
+        });
+    }
+    if ircam::looks_like_ircam(&head) {
+        let bytes = conversion_resources::read(path)?;
+        let (track, header) = ircam::decode_ircam_with_header(&bytes)?;
+        let channels = u16::try_from(header.channels).unwrap_or(1);
+        let job_bytes = (track.samples.len() * 4) as u64;
+        if let Some(job) = job {
+            job.ensure(job_bytes)?;
+        }
+        // 16-bit PCM and G.711 expand to the exact native 16-bit integer
+        // range; float and 32-bit PCM keep the pipeline's float
+        // representation so no precision is invented or dropped early.
+        return Ok(match header.encoding {
+            ircam::IrcamEncoding::Pcm16 | ircam::IrcamEncoding::MuLaw | ircam::IrcamEncoding::Alaw => {
+                ExtractedAudio::Pcm {
+                    sample_rate: header.sample_rate,
+                    channels,
+                    bit_depth: 16,
+                    samples: track
+                        .samples
+                        .iter()
+                        .map(|&s| (s * 32_768.0).round() as i32)
+                        .collect(),
+                }
+            }
+            ircam::IrcamEncoding::Pcm32 | ircam::IrcamEncoding::Float32 => ExtractedAudio::Float {
+                sample_rate: header.sample_rate,
+                channels,
+                samples: track.samples,
+            },
+        });
+    }
+    if disc_library::audio_codecs::pvf::looks_like_pvf(&head) {
+        let bytes = conversion_resources::read(path)?;
+        let pcm = disc_library::audio_codecs::pvf::decode_pvf_pcm(&bytes)?;
+        if let Some(job) = job {
+            job.ensure(pcm.samples.len() as u64 * 4)?;
+        }
+        // 8-bit samples expand to left-aligned 16-bit integers, 16-bit
+        // samples pass through at their native width, and 32-bit samples
+        // fold into the pipeline's 24-bit ceiling by rounding — the same
+        // treatment the WAV reader gives 32-bit float sources.
+        let channels = u16::try_from(pcm.channels).unwrap_or(1);
+        let samples = match pcm.bits {
+            8 => pcm.samples.iter().map(|&v| v << 8).collect(),
+            16 => pcm.samples,
+            _ => pcm
+                .samples
+                .iter()
+                .map(|&v| {
+                    (f64::from(v) / 256.0)
+                        .round()
+                        .clamp(-8_388_608.0, 8_388_607.0) as i32
+                })
+                .collect(),
+        };
+        return Ok(ExtractedAudio::Pcm {
+            sample_rate: pcm.sample_rate,
+            channels,
+            bit_depth: if pcm.bits == 32 { 24 } else { 16 },
+            samples,
+        });
+    }
+    // A Sun/NeXT AU file is recognized by its content, exactly like the
+    // library import path, so `--convert` accepts `.au` and `.snd` sources.
+    if au::looks_like_au(&head) {
+        let bytes = conversion_resources::read(path)?;
+        let header = au::parse(&bytes)?;
+        let frames = header.frames().saturating_mul(usize::from(header.channels));
+        if let Some(job) = job {
+            job.ensure(frames.saturating_mul(8) as u64)?;
+        }
+        // Quantize the codec's normalized samples onto the pipeline grid that
+        // carries their full fidelity. Every AU encoding round-trips exactly
+        // through its own scale, so integer sources stay bit-exact and float
+        // sources land on the same 24-bit grid the 32-bit float WAV path uses.
+        let bits = au::conversion_bit_depth(header.encoding);
+        let (scale, low, high) = if bits == 24 {
+            (8_388_608.0f64, -8_388_608.0f64, 8_388_607.0f64)
+        } else {
+            (32_768.0f64, -32_768.0f64, 32_767.0f64)
+        };
+        let samples = au::decode_range(&bytes, &header, 0, header.data_size as usize)?
+            .into_iter()
+            .map(|s| (f64::from(s) * scale).round().clamp(low, high) as i32)
+            .collect();
+        return Ok(ExtractedAudio::Pcm {
+            sample_rate: header.sample_rate,
+            channels: header.channels as u16,
+            bit_depth: bits,
             samples,
         });
     }
@@ -1924,6 +2115,17 @@ fn decode_audio(audio: ExtractedAudio) -> R<DecodedPcm> {
                 float_samples: f32s,
             })
         }
+        ExtractedAudio::Float {
+            sample_rate,
+            channels,
+            samples,
+        } => Ok(DecodedPcm {
+            sample_rate: sample_rate.max(1),
+            channels: channels.max(1),
+            native_bits: 24,
+            native_i32: None,
+            float_samples: samples,
+        }),
     }
 }
 
@@ -2194,14 +2396,55 @@ fn write_wav_input(
     Ok(())
 }
 
-/// Pure-Rust RIFF WAVE reader supporting 16-bit PCM, 24-bit Hi-Res PCM, and 32-bit IEEE float.
+/// Header metadata read from a RIFF WAVE file, including full
+/// `WAVEFORMATEXTENSIBLE` fields (`wValidBitsPerSample`, `dwChannelMask`,
+/// and validated `SubFormat` GUID).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WavProbeInfo {
+    pub sample_rate: u32,
+    pub channels: u16,
+    pub container_bits: u16,
+    pub valid_bits: u16,
+    pub channel_mask: u32,
+    pub is_float: bool,
+    pub frames: u64,
+}
+
+/// Inspects a RIFF WAVE header (`WAVEFORMATEX` and full `WAVEFORMATEXTENSIBLE`)
+/// without decoding sample frames.
+pub fn probe_wav_info(path: &Path) -> R<WavProbeInfo> {
+    let wave = pcm::Wave::open(path)?;
+    Ok(WavProbeInfo {
+        sample_rate: wave.rate,
+        channels: wave.channels,
+        container_bits: wave.container_bits,
+        valid_bits: wave.valid_bits,
+        channel_mask: wave.channel_mask,
+        is_float: wave.is_float,
+        frames: (wave.samples / usize::from(wave.channels)) as u64,
+    })
+}
+
+/// Pure-Rust RIFF WAVE reader supporting 8-bit unsigned PCM (`WAVEFORMATEX`),
+/// 16-bit PCM, 24-bit and 32-bit integer PCM, and 32-bit IEEE 754 float across
+/// both `WAVEFORMATEX` and full `WAVEFORMATEXTENSIBLE` headers.
 pub fn read_wav(path: &Path) -> R<(u32, u16, u16, Vec<i32>)> {
     let mut wave = pcm::Wave::open(path)?;
+    // Widen 8-bit unsigned PCM losslessly to signed 16-bit PCM (v << 8),
+    // matching the 16/24-bit signed PCM internal pipeline (RFC 9639 frame
+    // header sample-size codes 0x04 and 0x06).
+    let out_bits = if wave.bits < 16 {
+        16
+    } else if wave.valid_bits <= 16 && wave.bits == 24 {
+        16
+    } else {
+        wave.bits
+    };
     Ok((
         wave.rate,
         wave.channels,
-        wave.bits,
-        wave.read(wave.samples, wave.bits)?,
+        out_bits,
+        wave.read(wave.samples, out_bits)?,
     ))
 }
 
@@ -2765,10 +3008,9 @@ fn build_vorbis_comment_payload(tags: &AudioTags) -> Vec<u8> {
     if fields.is_empty() {
         return Vec::new();
     }
-    let vendor = b"Disc Library";
     let mut payload = Vec::new();
-    payload.extend_from_slice(&(vendor.len() as u32).to_le_bytes());
-    payload.extend_from_slice(vendor);
+    // Vorbis comments require a vendor length. Leave the vendor empty.
+    payload.extend_from_slice(&0u32.to_le_bytes());
     payload.extend_from_slice(&(fields.len() as u32).to_le_bytes());
     for f in fields {
         let fb = f.as_bytes();
@@ -3658,19 +3900,6 @@ fn write_m4a_from_pcm(
     Ok((encoded.len(), out_sr, out_ch))
 }
 
-fn effective_tags(req: &ConvertRequest) -> AudioTags {
-    let mut t = req.tags.clone();
-    if t.title.trim().is_empty() {
-        t.title = req
-            .source
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .unwrap_or("")
-            .to_owned();
-    }
-    t
-}
-
 fn convert_audio_only(
     req: &ConvertRequest,
     fmt: TargetFormat,
@@ -3681,6 +3910,7 @@ fn convert_audio_only(
     let extracted = extract_audio_track(&req.source, req.audio_track, Some(job))?;
     let samples = match &extracted {
         ExtractedAudio::Pcm { samples, .. } => samples.len() as u64,
+        ExtractedAudio::Float { samples, .. } => samples.len() as u64,
         ExtractedAudio::Aac { samples, channels, .. } => samples.len() as u64 * u64::from(*channels) * 1024,
         ExtractedAudio::Ac3(raw) if fmt == TargetFormat::Ac3 => raw.len() as u64,
         ExtractedAudio::Ac3(raw) | ExtractedAudio::Mp2(raw) => raw.len() as u64 * 16,
@@ -3694,7 +3924,7 @@ fn convert_audio_only(
     };
     job.ensure(samples.saturating_mul(bytes_per_sample))?;
     progress(0.35)?;
-    let base_tags = effective_tags(req);
+    let base_tags = req.tags.clone();
 
     // Chapter-split album export: split soundtrack into one tagged audio track per chapter!
     if req.split_chapters && matches!(fmt, TargetFormat::Flac | TargetFormat::Wav | TargetFormat::M4a)
@@ -4100,6 +4330,99 @@ mod tests {
     }
 
     #[test]
+    fn job_notifications_queue_success_follows_publication_and_is_not_replayed() {
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("notification-save");
+        let source = make_sample_mp4(&data.path, "Feature.mp4");
+        let mut cfg = crate::queue::Config::load();
+        cfg.dest = data.path.join("movies").to_string_lossy().into_owned();
+        fs::create_dir(&cfg.dest).unwrap();
+        cfg.height = 0;
+        cfg.hw = false;
+        cfg.eject = true;
+        let job = crate::queue::Job::new(source, None);
+        let (tx, rx) = std::sync::mpsc::channel();
+        job.clone().spawn(tx, cfg.clone(), true);
+        let saved = rx.into_iter().last().unwrap();
+        assert_eq!(saved.phase, "Saved", "{}", saved.note);
+        let published_tracks = mp4::read_tracks(&saved.saved).unwrap();
+        assert!(published_tracks.len() >= 3);
+        let audio_langs: Vec<[u8; 3]> = published_tracks
+            .iter()
+            .filter(|t| t.is_audio())
+            .map(|t| t.language)
+            .collect();
+        assert!(audio_langs.contains(b"spa"), "missing Spanish audio track: {audio_langs:?}");
+        assert!(audio_langs.contains(b"eng"), "missing English audio track: {audio_langs:?}");
+        let history = || disc_library::job_notifications::history(&data.path, 0, 0).unwrap();
+        let first = history();
+        assert_eq!(first["total"], 1);
+        assert_eq!(first["entries"][0]["job_id"], job.id);
+        assert_eq!(first["entries"][0]["event"], "success");
+        let (tx, rx) = std::sync::mpsc::channel();
+        job.spawn(tx, cfg, true);
+        let events = rx.into_iter().collect::<Vec<_>>();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].saved, saved.saved);
+        assert_eq!(history(), first);
+    }
+
+    #[test]
+    fn multitrack_mp4_remux_and_queue_routing_preserve_all_audio_tracks() {
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("multitrack-mp4-remux");
+        let multi = make_sample_mp4(&data.path, "MultiTrack.mp4");
+        assert!(
+            crate::queue::in_process_preserves_multitrack(&multi),
+            "multi-track MP4 must route through the in-process encoder on all platforms"
+        );
+
+        let remuxed = data.path.join("Remuxed.mp4");
+        let mut req = ConvertRequest::new(multi.clone(), remuxed.clone());
+        req.lossless = true;
+        convert_file(&req, |_| Ok(())).expect("lossless MP4 -> MP4 remux");
+
+        let tracks = mp4::read_tracks(&remuxed).unwrap();
+        assert_eq!(tracks.len(), 3, "expected 1 video + 2 audio tracks in remuxed MP4");
+        let audio: Vec<&mp4::Mp4Track> = tracks.iter().filter(|t| t.is_audio()).collect();
+        assert_eq!(audio.len(), 2);
+        assert!(audio.iter().any(|t| t.language == *b"spa" && t.name == "Main" && t.is_ac3));
+        assert!(audio.iter().any(|t| t.language == *b"eng" && t.name == "Commentary" && t.is_ac3));
+
+        // Verify a single-audio-track MP4 does not claim multi-track routing.
+        let single = data.path.join("SingleTrack.mp4");
+        let mut enc = RealH264Encoder::with_config(H264EncoderConfig::new(64, 48, 24, 500));
+        let mut writer = mp4::Mp4Writer::create(
+            &single,
+            64,
+            48,
+            24,
+            &media_pipeline::metadata::playback_tags(&media_pipeline::MediaTags::default()),
+            &[],
+        )
+        .unwrap();
+        writer.set_video_config(enc.avcc_record());
+        let a0 = writer.add_audio(mp4::AudioTrackSpec::ac3("Main", *b"eng", 48_000, 2));
+        let topo = media_pipeline::compute::ComputeTopology::discover(
+            media_pipeline::types::MemoryPolicy::Standard,
+            false,
+        );
+        let ac3_main = ac3::split_syncframes(&ac3::generate_ac3_stream(2, ac3::Ac3Role::Main)).frames;
+        for i in 0..2u64 {
+            let y = vec![(64 + i * 20) as u8; 64 * 48];
+            let c = vec![128u8; 64 * 48 / 4];
+            let (s, _) = enc.encode_yuv420p(&topo, &y, &c, &c, i * 41_667, i == 0);
+            writer.write_video_sample(&s.avcc_sample, s.keyframe).unwrap();
+            if let Some(af) = ac3_main.get(i as usize) {
+                writer.set_audio_frame_samples(a0, 1536);
+                writer.write_audio_sample(a0, af).unwrap();
+            }
+        }
+        writer.finish().unwrap();
+        assert!(!crate::queue::in_process_preserves_multitrack(&single));
+    }
+
+    #[test]
     fn conversion_profiles_preserve_video_packets_transcode_and_ordered_batches() {
         use crate::memory_budget::{host_cpu_cores, ResourceMode};
         let _lock = crate::overrides::test_env_lock();
@@ -4152,7 +4475,7 @@ mod tests {
             );
             let bytes = fs::read(&req.output).unwrap();
             assert!(mov.get_or_insert_with(|| bytes.clone()) == &bytes);
-            assert_eq!(mp4::read_tracks(&req.output).unwrap().len(), 2);
+            assert_eq!(mp4::read_tracks(&req.output).unwrap().len(), 3);
             let mut started = false;
             let cancelled = convert_file(&req, |_| {
                 if std::mem::replace(&mut started, true) {
@@ -4555,6 +4878,7 @@ mod tests {
         assert!(t1.is_file() && t2.is_file());
         let t1_bytes = fs::read(&t1).unwrap();
         assert!(t1_bytes.windows(14).any(|w| w == b"TITLE=Overture"));
+        assert!(!t1_bytes.windows(12).any(|w| w == b"Disc Library"));
         assert!(t1_bytes.windows(16).any(|w| w == b"ARTIST=Orchestra"));
         let (_, _, bps1, dec1) = decode_flac(&t1_bytes).expect("decode tagged 24-bit FLAC");
         assert_eq!(bps1, 24);

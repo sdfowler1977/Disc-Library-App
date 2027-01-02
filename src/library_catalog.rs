@@ -85,6 +85,9 @@ pub struct Config {
     /// Whether a scan takes the content digest of every file the catalog
     /// does not hold one for.
     pub digest_content: bool,
+    /// Whether a library scan also writes standard collection metadata for
+    /// confidently detected movie franchises.
+    pub auto_group_franchises: bool,
 }
 
 /// Whether `path` is a media file: it carries one of the configured
@@ -1558,7 +1561,7 @@ pub fn operation(input: &Value, config: &Config) -> R<Value> {
     let action = match map.get("action") {
         None | Some(Value::Null) => {
             return Err(
-                "The catalog operation needs an action: scan, report, save, recover or status."
+                "The catalog operation needs an action: scan, report, save, recover, status or a collection action."
                     .into(),
             );
         }
@@ -1573,6 +1576,13 @@ pub fn operation(input: &Value, config: &Config) -> R<Value> {
         "scan" => &["action", "root", "directory", "digest"],
         "report" | "recover" | "status" => &["action", "directory"],
         "save" => &["action", "source", "destination", "file_name", "directory"],
+        "collections" | "auto_group_franchises" => &["action", "root"],
+        "create_collection" => &["action", "root", "name"],
+        "rename_collection" => &["action", "root", "collection", "new_name"],
+        "order_collections" => &["action", "root", "names"],
+        "order_items" => &["action", "root", "collection", "items"],
+        "delete_collection" => &["action", "root", "collection"],
+        "assign_items" | "remove_items" => &["action", "root", "collection", "items"],
         other => return Err(format!("The catalog operation has no {other} action.")),
     };
     for key in map.keys() {
@@ -1586,6 +1596,15 @@ pub fn operation(input: &Value, config: &Config) -> R<Value> {
         "save" => save(input, config),
         "recover" => recover(input, config),
         "status" => status(input, config),
+        "collections"
+        | "create_collection"
+        | "rename_collection"
+        | "order_collections"
+        | "order_items"
+        | "delete_collection"
+        | "assign_items"
+        | "remove_items"
+        | "auto_group_franchises" => crate::library::collection_operation(input),
         other => Err(format!("The catalog operation has no {other} action.")),
     }
 }
@@ -1612,6 +1631,11 @@ fn scan(input: &Value, config: &Config) -> R<Value> {
     let duplicates = catalog.find_duplicates();
     let journal_scan = catalog.scan_journal()?;
     let integrity = read_only_integrity(&journal_scan);
+    let franchise_collections = if config.auto_group_franchises {
+        Some(crate::library::auto_group_franchises(&root)?)
+    } else {
+        None
+    };
     Ok(json!({
         "action": "scan",
         "root": root.display().to_string(),
@@ -1632,6 +1656,7 @@ fn scan(input: &Value, config: &Config) -> R<Value> {
         "quality_duplicates": quality_duplicates_json(&catalog),
         "journal": journal_records_json(&journal_scan.records),
         "journal_integrity": journal_integrity_json(&integrity),
+        "franchise_collections": franchise_collections,
     }))
 }
 
@@ -2371,7 +2396,7 @@ fn now_ns() -> u64 {
 }
 
 /// A file's modification time in nanoseconds since the epoch.
-fn modified_ns(meta: &fs::Metadata) -> i64 {
+pub(crate) fn modified_ns(meta: &fs::Metadata) -> i64 {
     meta.modified()
         .ok()
         .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
@@ -3166,6 +3191,7 @@ mod tests {
             catalog_dir: default_cat.clone(),
             scan: ScanOptions::default(),
             digest_content: true,
+            auto_group_franchises: false,
         };
         assert!(!default_cat.exists());
         assert!(!explicit_cat.exists());
@@ -3193,6 +3219,7 @@ mod tests {
             catalog_dir: dir.join("catalog"),
             scan: ScanOptions::default(),
             digest_content: true,
+            auto_group_franchises: false,
         };
         for bad in [
             json!({"action": "status", "bogus_field": 1}),
@@ -3236,6 +3263,7 @@ mod tests {
             catalog_dir: cat_dir.clone(),
             scan: ScanOptions::default(),
             digest_content: true,
+            auto_group_franchises: false,
         };
         let catalog = Catalog::open(&cat_dir).unwrap();
         let journal = catalog.journal_path();
@@ -3289,6 +3317,7 @@ mod tests {
             catalog_dir: dir.join("catalog"),
             scan: ScanOptions::default(),
             digest_content: true,
+            auto_group_franchises: false,
         };
 
         let first = operation(&json!({"action": "scan", "root": root.display().to_string()}), &config).unwrap();
@@ -3342,6 +3371,7 @@ mod tests {
             catalog_dir: catalog_dir.clone(),
             scan: ScanOptions::default(),
             digest_content: true,
+            auto_group_franchises: false,
         };
         for bad in [
             json!("false"),

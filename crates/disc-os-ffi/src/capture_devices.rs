@@ -1365,8 +1365,9 @@ mod platform {
     }
 
     /// Enumerate visible top-level windows with title, pid and bounds, each
-    /// carrying the display that owns it.
-    pub fn enumerate_windows() -> Vec<WindowInfo> {
+    /// carrying the display that owns it, alongside the monitor inventory in
+    /// one pass.
+    pub fn enumerate_monitors_and_windows() -> (Vec<MonitorInfo>, Vec<WindowInfo>) {
         let _ = set_dpi_awareness();
         let mut list: Vec<WindowInfo> = Vec::new();
         // SAFETY: a valid pointer to the stack Vec is handed to a synchronous
@@ -1376,9 +1377,27 @@ mod platform {
         }
         let monitors = enumerate_monitors();
         for window in &mut list {
-            window.monitor_index = super::owning_monitor(&monitors, &window.bounds);
+            window.monitor_index = super::owning_monitor(&monitors, &window.bounds)
+                .or_else(|| {
+                    // Minimized windows can have off-screen bounds. Associate them
+                    // with the nearest physical display, as the desktop does.
+                    monitors.iter().enumerate().min_by_key(|(_, monitor)| {
+                        let distance = |p: i32, left: i32, size: u32| {
+                            let delta = i64::from(p) - i64::from(left);
+                            delta.abs_diff(delta.clamp(0, i64::from(size))).saturating_pow(2)
+                        };
+                        distance(window.bounds.x, monitor.bounds.x, monitor.bounds.width)
+                            .saturating_add(distance(window.bounds.y, monitor.bounds.y, monitor.bounds.height))
+                    }).map(|(index, _)| index)
+                });
         }
-        list
+        (monitors, list)
+    }
+
+    /// Enumerate visible top-level windows with title, pid and bounds, each
+    /// carrying the display that owns it.
+    pub fn enumerate_windows() -> Vec<WindowInfo> {
+        enumerate_monitors_and_windows().1
     }
 
     /// Query the executable filename (e.g. `"game.exe"`) for a running process ID.
@@ -2231,25 +2250,62 @@ mod platform {
             || std::path::Path::new(&format!("/tmp/.X{num}-lock")).exists()
     }
 
-    fn open_display_resilient() -> x11::P {
-        let first = x11::safe_XOpenDisplay(null_mut());
-        if !first.is_null() {
-            return first;
+    /// Existing X11 display-open retry budget: 40 retries spaced 15 ms apart
+    /// (600 ms total wall-clock window) so startup races recover while a slow
+    /// 5-second handshake timeout never multiplies 41x.
+    pub(super) const X11_OPEN_RETRY_ATTEMPTS: usize = 40;
+    pub(super) const X11_OPEN_RETRY_DELAY_MS: u64 = 15;
+
+    pub(super) fn retry_open_within_budget<T>(
+        mut attempt: impl FnMut() -> Option<T>,
+        mut socket_present: impl FnMut() -> bool,
+        max_retries: usize,
+        delay: std::time::Duration,
+        budget: std::time::Duration,
+    ) -> Option<T> {
+        let started = std::time::Instant::now();
+        if let Some(value) = attempt() {
+            return Some(value);
         }
-        if !local_display_socket_exists() {
-            return null_mut();
+        if !socket_present() {
+            return None;
         }
-        for _ in 0..40 {
-            std::thread::sleep(std::time::Duration::from_millis(15));
-            let retry = x11::safe_XOpenDisplay(null_mut());
-            if !retry.is_null() {
-                return retry;
+        let deadline = started + budget;
+        for _ in 0..max_retries {
+            if std::time::Instant::now() >= deadline {
+                break;
             }
-            if !local_display_socket_exists() {
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            std::thread::sleep(delay.min(remaining));
+            if let Some(value) = attempt() {
+                return Some(value);
+            }
+            if !socket_present() {
                 break;
             }
         }
-        null_mut()
+        None
+    }
+
+    fn open_display_resilient() -> x11::P {
+        let delay = std::time::Duration::from_millis(X11_OPEN_RETRY_DELAY_MS);
+        let budget = std::time::Duration::from_millis(
+            X11_OPEN_RETRY_DELAY_MS * X11_OPEN_RETRY_ATTEMPTS as u64,
+        );
+        retry_open_within_budget(
+            || {
+                let ptr = x11::safe_XOpenDisplay(null_mut());
+                (!ptr.is_null()).then_some(ptr)
+            },
+            local_display_socket_exists,
+            X11_OPEN_RETRY_ATTEMPTS,
+            delay,
+            budget,
+        )
+        .unwrap_or(null_mut())
     }
 
     fn query_root_framebuffer_bounds(display: x11::P, root: x11::H) -> CaptureRect {
@@ -2635,10 +2691,11 @@ mod platform {
         found
     }
 
-    pub fn enumerate_windows() -> Vec<WindowInfo> {
+    pub fn enumerate_monitors_and_windows() -> (Vec<MonitorInfo>, Vec<WindowInfo>) {
+        let _guard = X11_PROBE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let display = open_display_resilient();
         if display.is_null() {
-            return Vec::new();
+            return (Vec::new(), Vec::new());
         }
         let root = x11::safe_XDefaultRootWindow(display);
         let monitors = enumerate_monitors_open(display);
@@ -2659,7 +2716,11 @@ mod platform {
             }
         }
         x11::safe_XCloseDisplay(display);
-        found
+        (monitors, found)
+    }
+
+    pub fn enumerate_windows() -> Vec<WindowInfo> {
+        enumerate_monitors_and_windows().1
     }
 
     fn enumerate_monitors_open(display: x11::P) -> Vec<MonitorInfo> {
@@ -3258,6 +3319,23 @@ pub fn enumerate_monitors() -> Vec<MonitorInfo> {
     #[cfg(not(any(windows, target_os = "linux")))]
     {
         Vec::new()
+    }
+}
+
+/// Enumerate displays and visible top-level windows together in one platform
+/// query pass so callers do not open redundant display server connections.
+pub fn enumerate_monitors_and_windows() -> (Vec<MonitorInfo>, Vec<WindowInfo>) {
+    #[cfg(windows)]
+    {
+        platform::enumerate_monitors_and_windows()
+    }
+    #[cfg(target_os = "linux")]
+    {
+        platform::enumerate_monitors_and_windows()
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
+    {
+        (Vec::new(), Vec::new())
     }
 }
 
@@ -5222,7 +5300,14 @@ mod capture_runtime {
             if self.stopped {
                 return Ok(None);
             }
-            let (sample, timestamp, _flags) = self.reader.read(mf::V)?;
+            let (sample, timestamp, flags) = self.reader.read(mf::V)?;
+            if sample.is_null() {
+                // Stream ticks and media-type notifications do not carry pixels.
+                if flags & 2 != 0 {
+                    return Err("Camera stream ended".into());
+                }
+                return Ok(None);
+            }
             let data = sample.pixels(|bytes| Ok(bytes.to_vec()))?;
             let pts_ms = if timestamp > 0 {
                 (timestamp / 10_000) as u64
@@ -5232,7 +5317,11 @@ mod capture_runtime {
             Ok(Some(CaptureFrame {
                 width: self.width,
                 height: self.height,
-                stride: self.width * 2,
+                stride: match self.fourcc {
+                    super::fourcc::NV12 | super::fourcc::NV21 | super::fourcc::YU12
+                    | super::fourcc::YV12 => self.width,
+                    _ => self.width * 2,
+                },
                 fourcc: self.fourcc,
                 pts_ms,
                 data,
@@ -5705,9 +5794,34 @@ mod tests {
         // probes must answer honestly instead of failing.
         let _ = probe_sdi_devices();
         let _ = list_cameras();
+        let _ = enumerate_monitors_and_windows();
         let _ = enumerate_windows();
         let _ = set_keep_awake(true);
         assert!(!set_dpi_awareness());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn x11_open_retry_stops_when_single_attempt_exhausts_retry_budget() {
+        let mut attempts = 0usize;
+        let delay = std::time::Duration::from_millis(platform::X11_OPEN_RETRY_DELAY_MS);
+        let budget = delay;
+        let result: Option<u32> = platform::retry_open_within_budget(
+            || {
+                attempts += 1;
+                std::thread::sleep(delay + delay);
+                None
+            },
+            || true,
+            platform::X11_OPEN_RETRY_ATTEMPTS,
+            delay,
+            budget,
+        );
+        assert!(result.is_none());
+        assert_eq!(
+            attempts, 1,
+            "a slow X11 display open that already exceeded the retry budget must not multiply retries"
+        );
     }
 
     #[test]

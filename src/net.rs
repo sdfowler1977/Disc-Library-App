@@ -196,6 +196,19 @@ pub trait App: Send + Sync + 'static {
         }
         self.dispatch(method, args)
     }
+    /// Streaming variant of [`App::dispatch_cancellable`] that emits
+    /// incremental result events before returning the final response object.
+    fn dispatch_streaming(
+        &self,
+        method: &str,
+        args: &V,
+        cancel: &AtomicBool,
+        on_event: &mut dyn FnMut(&V) -> R<()>,
+    ) -> R<V> {
+        let result = self.dispatch_cancellable(method, args, cancel)?;
+        on_event(&json!({"event": "summary", "payload": result}))?;
+        Ok(result)
+    }
     fn output(&self, job: &str) -> R<PathBuf>;
     /// Which interoperability endpoints this app serves, in MCP, ACP and A2A
     /// order. The listener checks this per request, so an endpoint that is
@@ -445,6 +458,523 @@ pub(crate) fn enrich_time_remap_properties(props: &mut V) {
     props["accelerator"] = json!({"type":"string","enum":["auto","gpu","npu","cpu"]});
 }
 
+#[inline(never)]
+fn enrich_tool_source_scroll(_name: &str, props: &mut V) {
+    // A null bound axis leaves the bound the scroll already
+    // carries; only a supplied object replaces it.
+    for key in ["bounds_x", "bounds_y"] {
+        props[key] = json!({"type":["object","null"]});
+    }
+}
+
+#[inline(never)]
+fn enrich_tool_bonus_extras(_name: &str, props: &mut V) {
+
+                props["titles"] = json!({"type":"array","items":{"type":"integer","minimum":1}});
+
+}
+
+#[inline(never)]
+fn enrich_tool_preview_viewport(_name: &str, props: &mut V) {
+
+                for key in ["width", "height"] {
+                    props[key] = json!({"type":"integer","minimum":1,"maximum":i32::MAX});
+                }
+                props["default_fit_mode"] = props["fit"].clone();
+                props["show_safe_guides"] = json!({"type":"boolean"});
+                props["checkerboard_alpha"] = json!({"type":"boolean"});
+                props["zoom_step_percent"] = json!({"type":"integer","minimum":1});
+                props["zoom"] = json!({"type":"number","exclusiveMinimum":0});
+                props["display_peak_nits"] = json!({"type":"number","minimum":10,"maximum":10000});
+                for key in ["split_ratio", "split_compare_ratio"] {
+                    props[key] = json!({"type":"number","minimum":0,"maximum":1});
+                }
+                for key in ["cache_max_frames", "cache_max_bytes"] {
+                    props[key] = json!({"type":"integer","minimum":0});
+                }
+                props["decode_chunk_bytes"] = json!({
+                    "anyOf": [
+                        {"type":"integer","const":0},
+                        {"type":"integer","minimum":disc_library::preview_media_io::MIN_PREVIEW_DECODE_CHUNK_BYTES}
+                    ]
+                });
+
+}
+
+#[inline(never)]
+fn enrich_tool_dvd_remote(_name: &str, props: &mut V) {
+
+                props["button"]["description"] = json!(format!(
+                    "A saved alias, one of {}, or extended buttons {}",
+                    disc_library::dvd_remote::BUTTONS.join(", "),
+                    disc_library::dvd_remote::EXTENDED_BUTTONS.join(", ")
+                ));
+                for key in ["default_audio_language", "default_subtitle_language"] {
+                    props[key]["minLength"] = json!(0);
+                }
+                props["subtitle"]["description"] = json!("Stream number, or zero for off");
+                props["contract_version"]["description"] = json!(format!(
+                    "Negotiated remote contract revision ({:?})",
+                    disc_library::dvd_remote::SUPPORTED_CONTRACT_VERSIONS
+                ));
+
+}
+
+#[inline(never)]
+fn enrich_tool_dvd_nav(_name: &str, props: &mut V) {
+
+                props["action"] = json!({"type":"string","enum":[
+                    "play","menu_picture","subpicture_png","next_chapter","previous_chapter",
+                    "next_angle","previous_angle","next_audio","previous_audio",
+                    "next_subtitle","previous_subtitle","subtitles_off","advance","open_menu"
+                ]});
+                props["packet"] = json!({"type":"string"});
+                props["palette"] = json!({"type":"string"});
+                props["menu_title"] = json!({"type":"integer","minimum":0});
+                props["menu_number"] = json!({"type":"integer","minimum":0});
+                props["millis"] = json!({"type":"integer","minimum":0});
+                props["button"] = json!({"type":"integer","minimum":0});
+                props["state"] = json!({"type":"string","enum":["selected","activated","plain"]});
+                props["subtitle"] = json!({"type":["integer","null"]});
+
+}
+
+#[inline(never)]
+fn enrich_tool_timeline_edl(_name: &str, props: &mut V) {
+
+                props["source_path"] = json!({"type":"string"});
+                props["sources"] = json!({"type":["object","array"]});
+                props["text"] = json!({"type":"string","format":"multiline"});
+
+}
+
+#[inline(never)]
+fn enrich_tool_teleprompter_overlay(_name: &str, props: &mut V) {
+    props["text"] = json!({"type":"string","format":"multiline","minLength":0});
+}
+
+#[inline(never)]
+fn enrich_tool_nested_sequences(_name: &str, props: &mut V) {
+
+                props["source_path"] = json!({"type":"string"});
+                props["sources"] = json!({"type":["object","array"]});
+                props["sequences"] = json!({"type":"object"});
+                props["changes"] = json!({"type":"object"});
+                props["placements"] = json!({"type":"array","items":{"type":"object"}});
+                props["root"] = json!({"type":"string"});
+                props["preview"] = json!({"type":"string"});
+                props["carry_markers"] = json!({"type":"boolean"});
+                props["carry_effects"] = json!({"type":"boolean"});
+                props["mix_audio"] = json!({"type":"boolean"});
+                props["follow_source_length"] = json!({"type":"boolean"});
+
+}
+
+#[inline(never)]
+fn enrich_tool_qoi_sequence(_name: &str, props: &mut V) {
+
+                props["sources"] = json!({"type":["object","array"]});
+                // An edit decision list spans lines, so the timeline text is
+                // a multiline string rather than a single one.
+                props["text"] = json!({"type":"string","format":"multiline"});
+
+}
+
+#[inline(never)]
+fn enrich_tool_bmp_sequence(_name: &str, props: &mut V) {
+
+                props["bit_depth"] = json!({"type":"integer","enum":[24,32]});
+                props["sources"] =
+                    json!({"type":"object","additionalProperties":{"type":"string"}});
+                props["output"] = json!({"type":"string"});
+                props["timeline_text"] = json!({"type":"string","format":"multiline"});
+
+}
+
+#[inline(never)]
+fn enrich_tool_farbfeld_sequence(_name: &str, props: &mut V) {
+
+                props["sources"] =
+                    json!({"type":"object","additionalProperties":{"type":"string"}});
+                props["timeline_text"] = json!({"type":"string","format":"multiline"});
+
+}
+
+#[inline(never)]
+fn enrich_tool_dds_sequence(_name: &str, props: &mut V) {
+
+                props["compression"] = json!({
+                    "type":"string",
+                    "enum":[
+                        "uncompressed_rgba",
+                        "uncompressed_rgba16",
+                        "uncompressed_rgba16f",
+                        "bc1",
+                        "bc2",
+                        "bc3",
+                        "bc4",
+                        "bc5",
+                        "bc6",
+                        "bc7"
+                    ]
+                });
+                props["header"] = json!({"type":"string","enum":["classic","dx10"]});
+                props["alpha"] =
+                    json!({"type":"string","enum":["source","opaque","premultiplied"]});
+                props["import_codec"] = json!({
+                    "type":"string",
+                    "enum":["auto","uncompressed_rgba","prores_4444","prores_4444_xq","h264"]
+                });
+                props["bitrate_kbps"] = json!({"type":"integer","minimum":0});
+                props["read_cache_frames"] = json!({"type":"integer","minimum":0});
+                props["memory_budget_mb"] = json!({"type":"integer","minimum":0});
+                props["folder"] = json!({"type":"string"});
+                props["output"] = json!({"type":"string"});
+
+}
+
+#[inline(never)]
+fn enrich_tool_sgi_rgb_sequence(_name: &str, props: &mut V) {
+
+                props["bit_depth"] = json!({"type":"string","enum":["8","16"]});
+                props["channels"] = json!({"type":"string","enum":["1","2","3","4"]});
+                props["compression"] = json!({"type":"string","enum":["verbatim","rle"]});
+                props["resource_mode"] =
+                    json!({"type":"string","enum":["auto","standard","performance","yolo"]});
+                props["memory_budget_bytes"] = json!({"type":"integer","minimum":0});
+                props["frame_digits"] = json!({"type":"integer","minimum":1,"maximum":u32::MAX});
+                props["fps"] = json!({"type":"integer","minimum":0,"maximum":u32::MAX});
+                props["denominator"] = json!({"type":"integer","minimum":1,"maximum":u32::MAX});
+                props["frame_step"] = json!({"type":"integer","minimum":1});
+                props["sources"] =
+                    json!({"type":"object","additionalProperties":{"type":"string"}});
+                props["timeline_text"] = json!({"type":"string","format":"multiline"});
+
+}
+
+#[inline(never)]
+fn enrich_tool_cineon_sequence_export(_name: &str, props: &mut V) {
+
+                props["sources"] = json!({"type":["object","array"]});
+                props["text"] = json!({"type":"string","format":"multiline"});
+                props["text_file"] = json!({"type":"string"});
+
+}
+
+#[inline(never)]
+fn enrich_tool_video_filters(_name: &str, props: &mut V) {
+
+                props["source_path"] = json!({"type":"string"});
+                props["effects"] = json!({"type":"array","items":{"type":"object"}});
+
+}
+
+#[inline(never)]
+fn enrich_tool_chroma_key(_name: &str, props: &mut V) {
+
+                // The panel carries the further key colours as one column of
+                // text rows, and the wire form is the same list of strings.
+                props["key_colors"] =
+                    json!({"type":"array","items":{"type":"string","minLength":1}});
+                props["bitrate_kbps"] = json!({"type":"integer","minimum":1});
+
+}
+
+#[inline(never)]
+fn enrich_tool_capture_playbooks(_name: &str, props: &mut V) {
+
+                props["source_path"] = json!({"type":"string"});
+                props["limits"] = json!({"type":"object"});
+                props["text"] = json!({"type":"string","format":"multiline"});
+
+}
+
+#[inline(never)]
+fn enrich_tool_transport_srt(_name: &str, props: &mut V) {
+
+                props["source_path"] = json!({"type":"string"});
+                props["passphrase"] = json!({"type":"string","writeOnly":true,"minLength":0});
+
+}
+
+#[inline(never)]
+fn enrich_tool_multicam_sync(name: &str, props: &mut V) {
+
+                if name == "time_remap" {
+                    enrich_time_remap_properties(props);
+                }
+                props["source_path"] = json!({"type":"string"});
+                props["media"] = json!({"type":"boolean"});
+                props["format"] = json!({"type":"string"});
+                props["bitrate_kbps"] = json!({"type":"integer","minimum":0});
+
+}
+
+#[inline(never)]
+fn enrich_tool_spherical_video(_name: &str, props: &mut V) {
+
+                props["source_path"] = json!({"type":"string"});
+                props["source_projection"] = json!({"type":"string","enum":["auto","equirectangular","half_equirectangular","cubemap","mesh"]});
+                props["projection"] = json!({"type":"string","enum":["equirectangular","half_equirectangular","cubemap","mesh"]});
+                props["view_keyframes"] = json!({"type":"array","items":{
+                    "type":"object",
+                    "additionalProperties":false,
+                    "properties":{
+                        "millis":{"type":"number","minimum":0},
+                        "yaw":{"type":"number"},
+                        "pitch":{"type":"number"},
+                        "roll":{"type":"number"},
+                        "fov":{"type":"number","exclusiveMinimum":0,"exclusiveMaximum":180},
+                        "easing":{"type":"string","enum":["smooth","hold","linear","bezier"]},
+                        "bezier_x1":{"type":"number"},
+                        "bezier_y1":{"type":"number"},
+                        "bezier_x2":{"type":"number"},
+                        "bezier_y2":{"type":"number"}
+                    }
+                }});
+
+}
+
+#[inline(never)]
+fn enrich_tool_studio_audio_mixer(_name: &str, props: &mut V) {
+
+                props["source_path"] = json!({"type":"string"});
+                props["media"] = json!({"type":"boolean"});
+                props["format"] = json!({"type":"string"});
+                props["bitrate_kbps"] = json!({"type":"integer","minimum":0});
+                props["minimum_gain_db"] = json!({"type":"number"});
+                props["maximum_gain_db"] = json!({"type":"number"});
+                props["tracks"] = json!({"type":"array","items":{"type":"object"}});
+
+}
+
+#[inline(never)]
+fn enrich_tool_audio_restoration(_name: &str, props: &mut V) {
+
+                props["source_path"] = json!({"type":"string"});
+                props["media"] = json!({"type":"boolean"});
+                props["format"] = json!({"type":"string"});
+                props["bitrate_kbps"] = json!({"type":"integer","minimum":0});
+                props["minimum_gain_db"] = json!({"type":"number"});
+                props["maximum_gain_db"] = json!({"type":"number"});
+                props["track"] = json!({"type":"integer","minimum":0});
+                props["downmix"] = json!({"type":"boolean"});
+
+}
+
+#[inline(never)]
+fn enrich_tool_hotkey_macros(_name: &str, props: &mut V) {
+
+                props["source_path"] = json!({"type":"string"});
+                props["profile"] = json!({"type":["string","object"]});
+                props["bindings"] = json!({"type":["object","array","string"]});
+                props["focused"] = json!({"type":"boolean"});
+                props["pressed"] = json!({"type":"boolean"});
+                props["track"] = json!({"type":"integer","minimum":0});
+                props["mute"] = json!({"type":"boolean"});
+                props["source_name"] = json!({"type":"string"});
+                props["save_path"] = json!({"type":"string"});
+                props["persist"] = json!({"type":"boolean"});
+
+}
+
+#[inline(never)]
+fn enrich_tool_proxy_smartrender(_name: &str, props: &mut V) {
+
+                props["source_path"] = json!({"type":"string"});
+
+}
+
+#[inline(never)]
+fn enrich_tool_timecode_slate(_name: &str, props: &mut V) {
+
+                props["bitrate_kbps"] =
+                    json!({"type":"integer","minimum":0,"maximum":u32::MAX});
+                props["quality"] = json!({"type":"integer","minimum":0,"maximum":51});
+                props["gop"] = json!({"type":"integer","minimum":0,"maximum":u32::MAX});
+
+}
+
+#[inline(never)]
+fn enrich_tool_interchange_atoms(_name: &str, props: &mut V) {
+
+                props["source_path"] = json!({"type":"string"});
+                props["pixel_aspect_ratio"] = json!({"type":"object"});
+                props["timecode"] = json!({"type":"object"});
+                props["drop_frame"] = json!({"type":"boolean"});
+                props["rate"] = json!({"type":["string","number"]});
+                props["timecode_rate"] = json!({"type":["string","number"]});
+                props["bitrate_kbps"] = json!({"type":"integer","minimum":0});
+
+}
+
+#[inline(never)]
+fn enrich_tool_media_organizer(_name: &str, props: &mut V) {
+
+                props["source_path"] = json!({"type":"string"});
+                props["extensions"] = json!({"type":["string","array"]});
+                props["probe_content"] = json!({"type":"boolean"});
+                props["artist"] = json!({"type":"string","minLength":0});
+                props["album"] = json!({"type":"string","minLength":0});
+                props["track"] = json!({"type":["integer","string"]});
+                props["year"] = json!({"type":["integer","string"]});
+                props["genre"] = json!({"type":"string","minLength":0});
+                props["apply"] = json!({"type":"boolean"});
+                props["undo"] = json!({"type":"boolean"});
+                props["directory"] = json!({"type":"string"});
+
+}
+
+#[inline(never)]
+fn enrich_tool_audio_visualization(_name: &str, props: &mut V) {
+
+                // The title is optional: an empty title falls back to the
+                // source file name, so the saved default may carry none.
+                props["title"]["minLength"] = json!(0);
+                props["fft_size"]["minimum"] = json!(64);
+                props["h264_crf"]["maximum"] = json!(51);
+                props["audio_track"]["minimum"] = json!(1);
+
+}
+
+#[inline(never)]
+fn enrich_tool_capture_studio_widgets(_name: &str, props: &mut V) {
+
+                props["state"] = json!({"type":"object"});
+                props["live"] = json!({"type":"object"});
+
+}
+
+#[inline(never)]
+fn enrich_tool_motion_graphics(_name: &str, props: &mut V) {
+
+                props["source_path"] = json!({"type":"string"});
+                props["title"] = json!({"type":"string","format":"multiline","minLength":0});
+                props["keyframes"] = json!({"type":"array","items":{"type":"object"}});
+                props["position"] = json!({"type":["object","array"]});
+                props["scale"] = json!({"type":["object","array","number"]});
+                props["opacity"] = json!({"type":"number"});
+                props["degrees"] = json!({"type":"number"});
+                props["end_degrees"] = json!({"type":"number"});
+                props["easing"] = json!({"type":"string","enum":["linear","ease_in","ease_out","ease_in_out"]});
+                props["start_x"] = json!({"type":"number"});
+                props["start_y"] = json!({"type":"number"});
+                props["end_x"] = json!({"type":"number"});
+                props["end_y"] = json!({"type":"number"});
+                props["start_opacity"] = json!({"type":"number"});
+                props["end_opacity"] = json!({"type":"number"});
+
+}
+
+#[inline(never)]
+fn enrich_tool_render_queue(_name: &str, props: &mut V) {
+
+                props["queue"] = json!({"type":"string"});
+                props["name"] = json!({"type":"string"});
+                props["ids"] = json!({"type":"array","items":{"type":"integer","minimum":0}});
+                props["settings"] = json!({"type":"object"});
+                props["persistent"] = json!({"type":"boolean"});
+                props["preset"] = json!({"type":["string","object"]});
+                props["ignore_suffixes"] = json!({"type":["string","array"]});
+
+}
+
+#[inline(never)]
+fn enrich_tool_drive_watch(_name: &str, props: &mut V) {
+
+                props["cancel_job"] = json!({"type":"integer","minimum":0});
+
+}
+
+#[inline(never)]
+fn enrich_tool_disc_identify(_name: &str, props: &mut V) {
+
+                props["volume_label"] = json!({"type":"string","minLength":0});
+
+}
+
+#[inline(never)]
+fn enrich_tool_codec_widgets(_name: &str, props: &mut V) {
+
+                props["stream"] = json!({"type":"string","minLength":0});
+                props["codec"] = json!({"type":"string","enum":["auto","h264","hevc","av1"]});
+                props["hardware"] = json!({"type":"boolean"});
+                props["quality"] = json!({"type":"string","enum":["normal","high","maximum"]});
+                props["width"] = json!({"type":"integer","minimum":0});
+                props["height"] = json!({"type":"integer","minimum":0});
+                props["frame_rate"] = json!({"type":"integer","minimum":0});
+                props["bitrate_kbps"] = json!({"type":"integer","minimum":0});
+
+}
+
+#[inline(never)]
+fn enrich_tool_vhs_calibration(_name: &str, props: &mut V) {
+
+                props["delay_limit"] = json!({"type":"integer","minimum":1});
+                props["setup"] = json!({"type":"number","minimum":0.0,"maximum":100.0});
+
+}
+
+#[inline(never)]
+fn enrich_tool_vhs_restore(_name: &str, props: &mut V) {
+
+                props["head_switch"] = json!({"type":["number","string"]});
+                props["hum"] = json!({"type":["number","string"]});
+                props["motion"] = json!({"type":"number","minimum":1.0,"maximum":40.0});
+                for unit_key in ["luma", "chroma", "temporal", "tracking", "hiss", "wow_flutter"] {
+                    props[unit_key] = json!({"type":"number","minimum":0.0,"maximum":1.0});
+                }
+                props["jitter_limit"] = json!({"type":"integer","minimum":1,"maximum":32});
+                props["hum_harmonics"] = json!({"type":"integer","minimum":0,"maximum":4});
+                props["click_threshold"] = json!({"type":"number","minimum":1.5,"maximum":12.0});
+                props["workers"] = json!({"type":"integer","minimum":0,"maximum":256});
+
+}
+
+static ENRICH_TOOL_PATCHERS: &[(&str, fn(&str, &mut V))] = &[
+    ("source_scroll", enrich_tool_source_scroll),
+    ("bonus_extras", enrich_tool_bonus_extras),
+    ("preview_viewport", enrich_tool_preview_viewport),
+    ("dvd_remote", enrich_tool_dvd_remote),
+    ("dvd_nav", enrich_tool_dvd_nav),
+    ("timeline_edl", enrich_tool_timeline_edl),
+    ("teleprompter_overlay", enrich_tool_teleprompter_overlay),
+    ("nested_sequences", enrich_tool_nested_sequences),
+    ("qoi_sequence", enrich_tool_qoi_sequence),
+    ("bmp_sequence", enrich_tool_bmp_sequence),
+    ("farbfeld_sequence", enrich_tool_farbfeld_sequence),
+    ("dds_sequence", enrich_tool_dds_sequence),
+    ("sgi_rgb_sequence", enrich_tool_sgi_rgb_sequence),
+    ("cineon_sequence_export", enrich_tool_cineon_sequence_export),
+    ("video_filters", enrich_tool_video_filters),
+    ("chroma_key", enrich_tool_chroma_key),
+    ("capture_playbooks", enrich_tool_capture_playbooks),
+    ("transport_srt", enrich_tool_transport_srt),
+    ("multicam_sync", enrich_tool_multicam_sync),
+    ("scene_transitions", enrich_tool_multicam_sync),
+    ("time_remap", enrich_tool_multicam_sync),
+    ("frame_interpolation", enrich_tool_multicam_sync),
+    ("spherical_video", enrich_tool_spherical_video),
+    ("studio_audio_mixer", enrich_tool_studio_audio_mixer),
+    ("mixer_widgets", enrich_tool_studio_audio_mixer),
+    ("audio_restoration", enrich_tool_audio_restoration),
+    ("hotkey_macros", enrich_tool_hotkey_macros),
+    ("proxy_smartrender", enrich_tool_proxy_smartrender),
+    ("keyframe_motion", enrich_tool_proxy_smartrender),
+    ("timecode_slate", enrich_tool_timecode_slate),
+    ("interchange_atoms", enrich_tool_interchange_atoms),
+    ("media_organizer", enrich_tool_media_organizer),
+    ("audio_visualization", enrich_tool_audio_visualization),
+    ("capture_studio_widgets", enrich_tool_capture_studio_widgets),
+    ("motion_graphics", enrich_tool_motion_graphics),
+    ("render_queue", enrich_tool_render_queue),
+    ("drive_watch", enrich_tool_drive_watch),
+    ("disc_identify", enrich_tool_disc_identify),
+    ("codec_widgets", enrich_tool_codec_widgets),
+    ("vhs_calibration", enrich_tool_vhs_calibration),
+    ("vhs_restore", enrich_tool_vhs_restore),
+];
+
 pub(crate) fn enrich_tool(entry: &mut V) {
     // Direct RPC fields and the local form share one declaration. File pickers
     // resolve documents locally, so their wire fields carry the contents.
@@ -490,6 +1020,7 @@ pub(crate) fn enrich_tool(entry: &mut V) {
                 | "layout_scaling"
                 | "restore_presets"
                 | "recording_pause"
+                | "delivery_presets"
                 | "color_scopes"
                 | "caption_burn_in"
                 | "clip_color_match"
@@ -507,7 +1038,9 @@ pub(crate) fn enrich_tool(entry: &mut V) {
                 | "music_video_rip"
                 | "intro_credits_markers"
                 | "spectral_audio_editor"
+                | "audio_fingerprint"
                 | "radio_recorder"
+                | "radio_song_history"
                 | "podcast_manager"
                 | "recording_recovery_prompt"
                 | "audials_autotag"
@@ -524,10 +1057,24 @@ pub(crate) fn enrich_tool(entry: &mut V) {
                 | "spoken_language"
                 | "motion_tracking_masks"
                 | "loudness_normalizer"
+                | "replay_gain_tagging"
+                | "audio_declipping"
+                | "audio_phaser"
                 | "audio_reverb"
+                | "audio_dereverberation"
+                | "audio_vibrato"
+                | "audio_stereo_widening"
+                | "ircam_audio_import"
                 | "surround_upmix"
+                | "flanger_effect"
                 | "library_export"
+                | "media_version_grouping"
+                | "library_tag_naming"
+                | "portable_device_transfer"
+                | "composition_outputs"
                 | "library_search"
+                | "actor_director_tag_search"
+                | "media_metadata"
                 | "live_voice_chain"
                 | "iso_archive"
                 | "premiere_ingest"
@@ -548,6 +1095,7 @@ pub(crate) fn enrich_tool(entry: &mut V) {
             let kind = parts.next().unwrap_or_default();
             match key {
                 "controls" if name == "photo_slideshow" => continue,
+                "keyframes" if name == "privacy_pixelation" => continue,
                 "images" if name == "photo_slideshow" => {
                     props[key] = json!({"type":"array","minItems":1,"items":{"oneOf":[
                         {"type":"string","minLength":1},
@@ -560,6 +1108,9 @@ pub(crate) fn enrich_tool(entry: &mut V) {
                 "bindings_file" => props["bindings"] = json!({"type":"object"}),
                 "ignore_suffixes" => props[key] = json!({"type":"array","items":{"type":"string"}}),
                 "sources" if name == "legacy_intake" => {
+                    props[key] = json!({"type":"array","items":{"type":"string","minLength":1}})
+                }
+                "sources" if name == "subtitle_alignment" => {
                     props[key] = json!({"type":"array","items":{"type":"string","minLength":1}})
                 }
                 _ => props[key] = match kind {
@@ -575,331 +1126,8 @@ pub(crate) fn enrich_tool(entry: &mut V) {
                 },
             }
         }
-        match name.as_str() {
-            "bonus_extras" => {
-                props["titles"] = json!({"type":"array","items":{"type":"integer","minimum":1}});
-            }
-            "preview_viewport" => {
-                for key in ["width", "height"] {
-                    props[key] = json!({"type":"integer","minimum":1,"maximum":i32::MAX});
-                }
-                props["default_fit_mode"] = props["fit"].clone();
-                props["show_safe_guides"] = json!({"type":"boolean"});
-                props["checkerboard_alpha"] = json!({"type":"boolean"});
-                props["zoom_step_percent"] = json!({"type":"integer","minimum":1});
-                props["zoom"] = json!({"type":"number","exclusiveMinimum":0});
-                props["display_peak_nits"] = json!({"type":"number","minimum":10,"maximum":10000});
-                for key in ["split_ratio", "split_compare_ratio"] {
-                    props[key] = json!({"type":"number","minimum":0,"maximum":1});
-                }
-                for key in ["cache_max_frames", "cache_max_bytes"] {
-                    props[key] = json!({"type":"integer","minimum":0});
-                }
-                props["decode_chunk_bytes"] = json!({
-                    "anyOf": [
-                        {"type":"integer","const":0},
-                        {"type":"integer","minimum":disc_library::preview_media_io::MIN_PREVIEW_DECODE_CHUNK_BYTES}
-                    ]
-                });
-            }
-            "dvd_remote" => {
-                props["button"]["description"] = json!(format!(
-                    "A saved alias, one of {}, or extended buttons {}",
-                    disc_library::dvd_remote::BUTTONS.join(", "),
-                    disc_library::dvd_remote::EXTENDED_BUTTONS.join(", ")
-                ));
-                for key in ["default_audio_language", "default_subtitle_language"] {
-                    props[key]["minLength"] = json!(0);
-                }
-                props["subtitle"]["description"] = json!("Stream number, or zero for off");
-                props["contract_version"]["description"] = json!(format!(
-                    "Negotiated remote contract revision ({:?})",
-                    disc_library::dvd_remote::SUPPORTED_CONTRACT_VERSIONS
-                ));
-            }
-            "dvd_nav" => {
-                props["action"] = json!({"type":"string","enum":[
-                    "play","menu_picture","subpicture_png","next_chapter","previous_chapter",
-                    "next_angle","previous_angle","next_audio","previous_audio",
-                    "next_subtitle","previous_subtitle","subtitles_off","advance","open_menu"
-                ]});
-                props["packet"] = json!({"type":"string"});
-                props["palette"] = json!({"type":"string"});
-                props["menu_title"] = json!({"type":"integer","minimum":0});
-                props["menu_number"] = json!({"type":"integer","minimum":0});
-                props["millis"] = json!({"type":"integer","minimum":0});
-                props["button"] = json!({"type":"integer","minimum":0});
-                props["state"] = json!({"type":"string","enum":["selected","activated","plain"]});
-                props["subtitle"] = json!({"type":["integer","null"]});
-            }
-            "timeline_edl" => {
-                props["source_path"] = json!({"type":"string"});
-                props["sources"] = json!({"type":["object","array"]});
-                props["text"] = json!({"type":"string","format":"multiline"});
-            }
-            "nested_sequences" => {
-                props["source_path"] = json!({"type":"string"});
-                props["sources"] = json!({"type":["object","array"]});
-                props["sequences"] = json!({"type":"object"});
-                props["changes"] = json!({"type":"object"});
-                props["placements"] = json!({"type":"array","items":{"type":"object"}});
-                props["root"] = json!({"type":"string"});
-                props["preview"] = json!({"type":"string"});
-                props["carry_markers"] = json!({"type":"boolean"});
-                props["carry_effects"] = json!({"type":"boolean"});
-                props["mix_audio"] = json!({"type":"boolean"});
-                props["follow_source_length"] = json!({"type":"boolean"});
-            }
-            "qoi_sequence" => {
-                props["sources"] = json!({"type":["object","array"]});
-                // An edit decision list spans lines, so the timeline text is
-                // a multiline string rather than a single one.
-                props["text"] = json!({"type":"string","format":"multiline"});
-            }
-            "bmp_sequence" => {
-                props["bit_depth"] = json!({"type":"integer","enum":[24,32]});
-                props["sources"] =
-                    json!({"type":"object","additionalProperties":{"type":"string"}});
-                props["output"] = json!({"type":"string"});
-                props["timeline_text"] = json!({"type":"string","format":"multiline"});
-            }
-            "farbfeld_sequence" => {
-                props["sources"] =
-                    json!({"type":"object","additionalProperties":{"type":"string"}});
-                props["timeline_text"] = json!({"type":"string","format":"multiline"});
-            }
-            "dds_sequence" => {
-                props["compression"] = json!({
-                    "type":"string",
-                    "enum":[
-                        "uncompressed_rgba",
-                        "uncompressed_rgba16",
-                        "uncompressed_rgba16f",
-                        "bc1",
-                        "bc2",
-                        "bc3",
-                        "bc4",
-                        "bc5",
-                        "bc6",
-                        "bc7"
-                    ]
-                });
-                props["header"] = json!({"type":"string","enum":["classic","dx10"]});
-                props["alpha"] =
-                    json!({"type":"string","enum":["source","opaque","premultiplied"]});
-                props["import_codec"] = json!({
-                    "type":"string",
-                    "enum":["auto","uncompressed_rgba","prores_4444","prores_4444_xq","h264"]
-                });
-                props["bitrate_kbps"] = json!({"type":"integer","minimum":0});
-                props["read_cache_frames"] = json!({"type":"integer","minimum":0});
-                props["memory_budget_mb"] = json!({"type":"integer","minimum":0});
-                props["folder"] = json!({"type":"string"});
-                props["output"] = json!({"type":"string"});
-            }
-            "sgi_rgb_sequence" => {
-                props["bit_depth"] = json!({"type":"string","enum":["8","16"]});
-                props["channels"] = json!({"type":"string","enum":["1","2","3","4"]});
-                props["compression"] = json!({"type":"string","enum":["verbatim","rle"]});
-                props["resource_mode"] =
-                    json!({"type":"string","enum":["auto","standard","performance","yolo"]});
-                props["memory_budget_bytes"] = json!({"type":"integer","minimum":0});
-                props["frame_digits"] = json!({"type":"integer","minimum":1,"maximum":u32::MAX});
-                props["fps"] = json!({"type":"integer","minimum":0,"maximum":u32::MAX});
-                props["denominator"] = json!({"type":"integer","minimum":1,"maximum":u32::MAX});
-                props["frame_step"] = json!({"type":"integer","minimum":1});
-                props["sources"] =
-                    json!({"type":"object","additionalProperties":{"type":"string"}});
-                props["timeline_text"] = json!({"type":"string","format":"multiline"});
-            }
-            "cineon_sequence_export" => {
-                props["sources"] = json!({"type":["object","array"]});
-                props["text"] = json!({"type":"string","format":"multiline"});
-                props["text_file"] = json!({"type":"string"});
-            }
-            "video_filters" => {
-                props["source_path"] = json!({"type":"string"});
-                props["effects"] = json!({"type":"array","items":{"type":"object"}});
-            }
-            "chroma_key" => {
-                // The panel carries the further key colours as one column of
-                // text rows, and the wire form is the same list of strings.
-                props["key_colors"] =
-                    json!({"type":"array","items":{"type":"string","minLength":1}});
-                props["bitrate_kbps"] = json!({"type":"integer","minimum":1});
-            }
-            "capture_playbooks" => {
-                props["source_path"] = json!({"type":"string"});
-                props["limits"] = json!({"type":"object"});
-                props["text"] = json!({"type":"string","format":"multiline"});
-            }
-            "transport_srt" => {
-                props["source_path"] = json!({"type":"string"});
-                props["passphrase"] = json!({"type":"string","writeOnly":true,"minLength":0});
-            }
-            "multicam_sync" | "scene_transitions" | "time_remap" | "frame_interpolation" => {
-                if name == "time_remap" {
-                    enrich_time_remap_properties(props);
-                }
-                props["source_path"] = json!({"type":"string"});
-                props["media"] = json!({"type":"boolean"});
-                props["format"] = json!({"type":"string"});
-                props["bitrate_kbps"] = json!({"type":"integer","minimum":0});
-            }
-            "spherical_video" => {
-                props["source_path"] = json!({"type":"string"});
-                props["source_projection"] = json!({"type":"string","enum":["auto","equirectangular","half_equirectangular","cubemap","mesh"]});
-                props["projection"] = json!({"type":"string","enum":["equirectangular","half_equirectangular","cubemap","mesh"]});
-                props["view_keyframes"] = json!({"type":"array","items":{
-                    "type":"object",
-                    "additionalProperties":false,
-                    "properties":{
-                        "millis":{"type":"number","minimum":0},
-                        "yaw":{"type":"number"},
-                        "pitch":{"type":"number"},
-                        "roll":{"type":"number"},
-                        "fov":{"type":"number","exclusiveMinimum":0,"exclusiveMaximum":180},
-                        "easing":{"type":"string","enum":["smooth","hold","linear","bezier"]},
-                        "bezier_x1":{"type":"number"},
-                        "bezier_y1":{"type":"number"},
-                        "bezier_x2":{"type":"number"},
-                        "bezier_y2":{"type":"number"}
-                    }
-                }});
-            }
-            "studio_audio_mixer" | "mixer_widgets" => {
-                props["source_path"] = json!({"type":"string"});
-                props["media"] = json!({"type":"boolean"});
-                props["format"] = json!({"type":"string"});
-                props["bitrate_kbps"] = json!({"type":"integer","minimum":0});
-                props["minimum_gain_db"] = json!({"type":"number"});
-                props["maximum_gain_db"] = json!({"type":"number"});
-                props["tracks"] = json!({"type":"array","items":{"type":"object"}});
-            }
-            "audio_restoration" => {
-                props["source_path"] = json!({"type":"string"});
-                props["media"] = json!({"type":"boolean"});
-                props["format"] = json!({"type":"string"});
-                props["bitrate_kbps"] = json!({"type":"integer","minimum":0});
-                props["minimum_gain_db"] = json!({"type":"number"});
-                props["maximum_gain_db"] = json!({"type":"number"});
-                props["track"] = json!({"type":"integer","minimum":0});
-                props["downmix"] = json!({"type":"boolean"});
-            }
-            "hotkey_macros" => {
-                props["source_path"] = json!({"type":"string"});
-                props["profile"] = json!({"type":["string","object"]});
-                props["bindings"] = json!({"type":["object","array","string"]});
-                props["focused"] = json!({"type":"boolean"});
-                props["pressed"] = json!({"type":"boolean"});
-                props["track"] = json!({"type":"integer","minimum":0});
-                props["mute"] = json!({"type":"boolean"});
-                props["source_name"] = json!({"type":"string"});
-                props["save_path"] = json!({"type":"string"});
-                props["persist"] = json!({"type":"boolean"});
-            }
-            "proxy_smartrender" | "keyframe_motion" => {
-                props["source_path"] = json!({"type":"string"});
-            }
-            "timecode_slate" => {
-                props["bitrate_kbps"] =
-                    json!({"type":"integer","minimum":0,"maximum":u32::MAX});
-                props["quality"] = json!({"type":"integer","minimum":0,"maximum":51});
-                props["gop"] = json!({"type":"integer","minimum":0,"maximum":u32::MAX});
-            }
-            "interchange_atoms" => {
-                props["source_path"] = json!({"type":"string"});
-                props["pixel_aspect_ratio"] = json!({"type":"object"});
-                props["timecode"] = json!({"type":"object"});
-                props["drop_frame"] = json!({"type":"boolean"});
-                props["rate"] = json!({"type":["string","number"]});
-                props["timecode_rate"] = json!({"type":["string","number"]});
-                props["bitrate_kbps"] = json!({"type":"integer","minimum":0});
-            }
-            "media_organizer" => {
-                props["source_path"] = json!({"type":"string"});
-                props["extensions"] = json!({"type":["string","array"]});
-                props["probe_content"] = json!({"type":"boolean"});
-                props["artist"] = json!({"type":"string","minLength":0});
-                props["album"] = json!({"type":"string","minLength":0});
-                props["track"] = json!({"type":["integer","string"]});
-                props["year"] = json!({"type":["integer","string"]});
-                props["genre"] = json!({"type":"string","minLength":0});
-                props["apply"] = json!({"type":"boolean"});
-                props["undo"] = json!({"type":"boolean"});
-                props["directory"] = json!({"type":"string"});
-            }
-            "audio_visualization" => {
-                // The title is optional: an empty title falls back to the
-                // source file name, so the saved default may carry none.
-                props["title"]["minLength"] = json!(0);
-                props["fft_size"]["minimum"] = json!(64);
-                props["h264_crf"]["maximum"] = json!(51);
-                props["audio_track"]["minimum"] = json!(1);
-            }
-            "capture_studio_widgets" => {
-                props["state"] = json!({"type":"object"});
-                props["live"] = json!({"type":"object"});
-            }
-            "motion_graphics" => {
-                props["source_path"] = json!({"type":"string"});
-                props["title"] = json!({"type":"string","format":"multiline","minLength":0});
-                props["keyframes"] = json!({"type":"array","items":{"type":"object"}});
-                props["position"] = json!({"type":["object","array"]});
-                props["scale"] = json!({"type":["object","array","number"]});
-                props["opacity"] = json!({"type":"number"});
-                props["degrees"] = json!({"type":"number"});
-                props["end_degrees"] = json!({"type":"number"});
-                props["easing"] = json!({"type":"string","enum":["linear","ease_in","ease_out","ease_in_out"]});
-                props["start_x"] = json!({"type":"number"});
-                props["start_y"] = json!({"type":"number"});
-                props["end_x"] = json!({"type":"number"});
-                props["end_y"] = json!({"type":"number"});
-                props["start_opacity"] = json!({"type":"number"});
-                props["end_opacity"] = json!({"type":"number"});
-            }
-            "render_queue" => {
-                props["queue"] = json!({"type":"string"});
-                props["name"] = json!({"type":"string"});
-                props["ids"] = json!({"type":"array","items":{"type":"integer","minimum":0}});
-                props["settings"] = json!({"type":"object"});
-                props["persistent"] = json!({"type":"boolean"});
-                props["preset"] = json!({"type":["string","object"]});
-                props["ignore_suffixes"] = json!({"type":["string","array"]});
-            }
-            "drive_watch" => {
-                props["cancel_job"] = json!({"type":"integer","minimum":0});
-            }
-            "disc_identify" => {
-                props["volume_label"] = json!({"type":"string","minLength":0});
-            }
-            "codec_widgets" => {
-                props["stream"] = json!({"type":"string","minLength":0});
-                props["codec"] = json!({"type":"string","enum":["auto","h264","hevc","av1"]});
-                props["hardware"] = json!({"type":"boolean"});
-                props["quality"] = json!({"type":"string","enum":["normal","high","maximum"]});
-                props["width"] = json!({"type":"integer","minimum":0});
-                props["height"] = json!({"type":"integer","minimum":0});
-                props["frame_rate"] = json!({"type":"integer","minimum":0});
-                props["bitrate_kbps"] = json!({"type":"integer","minimum":0});
-            }
-            "vhs_calibration" => {
-                props["delay_limit"] = json!({"type":"integer","minimum":1});
-                props["setup"] = json!({"type":"number","minimum":0.0,"maximum":100.0});
-            }
-            "vhs_restore" => {
-                props["head_switch"] = json!({"type":["number","string"]});
-                props["hum"] = json!({"type":["number","string"]});
-                props["motion"] = json!({"type":"number","minimum":1.0,"maximum":40.0});
-                for unit_key in ["luma", "chroma", "temporal", "tracking", "hiss", "wow_flutter"] {
-                    props[unit_key] = json!({"type":"number","minimum":0.0,"maximum":1.0});
-                }
-                props["jitter_limit"] = json!({"type":"integer","minimum":1,"maximum":32});
-                props["hum_harmonics"] = json!({"type":"integer","minimum":0,"maximum":4});
-                props["click_threshold"] = json!({"type":"number","minimum":1.5,"maximum":12.0});
-                props["workers"] = json!({"type":"integer","minimum":0,"maximum":256});
-            }
-            _ => {}
+        if let Some(&(_, patch)) = ENRICH_TOOL_PATCHERS.iter().find(|&&(k, _)| k == name.as_str()) {
+            patch(&name, props);
         }
         if name == "interchange_atoms" {
             entry["inputSchema"]["allOf"] = interchange_atoms_constraints();
@@ -1196,7 +1424,7 @@ pub(crate) fn normalize_operation(name: &str, args: &V) -> R<V> {
     let folded: &[&str] = match name {
         "vhs_restore" => &["field_order", "deinterlace"],
         "vhs_calibration" => &["levels"],
-        "library_catalog" | "whep_studio" | "library_search" => &["action"],
+        "library_catalog" | "whep_studio" | "library_search" | "actor_director_tag_search" => &["action"],
         "sdi_input" => &["action", "key_fill_mode", "timecode_source", "timecode_drop_frame", "pixel_format"],
         "per_app_audio" => &["action", "format", "mode", "audio_source", "match_priority", "channel_layout"],
         _ => &[],
@@ -1260,6 +1488,14 @@ fn operation_payload(name: &str, args: &V) -> R<V> {
     match input {
         V::Object(_) => Ok(input.clone()),
         V::String(text) => {
+            if name == "delivery_presets"
+                && (text.is_empty()
+                    || text
+                        .chars()
+                        .any(|c| c.is_control() && !matches!(c, '\n' | '\r' | '\t')))
+            {
+                return Err("Invalid input".into());
+            }
             check_no_duplicate_keys(text.as_bytes())?;
             serde_json::from_str::<serde_json::Map<String,V>>(text)
                 .map(V::Object).map_err(|e| format!("Invalid {name} input: {e}"))
@@ -1274,6 +1510,30 @@ fn command(a: &dyn App, k: &str, x: &V) -> R<V> {
 
 fn command_with_cancel(a: &dyn App, k: &str, x: &V, cancel: Option<&AtomicBool>) -> R<V> {
     command_checked_with_cancel(a, k, x, cancel).map_err(|(_, message)| message)
+}
+
+fn command_streaming_with_cancel(
+    a: &dyn App,
+    k: &str,
+    x: &V,
+    cancel: &AtomicBool,
+    on_event: &mut dyn FnMut(&V) -> R<()>,
+) -> Result<V, (i64, String)> {
+    let t = catalog_for_command(a, k, x)
+        .into_iter()
+        .find(|t| t["name"] == k)
+        .ok_or((-32602, "Unknown tool".to_owned()))?;
+    let schema = &t["inputSchema"];
+    let _args = x
+        .as_object()
+        .ok_or((-32602, "Expected an argument object".to_owned()))?;
+    let request = normalize_operation(k, x).map_err(|e| (-32602, e))?;
+    let direct = &schema["oneOf"][1]["properties"]["input"]["anyOf"][0];
+    let contract = if direct.is_object() { direct } else { schema };
+    validation::validate(contract, &request, k)
+        .map_err(|e| (-32602, a.operation_error(k, &request, e)))?;
+    a.dispatch_streaming(k, &request, cancel, on_event)
+        .map_err(|e| (-32602, e))
 }
 
 pub(crate) fn command_checked(a: &dyn App, k: &str, x: &V) -> Result<V, (i64, String)> {
@@ -1328,7 +1588,32 @@ fn command_checked_with_cancel(
         if d.is_null() {
             return Err((-32602, format!("Unknown {k} field '{key}'")));
         }
-        let ok = matches_schema_type(d, v);
+        let ok = if (k == "delivery_presets"
+            && matches!(key.as_str(), "catalog" | "preset" | "overrides" | "input"))
+            || (matches!(k, "settings_set" | "settings.set")
+                && key == "value"
+                && matches!(
+                    args.get("key").and_then(V::as_str),
+                    Some(
+                        "delivery_presets"
+                            | "delivery_presets.catalog"
+                            | "delivery_presets.overrides"
+                    )
+                ))
+        {
+            let min_len = d.get("minLength").and_then(V::as_u64).unwrap_or(1) as usize;
+            let max_len = d.get("maxLength").and_then(V::as_u64).map(|n| n as usize);
+            let json_text_ok = v.as_str().is_some_and(|s| {
+                s.len() >= min_len
+                    && max_len.is_none_or(|limit| s.len() <= limit)
+                    && !s
+                        .chars()
+                        .any(|c| c.is_control() && !matches!(c, '\n' | '\r' | '\t'))
+            });
+            json_text_ok || matches_schema_type(d, v)
+        } else {
+            matches_schema_type(d, v)
+        };
         let enum_ok = d["enum"].as_array().is_none_or(|choices| {
             choices.contains(v)
                 || (k == "scene_collections"
@@ -2914,7 +3199,10 @@ fn serve(
         return a.studio_socket(s, nonce, &data[start..], live);
     }
     let len = get("Content-Length").parse::<usize>().unwrap_or(0);
-    let rpc_body = matches!(req.path, Some("/mcp" | "/acp" | "/a2a")) && req.method == Some("POST");
+    let rpc_body = matches!(
+        req.path,
+        Some("/mcp" | "/acp" | "/a2a" | "/stream/actor_director_tag_search")
+    ) && req.method == Some("POST");
     if (!rpc_body && len > 6 * 1024 * 1024) || !get("Transfer-Encoding").is_empty() {
         return reply(
             &mut s,
@@ -3090,10 +3378,169 @@ fn serve(
                 _ => {}
             }
         }
+        let accept = get("accept");
+        if accept.contains("text/event-stream")
+            && !accept.contains("application/json")
+            && call["jsonrpc"] == "2.0"
+        {
+            let stream_target = if call["method"] == "tools/call"
+                && call["params"]["name"] == "actor_director_tag_search"
+            {
+                Some((
+                    true,
+                    call["params"]
+                        .get("arguments")
+                        .cloned()
+                        .unwrap_or_else(|| json!({})),
+                ))
+            } else if call["method"] == "actor_director_tag_search" {
+                Some((
+                    false,
+                    call.get("params").cloned().unwrap_or_else(|| json!({})),
+                ))
+            } else {
+                None
+            };
+            if let Some((is_tool_call, args)) = stream_target {
+                let id = call.get("id").cloned().unwrap_or(V::Null);
+                let inflight = state.mcp_begin_request(&id);
+                write!(
+                    s,
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\nCache-Control: no-store\r\n\r\n"
+                )
+                .s()?;
+                let outcome = command_streaming_with_cancel(
+                    a,
+                    "actor_director_tag_search",
+                    &args,
+                    inflight.flag(),
+                    &mut |event| {
+                        let note = json!({
+                            "jsonrpc": "2.0",
+                            "method": "notifications/progress",
+                            "params": event,
+                        });
+                        write!(s, "event: message\ndata: {note}\n\n").s()?;
+                        s.flush().s()?;
+                        Ok(())
+                    },
+                );
+                let final_msg = match outcome {
+                    Ok(result) if is_tool_call => json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": {
+                            "content": [{"type": "text", "text": result.to_string()}],
+                            "structuredContent": result,
+                            "isError": false
+                        }
+                    }),
+                    Ok(result) => json!({"jsonrpc": "2.0", "id": id, "result": result}),
+                    Err((_, message)) if is_tool_call => json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": {
+                            "content": [{"type": "text", "text": message}],
+                            "isError": true
+                        }
+                    }),
+                    Err((code, message)) => json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "error": {"code": code, "message": message}
+                    }),
+                };
+                write!(s, "event: message\ndata: {final_msg}\n\n").s()?;
+                s.flush().s()?;
+                return Ok(());
+            }
+        }
         return match rpc_with_state(a, Some(state), &call) {
             None => reply(&mut s, "202 Accepted", "", b""),
             Some(x) => reply(&mut s, "200 OK", &reply_headers, x.to_string().as_bytes()),
         };
+    }
+    if path == "/stream/actor_director_tag_search" {
+        if !endpoint_served(a, endpoints, 0) {
+            return reply(
+                &mut s,
+                "404 Not Found",
+                json,
+                br#"{"error":"The MCP endpoint is switched off"}"#,
+            );
+        }
+        if method != "POST" {
+            return reply(&mut s, "405 Method Not Allowed", "Allow: POST\r\n", b"");
+        }
+        let params = match serde_json::from_slice::<V>(&b) {
+            Ok(x) => x,
+            Err(_) => {
+                return reply(
+                    &mut s,
+                    "400 Bad Request",
+                    json,
+                    br#"{"error":"Invalid JSON request body"}"#,
+                )
+            }
+        };
+        if let Err(dup_err) = check_no_duplicate_keys(&b) {
+            return reply(
+                &mut s,
+                "400 Bad Request",
+                json,
+                json!({"error": dup_err}).to_string().as_bytes(),
+            );
+        }
+        let sse = get("accept").contains("text/event-stream");
+        let cancel = AtomicBool::new(false);
+        let content_type = if sse {
+            "text/event-stream"
+        } else {
+            "application/x-ndjson"
+        };
+        let mut started = false;
+        let run = command_streaming_with_cancel(
+            a,
+            "actor_director_tag_search",
+            &params,
+            &cancel,
+            &mut |event| {
+                if !started {
+                    write!(
+                        s,
+                        "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nConnection: close\r\nCache-Control: no-store\r\n\r\n"
+                    )
+                    .s()?;
+                    started = true;
+                }
+                if sse {
+                    let ev_name = event["event"].as_str().unwrap_or("message");
+                    write!(s, "event: {ev_name}\ndata: {event}\n\n").s()?;
+                } else {
+                    writeln!(s, "{event}").s()?;
+                }
+                s.flush().s()?;
+                Ok(())
+            },
+        );
+        if let Err((_, message)) = run {
+            if !started {
+                return reply(
+                    &mut s,
+                    "400 Bad Request",
+                    json,
+                    json!({"error": message}).to_string().as_bytes(),
+                );
+            }
+            let err_event = json!({"event": "error", "error": message});
+            if sse {
+                let _ = write!(s, "event: error\ndata: {err_event}\n\n");
+            } else {
+                let _ = writeln!(s, "{err_event}");
+            }
+            let _ = s.flush();
+        }
+        return Ok(());
     }
     if path == "/acp" || path == "/a2a" {
         let acp = path == "/acp";
@@ -3479,6 +3926,7 @@ pub fn listen_with_endpoints(
     }
     let subs = Arc::new(Subs::default());
     let count = Arc::new(AtomicUsize::new(0));
+    disc_os_ffi::fs::ensure_system_env();
     let mut bound_port = port;
     for host in addresses {
         let sock = TcpListener::bind((host, bound_port)).s()?;

@@ -7,10 +7,13 @@ use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 
 pub(crate) mod asf;
+pub(crate) mod avi_sound;
 pub(crate) mod bink;
 pub(crate) mod dv;
 pub(crate) mod smacker;
 pub(crate) mod matroska_stream;
+    pub(crate) mod matroska_sound;
+    pub(crate) mod matroska_audio;
 pub(crate) mod hevc;
 
 fn u16le(data: &[u8], at: usize) -> Result<u16, String> {
@@ -114,6 +117,7 @@ fn avi_movie(
 
 #[derive(Default)]
 struct Stream {
+    start: u32,
     kind: [u8; 4],
     handler: [u8; 4],
     scale: u32,
@@ -132,6 +136,7 @@ fn avi_stream(file: &mut File, span: MediaSpan, budget: &mut ParseBudget) -> Res
                 result.handler.copy_from_slice(&payload[4..8]);
                 result.scale = u32le(&payload, 20)?;
                 result.rate = u32le(&payload, 24)?;
+                result.start = u32le(&payload, 28)?;
             }
             b"strf" => format = Some(part),
             _ => {}
@@ -625,6 +630,20 @@ fn read_avi_budgeted(
 }
 
 fn read_flv(path: &Path) -> Result<Clip, String> {
+    use disc_library::media_pipeline::flv_audio::{
+        format_fourcc, parse_enhanced_audio_tag, parse_on_metadata_audio_track_map,
+        FlvAudioTrackMeta, AUDIO_PACKET_CODED_FRAMES, AUDIO_PACKET_MULTICHANNEL_CONFIG,
+        AUDIO_PACKET_SEQUENCE_END, AUDIO_PACKET_SEQUENCE_START, LEGACY_SOUND_RATES_HZ,
+        SOUND_FORMAT_AAC, SOUND_FORMAT_EX_HEADER, SOUND_FORMAT_MP3, SOUND_FORMAT_PCM_BE,
+        SOUND_FORMAT_PCM_LE,
+    };
+
+    struct EnhancedFlvAudioTrack {
+        fourcc: [u8; 4],
+        config: Option<Vec<u8>>,
+        packets: Vec<Vec<u8>>,
+    }
+
     let data = std::fs::read(path).map_err(|e| e.to_string())?;
     if data.get(..3) != Some(b"FLV") || data.len() < 13 {
         return Err("Not a complete FLV file".into());
@@ -640,8 +659,13 @@ fn read_flv(path: &Path) -> Result<Clip, String> {
     let mut timestamps = Vec::new();
     let mut audio = Vec::new();
     let mut sound_format = None;
+    let mut mp3_bytes = Vec::new();
     let mut aac_packets = Vec::new();
     let mut aac_config = None;
+    let mut enhanced_tracks: std::collections::BTreeMap<u8, EnhancedFlvAudioTrack> =
+        std::collections::BTreeMap::new();
+    let mut track_meta: std::collections::BTreeMap<u8, FlvAudioTrackMeta> =
+        std::collections::BTreeMap::new();
     let mut dimensions = None;
     while at < data.len() {
         let tag = data.get(at..at + 11).ok_or("Truncated FLV tag")?;
@@ -689,31 +713,76 @@ fn read_flv(path: &Path) -> Result<Clip, String> {
         } else if kind == 8 {
             let flags = *payload.first().ok_or("Empty FLV audio tag")?;
             let format = flags >> 4;
-            if !matches!(format, 0 | 3 | 10) {
-                return Err(format!("Unsupported FLV audio codec {format}"));
-            }
-            let bits = if flags & 2 != 0 { 16 } else { 8 };
-            let channels = if flags & 1 != 0 { 2 } else { 1 };
-            let rate = [5512, 11025, 22050, 44100][usize::from((flags >> 2) & 3)];
-            if format == 10 {
-                let payload = payload.get(1..).ok_or("Truncated FLV AAC packet")?;
-                match payload.first().copied() {
-                    Some(0) => aac_config = Some(payload[1..].to_vec()),
-                    Some(1) => aac_packets.push(payload[1..].to_vec()),
-                    _ => return Err("Invalid FLV AAC packet type".into()),
+            match format {
+                SOUND_FORMAT_EX_HEADER => {
+                    let segments = parse_enhanced_audio_tag(payload)?;
+                    for seg in segments {
+                        if !matches!(
+                            &seg.fourcc,
+                            b"mp4a" | b"Opus" | b"fLaC" | b".mp3" | b"ac-3"
+                        ) {
+                            return Err(format!(
+                                "Unsupported Enhanced FLV audio codec {}",
+                                format_fourcc(seg.fourcc)
+                            ));
+                        }
+                        let body = &payload[seg.body_offset..seg.body_offset + seg.body_len];
+                        let entry = enhanced_tracks.entry(seg.track_id).or_insert_with(|| {
+                            EnhancedFlvAudioTrack {
+                                fourcc: seg.fourcc,
+                                config: None,
+                                packets: Vec::new(),
+                            }
+                        });
+                        if entry.fourcc != seg.fourcc {
+                            return Err(
+                                "Enhanced FLV audio track codec changes within source".into()
+                            );
+                        }
+                        match seg.packet_type {
+                            AUDIO_PACKET_SEQUENCE_START => {
+                                entry.config = Some(body.to_vec());
+                            }
+                            AUDIO_PACKET_CODED_FRAMES => {
+                                entry.packets.push(body.to_vec());
+                            }
+                            AUDIO_PACKET_SEQUENCE_END | AUDIO_PACKET_MULTICHANNEL_CONFIG => {}
+                            other => {
+                                return Err(format!(
+                                    "Unsupported Enhanced FLV audio packet type {other}"
+                                ));
+                            }
+                        }
+                    }
                 }
-                at = end.checked_add(4).ok_or("FLV tag alignment overflow")?;
-                if at > data.len() {
-                    return Err("Truncated FLV previous-tag size".into());
+                SOUND_FORMAT_AAC => {
+                    let aac_payload = payload.get(1..).ok_or("Truncated FLV AAC packet")?;
+                    match aac_payload.first().copied() {
+                        Some(0) => aac_config = Some(aac_payload[1..].to_vec()),
+                        Some(1) => aac_packets.push(aac_payload[1..].to_vec()),
+                        _ => return Err("Invalid FLV AAC packet type".into()),
+                    }
                 }
-                continue;
+                SOUND_FORMAT_MP3 => {
+                    mp3_bytes.extend_from_slice(&payload[1..]);
+                }
+                SOUND_FORMAT_PCM_BE | SOUND_FORMAT_PCM_LE => {
+                    let bits = if flags & 2 != 0 { 16 } else { 8 };
+                    let channels = if flags & 1 != 0 { 2 } else { 1 };
+                    let rate = LEGACY_SOUND_RATES_HZ[usize::from((flags >> 2) & 3)];
+                    let descriptor = (format, bits, channels, rate);
+                    if sound_format.is_some_and(|prior| prior != descriptor) {
+                        return Err("FLV audio format changes within source".into());
+                    }
+                    sound_format = Some(descriptor);
+                    audio.extend_from_slice(&payload[1..]);
+                }
+                _ => return Err(format!("Unsupported FLV audio codec {format}")),
             }
-            let descriptor = (format, bits, channels, rate);
-            if sound_format.is_some_and(|prior| prior != descriptor) {
-                return Err("FLV audio format changes within source".into());
+        } else if kind == 18 {
+            for (track_id, meta) in parse_on_metadata_audio_track_map(payload) {
+                track_meta.insert(track_id, meta);
             }
-            sound_format = Some(descriptor);
-            audio.extend_from_slice(&payload[1..]);
         }
         at = end.checked_add(4).ok_or("FLV tag alignment overflow")?;
         if at > data.len() {
@@ -745,19 +814,37 @@ fn read_flv(path: &Path) -> Result<Clip, String> {
     } else {
         (25, 1)
     };
-    let audio = if !aac_packets.is_empty() {
-        if sound_format.is_some() {
-            return Err("FLV mixes incompatible audio tracks".into());
-        }
+    let legacy_track_kinds = usize::from(!aac_packets.is_empty())
+        + usize::from(sound_format.is_some())
+        + usize::from(!mp3_bytes.is_empty());
+    if legacy_track_kinds > 1 {
+        return Err("FLV mixes incompatible audio tracks".into());
+    }
+    if legacy_track_kinds > 0
+        && enhanced_tracks
+            .get(&0)
+            .is_some_and(|track| !track.packets.is_empty())
+    {
+        return Err("FLV mixes incompatible audio tracks".into());
+    }
+    let mut soundtracks = Vec::new();
+    if !aac_packets.is_empty() {
         let config = aac_config.ok_or("FLV AAC samples lack decoder configuration")?;
         let (rate, channels) = crate::media_pipeline::aac_lc::validate_aac_lc_config(&config)?;
         let channels = usize::from(channels);
         let samples =
             crate::media_pipeline::aac_lc::decode_audio_with_rate(&aac_packets, channels, rate)?;
-        Some(Soundtrack::new(rate, channels, samples))
+        soundtracks.push(Soundtrack::new(rate, channels, samples));
+    } else if !mp3_bytes.is_empty() {
+        let decoded = disc_library::audio_codecs::mpeg_audio::decode_mpeg_audio(&mp3_bytes)?;
+        soundtracks.push(Soundtrack::new(
+            decoded.sample_rate,
+            decoded.channels,
+            decoded.samples,
+        ));
     } else if let Some((format, bits, channels, rate)) = sound_format {
         let mut samples = pcm_samples(&audio, 1, bits)?;
-        if format == 0 && bits == 16 {
+        if format == SOUND_FORMAT_PCM_BE && bits == 16 {
             samples = audio
                 .chunks_exact(2)
                 .map(|chunk| f32::from(i16::from_be_bytes([chunk[0], chunk[1]])) / 32768.0)
@@ -766,16 +853,85 @@ fn read_flv(path: &Path) -> Result<Clip, String> {
         if samples.len() % channels != 0 {
             return Err("FLV sound channel alignment mismatch".into());
         }
-        Some(Soundtrack::new(rate, channels, samples))
-    } else {
-        None
-    };
+        soundtracks.push(Soundtrack::new(rate, channels, samples));
+    }
+    for (track_id, track) in enhanced_tracks {
+        if track.packets.is_empty() {
+            continue;
+        }
+        let mut sound = match &track.fourcc {
+            b"mp4a" => {
+                let config = track
+                    .config
+                    .ok_or("Enhanced FLV AAC samples lack decoder configuration")?;
+                let (rate, channels) =
+                    crate::media_pipeline::aac_lc::validate_aac_lc_config(&config)?;
+                let channels = usize::from(channels);
+                let samples = crate::media_pipeline::aac_lc::decode_audio_with_rate(
+                    &track.packets,
+                    channels,
+                    rate,
+                )?;
+                Soundtrack::new(rate, channels, samples)
+            }
+            b"Opus" => {
+                let config = track.config.as_deref().unwrap_or(&[]);
+                let decoded = disc_library::audio_codecs::opus::decode_opus_packets(
+                    config,
+                    &track.packets,
+                    None,
+                )?;
+                Soundtrack::new(decoded.sample_rate, decoded.channels, decoded.samples)
+            }
+            b"fLaC" => {
+                let config = track.config.as_deref().unwrap_or(&[]);
+                let decoded = disc_library::audio_codecs::flac::decode_flac_packets(
+                    config,
+                    &track.packets,
+                )?;
+                Soundtrack::new(decoded.sample_rate, decoded.channels, decoded.samples)
+            }
+            b".mp3" => {
+                let bytes = track.packets.concat();
+                let decoded = disc_library::audio_codecs::mpeg_audio::decode_mpeg_audio(&bytes)?;
+                Soundtrack::new(decoded.sample_rate, decoded.channels, decoded.samples)
+            }
+            b"ac-3" => {
+                let bytes = track.packets.concat();
+                let decoded = crate::media_pipeline::ac3::decode_pcm(&bytes)?;
+                let count = decoded.planes.first().map_or(0, Vec::len);
+                let mut pcm = Vec::with_capacity(count * decoded.channels);
+                for index in 0..count {
+                    for channel in &decoded.planes {
+                        // Signed 16-bit PCM full-scale denominator (2^15 = 32768).
+                        pcm.push(f32::from(channel[index]) / 32768.0);
+                    }
+                }
+                Soundtrack::new(decoded.sample_rate, decoded.channels, pcm)
+            }
+            other => {
+                return Err(format!(
+                    "Unsupported Enhanced FLV audio codec {}",
+                    format_fourcc(*other)
+                ));
+            }
+        };
+        if let Some(meta) = track_meta.get(&track_id) {
+            if let Some(name) = &meta.name {
+                sound.name = name.clone();
+            }
+            if let Some(lang) = meta.language {
+                sound.language = lang;
+            }
+        }
+        soundtracks.push(sound);
+    }
     Ok(Clip {
         width,
         height,
         fps,
         frames,
-        audio: audio.into_iter().collect(),
+        audio: soundtracks,
     })
 }
 
@@ -917,6 +1073,11 @@ fn scan_matroska_header_and_clusters(
     file: &mut File, budget: &mut ParseBudget,
 ) -> Result<MatroskaHeader, String> {
     matroska_header(file, budget, None)
+}
+
+pub(crate) fn matroska_tracks(path: &Path) -> Result<Vec<MkvTrack>, String> {
+    let mut file = File::open(path).map_err(|e| e.to_string())?;
+    Ok(scan_matroska_header_and_clusters(&mut file, &mut ParseBudget::system())?.tracks)
 }
 
 fn matroska_header(
@@ -1597,6 +1758,17 @@ pub(crate) fn matroska_video_packets(path: &Path) -> Result<MatroskaVideoPackets
 pub(crate) fn matroska_compressed_audio(
     path: &Path,
 ) -> Result<Option<Vec<crate::footage::CompressedAudioTrack>>, String> {
+    let audio = matroska_timed_audio(path)?;
+    if audio.iter().flatten().any(|t| t.audio_delay_ms != 0) {
+        return Err("Matroska audio begins after the first picture; its offset cannot be represented".into());
+    }
+    Ok(audio)
+}
+
+/// For muxers that support both a delayed picture and a delayed soundtrack.
+pub(crate) fn matroska_timed_audio(
+    path: &Path,
+) -> Result<Option<Vec<crate::footage::CompressedAudioTrack>>, String> {
     let mut file = File::open(path).map_err(|e| e.to_string())?;
     let mut budget = ParseBudget::system();
     let header = scan_matroska_header_and_clusters(&mut file, &mut budget)?;
@@ -1665,6 +1837,7 @@ pub(crate) fn matroska_compressed_audio(
             media_start: u64::try_from(delay / 1_000_000_000)
                 .map_err(|_| "Matroska AAC codec delay exceeds track precision")?,
             video_delay_ms: 0,
+            audio_delay_ms: 0,
         });
     }
     let mut first_time = vec![None; audio.len()];
@@ -1702,16 +1875,18 @@ pub(crate) fn matroska_compressed_audio(
     let video_time = first_video_time.ok_or("Matroska has no picture blocks")?;
     for (track, audio_time) in output.iter_mut().zip(first_time) {
         let audio_time = audio_time.ok_or("Matroska AAC track has no timestamp")?;
-        let delay_ns = video_time - audio_time;
-        if delay_ns < 0 {
-            return Err(
-                "Matroska audio begins after the first picture; its offset cannot be represented"
-                    .into(),
-            );
+        let delay = u64::try_from((video_time.abs_diff(audio_time) + 500_000) / 1_000_000)
+            .map_err(|_| "Matroska track delay exceeds output precision")?;
+        if video_time < audio_time {
+            track.audio_delay_ms = delay;
+        } else {
+            track.video_delay_ms = delay;
         }
-        track.video_delay_ms = u64::try_from(delay_ns.checked_add(500_000).ok_or("Matroska audio delay overflow")? / 1_000_000)
-            .map_err(|_| "Matroska picture delay exceeds output precision")?;
     }
+    // Match the preferred-first order used for decoded soundtracks and
+    // MP4 passthrough. Sort complete tracks only after all per-track timing
+    // and payloads have been associated with their original track numbers.
+    output.sort_by_key(|track| !track.spec.language_iso639_2.eq_ignore_ascii_case(b"eng"));
     Ok(Some(output))
 }
 
@@ -1808,6 +1983,8 @@ pub(crate) fn read_matroska_audio_tracks_in_order(
             idx,
             Some(budget.remaining() as u64),
             false,
+            None,
+            None,
         )?;
         budget.claim_items::<f32>(track.samples.capacity())?;
         out.push((track, is_default));
@@ -2211,15 +2388,51 @@ pub(crate) fn read_matroska_audio_track(
     budget_bytes: Option<u64>,
 ) -> Result<(Soundtrack, u64, u64), String> {
     let (sound, _, bytes_read, decode_peak_bytes) =
-        read_matroska_audio_track_inner(path, track_index, budget_bytes, true)?;
+        read_matroska_audio_track_inner(path, track_index, budget_bytes, true, None, None)?;
     Ok((sound, bytes_read, decode_peak_bytes))
 }
 
-fn read_matroska_audio_track_inner(
+/// Decode in file order, recording the first interleaved sample of each
+/// block for codecs decoded packet by packet. Laces share a timestamp.
+pub(crate) fn matroska_soundtrack_blocks(
+    path: &Path,
+    track_index: usize,
+) -> Result<(Soundtrack, Vec<usize>), String> {
+    let mut starts = Vec::new();
+    let (sound, _, _, _) = read_matroska_audio_track_inner(
+        path,
+        track_index,
+        None,
+        false,
+        None,
+        Some(&mut starts),
+    )?;
+    Ok((sound, starts))
+}
+
+pub(crate) fn read_matroska_audio_track_with_peak(
     path: &Path,
     track_index: usize,
     budget_bytes: Option<u64>,
     sort_english_first: bool,
+) -> Result<(Soundtrack, bool, u64, u64), String> {
+    read_matroska_audio_track_inner(
+        path,
+        track_index,
+        budget_bytes,
+        sort_english_first,
+        None,
+        None,
+    )
+}
+
+pub(crate) fn read_matroska_audio_track_inner(
+    path: &Path,
+    track_index: usize,
+    budget_bytes: Option<u64>,
+    sort_english_first: bool,
+    mut timeline: Option<&mut matroska_audio::Timeline<'_>>,
+    mut block_starts: Option<&mut Vec<usize>>,
 ) -> Result<(Soundtrack, bool, u64, u64), String> {
     let mut file = File::open(path).map_err(|e| e.to_string())?;
     let mut budget = ParseBudget::system().limited_to(budget_bytes);
@@ -2292,7 +2505,28 @@ fn read_matroska_audio_track_inner(
         }
         let span = packet.span;
         let len = span.len()?;
+        if let Some(clock) = timeline.as_deref_mut() {
+            let decoded = match &sink {
+                MkvStreamDecode::Aac { pcm, .. } | MkvStreamDecode::Alac { pcm, .. }
+                | MkvStreamDecode::Pcm { pcm } => Some(pcm.len() / track.channels),
+                _ => None,
+            };
+            clock.packet(file, track, packet, decoded)?;
+        }
         bytes_read = bytes_read.checked_add(len as u64).ok_or("Matroska audio size overflow")?;
+        if packet.lace == 0 {
+            if let Some(starts) = block_starts.as_deref_mut() {
+                match &sink {
+                    MkvStreamDecode::Aac { pcm, .. }
+                    | MkvStreamDecode::Alac { pcm, .. }
+                    | MkvStreamDecode::Pcm { pcm } => {
+                        budget.reserve(starts, 1)?;
+                        starts.push(pcm.len());
+                    }
+                    _ => {}
+                }
+            }
+        }
         let live = match &mut sink {
             MkvStreamDecode::Aac { dec, pcm } => {
                 let mut packet_budget = ParseBudget::new(limit);
@@ -2701,6 +2935,50 @@ fn scan_avi_headers_streaming(
         Ok(())
     })?;
     Ok((streams, movie))
+}
+
+/// Physical PCM packet locations for edits that keep all AVI indexes intact.
+pub(crate) fn avi_audio_spans(
+    file: &mut File,
+    index: usize,
+) -> Result<(Vec<u8>, usize, bool, Vec<(u64, usize)>), String> {
+    let mut budget = ParseBudget::system();
+    let (streams, movie) = scan_avi_headers_streaming(file, &mut budget)?;
+    let audio = streams.iter().enumerate().filter(|(_, s)| s.kind == *b"auds");
+    let count = audio.clone().count();
+    let (id, track) = audio.into_iter().nth(index)
+        .ok_or_else(|| format!("AVI audio track {index} does not exist"))?;
+    let mut spans = Vec::new();
+    movie.ok_or("Missing AVI movie")?;
+    // OpenDML recordings may continue in any number of RIFF/AVIX
+    // segments. Keep the original packet offsets and index entries.
+    let end = file.metadata().map_err(|e| e.to_string())?.len();
+    avi_chunks(file, MediaSpan { start: 0, end }, |file, tag, part| {
+        if tag != b"RIFF" {
+            return Ok(());
+        }
+        let (kind, body) = avi_list(file, part)?;
+        if !matches!(&kind, b"AVI " | b"AVIX") {
+            return Ok(());
+        }
+        avi_chunks(file, body, |file, tag, span| {
+            if tag == b"LIST" {
+                let (kind, movie) = avi_list(file, span)?;
+                if &kind == b"movi" {
+                    avi_movie(file, movie, |_, tag, packet| {
+                        if &tag[2..] == b"wb" && std::str::from_utf8(&tag[..2]).ok()
+                            .and_then(|n| n.parse::<usize>().ok()) == Some(id)
+                        {
+                            budget.push(&mut spans, (packet.start, packet.len()?))?;
+                        }
+                        Ok(())
+                    })?;
+                }
+            }
+            Ok(())
+        })
+    })?;
+    Ok((track.format.clone(), count, streams.iter().any(|s| s.kind == *b"vids"), spans))
 }
 
 fn read_avi_audio_track_inner(
