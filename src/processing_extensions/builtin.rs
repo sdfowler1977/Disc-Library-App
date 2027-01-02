@@ -136,6 +136,7 @@ pub fn manifest(id: &str) -> Option<ExtensionManifest> {
         width: 0,
         height: 0,
         frames: 0,
+        stateless: None,
     })
 }
 

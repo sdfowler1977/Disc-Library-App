@@ -471,6 +471,10 @@ pub struct WorkerPool {
 
 impl WorkerPool {
     /// Creates a worker pool sized to `workers` slots backed by `lease`.
+    ///
+    /// Stateful extensions (user-installed libraries unless explicitly marked
+    /// `"stateless": true`) are always pinned to 1 persistent worker slot so
+    /// stream-order recurrence state stays contiguous across streaming chunks.
     pub fn new(
         extension: InstalledExtension,
         values: BTreeMap<String, f64>,
@@ -478,7 +482,11 @@ impl WorkerPool {
         timeout: Duration,
         lease: HostMemoryLease,
     ) -> Self {
-        let count = workers.max(1);
+        let count = if extension.manifest.is_stateless() {
+            workers.max(1)
+        } else {
+            1
+        };
         let mut slots = Vec::with_capacity(count);
         for _ in 0..count {
             slots.push(WorkerSlot::Unopened);
@@ -708,10 +716,12 @@ impl WorkerPool {
         }
     }
 
-    /// Processes a streaming audio chunk in place across the pool. Each worker
-    /// receives exact full-stream frame coordinates (`start_frame`,
-    /// `total_frames`, and rounded `pts_nanos`), so output is identical
-    /// regardless of worker count or chunk boundaries.
+    /// Processes a streaming audio chunk in place across the pool. Stateless
+    /// extensions stripe each chunk across workers with exact full-stream
+    /// frame coordinates (`start_frame`, `total_frames`, and rounded
+    /// `pts_nanos`); stateful extensions run sequentially on a single
+    /// persistent worker slot so recurrence state stays continuous across
+    /// chunks. Output is identical regardless of requested worker count.
     pub fn apply_audio_chunk(
         &mut self,
         chunk_start: u64,

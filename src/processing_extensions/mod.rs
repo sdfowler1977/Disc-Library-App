@@ -183,6 +183,22 @@ pub struct ExtensionManifest {
     /// The number of frames a frame source produces, when it declares one.
     #[serde(default)]
     pub frames: u64,
+    /// Whether this extension is purely stateless (output for each frame or
+    /// sample depends only on its inputs and stream coordinates, with no
+    /// cross-frame or cross-sample recurrence state). Built-in extensions
+    /// default to `true`; user-installed libraries default to `false` so
+    /// stateful filters execute sequentially on one persistent worker process
+    /// and produce identical output regardless of requested worker count.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stateless: Option<bool>,
+}
+
+impl ExtensionManifest {
+    /// Reports whether this extension can safely process independent frame
+    /// ranges or audio stripes in parallel across multiple worker processes.
+    pub fn is_stateless(&self) -> bool {
+        self.stateless.unwrap_or(self.payload == Payload::BuiltIn)
+    }
 }
 
 fn default_abi() -> u32 {
@@ -609,6 +625,7 @@ fn describe(entry: &InstalledExtension) -> Value {
         "payload": if entry.manifest.payload == Payload::BuiltIn { "builtin" } else { "library" },
         "library": entry.manifest.library,
         "abi": entry.manifest.abi,
+        "stateless": entry.manifest.is_stateless(),
         "enabled": entry.enabled,
         "order": entry.order,
         "parameters": entry.manifest.parameters.iter().map(|parameter| json!({
@@ -1050,22 +1067,31 @@ pub(crate) fn plan_workers(
     scheduled
 }
 
-/// Reserves one `HostMemoryLease` per stage worker pool, dynamically reducing
-/// `workers` toward 1 if live headroom shrinks under concurrent load.
+/// Reserves one `HostMemoryLease` per stage worker pool, pinning stateful
+/// stages to 1 persistent worker while dynamically reducing `parallel_workers`
+/// for stateless stages toward 1 if live headroom shrinks under concurrent
+/// load.
 fn reserve_stage_pool_leases(
-    stage_count: usize,
-    target_workers: usize,
+    stage_is_stateless: &[bool],
+    target_parallel_workers: usize,
 ) -> R<(usize, Vec<HostMemoryLease>)> {
-    if stage_count == 0 {
-        return Ok((target_workers.max(1), Vec::new()));
+    if stage_is_stateless.is_empty() {
+        return Ok((1, Vec::new()));
     }
-    let mut workers = target_workers.max(1);
+    let has_parallel = stage_is_stateless.iter().any(|&stateless| stateless);
+    let mut parallel_workers = if has_parallel {
+        target_parallel_workers.max(1)
+    } else {
+        1
+    };
     loop {
-        let per_pool_bytes = (workers as u64).saturating_mul(worker::WORKER_OVERHEAD_BYTES);
-        let mut leases = Vec::with_capacity(stage_count);
+        let mut leases = Vec::with_capacity(stage_is_stateless.len());
         let mut ok = true;
         let mut last_err = String::new();
-        for _ in 0..stage_count {
+        for &stateless in stage_is_stateless {
+            let stage_workers = if stateless { parallel_workers } else { 1 };
+            let per_pool_bytes =
+                (stage_workers as u64).saturating_mul(worker::WORKER_OVERHEAD_BYTES);
             match memory_budget::reserve_host_memory(per_pool_bytes, 0) {
                 Ok(lease) => leases.push(lease),
                 Err(err) => {
@@ -1076,13 +1102,13 @@ fn reserve_stage_pool_leases(
             }
         }
         if ok {
-            return Ok((workers, leases));
+            return Ok((parallel_workers, leases));
         }
         drop(leases);
-        if workers <= 1 {
+        if parallel_workers <= 1 {
             return Err(last_err);
         }
-        workers = (workers / 2).max(1);
+        parallel_workers = (parallel_workers / 2).max(1);
     }
 }
 
@@ -1316,21 +1342,35 @@ fn process_pictures(
     let io_leased = reader.as_ref().map_or(0, media::FrameReader::leased_bytes) + writer.leased_bytes();
 
     if total_frames == 0 {
-        let scheduled = plan_workers(
-            requested_workers,
-            1,
-            worker::WORKER_OVERHEAD_BYTES,
-            0,
-            policy,
-            available_system_headroom(policy),
-        );
+        let has_parallel = active_generator
+            .as_ref()
+            .is_some_and(|entry| entry.manifest.is_stateless())
+            || video_filters
+                .iter()
+                .any(|entry| entry.manifest.is_stateless());
+        let scheduled = if has_parallel {
+            plan_workers(
+                requested_workers,
+                1,
+                worker::WORKER_OVERHEAD_BYTES,
+                0,
+                policy,
+                available_system_headroom(policy),
+            )
+        } else {
+            1
+        };
         for filter in &video_filters {
             reports.push(RunReport {
                 id: filter.manifest.id.clone(),
                 name: filter.manifest.name.clone(),
                 kind: filter.manifest.kind,
                 state: "bypassed",
-                workers: scheduled,
+                workers: if filter.manifest.is_stateless() {
+                    scheduled
+                } else {
+                    1
+                },
                 applied: 0,
                 bypassed: 0,
                 message: None,
@@ -1355,20 +1395,37 @@ fn process_pictures(
     let per_frame_slot_bytes = (frame_bytes as u64)
         .checked_mul(2)
         .ok_or("Picture working-set size overflow")?;
-    let stage_count = usize::from(active_generator.is_some()) + video_filters.len();
-    let per_worker_bytes = (stage_count.max(1) as u64)
-        .saturating_mul(worker::WORKER_OVERHEAD_BYTES)
-        .saturating_add(per_frame_slot_bytes);
-    let min_worker_overhead = (stage_count.max(1) as u64).saturating_mul(worker::WORKER_OVERHEAD_BYTES);
+    let mut stage_is_stateless: Vec<bool> =
+        Vec::with_capacity(usize::from(active_generator.is_some()) + video_filters.len());
+    if let Some(entry) = &active_generator {
+        stage_is_stateless.push(entry.manifest.is_stateless());
+    }
+    for entry in &video_filters {
+        stage_is_stateless.push(entry.manifest.is_stateless());
+    }
+    let stage_count = stage_is_stateless.len();
+    let parallel_stages = stage_is_stateless.iter().filter(|&&s| s).count();
+    let sequential_stages = stage_count - parallel_stages;
+    let min_worker_overhead =
+        (stage_count.max(1) as u64).saturating_mul(worker::WORKER_OVERHEAD_BYTES);
+    let sequential_overhead =
+        (sequential_stages as u64).saturating_mul(worker::WORKER_OVERHEAD_BYTES);
     let headroom = available_system_headroom(policy);
-    let mut workers = plan_workers(
-        requested_workers,
-        total_frames,
-        per_worker_bytes,
-        0,
-        policy,
-        headroom,
-    );
+    let mut parallel_workers = if parallel_stages > 0 {
+        let per_worker_bytes = (parallel_stages as u64)
+            .saturating_mul(worker::WORKER_OVERHEAD_BYTES)
+            .saturating_add(per_frame_slot_bytes);
+        plan_workers(
+            requested_workers,
+            total_frames,
+            per_worker_bytes,
+            sequential_overhead,
+            policy,
+            headroom,
+        )
+    } else {
+        1
+    };
 
     let mode_window = match policy.mode {
         ResourceMode::Standard => STANDARD_PICTURE_WINDOW_BYTES,
@@ -1377,10 +1434,14 @@ fn process_pictures(
     };
     let all_frames_bytes = (total_frames as u64).saturating_mul(per_frame_slot_bytes);
     let preferred_batch_bytes = mode_window
-        .max((workers as u64).saturating_mul(per_frame_slot_bytes))
+        .max((parallel_workers as u64).saturating_mul(per_frame_slot_bytes))
         .min(all_frames_bytes)
         .max(per_frame_slot_bytes);
-    let desired_worker_overhead = (workers as u64).saturating_mul(min_worker_overhead);
+    let desired_worker_overhead = sequential_overhead.saturating_add(
+        (parallel_stages as u64)
+            .saturating_mul(parallel_workers as u64)
+            .saturating_mul(worker::WORKER_OVERHEAD_BYTES),
+    );
     let (_batch_lease, granted_batch_bytes) = memory_budget::reserve_host_chunk(
         preferred_batch_bytes,
         per_frame_slot_bytes,
@@ -1397,27 +1458,46 @@ fn process_pictures(
     })?;
     let batch_frames = ((granted_batch_bytes / per_frame_slot_bytes) as usize)
         .clamp(1, total_frames);
-    workers = workers.min(batch_frames).max(1);
+    if parallel_stages > 0 {
+        parallel_workers = parallel_workers.min(batch_frames).max(1);
+    }
 
-    let (workers, mut pool_leases) = reserve_stage_pool_leases(stage_count, workers)?;
+    let (parallel_workers, pool_leases) =
+        reserve_stage_pool_leases(&stage_is_stateless, parallel_workers)?;
     let pool_leased: u64 = pool_leases.iter().map(HostMemoryLease::bytes).sum();
     let peak_reserved_bytes = io_leased
         .saturating_add(granted_batch_bytes)
         .saturating_add(pool_leased);
 
+    let mut lease_iter = pool_leases.into_iter();
     let mut generator_pool = active_generator.map(|entry| {
+        let stage_workers = if entry.manifest.is_stateless() {
+            parallel_workers
+        } else {
+            1
+        };
         let values = generator_values(store, &entry, request);
-        let lease = pool_leases.pop().unwrap_or_else(HostMemoryLease::empty);
-        worker::WorkerPool::new(entry, values, workers, timeout, lease)
+        let lease = lease_iter.next().unwrap_or_else(HostMemoryLease::empty);
+        worker::WorkerPool::new(entry, values, stage_workers, timeout, lease)
     });
     let mut filter_pools: Vec<worker::WorkerPool> = video_filters
         .into_iter()
         .map(|entry| {
+            let stage_workers = if entry.manifest.is_stateless() {
+                parallel_workers
+            } else {
+                1
+            };
             let values = store.values(&entry);
-            let lease = pool_leases.pop().unwrap_or_else(HostMemoryLease::empty);
-            worker::WorkerPool::new(entry, values, workers, timeout, lease)
+            let lease = lease_iter.next().unwrap_or_else(HostMemoryLease::empty);
+            worker::WorkerPool::new(entry, values, stage_workers, timeout, lease)
         })
         .collect();
+    let effective_workers = if parallel_stages > 0 {
+        parallel_workers
+    } else {
+        1
+    };
 
     let mut batch: Vec<Vec<u8>> = Vec::with_capacity(batch_frames);
     let mut generator_bypassed = false;
@@ -1507,7 +1587,7 @@ fn process_pictures(
             "height": height,
             "frames": total_frames,
         }),
-        workers,
+        effective_workers,
         peak_reserved_bytes,
     ))
 }
@@ -1553,21 +1633,32 @@ fn process_audio(
     let io_leased = reader.leased_bytes() + writer.leased_bytes();
 
     if total_frames == 0 {
-        let scheduled = plan_workers(
-            requested_workers,
-            1,
-            worker::WORKER_OVERHEAD_BYTES,
-            0,
-            policy,
-            available_system_headroom(policy),
-        );
+        let has_parallel = audio_filters
+            .iter()
+            .any(|entry| entry.manifest.is_stateless());
+        let scheduled = if has_parallel {
+            plan_workers(
+                requested_workers,
+                1,
+                worker::WORKER_OVERHEAD_BYTES,
+                0,
+                policy,
+                available_system_headroom(policy),
+            )
+        } else {
+            1
+        };
         for filter in &audio_filters {
             reports.push(RunReport {
                 id: filter.manifest.id.clone(),
                 name: filter.manifest.name.clone(),
                 kind: filter.manifest.kind,
                 state: "bypassed",
-                workers: scheduled,
+                workers: if filter.manifest.is_stateless() {
+                    scheduled
+                } else {
+                    1
+                },
                 applied: 0,
                 bypassed: 0,
                 message: None,
@@ -1594,20 +1685,32 @@ fn process_audio(
     let per_frame_bytes = (reader.input_frame_bytes as u64)
         .saturating_add((channels_nz as u64).saturating_mul(15))
         .max(1);
-    let stage_count = audio_filters.len();
+    let stage_is_stateless: Vec<bool> = audio_filters
+        .iter()
+        .map(|entry| entry.manifest.is_stateless())
+        .collect();
+    let stage_count = stage_is_stateless.len();
+    let parallel_stages = stage_is_stateless.iter().filter(|&&s| s).count();
+    let sequential_stages = stage_count - parallel_stages;
     let min_worker_overhead = (stage_count as u64).saturating_mul(worker::WORKER_OVERHEAD_BYTES);
-    let per_worker_bytes = (stage_count.max(1) as u64)
-        .saturating_mul(worker::WORKER_OVERHEAD_BYTES)
-        .saturating_add(per_frame_bytes);
+    let sequential_overhead =
+        (sequential_stages as u64).saturating_mul(worker::WORKER_OVERHEAD_BYTES);
     let headroom = available_system_headroom(policy);
-    let mut workers = plan_workers(
-        requested_workers,
-        total_frames,
-        per_worker_bytes,
-        0,
-        policy,
-        headroom,
-    );
+    let mut parallel_workers = if parallel_stages > 0 {
+        let per_worker_bytes = (parallel_stages as u64)
+            .saturating_mul(worker::WORKER_OVERHEAD_BYTES)
+            .saturating_add(per_frame_bytes);
+        plan_workers(
+            requested_workers,
+            total_frames,
+            per_worker_bytes,
+            sequential_overhead,
+            policy,
+            headroom,
+        )
+    } else {
+        1
+    };
 
     let mode_window = match policy.mode {
         ResourceMode::Standard => STANDARD_AUDIO_WINDOW_BYTES,
@@ -1621,7 +1724,11 @@ fn process_audio(
     let max_chunk_bytes = max_chunk_frames.saturating_mul(per_frame_bytes);
     let preferred_chunk_bytes = mode_window.min(max_chunk_bytes).max(per_frame_bytes);
 
-    let desired_worker_overhead = (workers as u64).saturating_mul(min_worker_overhead);
+    let desired_worker_overhead = sequential_overhead.saturating_add(
+        (parallel_stages as u64)
+            .saturating_mul(parallel_workers as u64)
+            .saturating_mul(worker::WORKER_OVERHEAD_BYTES),
+    );
     let (_chunk_lease, granted_chunk_bytes) = memory_budget::reserve_host_chunk(
         preferred_chunk_bytes,
         per_frame_bytes,
@@ -1638,22 +1745,36 @@ fn process_audio(
     })?;
     let chunk_frames = ((granted_chunk_bytes / per_frame_bytes) as usize)
         .clamp(1, total_frames);
-    workers = workers.min(chunk_frames).max(1);
+    if parallel_stages > 0 {
+        parallel_workers = parallel_workers.min(chunk_frames).max(1);
+    }
 
-    let (workers, mut pool_leases) = reserve_stage_pool_leases(stage_count, workers)?;
+    let (parallel_workers, pool_leases) =
+        reserve_stage_pool_leases(&stage_is_stateless, parallel_workers)?;
     let pool_leased: u64 = pool_leases.iter().map(HostMemoryLease::bytes).sum();
     let peak_reserved_bytes = io_leased
         .saturating_add(granted_chunk_bytes)
         .saturating_add(pool_leased);
 
+    let mut lease_iter = pool_leases.into_iter();
     let mut filter_pools: Vec<worker::WorkerPool> = audio_filters
         .into_iter()
         .map(|entry| {
+            let stage_workers = if entry.manifest.is_stateless() {
+                parallel_workers
+            } else {
+                1
+            };
             let values = store.values(&entry);
-            let lease = pool_leases.pop().unwrap_or_else(HostMemoryLease::empty);
-            worker::WorkerPool::new(entry, values, workers, timeout, lease)
+            let lease = lease_iter.next().unwrap_or_else(HostMemoryLease::empty);
+            worker::WorkerPool::new(entry, values, stage_workers, timeout, lease)
         })
         .collect();
+    let effective_workers = if parallel_stages > 0 {
+        parallel_workers
+    } else {
+        1
+    };
 
     let mut raw_in: Vec<u8> = Vec::new();
     let mut samples_f32: Vec<f32> = Vec::new();
@@ -1715,7 +1836,7 @@ fn process_audio(
             "channels": channels,
             "frames": total_frames,
         }),
-        workers,
+        effective_workers,
         peak_reserved_bytes,
     ))
 }
