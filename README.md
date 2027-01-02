@@ -174,6 +174,18 @@ Open **Operations → CAF audio import**, select a `.caf` file and choose an out
 
 Request fields: `source` (required), `output` (required), `format` (default `auto`), `bitrate_kbps` (default `0`), `gain_db` (default `0`), `workers` (default `0` for automatic budget-driven multicore selection), `resource_mode` (`auto`, `standard`, `performance`, or `yolo`), and `overwrite` (default `false`). Parsed `'info'` metadata is returned in the import response, exposed to library indexing and `--media-metadata`, and carries `title` to the output track. Malformed or truncated chunks return scoped errors without writing partial outputs.
 
+### TMV Video Import
+
+Open **Operations → TMV video import**, run `--tmv-video-import` on the command line (or `tmv_video_import` over JSON-RPC/MCP), or pass a `.tmv` file to `--convert` / `--media-metadata`. The pure-Rust TMV reader validates the 12-byte `TMAV` header (sample rate, audio chunk size, compression method, character grid, 512-byte sector padding flag, and mono/stereo flag), decodes CGA 8x8 character-cell video frames across multiple CPU cores alongside the interleaved unsigned 8-bit PCM audio track, and preserves exact rational frame rate and A/V synchronization.
+
+Actions: `convert` (default) writes to `.mkv` (bit-exact lossless H.264 or VBR H.264 video with 16-bit PCM audio), `.mp4` (H.264 + AAC), `.mov` (H.264 + 16-bit PCM), or any supported audio-only format (`.wav`, `.flac`, `.aiff`, `.m4a`, `.mp3`, `.ogg`, `.opus`, etc.); `analyze` validates every frame and audio chunk and reports geometry, rational timing, A/V sync delta, glyph/palette coverage, and audio levels without writing a file. Request fields: `action`, `source` (required), `output` (required for `convert`), `format` (default `auto`), `video_codec` (`auto`, `h264_lossless`, or `h264`), `bitrate_kbps` (default `0`), `workers` (default `0` for automatic multicore selection), `resource_mode` (`auto`, `standard`, `performance`, or `yolo`), and `overwrite` (default `false`). Truncated or malformed streams return scoped errors without leaving partial files.
+
+```sh
+disc-library --tmv-video-import analyze '{"source":"clip.tmv"}'
+disc-library --tmv-video-import convert '{"source":"clip.tmv","output":"clip.mkv"}'
+disc-library --tmv-video-import convert '{"source":"clip.tmv","output":"clip.mp4","video_codec":"h264"}'
+```
+
 ### Delivery Presets
 
 Choose **Operations → Delivery presets** or run `--delivery-presets` on the command line (and `delivery_presets` over JSON-RPC/MCP) to browse, customize, and validate delivery target presets without altering existing playback delivery profiles (`delivery_profiles`).

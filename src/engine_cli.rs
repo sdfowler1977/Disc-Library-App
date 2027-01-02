@@ -7201,6 +7201,7 @@ pub fn operation_arguments(name: &str, args: &[String]) -> R<String> {
             | "audio_fingerprint"
             | "pcx_sequence"
             | "playback_loops"
+            | "tmv_video_import"
     ) {
         return Err("Expected a JSON object".into());
     }
@@ -8116,6 +8117,9 @@ fn operation_defaults_inner(
     }
     if name == "caf_audio_import" {
         crate::caf_audio_import::validate_defaults(&values)?;
+    }
+    if name == "tmv_video_import" {
+        crate::tmv_video_import::validate_defaults(&values)?;
     }
     if name == "au_import" {
         crate::au_import::validate_defaults(&values)?;
@@ -9085,6 +9089,11 @@ pub fn operation_cancellable(
             let x = operation_input(name, input, false)?;
             crate::caf_audio_import::operation(&x, cancel)
         }
+        "tmv_video_import" => {
+            sync_memory_budget_settings()?;
+            let x = operation_input(name, input, false)?;
+            crate::tmv_video_import::operation(&x, cancel)
+        }
         "combing_detection" => {
             sync_memory_budget_settings()?;
             let x = operation_input(name, input, false)?;
@@ -9505,6 +9514,10 @@ pub(crate) fn ircam_panel_defaults() -> R<Value> {
 
 pub(crate) fn caf_panel_defaults() -> R<Value> {
     merged_operation_fields("caf_audio_import", &json!({}), true, true)
+}
+
+pub(crate) fn tmv_panel_defaults() -> R<Value> {
+    merged_operation_fields("tmv_video_import", &json!({}), true, true)
 }
 
 pub(crate) fn keyframe_panel_defaults() -> R<Value> {
@@ -10205,6 +10218,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
                 | "audio_stereo_widening"
                 | "ircam_audio_import"
                 | "caf_audio_import"
+                | "tmv_video_import"
                 | "audio_tremolo"
                 | "au_import"
                 | "media_version_grouping"
@@ -11817,6 +11831,11 @@ fn run_operation_inner(
         "caf_audio_import" => crate::caf_audio_import::operation(
             &x, &std::sync::atomic::AtomicBool::new(false),
         ),
+        "tmv_video_import" => {
+            sync_memory_budget_settings()?;
+            let stop = crate::net::operation_token().unwrap_or_default();
+            crate::tmv_video_import::operation(&x, &stop)
+        }
         "audio_tremolo" => {
             let stop = crate::net::operation_token().unwrap_or_default();
             crate::tremolo_media::operation(&x, &stop)

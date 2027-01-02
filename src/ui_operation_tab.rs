@@ -6928,6 +6928,40 @@ fn caf_readout(response: &OperationValue) -> Vec<String> {
     lines
 }
 
+fn tmv_readout(response: &OperationValue) -> Vec<String> {
+    let action = response["action"].as_str().unwrap_or("convert");
+    let mut lines = vec![
+        format!(
+            "TMV {}   ·   {}x{} ({}x{} CGA)   ·   {} frames @ {} fps",
+            action,
+            response["width"],
+            response["height"],
+            response["char_cols"],
+            response["char_rows"],
+            response["frames"],
+            response["fps"]
+        ),
+        format!(
+            "Audio {} ch   ·   {} Hz   ·   {:.3} s   ·   sync Δ {} ms",
+            response["channels"],
+            response["sample_rate"],
+            response["duration_ms"].as_f64().unwrap_or_default() / 1000.0,
+            response["av_sync_delta_ms"]
+        ),
+        format!(
+            "Video {}   ·   Audio {}   ·   {} workers   ·   {} ms",
+            response["video_codec"].as_str().unwrap_or_default(),
+            response["audio_codec"].as_str().unwrap_or_default(),
+            response["workers"],
+            response["elapsed_ms"]
+        ),
+    ];
+    if let Some(output) = response["output"].as_str() {
+        push_wrapped(&mut lines, format!("Saved {}", stereo_filename(output)));
+    }
+    lines
+}
+
 fn format_tremolo_lines(response: &OperationValue) -> Vec<String> {
     let mut lines = Vec::new();
     let mode = if response["mode"] == "auto_pan" {
@@ -14988,6 +15022,9 @@ fn operation_result_lines(
         if kind == "caf_audio_import" {
             return Some((caf_readout(resp), "Page"));
         }
+        if kind == "tmv_video_import" {
+            return Some((tmv_readout(resp), "Page"));
+        }
         if kind == "audio_tremolo" {
             return Some((format_tremolo_lines(resp), "Page"));
         }
@@ -15699,6 +15736,7 @@ fn operation_result_lines(
                 | "replay_gain_tagging"
                 | "audio_declipping"
                 | "four_xa_audio_import"
+                | "tmv_video_import"
                 | "audio_phaser"
                 | "audio_reverb"
                 | "audio_dereverberation"
@@ -16758,6 +16796,7 @@ struct OperationPanel {
     stereo_cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     ircam_cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     caf_cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    tmv_cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     subtitle_search_cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     subtitle_library: Vec<OperationValue>,
     subtitle_cues: Vec<crate::captions_engine::Cue>,
@@ -16817,6 +16856,9 @@ impl Drop for OperationPanel {
             cancel.store(true, std::sync::atomic::Ordering::Release);
         }
         if let Some(cancel) = &self.caf_cancel {
+            cancel.store(true, std::sync::atomic::Ordering::Release);
+        }
+        if let Some(cancel) = &self.tmv_cancel {
             cancel.store(true, std::sync::atomic::Ordering::Release);
         }
         if let Some(cancel) = &self.subtitle_search_cancel {
@@ -16999,6 +17041,7 @@ impl Default for OperationPanel {
             stereo_cancel: None,
             ircam_cancel: None,
             caf_cancel: None,
+            tmv_cancel: None,
             subtitle_search_cancel: None,
             subtitle_library: Vec::new(),
             subtitle_cues: Vec::new(),
@@ -18770,6 +18813,8 @@ impl OperationPanel {
             self.remap_defaults[key].as_str().unwrap_or("auto")
         } else if raw.is_empty() && self.kind == "caf_audio_import" {
             self.remap_defaults[key].as_str().unwrap_or("auto")
+        } else if raw.is_empty() && self.kind == "tmv_video_import" {
+            self.remap_defaults[key].as_str().unwrap_or("auto")
         } else if raw.is_empty() && self.kind == "conversion_profiles" {
             match key {
                 "export_format" => "xml",
@@ -18836,6 +18881,7 @@ impl OperationPanel {
                 | "audio_stereo_widening"
                 | "ircam_audio_import"
                 | "caf_audio_import"
+                | "tmv_video_import"
         ) && editing == "output")
             || (self.kind == "replay_gain_tagging"
                 && matches!(editing.as_str(), "source" | "output" | "output_directory"))
@@ -18892,6 +18938,7 @@ impl OperationPanel {
                 | "audio_ducking"
                 | "audio_declipping"
                 | "four_xa_audio_import"
+                | "tmv_video_import"
                 | "audio_dereverberation"
                 | "desktop_audio_loopback"
                 | "spectral_audio_editor"
@@ -21471,6 +21518,13 @@ impl App {
             }
             return Ok(());
         }
+        if key == "op:cancel-tmv" {
+            if let Some(cancel) = &self.operation.tmv_cancel {
+                cancel.store(true, std::sync::atomic::Ordering::Release);
+                self.operation.result = "Cancelling…".into();
+            }
+            return Ok(());
+        }
         if key == "op:cancel-faded-color" {
             if let Some(stop) = &self.operation.restoration_stop {
                 stop.store(true, std::sync::atomic::Ordering::Release);
@@ -22342,6 +22396,11 @@ impl App {
                 self.operation.workers.clear();
                 self.operation.bitrate.clear();
                 crate::engine_cli::caf_panel_defaults()?
+            } else if value == "tmv_video_import" {
+                self.operation.output.clear();
+                self.operation.workers.clear();
+                self.operation.bitrate.clear();
+                crate::engine_cli::tmv_panel_defaults()?
             } else if value == "audio_tremolo" {
                 self.operation.workers.clear();
                 self.operation.bitrate.clear();
@@ -24375,6 +24434,7 @@ impl App {
             let stereo = self.operation.kind == "audio_stereo_widening" && field == "output";
             let ircam_output = self.operation.kind == "ircam_audio_import" && field == "output";
             let caf_output = self.operation.kind == "caf_audio_import" && field == "output";
+            let tmv_output = self.operation.kind == "tmv_video_import" && field == "output";
             let album_folder =
                 self.operation.kind == "replay_gain_tagging" && field == "output_directory";
             let analysis_report = self.operation.kind == "combing_detection" && field == "report";
@@ -24498,6 +24558,14 @@ impl App {
                         format => format,
                     };
                     path.push(format!("{stem}-import.{ext}"));
+                    self.operation.fields.remove("overwrite");
+                } else if tmv_output {
+                    let source = std::path::Path::new(&self.operation.source);
+                    let fmt = match self.operation.display_choice("format") {
+                        "" | "auto" => None,
+                        selected => Some(selected),
+                    };
+                    path.push(crate::tmv_video_import::output_name(source, fmt));
                     self.operation.fields.remove("overwrite");
                 } else if self.operation.kind == "keyframe_restoration" && movie {
                     let stem = std::path::Path::new(&self.operation.source)
@@ -24664,6 +24732,7 @@ impl App {
                     | "audio_stereo_widening"
                     | "ircam_audio_import"
                     | "caf_audio_import"
+                    | "tmv_video_import"
             ) {
                 // A retry must never silently replace a completed recording.
                 self.operation.fields.remove("overwrite");
@@ -24850,6 +24919,12 @@ impl App {
             } else if name == "caf_audio_import" {
                 let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
                 self.operation.caf_cancel = Some(cancel.clone());
+                thread::spawn(move || {
+                    let _ = tx.send(crate::engine_cli::operation_cancellable(&name, &payload, &cancel));
+                });
+            } else if name == "tmv_video_import" {
+                let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+                self.operation.tmv_cancel = Some(cancel.clone());
                 thread::spawn(move || {
                     let _ = tx.send(crate::engine_cli::operation_cancellable(&name, &payload, &cancel));
                 });
@@ -25279,6 +25354,15 @@ impl App {
                 "workers" if default == 0 => "All available cores".into(),
                 _ => format!("Default   {default}"),
             }
+        } else if self.operation.kind == "tmv_video_import" {
+            let default = &self.operation.remap_defaults[key];
+            match key {
+                "source" => "8088flex TMV video file (.tmv)".into(),
+                "output" => "Output path (.mkv, .mp4, .mov, .wav, .flac)".into(),
+                "bitrate_kbps" if default == 0 => "Automatic".into(),
+                "workers" if default == 0 => "All available cores".into(),
+                _ => format!("Default   {default}"),
+            }
         } else if self.operation.kind == "bloom_effect" {
             let default = &self.operation.remap_defaults[key];
             match key {
@@ -25513,6 +25597,7 @@ impl App {
                         | "audio_stereo_widening"
                         | "ircam_audio_import"
                         | "caf_audio_import"
+                        | "tmv_video_import"
                 )
                 || (self.operation.kind == "library_export"
                     && self.operation.action != "embed_art"));
@@ -25581,7 +25666,10 @@ impl App {
                 path
             } else if matches!(
                 self.operation.kind,
-                "audio_stereo_widening" | "ircam_audio_import" | "caf_audio_import"
+                "audio_stereo_widening"
+                    | "ircam_audio_import"
+                    | "caf_audio_import"
+                    | "tmv_video_import"
             ) && path_field
                 && !active
                 && value.chars().count() as i32 * 10 > entry_width - 16
@@ -26431,6 +26519,7 @@ impl App {
                 self.operation.stereo_cancel = None;
                 self.operation.ircam_cancel = None;
                 self.operation.caf_cancel = None;
+                self.operation.tmv_cancel = None;
                 self.operation.restoration_stop = None;
                 self.operation.phaser_stop = None;
                 self.operation.bloom_cancel = None;
@@ -28605,7 +28694,8 @@ impl App {
                     format!("{caption}   ·   {}", if enabled { "On" } else { "Off" })
                 } else if (self.operation.kind == "audio_phaser"
                     || self.operation.kind == "ircam_audio_import"
-                    || self.operation.kind == "caf_audio_import")
+                    || self.operation.kind == "caf_audio_import"
+                    || self.operation.kind == "tmv_video_import")
                     && key == "overwrite"
                 {
                     format!("Replace existing file  ·  {}", if enabled { "On" } else { "Off" })
@@ -28788,6 +28878,9 @@ impl App {
                         ("ircam_audio_import", "resource_mode") => "Resource mode".into(),
                         ("caf_audio_import", "format") => "Output format".into(),
                         ("caf_audio_import", "resource_mode") => "Resource mode".into(),
+                        ("tmv_video_import", "format") => "Output format".into(),
+                        ("tmv_video_import", "video_codec") => "Video codec".into(),
+                        ("tmv_video_import", "resource_mode") => "Resource mode".into(),
                         ("audio_tremolo", "resource_mode") => "Resource mode".into(),
                         ("audio_tremolo", "mode") => "Effect".into(),
                         ("audio_tremolo", "waveform") => "Waveform".into(),
@@ -29623,6 +29716,17 @@ impl App {
                         "gain_db" => "Gain (dB)", "workers" => "CPU workers (0 = auto)",
                         _ => key,
                     }.to_owned()
+                } else if self.operation.kind == "tmv_video_import" {
+                    match key {
+                        "source" => "Source .tmv file",
+                        "output" => "Output file",
+                        "format" => "Output format",
+                        "video_codec" => "Video codec",
+                        "bitrate_kbps" => "Bitrate (kbps)",
+                        "workers" => "CPU workers (0 = auto)",
+                        _ => key,
+                    }
+                    .to_owned()
                 } else if self.operation.kind == "audio_phaser" {
                     match key {
                         "source" => "Source recording",
@@ -30195,6 +30299,7 @@ impl App {
                     | "audio_stereo_widening"
                     | "ircam_audio_import"
                     | "caf_audio_import"
+                    | "tmv_video_import"
                     | "radio_song_history"
             );
             if numbered {
@@ -30353,6 +30458,12 @@ impl App {
                 "Import audio"
             } else if self.operation.kind == "caf_audio_import" {
                 "Import audio"
+            } else if self.operation.kind == "tmv_video_import" {
+                if self.operation.action == "analyze" {
+                    "Analyze TMV"
+                } else {
+                    "Convert TMV"
+                }
             } else if self.operation.kind == "target_quality_encoding" {
                 "Encode MP4"
             } else if self.operation.kind == "keyframe_restoration" {
@@ -30437,6 +30548,8 @@ impl App {
             self.btn(c, x + 198, submit_y, 160, 40, "op:cancel-ircam", "Cancel", 0);
         } else if self.operation.caf_cancel.is_some() {
             self.btn(c, x + 198, submit_y, 160, 40, "op:cancel-caf", "Cancel", 0);
+        } else if self.operation.tmv_cancel.is_some() {
+            self.btn(c, x + 198, submit_y, 160, 40, "op:cancel-tmv", "Cancel", 0);
         } else if self.operation.transfer_cancel.is_some() {
             self.btn(c, x + 198, submit_y, 160, 40, "op:cancel-transfer", "Cancel transfer", 0);
         } else if self.operation.bloom_cancel.is_some() {

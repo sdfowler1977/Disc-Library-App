@@ -4,7 +4,7 @@
   "id": "widget.disc-library.operations",
   "surface_identity": "page.disc-library.operations",
   "title": "Operations",
-  "content_digest": "sha256:f8b5af5a532ec7d40429b1d44af2d68de0690c41fdea2abe974bc017731777be",
+  "content_digest": "sha256:08e936328037936fd588c30e16fe746f62e54aa52f846abec5d62d9bf0f0230c",
   "controls": {
     "teletext_subtitles": {
       "label": "Teletext subtitles",
@@ -5322,6 +5322,23 @@
         "format:choice:auto|wav|flac|aiff|aifc|m4a|alac|mp3|mp2|aac|ac3|ogg|opus",
         "bitrate_kbps:uint",
         "gain_db:float",
+        "workers:uint",
+        "resource_mode:choice:auto|standard|performance|yolo",
+        "overwrite:bool"
+      ]
+    },
+    "tmv_video_import": {
+      "label": "TMV video import",
+      "actions": [
+        "convert",
+        "analyze"
+      ],
+      "fields": [
+        "source:path",
+        "output:path",
+        "format:choice:auto|mkv|mp4|mov|wav|flac|aiff|aifc|m4a|alac|mp3|mp2|aac|ac3|ogg|opus",
+        "video_codec:choice:auto|h264_lossless|h264",
+        "bitrate_kbps:uint",
         "workers:uint",
         "resource_mode:choice:auto|standard|performance|yolo",
         "overwrite:bool"

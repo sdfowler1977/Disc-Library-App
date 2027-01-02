@@ -27,6 +27,7 @@ use disc_library::audio_codecs::au;
 use disc_library::audio_codecs::caf;
 use disc_library::audio_codecs::flac::Md5;
 use disc_library::audio_codecs::ircam;
+use disc_library::tmv;
 mod pcm;
 use std::fs::{self, File};
 use std::io::Write;
@@ -831,6 +832,40 @@ fn convert_inner(
             audio_speed_ratio: 1.0,
             ..Default::default()
         });
+    }
+
+    // Direct pure-Rust TMV video+audio conversion when the source carries the
+    // TMAV container header, preserving exact rational timing and sync.
+    if let Ok(mut head_file) = File::open(&req.source) {
+        use std::io::Read as _;
+        let mut magic = [0u8; 4];
+        if head_file.read_exact(&mut magic).is_ok() && tmv::looks_like_tmv(&magic) {
+            let stop = std::sync::atomic::AtomicBool::new(false);
+            let codec_hint = req.export.video_codec.as_deref();
+            let bitrate = req.export.target_bitrate_kbps.unwrap_or(0);
+            let (summary, frames_encoded, workers_used) = crate::tmv_video_import::convert_tmv_file(
+                &req.source,
+                &req.output,
+                codec_hint,
+                bitrate,
+                0,
+                &stop,
+            )?;
+            progress(1.0)?;
+            return Ok(ConvertExecutionReceipt {
+                summary,
+                video_codec: codec_hint.unwrap_or("auto").to_owned(),
+                rate_control: "cfr".into(),
+                passes_executed: 1,
+                target_bitrate_kbps: bitrate,
+                constant_frame_rate: true,
+                encoder_backend: "Pure-Rust TMV Importer".into(),
+                frames_encoded,
+                workers_used: Some(workers_used),
+                audio_speed_ratio: 1.0,
+                ..Default::default()
+            });
+        }
     }
 
     let info = source::probe(&req.source)?;
@@ -1809,6 +1844,21 @@ fn extract_audio_track(
                     .map(|&s| (f64::from(s) * scale).round().clamp(low, high) as i32)
                     .collect(),
             }
+        });
+    }
+    if tmv::looks_like_tmv(&head) {
+        let bytes = conversion_resources::read(path)?;
+        let container = tmv::parse(&bytes)?;
+        let decoded = tmv::decode_audio(&bytes, &container, None)?;
+        let job_bytes = (decoded.pcm_i16.len() * 4) as u64;
+        if let Some(job) = job {
+            job.ensure(job_bytes)?;
+        }
+        return Ok(ExtractedAudio::Pcm {
+            sample_rate: decoded.sample_rate,
+            channels: decoded.channels,
+            bit_depth: 16,
+            samples: decoded.pcm_i16.into_iter().map(i32::from).collect(),
         });
     }
     if disc_library::audio_codecs::pvf::looks_like_pvf(&head) {

@@ -7952,6 +7952,11 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         r#"{"format":"auto","bitrate_kbps":0,"gain_db":0,"workers":0,"resource_mode":"auto","overwrite":false}"#,
     ),
     (
+        "tmv_video_import",
+        "Analyze or convert an 8088flex TMV video file (.tmv): parses the TMAV container header (sample rate, audio chunk size, character grid, 512-byte sector padding, mono or stereo flag), decodes CGA 8x8 character-cell video frames across multiple CPU cores and interleaved unsigned 8-bit PCM audio while preserving exact rational timing and A/V synchronization, and publishes to MKV (lossless or VBR H.264 with 16-bit PCM audio), MP4, MOV, or any supported audio format. (action, source, output, format, video_codec, bitrate_kbps, workers, resource_mode, overwrite)",
+        r#"{"format":"auto","video_codec":"auto","bitrate_kbps":0,"workers":0,"resource_mode":"auto","overwrite":false}"#,
+    ),
+    (
         "audio_tremolo",
         "Tremolo and automatic stereo panning for audio and video soundtracks. Set mode, waveform, rate_hz, depth and mix (0–1), phase_deg, stereo_offset_deg, and square_smoothing (fraction of a cycle per edge). Track is zero-based, omit it for all tracks. Active panning expands mono to stereo. Choose source, output, format, bitrate_kbps, overwrite, workers, buffer_frames and resource_mode.",
         r#"{"mode":"tremolo","waveform":"sine","rate_hz":5,"depth":0.5,"phase_deg":0,"stereo_offset_deg":0,"mix":1,"square_smoothing":0.05,"format":"auto","bitrate_kbps":0,"workers":0,"buffer_frames":0,"resource_mode":"auto"}"#,

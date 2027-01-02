@@ -230,7 +230,7 @@ fn cli_operation(name: &str, args: &[String]) -> R<String> {
             return Ok(String::new());
         }
     }
-    if matches!(name, "tiff_sequence_export" | "tga_sequence_export" | "teleprompter_overlay" | "keyframe_restoration" | "replay_gain_tagging" | "audio_declipping" | "four_xa_audio_import" | "media_version_grouping" | "portable_device_transfer" | "generation_loss_detection" | "combing_detection" | "bloom_effect" | "audio_vibrato" | "audio_bitcrusher") {
+    if matches!(name, "tiff_sequence_export" | "tga_sequence_export" | "teleprompter_overlay" | "keyframe_restoration" | "replay_gain_tagging" | "audio_declipping" | "four_xa_audio_import" | "tmv_video_import" | "media_version_grouping" | "portable_device_transfer" | "generation_loss_detection" | "combing_detection" | "bloom_effect" | "audio_vibrato" | "audio_bitcrusher") {
         disc_os_ffi::fs::install_shutdown_handler();
     }
     let run = || crate::engine_cli::operation(name, &input);

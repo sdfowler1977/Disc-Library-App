@@ -420,6 +420,20 @@ fn four_xa_soundtracks(bytes: &[u8]) -> Result<Vec<Soundtrack>, String> {
     Ok(audio)
 }
 
+/// Decode the interleaved unsigned 8-bit PCM soundtrack of a TMV file.
+fn tmv_soundtracks(bytes: &[u8]) -> Result<Vec<Soundtrack>, String> {
+    let container = disc_library::tmv::parse(bytes)?;
+    let decoded = disc_library::tmv::decode_audio(bytes, &container, None)?;
+    let mut soundtrack = Soundtrack::new(
+        decoded.sample_rate,
+        usize::from(decoded.channels),
+        decoded.samples_f32,
+    );
+    soundtrack.source_pcm_bits = Some(8);
+    soundtrack.name = "TMV audio stream".to_owned();
+    Ok(vec![soundtrack])
+}
+
 fn soundtrack_to_pcm(s: &Soundtrack) -> PcmTrack {
     PcmTrack {
         sample_rate: s.sample_rate,
@@ -855,6 +869,12 @@ fn read_media_inner(
     if disc_library::four_xa::opens(prefix) {
         let bytes = crate::conversion_resources::read(path)?;
         return finish_audio(four_xa_soundtracks(&bytes)?);
+    }
+
+    // 0b. 8088flex TMV video container (TMAV)
+    if disc_library::tmv::looks_like_tmv(prefix) {
+        let bytes = crate::conversion_resources::read(path)?;
+        return finish_audio(tmv_soundtracks(&bytes)?);
     }
 
     // 1. WAV (RIFF....WAVE or EBU Tech 3306 RF64....WAVE)

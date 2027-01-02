@@ -54,6 +54,8 @@ pub enum Container {
     Ircam,
     /// An Apple Core Audio Format file (`.caf`).
     Caf,
+    /// An 8088flex TMV video file (`.tmv`).
+    Tmv,
     /// A RIFF AVI file.
     Avi,
     /// An Advanced Systems Format file: WMA, WMV, ASF.
@@ -96,6 +98,7 @@ impl Container {
             Self::Aiff => "aiff",
             Self::Ircam => "ircam",
             Self::Caf => "caf",
+            Self::Tmv => "tmv",
             Self::Avi => "avi",
             Self::Asf => "asf",
             Self::MpegTs => "mpegts",
@@ -523,6 +526,9 @@ pub fn detect_container(path: &Path, head: &[u8]) -> Container {
         if disc_library::audio_codecs::caf::looks_like_caf(head) {
             return Container::Caf;
         }
+        if disc_library::tmv::looks_like_tmv(head) {
+            return Container::Tmv;
+        }
         if head.len() >= 8 && &head[4..8] == b"ftyp" {
             return Container::Mp4;
         }
@@ -566,6 +572,7 @@ pub fn detect_container(path: &Path, head: &[u8]) -> Container {
         Some("aif" | "aiff" | "aifc" | "ainc") => Container::Aiff,
         Some("sf") => Container::Ircam,
         Some("caf" | "caff") => Container::Caf,
+        Some("tmv") => Container::Tmv,
         Some("avi") => Container::Avi,
         Some("asf" | "wmv" | "wma") => Container::Asf,
         Some("ts" | "m2ts" | "mts" | "m2t" | "mod" | "tod" | "trp") => Container::MpegTs,
@@ -2236,6 +2243,57 @@ fn read_caf(
     for entry in &file.info {
         apply_tag_key(descriptive, &entry.key, &entry.value);
     }
+    Ok(())
+}
+
+/// Reads one 8088flex TMV file: records both the CGA character-graphics video
+/// stream and the interleaved unsigned 8-bit PCM audio stream with exact
+/// container duration.
+fn read_tmv(
+    bytes: &[u8],
+    technical: &mut Technical,
+    streams: &mut Vec<Stream>,
+) -> R<()> {
+    let container = disc_library::tmv::parse(bytes)?;
+    let duration = container.duration_seconds();
+    let sample_rate = u32::from(container.header.sample_rate);
+    let channels = u32::from(container.header.channels());
+    let width = container.header.width();
+    let height = container.header.height();
+    technical.width = Some(width);
+    technical.height = Some(height);
+    technical.video_codec = Some("tmv".to_owned());
+    technical.sample_rate_hz = Some(sample_rate);
+    technical.channels = Some(channels);
+    technical.bit_depth = Some(8);
+    technical.audio_codec = Some("pcm_u8".to_owned());
+    technical.duration_seconds = (duration > 0.0).then_some(duration);
+    streams.push(Stream {
+        index: 0,
+        kind: "video".to_owned(),
+        codec: "tmv".to_owned(),
+        language: None,
+        name: None,
+        width: Some(width),
+        height: Some(height),
+        sample_rate_hz: None,
+        channels: None,
+        bit_depth: None,
+        duration_seconds: technical.duration_seconds,
+    });
+    streams.push(Stream {
+        index: 1,
+        kind: "audio".to_owned(),
+        codec: "pcm_u8".to_owned(),
+        language: None,
+        name: None,
+        width: None,
+        height: None,
+        sample_rate_hz: Some(sample_rate),
+        channels: Some(channels),
+        bit_depth: Some(8),
+        duration_seconds: technical.duration_seconds,
+    });
     Ok(())
 }
 
@@ -4197,6 +4255,7 @@ fn fill_bytes(
         Container::Aiff => read_aiff(bytes, descriptive, technical, streams, chapters, cover),
         Container::Ircam => read_ircam(bytes, bytes.len() as u64, technical, streams),
         Container::Caf => read_caf(bytes, descriptive, technical, streams),
+        Container::Tmv => read_tmv(bytes, technical, streams),
         Container::Avi => read_avi(bytes, descriptive, technical, streams),
         Container::Asf => read_asf(bytes, descriptive, technical, streams),
 
