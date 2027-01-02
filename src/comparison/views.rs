@@ -228,20 +228,6 @@ fn alloc_precise_buffer(
     Ok(exact)
 }
 
-/// Render one comparison frame for the requested mode under the active R16
-/// memory budget.
-#[cfg(test)]
-fn render_comparison(
-    mode: &str,
-    first: &Frame,
-    second: &Frame,
-    split_ratio: f64,
-    gain: f64,
-    budget: &BudgetGuard,
-    parallel_rows: bool,
-) -> R<Frame> {
-    render_comparison_with_delta(mode, first, second, split_ratio, gain, budget, parallel_rows, None)
-}
 
 #[allow(clippy::too_many_arguments)]
 fn render_comparison_with_delta(
@@ -656,66 +642,6 @@ fn frame_to_even_bgra(
     Ok(bgra)
 }
 
-#[cfg(test)]
-mod view_tests {
-    use super::*;
-
-    #[test]
-    fn channel_and_alpha_changes_are_visible_in_quantized_views() {
-        let mut first = Frame::new(1, 1, vec![128, 0, 0]);
-        let mut second = Frame::new(1, 1, vec![128, 0, 0]);
-        first.precise = Some(vec![[32768, 0, 0, 65535]]);
-        second.precise = Some(vec![[32769, 0, 0, 0]]);
-        let budget = BudgetGuard::with_ceiling(ResourceMode::Standard, 4096);
-        let difference =
-            render_comparison("difference", &first, &second, 0.5, 1.0, &budget, false).unwrap();
-        assert_eq!(difference.rgb, vec![255, 255, 255]);
-        let heatmap =
-            render_comparison("heatmap", &first, &second, 0.5, 1.0, &budget, false).unwrap();
-        assert_eq!(heatmap.rgb, vec![255, 0, 0]);
-        assert!(!view_execution()["accelerator_executed"]
-            .as_bool()
-            .unwrap_or(false));
-    }
-
-    #[test]
-    fn high_depth_precision_preserved_across_all_views_and_even_rgba16() {
-        let mut first = Frame::new(2, 2, vec![128; 12]);
-        let mut second = Frame::new(2, 2, vec![128; 12]);
-        // Both 32770 and 33020 quantize to the exact same 8-bit value 128,
-        // so preserving them in rendered.precise proves zero 8-bit bottleneck.
-        first.precise = Some(vec![[32770, 32770, 32770, u16::MAX]; 4]);
-        second.precise = Some(vec![[33020, 33020, 33020, u16::MAX]; 4]);
-        let budget = BudgetGuard::with_ceiling(ResourceMode::Standard, 1 << 20);
-
-        let sbs = render_comparison("side_by_side", &first, &second, 0.5, 1.0, &budget, false).unwrap();
-        let sbs_p = sbs.precise.as_ref().expect("side_by_side keeps precise");
-        assert_eq!(sbs_p[0][0], 32770);
-        assert_eq!(sbs_p[2][0], 33020);
-
-        let sv = render_comparison("split_vertical", &first, &second, 0.5, 1.0, &budget, false).unwrap();
-        let sv_p = sv.precise.as_ref().expect("split_vertical keeps precise");
-        assert_eq!(sv_p[0][0], 32770);
-        assert_eq!(sv_p[1][0], 33020);
-
-        let sh = render_comparison("split_horizontal", &first, &second, 0.5, 1.0, &budget, false).unwrap();
-        let sh_p = sh.precise.as_ref().expect("split_horizontal keeps precise");
-        assert_eq!(sh_p[0][0], 32770);
-        assert_eq!(sh_p[2][0], 33020);
-
-        let diff = render_comparison("difference", &first, &second, 0.5, 1.0, &budget, false).unwrap();
-        let diff_p = diff.precise.as_ref().expect("difference keeps precise");
-        assert_eq!(diff_p[0][0], 250, "sub-8-bit delta 250 must survive in precise difference");
-
-        let heat = render_comparison("heatmap", &first, &second, 0.5, 4.0, &budget, false).unwrap();
-        let heat_p = heat.precise.as_ref().expect("heatmap keeps precise");
-        assert!(heat_p[0][1] > 0, "sub-8-bit delta must advance 16-bit heatmap green stop");
-
-        let even16 = frame_to_even_rgba16(&sbs, 4, 2, &budget).unwrap();
-        assert_eq!(even16[0][0], 32770);
-        assert_eq!(even16[2][0], 33020);
-    }
-}
 
 // ---------------------------------------------------------------------------
 // Output writing

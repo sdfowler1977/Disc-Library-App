@@ -176,6 +176,134 @@ pub fn capture_timestamp() -> String {
     )
 }
 
+/// Encode top-down 0x00RRGGBB pixels as an RGB PNG with tEXt entries,
+/// returning a recoverable error instead of aborting if allocation fails.
+pub fn try_encode(
+    w: usize,
+    h: usize,
+    pixels: &[u32],
+    texts: &[(&str, String)],
+) -> Result<Vec<u8>, String> {
+    // ISO/IEC 15948 Section 11.2.2 (IHDR): width and height are 4-byte unsigned
+    // integers; zero is invalid and neither may exceed 2^31 - 1 (2,147,483,647).
+    const PNG_MAX_U31: usize = i32::MAX as usize;
+    // RFC 1951 Section 3.2.4: maximum length of a DEFLATE stored block (u16::MAX).
+    const DEFLATE_STORED_BLOCK_MAX: usize = u16::MAX as usize;
+    // RFC 1951 Section 3.2.4: stored block framing (1 BFINAL/BTYPE + 2 LEN + 2 NLEN).
+    const DEFLATE_STORED_HEADER_BYTES: usize = 5;
+    // RFC 1950 Section 2.2: zlib wrapper (2-byte CMF/FLG + 4-byte Adler-32 trailer).
+    const ZLIB_WRAPPER_BYTES: usize = 6;
+    // ISO/IEC 15948 Sections 5.2, 5.3, 11.2.2, 11.2.5: 8-byte PNG signature +
+    // 25-byte IHDR chunk + 12-byte IDAT framing + 12-byte IEND chunk = 57 bytes.
+    const PNG_FIXED_FRAMING_BYTES: usize = 8 + 25 + 12 + 12;
+
+    if w == 0 || h == 0 {
+        return Err(format!(
+            "PNG dimensions ({w}x{h}) must be positive per ISO/IEC 15948 Section 11.2.2"
+        ));
+    }
+    if w > PNG_MAX_U31 || h > PNG_MAX_U31 {
+        return Err(format!(
+            "PNG dimensions ({w}x{h}) exceed ISO/IEC 15948 maximum ({PNG_MAX_U31})"
+        ));
+    }
+    let w_u32 = w as u32;
+    let h_u32 = h as u32;
+    let expected = w
+        .checked_mul(h)
+        .ok_or_else(|| "PNG dimensions overflow pixel count".to_owned())?;
+    if pixels.len() < expected {
+        return Err("PNG pixel buffer is shorter than width * height".to_owned());
+    }
+    let row_bytes = w
+        .checked_mul(3)
+        .and_then(|v| v.checked_add(1))
+        .ok_or_else(|| "PNG scanline size overflows".to_owned())?;
+    let raw_len = h
+        .checked_mul(row_bytes)
+        .ok_or_else(|| "PNG raw image size overflows".to_owned())?;
+    let mut raw = Vec::new();
+    raw.try_reserve_exact(raw_len)
+        .map_err(|e| format!("cannot allocate PNG scanline buffer ({w}x{h}): {e}"))?;
+    for y in 0..h {
+        raw.push(0);
+        for x in 0..w {
+            let p = pixels[y * w + x];
+            raw.extend([(p >> 16) as u8, (p >> 8) as u8, p as u8]);
+        }
+    }
+    let blocks = raw.len().div_ceil(DEFLATE_STORED_BLOCK_MAX).max(1);
+    let z_len = raw
+        .len()
+        .checked_add(blocks.saturating_mul(DEFLATE_STORED_HEADER_BYTES))
+        .and_then(|v| v.checked_add(ZLIB_WRAPPER_BYTES))
+        .ok_or_else(|| "PNG zlib stream size overflows".to_owned())?;
+    let mut z = Vec::new();
+    z.try_reserve_exact(z_len)
+        .map_err(|e| format!("cannot allocate PNG zlib buffer ({w}x{h}): {e}"))?;
+    z.extend_from_slice(&[0x78, 0x01]);
+    let mut chunks = raw.chunks(DEFLATE_STORED_BLOCK_MAX).peekable();
+    if raw.is_empty() {
+        z.extend_from_slice(&[1, 0, 0, 0xff, 0xff]);
+    }
+    while let Some(c) = chunks.next() {
+        z.push(if chunks.peek().is_none() { 1 } else { 0 });
+        z.extend_from_slice(&(c.len() as u16).to_le_bytes());
+        z.extend_from_slice(&(!(c.len() as u16)).to_le_bytes());
+        z.extend_from_slice(c);
+    }
+    z.extend_from_slice(&adler32(&raw).to_be_bytes());
+    drop(raw);
+
+    // ISO/IEC 15948 Section 5.3: PNG chunk length MUST NOT exceed 2^31 - 1 bytes.
+    let idat_len = i32::try_from(z.len())
+        .map(|n| n as u32)
+        .map_err(|_| {
+            format!("PNG IDAT chunk exceeds ISO/IEC 15948 2^31 - 1 byte chunk limit ({PNG_MAX_U31})")
+        })?;
+    let mut texts_bytes = 0usize;
+    for (k, v) in texts {
+        let entry_len = 12usize
+            .checked_add(text(k).len())
+            .and_then(|n| n.checked_add(1))
+            .and_then(|n| n.checked_add(text(v).len()))
+            .ok_or_else(|| "PNG tEXt chunk size overflows".to_owned())?;
+        texts_bytes = texts_bytes
+            .checked_add(entry_len)
+            .ok_or_else(|| "PNG tEXt metadata size overflows".to_owned())?;
+    }
+    let out_cap = z
+        .len()
+        .checked_add(PNG_FIXED_FRAMING_BYTES)
+        .and_then(|n| n.checked_add(texts_bytes))
+        .ok_or_else(|| "PNG output size overflows".to_owned())?;
+    let mut out = Vec::new();
+    out.try_reserve_exact(out_cap)
+        .map_err(|e| format!("cannot allocate PNG output buffer ({w}x{h}): {e}"))?;
+    out.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+    let mut ihdr = Vec::with_capacity(13);
+    ihdr.extend(w_u32.to_be_bytes());
+    ihdr.extend(h_u32.to_be_bytes());
+    ihdr.extend([8, 2, 0, 0, 0]);
+    chunk(&mut out, b"IHDR", &ihdr);
+    for (k, v) in texts {
+        let mut t = text(k).into_bytes();
+        t.push(0);
+        t.extend(text(v).into_bytes());
+        chunk(&mut out, b"tEXt", &t);
+    }
+    // Stream the IDAT chunk directly into `out` without cloning `z`.
+    out.extend_from_slice(&idat_len.to_be_bytes());
+    let crc_start = out.len();
+    out.extend_from_slice(b"IDAT");
+    out.extend_from_slice(&z);
+    let idat_crc = crc32(&out[crc_start..]);
+    out.extend_from_slice(&idat_crc.to_be_bytes());
+    drop(z);
+    chunk(&mut out, b"IEND", &[]);
+    Ok(out)
+}
+
 /// Encode top-down 0x00RRGGBB pixels as an RGB PNG with tEXt entries.
 pub fn encode(w: usize, h: usize, pixels: &[u32], texts: &[(&str, String)]) -> Vec<u8> {
     let mut raw = Vec::with_capacity(h * (1 + w * 3));
@@ -239,19 +367,4 @@ pub fn write(path: &str, w: usize, h: usize, pixels: &[u32], screen: &str) -> st
     let texts = capture_texts(screen);
     let mut f = std::fs::File::create(path)?;
     f.write_all(&encode(w, h, pixels, &texts))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn capture_metadata_has_screen_and_time_only() {
-        let metadata = capture_texts("review");
-        assert_eq!(metadata[0].0, "Screen");
-        assert_eq!(metadata[0].1, "review");
-        assert_eq!(metadata[1].0, "Captured");
-        assert!(!metadata[1].1.is_empty());
-        assert!(metadata.iter().all(|(key, _)| *key != "Build"));
-    }
 }

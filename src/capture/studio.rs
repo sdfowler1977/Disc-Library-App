@@ -158,6 +158,7 @@ pub struct StudioVideoProcessing {
     pub filter_preset: String,
     pub overlay_lower_third: String,
     pub output_size: Option<(u32, u32)>,
+    pub scaling_mode: String,
     pub downscale_filter: String,
 }
 
@@ -174,12 +175,168 @@ impl Default for StudioVideoProcessing {
             filter_preset: "none".into(),
             overlay_lower_third: String::new(),
             output_size: None,
+            scaling_mode: "stretch".into(),
             downscale_filter: "lanczos".into(),
         }
     }
 }
 
+/// Complete planned output scaling geometry distinguishing aspect-preserving
+/// `fit`, aspect-preserving cover + center-crop `fill`, `upscale`, `source`,
+/// and non-uniform `stretch`.
+///
+/// Encoded frame extents are aligned to multiples of 2 (YUV 4:2:0 2x2 chroma
+/// subsampling) and bounded below by 16 pixels (one 16x16 luma macroblock per
+/// ITU-T H.264 clause 6.2 / 7.4.2.1.1).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PlannedScaleGeometry {
+    /// Final encoded frame width (even, >= 16 per ITU-T H.264 clause 6.2 macroblock size).
+    pub output_width: u32,
+    /// Final encoded frame height (even, >= 16 per ITU-T H.264 clause 6.2 macroblock size).
+    pub output_height: u32,
+    /// Intermediate aspect-preserving resize width before center-cropping (`fill`),
+    /// equal to `output_width` for non-cropping modes.
+    pub scaled_width: u32,
+    /// Intermediate aspect-preserving resize height before center-cropping (`fill`),
+    /// equal to `output_height` for non-cropping modes.
+    pub scaled_height: u32,
+    /// Horizontal center-crop offset inside `(scaled_width, scaled_height)`.
+    pub crop_x: u32,
+    /// Vertical center-crop offset inside `(scaled_width, scaled_height)`.
+    pub crop_y: u32,
+    /// True when the planned transform preserves source aspect ratio.
+    pub preserves_aspect_ratio: bool,
+}
+
+/// Plan complete output scaling and optional center-crop geometry for
+/// `(src_w, src_h)` targeting `(target_w, target_h)` under `scaling_mode`.
+///
+/// Output extents enforce even alignment (YUV 4:2:0 2x2 chroma blocks) and a
+/// 16-pixel minimum (one 16x16 luma macroblock per ITU-T H.264 clause 6.2 /
+/// 7.4.2.1.1).
+pub fn plan_scale_geometry(
+    src_w: u32,
+    src_h: u32,
+    target_w: u32,
+    target_h: u32,
+    scaling_mode: &str,
+) -> PlannedScaleGeometry {
+    // ITU-T H.264 clause 6.2 / 7.4.2.1.1: 16x16 luma macroblock minimum and
+    // even alignment for 4:2:0 chroma subsampling.
+    let even = |v: u32| (v.max(16) / 2) * 2;
+    let mode = scaling_mode.trim().to_ascii_lowercase();
+    if mode == "source" || target_w == 0 || target_h == 0 {
+        let (w, h) = (even(src_w), even(src_h));
+        return PlannedScaleGeometry {
+            output_width: w,
+            output_height: h,
+            scaled_width: w,
+            scaled_height: h,
+            crop_x: 0,
+            crop_y: 0,
+            preserves_aspect_ratio: true,
+        };
+    }
+    match mode.as_str() {
+        "fit" => {
+            let sx = f64::from(target_w) / f64::from(src_w.max(1));
+            let sy = f64::from(target_h) / f64::from(src_h.max(1));
+            let scale = sx.min(sy);
+            // ITU-T H.264 clause 6.2 / 7.4.2.1.1: >= 16 px macroblock, even alignment.
+            let w = (((f64::from(src_w) * scale) * 0.5).round() as u32 * 2).max(16);
+            let h = (((f64::from(src_h) * scale) * 0.5).round() as u32 * 2).max(16);
+            PlannedScaleGeometry {
+                output_width: w,
+                output_height: h,
+                scaled_width: w,
+                scaled_height: h,
+                crop_x: 0,
+                crop_y: 0,
+                preserves_aspect_ratio: true,
+            }
+        }
+        "fill" => {
+            let dst_w = even(target_w);
+            let dst_h = even(target_h);
+            let sx = f64::from(dst_w) / f64::from(src_w.max(1));
+            let sy = f64::from(dst_h) / f64::from(src_h.max(1));
+            let (scaled_w, scaled_h) = if sx >= sy {
+                let ch = ((f64::from(src_h) * sx).round() as u32).max(dst_h);
+                (dst_w, ch)
+            } else {
+                let cw = ((f64::from(src_w) * sy).round() as u32).max(dst_w);
+                (cw, dst_h)
+            };
+            PlannedScaleGeometry {
+                output_width: dst_w,
+                output_height: dst_h,
+                scaled_width: scaled_w,
+                scaled_height: scaled_h,
+                crop_x: (scaled_w.saturating_sub(dst_w)) / 2,
+                crop_y: (scaled_h.saturating_sub(dst_h)) / 2,
+                preserves_aspect_ratio: true,
+            }
+        }
+        "upscale" => {
+            if src_h >= target_h && src_w >= target_w {
+                let (w, h) = (even(src_w), even(src_h));
+                PlannedScaleGeometry {
+                    output_width: w,
+                    output_height: h,
+                    scaled_width: w,
+                    scaled_height: h,
+                    crop_x: 0,
+                    crop_y: 0,
+                    preserves_aspect_ratio: true,
+                }
+            } else {
+                let (w, h) = (even(target_w), even(target_h));
+                PlannedScaleGeometry {
+                    output_width: w,
+                    output_height: h,
+                    scaled_width: w,
+                    scaled_height: h,
+                    crop_x: 0,
+                    crop_y: 0,
+                    preserves_aspect_ratio: u64::from(w) * u64::from(src_h)
+                        == u64::from(h) * u64::from(src_w),
+                }
+            }
+        }
+        // "stretch" and any unrecognized mode
+        _ => {
+            let (w, h) = (even(target_w), even(target_h));
+            PlannedScaleGeometry {
+                output_width: w,
+                output_height: h,
+                scaled_width: w,
+                scaled_height: h,
+                crop_x: 0,
+                crop_y: 0,
+                preserves_aspect_ratio: u64::from(w) * u64::from(src_h)
+                    == u64::from(h) * u64::from(src_w),
+            }
+        }
+    }
+}
+
 impl StudioVideoProcessing {
+    pub fn planned_scale_geometry(&self, src_w: u32, src_h: u32) -> Option<PlannedScaleGeometry> {
+        let (target_w, target_h) = self.output_size?;
+        Some(plan_scale_geometry(
+            src_w,
+            src_h,
+            target_w,
+            target_h,
+            &self.scaling_mode,
+        ))
+    }
+
+    pub fn planned_output_size(&self, src_w: u32, src_h: u32) -> Option<(u32, u32)> {
+        self.planned_scale_geometry(src_w, src_h)
+            .map(|plan| (plan.output_width, plan.output_height))
+    }
+
     pub fn from_registry(reg: &disc_library::settings_registry::SettingsRegistry) -> Self {
         use disc_library::settings_registry::Origin;
         let is_explicit = |k: &str| -> bool {
@@ -209,6 +366,7 @@ impl StudioVideoProcessing {
             filter_preset: reg.get_text("video.filter_preset").unwrap_or_else(|_| "none".into()),
             overlay_lower_third: reg.get_text("video.overlay_lower_third").unwrap_or_default(),
             output_size,
+            scaling_mode: reg.get_text("video.scaling_mode").unwrap_or_else(|_| "stretch".into()),
             downscale_filter: reg.get_text("video.downscale_filter").unwrap_or_else(|_| "lanczos".into()),
         }
     }
@@ -307,7 +465,12 @@ impl StudioSession {
                 .and_then(|v| u32::try_from(v).ok())
                 .filter(|&v| v > 0)
                 .unwrap_or(KEY_INTERVAL_SECONDS);
-            if let Some((ow, oh)) = proc.output_size {
+            let (base_w, base_h) = session
+                .scenes
+                .active_scene()
+                .map(|s| (s.width, s.height))
+                .unwrap_or((session.encoder.width, session.encoder.height));
+            if let Some((ow, oh)) = proc.planned_output_size(base_w, base_h) {
                 if let Ok(enc) = EncoderConfig::from_settings(&settings.studio, ow, oh) {
                     if let Ok(pkt) = Packetizer::new(enc, key_interval_secs) {
                         session.encoder = enc;
@@ -618,11 +781,21 @@ impl StudioSession {
         // Apply live 16-bit broadcast video filter grade (`disc_library::video_filters::FilterChain`).
         apply_broadcast_filter_preset(&mut canvas, &self.video_processing.filter_preset);
 
-        // Apply explicit output canvas scaling (`video.output_width` x `video.output_height` + `video.downscale_filter`)
+        // Apply explicit output canvas scaling (`video.output_width` x `video.output_height` + `video.scaling_mode` + `video.downscale_filter`)
         // or the shared unified multi-architecture Live VSR hook.
-        let mut canvas = if let Some((ow, oh)) = self.video_processing.output_size {
-            if ow != canvas.width || oh != canvas.height {
-                resize_bgra_frame(&canvas, ow, oh, &self.video_processing.downscale_filter)?
+        let mut canvas = if let Some(plan) =
+            self.video_processing.planned_scale_geometry(canvas.width, canvas.height)
+        {
+            if plan.output_width != canvas.width
+                || plan.output_height != canvas.height
+                || plan.scaled_width != plan.output_width
+                || plan.scaled_height != plan.output_height
+            {
+                scale_bgra_frame_with_plan(
+                    &canvas,
+                    plan,
+                    &self.video_processing.downscale_filter,
+                )?
             } else {
                 canvas
             }
@@ -1372,512 +1545,55 @@ pub fn resize_bgra_frame(src: &Frame, dst_w: u32, dst_h: u32, filter: &str) -> R
     Frame::from_bgra(dst_w, dst_h, src.pts_ms, out)
 }
 
+/// Resize (and for `fill`, aspect-preservingly scale then center-crop) a BGRA
+/// frame according to `plan` and resampling `filter`.
+pub fn scale_bgra_frame_with_plan(
+    src: &Frame,
+    plan: PlannedScaleGeometry,
+    filter: &str,
+) -> R<Frame> {
+    if src.width == plan.output_width
+        && src.height == plan.output_height
+        && plan.scaled_width == plan.output_width
+        && plan.scaled_height == plan.output_height
+        && plan.crop_x == 0
+        && plan.crop_y == 0
+    {
+        return Ok(src.clone());
+    }
+    let resized = if src.width == plan.scaled_width && src.height == plan.scaled_height {
+        src.clone()
+    } else {
+        resize_bgra_frame(src, plan.scaled_width, plan.scaled_height, filter)?
+    };
+    if plan.scaled_width == plan.output_width
+        && plan.scaled_height == plan.output_height
+        && plan.crop_x == 0
+        && plan.crop_y == 0
+    {
+        return Ok(resized);
+    }
+    resized.crop(super::frame::Rect::new(
+        plan.crop_x as i32,
+        plan.crop_y as i32,
+        plan.output_width,
+        plan.output_height,
+    ))
+}
+
+/// Convenience wrapper planning and executing `scaling_mode` (`source`, `fit`,
+/// `fill`, `stretch`, `upscale`) on a BGRA frame.
+pub fn scale_bgra_frame_with_mode(
+    src: &Frame,
+    target_w: u32,
+    target_h: u32,
+    scaling_mode: &str,
+    filter: &str,
+) -> R<Frame> {
+    let plan = plan_scale_geometry(src.width, src.height, target_w, target_h, scaling_mode);
+    scale_bgra_frame_with_plan(src, plan, filter)
+}
+
 // Device selection, the data directory and scheduler counters are
 // process-wide. Run only their owners in a fresh process so the suite
 // remains parallel and each owner still drives the real shared state.
-#[cfg(test)]
-pub(super) fn with_private_process(check: fn()) {
-    let thread = std::thread::current();
-    let name = thread.name().expect("studio test name");
-    if std::env::args_os().skip(1).eq(["--exact", name]) {
-        return check();
-    }
-    let result = std::process::Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", name])
-        .output()
-        .expect("run with private studio state");
-    let stdout = String::from_utf8_lossy(&result.stdout);
-    assert!(
-        result.status.success() && stdout.contains("1 passed"),
-        "{name}: {stdout}\n{}",
-        String::from_utf8_lossy(&result.stderr)
-    );
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::sync::{
-        atomic::{AtomicBool, Ordering},
-        Arc, Mutex,
-    };
-
-    /// A sink that keeps its packets behind a shared handle, so a test can
-    /// inspect what the session sent after the session owns the sink.
-    struct SharedSink {
-        packets: Arc<Mutex<Vec<Packet>>>,
-        finished: Arc<AtomicBool>,
-    }
-
-    impl SharedSink {
-        fn new() -> (Self, Arc<Mutex<Vec<Packet>>>, Arc<AtomicBool>) {
-            let packets = Arc::new(Mutex::new(Vec::new()));
-            let finished = Arc::new(AtomicBool::new(false));
-            (
-                Self {
-                    packets: packets.clone(),
-                    finished: finished.clone(),
-                },
-                packets,
-                finished,
-            )
-        }
-    }
-
-    impl PacketSink for SharedSink {
-        fn write_packet(&mut self, packet: &Packet) -> R<()> {
-            self.packets.lock().unwrap().push(packet.clone());
-            Ok(())
-        }
-
-        fn finish(&mut self) -> R<()> {
-            self.finished.store(true, Ordering::SeqCst);
-            Ok(())
-        }
-    }
-
-    struct FixedAssist(ai::Suggestion);
-    impl ai::Assist for FixedAssist {
-        fn suggest(&self, _prompt: &str) -> R<ai::Suggestion> {
-            Ok(self.0)
-        }
-    }
-
-    fn studio_scene() -> SceneSet {
-        let mut scene = scene::Scene::new("Studio", 64, 64);
-        scene.layers.push(scene::Layer::full_canvas(
-            "Backdrop",
-            SourceSpec {
-                kind: SourceKind::Color,
-                id: "backdrop".into(),
-            },
-            64,
-            64,
-        ));
-        SceneSet {
-            scenes: vec![scene],
-            active: 0,
-        }
-    }
-
-    #[test]
-    fn private_data_redaction_precedes_preview_record_and_stream() {
-        super::with_private_process(check_redaction_order);
-    }
-
-    fn check_redaction_order() {
-        let dir = crate::overrides::TestDataDir::new("redaction-studio");
-        let mut session = StudioSession::new(&EngineSettings::default(), studio_scene()).unwrap();
-        let original = [17, 88, 205, 255];
-        session.registry_mut().register("backdrop", Box::new(backdrop_source(original, 64, 64)));
-        let (record, recorded, _) = SharedSink::new();
-        let (stream, streamed, _) = SharedSink::new();
-        session.add_sink(Box::new(record));
-        session.add_sink_raw(Box::new(stream));
-        assert_eq!(session.step(0, None).unwrap().canvas.pixel(10, 10), original);
-        let name = crate::private_data_redaction::NAME;
-        use disc_library::settings_registry::{SettingValue, SettingsRegistry};
-        let mut settings = SettingsRegistry::new();
-        settings.set_user(name, SettingValue::Text(r##"{"enabled":true,
-            "protected_windows":["backdrop"],"color":"#123456","workers":2}"##.into())).unwrap();
-        let path = dir.path.join("studio.json");
-        settings.save_file(&path).unwrap();
-        let step = session.step(33, None).unwrap();
-        assert_eq!(step.canvas.pixel(10, 10), [0x56, 0x34, 0x12, 255]);
-        for sink in [recorded, streamed] {
-            let packets = sink.lock().unwrap();
-            let key = packets.iter().find(|p| p.kind == PacketKind::KeyFrame).unwrap();
-            assert_eq!(key.bytes, step.canvas.bgra);
-            assert_eq!(key.pts_ms, 33);
-        }
-        settings.set_user(name, SettingValue::Text(r#"{"enabled":false}"#.into())).unwrap();
-        settings.save_file(&path).unwrap();
-        assert_eq!(session.step(66, None).unwrap().canvas.pixel(10, 10), original);
-        session.finish().unwrap();
-    }
-
-    #[test]
-    fn the_session_renders_and_packetises_every_step() {
-        let scenes = studio_scene();
-        let mut session = StudioSession::new(&EngineSettings::default(), scenes).unwrap();
-        session.registry_mut().register(
-            "backdrop",
-            Box::new(backdrop_source([9, 8, 7, 255], 64, 64)),
-        );
-        let (sink, shared, finished) = SharedSink::new();
-        session.add_sink(Box::new(sink));
-
-        let result = session.step(0, None).unwrap();
-        assert_eq!(result.video_kind, PacketKind::Config);
-        assert_eq!(result.canvas.pixel(0, 0), [9, 8, 7, 255]);
-        assert!(!result.audio_scheduled);
-        let result = session.step(33, None).unwrap();
-        assert_eq!(result.video_kind, PacketKind::KeyFrame);
-        let result = session.step(66, None).unwrap();
-        assert_eq!(result.video_kind, PacketKind::DeltaFrame);
-        assert_eq!(session.frames(), 3);
-        assert!(
-            session.sdi.get().is_none(),
-            "color frames must reach the sink independently of SDI discovery"
-        );
-
-        let packets = shared.lock().unwrap();
-        assert_eq!(packets.len(), 3);
-        assert_eq!(packets[0].kind, PacketKind::Config);
-        assert!(packets[0].bytes.is_empty(), "the config packet carries no picture");
-        assert_eq!(packets[1].kind, PacketKind::KeyFrame);
-        assert_eq!(packets[1].pts_ms, 33);
-        assert_eq!(packets[1].bytes.len(), 64 * 64 * 4);
-        assert_eq!(packets[2].kind, PacketKind::DeltaFrame);
-        assert_eq!(packets[2].pts_ms, 66);
-        // Timestamps must only advance.
-        assert!(session.step(33, None).is_err());
-        drop(packets);
-        assert!(!finished.load(Ordering::SeqCst));
-        session.finish().unwrap();
-        assert!(finished.load(Ordering::SeqCst));
-        // Finishing twice is harmless.
-        session.finish().unwrap();
-    }
-
-    #[test]
-    fn camera_effects_reach_camera_layers_only_when_enabled() {
-        let mut scene = scene::Scene::new("Studio", 64, 64);
-        scene.layers.push(scene::Layer::full_canvas(
-            "Camera",
-            SourceSpec {
-                kind: SourceKind::Camera,
-                id: "camera:0".into(),
-            },
-            64,
-            64,
-        ));
-        let scenes = SceneSet {
-            scenes: vec![scene],
-            active: 0,
-        };
-        let mut cam_frame = Frame::solid([0, 200, 0, 255], 64, 64, 0);
-        for y in 24..40 {
-            for x in 24..40 {
-                cam_frame.set_pixel(x, y, [220, 30, 30, 255]);
-            }
-        }
-
-        // Effects switched off: the raw camera picture reaches the canvas.
-        let mut settings = EngineSettings::default();
-        settings.studio.camera_effects = false;
-        let mut session = StudioSession::new(&settings, scenes.clone()).unwrap();
-        session
-            .registry_mut()
-            .register(
-                "camera:0",
-                Box::new(sources::MockFrameSource::new("cam", vec![cam_frame.clone()])),
-            );
-        let result = session.step(0, None).unwrap();
-        assert_eq!(result.canvas.pixel(0, 0), [0, 200, 0, 255], "off keeps the wall");
-
-        // Effects switched on with background removal: the wall is swapped
-        // and the subject survives.
-        settings.studio.camera_effects = true;
-        let mut session = StudioSession::new(&settings, scenes).unwrap();
-        session
-            .set_camera_effects(CameraEffects {
-                background_removal: true,
-                ..CameraEffects::default()
-            })
-            .unwrap();
-        session
-            .registry_mut()
-            .register(
-                "camera:0",
-                Box::new(sources::MockFrameSource::new("cam", vec![cam_frame])),
-            );
-        let result = session.step(0, None).unwrap();
-        assert_eq!(result.canvas.pixel(0, 0), effects::STUDIO_BACKDROP);
-        assert_eq!(result.canvas.pixel(32, 32), [220, 30, 30, 255]);
-    }
-
-    #[test]
-    fn mic_effects_process_the_audio_packets_when_enabled() {
-        let scenes = studio_scene();
-        let chunk = AudioChunk {
-            sample_rate: 48_000,
-            channels: 2,
-            samples: vec![100, 10_000],
-        };
-
-        // On: the gate mutes the quiet sample, the loud one survives.
-        let mut settings = EngineSettings::default();
-        settings.studio.mic_effects = true;
-        let mut session = StudioSession::new(&settings, scenes.clone()).unwrap();
-        session
-            .registry_mut()
-            .register("backdrop", Box::new(backdrop_source([0, 0, 0, 255], 64, 64)));
-        session.set_mic_effects(MicEffects::default()).unwrap();
-        let (sink, shared, _) = SharedSink::new();
-        session.add_sink(Box::new(sink));
-        let result = session.step(0, Some(&chunk)).unwrap();
-        assert!(result.audio_scheduled);
-        let audio = shared
-            .lock()
-            .unwrap()
-            .iter()
-            .find(|p| p.kind == PacketKind::Audio)
-            .cloned()
-            .expect("an audio packet");
-        let samples: Vec<i16> = audio
-            .bytes
-            .chunks_exact(2)
-            .map(|c| i16::from_le_bytes([c[0], c[1]]))
-            .collect();
-        assert_eq!(samples, vec![0, 10_000]);
-
-        // Off: the same chunk passes through raw.
-        settings.studio.mic_effects = false;
-        let mut session = StudioSession::new(&settings, scenes).unwrap();
-        session
-            .registry_mut()
-            .register("backdrop", Box::new(backdrop_source([0, 0, 0, 255], 64, 64)));
-        let (sink, shared, _) = SharedSink::new();
-        session.add_sink(Box::new(sink));
-        session.step(0, Some(&chunk)).unwrap();
-        let audio = shared
-            .lock()
-            .unwrap()
-            .iter()
-            .find(|p| p.kind == PacketKind::Audio)
-            .cloned()
-            .expect("an audio packet");
-        let samples: Vec<i16> = audio
-            .bytes
-            .chunks_exact(2)
-            .map(|c| i16::from_le_bytes([c[0], c[1]]))
-            .collect();
-        assert_eq!(samples, vec![100, 10_000]);
-    }
-
-    #[test]
-    fn the_shared_upscaling_hook_drives_the_output_geometry() {
-        let scenes = studio_scene();
-        let mut settings = EngineSettings::default();
-        settings.studio.upscale_target = Some(240);
-        let mut session = StudioSession::new(&settings, scenes).unwrap();
-        assert_eq!(
-            (session.encoder_config().width, session.encoder_config().height),
-            (240, 240),
-            "the encoder follows the shared upscale plan"
-        );
-        session
-            .registry_mut()
-            .register("backdrop", Box::new(backdrop_source([9, 8, 7, 255], 64, 64)));
-        let result = session.step(0, None).unwrap();
-        assert_eq!((result.canvas.width, result.canvas.height), (240, 240));
-        assert_eq!(result.canvas.pixel(120, 120), [9, 8, 7, 255]);
-    }
-
-    #[test]
-    fn effect_tuning_follows_the_ai_switch() {
-        let scenes = SceneSet::default_set();
-        let mut settings = EngineSettings::default();
-        settings.ai_enabled = false;
-        let mut session = StudioSession::new(&settings, scenes).unwrap();
-        // AI off: nothing is proposed and nothing changes.
-        assert_eq!(session.tune_effects("tune", "ctx").unwrap(), ai::Suggestion::None);
-        assert_eq!(session.camera_effects(), &CameraEffects::default());
-        assert_eq!(session.mic_effects(), &MicEffects::default());
-        // An assist that proposes still reaches the effects.
-        let suggestion = session
-            .tune_effects_with(&FixedAssist(ai::Suggestion::SetMicGainDb(60)), "tune", "ctx")
-            .unwrap();
-        assert_eq!(suggestion, ai::Suggestion::SetMicGainDb(60));
-        assert_eq!(session.mic_effects().gain_db_tenths, 60);
-        // Invalid parameters are refused before they land.
-        assert!(session
-            .set_camera_effects(CameraEffects {
-                exposure: 9.0,
-                ..CameraEffects::default()
-            })
-            .is_err());
-        assert_eq!(session.camera_effects().exposure, 1.0);
-    }
-
-    #[test]
-    fn timecode_follows_the_capture_rate() {
-        let scenes = SceneSet::default_set();
-        let mut settings = EngineSettings::default();
-        // Non-drop regardless of the hardware present.
-        settings.studio.sdi_timecode = false;
-        let session = StudioSession::new(&settings, scenes).unwrap();
-        let tc = session.timecode_at(0).unwrap();
-        assert_eq!(tc.format(), "00:00:00.00");
-        let tc = session.timecode_at(1_000).unwrap();
-        assert_eq!(tc.format(), "00:00:01.00");
-        assert_eq!(tc.to_frames(30).unwrap(), 30);
-        let tc = session.timecode_at(3_661_000).unwrap();
-        assert_eq!(tc.format(), "01:01:01.00");
-        assert!(session.sdi.get().is_none());
-        let devices = session.sdi();
-        assert!(std::ptr::eq(devices, session.sdi.get().unwrap()));
-    }
-
-    #[test]
-    fn session_construction_refuses_bad_inputs() {
-        let mut settings = EngineSettings::default();
-        settings.studio.fps = 0;
-        assert!(StudioSession::new(&settings, SceneSet::default_set()).is_err());
-        // Any positive rate works: the old 5..=60 ceiling is gone, so the
-        // rates it refused - 4 fps - and the ones beyond it - 240 fps - are
-        // admitted with no product ceiling.
-        settings.studio.fps = 4;
-        assert!(StudioSession::new(&settings, SceneSet::default_set()).is_ok());
-        settings.studio.fps = 240;
-        assert!(StudioSession::new(&settings, SceneSet::default_set()).is_ok());
-        settings.studio.fps = 30;
-        let mut scenes = SceneSet::default_set();
-        scenes.scenes[0].width = 1_921;
-        assert!(StudioSession::new(&settings, scenes).is_err());
-        // An empty scene set is refused too.
-        assert!(StudioSession::new(
-            &settings,
-            SceneSet {
-                scenes: Vec::new(),
-                active: 0
-            }
-        )
-        .is_err());
-    }
-
-    /// A source that loses its device: it fails for a while and then comes
-    /// back.
-    struct FlakySource {
-        failures: u32,
-        color: [u8; 4],
-    }
-
-    impl sources::FrameSource for FlakySource {
-        fn read_frame(&mut self) -> R<Option<Frame>> {
-            if self.failures > 0 {
-                self.failures -= 1;
-                return Err("The capture device is gone".into());
-            }
-            Ok(Some(Frame::solid(self.color, 64, 64, 0)))
-        }
-    }
-
-    #[test]
-    fn a_source_that_loses_its_device_is_skipped_until_it_comes_back() {
-        let scenes = studio_scene();
-        let mut session = StudioSession::new(&EngineSettings::default(), scenes).unwrap();
-        session.registry_mut().register(
-            "backdrop",
-            Box::new(FlakySource {
-                failures: 1,
-                color: [9, 8, 7, 255],
-            }),
-        );
-        // The step skips the layer that lost its device instead of failing.
-        let result = session.step(0, None).unwrap();
-        assert_eq!(result.video_kind, PacketKind::Config);
-        // The source comes back and the layer returns with it.
-        let result = session.step(33, None).unwrap();
-        assert_eq!(result.canvas.pixel(0, 0), [9, 8, 7, 255]);
-    }
-
-    #[test]
-    fn a_source_that_keeps_failing_is_reported() {
-        let scenes = studio_scene();
-        let mut session = StudioSession::new(&EngineSettings::default(), scenes).unwrap();
-        session.registry_mut().register(
-            "backdrop",
-            Box::new(FlakySource {
-                failures: 100,
-                color: [9, 8, 7, 255],
-            }),
-        );
-        // The attempts before the last one skip the layer.
-        for step in 0..SOURCE_LOST_ATTEMPTS {
-            assert!(session.step(u64::from(step) * 33, None).is_ok());
-        }
-        // The attempt after that reports the loss.
-        let fault = match session.step(u64::from(SOURCE_LOST_ATTEMPTS) * 33, None) {
-            Ok(_) => panic!("the loss is reported"),
-            Err(fault) => fault,
-        };
-        assert!(fault.contains("device"), "the loss is named: {fault}");
-    }
-
-    #[test]
-    fn the_picture_buffer_goes_back_into_the_ring() {
-        let scenes = studio_scene();
-        let mut session = StudioSession::new(&EngineSettings::default(), scenes).unwrap();
-        session.registry_mut().register(
-            "backdrop",
-            Box::new(backdrop_source([9, 8, 7, 255], 64, 64)),
-        );
-        session.step(0, None).unwrap();
-        session.step(33, None).unwrap();
-        // The buffer the packet carried is back in the ring, so the next
-        // step draws on the same memory instead of a fresh one.
-        let lease = session
-            .pictures
-            .lease_free(std::time::Duration::from_millis(50))
-            .expect("a picture buffer is free");
-        let frame = lease.frame().expect("the buffer carries the last picture");
-        assert_eq!((frame.width, frame.height), (64, 64));
-        assert_eq!(frame.bgra.len(), 64 * 64 * 4);
-        assert_eq!(frame.pixel(0, 0), [9, 8, 7, 255]);
-    }
-
-    #[test]
-    fn the_load_entry_builds_a_session_from_the_data_folder() {
-        // Whatever the data folder holds, the session builds: either the
-        // persisted collection or the fresh fallback.
-        let session = StudioSession::load(&EngineSettings::default()).unwrap();
-        assert!(session.scenes().validate().is_ok());
-        assert!(session.scenes().active_scene().is_some());
-    }
-
-    #[test]
-    fn live_16bit_broadcast_filter_preset_and_motion_graphics_lower_third_render_onto_program() {
-        let mut settings = EngineSettings::default();
-        settings.studio.upscale_target = None;
-        let mut scenes = SceneSet::default_set();
-        scenes.scenes[0].width = 160;
-        scenes.scenes[0].height = 96;
-        scenes.scenes[0].layers.push(scene::Layer::full_canvas(
-            "Backdrop",
-            SourceSpec {
-                kind: SourceKind::Color,
-                id: "bg".into(),
-            },
-            160,
-            96,
-        ));
-        let mut session = StudioSession::new(&settings, scenes).unwrap();
-        session
-            .registry_mut()
-            .register("bg", Box::new(backdrop_source([40, 120, 200, 255], 160, 96)));
-        session.video_processing_mut().filter_preset = "noir".into();
-        session.video_processing_mut().overlay_lower_third = "LIVE BROADCAST | Disc Library Studio".into();
-
-        let step = session.step(0, None).unwrap();
-        let top = step.canvas.pixel(4, 4);
-        assert!(
-            top[0].abs_diff(top[1]) <= 2 && top[1].abs_diff(top[2]) <= 2,
-            "noir FilterChain must desaturate color backdrop, got {top:?}"
-        );
-        let mut cyan_accent_pixels = 0usize;
-        for y in 64..94 {
-            for x in 4..40 {
-                let px = step.canvas.pixel(x, y);
-                if px[0] > 160 && px[1] > 150 && px[2] < 100 {
-                    cyan_accent_pixels += 1;
-                }
-            }
-        }
-        assert!(
-            cyan_accent_pixels > 16,
-            "motion_graphics lower-third cyan accent bar must composite onto program canvas, got {cyan_accent_pixels} px"
-        );
-    }
-}

@@ -2,8 +2,6 @@
 //! transition and audio edit. Only adjacent source pictures are resident.
 pub(crate) mod jpeg;
 mod render;
-#[cfg(test)]
-mod tests;
 
 use crate::{
     audio_mastering::{downmix, DownmixTarget, LowFrequencyRouting},

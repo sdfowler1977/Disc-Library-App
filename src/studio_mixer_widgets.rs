@@ -40,19 +40,19 @@ use std::collections::BTreeMap;
 
 /// The file the audio mixer declaration is read from.
 pub const AUDIO_MIXER_WIDGET_FILE: &str =
-    "design/widgets/widget.disc-library.audio-mixer.dzv3";
+    "src/ui_assets/widgets/widget.disc-library.audio-mixer.dzv3";
 
 /// The file the timeline and scopes declaration is read from.
 pub const TIMELINE_SCOPES_WIDGET_FILE: &str =
-    "design/widgets/widget.disc-library.timeline-scopes.dzv3";
+    "src/ui_assets/widgets/widget.disc-library.timeline-scopes.dzv3";
 
 /// The audio mixer declaration as this tree ships it.
 pub const AUDIO_MIXER_SOURCE: &str =
-    include_str!("../design/widgets/widget.disc-library.audio-mixer.dzv3");
+    include_str!("ui_assets/widgets/widget.disc-library.audio-mixer.dzv3");
 
 /// The timeline and scopes declaration as this tree ships it.
 pub const TIMELINE_SCOPES_SOURCE: &str =
-    include_str!("../design/widgets/widget.disc-library.timeline-scopes.dzv3");
+    include_str!("ui_assets/widgets/widget.disc-library.timeline-scopes.dzv3");
 
 /// The identifier of the audio mixer declaration.
 pub const AUDIO_MIXER_WIDGET_ID: &str = "widget.disc-library.audio-mixer";
