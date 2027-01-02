@@ -12,9 +12,8 @@ use std::fs;
 use std::path::Path;
 
 use disc_library::audio_codecs::{
-    aiff, alac, au, flac, ircam, mpeg_audio, ogg, opus, order_english_first, pvf, resample_f32,
-    AudioFormat,
-    PcmTrack,
+    aiff, alac, au, caf, flac, ircam, mpeg_audio, ogg, opus, order_english_first, pvf,
+    resample_f32, AudioFormat, PcmTrack,
 };
 use disc_library::media_organizer::{probe_magic, MediaSignature};
 
@@ -404,6 +403,24 @@ fn pcm_to_soundtrack(tr: PcmTrack) -> Soundtrack {
     s.language = tr.language;
     s.name = tr.name;
     s
+}
+
+/// Decode every audio stream a 4X movie container carries into soundtracks.
+fn four_xa_soundtracks(bytes: &[u8]) -> Result<Vec<Soundtrack>, String> {
+    let container = disc_library::four_xa::parse(bytes)?;
+    let mut audio = Vec::new();
+    for track in container.populated() {
+        let decoded = disc_library::four_xa::decode(bytes, &container, track.id, 0, None)?;
+        let mut soundtrack =
+            Soundtrack::new(decoded.sample_rate, decoded.channels, decoded.samples);
+        soundtrack.source_pcm_bits = Some(decoded.bit_depth);
+        soundtrack.name = format!("4X audio stream {}", u64::from(track.id) + 1);
+        audio.push(soundtrack);
+    }
+    if audio.is_empty() {
+        return Err("4X movie container carries no audio segments".into());
+    }
+    Ok(audio)
 }
 
 fn soundtrack_to_pcm(s: &Soundtrack) -> PcmTrack {
@@ -837,6 +854,12 @@ fn read_media_inner(
         Ok((MediaProgram::audio_only(audio), defaults))
     };
 
+    // 0. 4X movie audio (RIFF....4XMV), which shares the RIFF header with WAV
+    if disc_library::four_xa::opens(prefix) {
+        let bytes = crate::conversion_resources::read(path)?;
+        return finish_audio(four_xa_soundtracks(&bytes)?);
+    }
+
     // 1. WAV (RIFF....WAVE or EBU Tech 3306 RF64....WAVE)
     if prefix.len() >= 12
         && (&prefix[..4] == b"RIFF" || &prefix[..4] == b"RF64")
@@ -926,6 +949,21 @@ fn read_media_inner(
     if ircam::looks_like_ircam(prefix) {
         let bytes = crate::conversion_resources::read(path)?;
         return finish_audio(vec![pcm_to_soundtrack(ircam::decode_ircam(&bytes)?)]);
+    }
+
+    // 12. Apple Core Audio Format: linear PCM, G.711, ALAC, MPEG and
+    // AAC-LC through the in-house CAF decoder.
+    if caf::looks_like_caf(prefix) {
+        let bytes = crate::conversion_resources::read(path)?;
+        let (track, file) = caf::decode_with_header(&bytes)?;
+        let mut sound = pcm_to_soundtrack(track);
+        let (bits, float) = caf::encoding_fidelity(&file);
+        sound.source_pcm_bits = bits;
+        sound.source_pcm_float = float;
+        if let Some(samples) = caf::decode_f64(&bytes)? {
+            sound.source_f64_samples = Some(samples);
+        }
+        return finish_audio(vec![sound]);
     }
 
     // 12. Portable Voice Format (PVF1 binary or PVF2 ASCII text header)
