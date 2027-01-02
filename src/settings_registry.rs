@@ -8404,6 +8404,11 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         r#"{"page":0,"pid":0,"language":"auto","charset":"auto","format":"srt","boxes":"auto","timeline":"media","final_hold_ms":3000,"output_pid":0,"workers":0,"resource_mode":"auto"}"#,
     ),
     (
+        "offline_translation",
+        "Offline local text translation with Unicode-aware sentence segmentation, language detection, multicore batch translation, bounded memory use, and reusable local models or dictionaries (translate, batch, segment, detect, models, inspect; text, texts, source, output, source_language, target_language, format, model_dir, model_paths, glossary_path, glossary, preserve_formatting, use_pivot, beam_width, tm_threshold, max_input_bytes, max_model_bytes, workers, resource_mode, overwrite, clear_cache)",
+        r#"{"action":"translate","source_language":"auto","target_language":"en","format":"auto","preserve_formatting":true,"use_pivot":true,"beam_width":4,"tm_threshold":0.85,"max_input_bytes":0,"max_model_bytes":0,"workers":0,"resource_mode":"auto","overwrite":false,"clear_cache":false}"#,
+    ),
+    (
         "rolling_shutter",
         "Rolling-shutter correction for video: measures the per-row shear and the inter-frame motion of the real pictures and de-skews, de-wobbles and removes partial-exposure distortion (analyze, correct or preview; source, output, report, correction_strength, wobble_strength, scan_direction, readout_ms, exposure_ms, smoothing_window, search_radius, shear_sample_rows, analysis_height, refinements, border, workers, bitrate_kbps, audio_bitrate_kbps, frame, timestamp_ms)",
         r#"{"correction_strength":1,"wobble_strength":0.5,"scan_direction":"auto","readout_ms":0,"exposure_ms":0,"smoothing_window":0,"search_radius":0,"shear_sample_rows":24,"analysis_height":0,"refinements":4,"border":"reflect","workers":0,"bitrate_kbps":8000,"audio_bitrate_kbps":256}"#,
@@ -11189,6 +11194,26 @@ static STUDIO_SPECS_9: &[DescriptorSpec] = &[
     DescriptorSpec::new(
         "subtitle_search.service", "Subtitle service URL or local catalog", ValueType::Text, Unit::None,
         DefaultSpec::Text(""), Rule::Text, BOTH_MODES, 1,
+    ),
+    DescriptorSpec::new(
+        "offline_translation.source_language", "Offline translation source language code or auto", ValueType::Text, Unit::None,
+        DefaultSpec::Text(crate::offline_translation::DEFAULT_SOURCE_LANGUAGE), Rule::Text, BOTH_MODES, 1,
+    ),
+    DescriptorSpec::new(
+        "offline_translation.target_language", "Offline translation target language code", ValueType::Text, Unit::None,
+        DefaultSpec::Text(crate::offline_translation::DEFAULT_TARGET_LANGUAGE), Rule::Text, BOTH_MODES, 1,
+    ),
+    DescriptorSpec::new(
+        "offline_translation.model_dir", "Local translation models directory", ValueType::Text, Unit::None,
+        DefaultSpec::Text(""), Rule::Text, BOTH_MODES, 1,
+    ),
+    DescriptorSpec::new(
+        "offline_translation.glossary_path", "Local translation glossary file", ValueType::Text, Unit::None,
+        DefaultSpec::Text(""), Rule::Text, BOTH_MODES, 1,
+    ),
+    DescriptorSpec::new(
+        "offline_translation.tm_threshold", "Translation memory fuzzy match threshold (0 to 1)", ValueType::Float, Unit::None,
+        DefaultSpec::Float(crate::offline_translation::DEFAULT_TM_THRESHOLD), Rule::BoundedFloat { min: 0.0, max: 1.0 }, BOTH_MODES, 1,
     ),
     DescriptorSpec::new(
         "watch_state.threshold_percent", "Watched threshold (%)", ValueType::Float, Unit::None,
@@ -15862,6 +15887,8 @@ static STUDIO_SPECS_18: &[DescriptorSpec] = &[
         ("subtitle_search.identity", "Subtitle file identity", "prefer", &["prefer", "require", "off"]),
         ("subtitle_search.delivery", "Subtitle destination", "sidecar", &["sidecar", "embed"]),
         ("subtitle_search.resource_mode", "Subtitle resource mode", "auto", &["auto", "standard", "performance", "yolo"]),
+        ("offline_translation.format", "Offline translation batch format", "auto", &["auto", "text", "json", "jsonl", "tsv", "csv"]),
+        ("offline_translation.resource_mode", "Offline translation resource mode", "auto", &["auto", "standard", "performance", "yolo"]),
         (
             "captions.format",
             "Caption output format",
@@ -15994,6 +16021,8 @@ static STUDIO_BOOLS: &[(&str, &str, bool)] = &[
         ),
         ("disc.keep_subtitles", "Preserve disc subtitle tracks", true),
         ("subtitle_search.online", "Allow online subtitle lookup", false),
+        ("offline_translation.preserve_formatting", "Preserve whitespace, line breaks, and placeholders during offline translation", true),
+        ("offline_translation.use_pivot", "Allow English pivot when translating between non-English pairs without a direct local model", true),
         (
             "disc.auto_damage_recovery",
             "Automatically repair damaged DVDs (extra time; marks unrecoverable gaps)",
@@ -16095,6 +16124,10 @@ static STUDIO_INTS: &[(&str, &str, i64, Unit, Rule)] = &[
         ("subtitle_search.workers", "Subtitle workers (zero uses all cores)", 0, Unit::Count, Rule::NonNegative),
         ("subtitle_search.timeout_ms", "Subtitle service timeout", crate::subtitle_search::DEFAULT_TIMEOUT_MS as i64, Unit::Milliseconds, Rule::Positive),
         ("subtitle_search.max_bytes", "Subtitle response size (zero follows memory policy)", 0, Unit::Bytes, Rule::NonNegative),
+        ("offline_translation.beam_width", "Offline translation search beam width", crate::offline_translation::DEFAULT_BEAM_WIDTH as i64, Unit::Count, Rule::BoundedInt { min: 1, max: 32 }),
+        ("offline_translation.workers", "Offline translation workers (zero uses all cores)", 0, Unit::Count, Rule::NonNegative),
+        ("offline_translation.max_input_bytes", "Offline translation input size limit in bytes (zero follows memory policy)", 0, Unit::Bytes, Rule::NonNegative),
+        ("offline_translation.max_model_bytes", "Offline translation model cache limit in bytes (zero follows memory policy)", 0, Unit::Bytes, Rule::NonNegative),
         ("render_delay.delay_ms", "Render delay in milliseconds", 0, Unit::Milliseconds, Rule::NonNegative),
         ("render_delay.delay_frames", "Render delay in frames", 0, Unit::Count, Rule::NonNegative),
         ("render_delay.frame_rate_num", "Render delay frame rate numerator", 30, Unit::FramesPerSecond, Rule::Positive),
@@ -17118,6 +17151,8 @@ pub fn setting_category(key: &str) -> &'static str {
         || key == "watch_state"
         || key == "subtitle_search"
         || key.starts_with("subtitle_search.")
+        || key == "offline_translation"
+        || key.starts_with("offline_translation.")
         || key == "media_version_grouping"
         || key == "actor_director_tag_search"
         || key.starts_with("library.credits.")

@@ -4,7 +4,7 @@
   "id": "widget.disc-library.operations",
   "surface_identity": "page.disc-library.operations",
   "title": "Operations",
-  "content_digest": "sha256:f8b5af5a532ec7d40429b1d44af2d68de0690c41fdea2abe974bc017731777be",
+  "content_digest": "sha256:e716651b01f4d234bf29571f23aeda54d4bc84b62903be320e404663a7c516fc",
   "controls": {
     "teletext_subtitles": {
       "label": "Teletext subtitles",
@@ -5500,6 +5500,40 @@
         "workers:uint",
         "resource_mode:choice:auto|standard|performance|yolo",
         "overwrite:bool"
+      ]
+    },
+    "offline_translation": {
+      "label": "Offline translation",
+      "description": "Offline text translation with Unicode segmentation, language detection, multicore batching, and local models.",
+      "actions": [
+        "translate",
+        "batch",
+        "segment",
+        "detect",
+        "models",
+        "inspect"
+      ],
+      "fields": [
+        "text:text",
+        "source:path",
+        "output:path",
+        "source_language:text",
+        "target_language:text",
+        "format:choice:auto|text|json|jsonl|tsv|csv",
+        "model_dir:path",
+        "model_paths:text",
+        "glossary_path:path",
+        "glossary:text",
+        "preserve_formatting:bool",
+        "use_pivot:bool",
+        "beam_width:uint",
+        "tm_threshold:float",
+        "max_input_bytes:uint",
+        "max_model_bytes:uint",
+        "workers:uint",
+        "resource_mode:choice:auto|standard|performance|yolo",
+        "overwrite:bool",
+        "clear_cache:bool"
       ]
     }
   }

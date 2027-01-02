@@ -7152,6 +7152,7 @@ pub fn operation_arguments(name: &str, args: &[String]) -> R<String> {
             | "podcast_manager"
             | "color_scopes"
             | "teletext_subtitles"
+            | "offline_translation"
             | "caption_burn_in"
             | "teleprompter_overlay"
             | "spherical_video"
@@ -8376,6 +8377,9 @@ fn operation_defaults_inner(
     if name == "teletext_subtitles" {
         teletext_config(&Value::Object(values.clone()))?;
     }
+    if name == "offline_translation" {
+        disc_library::offline_translation::validate_defaults(&values)?;
+    }
     if name == "caption_burn_in" {
         crate::caption_burn_in::validate_saved_defaults(&values)?;
     }
@@ -8567,6 +8571,11 @@ pub(crate) fn validate_dotted_operation_setting(
 ) -> R<()> {
     if key == "subtitle_search.language" {
         disc_library::subtitle_search::language_tag(value.as_text().ok_or("Expected a language code")?)?;
+    }
+    if let Some(field) = key.strip_prefix("offline_translation.") {
+        let mut map = serde_json::Map::new();
+        map.insert(field.to_owned(), value.to_json());
+        disc_library::offline_translation::validate_defaults(&map)?;
     }
     if let Some(field) = key.strip_prefix("audio_track_splitter.") {
         crate::audio_track_splitter::validate_default_field(field, value.to_json())?;
@@ -9063,6 +9072,11 @@ pub fn operation_cancellable(
         "teletext_subtitles" => {
             let x = operation_input(name, input, false)?;
             teletext_operation(&x, cancel)
+        }
+        "offline_translation" => {
+            sync_memory_budget_settings()?;
+            let x = operation_input(name, input, false)?;
+            disc_library::offline_translation::operation(&x, cancel)
         }
         "generation_loss_detection" => {
             sync_memory_budget_settings()?;
@@ -10221,6 +10235,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
                 | "faded_color_restoration"
                 | "live_private_data_redaction"
                 | "teletext_subtitles"
+                | "offline_translation"
                 | "combing_detection"
                 | "silence_splitting"
                 | "caption_burn_in"
@@ -10644,6 +10659,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
         "dvd_remote" => Some("dvd_remote."),
         "watch_state" => Some("watch_state."),
         "subtitle_search" => Some("subtitle_search."),
+        "offline_translation" => Some("offline_translation."),
         "delivery_presets" => Some("delivery_presets."),
         "output_projector" if output_projector_action != "configure" => Some("output_projector."),
         "captions" => Some("captions."),
@@ -12020,6 +12036,11 @@ fn run_operation_inner(
         "teletext_subtitles" => {
             let token = crate::net::operation_token().unwrap_or_default();
             teletext_operation(&x, &token)
+        }
+        "offline_translation" => {
+            sync_memory_budget_settings()?;
+            let token = crate::net::operation_token().unwrap_or_default();
+            disc_library::offline_translation::operation(&x, &token)
         }
         "motion_tracking_masks" => {
             sync_memory_budget_settings()?;

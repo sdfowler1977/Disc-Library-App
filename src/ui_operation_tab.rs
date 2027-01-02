@@ -14878,6 +14878,121 @@ fn operation_result_lines(
                 return Some((lines, "Details"));
             }
         }
+        if kind == "offline_translation" {
+            let mut lines = Vec::new();
+            let act = resp["action"].as_str().unwrap_or("translate");
+            match act {
+                "translate" => {
+                    let src_l = resp["source_language"].as_str().unwrap_or("?");
+                    let tgt_l = resp["target_language"].as_str().unwrap_or("?");
+                    let method = resp["method"].as_str().unwrap_or("phrase_lattice");
+                    let sents = resp["sentence_count"].as_u64().unwrap_or(0);
+                    let cov = resp["coverage_ratio"].as_f64().unwrap_or(0.0) * 100.0;
+                    let workers = resp["workers_used"].as_u64().unwrap_or(1);
+                    lines.push(format!(
+                        "{src_l} -> {tgt_l}  ·  {method}  ·  {sents} sentences  ·  {cov:.1}% coverage  ·  {workers} workers"
+                    ));
+                    if let Some(path) = resp["output"].as_str() {
+                        let bytes = resp["output_bytes"].as_u64().unwrap_or(0);
+                        lines.push(format!("Saved {path}  ·  {bytes} bytes"));
+                    }
+                    if let Some(text) = resp["translated_text"].as_str() {
+                        for row in text.lines().take(24) {
+                            lines.push(row.to_owned());
+                        }
+                    }
+                    if let Some(unknowns) = resp["unknown_words"].as_array() {
+                        if !unknowns.is_empty() {
+                            let sample: Vec<&str> = unknowns
+                                .iter()
+                                .filter_map(OperationValue::as_str)
+                                .take(8)
+                                .collect();
+                            lines.push(format!("Untranslated words: {}", sample.join(", ")));
+                        }
+                    }
+                }
+                "batch" => {
+                    let items = resp["item_count"].as_u64().unwrap_or(0);
+                    let sents = resp["sentence_count"].as_u64().unwrap_or(0);
+                    let cov = resp["coverage_ratio"].as_f64().unwrap_or(0.0) * 100.0;
+                    let workers = resp["workers_used"].as_u64().unwrap_or(1);
+                    lines.push(format!(
+                        "Batch {items} items  ·  {sents} sentences  ·  {cov:.1}% coverage  ·  {workers} workers"
+                    ));
+                    if let Some(path) = resp["output"].as_str() {
+                        let bytes = resp["output_bytes"].as_u64().unwrap_or(0);
+                        lines.push(format!("Saved {path}  ·  {bytes} bytes"));
+                    }
+                    if let Some(arr) = resp["translations"].as_array() {
+                        for (idx, item) in arr.iter().take(16).enumerate() {
+                            if let Some(s) = item.as_str() {
+                                lines.push(format!("[{}] {}", idx + 1, s));
+                            }
+                        }
+                    }
+                }
+                "segment" => {
+                    let sents = resp["sentence_count"].as_u64().unwrap_or(0);
+                    let lang = resp["detected_language"].as_str().unwrap_or("und");
+                    lines.push(format!("{sents} sentences  ·  detected {lang}"));
+                    if let Some(arr) = resp["sentences"].as_array() {
+                        for item in arr.iter().take(20) {
+                            let idx = item["index"].as_u64().unwrap_or(0) + 1;
+                            let text = item["text"].as_str().unwrap_or("");
+                            lines.push(format!("{idx}. {text}"));
+                        }
+                    }
+                }
+                "detect" => {
+                    if let Some(arr) = resp["results"].as_array() {
+                        lines.push(format!("Detected {} items", arr.len()));
+                        for item in arr.iter().take(16) {
+                            let idx = item["index"].as_u64().unwrap_or(0) + 1;
+                            let lang = item["language"].as_str().unwrap_or("und");
+                            let conf = item["confidence"].as_f64().unwrap_or(0.0) * 100.0;
+                            lines.push(format!("[{idx}] {lang} ({conf:.1}%)"));
+                        }
+                    } else {
+                        let lang = resp["language"].as_str().unwrap_or("und");
+                        let name = resp["name"].as_str().unwrap_or("");
+                        let conf = resp["confidence"].as_f64().unwrap_or(0.0) * 100.0;
+                        let script = resp["script"].as_str().unwrap_or("latin");
+                        lines.push(format!("{name} ({lang})  ·  {conf:.1}%  ·  script {script}"));
+                    }
+                }
+                "models" => {
+                    let langs = resp["builtin_languages"].as_array().map_or(0, Vec::len);
+                    let cached = resp["cached_models"].as_array().map_or(0, Vec::len);
+                    let resident = resp["resident_cache_bytes"].as_u64().unwrap_or(0);
+                    let mode = resp["resource_mode"].as_str().unwrap_or("standard");
+                    lines.push(format!(
+                        "Built-in languages: {langs}  ·  cached models: {cached} ({resident} B)  ·  mode {mode}"
+                    ));
+                    if let Some(arr) = resp["cached_models"].as_array() {
+                        for m in arr.iter().take(12) {
+                            let name = m["name"].as_str().unwrap_or("pack");
+                            let fmt = m["format"].as_str().unwrap_or("");
+                            let entries = m["entry_count"].as_u64().unwrap_or(0);
+                            lines.push(format!("Cached: {name} ({fmt}, {entries} entries)"));
+                        }
+                    }
+                }
+                _ => {
+                    let kind_label = resp["kind"].as_str().unwrap_or("document");
+                    lines.push(format!("Inspected {kind_label}"));
+                    if let Some(sents) = resp["sentence_count"].as_u64() {
+                        lines.push(format!("Sentences: {sents}  ·  bytes: {}", resp["bytes"]));
+                    } else if let Some(name) = resp["model"]["name"].as_str() {
+                        lines.push(format!(
+                            "Model {name}  ·  entries: {}  ·  memory: {}",
+                            resp["model"]["entry_count"], resp["model"]["memory_sentence_count"]
+                        ));
+                    }
+                }
+            }
+            return Some((lines, "Translation"));
+        }
         if kind == "teletext_subtitles" {
             let mut lines = Vec::new();
             if let Some(path) = resp["output"].as_str() {
@@ -15669,6 +15784,7 @@ fn operation_result_lines(
                 | "ab_compare"
                 | "color_scopes"
                 | "teletext_subtitles"
+                | "offline_translation"
                 | "caption_burn_in"
                 | "teleprompter_overlay"
                 | "clip_color_match"
@@ -16746,6 +16862,7 @@ struct OperationPanel {
     phaser_stop: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     bloom_cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     subtitle_cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    translation_cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     quality: Option<std::sync::Arc<crate::scene_cut::target_quality::Progress>>,
     restoration: Option<std::sync::Arc<crate::engine_cli::keyframe_media::Progress>>,
     redaction_stop: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
@@ -16805,6 +16922,9 @@ impl Drop for OperationPanel {
             cancel.store(true, std::sync::atomic::Ordering::Release);
         }
         if let Some(stop) = &self.subtitle_cancel {
+            stop.store(true, std::sync::atomic::Ordering::Release);
+        }
+        if let Some(stop) = &self.translation_cancel {
             stop.store(true, std::sync::atomic::Ordering::Release);
         }
         if let Some(progress) = &self.generation {
@@ -16989,6 +17109,7 @@ impl Default for OperationPanel {
             phaser_stop: None,
             bloom_cancel: None,
             subtitle_cancel: None,
+            translation_cancel: None,
             quality: None,
             restoration: None,
             redaction_stop: None,
@@ -17150,6 +17271,26 @@ impl OperationPanel {
                 "name:text" => !matches!(self.action, "list" | "clear"),
                 "output:path" | "overwrite:bool" => self.action == "export",
                 _ => self.action == "set",
+            });
+            return fields;
+        }
+        if self.kind == "offline_translation" {
+            fields.retain(|spec| match spec.split(':').next() {
+                Some("output" | "overwrite") => matches!(self.action, "translate" | "batch"),
+                Some("format") => matches!(self.action, "translate" | "batch"),
+                Some("target_language" | "glossary_path" | "glossary" | "use_pivot" | "beam_width" | "tm_threshold") => {
+                    matches!(self.action, "translate" | "batch")
+                }
+                Some("model_dir" | "model_paths" | "max_model_bytes") => {
+                    matches!(self.action, "translate" | "batch" | "models" | "inspect")
+                }
+                Some("clear_cache") => self.action == "models",
+                Some("text" | "source") => self.action != "models",
+                Some("source_language" | "preserve_formatting") => {
+                    matches!(self.action, "translate" | "batch" | "segment" | "inspect")
+                }
+                Some("workers") => matches!(self.action, "translate" | "batch"),
+                _ => true,
             });
             return fields;
         }
@@ -18911,6 +19052,7 @@ impl OperationPanel {
                 | "color_scopes"
                 | "rolling_shutter"
                 | "teletext_subtitles"
+                | "offline_translation"
                 | "faded_color_restoration"
                 | "combing_detection"
                 | "silence_splitting"
@@ -21450,6 +21592,13 @@ impl App {
             }
             return Ok(());
         }
+        if key == "op:cancel-translation" {
+            if let Some(stop) = &self.operation.translation_cancel {
+                stop.store(true, std::sync::atomic::Ordering::Release);
+                self.operation.result = "Cancelling translation…".into();
+            }
+            return Ok(());
+        }
         if key == "op:cancel-stereo" {
             if let Some(cancel) = &self.operation.stereo_cancel {
                 cancel.store(true, std::sync::atomic::Ordering::Release);
@@ -22184,6 +22333,10 @@ impl App {
                 self.operation.workers.clear();
                 self.operation.output.clear();
                 "inspect"
+            } else if value == "offline_translation" {
+                self.operation.workers.clear();
+                self.operation.output.clear();
+                "translate"
             } else if value == "preview_viewport" || value == "dvd_remote" {
                 "inspect"
             } else if value == "color_scopes" {
@@ -22371,6 +22524,7 @@ impl App {
                     | "teleprompter_overlay"
                     | "replay_gain_tagging"
                     | "teletext_subtitles"
+                    | "offline_translation"
             ) {
                 crate::engine_cli::operation_input(value, "{}", true)?
             } else {
@@ -24809,6 +24963,13 @@ impl App {
                     });
                     let _ = tx.send(result);
                 });
+            } else if name == "offline_translation" {
+                let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+                self.operation.translation_cancel = Some(cancel.clone());
+                thread::spawn(move || {
+                    let _ = tx
+                        .send(crate::engine_cli::operation_cancellable(&name, &payload, &cancel));
+                });
             } else if name == "audio_vibrato" {
                 let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
                 self.operation.vibrato_cancel = Some(cancel.clone());
@@ -25219,6 +25380,22 @@ impl App {
             match key {
                 "root" => "Choose a library folder".into(),
                 "workers" if default == 0 => "Automatic (0)".into(),
+                _ => format!("Default   {default}"),
+            }
+        } else if self.operation.kind == "offline_translation" {
+            let default = &self.operation.remap_defaults[key];
+            match key {
+                "text" => "Enter text to translate, segment, or detect".into(),
+                "source" => "Text, batch, or local model file".into(),
+                "output" => "Optional output file path".into(),
+                "model_dir" => "Optional folder of local models/glossaries".into(),
+                "model_paths" => "Comma-separated local model/glossary paths".into(),
+                "glossary_path" => "Optional .tsv/.csv/.json/.tmx/.po glossary".into(),
+                "glossary" => "Optional inline overrides (source=target; ...)".into(),
+                "workers" | "max_input_bytes" | "max_model_bytes" if default == 0 => {
+                    "Automatic (0)".into()
+                }
+                _ if default.is_string() => default.as_str().unwrap().into(),
                 _ => format!("Default   {default}"),
             }
         } else if self.operation.kind == "teletext_subtitles" {
@@ -26435,6 +26612,7 @@ impl App {
                 self.operation.phaser_stop = None;
                 self.operation.bloom_cancel = None;
                 self.operation.subtitle_cancel = None;
+                self.operation.translation_cancel = None;
                 self.operation.quality = None;
                 self.operation.restoration = None;
                 self.operation.redaction_stop = None;
@@ -27857,6 +28035,9 @@ impl App {
             if self.operation.kind == "replay_gain_tagging" {
                 let step = (width - 340) / 5;
                 (5, step - 8, 36, step, 44)
+            } else if self.operation.kind == "offline_translation" {
+                let bw = ((width - 384) / 6).clamp(86, 122);
+                (6, bw, 36, bw + 6, 44)
             } else if self.operation.kind == "teletext_subtitles" {
                 let bw = ((width - 344) / 3).clamp(144, 190);
                 (3, bw, 36, bw + 8, 44)
@@ -28012,6 +28193,12 @@ impl App {
                 ("teletext_subtitles", "inspect") => "Subtitle pages",
                 ("teletext_subtitles", "extract") => "Subtitle file",
                 ("teletext_subtitles", "embed") => "Embedded track",
+                ("offline_translation", "translate") => "Translate",
+                ("offline_translation", "batch") => "Batch",
+                ("offline_translation", "segment") => "Segment",
+                ("offline_translation", "detect") => "Detect",
+                ("offline_translation", "models") => "Models",
+                ("offline_translation", "inspect") => "Inspect",
                 ("caption_burn_in", "report") => "Report",
                 ("caption_burn_in", "preview") => "Preview",
                 ("caption_burn_in", "burn") => "Burn",
@@ -28743,6 +28930,8 @@ impl App {
                         ("teletext_subtitles", "boxes") => "Display rows".into(),
                         ("teletext_subtitles", "timeline") => "Time origin".into(),
                         ("teletext_subtitles", "resource_mode") => "Resource mode".into(),
+                        ("offline_translation", "format") => "Batch/output format".into(),
+                        ("offline_translation", "resource_mode") => "Resource mode".into(),
                         ("caption_burn_in", "codec") => "Video codec".into(),
                         ("caption_burn_in", "rate_control") => "Rate control".into(),
                         ("library_export", "target") => "Library layout".into(),
@@ -28973,6 +29162,7 @@ impl App {
                     || self.operation.kind == "replay_gain_tagging"
                     || self.operation.kind == "audio_declipping"
                     || self.operation.kind == "teletext_subtitles"
+                    || self.operation.kind == "offline_translation"
                     || (self.operation.kind == "streaming_outputs" && key == "protocol")
                     || (self.operation.kind == "music_video_rip" && key == "lyrics_source")
                     || (self.operation.kind == "library_export" && key == "collision")
@@ -29109,6 +29299,19 @@ impl App {
                         match *choice {
                             "analyze" => "Analyze", "constant" => "Shift", "drift" => "Drift",
                             "auto" => "Auto", "manual" => "Manual", "region" => "Region",
+                            other => other,
+                        }
+                    } else if self.operation.kind == "offline_translation" {
+                        match *choice {
+                            "auto" => "Auto",
+                            "text" => "Text",
+                            "json" => "JSON",
+                            "jsonl" => "JSONL",
+                            "tsv" => "TSV",
+                            "csv" => "CSV",
+                            "standard" => "Std",
+                            "performance" => "Perf",
+                            "yolo" => "YOLO",
                             other => other,
                         }
                     } else if self.operation.kind == "teletext_subtitles" {
@@ -29448,6 +29651,7 @@ impl App {
                                     | "lip_sync_correction"
                                     | "teleprompter_overlay"
                                     | "teletext_subtitles"
+                                    | "offline_translation"
                                     | "faded_color_restoration"
                                     | "combing_detection"
                             ) && self.operation.field(key).is_empty()
@@ -29564,6 +29768,24 @@ impl App {
                         "grain_ms" => "Audio grain (ms)", "search_ms" => "Waveform search (ms)",
                         "fade_ms" => "Segment fade (ms)",
                         "workers" => "CPU workers", _ => key,
+                    }.to_owned()
+                } else if self.operation.kind == "offline_translation" {
+                    match key {
+                        "text" => "Input text",
+                        "source" => "Input file",
+                        "output" => "Output file",
+                        "source_language" => "Source language (auto or BCP-47)",
+                        "target_language" => "Target language (BCP-47)",
+                        "model_dir" => "Local models folder",
+                        "model_paths" => "Local model/dictionary files",
+                        "glossary_path" => "Glossary file",
+                        "glossary" => "Inline glossary (source=target)",
+                        "beam_width" => "Beam width (1–32)",
+                        "tm_threshold" => "TM fuzzy threshold (0–1)",
+                        "max_input_bytes" => "Input memory limit (bytes, 0 = auto)",
+                        "max_model_bytes" => "Model memory limit (bytes, 0 = auto)",
+                        "workers" => "CPU workers (0 = auto)",
+                        _ => key,
                     }.to_owned()
                 } else if self.operation.kind == "teletext_subtitles" {
                     match key {
@@ -30184,6 +30406,7 @@ impl App {
                     | "audio_dereverberation"
                     | "lip_sync_correction"
                     | "teletext_subtitles"
+                    | "offline_translation"
                     | "faded_color_restoration"
                     | "combing_detection"
                     | "audio_tremolo"
@@ -30429,6 +30652,8 @@ impl App {
             self.btn(c, x + 198, submit_y, 160, 40, "op:cancel-audio", "Cancel", 0);
         } else if self.operation.subtitle_cancel.is_some() {
             self.btn(c, x + 198, submit_y, 160, 40, "op:cancel-subtitles", "Cancel", 0);
+        } else if self.operation.translation_cancel.is_some() {
+            self.btn(c, x + 198, submit_y, 160, 40, "op:cancel-translation", "Cancel", 0);
         } else if self.operation.vibrato_cancel.is_some() {
             self.btn(c, x + 198, submit_y, 160, 40, "op:cancel-vibrato", "Cancel vibrato", 0);
         } else if self.operation.stereo_cancel.is_some() {

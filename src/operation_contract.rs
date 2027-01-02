@@ -1296,8 +1296,65 @@ fn properties_audio_bitcrusher(_name: &str, props: &mut Value) {
     }
 }
 
+#[inline(never)]
+fn properties_offline_translation(_name: &str, props: &mut Value) {
+    props["action"] = json!({
+        "type": "string",
+        "enum": ["translate", "batch", "segment", "detect", "models", "inspect"],
+        "description": "Operation mode: translate single text/file, batch translate multiple items, segment sentences, detect language, manage local models, or inspect a file/model."
+    });
+    props["text"] = json!({"type": "string", "description": "Inline UTF-8 text input."});
+    props["texts"] = json!({
+        "type": "array",
+        "items": {"type": "string"},
+        "description": "Batch list of UTF-8 strings to translate or detect in parallel."
+    });
+    for key in ["source", "output", "model_dir", "glossary_path"] {
+        props[key] = json!({"type": "string"});
+    }
+    props["model_paths"] = json!({
+        "anyOf": [
+            {"type": "string"},
+            {"type": "array", "items": {"anyOf": [
+                {"type": "string", "minLength": 1},
+                {"type": "object", "required": ["path"], "additionalProperties": false, "properties": {"path": {"type": "string", "minLength": 1}}}
+            ]}}
+        ],
+        "description": "Optional local translation model or dictionary paths (.json, .tsv, .csv, .tmx, .po, .phrase-table, .ifo)."
+    });
+    props["glossary"] = json!({
+        "anyOf": [
+            {"type": "string"},
+            {"type": "object", "additionalProperties": {"type": "string"}},
+            {"type": "array", "items": {
+                "type": "object",
+                "required": ["source", "target"],
+                "additionalProperties": false,
+                "properties": {
+                    "source": {"type": "string", "minLength": 1},
+                    "target": {"type": "string", "minLength": 1}
+                }
+            }}
+        ],
+        "description": "Optional inline term overrides as {source: target}, [{source, target}], or source=target lines."
+    });
+    props["source_language"] = json!({"type": "string", "description": "BCP-47 source language code or \"auto\"."});
+    props["target_language"] = json!({"type": "string", "description": "BCP-47 target language code."});
+    props["format"] = json!({"type": "string", "enum": ["auto", "text", "json", "jsonl", "tsv", "csv"]});
+    props["beam_width"] = json!({"type": "integer", "minimum": 1, "maximum": 32});
+    props["tm_threshold"] = json!({"type": "number", "minimum": 0, "maximum": 1});
+    props["workers"] = json!({"type": "integer", "minimum": 0, "maximum": u32::MAX});
+    props["max_input_bytes"] = json!({"type": "integer", "minimum": 0});
+    props["max_model_bytes"] = json!({"type": "integer", "minimum": 0});
+    props["resource_mode"] = json!({"type": "string", "enum": ["auto", "standard", "performance", "yolo"]});
+    for key in ["preserve_formatting", "use_pivot", "overwrite", "clear_cache"] {
+        props[key] = json!({"type": "boolean"});
+    }
+}
+
 static OPERATION_PROPERTY_PATCHERS: &[(&str, fn(&str, &mut Value))] = &[
     ("subtitle_search", properties_subtitle_search),
+    ("offline_translation", properties_offline_translation),
     ("audio_bitcrusher", properties_audio_bitcrusher),
     ("teletext_subtitles", properties_teletext_subtitles),
     (
@@ -1443,6 +1500,8 @@ fn direct(name: &str, description: &str, defaults: &str) -> Value {
     properties(name, props);
     if name == "subtitle_search" {
         schema["required"] = json!(["source"]);
+        schema["additionalProperties"] = json!(false);
+    } else if name == "offline_translation" {
         schema["additionalProperties"] = json!(false);
     } else if name == "watch_state" {
         schema["required"] = json!(["action"]);

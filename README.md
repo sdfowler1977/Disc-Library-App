@@ -268,6 +268,25 @@ In **Operations → Playback preview thumbnails**, choose a video source and run
 
 A preview set lives in `output_dir` (or `<stem>_previews` beside the source when empty) and stores chapter thumbnails (when `chapter_thumbnails` is enabled), interval thumbnails across `start_ms..end_ms`, and a local cache index (`preview_index.json` by default) that binds the cached images to a non-identifying SHA-256 hash of the source media bytes without persisting source paths, output paths, generation timestamps, or user/creator metadata. Images are rendered across the active multicore compute topology with hardware and CPU vector accelerators enabled by default (and deterministic scalar CPU fallback when accelerators are explicitly disabled), encoded through the built-in PNG, JPEG, or WebP encoders, and verified by full image decoding on `status`, `lookup`, `export`, `regenerate`, and player loading. Missing, truncated, or corrupt thumbnails mark the set incomplete and are replaced atomically on `regenerate`. Generation, sheet export, and player LRU caching reserve exact working-set host memory leases through the shared memory budget ledger (`Standard`, `Performance`, and `YOLO` modes; `playback_preview_thumbnails.cache_max_bytes` uses automatic headroom at `0`).
 
+### Offline Text Translation
+
+Open **Operations → Offline translation**, run `--offline-translation` on the command line, or call `offline_translation` over JSON-RPC/MCP to translate text and documents completely offline in pure Rust with zero network transmission of user text.
+
+Supported actions are `translate`, `batch`, `segment`, `detect`, `models`, and `inspect`. All request fields inherit defaults from the `offline_translation.*` settings namespace (`source_language`, `target_language`, `format`, `model_dir`, `glossary_path`, `preserve_formatting`, `use_pivot`, `beam_width`, `tm_threshold`, `max_input_bytes`, `max_model_bytes`, `workers`, and `resource_mode`).
+
+- **Unicode segmentation & formatting preservation**: Splits sentences across Latin, Cyrillic, Greek, Arabic, Hebrew, CJK, Hangul, Devanagari, and Thai scripts while keeping abbreviations, decimals, ellipses, paragraph breaks, URLs, email addresses, inline code, and format placeholders intact.
+- **Built-in & user-supplied local models**: Ships built-in curated phrase tables and bilingual lexicons covering 12 languages (`en`, `es`, `fr`, `de`, `it`, `pt`, `nl`, `ru`, `ja`, `zh`, `ko`, `ar`) with morphological fallback, syntactic transfer, and optional English pivoting, and loads reusable local packs from `model_dir`, `model_paths`, or `glossary_path` in JSON pack (including optional local neural encoder-decoder weights), TSV/CSV glossary, TMX translation memory, Gettext PO, Moses phrase table, and StarDict (`.ifo`/`.idx`/`.dict`) formats.
+- **Multicore batch translation & bounded memory**: Translates multi-sentence documents and `batch` arrays or `.txt`/`.json`/`.jsonl`/`.tsv`/`.csv` files across available CPU cores with deterministic ordering, cooperative cancellation, and an LRU model cache bounded by the active memory budget (`auto`, `standard`, `performance`, or `yolo`).
+
+Example CLI usage:
+
+```sh
+disc-library --offline-translation '{"action":"translate","text":"Good morning! The local engine works quickly.","target_language":"es"}'
+disc-library --offline-translation '{"action":"batch","texts":["Hello world.","Thank you very much."],"source_language":"en","target_language":"fr"}'
+disc-library --offline-translation '{"action":"segment","text":"Dr. Smith visited Paris. He arrived at 3.14 p.m.!"}'
+disc-library --offline-translation '{"action":"models","model_dir":"/path/to/local-models"}'
+```
+
 ### Headless Server & Automation (MCP / ACP / A2A)
 
 Start the local headless server (default port `18767` for desktop service, `18768` for `disc-node` worker):

@@ -93,6 +93,7 @@ pub mod desktop_audio_loopback;
 pub mod captions_engine;
 pub mod subtitle_search;
 pub mod teletext_subtitles;
+pub mod offline_translation;
 pub mod chroma_key;
 pub mod cd_rip;
 pub mod disc_mastering;
