@@ -8817,7 +8817,16 @@ impl State {
 fn inspect(p: &Path) -> R<V> {
     let i = match media::probe(p) {
         Ok(i)=>i,
-        Err(e)=>return crate::queue::source_metadata(p).map_err(|_|e),
+        Err(e)=>return crate::queue::source_metadata(p).map_err(|meta_err| {
+            if matches!(
+                crate::media_pipeline::source::detect(p),
+                Ok(crate::media_pipeline::source::SourceKind::Wav)
+            ) {
+                meta_err
+            } else {
+                e
+            }
+        }),
     };
     Ok(
         json!({"width":i.size.0,"height":i.size.1,"duration":i.ticks as f64/1e7,"frame_rate":[i.fps.0,i.fps.1],"pixel_aspect":[i.par.0,i.par.1],"video":if i.video==0x34363248{"h264".into()}else{format!("{:08x}",i.video)},"audio":if i.audio==0x1610{"aac".into()}else{format!("{:08x}",i.audio)}}),
