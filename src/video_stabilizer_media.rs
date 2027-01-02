@@ -201,6 +201,7 @@ fn open_mp4_decoder(video: &Mp4Track) -> R<Mp4DecoderKind> {
         "v210" => Ok(Mp4DecoderKind::V210(mp4_color_meta(video))),
         "b64a" => Ok(Mp4DecoderKind::B64a),
         "apch" | "apcn" | "apcs" | "apco" => Ok(Mp4DecoderKind::ProRes),
+        "vp08" => Ok(Mp4DecoderKind::Vp8),
         "png " => Ok(Mp4DecoderKind::Png),
         other => {
             if let Some(chroma) = crate::footage::yuv16_chroma_for_fourcc(other.as_bytes()) {
@@ -590,7 +591,16 @@ impl FrameReader for Mp4FrameReader {
                 }
                 Ok(Some(rgb))
             }
-            Mp4DecoderKind::Vp8 | Mp4DecoderKind::Vp9(_) | Mp4DecoderKind::Av1(_) => {
+            Mp4DecoderKind::Vp8 => {
+                self.read_sample_leased(target)?;
+                let (fw, fh, y, u, v) =
+                    crate::media_pipeline::vp8::decode_vp8_keyframe(&self.sample_buf)?;
+                if (fw, fh) != (self.width, self.height) {
+                    return Err("VP8 picture dimensions differ from track".into());
+                }
+                Ok(Some(color::yuv420p_to_rgb24(&y, &u, &v, self.width, self.height)?))
+            }
+            Mp4DecoderKind::Vp9(_) | Mp4DecoderKind::Av1(_) => {
                 Err("Unexpected MP4 decoder".into())
             }
         }

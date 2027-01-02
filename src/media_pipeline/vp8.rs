@@ -1557,6 +1557,15 @@ fn decode_coeff_block(
 
 /// Pure-Rust RFC 6386 VP8 keyframe decoder returning `(width, height, y, u, v)` YUV420p planes.
 pub fn decode_vp8_keyframe(data: &[u8]) -> Result<(usize, usize, Vec<u8>, Vec<u8>, Vec<u8>), String> {
+    let (w, h, _q, y, u, v) = decode_vp8_keyframe_with_qindex(data)?;
+    Ok((w, h, y, u, v))
+}
+
+/// Pure-Rust RFC 6386 VP8 keyframe decoder returning `(width, height, y_ac_qi, y, u, v)`
+/// where `y_ac_qi` is the 7-bit base quantizer index (`0..=127`) parsed from the frame header.
+pub fn decode_vp8_keyframe_with_qindex(
+    data: &[u8],
+) -> Result<(usize, usize, u8, Vec<u8>, Vec<u8>, Vec<u8>), String> {
     if data.len() < 12 {
         return Err("Truncated VP8 frame".into());
     }
@@ -1870,5 +1879,5 @@ pub fn decode_vp8_keyframe(data: &[u8]) -> Result<(usize, usize, Vec<u8>, Vec<u8
         out_u[r * cw..(r + 1) * cw].copy_from_slice(&rec_u[r * coded_cw..r * coded_cw + cw]);
         out_v[r * cw..(r + 1) * cw].copy_from_slice(&rec_v[r * coded_cw..r * coded_cw + cw]);
     }
-    Ok((w, h, out_y, out_u, out_v))
+    Ok((w, h, y_ac_qi.clamp(0, 127) as u8, out_y, out_u, out_v))
 }

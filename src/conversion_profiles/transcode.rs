@@ -1906,10 +1906,17 @@ impl Source {
                         }
                         Ok(())
                     }
-                    "apco" | "apcs" | "apcn" | "apch" | "AVdh" | "AVdn" | "FFV1" => {
+                    "apco" | "apcs" | "apcn" | "apch" | "AVdh" | "AVdn" | "FFV1" | "vp08" => {
                         for i in 0..v.sizes.len() {
                             let sample = mp4::read_sample(&mut file, v, i)?;
-                            if v.codec == "FFV1" {
+                            if v.codec == "vp08" {
+                                let (fw, fh, y, u, w_plane) =
+                                    crate::media_pipeline::vp8::decode_vp8_keyframe(&sample)?;
+                                if (fw, fh) != (self.width, self.height) {
+                                    return Err("VP8 picture size differs from track".into());
+                                }
+                                emit(i, Picture::Planar(&y, &u, &w_plane))?;
+                            } else if v.codec == "FFV1" {
                                 let (y, u, w_plane) = ffv1::decode_ffv1_frame(
                                     &v.avcc_record,
                                     &sample,
@@ -1995,6 +2002,15 @@ impl Source {
                                 return Err("Matroska AVC picture size differs from track".into());
                             }
                             emit(index, Picture::Planar(&frame.y, &frame.u, &frame.v))?;
+                            index += 1;
+                        }
+                        "V_VP8" => {
+                            let (fw, fh, y, u, w_plane) =
+                                crate::media_pipeline::vp8::decode_vp8_keyframe(&blk.data)?;
+                            if (fw, fh) != (self.width, self.height) {
+                                return Err("Matroska VP8 picture size differs from track".into());
+                            }
+                            emit(index, Picture::Planar(&y, &u, &w_plane))?;
                             index += 1;
                         }
                         "V_MPEGH/ISO/HEVC" => {

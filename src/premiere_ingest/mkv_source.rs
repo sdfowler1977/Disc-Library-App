@@ -333,6 +333,9 @@ enum MkvVideoDecoderState {
     Dnxhr {
         rank_to_decode: Vec<usize>,
     },
+    Vp8 {
+        rank_to_decode: Vec<usize>,
+    },
 }
 
 impl MkvVideoStream {
@@ -514,6 +517,16 @@ impl MkvVideoStream {
                 let (y, u, v) = decoded.to_yuv420p_8bit();
                 Ok(Some((decoded.width, decoded.height, y, u, v)))
             }
+            MkvVideoDecoderState::Vp8 { rank_to_decode } => {
+                let idx = *rank_to_decode
+                    .get(self.next_display_rank)
+                    .ok_or_else(|| "Matroska VP8 display index out of range".to_owned())?;
+                let frame_meta = self.frames[idx];
+                read_frame_into(&mut self.file, &frame_meta, &mut self.scratch)?;
+                let (w, h, y, u, v) =
+                    crate::media_pipeline::vp8::decode_vp8_keyframe(&self.scratch)?;
+                Ok(Some((w, h, y, u, v)))
+            }
         }
     }
 }
@@ -565,6 +578,7 @@ fn build_mkv_video_decoder(
         }
         "V_PRORES" => Ok((MkvVideoDecoderState::ProRes { rank_to_decode }, 4)),
         "V_DNXHR" | "V_DNXHD" => Ok((MkvVideoDecoderState::Dnxhr { rank_to_decode }, 4)),
+        "V_VP8" => Ok((MkvVideoDecoderState::Vp8 { rank_to_decode }, 4)),
         "V_QUICKTIME" | "V_MS/VFW/FOURCC" => {
             let fourcc = extract_mkv_private_fourcc(&video.codec_id, &video.codec_private);
             match fourcc.as_deref() {
