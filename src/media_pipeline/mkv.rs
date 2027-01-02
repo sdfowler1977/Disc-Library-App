@@ -1639,6 +1639,7 @@ pub struct MkvDemuxTrack {
     pub default_duration_ns: u64,
     pub width: u32,
     pub height: u32,
+    pub pixel_aspect: Option<(u32, u32)>,
     pub sample_rate: u32,
     pub channels: u16,
     pub bit_depth: u16,
@@ -1768,6 +1769,7 @@ fn parse_mkv_track_entries(tracks_payload: &[u8]) -> Vec<MkvDemuxTrack> {
                 default_duration_ns: 0,
                 width: 0,
                 height: 0,
+                pixel_aspect: None,
                 sample_rate: 48_000,
                 channels: 2,
                 bit_depth: 16,
@@ -1792,6 +1794,9 @@ fn parse_mkv_track_entries(tracks_payload: &[u8]) -> Vec<MkvDemuxTrack> {
                     0x536E => tr.name = String::from_utf8_lossy(body).into_owned(),
                     0x23E383 => tr.default_duration_ns = read_ebml_uint_slice(body),
                     0xE0 => {
+                        let mut display_w = 0u32;
+                        let mut display_h = 0u32;
+                        let mut display_unit = 0u64;
                         let mut vp = 0usize;
                         while let Some((vid, av)) = read_vint_id_slice(body, vp) {
                             let Some((vs, vd)) = read_vint_size_slice(body, av) else {
@@ -1803,9 +1808,24 @@ fn parse_mkv_track_entries(tracks_payload: &[u8]) -> Vec<MkvDemuxTrack> {
                             match vid {
                                 0xB0 => tr.width = read_ebml_uint_slice(&body[vd..ve]) as u32,
                                 0xBA => tr.height = read_ebml_uint_slice(&body[vd..ve]) as u32,
+                                0x54B0 => display_w = read_ebml_uint_slice(&body[vd..ve]) as u32,
+                                0x54BA => display_h = read_ebml_uint_slice(&body[vd..ve]) as u32,
+                                0x54B2 => display_unit = read_ebml_uint_slice(&body[vd..ve]),
                                 _ => {}
                             }
                             vp = ve;
+                        }
+                        if tr.width > 0 && tr.height > 0 && display_w > 0 && display_h > 0 {
+                            let par = super::containers::par_from_display_size(
+                                tr.width,
+                                tr.height,
+                                display_w,
+                                display_h,
+                                display_unit,
+                            );
+                            if par != (1, 1) {
+                                tr.pixel_aspect = Some(par);
+                            }
                         }
                     }
                     0xE1 => {
@@ -3624,6 +3644,7 @@ pub fn read_transport_subtitles(path: &Path) -> R<Vec<(MkvDemuxTrack, Vec<MkvBlo
                 default_duration_ns: 0,
                 width: 0,
                 height: 0,
+                pixel_aspect: None,
                 sample_rate: 0,
                 channels: 0,
                 bit_depth: 0,
