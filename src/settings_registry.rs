@@ -11791,7 +11791,7 @@ static STUDIO_SPECS_13: &[DescriptorSpec] = &[
     ),
     DescriptorSpec::new(
         "audio_stem_separation.stream_block_samples",
-        "Live filter block size; zero derives one from the transform",
+        "Streaming window/block size in samples; zero derives automatically",
         ValueType::Int,
         Unit::Count,
         DefaultSpec::Int(0),
