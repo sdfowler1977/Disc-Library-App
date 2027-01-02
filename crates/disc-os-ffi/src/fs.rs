@@ -302,6 +302,126 @@ pub fn atomic_move_no_replace(_part: &Path, _end: &Path) -> std::io::Result<()> 
     ))
 }
 
+/// Query the operating system for whether `dir` treats file names as
+/// case-sensitive.
+///
+/// Returns `Ok(Some(true))` when the directory distinguishes case,
+/// `Ok(Some(false))` when it compares file names case-insensitively, and
+/// `Ok(None)` when the platform or filesystem does not expose a direct
+/// per-directory case-sensitivity attribute.
+#[cfg(windows)]
+pub fn directory_is_case_sensitive(dir: &Path) -> std::io::Result<Option<bool>> {
+    use std::os::windows::ffi::OsStrExt;
+    use crate::win_kernel::CloseHandle;
+
+    const FILE_READ_ATTRIBUTES: u32 = 0x0080;
+    const FILE_SHARE_READ: u32 = 0x0000_0001;
+    const FILE_SHARE_WRITE: u32 = 0x0000_0002;
+    const FILE_SHARE_DELETE: u32 = 0x0000_0004;
+    const OPEN_EXISTING: u32 = 3;
+    const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+    const FILE_CASE_SENSITIVE_INFO: i32 = 23;
+    const FILE_CS_FLAG_CASE_SENSITIVE_DIR: u32 = 0x0000_0001;
+    const INVALID_HANDLE_VALUE: isize = -1;
+
+    #[repr(C)]
+    struct FileCaseSensitiveInfo {
+        flags: u32,
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn CreateFileW(
+            file_name: *const u16,
+            desired_access: u32,
+            share_mode: u32,
+            security_attributes: *mut core::ffi::c_void,
+            creation_disposition: u32,
+            flags_and_attributes: u32,
+            template_file: isize,
+        ) -> isize;
+
+        fn GetFileInformationByHandleEx(
+            file: *mut core::ffi::c_void,
+            file_information_class: i32,
+            file_information: *mut core::ffi::c_void,
+            buffer_size: u32,
+        ) -> i32;
+    }
+
+    let canonical = dir.canonicalize()?;
+    let mut wide: Vec<u16> = canonical.as_os_str().encode_wide().collect();
+    if wide.contains(&0) {
+        return Err(std::io::ErrorKind::InvalidInput.into());
+    }
+    wide.push(0);
+
+    // SAFETY: `wide` is a NUL-terminated UTF-16 path; the returned handle is
+    // closed unconditionally below when valid.
+    let handle = unsafe {
+        CreateFileW(
+            wide.as_ptr(),
+            FILE_READ_ATTRIBUTES,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            core::ptr::null_mut(),
+            OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS,
+            0,
+        )
+    };
+    if handle == 0 || handle == INVALID_HANDLE_VALUE {
+        return Err(std::io::Error::last_os_error());
+    }
+
+    let handle_ptr = handle as *mut core::ffi::c_void;
+    let mut info = FileCaseSensitiveInfo { flags: 0 };
+    // SAFETY: `handle_ptr` is an open directory handle and `info` has size 4
+    // bytes matching `FILE_CASE_SENSITIVE_INFO`.
+    let ok = unsafe {
+        GetFileInformationByHandleEx(
+            handle_ptr,
+            FILE_CASE_SENSITIVE_INFO,
+            (&mut info as *mut FileCaseSensitiveInfo).cast::<core::ffi::c_void>(),
+            core::mem::size_of::<FileCaseSensitiveInfo>() as u32,
+        )
+    };
+    // SAFETY: `handle_ptr` was returned by `CreateFileW` above and is closed once.
+    unsafe {
+        let _ = CloseHandle(handle_ptr);
+    }
+    if ok != 0 {
+        return Ok(Some((info.flags & FILE_CS_FLAG_CASE_SENSITIVE_DIR) != 0));
+    }
+    Ok(None)
+}
+
+/// Query the operating system for whether `dir` treats file names as
+/// case-sensitive (macOS).
+#[cfg(target_os = "macos")]
+pub fn directory_is_case_sensitive(dir: &Path) -> std::io::Result<Option<bool>> {
+    use std::{ffi::CString, os::unix::ffi::OsStrExt};
+    const PC_CASE_SENSITIVE: i32 = 11;
+    extern "C" {
+        fn pathconf(path: *const std::ffi::c_char, name: i32) -> std::ffi::c_long;
+    }
+    let c_path = CString::new(dir.as_os_str().as_bytes())
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
+    // SAFETY: `c_path` is a valid NUL-terminated path string.
+    let value = unsafe { pathconf(c_path.as_ptr(), PC_CASE_SENSITIVE) };
+    if value < 0 {
+        Ok(None)
+    } else {
+        Ok(Some(value != 0))
+    }
+}
+
+/// Query the operating system for whether `dir` treats file names as
+/// case-sensitive (platforms without a direct per-directory attribute query).
+#[cfg(not(any(windows, target_os = "macos")))]
+pub fn directory_is_case_sensitive(_dir: &Path) -> std::io::Result<Option<bool>> {
+    Ok(None)
+}
+
 /// Query free bytes available to the caller on the volume containing path.
 #[cfg(windows)]
 pub fn available_disk_bytes(path: &Path) -> Option<u64> {

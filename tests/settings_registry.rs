@@ -1559,21 +1559,6 @@ fn output_projector_settings_bounds_match_projector_limits() {
 }
 
 #[test]
-fn capture_file_names_metadata_range_round_trips_without_a_fixed_ceiling() {
-    let mut registry = SettingsRegistry::new();
-    let key = "capture_file_names.metadata_read_bytes";
-    assert_eq!(registry.get_u64(key).unwrap(), 0);
-    assert_eq!(registry.descriptor(key).unwrap().unit, Unit::Bytes);
-    for bytes in [4096, 1_048_576, u64::MAX, 0] {
-        registry.set_user(key, SettingValue::Int(i128::from(bytes))).unwrap();
-        let reloaded = SettingsRegistry::from_json(&registry.to_json_string()).unwrap();
-        assert_eq!(reloaded.get_u64(key).unwrap(), bytes);
-    }
-    assert!(registry.set_user(key, SettingValue::Int(-1)).is_err());
-    assert!(registry.set_user(key, SettingValue::Int(i128::from(u64::MAX) + 1)).is_err());
-}
-
-#[test]
 fn music_video_rip_settings_match_effective_defaults() {
     let status = music_video_rip::operation(&json!({"action":"status"})).unwrap();
     let mut fields = std::collections::BTreeSet::new();

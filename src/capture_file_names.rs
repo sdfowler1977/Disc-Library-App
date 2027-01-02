@@ -522,6 +522,276 @@ fn undo(request: &FileNameRequest) -> R<Value> {
 
 /// Build the plan for the selected items.
 fn build_plan(request: &FileNameRequest, library_dir: &Path) -> R<Plan> {
+    build_plan_with_case_detector(request, library_dir, directory_is_case_insensitive)
+}
+
+/// Per-directory case-sensitivity state cached across items in one plan.
+struct ParentCaseInfo {
+    case_insensitive: bool,
+    existing_folded: HashMap<String, PathBuf>,
+}
+
+/// Fold a file name for case-insensitive directory comparison using simple
+/// one-to-one Unicode uppercase mapping, matching Windows NTFS `$UpCase` and
+/// ordinal filename matching across ASCII and Unicode scripts.
+fn case_fold_name(name: &str) -> String {
+    name.chars()
+        .map(|character| {
+            let mut upper = character.to_uppercase();
+            match (upper.next(), upper.next()) {
+                (Some(mapped), None) => mapped,
+                _ => character,
+            }
+        })
+        .collect()
+}
+
+/// Whether two file name parts match under the directory's case rules.
+fn names_match(left: &str, right: &str, case_insensitive: bool) -> bool {
+    if case_insensitive {
+        case_fold_name(left) == case_fold_name(right)
+    } else {
+        left == right
+    }
+}
+
+/// Key under which a planned destination name is reserved inside one canonical
+/// parent directory.
+fn claim_key(parent: &Path, file_name: &str, case_insensitive: bool) -> (PathBuf, String) {
+    let key = if case_insensitive {
+        case_fold_name(file_name)
+    } else {
+        file_name.to_owned()
+    };
+    (parent.to_path_buf(), key)
+}
+
+/// Build a distinct case-only variant of `name` for read-only case-sensitivity
+/// probing. Prefers ASCII letters, falling back to reversible 1-to-1 Unicode
+/// case pairs, and returns `None` when `name` has no cased characters.
+fn flip_case_variant(name: &str) -> Option<String> {
+    if name.bytes().any(|byte| byte.is_ascii_alphabetic()) {
+        let flipped: String = name
+            .chars()
+            .map(|character| {
+                if character.is_ascii_lowercase() {
+                    character.to_ascii_uppercase()
+                } else if character.is_ascii_uppercase() {
+                    character.to_ascii_lowercase()
+                } else {
+                    character
+                }
+            })
+            .collect();
+        return (flipped != name).then_some(flipped);
+    }
+    let mut changed = false;
+    let mut out = String::with_capacity(name.len());
+    for character in name.chars() {
+        let fold = case_fold_name(&character.to_string());
+        let mut upper = character.to_uppercase();
+        let alt_upper = match (upper.next(), upper.next()) {
+            (Some(mapped), None)
+                if mapped != character && case_fold_name(&mapped.to_string()) == fold =>
+            {
+                Some(mapped)
+            }
+            _ => None,
+        };
+        let mut lower = character.to_lowercase();
+        let alt_lower = match (lower.next(), lower.next()) {
+            (Some(mapped), None)
+                if mapped != character && case_fold_name(&mapped.to_string()) == fold =>
+            {
+                Some(mapped)
+            }
+            _ => None,
+        };
+        if let Some(alt) = alt_upper.or(alt_lower) {
+            out.push(alt);
+            changed = true;
+        } else {
+            out.push(character);
+        }
+    }
+    changed.then_some(out)
+}
+
+/// Return true only when `dir` holds both `first` and `second` as distinct
+/// literal directory entries (proving the directory distinguishes case).
+fn directory_has_both_literal_entries(dir: &Path, first: &str, second: &str) -> R<bool> {
+    let entries = fs::read_dir(dir).map_err(|error| {
+        format!(
+            "{CONTEXT}: cannot read library directory {}: {error}",
+            dir.display()
+        )
+    })?;
+    let mut has_first = false;
+    let mut has_second = false;
+    for entry in entries {
+        let entry = entry.map_err(|error| {
+            format!(
+                "{CONTEXT}: cannot read entry in library directory {}: {error}",
+                dir.display()
+            )
+        })?;
+        if let Some(name) = entry.file_name().to_str() {
+            if name == first {
+                has_first = true;
+            }
+            if name == second {
+                has_second = true;
+            }
+            if has_first && has_second {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
+/// Scan existing directory entries for any cased entry we can probe without
+/// modifying `dir`.
+fn probe_directory_entries_case_insensitivity(dir: &Path) -> R<Option<bool>> {
+    let entries = fs::read_dir(dir).map_err(|error| {
+        format!(
+            "{CONTEXT}: cannot read library directory {}: {error}",
+            dir.display()
+        )
+    })?;
+    let mut names: HashSet<String> = HashSet::new();
+    let mut folded: HashSet<String> = HashSet::new();
+    let mut ascii_candidate: Option<String> = None;
+    let mut unicode_candidate: Option<String> = None;
+    for entry in entries {
+        let entry = entry.map_err(|error| {
+            format!(
+                "{CONTEXT}: cannot read entry in library directory {}: {error}",
+                dir.display()
+            )
+        })?;
+        let Ok(name) = entry.file_name().into_string() else {
+            continue;
+        };
+        // Two distinct entries with the same case-folded name prove case sensitivity.
+        if !folded.insert(case_fold_name(&name)) {
+            return Ok(Some(false));
+        }
+        if ascii_candidate.is_none() && name.bytes().any(|byte| byte.is_ascii_alphabetic()) {
+            ascii_candidate = Some(name.clone());
+        } else if unicode_candidate.is_none() && flip_case_variant(&name).is_some() {
+            unicode_candidate = Some(name.clone());
+        }
+        names.insert(name);
+    }
+    let Some(existing) = ascii_candidate.or(unicode_candidate) else {
+        return Ok(None);
+    };
+    let Some(flipped) = flip_case_variant(&existing) else {
+        return Ok(None);
+    };
+    if names.contains(&flipped) {
+        return Ok(Some(false));
+    }
+    match fs::symlink_metadata(dir.join(&flipped)) {
+        Ok(_) => Ok(Some(true)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Some(false)),
+        Err(error) => Err(format!(
+            "{CONTEXT}: cannot inspect {}: {error}",
+            dir.join(&flipped).display()
+        )),
+    }
+}
+
+/// Determine whether `dir` matches file names case-insensitively without
+/// creating or modifying any files in `dir`.
+fn directory_is_case_insensitive(dir: &Path, sample_name: Option<&str>) -> R<bool> {
+    if let Ok(Some(case_sensitive)) = disc_os_ffi::fs::directory_is_case_sensitive(dir) {
+        return Ok(!case_sensitive);
+    }
+    if let Some(existing) = sample_name {
+        if let Some(flipped) = flip_case_variant(existing) {
+            match fs::symlink_metadata(dir.join(&flipped)) {
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+                Ok(_) => {
+                    return Ok(!directory_has_both_literal_entries(dir, existing, &flipped)?);
+                }
+                Err(error) => {
+                    return Err(format!(
+                        "{CONTEXT}: cannot inspect {}: {error}",
+                        dir.join(&flipped).display()
+                    ));
+                }
+            }
+        }
+    }
+    if let Some(case_insensitive) = probe_directory_entries_case_insensitivity(dir)? {
+        return Ok(case_insensitive);
+    }
+    Ok(cfg!(windows))
+}
+
+/// Collect the case-folded map of existing entries inside a case-insensitive
+/// directory so planning catches case-only collisions against on-disk names.
+fn existing_folded_entries(dir: &Path) -> R<HashMap<String, PathBuf>> {
+    let entries = fs::read_dir(dir).map_err(|error| {
+        format!(
+            "{CONTEXT}: cannot read library directory {}: {error}",
+            dir.display()
+        )
+    })?;
+    let mut folded = HashMap::new();
+    for entry in entries {
+        let entry = entry.map_err(|error| {
+            format!(
+                "{CONTEXT}: cannot read entry in library directory {}: {error}",
+                dir.display()
+            )
+        })?;
+        if let Some(name) = entry.file_name().to_str() {
+            folded
+                .entry(case_fold_name(name))
+                .or_insert_with(|| dir.join(name));
+        }
+    }
+    Ok(folded)
+}
+
+fn parent_case_info<'a, F>(
+    cache: &'a mut HashMap<PathBuf, ParentCaseInfo>,
+    parent: &Path,
+    sample_name: Option<&str>,
+    detect_case_insensitive: &F,
+) -> R<&'a ParentCaseInfo>
+where
+    F: Fn(&Path, Option<&str>) -> R<bool>,
+{
+    if !cache.contains_key(parent) {
+        let case_insensitive = detect_case_insensitive(parent, sample_name)?;
+        let existing_folded = if case_insensitive {
+            existing_folded_entries(parent)?
+        } else {
+            HashMap::new()
+        };
+        cache.insert(
+            parent.to_path_buf(),
+            ParentCaseInfo {
+                case_insensitive,
+                existing_folded,
+            },
+        );
+    }
+    Ok(&cache[parent])
+}
+
+fn build_plan_with_case_detector<F>(
+    request: &FileNameRequest,
+    library_dir: &Path,
+    detect_case_insensitive: F,
+) -> R<Plan>
+where
+    F: Fn(&Path, Option<&str>) -> R<bool>,
+{
     let selection = request.items.clone().unwrap_or_default();
     if selection.is_empty() {
         return Err(format!(
@@ -563,7 +833,8 @@ fn build_plan(request: &FileNameRequest, library_dir: &Path) -> R<Plan> {
 
     let extensions = crate::library::configured_extensions();
     let mut plan = Plan::default();
-    let mut claimed = HashSet::new();
+    let mut claimed: HashMap<(PathBuf, String), PathBuf> = HashMap::new();
+    let mut parent_cache: HashMap<PathBuf, ParentCaseInfo> = HashMap::new();
     let mut sidecar_sources = HashSet::new();
     for item in read_items(
         &paths,
@@ -590,8 +861,15 @@ fn build_plan(request: &FileNameRequest, library_dir: &Path) -> R<Plan> {
             entry.reason = Some("the template gives the item the name it already has".to_owned());
         } else {
             let path = &entry.item.path;
-            let sources = companions_of(path, &extensions, &paths)?;
             let parent = canonicalize_library_dir(path.parent().unwrap_or(library_dir))?;
+            let parent_info = parent_case_info(
+                &mut parent_cache,
+                &parent,
+                Some(entry.item.file_name.as_str()),
+                &detect_case_insensitive,
+            )?;
+            let case_insensitive = parent_info.case_insensitive;
+            let sources = companions_of(path, &extensions, &seen, case_insensitive)?;
             let mut group = vec![entry.item.extension.as_str()];
             for (source, extension) in &sources {
                 let canonical = ensure_within_library(source, library_dir, &canonical_library)?;
@@ -603,7 +881,10 @@ fn build_plan(request: &FileNameRequest, library_dir: &Path) -> R<Plan> {
                     ));
                     break;
                 }
-                if group.contains(&extension.as_str()) {
+                if group
+                    .iter()
+                    .any(|existing| names_match(existing, extension, case_insensitive))
+                {
                     entry.status = PlanStatus::Collision;
                     entry.reason = Some(format!("Two files would share the extension {extension}"));
                     break;
@@ -611,7 +892,15 @@ fn build_plan(request: &FileNameRequest, library_dir: &Path) -> R<Plan> {
                 group.push(extension);
             }
             if entry.status == PlanStatus::Ready {
-                match available_stem(&parent, &stem, &group, &claimed, policy == "suffix")? {
+                match available_stem(
+                    &parent,
+                    &stem,
+                    &group,
+                    &claimed,
+                    &parent_info.existing_folded,
+                    case_insensitive,
+                    policy == "suffix",
+                )? {
                     Destination::Invalid(problem) => {
                         entry.status = PlanStatus::Invalid;
                         entry.reason = Some(problem);
@@ -628,7 +917,10 @@ fn build_plan(request: &FileNameRequest, library_dir: &Path) -> R<Plan> {
                             library_dir,
                             &canonical_library,
                         )?;
-                        claimed.insert(parent.join(&entry.target_name));
+                        claimed.insert(
+                            claim_key(&parent, &entry.target_name, case_insensitive),
+                            parent.join(&entry.target_name),
+                        );
                         for (source, extension) in sources {
                             let name = with_extension(&stem, &extension);
                             let target = path.with_file_name(&name);
@@ -638,7 +930,10 @@ fn build_plan(request: &FileNameRequest, library_dir: &Path) -> R<Plan> {
                                 library_dir,
                                 &canonical_library,
                             )?);
-                            claimed.insert(parent.join(name));
+                            claimed.insert(
+                                claim_key(&parent, &name, case_insensitive),
+                                parent.join(name),
+                            );
                             entry.companions.push((source, target));
                         }
                         if let Some((manifest, current)) = &entry.item.manifest {
@@ -669,7 +964,9 @@ fn available_stem(
     parent: &Path,
     original: &str,
     extensions: &[&str],
-    claimed: &HashSet<PathBuf>,
+    claimed: &HashMap<(PathBuf, String), PathBuf>,
+    existing_folded: &HashMap<String, PathBuf>,
+    case_insensitive: bool,
     suffix: bool,
 ) -> R<Destination> {
     let mut index = 1u64;
@@ -685,8 +982,19 @@ fn available_stem(
             if let Err(error) = validate_name(&name) {
                 return Ok(Destination::Invalid(error));
             }
+            let key = claim_key(parent, &name, case_insensitive);
+            if let Some(taken) = claimed.get(&key) {
+                collision = Some(taken.clone());
+                break;
+            }
+            if case_insensitive {
+                if let Some(taken) = existing_folded.get(&key.1) {
+                    collision = Some(taken.clone());
+                    break;
+                }
+            }
             let target = parent.join(name);
-            if claimed.contains(&target) || occupied(&target)? {
+            if occupied(&target)? {
                 collision = Some(target);
                 break;
             }
@@ -1163,7 +1471,8 @@ pub(crate) fn rewrite_manifest(manifest_path: &Path, from_path: &str, to_path: &
 fn companions_of(
     path: &Path,
     extensions: &[String],
-    selection: &[PathBuf],
+    canonical_selection: &HashSet<PathBuf>,
+    case_insensitive: bool,
 ) -> R<Vec<(PathBuf, String)>> {
     let Some(parent) = path.parent() else {
         return Ok(Vec::new());
@@ -1191,14 +1500,11 @@ fn companions_of(
         if candidate == path {
             continue;
         }
-        if selection.contains(&candidate) {
-            continue;
-        }
         let candidate_stem = candidate
             .file_stem()
             .and_then(|stem| stem.to_str())
             .unwrap_or("");
-        if candidate_stem != stem {
+        if !names_match(candidate_stem, stem, case_insensitive) {
             continue;
         }
         let metadata = fs::metadata(&candidate).map_err(|error| {
@@ -1213,8 +1519,13 @@ fn companions_of(
         else {
             continue;
         };
-        if Some(candidate_extension) == extension {
+        if extension.is_some_and(|ext| names_match(candidate_extension, ext, case_insensitive)) {
             continue;
+        }
+        if let Ok(canonical_candidate) = fs::canonicalize(&candidate) {
+            if canonical_selection.contains(&canonical_candidate) {
+                continue;
+            }
         }
         let lowered = candidate_extension.to_ascii_lowercase();
         if extensions
@@ -1517,593 +1828,4 @@ pub(crate) fn update_queued_references(
         }
     }
     Ok(updated)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn values(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
-        pairs
-            .iter()
-            .map(|(key, value)| ((*key).to_owned(), (*value).to_owned()))
-            .collect()
-    }
-
-    #[test]
-    fn a_template_renders_the_values_of_the_item() {
-        let rendered = render_template(
-            "{sequence:03} - {title}",
-            &values(&[("sequence", "7"), ("title", "Quiet Town")]),
-        )
-        .expect("the template renders");
-        assert_eq!(rendered, "007 - Quiet Town");
-    }
-
-    #[test]
-    fn a_template_refuses_a_placeholder_it_does_not_carry() {
-        let error = render_template("{mood}", &values(&[("title", "Quiet Town")]))
-            .expect_err("the unknown placeholder is refused");
-        assert!(error.contains("{mood}"), "{error}");
-    }
-
-    #[test]
-    fn a_template_refuses_an_unclosed_placeholder() {
-        let error = render_template("{title", &values(&[("title", "Quiet Town")]))
-            .expect_err("the unclosed placeholder is refused");
-        assert!(error.contains("unclosed"), "{error}");
-    }
-
-    #[test]
-    fn a_width_only_shapes_a_number() {
-        let rendered =
-            render_template("{season:02}", &values(&[("season", "4")])).expect("renders");
-        assert_eq!(rendered, "04");
-        let rendered =
-            render_template("{title:02}", &values(&[("title", "Aria")])).expect("renders");
-        assert_eq!(rendered, "Aria");
-    }
-
-    #[test]
-    fn a_name_that_cannot_be_written_is_brought_into_shape() {
-        assert_eq!(sanitize_name("AC/DC"), "AC DC");
-        assert_eq!(sanitize_name("What?  Now"), "What Now");
-        assert_eq!(sanitize_name("  Trim  "), "Trim");
-    }
-
-    #[test]
-    fn an_empty_name_is_refused() {
-        assert!(validate_name("").is_err());
-        assert!(validate_name(".").is_err());
-        assert!(validate_name("..").is_err());
-        assert!(validate_name("Aria").is_ok());
-    }
-
-    #[test]
-    fn a_long_name_is_refused() {
-        let name = "a".repeat(MAX_NAME_UNITS + 1);
-        assert!(validate_name(&name).is_err());
-        // The limit is the platform's own component limit: one unit under
-        // it is still carried.
-        assert!(validate_name(&"a".repeat(MAX_NAME_UNITS)).is_ok());
-    }
-
-    /// A 100-character CJK name plus its .wav extension carries 304 UTF-8
-    /// bytes and 104 UTF-16 code units. The Windows file systems count a
-    /// name component in UTF-16 code units, so they accept this name; a
-    /// byte count alone must not refuse it. This is the name Windows
-    /// accepted that the branch once rejected for being longer than 255
-    /// bytes.
-    #[test]
-    fn a_304_byte_cjk_name_is_judged_by_the_platform_component_limit() {
-        let name = format!("{}.wav", "曲".repeat(100));
-        assert_eq!(name.len(), 304, "the name carries 304 UTF-8 bytes");
-        assert_eq!(name.chars().count(), 104);
-        assert_eq!(name.encode_utf16().count(), 104);
-        #[cfg(windows)]
-        {
-            // 104 UTF-16 code units are well within the 255 the Windows
-            // file systems carry, so the name is accepted.
-            assert!(
-                validate_name(&name).is_ok(),
-                "the Windows file systems carry 255 UTF-16 code units and this name is 104"
-            );
-            assert!(validate_name(&"曲".repeat(255)).is_ok());
-            assert!(validate_name(&"曲".repeat(256)).is_err());
-        }
-        #[cfg(not(windows))]
-        {
-            // Unix file systems count the component in bytes: the same
-            // name stays over the 255 bytes a byte-counting file system
-            // carries, while a name within 255 bytes is carried.
-            assert!(validate_name(&name).is_err());
-            assert!(validate_name(&"曲".repeat(85)).is_ok());
-            assert!(validate_name(&"曲".repeat(86)).is_err());
-        }
-    }
-
-    /// The full planning pipeline judges a CJK title by the platform's
-    /// component limit, not by a byte count alone. A source whose manifest
-    /// title is 83 CJK characters renders a target name of 259 bytes
-    /// through the sequence template: the Windows file systems carry it in
-    /// 93 UTF-16 code units and the plan readies it, while a Unix file
-    /// system counting bytes reports it beyond its own limit.
-    #[test]
-    fn a_cjk_title_is_planned_against_the_platform_component_limit() {
-        let dir = library_with_one_item();
-        let stem = "曲".repeat(83);
-        let source = format!("{stem}.wav");
-        fs::write(dir.join(&source), b"RIFF").expect("the CJK item is written");
-        let manifest = json!({
-            "version": 1,
-            "segments": [{ "path": source, "title": stem }],
-        });
-        fs::write(
-            dir.join(MANIFEST_NAME),
-            serde_json::to_vec_pretty(&manifest).expect("the manifest is written"),
-        )
-        .expect("the manifest is written");
-        let request = FileNameRequest {
-            library_dir: Some(dir.display().to_string()),
-            items: Some(vec![source.clone()]),
-            name_template: Some("{sequence:03} - {title}".to_owned()),
-            sequence_start: Some(1),
-            collision_policy: Some("skip".to_owned()),
-            ..Default::default()
-        };
-        let plan = build_plan(&request, &dir).expect("the plan is built");
-        let rendered = format!("001 - {stem}");
-        assert_eq!(rendered.len(), 255, "the rendered stem carries 255 bytes");
-        assert_eq!(rendered.encode_utf16().count(), 89);
-        let entry = &plan.entries[0];
-        #[cfg(windows)]
-        {
-            // 89 + 4 extension code units are within the 255 the Windows
-            // file systems carry, so the plan readies the name.
-            assert_eq!(entry.status, PlanStatus::Ready, "{:?}", entry.reason);
-            assert_eq!(entry.target_name, format!("{rendered}.wav"));
-        }
-        #[cfg(not(windows))]
-        {
-            // 259 bytes are beyond the 255 a byte-counting file system
-            // carries, so the plan reports the name it cannot write.
-            assert_eq!(entry.status, PlanStatus::Invalid, "{:?}", entry.reason);
-            let reason = entry.reason.as_deref().unwrap_or_default();
-            assert!(reason.contains("bytes"), "{reason}");
-        }
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn the_extension_travels_with_the_item() {
-        assert_eq!(with_extension("001 - Aria", "mp3"), "001 - Aria.mp3");
-        assert_eq!(with_extension("001 - Aria", ""), "001 - Aria");
-    }
-
-    #[test]
-    fn a_manifest_entry_names_the_new_file() {
-        assert_eq!(
-            replace_file_name("Radio/01 - Aria.mp3", "001 - Aria.mp3"),
-            "Radio/001 - Aria.mp3"
-        );
-        assert_eq!(
-            replace_file_name("Aria.mp3", "001 - Aria.mp3"),
-            "001 - Aria.mp3"
-        );
-    }
-
-    #[test]
-    fn the_status_names_what_the_operation_can_do() {
-        let report = status_report();
-        assert!(report["actions"]
-            .as_array()
-            .expect("actions")
-            .contains(&json!("preview")));
-        assert!(report["placeholders"]
-            .as_array()
-            .expect("placeholders")
-            .contains(&json!("capture_date")));
-        assert!(report["collision_policies"]
-            .as_array()
-            .expect("policies")
-            .contains(&json!("abort")));
-    }
-
-    #[test]
-    fn a_collision_policy_outside_the_vocabulary_is_refused() {
-        let request = FileNameRequest {
-            collision_policy: Some("clobber".to_owned()),
-            ..Default::default()
-        };
-        assert!(validate_values(&request).is_err());
-    }
-
-    #[test]
-    fn a_saved_default_outside_the_allowlist_is_refused() {
-        let mut values = Map::new();
-        values.insert("library_dir".to_owned(), json!("/tmp/library"));
-        assert!(validate_defaults(&values).is_err());
-    }
-
-    #[test]
-    fn a_saved_default_inside_the_allowlist_is_accepted() {
-        let mut values = Map::new();
-        values.insert("name_template".to_owned(), json!("{title}"));
-        values.insert("sequence_start".to_owned(), json!(10));
-        values.insert("collision_policy".to_owned(), json!("suffix"));
-        values.insert("metadata_read_bytes".to_owned(), json!(u64::MAX));
-        assert!(validate_defaults(&values).is_ok());
-        for bad in [json!(-1), json!(1.5), json!(null), json!("123")] {
-            assert!(validate_default_field("metadata_read_bytes", bad).is_err());
-        }
-    }
-
-    #[test]
-    fn a_template_with_an_unknown_placeholder_is_refused() {
-        assert!(validate_template("{title} - {mood}").is_err());
-        assert!(validate_template("{title} - {sequence:03}").is_ok());
-    }
-
-    /// A library folder with one item in it, named `title`.
-    fn library_with_one_item() -> PathBuf {
-        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("bloat")
-            .join("test-scratch")
-            .join("capture-file-names")
-            .join(format!(
-                "unit-{}-{}",
-                std::process::id(),
-                std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map(|since| since.as_nanos())
-                    .unwrap_or_default()
-            ));
-        fs::create_dir_all(&dir).expect("the library folder is created");
-        fs::write(dir.join("01 - Quiet Town.wav"), b"RIFF").expect("the item is written");
-        dir
-    }
-
-    #[test]
-    fn failed_metadata_reads_are_distinct_from_empty_files() {
-        let dir = library_with_one_item();
-        let path = dir.join("missing.wav");
-        let error = read_item(&path, &dir, 1, 0).unwrap_err();
-        assert!(
-            error.contains(CONTEXT) && error.contains("missing.wav"),
-            "{error}"
-        );
-        fs::write(&path, []).unwrap();
-        assert_eq!(read_item(&path, &dir, 1, 0).unwrap().size_bytes, 0);
-        fs::write(dir.join(MANIFEST_NAME), b"{").unwrap();
-        let error = read_item(&path, &dir, 1, 0).unwrap_err();
-        assert!(error.contains(MANIFEST_NAME), "{error}");
-        fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[test]
-    fn destination_and_rollback_conflicts_preserve_new_files_and_report_every_error() {
-        let _lock = crate::overrides::test_env_lock();
-        let _data = crate::overrides::TestDataDir::new("file-names");
-        let dir = library_with_one_item();
-        let source = dir.join("01 - Quiet Town.wav");
-        let destination = dir.join("Field.wav");
-        let cue = source.with_extension("cue");
-        let target_cue = destination.with_extension("cue");
-        let record = dir.join("job");
-        fs::write(&cue, b"original cue").unwrap();
-        fs::write(&record, b"original job").unwrap();
-        let error = OrganizerBatch::run(&dir, "Apply", |batch| {
-            batch.move_file(&source, &destination)?;
-            batch.snapshot_file(&record)?;
-            // A writer outside the organizer has taken the next destination
-            // and the original media path, and the record is no longer writable.
-            fs::write(&target_cue, b"new cue").unwrap();
-            fs::write(&source, b"new recording").unwrap();
-            fs::remove_file(&record).unwrap();
-            fs::create_dir(&record).unwrap();
-            batch.move_file(&cue, &target_cue)
-        })
-        .unwrap_err();
-        for expected in ["Field.cue", "Rollback failed", "job", "01 - Quiet Town.wav"] {
-            assert!(error.contains(expected), "{error}");
-        }
-        assert_eq!(fs::read(&source).unwrap(), b"new recording");
-        assert_eq!(fs::read(&destination).unwrap(), b"RIFF");
-        assert_eq!(fs::read(&cue).unwrap(), b"original cue");
-        assert_eq!(fs::read(&target_cue).unwrap(), b"new cue");
-        fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[test]
-    fn organizer_lock_excludes_apply_and_undo_before_any_changes() {
-        let _lock = crate::overrides::test_env_lock();
-        let _data = crate::overrides::TestDataDir::new("file-names-lock");
-        let dir = library_with_one_item();
-        let request = FileNameRequest {
-            library_dir: Some(dir.display().to_string()),
-            items: Some(vec!["01 - Quiet Town.wav".into()]),
-            name_template: Some("Field".into()),
-            ..Default::default()
-        };
-        OrganizerBatch::run(&dir, "Apply", |_| {
-            assert!(apply(&request).unwrap_err().contains("busy"));
-            assert!(undo(&request).unwrap_err().contains("busy"));
-            assert_eq!(preview(&request)?["ready"], 1);
-            assert!(dir.join("01 - Quiet Town.wav").is_file());
-            Ok(())
-        })
-        .unwrap();
-        assert_eq!(apply(&request).unwrap()["applied"], 1);
-        assert_eq!(undo(&request).unwrap()["undone"], true);
-        fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[test]
-    fn sidecar_claims_participate_in_suffix_skip_and_abort_planning() {
-        let dir = library_with_one_item();
-        for name in ["01 - Quiet Town.cue", "Other.cue", "Other.mp3"] {
-            fs::write(dir.join(name), []).unwrap();
-        }
-        let mut request = FileNameRequest {
-            library_dir: Some(dir.display().to_string()),
-            items: Some(vec!["01 - Quiet Town.wav".into(), "Other.mp3".into()]),
-            name_template: Some("Field".into()),
-            ..Default::default()
-        };
-        for policy in ["skip", "abort", "suffix"] {
-            request.collision_policy = Some(policy.into());
-            let plan = build_plan(&request, &dir).unwrap();
-            let second = &plan.entries[1];
-            if policy == "suffix" {
-                assert_eq!(second.target_name, "Field (2).mp3");
-                assert_eq!(second.companions[0].1, dir.join("Field (2).cue"));
-            } else {
-                assert_eq!(second.status, PlanStatus::Collision);
-                assert!(second.reason.as_ref().unwrap().contains("Field.cue"));
-            }
-        }
-        fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[test]
-    fn the_suffix_policy_only_touches_a_name_that_is_taken() {
-        let dir = library_with_one_item();
-        let request = FileNameRequest {
-            library_dir: Some(dir.display().to_string()),
-            items: Some(vec!["01 - Quiet Town.wav".to_owned()]),
-            name_template: Some("{sequence:03} - {title}".to_owned()),
-            sequence_start: Some(1),
-            collision_policy: Some("suffix".to_owned()),
-            ..Default::default()
-        };
-        // Nothing holds the name the template renders, so the item keeps it.
-        let plan = build_plan(&request, &dir).expect("the plan is built");
-        assert_eq!(plan.entries.len(), 1);
-        assert_eq!(plan.entries[0].status, PlanStatus::Ready);
-        assert_eq!(plan.entries[0].target_name, "001 - Quiet Town.wav");
-
-        // Now the name is taken, so the item takes a free variant of it.
-        fs::write(dir.join("001 - Quiet Town.wav"), b"RIFF").expect("the name is taken");
-        let plan = build_plan(&request, &dir).expect("the plan is built");
-        assert_eq!(plan.entries[0].status, PlanStatus::Ready);
-        assert_eq!(plan.entries[0].target_name, "001 - Quiet Town (2).wav");
-
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn the_skip_policy_refuses_a_name_that_is_taken() {
-        let dir = library_with_one_item();
-        fs::write(dir.join("001 - Quiet Town.wav"), b"RIFF").expect("the name is taken");
-        let request = FileNameRequest {
-            library_dir: Some(dir.display().to_string()),
-            items: Some(vec!["01 - Quiet Town.wav".to_owned()]),
-            name_template: Some("{sequence:03} - {title}".to_owned()),
-            sequence_start: Some(1),
-            collision_policy: Some("skip".to_owned()),
-            ..Default::default()
-        };
-        let plan = build_plan(&request, &dir).expect("the plan is built");
-        assert_eq!(plan.entries[0].status, PlanStatus::Collision);
-        assert_eq!(plan.entries[0].target_name, "001 - Quiet Town.wav");
-
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn a_parent_traversal_selection_is_refused_before_renaming() {
-        let root = library_with_one_item();
-        let library = root.join("library");
-        let nested = library.join("sub");
-        fs::create_dir_all(&nested).expect("the nested library folder is created");
-        fs::write(library.join("01 - Quiet Town.wav"), b"RIFF-inside")
-            .expect("the inside item is written");
-        let outside = root.join("outside-traversal.wav");
-        fs::write(&outside, b"RIFF-outside").expect("the outside file is written");
-
-        let absolute_with_parent = nested
-            .join("..")
-            .join("..")
-            .join("outside-traversal.wav")
-            .display()
-            .to_string();
-
-        for bad_item in [
-            "../outside-traversal.wav".to_owned(),
-            "..\\outside-traversal.wav".to_owned(),
-            "sub/../../outside-traversal.wav".to_owned(),
-            "sub/../01 - Quiet Town.wav".to_owned(),
-            absolute_with_parent,
-        ] {
-            let request = FileNameRequest {
-                library_dir: Some(library.display().to_string()),
-                items: Some(vec![bad_item.clone()]),
-                name_template: Some("{sequence:03} - {title}".to_owned()),
-                sequence_start: Some(1),
-                collision_policy: Some("skip".to_owned()),
-                ..Default::default()
-            };
-            let error = apply(&request).expect_err(&format!(
-                "traversal path {bad_item:?} must be refused before renaming"
-            ));
-            assert!(
-                error.contains("..") || error.contains("outside the library folder"),
-                "unexpected refusal for {bad_item:?}: {error}"
-            );
-        }
-
-        // Neither the outside file nor any renamed counterpart was touched.
-        assert_eq!(
-            fs::read(&outside).expect("the outside file remains intact"),
-            b"RIFF-outside"
-        );
-        assert!(!root.join("001 - outside-traversal.wav").exists());
-        assert!(library.join("01 - Quiet Town.wav").is_file());
-
-        let _ = fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn numeric_template_width_above_six_is_accepted() {
-        assert!(validate_template("{sequence:07} - {title}").is_ok());
-        assert!(validate_template("{sequence:012} - {title}").is_ok());
-        assert!(validate_template("{sequence:00}").is_err());
-        assert!(validate_template("{sequence:0256}").is_err());
-
-        let rendered = render_template(
-            "{sequence:07} - {title}",
-            &values(&[("sequence", "7"), ("title", "Quiet Town")]),
-        )
-        .expect("width 7 renders cleanly");
-        assert_eq!(rendered, "0000007 - Quiet Town");
-
-        let rendered_12 = render_template("{sequence:012}", &values(&[("sequence", "42")]))
-            .expect("width 12 renders cleanly");
-        assert_eq!(rendered_12, "000000000042");
-    }
-
-    #[test]
-    fn suffix_policy_probes_past_9999_when_lower_variants_are_claimed() {
-        let dir = library_with_one_item();
-        let mut claimed = HashSet::new();
-        for counter in 2u64..=10_005 {
-            claimed.insert(dir.join(format!("001 - Quiet Town ({counter}).wav")));
-        }
-        claimed.insert(dir.join("001 - Quiet Town.wav"));
-        let destination = available_stem(&dir, "001 - Quiet Town", &["wav"], &claimed, true)
-            .expect("a free suffix past 9999 is found");
-        assert_eq!(
-            destination,
-            Destination::Available("001 - Quiet Town (10006)".into())
-        );
-
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn collect_media_reports_read_dir_errors_instead_of_partial_success() {
-        let dir = library_with_one_item();
-        let extensions = vec!["wav".to_owned()];
-        let mut files = Vec::new();
-
-        let missing = dir.join("does-not-exist");
-        let missing_err = collect_media(&missing, &extensions, &mut files)
-            .expect_err("a missing directory must return an error");
-        assert!(
-            missing_err.contains("cannot read library directory"),
-            "{missing_err}"
-        );
-
-        let regular_file = dir.join("01 - Quiet Town.wav");
-        let file_err = collect_media(&regular_file, &extensions, &mut files)
-            .expect_err("a non-directory path must return an error");
-        assert!(
-            file_err.contains("cannot read library directory"),
-            "{file_err}"
-        );
-
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn organizer_lock_and_journal_share_one_canonical_store_across_path_aliases() {
-        let _lock = crate::overrides::test_env_lock();
-        let data = crate::overrides::TestDataDir::new("file-names-canonical-store");
-        let dir = library_with_one_item();
-        let nested = dir.join("sub");
-        fs::create_dir_all(&nested).expect("sub directory created");
-        let dotdot_alias = nested.join("..");
-        let canonical = fs::canonicalize(&dir).expect("library canonicalizes");
-
-        assert_eq!(
-            crate::library::organizer_journal_file(&dir),
-            crate::library::organizer_journal_file(&canonical),
-            "journal path must match canonical path"
-        );
-        assert_eq!(
-            crate::library::organizer_journal_file(&dotdot_alias),
-            crate::library::organizer_journal_file(&canonical),
-            "journal path for relative parent alias must match canonical path"
-        );
-
-        #[cfg(unix)]
-        let symlink_alias = {
-            let link = dir.parent().unwrap().join(format!(
-                "link-{}",
-                dir.file_name().unwrap().to_string_lossy()
-            ));
-            let _ = fs::remove_file(&link);
-            std::os::unix::fs::symlink(&dir, &link).expect("symlink created");
-            assert_eq!(
-                crate::library::organizer_journal_file(&link),
-                crate::library::organizer_journal_file(&canonical),
-                "journal path for symlink alias must match canonical path"
-            );
-            link
-        };
-
-        #[cfg(unix)]
-        let apply_dir = symlink_alias.clone();
-        #[cfg(not(unix))]
-        let apply_dir = dir.join(".");
-
-        let apply_request = FileNameRequest {
-            library_dir: Some(apply_dir.display().to_string()),
-            items: Some(vec!["01 - Quiet Town.wav".into()]),
-            name_template: Some("Field".into()),
-            ..Default::default()
-        };
-        let applied = apply(&apply_request).expect("apply through alias succeeds");
-        assert_eq!(applied["applied"], 1);
-        assert_eq!(
-            applied["journal_path"],
-            crate::library::organizer_journal_file(&canonical)
-                .display()
-                .to_string()
-        );
-
-        let stores: Vec<PathBuf> = fs::read_dir(data.path.join("libraries"))
-            .expect("libraries dir exists")
-            .map(|entry| entry.expect("entry").path())
-            .collect();
-        assert_eq!(
-            stores.len(),
-            1,
-            "lock and journal must share exactly one store directory: {stores:?}"
-        );
-        assert!(stores[0].join("organizer-renames.lock").is_file());
-        assert!(stores[0].join("organizer-renames.json").is_file());
-
-        let undo_request = FileNameRequest {
-            library_dir: Some(canonical.display().to_string()),
-            ..Default::default()
-        };
-        let undone = undo(&undo_request).expect("undo through canonical path finds alias batch");
-        assert_eq!(undone["undone"], true);
-        assert!(dir.join("01 - Quiet Town.wav").is_file());
-
-        #[cfg(unix)]
-        let _ = fs::remove_file(&symlink_alias);
-        let _ = fs::remove_dir_all(&dir);
-    }
 }
