@@ -15,6 +15,19 @@ use super::{f32_to_i24, i24_to_f32, normalize_language_code, PcmTrack};
 use std::io::Read;
 
 const DEFAULT_BLOCK_SIZE: usize = 4096;
+/// RFC 9639 Section 8.2: STREAMINFO minimum and maximum block sizes must lie
+/// in `16..=65535`, with the minimum excluding the last block.
+const MIN_STREAMINFO_BLOCK_SIZE: u16 = 16;
+
+fn streaminfo_block_bounds(blocks: usize, min_non_last: u16, max_block: u16) -> (u16, u16) {
+    let max_b = max_block.max(MIN_STREAMINFO_BLOCK_SIZE);
+    let min_b = if blocks > 1 {
+        min_non_last.clamp(MIN_STREAMINFO_BLOCK_SIZE, max_b)
+    } else {
+        max_b
+    };
+    (min_b, max_b)
+}
 
 /// CRC-8 with polynomial 0x07 (RFC 9639 frame header check).
 fn crc8(data: &[u8]) -> u8 {
@@ -763,7 +776,7 @@ pub fn encode_flac_packets_f64(
     let mut packets = Vec::with_capacity(total_frames.div_ceil(DEFAULT_BLOCK_SIZE));
     let mut min_frame = u32::MAX;
     let mut max_frame = 0u32;
-    let mut min_block = u16::MAX;
+    let mut min_non_last_block = u16::MAX;
     let mut max_block = 0u16;
     let schedule = crate::media_pipeline::compute::ConversionSchedule::current();
     let encode = |frame_index: usize| {
@@ -792,16 +805,19 @@ pub fn encode_flac_packets_f64(
             Some(s) => s.ordered(width.min(blocks - base), |i| encode(base + i)),
             None => vec![encode(base)],
         };
-        for (frame_bytes, count, raw) in frames {
+        for (offset, (frame_bytes, count, raw)) in frames.into_iter().enumerate() {
             md5.update(&raw);
             let len = frame_bytes.len() as u32;
             min_frame = min_frame.min(len);
             max_frame = max_frame.max(len);
-            min_block = min_block.min(count as u16);
+            if base + offset + 1 < blocks {
+                min_non_last_block = min_non_last_block.min(count as u16);
+            }
             max_block = max_block.max(count as u16);
             packets.push((frame_bytes, count as u32));
         }
     }
+    let (min_block, max_block) = streaminfo_block_bounds(blocks, min_non_last_block, max_block);
     let digest = md5.finalize();
     let streaminfo = build_streaminfo(
         sample_rate,
@@ -850,7 +866,7 @@ pub fn encode_flac_packets(track: &PcmTrack) -> Result<(Vec<u8>, Vec<(Vec<u8>, u
     let mut packets = Vec::with_capacity(total_frames.div_ceil(DEFAULT_BLOCK_SIZE));
     let mut min_frame = u32::MAX;
     let mut max_frame = 0u32;
-    let mut min_block = u16::MAX;
+    let mut min_non_last_block = u16::MAX;
     let mut max_block = 0u16;
     let schedule = crate::media_pipeline::compute::ConversionSchedule::current();
     let encode = |frame_index: usize| {
@@ -879,16 +895,19 @@ pub fn encode_flac_packets(track: &PcmTrack) -> Result<(Vec<u8>, Vec<(Vec<u8>, u
             Some(s) => s.ordered(width.min(blocks - base), |i| encode(base + i)),
             None => vec![encode(base)],
         };
-        for (frame_bytes, count, raw) in frames {
+        for (offset, (frame_bytes, count, raw)) in frames.into_iter().enumerate() {
             md5.update(&raw);
             let len = frame_bytes.len() as u32;
             min_frame = min_frame.min(len);
             max_frame = max_frame.max(len);
-            min_block = min_block.min(count as u16);
+            if base + offset + 1 < blocks {
+                min_non_last_block = min_non_last_block.min(count as u16);
+            }
             max_block = max_block.max(count as u16);
             packets.push((frame_bytes, count as u32));
         }
     }
+    let (min_block, max_block) = streaminfo_block_bounds(blocks, min_non_last_block, max_block);
     let digest = md5.finalize();
 
     let streaminfo = build_streaminfo(
@@ -971,6 +990,14 @@ fn parse_streaminfo(block: &[u8]) -> Result<StreamInfo, String> {
     let channels = (((packed >> 41) & 0x7) as usize) + 1;
     let bps = (((packed >> 36) & 0x1F) as u8) + 1;
     let total_samples = packed & 0xF_FFFF_FFFF;
+    if min_block_size < MIN_STREAMINFO_BLOCK_SIZE
+        || max_block_size < MIN_STREAMINFO_BLOCK_SIZE
+        || min_block_size > max_block_size
+    {
+        return Err(format!(
+            "Invalid FLAC STREAMINFO block size range {min_block_size}..={max_block_size}"
+        ));
+    }
     if sample_rate == 0 || channels == 0 || !(4..=32).contains(&bps) {
         return Err("Invalid FLAC STREAMINFO parameters".into());
     }

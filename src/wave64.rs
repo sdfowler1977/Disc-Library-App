@@ -511,7 +511,7 @@ fn parse<R: Read + Seek>(mut file: R, file_size: u64) -> Result<Wave64, String> 
         if size < 24 {
             return Err(format!("Invalid Wave64 {} chunk size {size}", guid_name(&guid)));
         }
-        if pos + size > file_size {
+        if pos.checked_add(size).is_none_or(|end| end > file_size) {
             return Err(format!(
                 "Truncated Wave64 {} chunk: {size} bytes declared at {pos}",
                 guid_name(&guid)
@@ -544,21 +544,43 @@ fn parse<R: Read + Seek>(mut file: R, file_size: u64) -> Result<Wave64, String> 
         } else {
             chunks.push((guid_name(&guid), size));
         }
-        pos += size;
+        pos = pos.saturating_add(size);
         if size % 8 != 0 {
-            pos += 8 - size % 8;
+            pos = pos.saturating_add(8 - size % 8);
         }
     }
 
     let format = format.ok_or("Missing Wave64 format chunk")?;
-    let (data_offset, data_bytes) = data.ok_or("Missing Wave64 data chunk")?;
-    let frame_bytes = format.frame_bytes();
-    if data_bytes % frame_bytes as u64 != 0 {
+    let (data_offset, raw_data_bytes) = data.ok_or("Missing Wave64 data chunk")?;
+    let frame_bytes = format.frame_bytes() as u64;
+    let remainder = raw_data_bytes % frame_bytes;
+    let data_bytes = if remainder == 0 {
+        raw_data_bytes
+    } else if raw_data_bytes % 8 == 0 && remainder < 8 {
+        // Wave64 chunks are 8-byte aligned; some writers fold the 1..7 zero
+        // alignment bytes into the declared data chunk size. Verify that the
+        // trailing bytes past the last complete frame are zero padding before
+        // trimming them, so genuinely truncated frames still fail cleanly.
+        let pad_len = remainder as usize;
+        let aligned_bytes = raw_data_bytes - remainder;
+        let mut tail = [0u8; 7];
+        file.seek(SeekFrom::Start(data_offset + aligned_bytes))
+            .map_err(|e| format!("Failed to seek the Wave64 file: {e}"))?;
+        file.read_exact(&mut tail[..pad_len])
+            .map_err(|_| "Truncated Wave64 data chunk".to_owned())?;
+        if tail[..pad_len].iter().all(|&byte| byte == 0) {
+            aligned_bytes
+        } else {
+            return Err(format!(
+                "Incomplete frame in Wave64 data chunk: {raw_data_bytes} bytes at {frame_bytes} per frame"
+            ));
+        }
+    } else {
         return Err(format!(
-            "Incomplete frame in Wave64 data chunk: {data_bytes} bytes at {frame_bytes} per frame"
+            "Incomplete frame in Wave64 data chunk: {raw_data_bytes} bytes at {frame_bytes} per frame"
         ));
-    }
-    let frames = data_bytes / frame_bytes as u64;
+    };
+    let frames = data_bytes / frame_bytes;
     Ok(Wave64 {
         facts: Wave64Facts {
             format,
