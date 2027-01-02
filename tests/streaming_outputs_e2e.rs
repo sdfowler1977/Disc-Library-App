@@ -28,7 +28,7 @@ static SCRATCHES: AtomicU64 = AtomicU64::new(0);
 impl Scratch {
     fn new(tag: &'static str) -> Self {
         let id = SCRATCHES.fetch_add(1, Ordering::SeqCst);
-        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target");
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("bloat").join("tmp");
         let dir = root.join(format!(
             "streaming-outputs-e2e-{tag}-{}-{id}",
             std::process::id()
@@ -592,7 +592,7 @@ fn spawn_srt_binary_listener(
     (port, child)
 }
 
-const ACTIONS: [&str; 10] = [
+const ACTIONS: [&str; 11] = [
     "add",
     "remove",
     "list",
@@ -603,15 +603,18 @@ const ACTIONS: [&str; 10] = [
     "record_template",
     "vcam",
     "hotkey",
+    "failover",
 ];
 
-const ACTION_FIELDS: [&[&str]; 10] = [
+const ACTION_FIELDS: [&[&str]; 11] = [
     &[
         "id",
         "name",
         "url",
         "protocol",
         "stream_key",
+        "backup_url",
+        "backup_stream_key",
         "enabled",
         "bitrate_kbps",
         "width",
@@ -624,7 +627,15 @@ const ACTION_FIELDS: [&[&str]; 10] = [
     &["id", "name"],
     &[],
     &["id"],
-    &["targets", "frames"],
+    &[
+        "targets",
+        "frames",
+        "max_frames",
+        "yolo",
+        "source",
+        "test_pattern",
+        "media_source",
+    ],
     &[
         "direction",
         "rung",
@@ -653,6 +664,10 @@ const ACTION_FIELDS: [&[&str]; 10] = [
         "preferred_format",
         "supported_formats",
         "publish",
+        "source",
+        "test_pattern",
+        "media_source",
+        "yolo",
     ],
     &[
         "chord",
@@ -663,12 +678,28 @@ const ACTION_FIELDS: [&[&str]; 10] = [
         "focused",
         "pressed",
     ],
+    &["id", "command", "failback", "promote_after_failures", "hold_ms"],
 ];
 
 #[test]
 fn cli_drives_real_loopback_rtmp_srt_and_whip_fanout_and_redacts_secrets() {
     let scratch = Scratch::new("cli-loopback-fanout");
     let data = scratch.data();
+    // Avoid debug-build CPU encoding latency/jitter under parallel test load
+    // triggering mid-stream ABR SPS/avcC refreshes during this fixed-packet-count
+    // wire-format loopback check (ABR step-down is tested in stream_health_e2e).
+    for setting in [
+        "stream_health.rtt_step_down_ms=60000",
+        "stream_health.jitter_step_down_ms=60000",
+        "stream_health.packet_loss_step_down_percent=100",
+        "stream_health.send_buffer_step_down_percent=100",
+    ] {
+        let out = command(&data)
+            .args(["--settings-set", setting])
+            .output()
+            .expect("configure stream_health threshold");
+        assert!(out.status.success(), "{setting}: {}", String::from_utf8_lossy(&out.stderr));
+    }
     let rtmp_key = "sk_rtmp_live_9f3a7c1e5b";
     let srt_key = "sk_srt_backup_2d8e4a";
     let whip_key = "sk_whip_webrtc_7711bc";
@@ -806,7 +837,36 @@ fn cli_drives_real_loopback_rtmp_srt_and_whip_fanout_and_redacts_secrets() {
             && !listing_str.contains(whip_key)
     );
 
-    // 4. Fan-out 3 frames simultaneously across ALL THREE real loopback sockets
+    // R5: Headless fan-out with no live studio frame, no media source, and
+    // no explicit `test_pattern: true` MUST be refused instead of silently
+    // broadcasting a synthetic test pattern!
+    let no_source_err = cli_err(
+        &data,
+        json!({
+            "action": "fanout",
+            "targets": ["main"],
+            "frames": 1
+        }),
+    );
+    assert!(
+        no_source_err.contains("test_pattern") || no_source_err.contains("No live studio"),
+        "headless fanout without a source must truthfully refuse: {no_source_err}"
+    );
+    let no_vcam_source_err = cli_err(
+        &data,
+        json!({
+            "action": "vcam",
+            "width": 320,
+            "height": 180,
+            "publish": true
+        }),
+    );
+    assert!(
+        no_vcam_source_err.contains("test_pattern") || no_vcam_source_err.contains("No live studio"),
+        "headless vcam publish without a source must truthfully refuse: {no_vcam_source_err}"
+    );
+
+    // 4. Fan-out 3 diagnostic frames simultaneously across ALL THREE real loopback sockets
     //    with distinct per-destination resolutions (320x180, 160x120, 320x180)!
     let big_frame_bytes = 320u64 * 180 * 3 / 2;
     let small_frame_bytes = 160u64 * 120 * 3 / 2;
@@ -815,10 +875,13 @@ fn cli_drives_real_loopback_rtmp_srt_and_whip_fanout_and_redacts_secrets() {
         json!({
             "action": "fanout",
             "targets": ["main", {"id": "backup"}, "webrtc"],
-            "frames": 3
+            "frames": 3,
+            "test_pattern": true
         }),
     );
     assert_eq!(fanout["action"], json!("fanout"));
+    assert_eq!(fanout["video_source"], json!("test_pattern"));
+    assert_eq!(fanout["diagnostic_test_pattern"], json!(true));
     assert_eq!(fanout["frames"], json!(3));
     assert_eq!(fanout["published"], json!(9), "{fanout}");
     assert_eq!(fanout["coverage_percent"], json!(100.0));
@@ -1003,7 +1066,7 @@ fn cli_drives_real_loopback_rtmp_srt_and_whip_fanout_and_redacts_secrets() {
     );
     let all_dead_err = cli_err(
         &data,
-        json!({"action": "fanout", "targets": ["dead"], "frames": 2}),
+        json!({"action": "fanout", "targets": ["dead"], "frames": 2, "test_pattern": true}),
     );
     assert!(
         all_dead_err.contains("delivered 0 frames"),
@@ -1029,7 +1092,7 @@ fn cli_drives_real_loopback_rtmp_srt_and_whip_fanout_and_redacts_secrets() {
     );
     let partial = cli_ok(
         &data,
-        json!({"action": "fanout", "targets": ["live2", "dead"], "frames": 2}),
+        json!({"action": "fanout", "targets": ["live2", "dead"], "frames": 2, "test_pattern": true}),
     );
     assert_eq!(partial["published"], json!(2));
     assert_eq!(partial["coverage_percent"], json!(50.0));
@@ -1043,7 +1106,10 @@ fn cli_drives_real_loopback_rtmp_srt_and_whip_fanout_and_redacts_secrets() {
     let status = cli_ok(&data, json!({"action": "status"}));
     assert_eq!(status["count"], json!(5));
     assert_eq!(status["ladder"]["rungs"], json!([1000, 2000, 4000, 8000]));
-    assert_eq!(status["ladder"]["rung"], json!(1));
+    // The dead destination's refusal marked the last fan-out congested, so
+    // the automatic adaptation already walked the ladder down to the bottom
+    // rung before any manual rate_step runs.
+    assert_eq!(status["ladder"]["rung"], json!(0));
     assert_eq!(status["reconnect"]["max_attempts"], json!(null));
     assert_eq!(status["reconnect"]["initial_delay_ms"], json!(1000));
     assert_eq!(status["reconnect"]["growth"], json!(2.0));
@@ -1053,10 +1119,10 @@ fn cli_drives_real_loopback_rtmp_srt_and_whip_fanout_and_redacts_secrets() {
     assert_eq!(one["target"]["frames_sent"], json!(3));
 
     let down = cli_ok(&data, json!({"action": "rate_step", "direction": "down"}));
-    assert_eq!(down["previous_rung"], json!(1));
+    assert_eq!(down["previous_rung"], json!(0));
     assert_eq!(down["rung"], json!(0));
     assert_eq!(down["bitrate_kbps"], json!(1000));
-    assert_eq!(down["decision"]["decision"], json!("stepped_down"));
+    assert_eq!(down["decision"]["decision"], json!("unchanged"));
 
     let up = cli_ok(&data, json!({"action": "rate_step", "direction": "up"}));
     assert_eq!(up["rung"], json!(1));
@@ -1137,7 +1203,8 @@ fn cli_drives_real_loopback_rtmp_srt_and_whip_fanout_and_redacts_secrets() {
             "height": 720,
             "frame_rate": 25,
             "supported_formats": ["i420", {"format": "nv12"}],
-            "publish": true
+            "publish": true,
+            "test_pattern": true
         }),
     );
     assert_eq!(camera["published"], json!(true));
@@ -1222,7 +1289,7 @@ fn the_whips_scheme_opens_tls_even_on_loopback_non_443_port() {
     );
     let err = cli_err(
         &data,
-        json!({"action": "fanout", "targets": ["secure-whip"], "frames": 1}),
+        json!({"action": "fanout", "targets": ["secure-whip"], "frames": 1, "test_pattern": true}),
     );
     assert!(err.contains("delivered 0 frames"), "{err}");
     assert!(!err.contains(token), "token must be redacted: {err}");
@@ -1257,7 +1324,7 @@ fn concurrent_streaming_outputs_add_and_fanout_do_not_clobber_studio_state() {
     let fanout_handle = thread::spawn(move || {
         cli_ok(
             &data_f,
-            json!({"action": "fanout", "targets": ["live0"], "frames": 2}),
+            json!({"action": "fanout", "targets": ["live0"], "frames": 2, "test_pattern": true}),
         )
     });
 
@@ -1333,7 +1400,7 @@ fn the_rtmps_transport_opens_a_tls_session_with_the_peer() {
         }),
     );
 
-    let err = cli_err(&data, json!({"action": "fanout", "targets": ["secure"], "frames": 1}));
+    let err = cli_err(&data, json!({"action": "fanout", "targets": ["secure"], "frames": 1, "test_pattern": true}));
     assert!(
         err.contains("delivered 0 frames"),
         "a peer that is not a TLS server cannot take the picture: {err}"
@@ -1464,20 +1531,40 @@ fn the_served_surface_and_the_studio_client_drive_real_loopback_streams() {
     // Verify P1-3 persistent live vcam publish over MCP retains frames across calls!
     let vc1 = server.call(
         "streaming_outputs",
-        json!({"action": "vcam", "width": 320, "height": 180, "frame_rate": 30, "publish": true}),
+        json!({"action": "vcam", "width": 320, "height": 180, "frame_rate": 30, "publish": true, "test_pattern": true}),
     );
     assert_eq!(vc1["published"], json!(true));
     assert_eq!(vc1["ring_depth"], json!(1));
     thread::sleep(Duration::from_millis(50));
-    let vc2 = server.call("streaming_outputs", json!({"action": "vcam", "publish": true}));
+    let vc2 = server.call("streaming_outputs", json!({"action": "vcam", "publish": true, "test_pattern": true}));
     assert_eq!(vc2["published"], json!(true));
     assert_eq!(vc2["ring_depth"], json!(2), "persistent vcam ring must retain frames across calls");
     assert_eq!(vc2["frames_published"], json!(2));
 
+    // Avoid debug-build CPU encoding latency/jitter under parallel test load
+    // triggering mid-stream ABR SPS/avcC refreshes during this fixed-packet-count
+    // loopback check (ABR step-down is tested in stream_health_e2e).
+    server.call(
+        "settings_set",
+        json!({"key": "stream_health.rtt_step_down_ms", "value": 60000.0}),
+    );
+    server.call(
+        "settings_set",
+        json!({"key": "stream_health.jitter_step_down_ms", "value": 60000.0}),
+    );
+    server.call(
+        "settings_set",
+        json!({"key": "stream_health.packet_loss_step_down_percent", "value": 100.0}),
+    );
+    server.call(
+        "settings_set",
+        json!({"key": "stream_health.send_buffer_step_down_percent", "value": 100.0}),
+    );
+
     // Direct JSON-RPC method call ("method": "streaming_outputs") fans out 2 real frames!
     let direct_fanout = server.rpc(
         "streaming_outputs",
-        json!({"action": "fanout", "targets": ["main", "backup"], "frames": 2}),
+        json!({"action": "fanout", "targets": ["main", "backup"], "frames": 2, "test_pattern": true}),
     );
     assert_eq!(direct_fanout["published"], json!(4), "{direct_fanout}");
     assert_eq!(direct_fanout["coverage_percent"], json!(100.0));
@@ -2023,7 +2110,7 @@ fn audit_remediation_codec_negotiation_mcp_ext_parity_and_secret_pruning() {
 
     let hevc_only_err = server.fails(
         "streaming_outputs",
-        json!({"action": "fanout", "targets": ["hevc_probe"], "frames": 1}),
+        json!({"action": "fanout", "targets": ["hevc_probe"], "frames": 1, "test_pattern": true}),
     );
     assert!(
         hevc_only_err.contains("hevc") && hevc_only_err.contains("delivered 0 frames"),
@@ -2033,7 +2120,7 @@ fn audit_remediation_codec_negotiation_mcp_ext_parity_and_secret_pruning() {
 
     let av1_only_err = server.fails(
         "streaming_outputs",
-        json!({"action": "fanout", "targets": ["av1_probe"], "frames": 1}),
+        json!({"action": "fanout", "targets": ["av1_probe"], "frames": 1, "test_pattern": true}),
     );
     assert!(
         av1_only_err.contains("av1") && av1_only_err.contains("delivered 0 frames"),
@@ -2043,7 +2130,7 @@ fn audit_remediation_codec_negotiation_mcp_ext_parity_and_secret_pruning() {
     // Mixed fan-out: hevc_probe fails locally while h264_ok delivers all frames cleanly!
     let mixed = server.call(
         "streaming_outputs",
-        json!({"action": "fanout", "targets": ["hevc_probe", "h264_ok"], "frames": 2}),
+        json!({"action": "fanout", "targets": ["hevc_probe", "h264_ok"], "frames": 2, "test_pattern": true}),
     );
     assert_eq!(mixed["published"], json!(2));
     assert_eq!(mixed["refused"].as_array().unwrap().len(), 1);
@@ -2124,4 +2211,338 @@ fn audit_remediation_codec_negotiation_mcp_ext_parity_and_secret_pruning() {
         after_keys.as_object().unwrap().is_empty(),
         "MCP settings_set '{{}}' must prune all orphaned stream keys, found {after_keys}"
     );
+}
+
+fn server_with_args(data: &Path, extra_args: &[&str]) -> Server {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("an ephemeral port is reserved");
+    let port = listener.local_addr().expect("the address is read").port();
+    drop(listener);
+    let port_str = port.to_string();
+    let mut args = Vec::with_capacity(extra_args.len() + 2);
+    args.extend_from_slice(extra_args);
+    args.push("--serve");
+    args.push(&port_str);
+    let mut child = command(data)
+        .args(&args)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("the product serves");
+    let mut stdout = BufReader::new(child.stdout.take().expect("stdout"));
+    let mut line = String::new();
+    stdout
+        .read_line(&mut line)
+        .expect("the server announces its address");
+    let address = line.trim().to_string();
+    assert!(
+        address.starts_with("http://127.0.0.1:"),
+        "the server did not serve on loopback: {address:?}"
+    );
+    let key = fs::read_to_string(data.join("server.key"))
+        .unwrap_or_else(|e| panic!("the bearer key is written: {e}"));
+    Server {
+        port,
+        key: key.trim().to_string(),
+        child,
+    }
+}
+
+fn streaming_outputs_schema(srv: &Server) -> Value {
+    srv.tools()["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["name"] == "streaming_outputs")
+        .expect("streaming_outputs tool")
+        .clone()
+}
+
+#[test]
+fn runtime_configurable_streaming_limits_and_yolo_uncapped_across_cli_rpc_settings() {
+    let scratch = Scratch::new("configurable-limits-yolo");
+    let data = scratch.data();
+    seed_settings(&data);
+
+    // 1. Default safe limits: 10,000 fanout frames and 1,024 buffer_frames across
+    //    CLI, status, and MCP tools/list schema.
+    let srv = server(&data);
+    let default_schema = streaming_outputs_schema(&srv);
+    assert_eq!(
+        default_schema["inputSchema"]["properties"]["frames"]["maximum"],
+        json!(10_000)
+    );
+    assert_eq!(
+        default_schema["inputSchema"]["properties"]["buffer_frames"]["maximum"],
+        json!(1_024)
+    );
+    let default_status = srv.call("streaming_outputs", json!({"action": "status"}));
+    assert_eq!(default_status["limits"]["max_fanout_frames"], json!(10_000));
+    assert_eq!(
+        default_status["limits"]["effective_max_fanout_frames"],
+        json!(10_000)
+    );
+    assert_eq!(default_status["limits"]["max_buffer_frames"], json!(1_024));
+    assert_eq!(
+        default_status["limits"]["effective_max_buffer_frames"],
+        json!(1_024)
+    );
+    assert_eq!(default_status["limits"]["yolo"], json!(false));
+
+    // Default rejects buffer_frames > 1,024 and frames > 10,000 across MCP and CLI.
+    assert!(
+        !srv.fails("streaming_outputs", json!({"action": "vcam", "buffer_frames": 2_048}))
+            .trim()
+            .is_empty()
+    );
+    let cli_vcam_err = cli_err(&data, json!({"action": "vcam", "buffer_frames": 2_048}));
+    assert!(
+        cli_vcam_err.contains("out of range") || cli_vcam_err.contains("1024"),
+        "CLI must reject buffer_frames=2048 under default 1024 cap, got: {cli_vcam_err}"
+    );
+
+    // 2. Lowered custom caps via MCP settings_set take effect immediately in
+    //    tools/list schema and enforce real loopback fan-out limits.
+    srv.call(
+        "settings_set",
+        json!({"key": "stream.max_fanout_frames", "value": 2}),
+    );
+    srv.call(
+        "settings_set",
+        json!({"key": "stream.max_buffer_frames", "value": 16}),
+    );
+    let lowered_schema = streaming_outputs_schema(&srv);
+    assert_eq!(
+        lowered_schema["inputSchema"]["properties"]["frames"]["maximum"],
+        json!(2)
+    );
+    assert_eq!(
+        lowered_schema["inputSchema"]["properties"]["buffer_frames"]["maximum"],
+        json!(16)
+    );
+
+    // Spawn a real loopback RTMP ingest server and verify frames=3 is refused
+    // under stream.max_fanout_frames=2 while frames=2 succeeds with real H.264 frames.
+    let (rtmp_port, rtmp_srv) = spawn_loopback_rtmp_server(5);
+    srv.call(
+        "streaming_outputs",
+        json!({
+            "action": "add",
+            "id": "live_cap",
+            "name": "Live Cap",
+            "url": format!("rtmp://127.0.0.1:{rtmp_port}/live"),
+            "width": 64,
+            "height": 48,
+            "frame_rate": 24,
+            "bitrate_kbps": 400,
+            "audio_tracks": 1
+        }),
+    );
+    let refused_above_cap = srv.fails(
+        "streaming_outputs",
+        json!({"action": "fanout", "targets": ["live_cap"], "frames": 3}),
+    );
+    assert!(
+        !refused_above_cap.trim().is_empty(),
+        "MCP must refuse frames=3 under stream.max_fanout_frames=2"
+    );
+    let cli_refused_above_cap = cli_err(
+        &data,
+        json!({"action": "fanout", "targets": ["live_cap"], "frames": 3}),
+    );
+    assert!(
+        cli_refused_above_cap.contains("out of range")
+            || cli_refused_above_cap.contains("between 1 and 2"),
+        "expected lowered cap error on CLI, got: {cli_refused_above_cap}"
+    );
+    let ok_at_cap = srv.call(
+        "streaming_outputs",
+        json!({"action": "fanout", "targets": ["live_cap"], "frames": 2, "test_pattern": true}),
+    );
+    assert_eq!(ok_at_cap["frames"], json!(2));
+    assert_eq!(ok_at_cap["published"], json!(2));
+    let cap = rtmp_srv.join().unwrap();
+    assert_eq!(cap.video_messages.len(), 3, "1 AVC seq header + 2 encoded frames");
+
+    // 3. CLI flags --max-fanout-frames and --max-buffer-frames override persisted
+    //    settings for a single CLI invocation, raising buffer_frames above 1,024.
+    let cli_vcam_out = command(&data)
+        .args([
+            "--max-buffer-frames",
+            "2048",
+            "--streaming-outputs",
+            &json!({"action": "vcam", "buffer_frames": 2048, "publish": true, "test_pattern": true}).to_string(),
+        ])
+        .output()
+        .expect("cli runs");
+    assert!(
+        cli_vcam_out.status.success(),
+        "CLI --max-buffer-frames 2048 must accept buffer_frames=2048: {}",
+        String::from_utf8_lossy(&cli_vcam_out.stderr)
+    );
+    let cli_vcam_json: Value = serde_json::from_slice(&cli_vcam_out.stdout).unwrap();
+    assert_eq!(cli_vcam_json["vcam"]["buffer_frames"], json!(2048));
+    assert_eq!(cli_vcam_json["published"], json!(true));
+
+    // Persisted buffer_frames=2048 does not lock out status under lower settings.
+    let status_after = srv.call("streaming_outputs", json!({"action": "status"}));
+    assert_eq!(status_after["vcam"]["buffer_frames"], json!(2048));
+
+    // 4. Setting 0 lifts the ceiling in schema and validation (no `maximum`).
+    srv.call(
+        "settings_set",
+        json!({"key": "stream.max_fanout_frames", "value": 0}),
+    );
+    srv.call(
+        "settings_set",
+        json!({"key": "stream.max_buffer_frames", "value": 0}),
+    );
+    let zero_schema = streaming_outputs_schema(&srv);
+    assert!(
+        zero_schema["inputSchema"]["properties"]["frames"]
+            .get("maximum")
+            .is_none(),
+        "0 must omit frames maximum: {zero_schema}"
+    );
+    assert!(
+        zero_schema["inputSchema"]["properties"]["buffer_frames"]
+            .get("maximum")
+            .is_none(),
+        "0 must omit buffer_frames maximum: {zero_schema}"
+    );
+    let uncapped_vcam = srv.call(
+        "streaming_outputs",
+        json!({"action": "vcam", "buffer_frames": 50_000, "publish": true, "test_pattern": true}),
+    );
+    assert_eq!(uncapped_vcam["vcam"]["buffer_frames"], json!(50_000));
+    assert_eq!(uncapped_vcam["published"], json!(true));
+
+    // 5. YOLO mode lifts all software ceilings even while finite limits are set!
+    srv.call(
+        "settings_set",
+        json!({"key": "stream.max_fanout_frames", "value": 2}),
+    );
+    srv.call(
+        "settings_set",
+        json!({"key": "stream.max_buffer_frames", "value": 16}),
+    );
+    srv.call(
+        "settings_set",
+        json!({"key": "memory_budget.mode", "value": "yolo"}),
+    );
+    let yolo_schema = streaming_outputs_schema(&srv);
+    assert!(
+        yolo_schema["inputSchema"]["properties"]["frames"]
+            .get("maximum")
+            .is_none(),
+        "YOLO must omit frames maximum: {yolo_schema}"
+    );
+    assert!(
+        yolo_schema["inputSchema"]["properties"]["buffer_frames"]
+            .get("maximum")
+            .is_none(),
+        "YOLO must omit buffer_frames maximum: {yolo_schema}"
+    );
+    let yolo_status = srv.call("streaming_outputs", json!({"action": "status"}));
+    assert_eq!(yolo_status["limits"]["yolo"], json!(true));
+    assert!(yolo_status["limits"]["effective_max_fanout_frames"].is_null());
+    assert!(yolo_status["limits"]["effective_max_buffer_frames"].is_null());
+
+    // Under YOLO, frames=3 succeeds over a real loopback RTMP server even though
+    // stream.max_fanout_frames is still 2!
+    let (rtmp_yolo_port, rtmp_yolo_srv) = spawn_loopback_rtmp_server(5);
+    srv.call(
+        "streaming_outputs",
+        json!({
+            "action": "add",
+            "id": "yolo_live",
+            "name": "Yolo Live",
+            "url": format!("rtmp://127.0.0.1:{rtmp_yolo_port}/live"),
+            "width": 64,
+            "height": 48,
+            "frame_rate": 24,
+            "bitrate_kbps": 400,
+            "audio_tracks": 1
+        }),
+    );
+    let yolo_fanout = srv.call(
+        "streaming_outputs",
+        json!({"action": "fanout", "targets": ["yolo_live"], "frames": 3, "test_pattern": true}),
+    );
+    assert_eq!(yolo_fanout["frames"], json!(3));
+    assert_eq!(yolo_fanout["published"], json!(3));
+    let yolo_cap = rtmp_yolo_srv.join().unwrap();
+    assert_eq!(
+        yolo_cap.video_messages.len(),
+        4,
+        "1 AVC seq header + 3 encoded frames under YOLO"
+    );
+
+    // Under YOLO, frames=15_000 (above the old 10,000 cap) passes fanout
+    // validation and reaches real transport connection (refused by closed port,
+    // NOT by a cap error).
+    let closed_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let closed_port = closed_listener.local_addr().unwrap().port();
+    drop(closed_listener);
+    srv.call(
+        "streaming_outputs",
+        json!({
+            "action": "add",
+            "id": "yolo_unreachable",
+            "name": "Yolo Unreachable",
+            "url": format!("rtmp://127.0.0.1:{closed_port}/live"),
+            "width": 64,
+            "height": 48
+        }),
+    );
+    let high_frames_err = srv.fails(
+        "streaming_outputs",
+        json!({"action": "fanout", "targets": ["yolo_unreachable"], "frames": 15_000, "test_pattern": true}),
+    );
+    assert!(
+        !high_frames_err.contains("between 1 and") && high_frames_err.contains("delivered 0 frames"),
+        "YOLO must pass frames=15_000 past validation to transport connect, got: {high_frames_err}"
+    );
+
+    // Zero is still refused in YOLO mode across MCP and CLI.
+    assert!(!srv
+        .fails(
+            "streaming_outputs",
+            json!({"action": "fanout", "targets": ["yolo_live"], "frames": 0})
+        )
+        .trim()
+        .is_empty());
+    assert!(!srv
+        .fails(
+            "streaming_outputs",
+            json!({"action": "vcam", "buffer_frames": 0})
+        )
+        .trim()
+        .is_empty());
+    let cli_zero_fanout = cli_err(
+        &data,
+        json!({"action": "fanout", "targets": ["yolo_live"], "frames": 0}),
+    );
+    assert!(
+        cli_zero_fanout.contains("out of range") || cli_zero_fanout.contains("at least 1"),
+        "CLI must still reject frames=0 in YOLO mode, got: {cli_zero_fanout}"
+    );
+    let cli_zero_vcam = cli_err(&data, json!({"action": "vcam", "buffer_frames": 0}));
+    assert!(
+        cli_zero_vcam.contains("out of range") || cli_zero_vcam.contains("at least 1"),
+        "CLI must still reject buffer_frames=0 in YOLO mode, got: {cli_zero_vcam}"
+    );
+    drop(srv);
+
+    // 6. Startup --serve --yolo CLI flag also omits schema maxima cleanly.
+    let scratch_yolo = Scratch::new("serve-yolo-schema");
+    let data_yolo = scratch_yolo.data();
+    seed_settings(&data_yolo);
+    let srv_yolo = server_with_args(&data_yolo, &["--yolo"]);
+    let srv_yolo_schema = streaming_outputs_schema(&srv_yolo);
+    assert!(srv_yolo_schema["inputSchema"]["properties"]["frames"]
+        .get("maximum")
+        .is_none());
+    assert!(srv_yolo_schema["inputSchema"]["properties"]["buffer_frames"]
+        .get("maximum")
+        .is_none());
 }

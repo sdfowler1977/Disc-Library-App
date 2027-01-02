@@ -34,12 +34,94 @@ struct Hit {
     h: i32,
     action: String,
 }
-type Video = Receiver<Result<(Vec<u32>, (u32, u32), i64), String>>;
+enum PreviewPacket {
+    Picture(Vec<u32>, (u32, u32), i64),
+    Sound(crate::preview_audio::Block),
+    AudioError(String),
+    Boundary(u64),
+}
+type Video = Receiver<Result<PreviewPacket, String>>;
+
+/// Audio-only entries use the same bounded channel as video. The waveform
+/// clock, meter and system output all advance from the same decoded samples.
+#[derive(Default)]
+struct PlaylistAudioStats {
+    samples: std::sync::atomic::AtomicU64,
+    peak: std::sync::atomic::AtomicU32,
+    recent_peak: std::sync::atomic::AtomicU32,
+    done: std::sync::atomic::AtomicBool,
+}
+
+fn playlist_audio(
+    path: &std::path::Path,
+    start_ms: u64,
+    stats: &PlaylistAudioStats,
+    tx: &mpsc::SyncSender<R<PreviewPacket>>,
+) -> R<()> {
+    let program = crate::audio_io::read_media(path)?;
+    let track = program.audio.first().ok_or("No audio track")?;
+    let rate = track.sample_rate;
+    let channels = u16::try_from(track.channels).map_err(|_| "Invalid channel count")?;
+    if rate == 0 || channels == 0 || track.samples.is_empty() {
+        return Err("Empty audio track".into());
+    }
+    let mut sink = disc_os_ffi::audio_out::AudioOutputSink::open(rate, !cfg!(test));
+    let mut offset = (start_ms.saturating_mul(rate as u64) / 1000) as usize;
+    let first = offset.saturating_mul(track.channels).min(track.samples.len());
+    let frames = (rate as usize / 30).max(1);
+    for block in track.samples[first..].chunks(frames * track.channels) {
+        let pcm: Vec<i16> = block.iter().map(|s| (s * 32768.0).round() as i16).collect();
+        let peak = pcm.iter().map(|s| s.unsigned_abs() as u32).max().unwrap_or(0);
+        let mut pixels = vec![0x00142130; 640 * 180];
+        for x in 0..640 {
+            let sample = pcm[(x * (block.len() / track.channels) / 640) * track.channels];
+            let y = (90 + i32::from(sample) * 89 / 32768) as usize;
+            for row in y.min(90)..=y.max(90) {
+                pixels[row * 640 + x] = 0x00c7b16a;
+            }
+        }
+        let ms = (offset as u64 * 1000 / u64::from(rate)) as i64;
+        if tx
+            .send(Ok(PreviewPacket::Picture(pixels, (640, 180), ms)))
+            .is_err()
+        {
+            return Ok(());
+        }
+        let started = Instant::now();
+        sink.write_pcm_i16(&pcm, rate, channels);
+        stats.samples.fetch_add(pcm.len() as u64, Ordering::Relaxed);
+        stats.peak.fetch_max(peak, Ordering::Relaxed);
+        stats.recent_peak.store(peak, Ordering::Relaxed);
+        let count = pcm.len() / track.channels;
+        offset += count;
+        let duration = Duration::from_secs_f64(count as f64 / f64::from(rate));
+        thread::sleep(duration.saturating_sub(started.elapsed()));
+    }
+    stats.done.store(true, Ordering::Release);
+    Ok(())
+}
 /// How often the shared `studio.json` document is checked for a write made
 /// outside this process. The check reads one small file, so a one second
 /// cadence keeps the UI thread free while a CLI or `--serve` switch reaches
 /// the Professional Mode dock within a second.
 const STUDIO_SETTINGS_CHECK_INTERVAL: Duration = Duration::from_secs(1);
+/// How often the shared playlist store is checked for a session started
+/// outside this process. The check reads one small file, so the player picks
+/// up a playlist begun from the CLI, RPC, or the operations panel within a
+/// second.
+const PLAYLIST_CHECK_INTERVAL: Duration = Duration::from_secs(1);
+/// Cooperative handle for an active GUI MIDI learn listener thread.
+struct MidiListenSession {
+    stop: Arc<AtomicBool>,
+    rx: mpsc::Receiver<R<serde_json::Value>>,
+}
+
+impl Drop for MidiListenSession {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+    }
+}
+
 struct App {
     lib:Librarian,
     win: H,
@@ -49,6 +131,12 @@ struct App {
     di: usize,
     seen: HashSet<String>,
     jobs: Vec<Job>,
+    moved_media: Vec<crate::moved_media::RecoveryRecord>,
+    moved_media_open: bool,
+    moved_media_message: String,
+    moved_media_busy: Arc<AtomicBool>,
+    moved_media_result: Arc<std::sync::Mutex<Option<R<serde_json::Value>>>>,
+    moved_media_scroll: usize,
     last_sync: Instant,
     menu_next: bool,
     rx: Receiver<Job>,
@@ -74,15 +162,38 @@ struct App {
     preview_current: Option<crate::preview_viewport::CachedPreviewFrame>,
     /// Active media file path shown in `Page::Preview` for on-demand frame seek/step.
     preview_source: Option<PathBuf>,
+    viewing: Option<Viewing>,
+    preview_seek: bool,
+    /// Intro, recap, preview, and end-credits markers of `preview_source`, read
+    /// from its sidecar so the player can show and skip them.
+    preview_markers: Option<crate::intro_credits_markers::store::MarkerStore>,
     /// Active interactive viewport control being dragged (scrub playhead or split divider).
     preview_dragging: Option<crate::preview_viewport::Control>,
+    /// Whether the pointer is currently dragging a time–frequency selection on the spectrogram.
+    spectral_dragging: bool,
     /// The crop a peer proposed for the picture on the surface.
     crop: Option<Receiver<crate::smart_crop::CaptureBounds>>,
     paused: bool,
     ms: i64,
     prev_error: String,
-    /// Levels of the audio decoded for the current preview.
-    preview_audio: std::sync::Arc<media::PreviewAudio>,
+    /// Whether a local anonymous playlist is walking the built-in player.
+    playlist_active: bool,
+    /// Name of the playlist the built-in player is walking.
+    playlist_name: String,
+    /// Order the running playlist is walked in.
+    playlist_mode: crate::library_playlists::Mode,
+    /// Scoped errors reported while walking the playlist, oldest first.
+    playlist_missing: Vec<String>,
+    /// One-line playlist status drawn with the player transport.
+    playlist_status: String,
+    /// When the shared playlist store was last checked for an outside session.
+    playlist_checked: Option<Instant>,
+    playlist_item: Option<usize>,
+    playlist_failures: std::collections::HashSet<PathBuf>,
+    /// Levels of audio decoded for audio-only playlist entries.
+    playlist_audio_stats: std::sync::Arc<PlaylistAudioStats>,
+    /// PCM output and live levels shared by all passes of this preview.
+    preview_audio: crate::preview_audio::PreviewAudio,
     watch_live: Arc<AtomicBool>,
     inbox: Option<Receiver<PathBuf>>,
     mcp: bridge::State,
@@ -92,7 +203,6 @@ struct App {
     notice_tx: Sender<(String, Option<Vec<(String, String)>>)>,
     notice_rx: Receiver<(String, Option<Vec<(String, String)>>)>,
     search: String,
-    capture: Option<crate::capture::ActiveCapture>,
     cap_sources: Vec<crate::capture::CaptureSource>,
     cap_idx: usize,
     cap_title: String,
@@ -126,6 +236,10 @@ struct App {
     cap_dpi_framing: bool,
     /// Capture region mode (`Manual` or `Ai`) in the Capture tab.
     cap_region_mode: crate::capture_select::RegionMode,
+    /// Selected window/display capture method in the Capture tab.
+    cap_window_method: disc_os_ffi::capture_devices::WindowCaptureMethod,
+    /// Whether mouse cursor capture is enabled in the Capture tab.
+    cap_capture_cursor: bool,
     /// Current display list page index so >= 6 displays paginate cleanly without overlap.
     cap_display_page: usize,
     /// Current capture source list page index for `cap_src:i` pagination.
@@ -156,6 +270,7 @@ struct App {
     /// the Macro Pad's clip-window control.
     cs_frame_rate_buf: String,
     cs_bitrate_buf: String,
+    cs_web_page_url_buf: String,
     pad_clip_window_buf: String,
     /// Macro Pad key pagination, selected key index for assignment, and
     /// selected command index into `PAD_KEY_COMMANDS`.
@@ -204,6 +319,35 @@ struct App {
     hk_focus_policy: String,
     hk_suppress_source: bool,
     hk_note: String,
+    /// MIDI control surface panel state.
+    midi_open: bool,
+    midi_scroll: usize,
+    midi_catalog_open: bool,
+    midi_catalog_scroll: usize,
+    midi_catalog_actions: Vec<(String, String)>,
+    midi_catalog_triggers: Vec<(String, String)>,
+    midi_catalog_action_idx: usize,
+    midi_catalog_trigger_idx: usize,
+    midi_profile_idx: usize,
+    midi_profiles: Vec<String>,
+    midi_active: String,
+    midi_bindings: Vec<(String, String)>,
+    midi_inputs: Vec<(String, String)>,
+    midi_outputs: Vec<(String, String)>,
+    midi_input_device: String,
+    midi_output_device: String,
+    midi_learning: Option<String>,
+    midi_listener: Option<MidiListenSession>,
+    midi_trigger_buf: String,
+    midi_target_buf: String,
+    midi_profile_buf: String,
+    midi_editing: String,
+    midi_feedback: bool,
+    midi_learn_timeout_ms: u64,
+    midi_learn_timeout_buf: String,
+    midi_note_hold_ms: u64,
+    midi_note_hold_buf: String,
+    midi_note: String,
     audio_mastering: crate::audio_sub_widgets::AudioMasteringSurface,
     am_source_buf: String,
     am_target_buf: String,
@@ -224,6 +368,7 @@ struct App {
     aacs_status: Option<crate::aacs::KeyDbStatus>,
     /// Professional Mode Studio Workspace dock states.
     pro_mixer_page: usize,
+    pro_loudness_source: Option<String>,
     pro_scene_page: usize,
     pro_preview_scene: usize,
     pro_solo_tracks: HashSet<u64>,
@@ -235,15 +380,71 @@ struct App {
     pro_collections_cache: Vec<String>,
     pro_collections_dir: Option<PathBuf>,
     pro_collections_synced: Option<Instant>,
+    /// Studio Source Manager layered popup state.
+    src_mgr_open: bool,
+    src_mgr_kind: usize,
+    src_mgr_name: String,
+    src_mgr_target: String,
+    src_mgr_editing: String,
+    src_mgr_scroll: usize,
+    src_mgr_note: String,
+    /// Radio & Podcast Studio layered popup state.
+    radio_open: bool,
+    radio_tab: usize,
+    radio_scroll: usize,
+    radio_editing: String,
+    radio_query: String,
+    radio_genre_filter: String,
+    radio_fav_only: bool,
+    radio_custom_url: String,
+    radio_selected_urls: Vec<(String, String)>,
+    radio_wish_artist: String,
+    radio_wish_title: String,
+    radio_sched_url: String,
+    radio_sched_dur: String,
+    radio_sched_rec: usize,
+    radio_pod_url: String,
+    radio_note: String,
+    radio_catalog: disc_library::radio_podcast::StationCatalog,
+    radio_wishlist: disc_library::radio_podcast::RadioWishlist,
+    radio_schedule: disc_library::radio_podcast::RecordingSchedule,
+    radio_podcasts: disc_library::radio_podcast::PodcastSubscriptionStore,
+    radio_session: Option<disc_library::radio_podcast::MultiStationSession>,
+    radio_schedule_checked: Option<Instant>,
+    radio_schedule_stop: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    radio_schedule_rx: Option<
+        mpsc::Receiver<Vec<(String, R<disc_library::radio_podcast::RadioRecordSummary>)>>,
+    >,
     text_caret: Option<TextCaret>,
     text_cursor: Option<(String, usize)>,
     /// Native DVD/Blu-ray remote window bound to live disc playback.
     remote_window: Option<crate::dvd_remote_window::RemoteSession>,
     /// Production background scheduler for persisted stream recordings and podcasts.
     stream_scheduler: Option<disc_library::stream_ingest::StreamSchedulerWorker>,
+    /// Headless system tray replay controller: tray icon/menu, feed lifecycle,
+    /// overload monitor, and `.dclip` save adapter fed continuously by real
+    /// capture packets through a byte-accounted tap drainer.
+    tray_replay: std::sync::Arc<std::sync::Mutex<crate::capture_tray_replay::TrayReplayController>>,
+    tray_last_feed: crate::capture_tray_replay::FeedState,
+    tray_last_save_count: u64,
+    tray_last_retention_ms: u64,
+    tray_last_total_packets: u64,
+    tray_reported_error: Option<String>,
+    tray_quit_requested: bool,
+    tray_open_window_count: u64,
+    #[cfg(test)]
+    test_before_poll_reconcile_stop: Option<Box<dyn FnOnce()>>,
+    #[cfg(test)]
+    test_before_guided_reconcile_stop: Option<Box<dyn FnOnce()>>,
+    #[cfg(test)]
+    test_moved_media_picker: Option<Box<dyn FnMut(bool, &str) -> Option<PathBuf>>>,
 }
 impl App {
     fn try_new(win: H) -> R<Self> {
+        Self::try_new_with_options(win, true)
+    }
+
+    fn try_new_with_options(win: H, start_schedulers: bool) -> R<Self> {
         let mut cfg = Config::load();
         let (tx, rx) = mpsc::channel();
         let (notice_tx, notice_rx) = mpsc::channel();
@@ -270,7 +471,7 @@ impl App {
         let product_mode = if crate::overrides::capture_mode_is_advanced(&cfg.extra) {
             crate::capture_studio_widgets::ProductMode::Professional
         } else {
-            crate::capture_studio_widgets::ProductMode::Basic
+            crate::capture_studio_widgets::ProductMode::Standard
         };
         capture_studio.set_mode(product_mode);
         stream_deck.set_mode(product_mode);
@@ -279,19 +480,20 @@ impl App {
         stream_deck.sync_playbooks(&mcp.studio_playbooks());
         let cs_frame_rate_buf = capture_studio.frame_rate().to_string();
         let cs_bitrate_buf = capture_studio.bitrate_kbps().to_string();
+        let cs_web_page_url_buf = capture_studio.web_page_url().to_owned();
         let pad_clip_window_buf = stream_deck.clip_window_seconds().to_string();
-        let cap_displays = crate::capture_select::list_displays();
+        let (cap_displays, cap_windows) = crate::capture_select::list_displays_and_windows();
         let cap_picks = vec![false; cap_displays.len()];
-        let cap_windows = crate::capture_select::list_windows();
         let cap_picker_decl = crate::monitor_picker::load_runtime_declaration()
             .map_err(|e| format!("Cannot read the monitor picker layout: {e}"))?;
         let mut jobs = history();
         sync_folder_saved(&mut jobs, std::path::Path::new(&cfg.dest));
         let audio_mastering =
             crate::audio_sub_widgets::AudioMasteringSurface::new(48_000, vec![Vec::new()]);
-        let stream_scheduler = if studio_settings
-            .get_bool("stream.scheduler_enabled")
-            .unwrap_or(true)
+        let stream_scheduler = if start_schedulers
+            && studio_settings
+                .get_bool("stream.scheduler_enabled")
+                .unwrap_or(true)
         {
             let poll_secs = studio_settings
                 .get_int("stream.scheduler_poll_secs")
@@ -304,6 +506,42 @@ impl App {
         } else {
             None
         };
+        let tray_mode = match product_mode {
+            crate::capture_studio_widgets::ProductMode::Standard => {
+                crate::replay_buffer::CaptureMode::Standard
+            }
+            crate::capture_studio_widgets::ProductMode::Professional => {
+                crate::replay_buffer::CaptureMode::Professional
+            }
+        };
+        let tray_replay = mcp.studio_tray_replay();
+        let tray_dir = studio_settings
+            .get_text("output.replay_directory")
+            .ok()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| home().join("replay-clips"));
+        let (tray_last_retention_ms, tray_last_feed) = {
+            let mut tray = tray_replay.lock().unwrap_or_else(|p| p.into_inner());
+            let _ = tray.set_mode(tray_mode);
+            tray.set_save_directory(tray_dir);
+            if let Ok(ms) = studio_settings.get_int("replay.retention_ms") {
+                if ms > 0 {
+                    let _ = tray.set_retention(ms as u64);
+                }
+            }
+            if let Ok(budget) = studio_settings.get_int("replay.budget_bytes") {
+                if budget > 0 {
+                    let bounded = crate::memory_budget::capture_ring_budget(
+                        &crate::memory_budget::shared_system_policy(),
+                        budget as u64,
+                    );
+                    let _ = tray.set_budget_bytes(bounded);
+                }
+            }
+            (tray.retention_ms(), tray.feed_state())
+        };
         let mut a = Self {
             lib:Default::default(),
             win,
@@ -313,6 +551,12 @@ impl App {
             di: 0,
             seen: Default::default(),
             jobs,
+            moved_media: Vec::new(),
+            moved_media_open: false,
+            moved_media_message: String::new(),
+            moved_media_busy: Arc::new(AtomicBool::new(false)),
+            moved_media_result: Arc::new(std::sync::Mutex::new(None)),
+            moved_media_scroll: 0,
             last_sync: Instant::now(),
             menu_next: false,
             rx,
@@ -336,11 +580,24 @@ impl App {
             preview_frames: crate::preview_viewport::PreviewFrameCache::new(),
             preview_current: None,
             preview_source: None,
+            viewing: None,
+            preview_seek: false,
+            preview_markers: None,
             preview_dragging: None,
+            spectral_dragging: false,
             crop: None,
             paused: false,
             ms: 0,
             prev_error: String::new(),
+            playlist_active: false,
+            playlist_name: String::new(),
+            playlist_mode: crate::library_playlists::Mode::Sequential,
+            playlist_missing: Vec::new(),
+            playlist_status: String::new(),
+            playlist_checked: None,
+            playlist_item: None,
+            playlist_failures: Default::default(),
+            playlist_audio_stats: Default::default(),
             preview_audio: Default::default(),
             watch_live: Arc::new(AtomicBool::new(true)),
             inbox: None,
@@ -359,7 +616,6 @@ impl App {
                 })
                 .unwrap_or_else(|_| "Choose a paired worker or a shared exchange folder.".into()),
             search: String::new(),
-            capture: None,
             cap_sources: crate::capture::list_sources(),
             cap_idx: 0,
             cap_title: "Stream Capture".into(),
@@ -379,6 +635,8 @@ impl App {
             cap_picker: crate::monitor_picker::PickerState::default(),
             cap_dpi_framing: true,
             cap_region_mode: crate::capture_select::RegionMode::Manual,
+            cap_window_method: disc_os_ffi::capture_devices::WindowCaptureMethod::Auto,
+            cap_capture_cursor: true,
             cap_display_page: 0,
             cap_src_page: 0,
             accelerator_editing: None,
@@ -392,6 +650,7 @@ impl App {
             stream_deck,
             cs_frame_rate_buf,
             cs_bitrate_buf,
+            cs_web_page_url_buf,
             pad_clip_window_buf,
             pad_key_page: 0,
             pad_selected_key: 0,
@@ -436,6 +695,34 @@ impl App {
             hk_focus_policy: "always".into(),
             hk_suppress_source: true,
             hk_note: String::new(),
+            midi_open: false,
+            midi_scroll: 0,
+            midi_catalog_open: false,
+            midi_catalog_scroll: 0,
+            midi_catalog_actions: Vec::new(),
+            midi_catalog_triggers: Vec::new(),
+            midi_catalog_action_idx: 0,
+            midi_catalog_trigger_idx: 0,
+            midi_profile_idx: 0,
+            midi_profiles: Vec::new(),
+            midi_active: String::new(),
+            midi_bindings: Vec::new(),
+            midi_inputs: Vec::new(),
+            midi_outputs: Vec::new(),
+            midi_input_device: String::new(),
+            midi_output_device: String::new(),
+            midi_learning: None,
+            midi_listener: None,
+            midi_trigger_buf: "note:36".into(),
+            midi_target_buf: String::new(),
+            midi_profile_buf: String::new(),
+            midi_editing: String::new(),
+            midi_feedback: true,
+            midi_learn_timeout_ms: disc_library::midi_control::DEFAULT_LEARN_TIMEOUT_MS,
+            midi_learn_timeout_buf: disc_library::midi_control::DEFAULT_LEARN_TIMEOUT_MS.to_string(),
+            midi_note_hold_ms: disc_library::midi_control::DEFAULT_NOTE_HOLD_MS,
+            midi_note_hold_buf: disc_library::midi_control::DEFAULT_NOTE_HOLD_MS.to_string(),
+            midi_note: String::new(),
             audio_mastering,
             am_source_buf: String::new(),
             am_target_buf: String::new(),
@@ -449,6 +736,7 @@ impl App {
             settings_validation,
             aacs_status: None,
             pro_mixer_page: 0,
+            pro_loudness_source: None,
             pro_scene_page: 0,
             pro_preview_scene: 0,
             pro_solo_tracks: HashSet::new(),
@@ -460,19 +748,72 @@ impl App {
             pro_collections_cache: Vec::new(),
             pro_collections_dir: None,
             pro_collections_synced: None,
+            src_mgr_open: false,
+            src_mgr_kind: 0,
+            src_mgr_name: String::new(),
+            src_mgr_target: String::new(),
+            src_mgr_editing: String::new(),
+            src_mgr_scroll: 0,
+            src_mgr_note: String::new(),
+            radio_open: false,
+            radio_tab: 0,
+            radio_scroll: 0,
+            radio_editing: String::new(),
+            radio_query: String::new(),
+            radio_genre_filter: String::new(),
+            radio_fav_only: false,
+            radio_custom_url: String::new(),
+            radio_selected_urls: Vec::new(),
+            radio_wish_artist: String::new(),
+            radio_wish_title: String::new(),
+            radio_sched_url: String::new(),
+            radio_sched_dur: "1800".into(),
+            radio_sched_rec: 0,
+            radio_pod_url: String::new(),
+            radio_note: String::new(),
+            radio_catalog: disc_library::radio_podcast::StationCatalog::built_in_defaults(),
+            radio_wishlist: disc_library::radio_podcast::RadioWishlist::default(),
+            radio_schedule: disc_library::radio_podcast::RecordingSchedule::default(),
+            radio_podcasts: disc_library::radio_podcast::PodcastSubscriptionStore::default(),
+            radio_session: None,
+            radio_schedule_checked: None,
+            radio_schedule_stop: None,
+            radio_schedule_rx: None,
             text_caret: None,
             text_cursor: None,
             remote_window: None,
             stream_scheduler,
+            tray_replay,
+            tray_last_feed,
+            tray_last_save_count: 0,
+            tray_last_retention_ms,
+            tray_last_total_packets: 0,
+            tray_reported_error: None,
+            tray_quit_requested: false,
+            tray_open_window_count: 0,
+            #[cfg(test)]
+            test_before_poll_reconcile_stop: None,
+            #[cfg(test)]
+            test_before_guided_reconcile_stop: None,
+            #[cfg(test)]
+            test_moved_media_picker: None,
         };
         if !a.cfg.dest.is_empty() {
-            a.status = "Settings loaded. Ready for a movie.".into()
+            a.status = "Settings loaded. Ready for a movie.".into();
+            a.radio_schedule = disc_library::radio_podcast::RecordingSchedule::load_from_library(
+                std::path::Path::new(&a.cfg.dest),
+            );
         }
+        a.sync_unified_picture_settings();
+        a.refresh_settings_validation();
         a.load_cap_selection();
         a.mcp.update(&a.jobs);
         a.connect();
+        if let Err(e) = a.mcp.sync_remote(&a.studio_settings) { a.status = e; }
         a.refresh_playbooks_state();
         a.refresh_hotkeys_state();
+        a.refresh_midi_state();
+        a.reload_moved_media();
         a.reload_audio_mastering_target();
         let (init_scenes, init_active, _) = a.mcp.studio_scenes_snapshot().unwrap_or_else(|error| {
             a.status = error;
@@ -484,6 +825,9 @@ impl App {
             .find(|(idx, s)| *idx != init_active && s.3 > 0)
             .map(|(idx, _)| idx)
             .unwrap_or_else(|| init_active.min(init_scenes.len().saturating_sub(1)));
+        if let Some((preview_name, ..)) = init_scenes.get(a.pro_preview_scene) {
+            let _ = a.mcp.set_preview_scene(Some(preview_name));
+        }
         Ok(a)
     }
     #[cfg(test)]
@@ -492,6 +836,8 @@ impl App {
     }
     fn is_text_input_focused(&self) -> bool {
         self.focused_text_field().is_some()
+            || (self.src_mgr_open && !self.src_mgr_editing.is_empty())
+            || (self.radio_open && !self.radio_editing.is_empty())
     }
     #[cfg(test)]
     fn dispatch_platform_hotkey(&mut self, event: &crate::hotkey_macros::KeyEvent) -> bool {
@@ -517,7 +863,14 @@ impl App {
             Ok(result) if result["matched"] == true => {
                 let stroke = result["stroke"].as_str().unwrap_or("");
                 let ran = result["actions_run"].as_u64().unwrap_or(0);
-                self.status = format!("Hotkey {stroke} ran {ran} action(s).");
+                self.status = if result["builtin_action"] == "studio_status" {
+                    let state = &result["results"][0];
+                    format!("{} · Recording {} · Stream {} · {}",
+                        state["scene"]["name"].as_str().unwrap_or("Studio"),
+                        if state["capture"]["running"] == true { "on" } else { "off" },
+                        if state["stream"]["running"] == true { "on" } else { "off" },
+                        state["workspace"]["virtual_camera"]["status"].as_str().unwrap_or(""))
+                } else { format!("Hotkey {stroke} ran {ran} action(s).") };
                 true
             }
             Ok(_) => false,
@@ -531,12 +884,21 @@ impl App {
         let should_grab_global = self.hk_enabled
             && self.hk_suppress_source
             && self.hk_focus_policy != "focused";
-        let strokes: Vec<crate::hotkey_macros::KeyStroke> = self
+        let mut strokes: Vec<crate::hotkey_macros::KeyStroke> = self
             .hk_profile
             .bindings
             .iter()
             .map(|b| b.stroke.clone())
             .collect();
+        for action in crate::hotkey_macros::STUDIO_BINDINGS {
+            if let Ok(text) = self.studio_settings.get_text(&format!("hotkeys.{action}")) {
+                if let Ok(stroke) = crate::hotkey_macros::KeyStroke::parse(&text) {
+                    if !strokes.contains(&stroke) {
+                        strokes.push(stroke);
+                    }
+                }
+            }
+        }
         let registered = sync_global_hotkeys(self.win, &strokes, should_grab_global);
         if should_grab_global && !strokes.is_empty() && registered == 0 {
             self.status = "Background hotkeys unavailable. No shortcuts registered.".into();
@@ -587,6 +949,153 @@ impl App {
             self.hk_macro_idx = 0;
         }
         self.sync_platform_hotkeys();
+    }
+    /// Reads the saved control-surface mapping and enumerates host MIDI ports
+    /// so the panel shows the ports, profiles, bindings, learning state, and
+    /// feedback switch the product holds.
+    fn refresh_midi_state(&mut self) {
+        self.midi_inputs = disc_os_ffi::midi::ports(disc_os_ffi::midi::Direction::Input)
+            .into_iter()
+            .map(|port| (port.id, port.name))
+            .collect();
+        self.midi_outputs = disc_os_ffi::midi::ports(disc_os_ffi::midi::Direction::Output)
+            .into_iter()
+            .map(|port| (port.id, port.name))
+            .collect();
+        let path = home().join(disc_library::midi_control::STATE_FILE);
+        let saved = disc_library::midi_control::MidiControl::load(&path).unwrap_or_default();
+        if let Ok(settings) = crate::engine_cli::runtime_settings() {
+            self.midi_input_device = settings
+                .get_text("midi.input_device")
+                .unwrap_or_default()
+                .trim()
+                .to_owned();
+            self.midi_output_device = settings
+                .get_text("midi.output_device")
+                .unwrap_or_default()
+                .trim()
+                .to_owned();
+            let learn_timeout = settings
+                .get_int("midi.learn_timeout_ms")
+                .ok()
+                .and_then(|v| u64::try_from(v).ok())
+                .filter(|v| *v > 0)
+                .unwrap_or(disc_library::midi_control::DEFAULT_LEARN_TIMEOUT_MS);
+            self.midi_learn_timeout_ms = learn_timeout;
+            if self.midi_editing != "learn_timeout" {
+                self.midi_learn_timeout_buf = learn_timeout.to_string();
+            }
+            let note_hold = match settings.get_with_origin("midi.note_hold_ms") {
+                Ok((val, origin))
+                    if origin != disc_library::settings_registry::Origin::BuiltInDefault =>
+                {
+                    val.as_int()
+                        .and_then(|v| u64::try_from(v).ok())
+                        .unwrap_or(saved.feedback.note_hold_ms)
+                }
+                _ => saved.feedback.note_hold_ms,
+            };
+            self.midi_note_hold_ms = note_hold;
+            if self.midi_editing != "note_hold" {
+                self.midi_note_hold_buf = note_hold.to_string();
+            }
+        } else {
+            self.midi_note_hold_ms = saved.feedback.note_hold_ms;
+            if self.midi_editing != "note_hold" {
+                self.midi_note_hold_buf = saved.feedback.note_hold_ms.to_string();
+            }
+        }
+        self.midi_profiles = saved
+            .profiles
+            .iter()
+            .map(|profile| profile.name.clone())
+            .collect();
+        self.midi_active = saved.active.clone();
+        self.midi_feedback = saved.feedback.enabled;
+        self.midi_learning = saved
+            .learning
+            .as_ref()
+            .map(|req| format!("{} -> {}", req.profile, req.action.name()));
+        let active = saved
+            .profiles
+            .iter()
+            .find(|profile| profile.name == saved.active)
+            .or_else(|| saved.profiles.first());
+        self.midi_bindings = active
+            .map(|profile| {
+                profile
+                    .bindings
+                    .iter()
+                    .map(|binding| {
+                        (binding.trigger.text(), binding.action.name().to_owned())
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        if self.midi_profile_idx >= self.midi_profiles.len() {
+            self.midi_profile_idx = 0;
+        }
+        let catalog = self
+            .mcp
+            .run_midi_control(&serde_json::json!({ "action": "actions" }))
+            .unwrap_or_else(|_| {
+                serde_json::json!({
+                    "actions": disc_library::midi_control::action_catalog(),
+                    "triggers": disc_library::midi_control::trigger_catalog(),
+                })
+            });
+        let (actions, triggers) = parse_midi_catalog(&catalog);
+        self.midi_catalog_actions = actions;
+        self.midi_catalog_triggers = triggers;
+        if self.midi_catalog_action_idx >= self.midi_catalog_actions.len() {
+            self.midi_catalog_action_idx = 0;
+        }
+        if self.midi_catalog_trigger_idx >= self.midi_catalog_triggers.len() {
+            self.midi_catalog_trigger_idx = 0;
+        }
+    }
+
+    /// Stops any active background MIDI learn listener cleanly.
+    fn stop_midi_listener(&mut self) {
+        self.midi_listener = None;
+    }
+
+    /// Polls a running GUI MIDI learn listener and applies its result.
+    fn poll_midi_listener(&mut self) -> bool {
+        let outcome = match self.midi_listener.as_ref() {
+            Some(session) => match session.rx.try_recv() {
+                Ok(result) => Some(Ok(result)),
+                Err(mpsc::TryRecvError::Empty) => None,
+                Err(mpsc::TryRecvError::Disconnected) => Some(Err(())),
+            },
+            None => return false,
+        };
+        let Some(outcome) = outcome else {
+            return false;
+        };
+        self.midi_listener = None;
+        self.refresh_midi_state();
+        match outcome {
+            Ok(Ok(value)) => {
+                if let Some(first) = value["learned"].as_array().and_then(|arr| arr.first()) {
+                    let trigger = first["trigger"].as_str().unwrap_or_default();
+                    let action = first["action"]["kind"].as_str().unwrap_or_default();
+                    if !trigger.is_empty() {
+                        self.midi_trigger_buf = trigger.to_owned();
+                    }
+                    self.midi_note = format!("Learned {trigger} -> {action}.");
+                    self.status = self.midi_note.clone();
+                } else {
+                    self.midi_note =
+                        "MIDI learn listen window closed with no incoming message.".into();
+                }
+            }
+            Ok(Err(error)) => {
+                self.midi_note = format!("MIDI listen failed: {error}");
+            }
+            Err(()) => {}
+        }
+        true
     }
     fn connect(&mut self) {
         if self.search != self.cfg.watch {
@@ -750,15 +1259,249 @@ impl App {
         // The compute devices are a live selection the shared document does
         // not carry, so they survive the reload.
         let devices = self.studio_settings.published_compute_devices().map(<[_]>::to_vec);
+        let workspace_changed = ["scene_collections.active_collection", "scene_collections.active_profile"]
+            .iter().any(|key| self.studio_settings.get_text(key).ok() != refreshed.get_text(key).ok());
         self.studio_settings = refreshed;
+        self.sync_unified_picture_settings();
         self.sync_transition_selection();
         if let Some(devices) = devices {
             self.studio_settings.set_compute_devices(devices);
         }
         self.studio_settings_stamp = Some(stamp);
+        if workspace_changed {
+            if let Err(e) = self.mcp.studio_reload_scenes() { self.status = e; }
+        }
+        if let Err(e) = self.mcp.sync_remote(&self.studio_settings) { self.status = e; }
+        self.sync_platform_hotkeys();
         // The dock's collection list is scanned from the folder the snapshot
         // names, so a changed document invalidates the cached list.
         self.pro_collections_synced = None;
+        self.sync_ab_compare_bool_defaults();
+        self.sync_tray_replay_settings();
+    }
+
+    fn replay_save_dir(&self) -> PathBuf {
+        self.studio_settings
+            .get_text("output.replay_directory")
+            .ok()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| home().join("replay-clips"))
+    }
+
+    fn sync_tray_replay_settings(&mut self) {
+        let mode = match self.studio_settings.mode() {
+            crate::settings_registry::Mode::Standard => crate::replay_buffer::CaptureMode::Standard,
+            crate::settings_registry::Mode::Professional => {
+                crate::replay_buffer::CaptureMode::Professional
+            }
+        };
+        let save_dir = self.replay_save_dir();
+        let configured_dir = self
+            .studio_settings
+            .get_text("output.replay_directory")
+            .unwrap_or_default();
+        let bounded_budget = self
+            .studio_settings
+            .get_int("replay.budget_bytes")
+            .ok()
+            .filter(|&b| b > 0)
+            .map(|b| {
+                crate::memory_budget::capture_ring_budget(
+                    &crate::memory_budget::shared_system_policy(),
+                    b as u64,
+                )
+            });
+        let retention_ms = self
+            .studio_settings
+            .get_int("replay.retention_ms")
+            .ok()
+            .filter(|&ms| ms > 0)
+            .map(|ms| ms as u64);
+        let enabled = self
+            .studio_settings
+            .get_bool("output.tray_replay_enabled")
+            .unwrap_or(true);
+        {
+            let mut tray = self.tray_replay.lock().unwrap_or_else(|p| p.into_inner());
+            let _ = tray.set_mode(mode);
+            if let Some(ms) = retention_ms {
+                let _ = tray.set_retention(ms);
+            }
+            if let Some(bounded) = bounded_budget {
+                let _ = tray.set_budget_bytes(bounded);
+            }
+            if !configured_dir.trim().is_empty() || tray.save_directory().is_none() {
+                tray.set_save_directory(save_dir);
+            }
+            self.tray_last_retention_ms = tray.retention_ms();
+            if self.win != 0 {
+                if enabled && !tray.tray_shown() {
+                    let _ = tray.show_tray();
+                } else if !enabled && tray.tray_shown() {
+                    tray.hide_tray();
+                }
+            }
+        }
+        if let Some(bounded) = bounded_budget {
+            self.mcp.studio_tray_set_budget_bytes(bounded);
+        }
+    }
+
+    fn drain_tray_capture_packets(&mut self) -> bool {
+        self.mcp.studio_tray_drain_now();
+        let total = self
+            .tray_replay
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .accounting()
+            .total_packets();
+        if total != self.tray_last_total_packets {
+            self.tray_last_total_packets = total;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn reconcile_tray_replay_state(&mut self) -> bool {
+        use crate::capture_tray_replay::{FeedState, OwnerAction};
+        let mut changed = false;
+
+        // 1. Feed lifecycle toggled from tray menu (`MENU_START_STOP`).
+        let feed_now = self
+            .tray_replay
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .feed_state();
+        if feed_now != self.tray_last_feed {
+            changed = true;
+            match feed_now {
+                FeedState::Running => {
+                    if !self.has_active_capture() {
+                        if let Err(e) = self.start_real_studio_capture() {
+                            self.tray_replay
+                                .lock()
+                                .unwrap_or_else(|p| p.into_inner())
+                                .stop_feed();
+                            self.status = format!("Tray capture start failed: {e}");
+                        }
+                    }
+                }
+                FeedState::Stopped => {
+                    if self.has_active_capture() {
+                        self.stop_real_capture();
+                    }
+                }
+            }
+            self.tray_last_feed = self
+                .tray_replay
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .feed_state();
+        }
+
+        // 2. Retention preset changed from tray menu (`MENU_KEEP_SHORT/MEDIUM/LONG`).
+        let ret_now = self
+            .tray_replay
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .retention_ms();
+        if ret_now != self.tray_last_retention_ms {
+            changed = true;
+            self.tray_last_retention_ms = ret_now;
+            let secs = (ret_now / 1000).max(1);
+            let _ = self.apply_studio_json_setting("replay.retention_ms", &ret_now.to_string());
+            if let Ok(secs_u32) = u32::try_from(secs) {
+                if self.stream_deck.set_clip_window(secs_u32).is_ok() {
+                    self.pad_clip_window_buf = secs_u32.to_string();
+                    self.persist_capture_studio_widgets();
+                }
+            }
+            self.status = format!("Tray replay retention set to {secs} s.");
+        }
+
+        // 3. Save adapter outcome from tray menu (`MENU_SAVE_REPLAY`).
+        let (saves_now, last_save, last_error_msg, owner_actions) = {
+            let mut tray = self.tray_replay.lock().unwrap_or_else(|p| p.into_inner());
+            (
+                tray.saved_count(),
+                tray.last_save().cloned(),
+                tray.last_error().map(|e| e.to_string()),
+                tray.drain_owner_actions(),
+            )
+        };
+        if saves_now > self.tray_last_save_count {
+            changed = true;
+            self.tray_last_save_count = saves_now;
+            self.tray_reported_error = None;
+            if let Some(saved) = last_save {
+                self.status = format!(
+                    "Tray replay saved ({}, {} packets, {} bytes): {}",
+                    crate::capture_studio_widgets::format_clip_duration_ms(saved.clip.duration_ms),
+                    saved.clip.packet_count,
+                    saved.clip.byte_count,
+                    saved.path.display()
+                );
+            }
+        } else if let Some(msg) = last_error_msg {
+            if self.tray_reported_error.as_deref() != Some(msg.as_str()) {
+                self.tray_reported_error = Some(msg.clone());
+                self.status = format!("Tray replay save failed: {msg}");
+                changed = true;
+            }
+        }
+
+        // 4. Owner actions queued by tray (`OpenWindow`, `Quit`).
+        for action in owner_actions {
+            changed = true;
+            match action {
+                OwnerAction::OpenWindow => {
+                    self.tray_open_window_count += 1;
+                    focus_window(self.win);
+                    self.page = Page::Capture;
+                    self.status = "Disc Library window restored from system tray.".into();
+                }
+                OwnerAction::Quit => {
+                    self.tray_quit_requested = true;
+                    QUIT.store(true, Ordering::Relaxed);
+                }
+            }
+        }
+
+        changed
+    }
+
+    fn poll_tray_replay(&mut self) -> bool {
+        let mut changed = self.drain_tray_capture_packets();
+        let fallback_dir = home().join("replay-clips");
+        {
+            let mut tray = self.tray_replay.lock().unwrap_or_else(|p| p.into_inner());
+            if tray.save_directory() == Some(fallback_dir.as_path()) {
+                let _ = fs::create_dir_all(&fallback_dir);
+            }
+            tray.poll_tray();
+        }
+        changed |= self.reconcile_tray_replay_state();
+        changed
+    }
+
+    fn dispatch_tray_replay_event(&mut self, event: disc_os_ffi::tray_win::TrayEvent) -> bool {
+        let mut changed = self.drain_tray_capture_packets();
+        {
+            let mut tray = self.tray_replay.lock().unwrap_or_else(|p| p.into_inner());
+            if event == disc_os_ffi::tray_win::TrayEvent::Menu(crate::capture_tray_replay::MENU_SAVE_REPLAY) {
+                let fallback_dir = home().join("replay-clips");
+                if tray.save_directory() == Some(fallback_dir.as_path()) {
+                    let _ = fs::create_dir_all(&fallback_dir);
+                }
+                self.tray_reported_error = None;
+            }
+            tray.dispatch_tray_event(event);
+        }
+        changed |= self.reconcile_tray_replay_state();
+        changed
     }
 
     /// Force an immediate reload of `studio.json` from disk through the shared
@@ -789,8 +1532,104 @@ impl App {
         self.apply_loaded_studio_settings(refreshed, stamp);
         true
     }
+    fn poll_radio_schedules(&mut self) -> bool {
+        if let Some(rx) = &self.radio_schedule_rx {
+            match rx.try_recv() {
+                Ok(results) => {
+                    self.radio_schedule_rx = None;
+                    self.radio_schedule_stop = None;
+                    let root = self.radio_library_root();
+                    self.radio_schedule =
+                        disc_library::radio_podcast::RecordingSchedule::load_from_library(&root);
+                    let ok_count = results.iter().filter(|(_, r)| r.is_ok()).count();
+                    self.radio_note = format!(
+                        "Completed {ok_count}/{} scheduled radio recording(s).",
+                        results.len()
+                    );
+                    self.status = self.radio_note.clone();
+                    return true;
+                }
+                Err(mpsc::TryRecvError::Empty) => return false,
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.radio_schedule_rx = None;
+                    self.radio_schedule_stop = None;
+                    return true;
+                }
+            }
+        }
+        if self
+            .radio_schedule_checked
+            .is_some_and(|checked| checked.elapsed() < Duration::from_secs(5))
+        {
+            return false;
+        }
+        self.radio_schedule_checked = Some(Instant::now());
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let due = self.radio_schedule.due_schedules(now);
+        if due.is_empty() {
+            return false;
+        }
+        let due_count = due.len();
+        let mut sched = self.radio_schedule.clone();
+        let root = self.radio_library_root();
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop_worker = stop.clone();
+        let (tx, rx) = mpsc::channel();
+        thread::spawn(move || {
+            let results = sched.run_due_schedules(now, &root, stop_worker);
+            let _ = tx.send(results);
+        });
+        self.radio_schedule_stop = Some(stop);
+        self.radio_schedule_rx = Some(rx);
+        self.radio_note = format!("Running {due_count} scheduled radio recording(s)…");
+        self.status = self.radio_note.clone();
+        true
+    }
+
+    fn capture_snapshot(&self) -> Option<crate::bridge::CaptureSnapshot> {
+        self.mcp.studio_capture_snapshot()
+    }
+
+    fn active_capture(&self) -> Option<crate::bridge::CaptureSnapshot> {
+        self.mcp.studio_capture_snapshot().filter(|c| !c.finished)
+    }
+
+    fn has_active_capture(&self) -> bool {
+        self.active_capture().is_some()
+    }
+
+    fn sync_capture_widget_state(&mut self) -> bool {
+        let live = self.has_active_capture();
+        let mut changed = false;
+        if live && !self.capture_studio.recording() {
+            let _ = self.capture_studio.start_recording();
+            changed = true;
+        } else if !live && self.capture_studio.recording() {
+            let _ = self.capture_studio.stop_recording();
+            changed = true;
+        }
+        if changed {
+            crate::capture_studio_widgets::sync_tallies(
+                &self.capture_studio,
+                &mut self.stream_deck,
+            );
+        }
+        changed
+    }
+
     fn poll(&mut self) -> bool {
         let mut change = self.poll_library();
+        let recording = self.has_active_capture();
+        let streaming = self.mcp.studio_streaming();
+        if recording != self.capture_studio.recording() || streaming != self.capture_studio.streaming() {
+            let (packets, bytes) = self.mcp.replay_stats().unwrap_or_default();
+            self.capture_studio.sync_live_state(recording, streaming, packets, bytes);
+            crate::capture_studio_widgets::sync_tallies(&self.capture_studio, &mut self.stream_deck);
+            change = true;
+        }
         if let Some(mut session) = self.remote_window.take() {
             match session.step() {
                 Ok(None) => {
@@ -822,6 +1661,8 @@ impl App {
             }
         }
         change |= self.poll_guided();
+        change |= self.poll_radio_schedules();
+        change |= self.poll_midi_listener();
         if self
             .studio_settings_checked
             .is_none_or(|checked| checked.elapsed() >= STUDIO_SETTINGS_CHECK_INTERVAL)
@@ -829,9 +1670,42 @@ impl App {
             self.studio_settings_checked = Some(Instant::now());
             change |= self.refresh_studio_settings_from_disk();
         }
+        // A playlist started from the CLI, RPC, or the operations panel lives
+        // in the shared store, so the player adopts that session and walks the
+        // same items. The check stays gated to the player because adopting a
+        // session opens its current item in the built-in player.
+        if self
+            .playlist_checked
+            .is_none_or(|checked| checked.elapsed() >= PLAYLIST_CHECK_INTERVAL)
+        {
+            self.playlist_checked = Some(Instant::now());
+            if matches!(self.page, Page::Preview | Page::Library) || self.playlist_active {
+                change |= self.refresh_playlist_from_store();
+            }
+        }
+        // Reconcile a capture worker that exited mid-flight so the GUI never
+        // stays stuck showing a recording in progress after a worker stops.
+        if let Some(finished_id) = self.mcp.studio_finished_capture_id() {
+            #[cfg(test)]
+            if let Some(hook) = self.test_before_poll_reconcile_stop.take() {
+                hook();
+            }
+            if self.reconcile_finished_capture(finished_id, false) {
+                change = true;
+            }
+        }
+        // Keep Capture Studio and Macro Pad recording tallies synchronized with
+        // the shared Studio capture state (including RPC-started or RPC-stopped captures).
+        if self.sync_capture_widget_state() {
+            change = true;
+        }
+        // Poll the headless tray replay controller: drain real capture packets
+        // and frame timings into the save adapter, drain OS tray events, and
+        // reconcile feed lifecycle / retention / owner actions.
+        change |= self.poll_tray_replay();
         // Sync real encoded packet and byte counts from the live replay ring
         // into the Capture Studio and Macro Pad widgets (never estimated bytes).
-        if self.capture.is_some() {
+        if self.has_active_capture() {
             if let Ok((packets, bytes)) = self.mcp.replay_stats() {
                 self.capture_studio.set_retained(packets, bytes);
                 self.stream_deck.set_retained(packets, bytes);
@@ -895,6 +1769,7 @@ impl App {
                 }
                 change=true;
             }
+            self.moved_media_poll();
         }
         if self.lib.waiting.is_none() && self.cfg.auto && self.edit == self.cfg && self.cfg.validate().is_ok() {
             for d in self.drives.clone() {
@@ -949,9 +1824,40 @@ impl App {
             self.mcp.update(&self.jobs)
         }
         if self.page == Page::Preview && !self.paused {
-            if let Some(rx) = &self.stream {
+            while let Some(rx) = &self.stream {
                 match rx.try_recv() {
-                    Ok(Ok((buf, size, ms))) => {
+                    Ok(Ok(PreviewPacket::Sound(block))) => {
+                        self.preview_audio.play(block);
+                        // Meter updates ride the picture redraw. Drain audio
+                        // without spending one display refresh per packet.
+                        continue;
+                    }
+                    Ok(Ok(PreviewPacket::AudioError(error))) => {
+                        self.preview_audio.error = Some(error);
+                        change = true;
+                    }
+                    Ok(Ok(PreviewPacket::Boundary(end))) => {
+                        self.advance_preview_loop(end);
+                        change = true;
+                    }
+                    Ok(Ok(PreviewPacket::Picture(buf, size, ms))) => {
+                        self.playlist_failures.clear();
+                        let ms_u64 = ms.max(0) as u64;
+                        // Discard the old picture and PCM queue together. The
+                        // first sound after an automatic skip starts at the
+                        // same media position as the first unskipped picture.
+                        if let Some(target) = self.intro_skip_target(ms_u64) {
+                            if !self.preview_view.transport.scrubbing {
+                                self.preview_audio.pause();
+                                self.preview_view.transport.seek_ms(target);
+                                self.ms = target as i64;
+                                if let Some(path) = self.preview_source.clone() {
+                                    self.spawn_preview_stream(path, target, false);
+                                }
+                            }
+                            change = true;
+                            break;
+                        }
                         let mut xrgb_buf = loop {
                             let unreserved = self
                                 .preview_frames
@@ -989,7 +1895,6 @@ impl App {
                         if self.preview_view.viewport.size.is_empty() {
                             self.preview_view.viewport.size = frame_size;
                         }
-                        let ms_u64 = ms.max(0) as u64;
                         if ms_u64 > self.preview_view.transport.duration_ms {
                             self.preview_view.transport.duration_ms = ms_u64;
                         }
@@ -1008,22 +1913,67 @@ impl App {
                         if !self.preview_view.transport.scrubbing {
                             self.preview_view.transport.seek_ms(ms_u64);
                             self.ms = ms;
+                            self.watch_frame(false);
+                            self.advance_preview_loop(ms_u64);
                         }
                         change = true
                     }
                     Ok(Err(e)) => {
+                        self.flush_watch();
+                        self.preview_audio.pause();
+                        if self.playlist_active {
+                            if let Some(path) = &self.preview_source {
+                                self.playlist_failures.insert(path.clone());
+                            }
+                            let source = self
+                                .preview_source
+                                .as_ref()
+                                .map(|p| p.display().to_string())
+                                .unwrap_or_default();
+                            let note = format!("{source}: {e}");
+                            if !self.playlist_missing.contains(&note) {
+                                self.playlist_missing.push(note);
+                            }
+                        }
                         self.prev_error = e;
                         self.preview_view.message = self.prev_error.clone();
                         self.stream = None;
-                        change = true
+                        change = true;
+                        if self.playlist_active {
+                            self.playlist_step(true);
+                            change = true;
+                        }
                     }
                     Err(mpsc::TryRecvError::Disconnected) => {
                         self.stream = None;
-                        self.preview_view.transport.pause();
+                        let frame = self.preview_view.transport.cadence.time_at(1).max(1);
+                        let frame_end = (self.ms.max(0) as u64).saturating_add(frame + 1);
+                        if let Some(viewing) = &mut self.viewing {
+                            let duration = viewing.playback.item.duration_ms;
+                            if viewing.presented && frame_end >= duration {
+                                viewing.pending = Some(duration);
+                            }
+                        }
+                        self.flush_watch();
+                        // There is no next frame timestamp at EOF. The final
+                        // displayed frame can itself contain the loop boundary.
+                        if let Some((_, end, _)) = self
+                            .preview_view
+                            .transport
+                            .loop_spec()
+                            .filter(|&(_, end, _)| frame_end >= end)
+                        {
+                            self.advance_preview_loop(end);
+                        } else if self.playlist_active {
+                            self.playlist_step(true);
+                        } else {
+                            self.preview_view.transport.pause();
+                        }
                         change = true
                     }
                     _ => {}
                 }
+                break;
             }
         }
         // A peer that tightened the crop of the picture hands its proposal
@@ -1056,6 +2006,17 @@ impl App {
         self.page = Page::Main
     }
     fn preview(&mut self) {
+        if self.playlist_active && self.page == Page::Preview {
+            if let Some(path) = self.preview_source.clone() {
+                self.preview_path(path, Some(0));
+            }
+            return;
+        }
+        let replay = self.page == Page::Preview;
+        self.preview_for(replay.then_some(0));
+    }
+
+    fn preview_for(&mut self, start: Option<u64>) {
         let path = if self.operation.previewing {
             let Some(path) = self.operation.preview.clone() else {return};
             path
@@ -1063,43 +2024,143 @@ impl App {
             let Some(i) = self.index() else {return};
             self.jobs[i].playable()
         };
+        self.preview_path(path, start);
+    }
+
+    /// Explicit starts (including playlist replay) take precedence over resume.
+    fn preview_path(&mut self, path: PathBuf, start: Option<u64>) {
+        self.flush_watch();
+        self.viewing = None;
+        self.preview_seek = false;
         self.prev_error.clear();
         self.viewport.clear();
         self.preview_frames.clear();
         self.preview_current = None;
         self.preview_source = Some(path.clone());
+        self.preview_audio = crate::preview_audio::PreviewAudio {
+            enabled: !matches!(
+                self.studio_settings.get_text("audio.monitoring_device")
+                    .unwrap_or_default().trim().to_ascii_lowercase().as_str(),
+                "disabled" | "none" | "off"
+            ),
+            ..Default::default()
+        };
+        // The sidecar markers of this file, when one was written by a scan or
+        // by hand, so the player can show them and honour the skip policy.
+        self.preview_markers = crate::intro_credits_markers::markers_for(&path);
         self.preview_dragging = None;
         self.paused = false;
         self.ms = 0;
         // Probe native picture geometry, exact rational cadence and duration so
         // the interactive PreviewView transport and scrub bar reflect the real clip.
         let probed = crate::media_pipeline::profile::profile(&path).ok();
-        let picture = match probed {
+        let mut picture = match probed {
             Some(ref prof) => {
                 let (fn_, fd_) = prof.frame_rate.unwrap_or((24, 1));
                 let par = prof.pixel_aspect.unwrap_or((1, 1));
-                let dur_ms = prof
-                    .duration
-                    .filter(|d| d.is_finite() && *d > 0.0)
-                    .map(|d| (d * 1000.0).round() as u64)
-                    .unwrap_or(0);
                 crate::preview_viewport::Picture {
                     size: crate::preview_viewport::Size::new(prof.width, prof.height),
                     pixel_aspect: par,
-                    duration_ms: dur_ms,
+                    duration_ms: 0,
                     cadence: crate::preview_viewport::Cadence::from_parts(fn_, fd_),
                 }
             }
             None => crate::preview_viewport::Picture::empty(),
         };
+        let dir = crate::queue::home();
+        let mut start_ms = start.unwrap_or_default();
+        picture.duration_ms = crate::playback_loops::media_duration_ms(
+            &path, probed.and_then(|profile| profile.duration),
+        ).unwrap_or(0);
+        if picture.duration_ms == 0 && picture.size.is_empty() {
+            if let Ok(Some(audio)) = crate::preview_audio::Reader::open(&path, 0) {
+                if audio.audio_only {
+                    picture.duration_ms = audio.duration_ms;
+                }
+            }
+        }
+        if picture.duration_ms > 0 {
+            match Viewing::open(&dir, &path, picture.duration_ms) {
+                Ok(viewing) => {
+                    if start.is_none() && viewing.preferences.auto_resume {
+                        start_ms = viewing.playback.item.resume_ms();
+                    }
+                    self.viewing = Some(viewing);
+                }
+                Err(e) => self.status = format!("Resume state unavailable · {e}"),
+            }
+        }
         self.preview_view.set_picture(picture);
-        self.preview_view.message = "Opening video…".into();
+        // An active loop takes precedence over automatic resume. A specific
+        // position requested from Continue Watching still opens there.
+        if start.unwrap_or_default() == 0 {
+            if let Some(repeat) = crate::playback_loops::active_loop_for(&path) {
+                if self.preview_view.transport
+                    .set_loop(repeat.start_ms, repeat.end_ms, repeat.repeats)
+                    .is_ok()
+                {
+                    start_ms = repeat.start_ms;
+                }
+            }
+        }
+        self.preview_view.message = "Opening media…".into();
         self.preview_view.transport.play();
+        self.preview_view.transport.seek_ms(start_ms);
+        if let Some(store) = self.preview_markers.as_ref() {
+            if !store.markers.is_empty() {
+                let labels: Vec<String> = store
+                    .sorted()
+                    .iter()
+                    .map(|marker| {
+                        format!(
+                            "{} {}",
+                            crate::intro_credits_markers::kind_label(&marker.kind),
+                            crate::intro_credits_markers::store::timecode(marker.start_ms)
+                        )
+                    })
+                    .collect();
+                self.preview_view
+                    .message = format!("Markers: {}", labels.join(", "));
+            }
+        }
         // The picture carries the colour of the source it was made with and
         // the surface shows the range it can reach, so the preview measures
         // the tone map it needs before the first picture arrives.
         self.viewport.configure_preview(&path, Self::display_targets());
-        let (tx, rx) = mpsc::sync_channel(1);
+        self.preview_stream(path, start_ms);
+    }
+
+    fn advance_preview_loop(&mut self, ms: u64) {
+        match self.preview_view.transport.loop_wrap(ms) {
+            Some(crate::playback_loops::LoopAdvance::Continue { at_ms }) => {
+                self.ms = at_ms as i64;
+                if let Some(path) = self.preview_source.clone() {
+                    self.spawn_preview_stream(path, at_ms, false);
+                }
+            }
+            Some(crate::playback_loops::LoopAdvance::Finished { at_ms }) => {
+                self.ms = at_ms as i64;
+                self.paused = true;
+                self.preview_seek = true;
+                self.preview_view.loop_message = "Loop finished.".into();
+                self.stream = None;
+                self.flush_watch();
+            }
+            None => {}
+        }
+    }
+
+    fn preview_stream(&mut self, path: PathBuf, start_ms: u64) {
+        self.spawn_preview_stream(path, start_ms, true);
+    }
+
+    fn spawn_preview_stream(&mut self, path: PathBuf, start_ms: u64, probe: bool) {
+        self.preview_seek = false;
+        let audio_only = self.playlist_active
+            && disc_library::audio_codecs::AudioFormat::from_path(&path)
+                .is_some_and(|format| !format.supports_video()
+                    || path.extension().is_some_and(|e| e.eq_ignore_ascii_case("mka")));
+        let (tx, rx) = mpsc::sync_channel(if audio_only { 0 } else { 1 });
         self.stream = Some(rx);
         // The framing is measured on the picture itself, so the guide is
         // there with no peer configured at all. A peer may tighten it, and
@@ -1108,22 +2169,88 @@ impl App {
         let (crop_tx, crop_rx) = mpsc::channel();
         self.crop = Some(crop_rx);
         self.page = Page::Preview;
-        let stats = std::sync::Arc::new(media::PreviewAudio::default());
-        self.preview_audio = stats.clone();
-        let audio_path = path.clone();
+        let end_ms = self
+            .preview_view
+            .transport
+            .loop_spec()
+            .map_or(u64::MAX, |(_, end, _)| end);
+        let duration_ms = self.preview_view.transport.duration_ms;
+        let frame_ms = self.preview_view.transport.cadence.time_at(1).max(1);
+        let stats = std::sync::Arc::new(PlaylistAudioStats::default());
+        self.playlist_audio_stats = stats.clone();
+        if audio_only {
+            self.preview_view.message = "Opening audio…".into();
+            thread::spawn(move || {
+                if let Err(e) = playlist_audio(&path, start_ms, &stats, &tx) {
+                    let _ = tx.send(Err(e));
+                }
+            });
+            return;
+        }
         thread::spawn(move || {
-            if let Err(e) = media::preview_audio(&audio_path, &stats) {
-                eprintln!("Preview audio: {e}");
+            let mut audio = match crate::preview_audio::Reader::open(&path, start_ms) {
+                Ok(audio) => audio,
+                Err(e) => {
+                    let _ = tx.send(Ok(PreviewPacket::AudioError(e)));
+                    None
+                }
+            };
+            let audio_only = audio.as_ref().is_some_and(|a| a.audio_only);
+            let mut prev = start_ms;
+            let mut origin = None;
+            // Use a single presentation clock and queue. No audio can outlive
+            // a dropped receiver, including a pass interrupted by a new mark.
+            let mut present_to = |until: u64| {
+                let clock = *origin.get_or_insert_with(Instant::now);
+                while prev < until {
+                    let next = prev.saturating_add(if audio_only { frame_ms } else { 20 }).min(until);
+                    if let Some(reader) = &mut audio {
+                        match reader.through(next) {
+                            Ok(block) => {
+                                if audio_only && tx.send(Ok(PreviewPacket::Picture(
+                                    block.waveform(), (640, 360), prev as i64,
+                                ))).is_err() {
+                                    return false;
+                                }
+                                if !block.samples.is_empty() && tx.send(Ok(PreviewPacket::Sound(block))).is_err() {
+                                    return false;
+                                }
+                            }
+                            Err(e) => {
+                                audio = None;
+                                if tx.send(Ok(PreviewPacket::AudioError(e))).is_err() || audio_only {
+                                    return false;
+                                }
+                            }
+                        }
+                    }
+                    prev = next;
+                    let target = Duration::from_millis(next - start_ms);
+                    thread::sleep(target.saturating_sub(clock.elapsed()));
+                }
+                true
+            };
+            if audio_only {
+                if present_to(end_ms.min(duration_ms)) && end_ms <= duration_ms {
+                    let _ = tx.send(Ok(PreviewPacket::Boundary(end_ms)));
+                }
+                return;
             }
-        });
-        thread::spawn(move || {
-            let mut prev = 0;
-            let mut last = Instant::now();
-            let mut asked = false;
-            let result = media::preview(&path, |p, size, ms| {
-                let target = Duration::from_millis((ms - prev).clamp(0, 150) as u64);
-                thread::sleep(target.saturating_sub(last.elapsed()));
-                prev = ms;
+            let mut asked = !probe;
+            let mut last_picture = start_ms;
+            let mut stopped = false;
+            let result = playback_frames(&path, start_ms, |p, size, ms| {
+                let at = (ms.max(0) as u64).max(start_ms);
+                if !present_to(at.min(end_ms)) {
+                    stopped = true;
+                    return false;
+                }
+                if at >= end_ms {
+                    stopped = true;
+                    let _ = tx.send(Ok(PreviewPacket::Boundary(end_ms)));
+                    return false;
+                }
+                last_picture = at;
                 if !asked {
                     asked = true;
                     let luma = crate::studio_viewport::luma_plane(&p);
@@ -1141,20 +2268,206 @@ impl App {
                         }
                     });
                 }
-                let ok = tx.send(Ok((p, size, ms))).is_ok();
-                last = Instant::now();
-                ok
+                stopped = tx.send(Ok(PreviewPacket::Picture(p, size, at as i64))).is_err();
+                !stopped
             });
             if let Err(e) = result {
                 let _ = tx.send(Err(e));
+            } else if !stopped {
+                // Let the final picture run to the end of its presentation
+                // interval before the receiver observes EOF and wraps.
+                let finish = duration_ms.min(end_ms);
+                if finish.saturating_sub(last_picture) <= frame_ms + 1 {
+                    present_to(finish);
+                }
             }
         });
+    }
+
+    /// Handles one playlist transport key drawn under the player.
+    fn playlist_action(&mut self, action: &str) -> R<()> {
+        match action {
+            "next" => self.playlist_step(true),
+            "previous" => self.playlist_step(false),
+            "stop" => {
+                crate::library_playlists::operation(&serde_json::json!({"action": "stop"}))?;
+                self.playlist_end();
+            }
+            other => return Err(format!("Unknown playlist control {other:?}")),
+        }
+        Ok(())
+    }
+
+    fn playlist_end(&mut self) {
+        self.flush_watch();
+        self.stream = None;
+        self.preview_view.transport.pause();
+        self.playlist_active = false;
+        self.playlist_item = None;
+        self.playlist_name.clear();
+        self.playlist_missing.clear();
+        self.playlist_failures.clear();
+        self.playlist_status.clear();
+    }
+
+    /// Walks the running playlist one item in the given direction.
+    fn playlist_step(&mut self, forward: bool) {
+        let action = if forward { "next" } else { "previous" };
+        match crate::library_playlists::operation(&serde_json::json!({"action": action})) {
+            Ok(value) => self.playlist_follow(&value),
+            Err(e) => {
+                self.playlist_status = e.clone();
+                self.prev_error = e;
+            }
+        }
+    }
+
+    /// Opens the item a playlist operation reported and keeps the player
+    /// status, including the scoped errors of missing items, current.
+    fn playlist_follow(&mut self, value: &serde_json::Value) {
+        self.playlist_active = true;
+        self.playlist_item = value["item"]["index"].as_u64().map(|i| i as usize);
+        if value["action"] == "play" {
+            self.playlist_failures.clear();
+        }
+        for entry in value
+            .get("skipped")
+            .and_then(serde_json::Value::as_array)
+            .unwrap_or(&Vec::new())
+        {
+            let path = entry
+                .get("path")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or_default();
+            let reason = entry
+                .get("reason")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("missing");
+            let note = format!("{path}: {reason}");
+            if !self.playlist_missing.contains(&note) {
+                self.playlist_missing.push(note);
+            }
+        }
+        self.playlist_name = value
+            .get("playlist")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default()
+            .to_owned();
+        if let Some(mode) = value.get("mode").and_then(serde_json::Value::as_str) {
+            if let Ok(mode) = crate::library_playlists::Mode::parse(mode) {
+                self.playlist_mode = mode;
+            }
+        }
+        let item = value.get("item").filter(|item| !item.is_null());
+        let path = item
+            .and_then(|item| item.get("path"))
+            .and_then(serde_json::Value::as_str)
+            .map(PathBuf::from);
+        match path {
+            Some(path) => {
+                let position = item
+                    .and_then(|item| item.get("position"))
+                    .and_then(serde_json::Value::as_u64)
+                    .unwrap_or(0);
+                let total = item
+                    .and_then(|item| item.get("total"))
+                    .and_then(serde_json::Value::as_u64)
+                    .unwrap_or(0);
+                self.playlist_status = format!(
+                    "{}  ·  item {position} of {total}  ·  {}",
+                    self.playlist_name,
+                    self.playlist_mode.as_str()
+                );
+                if self.playlist_failures.contains(&path) {
+                    self.stream = None;
+                    self.preview_view.transport.pause();
+                    self.playlist_status = format!("{}  ·  No decodable item", self.playlist_name);
+                } else {
+                    self.preview_path(path, Some(0));
+                }
+            }
+            None => {
+                self.flush_watch();
+                self.stream = None;
+                self.page = Page::Preview;
+                self.playlist_status = format!(
+                    "{}  ·  no further item  ·  {}",
+                    self.playlist_name,
+                    self.playlist_mode.as_str()
+                );
+                self.preview_view.message = "Playlist finished".into();
+                self.preview_view.transport.pause();
+            }
+        }
+    }
+
+    /// Adopts the session the shared playlist store holds current so a
+    /// playlist started from another surface plays in the built-in player.
+    /// Returns whether the player state changed.
+    fn refresh_playlist_from_store(&mut self) -> bool {
+        let Ok(value) =
+            crate::library_playlists::operation(&serde_json::json!({"action": "status"}))
+        else {
+            return false;
+        };
+        let Some(active) = value.get("active").filter(|active| !active.is_null()) else {
+            if self.playlist_active {
+                self.playlist_end();
+                return true;
+            }
+            return false;
+        };
+        let stored = active
+            .get("playlist")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default();
+        if self.playlist_active && self.playlist_name == stored
+            && active["mode"] == self.playlist_mode.as_str()
+            && active["item"]["index"].as_u64().map(|i| i as usize) == self.playlist_item
+            && (self.playlist_item.is_none()
+                || active["item"]["path"].as_str().map(PathBuf::from) == self.preview_source)
+        {
+            return false;
+        }
+        if !self.playlist_active && active["exhausted"] == true {
+            return false;
+        }
+        self.playlist_active = true;
+        self.playlist_missing.clear();
+        if active["item"].is_null() && active["exhausted"] == false {
+            // The current path disappeared between the last step and adoption.
+            self.playlist_step(true);
+            return true;
+        }
+        let mut adopted = active.clone();
+        adopted["skipped"] = adopted
+            .get("missing")
+            .cloned()
+            .unwrap_or_else(|| serde_json::Value::Array(Vec::new()));
+        self.playlist_follow(&adopted);
+        true
     }
 
     fn preview_checkerboard_alpha(&self) -> bool {
         self.studio_settings
             .get_bool("preview_viewport.checkerboard_alpha")
             .unwrap_or(false)
+    }
+
+    /// An explicit A–B selection, like an explicit seek, takes precedence
+    /// over automatic navigation. Manual marker jumps remain available.
+    fn intro_skip_target(&self, position_ms: u64) -> Option<u64> {
+        if self.preview_view.transport.loop_spec().is_some() {
+            return None;
+        }
+        let store = self.preview_markers.as_ref()?;
+        crate::intro_credits_markers::auto_skip_target(
+            store,
+            position_ms,
+            self.studio_settings
+                .get_bool("intro_credits_markers.auto_skip")
+                .unwrap_or(false),
+        )
     }
 
     fn preview_cache_max_frames(&self) -> usize {
@@ -1305,6 +2618,8 @@ impl App {
     /// preview cache and transient conversion buffers against the active R16
     /// memory budget, evicting older frames before failing under memory pressure.
     fn sync_preview_frame_to_transport(&mut self) {
+        self.preview_audio.pause();
+        self.preview_seek = true;
         let target_ms = self.preview_view.transport.position.ms as i64;
         self.ms = target_ms;
         let target_frame = self.preview_view.transport.position.frame;
@@ -1316,6 +2631,7 @@ impl App {
             if !cached.size.is_empty() {
                 self.preview_view.viewport.size = cached.size;
             }
+            self.watch_frame(true);
             return;
         }
         if let Some(path) = self.preview_source.clone() {
@@ -1398,6 +2714,7 @@ impl App {
                                     None,
                                 ),
                             );
+                            self.watch_frame(true);
                         }
                         Err(err) => {
                             self.prev_error = err.clone();
@@ -1406,6 +2723,29 @@ impl App {
                     }
                 }
                 Err(err) => {
+                    // A waveform has no encoded video frame to seek to.
+                    // Read only this presentation interval, without playing it.
+                    let at = target_ms.max(0) as u64;
+                    if let Ok(Some(mut reader)) = crate::preview_audio::Reader::open(&path, at) {
+                        let next = at.saturating_add(self.preview_view.transport.cadence.time_at(1).max(1));
+                        if reader.audio_only {
+                            if let Ok(block) = reader.through(next) {
+                                let mut pixels = block.waveform();
+                                for p in &mut pixels {
+                                    *p = (*p >> 16) | (*p & 0xff00) | ((*p & 0xff) << 16);
+                                }
+                                let size = crate::preview_viewport::Size::new(640, 360);
+                                self.preview_view.viewport.size = size;
+                                self.prev_error.clear();
+                                self.preview_view.message.clear();
+                                self.push_preview_frame(crate::preview_viewport::CachedPreviewFrame::new(
+                                    Some(target_frame), target_ms, size, checkerboard, pixels, None,
+                                ));
+                                self.watch_frame(true);
+                                return;
+                            }
+                        }
+                    }
                     self.prev_error = err.clone();
                     self.preview_view.message = err;
                 }
@@ -1659,6 +2999,10 @@ impl App {
                         self.paused = true;
                         self.sync_preview_frame_to_transport();
                     }
+                    crate::preview_viewport::Control::MarkA
+                    | crate::preview_viewport::Control::MarkB => {
+                        self.run_loop_mark(false, ctrl == crate::preview_viewport::Control::MarkA);
+                    }
                     _ => {}
                 }
                 return true;
@@ -1674,6 +3018,10 @@ impl App {
                     | crate::preview_viewport::Control::StepForward
                     | crate::preview_viewport::Control::Scrub => {
                         self.sync_operation_preview_frame();
+                    }
+                    crate::preview_viewport::Control::MarkA
+                    | crate::preview_viewport::Control::MarkB => {
+                        self.run_loop_mark(true, ctrl == crate::preview_viewport::Control::MarkA);
                     }
                     _ => {}
                 }
@@ -1726,6 +3074,94 @@ impl App {
         true
     }
 
+    /// Synchronize a spectrogram selection into the Operations panel's typed fields.
+    pub(crate) fn sync_spectral_selection_fields(
+        &mut self,
+        sel: crate::spectral_audio_editor::SpectralSelection,
+    ) {
+        self.operation
+            .fields
+            .insert("start_ms".into(), format!("{:.1}", sel.start_ms));
+        self.operation
+            .fields
+            .insert("end_ms".into(), format!("{:.1}", sel.end_ms));
+        self.operation
+            .fields
+            .insert("low_hz".into(), format!("{:.1}", sel.low_hz));
+        match sel.high_hz {
+            Some(high) => {
+                self.operation
+                    .fields
+                    .insert("high_hz".into(), format!("{:.1}", high));
+            }
+            None => {
+                self.operation.fields.remove("high_hz");
+            }
+        }
+        match sel.channel {
+            Some(ch) => {
+                self.operation
+                    .fields
+                    .insert("channel".into(), ch.to_string());
+            }
+            None => {
+                self.operation.fields.remove("channel");
+            }
+        }
+    }
+
+    /// Forward a pointer press to the interactive spectral audio editor spectrogram.
+    pub(crate) fn spectral_pointer_press(&mut self, _c: &Canvas, x: i32, y: i32) -> bool {
+        if self.page != Page::Operations || self.operation.kind != "spectral_audio_editor" {
+            return false;
+        }
+        if let Some(view) = self.operation.spectral_view.as_mut() {
+            if view.press(x, y) {
+                self.spectral_dragging = true;
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Forward a pointer drag while selecting a time–frequency region on the spectrogram.
+    pub(crate) fn spectral_pointer_drag(&mut self, _c: &Canvas, x: i32, y: i32) -> bool {
+        if !self.spectral_dragging {
+            return false;
+        }
+        if self.page == Page::Operations && self.operation.kind == "spectral_audio_editor" {
+            let sel = self
+                .operation
+                .spectral_view
+                .as_mut()
+                .and_then(|view| view.drag(x, y));
+            if let Some(sel) = sel {
+                self.sync_spectral_selection_fields(sel);
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Forward a pointer release to commit the dragged spectrogram time–frequency selection.
+    pub(crate) fn spectral_pointer_release(&mut self) -> bool {
+        if !self.spectral_dragging {
+            return false;
+        }
+        self.spectral_dragging = false;
+        if self.page == Page::Operations && self.operation.kind == "spectral_audio_editor" {
+            let sel = self
+                .operation
+                .spectral_view
+                .as_mut()
+                .and_then(|view| view.release());
+            if let Some(sel) = sel {
+                self.sync_spectral_selection_fields(sel);
+            }
+        }
+        true
+    }
+
     /// Keyboard / button command dispatch for the active `PreviewView` transport.
     fn preview_view_command(&mut self, cmd: &str) -> bool {
         let on_ops = self.page == Page::Operations
@@ -1769,7 +3205,106 @@ impl App {
                 }
                 true
             }
+            "pv:mark_a" => {
+                self.run_loop_mark(on_ops, true);
+                true
+            }
+            "pv:mark_b" => {
+                self.run_loop_mark(on_ops, false);
+                true
+            }
+            "pv:skip_intro" => {
+                if on_ops {
+                    return false;
+                }
+                // Jump past the intro the playhead sits in, or to the next
+                // marker ahead of it, using the sidecar of the open file.
+                let Some(store) = self.preview_markers.clone() else {
+                    return false;
+                };
+                let position = self.preview_view.transport.position.ms;
+                let target = crate::intro_credits_markers::store::skip_intro_target(
+                    &store,
+                    position,
+                )
+                .or_else(|| {
+                    crate::intro_credits_markers::store::next_marker_target(&store, position)
+                });
+                let Some(target) = target else {
+                    return false;
+                };
+                self.paused = true;
+                self.preview_view.transport.pause();
+                self.preview_view.transport.seek_ms(target);
+                self.ms = target as i64;
+                self.sync_preview_frame_to_transport();
+                true
+            }
             _ => false,
+        }
+    }
+
+    /// Mark the start or the end of a loop at the playhead on the surface
+    /// that is showing. The marking grid and the repeat budget come from the
+    /// runtime settings, and the surface announces what the mark did.
+    fn run_loop_mark(&mut self, on_operations: bool, start: bool) {
+        let snap = self
+            .studio_settings
+            .get_u64(crate::playback_loops::SNAP_SETTING)
+            .unwrap_or(0);
+        let repeats = self
+            .studio_settings
+            .get_u64(crate::playback_loops::REPEATS_SETTING)
+            .unwrap_or(0);
+        let view = if on_operations && self.operation.ab_open {
+            let Some(view) = self.operation.ab_view.as_mut() else { return };
+            view
+        } else if on_operations {
+            &mut self.operation.preview_view
+        } else {
+            &mut self.preview_view
+        };
+        let mark = if start {
+            view.transport.mark_start(snap, repeats)
+        } else {
+            view.transport.mark_end(snap, repeats)
+        };
+        let seconds = |ms: u64| format!("{:.1}s", ms as f64 / 1000.0);
+        let budget = match repeats {
+            0 => "repeating without end".to_string(),
+            1 => "repeating once".to_string(),
+            count => format!("repeating {count} times"),
+        };
+        view.loop_message = match &mark {
+            crate::playback_loops::LoopMark::OutsideMedia { at_ms, duration_ms } => {
+                format!("Mark at {at_ms} ms is past the end ({duration_ms} ms).")
+            }
+            crate::playback_loops::LoopMark::Held { at_ms } => format!(
+                "Loop {} held at {}. Mark the other end to set the loop.",
+                if start { "start" } else { "end" },
+                seconds(*at_ms)
+            ),
+            crate::playback_loops::LoopMark::Set { start_ms, end_ms } => {
+                format!("Loop set: {} to {}, {}.", seconds(*start_ms), seconds(*end_ms), budget)
+            }
+            crate::playback_loops::LoopMark::Moved { start_ms, end_ms } => {
+                format!("Loop moved: {} to {}, {}.", seconds(*start_ms), seconds(*end_ms), budget)
+            }
+        };
+        if !on_operations && !matches!(mark, crate::playback_loops::LoopMark::OutsideMedia { .. }) {
+            self.preview_audio.pause();
+            self.preview_seek = true;
+            if !self.paused {
+                if let Some(path) = self.preview_source.clone() {
+                    if let Some((a, b, _)) = self.preview_view.transport.loop_spec() {
+                        if self.ms.max(0) as u64 >= b {
+                            self.preview_view.transport.seek_ms(a);
+                            self.ms = a as i64;
+                        }
+                    }
+                    self.spawn_preview_stream(path, self.ms.max(0) as u64, false);
+                }
+            }
         }
     }
     /// The displays the desktop is made of.
@@ -1802,15 +3337,20 @@ impl App {
     }
     fn locked(&self, key: &str) -> bool {
         let allow_library_catalog = key == "lib:library"
+            || key == "lib:playlists"
+            || key == "lib:watch"
+            || key == "lib:versions"
             || key.starts_with("lib:library-")
             || key == "lib:convert"
             || key.starts_with("lib:convert-")
             || key == "lib:stream"
             || key.starts_with("lib:stream-")
+            || key.starts_with("lib:radio-")
+            || key.starts_with("lib:edit:radio-")
             || key == "lib:resync"
             || key.starts_with("lib:resync-")
             || (self.lib.convert_view
-                && matches!(key, "lib:edit:convert-src" | "lib:edit:convert-out"))
+                && (matches!(key, "lib:edit:convert-src" | "lib:edit:convert-out") || key.starts_with("lib:edit:profile-")))
             || (self.lib.stream_view
                 && matches!(
                     key,
@@ -1819,7 +3359,9 @@ impl App {
             || (self.lib.resync_view
                 && matches!(key, "lib:edit:resync-src" | "lib:edit:resync-ref"))
             || (self.lib.library_view
-                && matches!(key, "lib:edit:library-dest" | "lib:prev" | "lib:next"));
+                && (matches!(key, "lib:edit:library-dest" | "lib:prev" | "lib:next")
+                    || key.starts_with("lib:edit:library-search")
+                    || key.starts_with("lib:edit:library-saved")));
         if key.starts_with("lib:")
             && key != "lib:open"
             && !allow_library_catalog
@@ -2074,8 +3616,9 @@ impl App {
         // Unified Pro Studio Top Chrome Bar (integrated tab strip + segmented mode switcher).
         c.fill_rect(0, 0, w, header_h, CHROME);
         c.fill_rect(0, header_h, w, 1, LINE);
-        let recording_or_streaming =
-            self.capture.is_some() || self.mcp.studio_streaming() || self.capture_studio.streaming();
+        let recording_or_streaming = self.has_active_capture()
+            || self.mcp.studio_streaming()
+            || self.capture_studio.streaming();
         let saved = self.jobs.iter().filter(|j| j.phase == "Saved").count();
         let active = self.jobs.iter().filter(|j| j.active()).count();
         let changes = {
@@ -2127,8 +3670,8 @@ impl App {
                 c.txt(mode_x - 56, 16, 52, &badge_txt, 11, true, SOFT);
             }
             c.seg_track(mode_x, 9, mode_w, 30);
-            let basic_w = (mode_w * 43) / 100;
-            self.seg_btn(c, mode_x, 9, basic_w, 30, "capmode:basic", "Basic Mode", !professional, true);
+            let basic_w = (mode_w * 45) / 100;
+            self.seg_btn(c, mode_x, 9, basic_w, 30, "capmode:standard", "Standard Mode", !professional, true);
             self.seg_btn(
                 c,
                 mode_x + basic_w,
@@ -2205,7 +3748,7 @@ impl App {
                 self.tab_btn(c, 488, 6, 86, 42, "operations_page", "Operations", self.page == Page::Operations, false);
             }
 
-            // Right-aligned integrated mode switcher ("Basic Mode" | "Professional Mode") + utility strip.
+            // Right-aligned integrated mode switcher ("Standard Mode" | "Professional Mode") + utility strip.
             let util_x = w - 286;
             let mode_w = 256;
             let mode_x = util_x - mode_w - 10;
@@ -2228,8 +3771,8 @@ impl App {
                 c.txt(mode_x - 56, 16, 52, &badge_txt, 11, true, SOFT);
             }
             c.seg_track(mode_x, 9, mode_w, 30);
-            let basic_w = 112;
-            self.seg_btn(c, mode_x, 9, basic_w, 30, "capmode:basic", "Basic Mode", !professional, true);
+            let basic_w = 116;
+            self.seg_btn(c, mode_x, 9, basic_w, 30, "capmode:standard", "Standard Mode", !professional, true);
             self.seg_btn(
                 c,
                 mode_x + basic_w,
@@ -2448,6 +3991,38 @@ impl App {
         c.fill_rect(left + 1, yy + 47, wide - 2, 1, LINE);
         c.icon(ax + 8, yy + 24, "queue", CYAN);
         c.txt(ax + 28, yy + 11, 180, "Import queue", 16, true, WHITE);
+        let mm_missing = self
+            .moved_media
+            .iter()
+            .filter(|r| r.state == crate::moved_media::RecoveryState::Missing)
+            .count();
+        let mm_label = if mm_missing > 0 {
+            format!("Recover  {mm_missing}")
+        } else {
+            "Recover".to_string()
+        };
+        let has_clearable = self
+            .jobs
+            .iter()
+            .any(|j| !j.active() && (!j.id.starts_with("folder:") || !self.hide_saved_in_all));
+        // Lay out the queue actions from the tabs back toward the title.
+        let tabs_x = left + wide - 318;
+        let gap = 10;
+        let clear_w = disc_library::ui_font::measure_width("Clear finished", 13, true) + 20;
+        let notifications_w = 168;
+        let recover_w = 130;
+        let clear_x = tabs_x - gap - clear_w;
+        let notifications_x = if has_clearable { clear_x } else { tabs_x } - gap - notifications_w;
+        self.btn(
+            c,
+            notifications_x - gap - recover_w,
+            yy + 9,
+            recover_w,
+            30,
+            "mm:open",
+            &mm_label,
+            if mm_missing > 0 { 2 } else { 0 },
+        );
         let review = self
             .jobs
             .iter()
@@ -2458,16 +4033,22 @@ impl App {
             .iter()
             .filter(|j| !(self.hide_saved_in_all && j.phase == "Saved"))
             .count();
-        let has_clearable = self
-            .jobs
-            .iter()
-            .any(|j| !j.active() && (!j.id.starts_with("folder:") || !self.hide_saved_in_all));
+        self.btn(
+            c,
+            notifications_x,
+            yy + 9,
+            notifications_w,
+            30,
+            if self.operation.running { "" } else { "op:notifications" },
+            "Notifications",
+            0,
+        );
         if has_clearable {
             self.btn(
                 c,
-                left + wide - 442,
+                clear_x,
                 yy + 9,
-                114,
+                clear_w,
                 30,
                 "clear_finished",
                 "Clear finished",
@@ -2479,7 +4060,7 @@ impl App {
         let l2 = format!("Saved  {saved}");
         self.seg_row(
             c,
-            left + wide - 318,
+            tabs_x,
             yy + 9,
             302,
             30,
@@ -2647,7 +4228,7 @@ impl App {
         c.fill_rect(0, h - 28, w, 1, LINE);
         c.dot(18, h - 14, 4, if changes > 0 { AMBER } else if recording_or_streaming { RED } else { CYAN });
         c.txt(32, h - 22, (w - 392).max(160), &self.status, 12, false, SOFT);
-        let mode_tag = if professional { "Professional Mode" } else { "Basic Mode" };
+        let mode_tag = if professional { "Professional Mode" } else { "Standard Mode" };
         let container_tag = self
             .studio_settings
             .get_text("output.container")
@@ -2673,10 +4254,18 @@ impl App {
         if !is_full_page && self.page != Page::Main {
             self.overlay(c, w, h)
         }
-        if self.pb_open {
+        if self.moved_media_open {
+            self.draw_moved_media_panel(c, w, h)
+        } else if self.pb_open {
             self.draw_playbook_panel(c, w, h)
         } else if self.hk_open {
             self.draw_hotkey_panel(c, w, h)
+        } else if self.src_mgr_open {
+            self.draw_source_manager_panel(c, w, h)
+        } else if self.radio_open {
+            self.draw_radio_podcast_panel(c, w, h)
+        } else if self.midi_open {
+            self.draw_midi_panel(c, w, h)
         }
         if self.adv_open {
             self.draw_advanced(c, w, h)
@@ -2687,10 +4276,14 @@ include!("dialogs.rs");
 include!("overrides_ui.rs");
 include!("ui_settings_tab.rs");
 include!("ui_operation_tab.rs");
+include!("subtitle_ui.rs");
+include!("media_versions_ui.rs");
+include!("watch_ui.rs");
 include!("ui_restore_tab.rs");
 include!("ui_capture_tab.rs");
 include!("ui_guided.rs");
 include!("ui_pro_workspace.rs");
+include!("ui_sources_radio.rs");
 include!("events.rs");
 
 #[cfg(test)]
@@ -2996,6 +4589,563 @@ mod ui_tests {
         app.action("duplicate_resync").unwrap();
         assert!(app.page == Page::Library && app.lib.resync_view);
         assert_eq!(app.lib.resync_src, existing.display().to_string());
+    }
+
+    #[test]
+    fn extras_details_dialog_offers_save_and_skip_during_review() {
+        let _env_lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("extras-dialog");
+
+        let mut app = App::new(start(true));
+        app.cfg.dest = data.path.display().to_string();
+        app.edit = app.cfg.clone();
+
+        let extra = |title: u16, pgc: usize, label: &str, kind: &str| {
+            crate::bonus_extras::Extra {
+                title,
+                set: 1,
+                pgc,
+                label: label.into(),
+                kind: kind.into(),
+                secs: 1,
+                source: "bonus_disc".into(),
+            }
+        };
+
+        // A bonus disc under review offers both saving and skipping its extras.
+        let mut review = Job::new(data.path.join("disc"), None);
+        review.name = "SAMPLE BONUS".into();
+        review.phase = "Extras review".into();
+        review.note = "2 bonus extras found. Save them or skip them.".into();
+        review.extras = vec![
+            extra(1, 1, "MAIN FEATURE", "bonus"),
+            extra(2, 2, "TRAILER", "trailer"),
+        ];
+        app.selected = review.id.clone();
+        app.title = review.name.clone();
+        app.jobs.push(review);
+        app.page = Page::Details;
+
+        let mut c = Canvas::new(1200, 750);
+        app.draw(&mut c);
+        let keys: Vec<&str> = app.hits.iter().map(|h| h.action.as_str()).collect();
+        for required in ["extras_save", "extras_skip"] {
+            assert!(
+                keys.contains(&required),
+                "the Extras review dialog must expose '{required}', got {keys:?}"
+            );
+        }
+        for i in 0..app.hits.len() {
+            for j in (i + 1)..app.hits.len() {
+                let a = &app.hits[i];
+                let b = &app.hits[j];
+                let overlap =
+                    a.x < b.x + b.w && b.x < a.x + a.w && a.y < b.y + b.h && b.y < a.y + a.h;
+                assert!(
+                    !overlap,
+                    "Overlapping Extras dialog hitboxes: '{}' and '{}'",
+                    a.action, b.action
+                );
+            }
+        }
+
+        // Once saved, the extras can still be saved; skipping is no longer offered.
+        let mut saved = Job::new(data.path.join("disc"), None);
+        saved.name = "SAMPLE MOVIE".into();
+        saved.phase = "Saved".into();
+        saved.note = "1 bonus extra is ready to save beside the movie.".into();
+        saved.extras = vec![extra(3, 3, "TRAILER", "trailer")];
+        app.selected = saved.id.clone();
+        app.title = saved.name.clone();
+        app.jobs.push(saved);
+        app.page = Page::Details;
+
+        app.draw(&mut c);
+        let keys: Vec<&str> = app.hits.iter().map(|h| h.action.as_str()).collect();
+        assert!(
+            keys.contains(&"extras_save"),
+            "a saved job with extras still offers saving them, got {keys:?}"
+        );
+        assert!(
+            !keys.contains(&"extras_skip"),
+            "a saved job no longer offers skipping, got {keys:?}"
+        );
+    }
+
+    #[test]
+    fn extras_save_cleans_scratch_when_every_title_fails() {
+        let _env_lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("extras-dialog-scratch");
+        let disc = data.path.join("disc");
+        let video_ts = disc.join("VIDEO_TS");
+        fs::create_dir_all(&video_ts).unwrap();
+        let spec = crate::disc_optical::ifo::VtsSpec {
+            vts_number: 1,
+            aspect: crate::disc_optical::ifo::AspectRatio::Ratio4x3,
+            angles: 1,
+            audio_tracks: vec![],
+            pgcs: vec![crate::disc_optical::ifo::PgcSpec {
+                chapters: 1,
+                cells: vec![crate::disc_optical::ifo::CellSpec {
+                    vob_id: 1,
+                    cell_id: 1,
+                    first_sector: 0,
+                    last_sector: 9,
+                    duration_secs: 1,
+                }],
+                vm_commands: vec![],
+            }],
+        };
+        fs::write(
+            video_ts.join("VIDEO_TS.IFO"),
+            crate::disc_optical::ifo::build_vmg_ifo(std::slice::from_ref(&spec), &[]),
+        )
+        .unwrap();
+        fs::write(
+            video_ts.join("VTS_01_0.IFO"),
+            crate::disc_optical::ifo::build_vts_ifo(&spec),
+        )
+        .unwrap();
+
+        let mut app = App::new(start(true));
+        app.cfg.dest = data.path.join("out").display().to_string();
+        app.edit = app.cfg.clone();
+
+        let drive = Drive {
+            root: disc.clone(),
+            key: "bonus-dialog-test".into(),
+            label: "SAMPLE_BONUS".into(),
+            kind: "DVD".into(),
+        };
+        let mut review = Job::new(disc.clone(), Some(drive));
+        review.name = "SAMPLE BONUS".into();
+        review.phase = "Extras review".into();
+        review.extras = vec![crate::bonus_extras::Extra {
+            title: 1,
+            set: 1,
+            pgc: 1,
+            label: "TRAILER".into(),
+            kind: "trailer".into(),
+            secs: 1,
+            source: "bonus_disc".into(),
+        }];
+        let job_id = review.id.clone();
+        app.selected = job_id.clone();
+        app.title = review.name.clone();
+        app.jobs.push(review);
+        app.page = Page::Details;
+
+        app.action("extras_save").unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut finished = None;
+        while Instant::now() < deadline {
+            if let Ok(update) = app.rx.recv_timeout(Duration::from_millis(50)) {
+                if update.phase == "Extras review" {
+                    finished = Some(update);
+                    break;
+                }
+            }
+        }
+        let failed = finished.expect("extras_save worker should report failure back to Extras review");
+        assert!(
+            failed.note.contains("No bonus extra could be exported"),
+            "unexpected failure note: {}",
+            failed.note
+        );
+        let scratch = crate::queue::home()
+            .join("cache")
+            .join(&job_id)
+            .join("extras");
+        assert!(
+            !scratch.exists(),
+            "native extras_save left scratch directory behind on failure: {}",
+            scratch.display()
+        );
+    }
+
+    #[test]
+    fn extras_review_persisted_round_trip_and_empty_selection_refusal() {
+        let _env_lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("extras-dialog-persist-empty");
+        let disc = data.path.join("disc");
+        fs::create_dir_all(&disc).unwrap();
+
+        let drive = Drive {
+            root: disc.clone(),
+            key: "extras-roundtrip-key".into(),
+            label: "SAMPLE_BONUS".into(),
+            kind: "DVD".into(),
+        };
+        let extra = crate::bonus_extras::Extra {
+            title: 2,
+            set: 1,
+            pgc: 2,
+            label: "TRAILER".into(),
+            kind: "trailer".into(),
+            secs: 90,
+            source: "bonus_disc".into(),
+        };
+
+        // 1. Persist an Extras review job and verify reload preserves its extras.
+        let mut review = Job::new(disc.clone(), Some(drive.clone()));
+        review.name = "SAMPLE BONUS".into();
+        review.phase = "Extras review".into();
+        review.note = "1 bonus extras found. Review them before saving.".into();
+        review.extras = vec![extra.clone()];
+        review.persist().unwrap();
+
+        let restored = crate::queue::history()
+            .into_iter()
+            .find(|j| j.id == review.id)
+            .expect("persisted Extras review job must appear in history");
+        assert_eq!(restored.phase, "Extras review");
+        assert_eq!(restored.extras, vec![extra]);
+
+        // 2. Skip persists the cleared state so reload does not resurrect Extras review.
+        let mut app = App::new(start(true));
+        app.cfg.dest = data.path.join("out").display().to_string();
+        app.edit = app.cfg.clone();
+        app.selected = restored.id.clone();
+        app.title = restored.name.clone();
+        app.jobs.push(restored);
+        app.page = Page::Details;
+        app.action("extras_skip").unwrap();
+
+        let after_skip = crate::queue::history()
+            .into_iter()
+            .find(|j| j.id == review.id)
+            .expect("skipped job remains in history");
+        assert_eq!(after_skip.phase, "Bonus disc");
+        assert!(after_skip.extras.is_empty());
+
+        // 3. An Extras review job with empty extras must NOT offer Save or report Saved/0 saved.
+        let mut empty_review = Job::new(disc, Some(drive));
+        empty_review.name = "EMPTY BONUS".into();
+        empty_review.phase = "Extras review".into();
+        empty_review.note = "Legacy review without extras".into();
+        empty_review.extras.clear();
+        let empty_id = empty_review.id.clone();
+        app.selected = empty_id.clone();
+        app.title = empty_review.name.clone();
+        app.jobs.push(empty_review);
+        app.page = Page::Details;
+
+        let mut c = Canvas::new(1200, 750);
+        app.draw(&mut c);
+        let keys: Vec<&str> = app.hits.iter().map(|h| h.action.as_str()).collect();
+        assert!(
+            !keys.contains(&"extras_save"),
+            "empty Extras review must not offer Save extras, got {keys:?}"
+        );
+        assert!(
+            keys.contains(&"extras_skip"),
+            "empty Extras review should still allow Skip extras, got {keys:?}"
+        );
+        let err = app.action("extras_save").unwrap_err();
+        assert!(
+            err.contains("No bonus extras"),
+            "extras_save on empty selection must be refused, got: {err}"
+        );
+        let unchanged = app.jobs.iter().find(|j| j.id == empty_id).unwrap();
+        assert_eq!(unchanged.phase, "Extras review");
+        assert!(!unchanged.note.contains("0 bonus extras saved"));
+    }
+
+    #[test]
+    fn extras_save_partial_failure_keeps_failed_titles_and_errors_for_retry() {
+        let _env_lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("extras-dialog-partial-retry");
+
+        let clip = crate::media_pipeline::mpeg2::generate_mpeg2_clip(
+            &crate::media_pipeline::mpeg2::Mpeg2ClipSpec {
+                width: 64,
+                height: 48,
+                aspect: crate::media_pipeline::mpeg2::VideoAspect::Ratio4x3,
+                frame_count: 4,
+                telecined: false,
+                letterboxed: false,
+                luma_level: 100,
+            },
+        );
+        let make_sector = |id: u8, payload: &[u8]| -> [u8; 2048] {
+            let mut out = [0xff; 2048];
+            out[..14].copy_from_slice(&[0, 0, 1, 0xba, 0x44, 0, 4, 0, 4, 1, 0x89, 0xc3, 0xf8, 0]);
+            out[14..18].copy_from_slice(&[0, 0, 1, id]);
+            let size = payload.len() + 8;
+            out[18..20].copy_from_slice(&(size as u16).to_be_bytes());
+            out[20..28].copy_from_slice(&[0x80, 0x80, 5, 0x21, 0, 1, 0, 1]);
+            out[28..28 + payload.len()].copy_from_slice(payload);
+            let at = 20 + size;
+            out[at..at + 4].copy_from_slice(&[0, 0, 1, 0xbe]);
+            out[at + 4..at + 6].copy_from_slice(&((2048 - at - 6) as u16).to_be_bytes());
+            out
+        };
+        let mut valid_vob = Vec::new();
+        for chunk in clip.chunks(1900) {
+            valid_vob.extend_from_slice(&make_sector(0xe0, chunk));
+        }
+        let mut spu = vec![
+            0, 0, 0, 4, 0, 0, 0, 0, 1, 3, 0xe1, 0x42, 4, 0xf0, 3, 5, 0, 0, 3, 0, 0, 1, 6, 0, 28,
+            0, 31, 0xff, 0x90, 0, 0x30, 0x90, 0, 0x30,
+        ];
+        let spu_size = spu.len() as u16;
+        spu[..2].copy_from_slice(&spu_size.to_be_bytes());
+        let mut private = vec![0x20];
+        private.extend(spu);
+        valid_vob.extend_from_slice(&make_sector(0xbd, &private));
+        let last_sector = (valid_vob.len() / 2048) as u32 - 1;
+
+        let disc = data.path.join("disc");
+        let video_ts = disc.join("VIDEO_TS");
+        fs::create_dir_all(&video_ts).unwrap();
+        let vts1 = crate::disc_optical::ifo::VtsSpec {
+            vts_number: 1,
+            aspect: crate::disc_optical::ifo::AspectRatio::Ratio4x3,
+            angles: 1,
+            audio_tracks: vec![],
+            pgcs: vec![
+                crate::disc_optical::ifo::PgcSpec {
+                    chapters: 2,
+                    cells: vec![
+                        crate::disc_optical::ifo::CellSpec {
+                            vob_id: 1,
+                            cell_id: 1,
+                            first_sector: 0,
+                            last_sector,
+                            duration_secs: 1,
+                        },
+                        crate::disc_optical::ifo::CellSpec {
+                            vob_id: 1,
+                            cell_id: 2,
+                            first_sector: 0,
+                            last_sector,
+                            duration_secs: 1,
+                        },
+                    ],
+                    vm_commands: vec![],
+                },
+                crate::disc_optical::ifo::PgcSpec {
+                    chapters: 1,
+                    cells: vec![crate::disc_optical::ifo::CellSpec {
+                        vob_id: 1,
+                        cell_id: 1,
+                        first_sector: 0,
+                        last_sector,
+                        duration_secs: 1,
+                    }],
+                    vm_commands: vec![],
+                },
+            ],
+        };
+        let vts2_bad = crate::disc_optical::ifo::VtsSpec {
+            vts_number: 2,
+            aspect: crate::disc_optical::ifo::AspectRatio::Ratio4x3,
+            angles: 1,
+            audio_tracks: vec![],
+            pgcs: vec![crate::disc_optical::ifo::PgcSpec {
+                chapters: 1,
+                cells: vec![crate::disc_optical::ifo::CellSpec {
+                    vob_id: 1,
+                    cell_id: 1,
+                    first_sector: 0,
+                    last_sector: 400,
+                    duration_secs: 1,
+                }],
+                vm_commands: vec![],
+            }],
+        };
+        let vts_list_bad = vec![vts1.clone(), vts2_bad];
+        fs::write(
+            video_ts.join("VIDEO_TS.IFO"),
+            crate::disc_optical::ifo::build_vmg_ifo(&vts_list_bad, &[]),
+        )
+        .unwrap();
+        fs::write(
+            video_ts.join("VTS_01_0.IFO"),
+            crate::disc_optical::ifo::build_vts_ifo(&vts1),
+        )
+        .unwrap();
+        fs::write(
+            video_ts.join("VTS_02_0.IFO"),
+            crate::disc_optical::ifo::build_vts_ifo(&vts_list_bad[1]),
+        )
+        .unwrap();
+        fs::write(video_ts.join("VTS_01_1.VOB"), &valid_vob).unwrap();
+        fs::write(video_ts.join("VTS_02_1.VOB"), &valid_vob[..2 * 2048]).unwrap();
+
+        let out_dir = data.path.join("out");
+        fs::create_dir_all(&out_dir).unwrap();
+
+        let mut app = App::new(start(true));
+        app.cfg.dest = out_dir.display().to_string();
+        app.edit = app.cfg.clone();
+
+        let drive = Drive {
+            root: disc.clone(),
+            key: "bonus-partial-retry-key".into(),
+            label: "SAMPLE_BONUS".into(),
+            kind: "DVD".into(),
+        };
+        let mut review = Job::new(disc.clone(), Some(drive));
+        review.name = "Sample".into();
+        review.phase = "Extras review".into();
+        review.extras = vec![
+            crate::bonus_extras::Extra {
+                title: 2,
+                set: 1,
+                pgc: 2,
+                label: "TRAILER".into(),
+                kind: "trailer".into(),
+                secs: 1,
+                source: "bonus_disc".into(),
+            },
+            crate::bonus_extras::Extra {
+                title: 3,
+                set: 2,
+                pgc: 1,
+                label: "BEHIND THE SCENES".into(),
+                kind: "behind_the_scenes".into(),
+                secs: 1,
+                source: "bonus_disc".into(),
+            },
+        ];
+        let job_id = review.id.clone();
+        app.selected = job_id.clone();
+        app.title = review.name.clone();
+        app.jobs.push(review);
+        app.page = Page::Details;
+
+        // First attempt: title 2 saves, title 3 fails due to truncated VOB.
+        app.action("extras_save").unwrap();
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let mut partial = None;
+        while Instant::now() < deadline {
+            if let Ok(update) = app.rx.recv_timeout(Duration::from_millis(50)) {
+                if update.phase != "Bonus extras" {
+                    partial = Some(update);
+                    break;
+                }
+            }
+        }
+        let partial = partial.expect("extras_save worker should report partial save back to UI");
+        assert_eq!(partial.phase, "Extras review");
+        assert_eq!(
+            partial.extras.len(),
+            1,
+            "only the failed title should remain queued for retry: {:?}",
+            partial.extras
+        );
+        assert_eq!(partial.extras[0].title, 3);
+        assert_eq!(partial.extras_failed.len(), 1);
+        assert_eq!(partial.extras_failed[0].title, 3);
+        assert_eq!(partial.extras_failed[0].kind, "behind_the_scenes");
+        assert!(!partial.extras_failed[0].error.is_empty());
+        assert!(
+            partial.note.contains("1 bonus extras saved")
+                && partial.note.contains("1 failed")
+                && partial.note.contains("Title 3 (Behind the Scenes)"),
+            "partial-save note must keep per-title failure detail: {}",
+            partial.note
+        );
+        assert!(
+            out_dir.join("Sample - Trailer.mp4").is_file(),
+            "healthy title 2 must have been saved"
+        );
+        assert!(
+            !out_dir.join("Sample - Behind the Scenes.mp4").exists(),
+            "failed title 3 must not exist yet"
+        );
+
+        // Persisted history also keeps the failed title and per-title error.
+        let persisted = crate::queue::history()
+            .into_iter()
+            .find(|j| j.id == job_id)
+            .expect("partial-save job must persist in history");
+        assert_eq!(persisted.phase, "Extras review");
+        assert_eq!(persisted.extras.len(), 1);
+        assert_eq!(persisted.extras[0].title, 3);
+        assert_eq!(persisted.extras_failed, partial.extras_failed);
+
+        // Update UI state with the worker result and verify retry/skip controls render cleanly.
+        app.jobs[0] = partial;
+        let mut canvas = Canvas::new(1200, 750);
+        app.draw(&mut canvas);
+        let keys: Vec<&str> = app.hits.iter().map(|h| h.action.as_str()).collect();
+        assert!(
+            keys.contains(&"extras_save") && keys.contains(&"extras_skip"),
+            "partial-failure review dialog must offer retry and skip, got {keys:?}"
+        );
+        for i in 0..app.hits.len() {
+            for j in (i + 1)..app.hits.len() {
+                let a = &app.hits[i];
+                let b = &app.hits[j];
+                let overlap =
+                    a.x < b.x + b.w && b.x < a.x + a.w && a.y < b.y + b.h && b.y < a.y + a.h;
+                assert!(
+                    !overlap,
+                    "Overlapping partial-failure Extras dialog hitboxes: '{}' and '{}'",
+                    a.action, b.action
+                );
+            }
+        }
+
+        // Repair VTS 2 so title 3 is readable, then retry ONLY the failed title via extras_save.
+        let vts2_good = crate::disc_optical::ifo::VtsSpec {
+            vts_number: 2,
+            aspect: crate::disc_optical::ifo::AspectRatio::Ratio4x3,
+            angles: 1,
+            audio_tracks: vec![],
+            pgcs: vec![crate::disc_optical::ifo::PgcSpec {
+                chapters: 1,
+                cells: vec![crate::disc_optical::ifo::CellSpec {
+                    vob_id: 1,
+                    cell_id: 1,
+                    first_sector: 0,
+                    last_sector,
+                    duration_secs: 1,
+                }],
+                vm_commands: vec![],
+            }],
+        };
+        let vts_list_good = vec![vts1, vts2_good];
+        fs::write(
+            video_ts.join("VIDEO_TS.IFO"),
+            crate::disc_optical::ifo::build_vmg_ifo(&vts_list_good, &[]),
+        )
+        .unwrap();
+        fs::write(
+            video_ts.join("VTS_02_0.IFO"),
+            crate::disc_optical::ifo::build_vts_ifo(&vts_list_good[1]),
+        )
+        .unwrap();
+        fs::write(video_ts.join("VTS_02_1.VOB"), &valid_vob).unwrap();
+
+        app.action("extras_save").unwrap();
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let mut retried = None;
+        while Instant::now() < deadline {
+            if let Ok(update) = app.rx.recv_timeout(Duration::from_millis(50)) {
+                if update.phase != "Bonus extras" {
+                    retried = Some(update);
+                    break;
+                }
+            }
+        }
+        let retried = retried.expect("retry extras_save worker should finish");
+        assert_eq!(retried.phase, "Saved", "unexpected retry phase/note: {}", retried.note);
+        assert!(retried.extras.is_empty(), "extras should clear after retry succeeds");
+        assert!(
+            retried.extras_failed.is_empty(),
+            "extras_failed should clear after retry succeeds"
+        );
+        assert!(
+            out_dir.join("Sample - Behind the Scenes.mp4").is_file(),
+            "retried title 3 must now be saved"
+        );
+        assert!(
+            !out_dir.join("Sample - Trailer (2).mp4").exists(),
+            "retry must only re-export failed title 3, not already-saved title 2"
+        );
     }
 
     #[test]
@@ -3496,6 +5646,138 @@ mod ui_tests {
     }
 
     #[test]
+    fn generic_settings_accelerator_and_hw_decode_controls_drive_decode_policy_on_real_media() {
+        use disc_library::media_pipeline::{
+            compute::ComputeTopology,
+            h264::RealH264Encoder,
+            hardware_decode::{
+                hardware_decode_config, set_hardware_decode_config, HardwareDecodeConfig,
+            },
+            hw_decode::{self, DecoderChoice},
+            mp4::Mp4Writer,
+            types::{MediaTags, MemoryPolicy},
+        };
+        use disc_os_ffi::video_decode::{BitDepth, VideoCodec};
+
+        if std::env::var_os("DISC_GENERIC_ACCEL_UI_CHILD").is_none() {
+            let result = std::process::Command::new(std::env::current_exe().unwrap())
+                .arg("--exact")
+                .arg("ui::ui_tests::generic_settings_accelerator_and_hw_decode_controls_drive_decode_policy_on_real_media")
+                .arg("--nocapture")
+                .env("DISC_GENERIC_ACCEL_UI_CHILD", "1")
+                .output()
+                .unwrap();
+            assert!(
+                result.status.success(),
+                "stdout:\n{}\nstderr:\n{}",
+                String::from_utf8_lossy(&result.stdout),
+                String::from_utf8_lossy(&result.stderr)
+            );
+            assert!(String::from_utf8_lossy(&result.stdout).contains("1 passed"));
+            return;
+        }
+
+        let _env_lock = crate::overrides::test_env_lock();
+        let _data = crate::overrides::TestDataDir::new("generic-settings-accel");
+        crate::overrides::clear_cli_overrides();
+        let prev_cfg = hardware_decode_config();
+        set_hardware_decode_config(HardwareDecodeConfig::default());
+        hw_decode::set_session_accelerator(None);
+
+        // Encode a real H.264 MP4 clip inside the isolated test data directory.
+        let mp4_path = crate::queue::home().join("gui_accel_real_clip.mp4");
+        let (w, h) = (64usize, 48usize);
+        let topology = ComputeTopology::discover(MemoryPolicy::Standard, false);
+        let mut enc = RealH264Encoder::new(w, h, 24, 600);
+        let mut writer =
+            Mp4Writer::create(&mp4_path, w as u32, h as u32, 24, &MediaTags::default(), &[])
+                .unwrap();
+        writer.set_video_config(enc.avcc_record());
+        for f in 0..3usize {
+            let mut y = vec![0u8; w * h];
+            for row in 0..h {
+                for col in 0..w {
+                    y[row * w + col] = (30 + ((row * 5 + col * 3 + f * 13) % 180)) as u8;
+                }
+            }
+            let u = vec![112u8; (w / 2) * (h / 2)];
+            let v = vec![144u8; (w / 2) * (h / 2)];
+            let (pkt, _) = enc.encode_yuv420p(&topology, &y, &u, &v, f as u64 * 41_667, f == 0);
+            writer
+                .write_video_sample_at(&pkt.avcc_sample, pkt.keyframe, 0)
+                .unwrap();
+        }
+        writer.finish().unwrap();
+
+        let mut app = App::new(start(true));
+        app.page = Page::Settings;
+        app.settings_tab = 4;
+
+        // 1. Edit generic `accelerator` setting to `cpu` without clicking Overview Apply.
+        app.action("cfg:set:accelerator:cpu")
+            .expect("generic Settings accelerator=cpu must succeed");
+        assert_eq!(app.studio_settings.get_text("accelerator").unwrap(), "cpu");
+        assert_eq!(app.edit.extra.accelerator, "cpu");
+        assert_eq!(crate::overrides::load_extra_settings().accelerator, "cpu");
+        assert_eq!(crate::accelerator::options().accelerator, "cpu");
+        assert_eq!(hw_decode::active_accelerator_policy(), "cpu");
+        let cpu_plan = hw_decode::plan(VideoCodec::H264, BitDepth::Eight);
+        assert_eq!(cpu_plan.choice, DecoderChoice::Software);
+        assert_eq!(cpu_plan.reason, "CPU requested");
+
+        // Real MP4 decode honors the generic GUI accelerator policy immediately.
+        let decoded_cpu =
+            crate::frame_bench::decode_media(&mp4_path, None, 0, Some(2), false, None)
+                .expect("decode under GUI generic accelerator=cpu");
+        assert_eq!(decoded_cpu["requested_policy"], "cpu");
+        assert_eq!(decoded_cpu["planned_decoder"], "software");
+        assert_eq!(decoded_cpu["actual_decoder"], "software");
+        assert_eq!(decoded_cpu["frames_decoded"], 2);
+
+        // Reload and relaunch preserve the persisted unified `accelerator` setting.
+        app.action("cfg:reload").expect("cfg:reload");
+        assert_eq!(app.studio_settings.get_text("accelerator").unwrap(), "cpu");
+        let relaunched = App::new(start(true));
+        assert_eq!(relaunched.studio_settings.get_text("accelerator").unwrap(), "cpu");
+        assert_eq!(relaunched.edit.extra.accelerator, "cpu");
+
+        // 2. Clearing `accelerator` restores `auto` across disk, session, and decoder policy.
+        app.action("cfg:clear:accelerator")
+            .expect("cfg:clear:accelerator must restore auto");
+        assert_eq!(app.studio_settings.get_text("accelerator").unwrap(), "auto");
+        assert_eq!(crate::overrides::load_extra_settings().accelerator, "auto");
+        assert_eq!(crate::accelerator::options().accelerator, "auto");
+        assert_eq!(hw_decode::active_accelerator_policy(), "auto");
+
+        // 3. With accelerator policy `auto`, disabling `hardware_decode.enabled` via generic
+        // Settings disables D3D11VA through `hw_decode::plan` and decodes real media on CPU.
+        app.action("cfg:set:hardware_decode.enabled:false")
+            .expect("disable hardware_decode.enabled");
+        assert!(!hardware_decode_config().enabled);
+        assert_eq!(
+            hw_decode::plan(VideoCodec::H264, BitDepth::Eight).choice,
+            DecoderChoice::Software
+        );
+        let decoded_no_hw =
+            crate::frame_bench::decode_media(&mp4_path, None, 0, Some(2), false, None)
+                .expect("decode with hardware_decode.enabled=false");
+        assert_eq!(decoded_no_hw["requested_policy"], "auto");
+        assert_eq!(decoded_no_hw["planned_decoder"], "software");
+        assert_eq!(decoded_no_hw["actual_decoder"], "software");
+        assert_eq!(decoded_no_hw["bytes_read_back"], 0);
+        assert_eq!(decoded_no_hw["frames_decoded"], 2);
+
+        app.action("cfg:set:hardware_decode.enabled:true")
+            .expect("re-enable hardware_decode.enabled");
+        assert!(hardware_decode_config().enabled);
+        assert!(hw_decode::disabled_reason().is_none());
+
+        crate::overrides::clear_cli_overrides();
+        set_hardware_decode_config(prev_cfg);
+        hw_decode::set_session_accelerator(None);
+    }
+
+    #[test]
     fn guided_controls_persist_across_modes_and_save_from_the_capture_pane() {
         let _guard = crate::overrides::test_env_lock();
         let data = crate::overrides::TestDataDir::new("guided-ui");
@@ -3541,7 +5823,7 @@ mod ui_tests {
         a.draw(&mut c);
         let keys: Vec<String> = a.hits.iter().map(|h| h.action.clone()).collect();
         // The mode switch is present in both modes.
-        assert!(keys.iter().any(|k| k == "capmode:basic"));
+        assert!(keys.iter().any(|k| k == "capmode:standard"));
         assert!(keys.iter().any(|k| k == "capmode:professional"));
         // Shared controls: automation, AI assistance and the upscaling pipeline.
         for k in [
@@ -3599,7 +5881,7 @@ mod ui_tests {
             "tune1",
             "tune2",
             "tune3",
-            "capmode:basic",
+            "capmode:standard",
         ] {
             assert!(
                 keys.iter().any(|x| x == k),
@@ -3635,10 +5917,14 @@ mod ui_tests {
         }
         a.input("My capture");
         assert_eq!(a.cap_title, "My capture");
-        // Back to Basic: the mode text and the studio fields stay independent.
-        a.action("capmode:basic").unwrap();
-        assert_eq!(a.edit.extra.capture_mode, "basic");
+        // Back to Standard: the mode text and the studio fields stay independent.
+        a.action("capmode:standard").unwrap();
+        assert_eq!(a.edit.extra.capture_mode, "standard");
         assert_eq!(a.edit.extra.capture_scene, "Main scene");
+        // Legacy capmode:basic action alias still switches cleanly to Standard Mode.
+        a.action("capmode:professional").unwrap();
+        a.action("capmode:basic").unwrap();
+        assert_eq!(a.edit.extra.capture_mode, "standard");
     }
 
     #[test]
@@ -3755,7 +6041,7 @@ mod ui_tests {
         app.action("pad_mode").unwrap();
         assert_eq!(
             app.stream_deck.mode(),
-            crate::capture_studio_widgets::ProductMode::Basic
+            crate::capture_studio_widgets::ProductMode::Standard
         );
         app.action("pad_mode").unwrap();
         assert_eq!(
@@ -3842,7 +6128,7 @@ mod ui_tests {
         }
         // Start real recording via Macro Pad key 0 (start_capture).
         relaunched.action("pad_key:0").unwrap();
-        assert!(relaunched.capture.is_some(), "live capture did not start: {}", relaunched.status);
+        assert!(relaunched.has_active_capture(), "live capture did not start: {}", relaunched.status);
         assert!(relaunched.capture_studio.recording());
         assert_eq!(
             relaunched.stream_deck.tally(0).unwrap(),
@@ -3890,7 +6176,7 @@ mod ui_tests {
 
         // Stop real capture via Macro Pad key 1 (stop_capture).
         relaunched.action("pad_key:1").unwrap();
-        assert!(relaunched.capture.is_none());
+        assert!(!relaunched.has_active_capture());
         assert!(!relaunched.capture_studio.recording());
         assert_eq!(
             relaunched.stream_deck.tally(0).unwrap(),
@@ -3904,6 +6190,723 @@ mod ui_tests {
             App::try_new(start(true)).is_err(),
             "corrupt studio.json must fail GUI startup"
         );
+    }
+
+    #[test]
+    fn capture_studio_gui_configures_live_web_page_source() {
+        let _env_lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("capture-studio-gui-web-page");
+        let page = data.path.join("overlay.html");
+        let page2 = data.path.join("scoreboard.html");
+        let page3 = data.path.join("pro-lower-third.html");
+        fs::write(
+            &page,
+            "<!DOCTYPE html><html><body style=\"background:#00ff00\"></body></html>",
+        )
+        .unwrap();
+        fs::write(
+            &page2,
+            "<!DOCTYPE html><html><body style=\"background:#0000ff\"></body></html>",
+        )
+        .unwrap();
+        fs::write(
+            &page3,
+            "<!DOCTYPE html><html><body style=\"background:#ff00ff\"></body></html>",
+        )
+        .unwrap();
+        let page_url = page.display().to_string();
+        let page2_url = page2.display().to_string();
+        let page3_url = page3.display().to_string();
+
+        let assert_web_controls = |app: &App, context: &str| {
+            let url_hit = app
+                .hits
+                .iter()
+                .find(|h| h.action == "capedit:cs_web_page_url")
+                .unwrap_or_else(|| panic!("{context}: missing capedit:cs_web_page_url"));
+            let apply_hit = app
+                .hits
+                .iter()
+                .find(|h| h.action == "cs_web_page_apply")
+                .unwrap_or_else(|| panic!("{context}: missing cs_web_page_apply"));
+            for hit in [url_hit, apply_hit] {
+                assert!(
+                    hit.w >= 24
+                        && hit.h >= 24
+                        && hit.x >= 0
+                        && hit.y >= 0
+                        && hit.x + hit.w <= 1200
+                        && hit.y + hit.h <= 750,
+                    "{context}: invalid hit geometry for {:?}: ({},{},{}x{})",
+                    hit.action,
+                    hit.x,
+                    hit.y,
+                    hit.w,
+                    hit.h
+                );
+                for other in &app.hits {
+                    if other.action == hit.action {
+                        continue;
+                    }
+                    let overlap = hit.x < other.x + other.w
+                        && other.x < hit.x + hit.w
+                        && hit.y < other.y + other.h
+                        && other.y < hit.y + hit.h;
+                    assert!(
+                        !overlap,
+                        "{context}: hit {:?} overlaps {:?}",
+                        hit.action,
+                        other.action
+                    );
+                }
+            }
+        };
+
+        // Path 1: Normal user opens Capture page (capture_details starts false), clicks
+        // the rendered "Manual setup" (`guided:details`) button to reveal the Capture Studio
+        // details controls, types a URL, and presses Set.
+        let mut app = App::try_new(start(true)).expect("load fresh GUI app");
+        let mut canvas = Canvas::new(1200, 750);
+        assert!(!app.capture_details, "capture_details starts false");
+        app.action("capture_page").unwrap();
+        app.draw(&mut canvas);
+        let manual_hit = app
+            .hits
+            .iter()
+            .find(|h| h.action == "guided:details")
+            .expect("Manual setup (guided:details) button must be rendered on initial Capture page");
+        assert!(manual_hit.w >= 24 && manual_hit.h >= 24);
+        app.action("guided:details").unwrap();
+        assert!(app.capture_details, "clicking guided:details must open Capture Studio details");
+        app.draw(&mut canvas);
+        assert_web_controls(&app, "Basic mode after clicking Manual setup (guided:details)");
+
+        app.action("capedit:cs_web_page_url").unwrap();
+        app.input(&page_url);
+        app.action("cs_web_page_apply").unwrap();
+        assert_eq!(
+            app.capture_studio.selected_source().kind,
+            crate::capture_studio_widgets::SourceKind::WebPage
+        );
+        assert_eq!(app.capture_studio.web_page_url(), page_url);
+
+        let (_, _, layers) = app.mcp.studio_scenes_snapshot().unwrap();
+        assert!(
+            layers.iter().any(|(_, id, visible)| id == &page_url && *visible),
+            "live Studio scene must carry visible web_page layer for {page_url}: {layers:?}"
+        );
+
+        // Path 2: Return to Standard Auto (`capture_details == false`) via `guided:details`,
+        // cycle Capture Studio sources with `cs_src_next` until Web Page is selected, and verify
+        // the Web Page URL control is directly reachable without enabling Manual setup.
+        app.action("guided:details").unwrap();
+        assert!(!app.capture_details);
+        app.action("cs_src_next").unwrap();
+        assert_ne!(
+            app.capture_studio.selected_source().kind,
+            crate::capture_studio_widgets::SourceKind::WebPage
+        );
+        for _ in 0..app.capture_studio.source_count() {
+            if app.capture_studio.selected_source().kind
+                == crate::capture_studio_widgets::SourceKind::WebPage
+            {
+                break;
+            }
+            app.action("cs_src_next").unwrap();
+        }
+        assert_eq!(
+            app.capture_studio.selected_source().kind,
+            crate::capture_studio_widgets::SourceKind::WebPage
+        );
+        app.draw(&mut canvas);
+        assert_web_controls(&app, "Basic mode with Web Page source selected directly");
+        app.action("capedit:cs_web_page_url").unwrap();
+        for _ in 0..app.cs_web_page_url_buf.len() {
+            app.input("\u{8}");
+        }
+        app.input(&page2_url);
+        app.action("cs_web_page_apply").unwrap();
+        assert_eq!(app.capture_studio.web_page_url(), page2_url);
+
+        // Path 3: Switch to Professional Mode via the top-bar toggle (`capmode:professional`)
+        // and verify the Sources & Layers dock exposes the Web Page URL control with clean
+        // non-overlapping geometry and updates the live scene.
+        app.action("capmode:professional").unwrap();
+        app.draw(&mut canvas);
+        assert_web_controls(&app, "Professional mode Sources & Layers dock");
+        app.action("capedit:cs_web_page_url").unwrap();
+        for _ in 0..app.cs_web_page_url_buf.len() {
+            app.input("\u{8}");
+        }
+        app.input(&page3_url);
+        app.action("cs_web_page_apply").unwrap();
+        assert_eq!(app.capture_studio.web_page_url(), page3_url);
+        let (_, _, pro_layers) = app.mcp.studio_scenes_snapshot().unwrap();
+        assert!(
+            pro_layers
+                .iter()
+                .any(|(_, id, visible)| id == &page3_url && *visible),
+            "Professional mode must wire live web_page layer for {page3_url}: {pro_layers:?}"
+        );
+
+        drop(app);
+        let relaunched = App::try_new(start(true)).expect("relaunch GUI with saved web page");
+        assert_eq!(
+            relaunched.capture_studio.selected_source().kind,
+            crate::capture_studio_widgets::SourceKind::WebPage
+        );
+        assert_eq!(relaunched.capture_studio.web_page_url(), page3_url);
+        assert_eq!(relaunched.cs_web_page_url_buf, page3_url);
+    }
+
+    #[test]
+    fn operations_tab_gui_wires_web_page_javascript_controls() {
+        let _env_lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("ops-tab-web-page-js");
+        let page = data.path.join("script_overlay.html");
+        std::fs::write(
+            &page,
+            r##"<!DOCTYPE html><html><body style="margin:0;background:#ff0000">
+                <div id="box" style="width:32px;height:32px;background:#ff0000"></div>
+                <script>document.getElementById("box").style.backgroundColor = "#00ff00";</script>
+            </body></html>"##,
+        )
+        .unwrap();
+        let page_url = page.to_str().unwrap().to_owned();
+        let out_ppm = data.path.join("gui_js.ppm");
+
+        let mut app = App::try_new(start(true)).expect("open GUI");
+        app.action("operations_page").unwrap();
+        app.action("op:kind:web_page").unwrap();
+        assert_eq!(app.operation.bool_defaults.get("javascript"), Some(&true));
+        assert_eq!(app.operation.bool_defaults.get("transparent"), Some(&true));
+
+        let visible = app.operation.visible_fields();
+        for expected in [
+            "javascript:bool",
+            "max_js_ops:uint",
+            "js_timeout_ms:uint",
+            "js_time_advance_ms:uint",
+            "max_js_string_bytes:uint",
+            "max_js_iterable_items:uint",
+        ] {
+            assert!(
+                visible.iter().any(|spec| *spec == expected),
+                "web_page operation panel missing GUI field {expected}: {visible:?}"
+            );
+        }
+
+        // Fill fields through real GUI actions and render the script-driven page.
+        app.action("op:action:render").unwrap();
+        app.action("op:field:url").unwrap();
+        app.input(&page_url);
+        app.action("op:field:width").unwrap();
+        app.input("32");
+        app.action("op:field:height").unwrap();
+        app.input("32");
+        app.action("op:field:output").unwrap();
+        app.input(out_ppm.to_str().unwrap());
+
+        let req_json = app.operation.payload().expect("build web_page JSON from GUI");
+        let resp = crate::engine_cli::gui_operation("web_page", &req_json)
+            .expect("GUI-built web_page request renders");
+        assert_eq!(resp["scripts"], 1);
+        assert_eq!(resp["scripts_executed"], 1);
+        let ppm = std::fs::read(&out_ppm).expect("GUI render wrote ppm");
+        let off = 13 + (16 * 32 + 16) * 3;
+        assert_eq!(&ppm[off..off + 3], &[0, 255, 0], "JS-mutated box must be green");
+
+        // Exercise runtime-configurable JS string & iterable limits directly via GUI fields.
+        let repeat_page = data.path.join("repeat_limit.html");
+        std::fs::write(
+            &repeat_page,
+            r##"<!DOCTYPE html><html><head><title>init</title></head><body><script>
+                document.title = "x".repeat(100001).length + "," + Array.from({ length: 100001 }).length;
+            </script></body></html>"##,
+        )
+        .unwrap();
+        let repeat_url = repeat_page.to_str().unwrap().to_owned();
+
+        let mut app_lim = App::try_new(start(true)).expect("open GUI for JS limits");
+        app_lim.action("operations_page").unwrap();
+        app_lim.action("op:kind:web_page").unwrap();
+        app_lim.action("op:action:inspect").unwrap();
+        app_lim.action("op:field:url").unwrap();
+        app_lim.input(&repeat_url);
+        app_lim.action("op:field:max_js_string_bytes").unwrap();
+        app_lim.input("100000");
+        app_lim.action("op:field:max_js_iterable_items").unwrap();
+        app_lim.input("100000");
+        let capped_json = app_lim
+            .operation
+            .payload()
+            .expect("build capped web_page JSON from GUI");
+        let capped_resp = crate::engine_cli::gui_operation("web_page", &capped_json)
+            .expect("GUI-built capped inspect succeeds with scoped error");
+        assert_eq!(capped_resp["title"], "init", "must never silently truncate");
+        assert!(
+            capped_resp["script_errors"].as_array().is_some_and(|arr| {
+                arr.iter().any(|e| {
+                    e.as_str()
+                        .is_some_and(|s| s.contains("RangeError") && s.contains("max_js_string_bytes"))
+                })
+            }),
+            "expected scoped max_js_string_bytes RangeError: {capped_resp}"
+        );
+
+        let mut app_ok = App::try_new(start(true)).expect("open GUI for raised JS limits");
+        app_ok.action("operations_page").unwrap();
+        app_ok.action("op:kind:web_page").unwrap();
+        app_ok.action("op:action:inspect").unwrap();
+        app_ok.action("op:field:url").unwrap();
+        app_ok.input(&repeat_url);
+        app_ok.action("op:field:max_js_string_bytes").unwrap();
+        app_ok.input("100001");
+        app_ok.action("op:field:max_js_iterable_items").unwrap();
+        app_ok.input("100001");
+        let raised_json = app_ok
+            .operation
+            .payload()
+            .expect("build raised web_page JSON from GUI");
+        let raised_resp = crate::engine_cli::gui_operation("web_page", &raised_json)
+            .expect("GUI-built raised inspect succeeds");
+        assert_eq!(raised_resp["title"], "100001,100001");
+        assert_eq!(raised_resp["script_errors"], serde_json::json!([]));
+
+        // Persisted web_page.javascript=false overrides the GUI default on reload.
+        crate::engine_cli::settings_command(&[
+            "--settings-set".into(),
+            "web_page.javascript=false".into(),
+        ])
+        .unwrap();
+        let mut app2 = App::try_new(start(true)).expect("reopen GUI");
+        app2.action("operations_page").unwrap();
+        app2.action("op:kind:web_page").unwrap();
+        assert_eq!(app2.operation.bool_defaults.get("javascript"), Some(&false));
+    }
+
+    #[test]
+    fn tray_replay_controller_runs_in_product_event_loop_with_real_capture_and_preserves_instant_clip() {
+        use crate::capture_tray_replay::{
+            is_compliant_clip_filename, read_clip_file, FeedState, PacketKind, KEEP_MEDIUM_MS,
+            MENU_KEEP_MEDIUM, MENU_OPEN_WINDOW, MENU_QUIT, MENU_SAVE_REPLAY, MENU_START_STOP,
+        };
+        use disc_os_ffi::tray_win::TrayEvent;
+
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("tray-replay-event-loop");
+        let save_dir = data.path.join("tray-clips");
+        fs::create_dir_all(&save_dir).unwrap();
+
+        // Compact 64x64 scene so live H.264 capture runs rapidly without a desktop display.
+        let mut scenes = crate::screen_capture::studio::scene::SceneSet::default_set();
+        scenes.scenes[0].width = 64;
+        scenes.scenes[0].height = 64;
+        scenes.save().unwrap();
+
+        let mut app = App::try_new(start(true)).expect("initialize GUI app");
+        app.action("capture_page").unwrap();
+        while app.capture_studio.selected_source().name != "Color" {
+            app.action("cs_src_next").unwrap();
+        }
+        {
+            let mut tray = app.tray_replay.lock().unwrap();
+            tray.set_save_directory(save_dir.clone());
+            assert_eq!(tray.feed_state(), FeedState::Stopped);
+        }
+        assert!(!app.has_active_capture());
+
+        // 1. Start real capture through the tray menu (`MENU_START_STOP`).
+        assert!(app.dispatch_tray_replay_event(TrayEvent::Menu(MENU_START_STOP)));
+        assert_eq!(app.tray_replay.lock().unwrap().feed_state(), FeedState::Running);
+        assert!(
+            app.has_active_capture(),
+            "tray MENU_START_STOP must start real capture: {}",
+            app.status
+        );
+        assert!(app.capture_studio.recording());
+
+        // 2. Verify continuous background draining feeds REAL encoded capture
+        //    packets into TrayReplayController EVEN WITHOUT calling app.poll().
+        let deadline = Instant::now() + Duration::from_secs(6);
+        while Instant::now() < deadline {
+            let ready = {
+                let tray = app.tray_replay.lock().unwrap();
+                let acct = tray.accounting();
+                acct.config_packets >= 1
+                    && acct.key_frames >= 1
+                    && tray.status().window.packet_count >= 2
+            };
+            if ready
+                && app
+                    .mcp
+                    .replay_stats()
+                    .is_ok_and(|(packets, bytes)| packets > 0 && bytes > 0)
+            {
+                break;
+            }
+            thread::sleep(Duration::from_millis(30));
+        }
+        let (acct, retained_before_resize) = {
+            let tray = app.tray_replay.lock().unwrap();
+            (*tray.accounting(), tray.status().window.packet_count)
+        };
+        assert!(
+            acct.config_packets >= 1 && acct.key_frames >= 1 && acct.total_bytes() > 0,
+            "real capture packets must feed TrayReplayController continuously: {acct:?}"
+        );
+        assert!(retained_before_resize >= 2);
+
+        // 3. Tray retention preset updates controller + persisted settings while
+        //    preserving retained packets.
+        assert!(app.dispatch_tray_replay_event(TrayEvent::Menu(MENU_KEEP_MEDIUM)));
+        assert_eq!(app.tray_replay.lock().unwrap().retention_ms(), KEEP_MEDIUM_MS);
+        assert_eq!(
+            app.studio_settings.get_int("replay.retention_ms").ok(),
+            Some(KEEP_MEDIUM_MS as i64)
+        );
+        assert!(
+            app.tray_replay.lock().unwrap().status().window.packet_count >= retained_before_resize
+        );
+
+        // 4. Existing Instant clip action (`pad_instant_clip`) remains fully preserved
+        //    and produces a real decodable media file alongside tray replay.
+        app.action("pad_instant_clip").unwrap();
+        let instant_clip_path = app
+            .stream_deck
+            .last_clip()
+            .and_then(|r| r.saved_path.clone())
+            .unwrap_or_else(|| panic!("pad_instant_clip did not save a real file: {}", app.status));
+        let instant_decoded = crate::footage::read(std::path::Path::new(&instant_clip_path))
+            .expect("Instant clip must decode as valid media");
+        assert!(!instant_decoded.frames.is_empty());
+
+        // 5. Tray Save replay (`MENU_SAVE_REPLAY`) writes a compliant unique
+        //    `.dclip` without sequence numbers and round-trips real packets.
+        assert!(app.dispatch_tray_replay_event(TrayEvent::Menu(MENU_SAVE_REPLAY)));
+        let first_saved = {
+            let tray = app.tray_replay.lock().unwrap();
+            assert_eq!(tray.saved_count(), 1);
+            assert!(tray.last_error().is_none());
+            tray.last_save().expect("tray save produced SavedClip").clone()
+        };
+        let first_name = first_saved.path.file_name().unwrap().to_string_lossy();
+        assert!(
+            is_compliant_clip_filename(&first_name),
+            "first tray clip must use compliant unique name: {first_name}"
+        );
+        assert!(first_saved.clip.starts_at_keyframe);
+        assert!(first_saved
+            .clip
+            .packets
+            .iter()
+            .any(|p| p.kind == PacketKind::Config));
+        assert!(first_saved
+            .clip
+            .packets
+            .iter()
+            .any(|p| p.kind == PacketKind::KeyFrame));
+        let round_trip = read_clip_file(&first_saved.path).expect("round-trip .dclip");
+        assert_eq!(round_trip, first_saved.clip.packets);
+
+        // 6. Scoped failure isolation: pointing tray save at a missing directory
+        //    reports an honest error, preserves newly captured packets, and leaves
+        //    live capture + Instant clip running.
+        let wait_more = Instant::now() + Duration::from_secs(4);
+        while Instant::now() < wait_more {
+            if app.tray_replay.lock().unwrap().status().window.packet_count >= 1 {
+                break;
+            }
+            thread::sleep(Duration::from_millis(30));
+        }
+        let retained_before_fail = app.tray_replay.lock().unwrap().status().window.packet_count;
+        assert!(retained_before_fail >= 1);
+        app.tray_replay
+            .lock()
+            .unwrap()
+            .set_save_directory(data.path.join("missing-tray-dir"));
+        assert!(app.dispatch_tray_replay_event(TrayEvent::Menu(MENU_SAVE_REPLAY)));
+        {
+            let tray = app.tray_replay.lock().unwrap();
+            assert!(tray.last_error().is_some());
+            assert_eq!(tray.saved_count(), 1);
+            assert!(tray.status().window.packet_count >= retained_before_fail);
+        }
+        assert!(
+            app.status.contains("Tray replay save failed"),
+            "unexpected status: {}",
+            app.status
+        );
+        assert!(app.has_active_capture(), "scoped tray error must not stop capture");
+
+        // 7. Restore save directory and stop real capture through tray menu
+        //    (`MENU_START_STOP`); retained packets survive stop and save under
+        //    a distinct compliant unique name without overwriting the first clip.
+        app.tray_replay
+            .lock()
+            .unwrap()
+            .set_save_directory(save_dir.clone());
+        assert!(app.dispatch_tray_replay_event(TrayEvent::Menu(MENU_START_STOP)));
+        assert_eq!(app.tray_replay.lock().unwrap().feed_state(), FeedState::Stopped);
+        assert!(!app.has_active_capture());
+        assert!(!app.capture_studio.recording());
+        assert!(app.dispatch_tray_replay_event(TrayEvent::Menu(MENU_SAVE_REPLAY)));
+        let second_saved = {
+            let tray = app.tray_replay.lock().unwrap();
+            assert_eq!(tray.saved_count(), 2);
+            tray.last_save().expect("post-stop tray save succeeded").clone()
+        };
+        assert_ne!(second_saved.path, first_saved.path);
+        let second_name = second_saved.path.file_name().unwrap().to_string_lossy();
+        assert!(
+            is_compliant_clip_filename(&second_name),
+            "second tray clip must use compliant unique name: {second_name}"
+        );
+        assert_eq!(read_clip_file(&first_saved.path).unwrap(), first_saved.clip.packets);
+        assert_eq!(
+            read_clip_file(&second_saved.path).expect("read second .dclip"),
+            second_saved.clip.packets
+        );
+
+        // 8. Owner actions (`OpenWindow` and `Quit`) drain cleanly into the event loop.
+        app.page = Page::Main;
+        assert!(app.dispatch_tray_replay_event(TrayEvent::Menu(MENU_OPEN_WINDOW)));
+        assert!(app.dispatch_tray_replay_event(TrayEvent::Activate));
+        assert_eq!(app.tray_open_window_count, 2);
+        assert!(app.page == Page::Capture);
+
+        QUIT.store(false, Ordering::Relaxed);
+        assert!(app.dispatch_tray_replay_event(TrayEvent::Menu(MENU_QUIT)));
+        assert!(app.tray_quit_requested);
+        assert!(
+            QUIT.swap(false, Ordering::Relaxed),
+            "MENU_QUIT must signal the product event loop to quit cleanly"
+        );
+    }
+
+    #[test]
+    fn capture_performance_gui_reports_live_warnings_and_keeps_recording() {
+        let _lock = crate::overrides::test_env_lock();
+        let _data = crate::overrides::TestDataDir::new("capture-performance-gui");
+        let mut settings = crate::engine_cli::runtime_settings().unwrap();
+        for key in ["audio.mic_device_1", "audio.desktop_device_1"] {
+            settings.set_user(key, crate::settings_registry::SettingValue::Text("Disabled".into())).unwrap();
+        }
+        crate::engine_cli::save_runtime_settings(&settings).unwrap();
+        let mut scenes = crate::screen_capture::studio::scene::SceneSet::default_set();
+        scenes.scenes[0].width = 64;
+        scenes.scenes[0].height = 64;
+        scenes.save().unwrap();
+        let mut app = App::try_new(start(true)).unwrap();
+        app.action("capture_page").unwrap();
+        for _ in 0..app.capture_studio.source_count() {
+            if app.capture_studio.selected_source().name == "Color" { break; }
+            app.action("cs_src_next").unwrap();
+        }
+        app.action("guided:details").unwrap();
+        app.action("cs_record").unwrap();
+        assert!(app.has_active_capture(), "{}", app.status);
+        let operation = |input: &str| crate::engine_cli::gui_operation("capture_performance", input);
+        operation(r#"{"action":"thresholds","window_frames":1,"render_ms_warn":0}"#).unwrap();
+        assert!(operation(r#"{"action":"thresholds","window_frames":0}"#).is_err());
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            app.poll();
+            if let Some(view) = crate::capture_performance::live_status() {
+                if view["warnings"]["active"].as_array().unwrap().iter()
+                    .any(|warning| warning["metric"] == "render_ms") {
+                    assert!(view["latest"]["memory_load_percent"].is_number());
+                    assert_eq!(view["audio_underruns"], 0, "video-only scene");
+                    break;
+                }
+            }
+            assert!(Instant::now() < deadline, "{}", app.status);
+            thread::sleep(Duration::from_millis(30));
+        }
+        for mode in ["standard", "professional"] {
+            app.action(&format!("capmode:{mode}")).unwrap();
+            let mut canvas = Canvas::new(1920, 1080);
+            app.draw(&mut canvas);
+            if mode == "standard" {
+                let mut bottom = 0;
+                for action in ["capautorec", "auto", "eject", "cap_src_mgr_open"] {
+                    let hit = app.hits.iter().find(|hit| hit.action == action).unwrap();
+                    assert!(hit.y >= bottom, "{action} overlaps the previous row during capture");
+                    bottom = hit.y + hit.h;
+                }
+            }
+            if let Ok(dir) = std::env::var("DISC_TEST_CAPTURE_PERFORMANCE_IMAGES") {
+                canvas.save_snapshot(&format!("{dir}/capture-{mode}.png"), "Capture performance");
+            }
+            assert!(app.has_active_capture());
+        }
+        app.action("cs_record").unwrap();
+        assert!(!app.has_active_capture());
+        let status = operation(r#"{"action":"status"}"#).unwrap();
+        assert_eq!(status["active"], false);
+        assert!(status["frames"].as_u64().unwrap() > 0);
+    }
+
+    #[test]
+    fn gui_replay_clip_displays_actual_saved_duration_from_duration_ms_on_real_capture() {
+        let _lock = crate::overrides::test_env_lock();
+        let _data = crate::overrides::TestDataDir::new("gui-replay-actual-duration");
+
+        // Compact 64x64 scene so live H.264 CPU capture runs rapidly without a desktop display.
+        let mut scenes = crate::screen_capture::studio::scene::SceneSet::default_set();
+        scenes.scenes[0].width = 64;
+        scenes.scenes[0].height = 64;
+        scenes.save().unwrap();
+
+        let mut app = App::try_new(start(true)).expect("initialize GUI app");
+        app.action("capture_page").unwrap();
+        while app.capture_studio.selected_source().name != "Color" {
+            app.action("cs_src_next").unwrap();
+        }
+
+        // Request a 60-second replay window while capturing only ~1.5 seconds of real video.
+        app.stream_deck.set_clip_window(60).unwrap();
+        app.pad_clip_window_buf = "60".to_owned();
+
+        // Start real studio capture through the GUI capture action on the Color source.
+        app.action("guided:details").unwrap();
+        app.action("cs_record").unwrap();
+        assert!(
+            app.has_active_capture(),
+            "live capture must start: {}",
+            app.status
+        );
+
+        let started_at = Instant::now();
+        let deadline = started_at + Duration::from_secs(8);
+        let mut saw_packets = false;
+        while Instant::now() < deadline {
+            app.poll();
+            if started_at.elapsed() >= Duration::from_millis(1_300)
+                && app
+                    .mcp
+                    .replay_stats()
+                    .is_ok_and(|(packets, bytes)| packets >= 15 && bytes > 0)
+            {
+                saw_packets = true;
+                break;
+            }
+            thread::sleep(Duration::from_millis(40));
+        }
+        assert!(saw_packets, "live capture did not populate replay ring packets");
+
+        // Trigger Instant clip from the Macro Pad requesting 60 seconds.
+        app.action("pad_instant_clip").unwrap();
+        let pad_receipt = app
+            .stream_deck
+            .last_clip()
+            .cloned()
+            .unwrap_or_else(|| panic!("pad_instant_clip did not record a clip: {}", app.status));
+        assert_eq!(pad_receipt.requested_seconds, 60);
+        let pad_duration_ms = pad_receipt
+            .duration_ms
+            .expect("live replay clip receipt must populate measured duration_ms");
+        assert!(
+            pad_duration_ms > 0 && pad_duration_ms < 20_000,
+            "actual saved duration must reflect short real capture, not 60s window: {pad_duration_ms} ms"
+        );
+        let pad_expected_span =
+            crate::capture_studio_widgets::format_clip_duration_ms(pad_duration_ms);
+        let pad_note = app.macro_pad_clip_note();
+        assert!(
+            pad_note.starts_with(&format!("Saved {pad_expected_span} (req 60 s,")),
+            "Macro Pad note must display actual saved duration and distinguish requested window: {pad_note:?}"
+        );
+        assert!(
+            !pad_note.starts_with("Saved 60 s"),
+            "Macro Pad note must never misreport requested 60 s as saved duration: {pad_note:?}"
+        );
+        let studio_note = app.capture_studio_clip_note();
+        assert!(
+            studio_note.starts_with(&format!("last clip {pad_expected_span} (req 60 s,")),
+            "Capture Studio note must display actual saved duration and distinguish requested window: {studio_note:?}"
+        );
+        assert!(
+            !studio_note.starts_with("last clip 60 s"),
+            "Capture Studio note must never misreport requested 60 s as saved duration: {studio_note:?}"
+        );
+        assert!(
+            app.status.contains(&pad_expected_span) && app.status.contains("req 60 s"),
+            "GUI status must report actual saved duration and requested window: {}",
+            app.status
+        );
+        let pad_path = pad_receipt
+            .saved_path
+            .as_deref()
+            .expect("saved MP4 path must be recorded");
+        let pad_decoded = crate::footage::read(std::path::Path::new(pad_path))
+            .expect("saved replay clip must decode as real video");
+        assert!(!pad_decoded.frames.is_empty());
+
+        // Trigger Save clip from Capture Studio as well and verify the same contract.
+        app.action("cs_clip").unwrap();
+        let cs_receipt = app
+            .capture_studio
+            .last_clip()
+            .cloned()
+            .unwrap_or_else(|| panic!("cs_clip did not record a clip: {}", app.status));
+        assert_eq!(cs_receipt.requested_seconds, 60);
+        let cs_duration_ms = cs_receipt
+            .duration_ms
+            .expect("cs_clip receipt must carry measured duration_ms");
+        assert!(
+            cs_duration_ms > 0 && cs_duration_ms < 20_000,
+            "cs_clip duration_ms must reflect actual captured span: {cs_duration_ms} ms"
+        );
+        let cs_expected_span =
+            crate::capture_studio_widgets::format_clip_duration_ms(cs_duration_ms);
+        assert!(
+            app.capture_studio_clip_note()
+                .starts_with(&format!("last clip {cs_expected_span} (req 60 s,")),
+            "Capture Studio footer mismatch: {}",
+            app.capture_studio_clip_note()
+        );
+        assert!(
+            app.macro_pad_clip_note()
+                .starts_with(&format!("Saved {cs_expected_span} (req 60 s,")),
+            "Macro Pad footer mismatch: {}",
+            app.macro_pad_clip_note()
+        );
+
+        // Render the real Capture page (both Standard capture workspace with
+        // Capture Studio + Macro Pad and Professional Macros layout) at
+        // 1200x750 and 1920x1080 without panic or clipping.
+        app.action("capmode:standard").unwrap();
+        let mut canvas_std = Canvas::new(1200, 750);
+        app.draw(&mut canvas_std);
+        let mut canvas_hd = Canvas::new(1920, 1080);
+        app.draw(&mut canvas_hd);
+        if let Ok(png_path) = std::env::var("DISC_TEST_REPLAY_GUI_PNG") {
+            canvas_hd.save_snapshot(&png_path, "capture-replay-duration");
+        }
+        app.action("capmode:professional").unwrap();
+        app.action("pro:layout:macros").unwrap();
+        let mut canvas_pro = Canvas::new(1920, 1080);
+        app.draw(&mut canvas_pro);
+
+        // Scoped local refusal: saving a 0-second window fails locally without
+        // disturbing live capture or overwriting the last valid clip receipt.
+        app.save_real_replay_clip(0);
+        assert!(
+            app.status.contains("Replay save failed"),
+            "zero-second request must report scoped failure: {}",
+            app.status
+        );
+        assert!(app.has_active_capture(), "scoped refusal must not stop live capture");
+        assert_eq!(
+            app.stream_deck.last_clip().and_then(|r| r.duration_ms),
+            Some(cs_duration_ms),
+            "scoped refusal must preserve previous measured clip receipt"
+        );
+
+        // Stop real capture cleanly.
+        app.action("cs_record").unwrap();
+        assert!(!app.has_active_capture());
     }
 
     pub(super) fn assert_clean_hit_geometry(app: &App, w: i32, h: i32, context: &str) {
@@ -4066,8 +7069,8 @@ mod ui_tests {
         let basic_hit = app
             .hits
             .iter()
-            .find(|h| h.action == "capmode:basic")
-            .expect("header missing capmode:basic");
+            .find(|h| h.action == "capmode:standard")
+            .expect("header missing capmode:standard");
         let pro_hit = app
             .hits
             .iter()
@@ -4314,6 +7317,142 @@ mod ui_tests {
     }
 
     #[test]
+    fn studio_remote_settings_reject_busy_port_and_keep_the_preview_in_sync() {
+        use std::net::{TcpListener, TcpStream};
+        let _env_lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("studio-remote-settings");
+        let scenes = serde_json::json!({"version":1,"active":0,"scenes":[
+            {"name":"Front","width":128,"height":96,"layers":[{"name":"Red","source":{"kind":"color","id":"FF0000"}}]},
+            {"name":"Side","width":128,"height":96,"layers":[{"name":"Blue","source":{"kind":"color","id":"0000FF"}}]}
+        ]});
+        fs::write(data.path.join("capture-scenes"), scenes.to_string()).unwrap();
+        let mut app = App::try_new(start(true)).unwrap();
+        app.action("capmode:professional").unwrap();
+        let busy = TcpListener::bind("127.0.0.1:0").unwrap();
+        let free = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = free.local_addr().unwrap().port();
+        drop(free);
+        app.apply_studio_json_setting("studio.remote_port", &port.to_string()).unwrap();
+        app.apply_studio_json_setting("studio.remote_enabled", "true").unwrap();
+        app.apply_studio_json_setting("studio.remote_max_connections", "3").unwrap();
+        let error = app.apply_studio_json_setting("studio.remote_port",
+            &busy.local_addr().unwrap().port().to_string()).unwrap_err();
+        assert!(error.contains("Studio control unavailable"), "{error}");
+        let disk = crate::engine_cli::runtime_settings().unwrap();
+        assert_eq!(disk.get_int("studio.remote_port").unwrap(), i64::from(port));
+        assert_eq!(disk.get_int("studio.remote_max_connections").unwrap(), 3);
+        assert!(TcpStream::connect(("127.0.0.1", port)).is_ok());
+        let mut canvas = Canvas::new(1200, 750);
+        for (name, index) in [("Front", 0), ("Side", 1)] {
+            app.mcp.set_preview_scene(Some(name)).unwrap();
+            app.draw(&mut canvas);
+            assert_eq!(app.pro_preview_scene, index);
+        }
+        for source in ["preview", "scene", "program"] {
+            let action = format!("pro:camera:{source}");
+            assert!(app.hits.iter().any(|hit| hit.action == action));
+            app.action(&action).unwrap();
+            let camera = app.mcp.studio_camera(serde_json::json!({})).unwrap();
+            assert_eq!(camera["source"], source);
+            assert_eq!(camera["enabled"], false);
+            if source == "scene" {
+                assert_eq!(camera["scene"], "Side");
+                app.mcp.set_preview_scene(Some("Front")).unwrap();
+                app.draw(&mut canvas);
+                assert_eq!(app.pro_preview_scene, 0);
+                assert_eq!(app.studio_settings.get_text("output.virtual_camera_scene").unwrap(), "Side");
+            }
+        }
+        app.apply_studio_json_setting("studio.remote_enabled", "false").unwrap();
+    }
+
+    #[test]
+    fn settings_ui_failed_camera_configuration_preserves_previous_settings() {
+        let _env_lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("settings-ui-camera-atomic");
+        let scenes = serde_json::json!({
+            "version": 1,
+            "active": 0,
+            "scenes": [
+                {"name": "Front", "width": 128, "height": 96, "layers": []},
+                {"name": "Side", "width": 128, "height": 96, "layers": []}
+            ]
+        });
+        fs::write(data.path.join("capture-scenes"), scenes.to_string()).unwrap();
+
+        let mut app = App::try_new(start(true)).expect("load app");
+        app.apply_studio_json_setting("output.virtual_camera_scene", "Front")
+            .unwrap();
+        app.apply_studio_json_setting("output.virtual_camera_source", "scene")
+            .unwrap();
+        app.apply_studio_json_setting("output.virtual_camera_enabled", "true")
+            .unwrap();
+
+        let prev_status = app.status.clone();
+        let err = app
+            .apply_studio_json_setting("output.virtual_camera_scene", "DoesNotExist")
+            .expect_err("nonexistent pinned scene must fail while camera is enabled");
+        assert!(err.contains("DoesNotExist"), "{err}");
+        assert_eq!(
+            app.studio_settings
+                .get_text("output.virtual_camera_scene")
+                .unwrap(),
+            "Front"
+        );
+        assert_eq!(
+            app.studio_settings
+                .get_text("output.virtual_camera_source")
+                .unwrap(),
+            "scene"
+        );
+        assert!(app
+            .studio_settings
+            .get_bool("output.virtual_camera_enabled")
+            .unwrap());
+        assert_eq!(app.status, prev_status);
+        let disk = crate::engine_cli::runtime_settings().unwrap();
+        assert_eq!(disk.get_text("output.virtual_camera_scene").unwrap(), "Front");
+        assert_eq!(disk.get_text("output.virtual_camera_source").unwrap(), "scene");
+        assert!(disk.get_bool("output.virtual_camera_enabled").unwrap());
+
+        // Switching to "program", setting a missing scene name while inactive, then attempting
+        // to switch source back to "scene" must fail and keep "program" in UI and studio.json.
+        app.apply_studio_json_setting("output.virtual_camera_source", "program")
+            .unwrap();
+        app.apply_studio_json_setting("output.virtual_camera_scene", "DoesNotExist")
+            .unwrap();
+        let source_err = app
+            .apply_studio_json_setting("output.virtual_camera_source", "scene")
+            .expect_err("switching source to scene with missing target must fail");
+        assert!(source_err.contains("DoesNotExist"), "{source_err}");
+        assert_eq!(
+            app.studio_settings
+                .get_text("output.virtual_camera_source")
+                .unwrap(),
+            "program"
+        );
+        let disk = crate::engine_cli::runtime_settings().unwrap();
+        assert_eq!(disk.get_text("output.virtual_camera_source").unwrap(), "program");
+
+        // Disabling camera, switching source to scene with missing target, then trying to
+        // enable must fail and leave output.virtual_camera_enabled = false in UI and studio.json.
+        app.apply_studio_json_setting("output.virtual_camera_enabled", "false")
+            .unwrap();
+        app.apply_studio_json_setting("output.virtual_camera_source", "scene")
+            .unwrap();
+        let enable_err = app
+            .apply_studio_json_setting("output.virtual_camera_enabled", "true")
+            .expect_err("enabling camera with missing pinned scene must fail");
+        assert!(enable_err.contains("DoesNotExist"), "{enable_err}");
+        assert!(!app
+            .studio_settings
+            .get_bool("output.virtual_camera_enabled")
+            .unwrap());
+        let disk = crate::engine_cli::runtime_settings().unwrap();
+        assert!(!disk.get_bool("output.virtual_camera_enabled").unwrap());
+    }
+
+    #[test]
     fn capture_tab_picker_wiring_controls_coordinates_and_six_plus_displays_no_overlap() {
         let _env_lock = crate::overrides::test_env_lock();
         let _data = crate::overrides::TestDataDir::new("capture-picker-gui");
@@ -4371,11 +7510,11 @@ mod ui_tests {
             }
         };
 
-        a.action("capmode:basic").unwrap();
+        a.action("capmode:standard").unwrap();
         a.cap_display_page = 0;
         for page in 0..3 {
             a.draw(&mut c);
-            assert_no_hitbox_overlap(&a.hits, &format!("capmode:basic page {page}"));
+            assert_no_hitbox_overlap(&a.hits, &format!("capmode:standard page {page}"));
             let keys: Vec<&str> = a.hits.iter().map(|h| h.action.as_str()).collect();
             if page == 0 {
                 for required in [
@@ -4390,6 +7529,8 @@ mod ui_tests {
                     "cap_dpi_framing",
                     "cap_region_mode:manual",
                     "cap_region_mode:ai",
+                    "cap_window_method:auto",
+                    "cap_capture_cursor",
                     "cap_assist_toggle",
                     "cap_assist_share_dec",
                     "cap_assist_share_inc",
@@ -4398,7 +7539,7 @@ mod ui_tests {
                     "cap_crop_apply",
                     "cap_region_clear",
                 ] {
-                    assert!(keys.contains(&required), "capmode:basic missing {required}");
+                    assert!(keys.contains(&required), "capmode:standard missing {required}");
                 }
                 assert!(
                     !keys.contains(&"cap_mon:5"),
@@ -4411,7 +7552,7 @@ mod ui_tests {
         a.action("capmode:professional").unwrap();
         a.draw(&mut c);
         assert_clean_hit_geometry(&a, 1200, 750, "capmode:professional");
-        a.action("capmode:basic").unwrap();
+        a.action("capmode:standard").unwrap();
         a.cap_display_page = 0;
         a.draw(&mut c);
 
@@ -4430,6 +7571,59 @@ mod ui_tests {
         assert!(a.cap_crop_line().contains("1280x720"), "{}", a.cap_crop_line());
         a.action("cap_dpi_framing").unwrap();
         assert!(a.cap_dpi_framing);
+
+        // Window capture method segmented buttons and cursor capture switch persist to studio.json.
+        assert_eq!(
+            a.cap_window_method,
+            disc_os_ffi::capture_devices::WindowCaptureMethod::Auto
+        );
+        assert!(a.cap_capture_cursor);
+        let chosen_method = disc_os_ffi::capture_devices::WindowCaptureMethod::available_for_platform()
+            .iter()
+            .copied()
+            .find(|&m| m != disc_os_ffi::capture_devices::WindowCaptureMethod::Auto)
+            .unwrap_or(disc_os_ffi::capture_devices::WindowCaptureMethod::Auto);
+        a.action(&format!("cap_window_method:{}", chosen_method.as_str())).unwrap();
+        assert_eq!(a.cap_window_method, chosen_method);
+        a.action("cap_capture_cursor").unwrap();
+        assert!(!a.cap_capture_cursor);
+        {
+            let reg = crate::capture_select::load_registry().unwrap();
+            let saved = crate::capture_select::load_capture_settings(&reg).unwrap();
+            assert_eq!(saved.window_method, chosen_method);
+            assert!(!saved.capture_cursor);
+        }
+        a.action("cap_window_method:auto").unwrap();
+        a.action("cap_capture_cursor").unwrap();
+        assert_eq!(
+            a.cap_window_method,
+            disc_os_ffi::capture_devices::WindowCaptureMethod::Auto
+        );
+        assert!(a.cap_capture_cursor);
+
+        // Selecting a window-only method while a display source is active must surface
+        // the truthful effective backend + fallback metadata in UI status and readout.
+        let window_only_method = if cfg!(windows) {
+            disc_os_ffi::capture_devices::WindowCaptureMethod::PrintWindow
+        } else {
+            disc_os_ffi::capture_devices::WindowCaptureMethod::X11Composite
+        };
+        let (expected_effective, expected_fallback) = window_only_method.resolve_for_target(false);
+        assert!(expected_fallback.is_some());
+        a.action(&format!("cap_window_method:{}", window_only_method.as_str()))
+            .unwrap();
+        assert!(
+            a.cap_crop_line()
+                .contains(&format!("{} -> {}", window_only_method.label(), expected_effective.label())),
+            "UI crop line must report display fallback backend: {}",
+            a.cap_crop_line()
+        );
+        assert!(
+            a.status.contains(expected_effective.label()),
+            "UI status must report fallback backend for display target: {}",
+            a.status
+        );
+        a.action("cap_window_method:auto").unwrap();
 
         // Live region mode switch and declared assist-toggle / assist-share controls
         // drive PickerState::{assist, max_shrink_percent} via monitor_picker::set_assist
@@ -4656,7 +7850,7 @@ mod ui_tests {
         a.cap_region_text = "24,32,320,240".into();
         a.apply().unwrap();
         a.action("capmode:professional").unwrap();
-        a.action("capmode:basic").unwrap();
+        a.action("capmode:standard").unwrap();
         let after_apply = crate::capture_select::load_capture_settings(
             &crate::capture_select::load_registry().unwrap(),
         )
@@ -4688,16 +7882,255 @@ mod ui_tests {
         assert_eq!(after_settings_edit.region, Some((40, 48, 200, 160)));
     }
 
+    #[test]
+    fn capture_tab_automation_pane_hitboxes_are_distinct_and_clickable_across_modes_and_resolutions() {
+        let _env_lock = crate::overrides::test_env_lock();
+        let _data = crate::overrides::TestDataDir::new("capture-automation-hitboxes");
+        let mut a = App::new(start(true));
+        a.page = Page::Capture;
+        a.action("capmode:standard").unwrap();
+
+        for details in [false, true] {
+            a.capture_details = details;
+            for &(cw, ch) in &[
+                (920, 610),
+                (1200, 750),
+                (1280, 720),
+                (1920, 1080),
+                (2560, 1440),
+            ] {
+                let mut c = Canvas::new(cw, ch);
+                // Mirror App::draw exactly, including its 0.0001 rounding
+                // correction and the bottom 28 logical pixels reserved for status.
+                let logical_w = (c.w as f32 / c.scale + 1e-4) as i32;
+                let logical_h = (c.h as f32 / c.scale + 1e-4) as i32;
+                a.draw(&mut c);
+
+                for i in 0..a.hits.len() {
+                    for j in (i + 1)..a.hits.len() {
+                        let ha = &a.hits[i];
+                        let hb = &a.hits[j];
+                        let overlap_x = ha.x < hb.x + hb.w && hb.x < ha.x + ha.w;
+                        let overlap_y = ha.y < hb.y + hb.h && hb.y < ha.y + ha.h;
+                        assert!(
+                            !(overlap_x && overlap_y),
+                            "details={details} {cw}x{ch}: overlapping hitboxes '{}' ({},{},{}x{}) and '{}' ({},{},{}x{})",
+                            ha.action, ha.x, ha.y, ha.w, ha.h,
+                            hb.action, hb.x, hb.y, hb.w, hb.h
+                        );
+                    }
+                }
+
+                let find_hit = |name: &str| {
+                    let h = a
+                        .hits
+                        .iter()
+                        .find(|h| h.action == name)
+                        .unwrap_or_else(|| panic!("details={details} {cw}x{ch}: missing {name}"));
+                    (h.action.clone(), h.x, h.y, h.w, h.h)
+                };
+                let capautorec = find_hit("capautorec");
+                let auto = find_hit("auto");
+                let eject = find_hit("eject");
+                let src_mgr = find_hit("cap_src_mgr_open");
+                let radio = find_hit("cap_radio_open");
+
+                for (action, x, y, w, h) in [&capautorec, &auto, &eject, &src_mgr, &radio] {
+                    assert!(
+                        // WCAG 2.2 SC 2.5.8 minimum target, 24 by 24 logical pixels.
+                        *w >= 24 && *h >= 24,
+                        "details={details} {cw}x{ch}: {action} too small ({w}x{h})",
+                    );
+                    assert!(
+                        *x >= 0 && *y >= 0 && *x + *w <= logical_w && *y + *h <= logical_h - 28,
+                        "details={details} {cw}x{ch}: {action} ({x},{y},{w}x{h}) exceeds workspace {}x{}",
+                        logical_w,
+                        logical_h - 28
+                    );
+                }
+
+                assert!(
+                    capautorec.2 + capautorec.4 <= auto.2,
+                    "details={details} {cw}x{ch}: capautorec ({}..{}) overlaps auto ({}..{})",
+                    capautorec.2,
+                    capautorec.2 + capautorec.4,
+                    auto.2,
+                    auto.2 + auto.4
+                );
+                assert!(
+                    auto.2 + auto.4 <= eject.2,
+                    "details={details} {cw}x{ch}: auto ({}..{}) overlaps eject ({}..{})",
+                    auto.2,
+                    auto.2 + auto.4,
+                    eject.2,
+                    eject.2 + eject.4
+                );
+                assert!(
+                    eject.2 + eject.4 <= src_mgr.2 && eject.2 + eject.4 <= radio.2,
+                    "details={details} {cw}x{ch}: eject ({}..{}) overlaps bottom buttons ({}, {})",
+                    eject.2,
+                    eject.2 + eject.4,
+                    src_mgr.2,
+                    radio.2
+                );
+                assert!(
+                    src_mgr.1 + src_mgr.3 <= radio.1,
+                    "details={details} {cw}x{ch}: cap_src_mgr_open overlaps cap_radio_open"
+                );
+
+                // Pointer hit-testing at top, center, and bottom pixel of each control
+                // resolves uniquely to that control.
+                for (action, x, y, w, h) in [&capautorec, &auto, &eject, &src_mgr, &radio] {
+                    let cx = *x + *w / 2;
+                    for py in [*y, *y + *h / 2, *y + *h - 1] {
+                        a.hover = (cx, py);
+                        let resolved = a.at().map(|idx| a.hits[idx].action.as_str());
+                        assert_eq!(
+                            resolved,
+                            Some(action.as_str()),
+                            "details={details} {cw}x{ch}: pointer ({cx},{py}) hit {resolved:?}, expected {action}",
+                        );
+                    }
+                }
+            }
+        }
+
+        // Verify clicking each toggle via its resolved hitbox mutates only its own setting.
+        a.capture_details = false;
+        let mut c = Canvas::new(1200, 750);
+        a.draw(&mut c);
+        let init_autorec = a
+            .studio_settings
+            .get_bool("studio.auto_record_when_streaming")
+            .unwrap_or(false);
+        let init_auto = a.edit.auto;
+        let init_eject = a.edit.eject;
+
+        for expected in ["capautorec", "auto", "eject"] {
+            let (hx, hy, hw, hh) = a
+                .hits
+                .iter()
+                .find(|hit| hit.action == expected)
+                .map(|hit| (hit.x, hit.y, hit.w, hit.h))
+                .unwrap();
+            a.hover = (hx + hw / 2, hy + hh - 1);
+            let action = a.hits[a.at().expect("hitbox found")].action.clone();
+            assert_eq!(action, expected);
+            a.action(&action).unwrap();
+        }
+        assert_eq!(
+            a.studio_settings
+                .get_bool("studio.auto_record_when_streaming")
+                .unwrap_or(false),
+            !init_autorec
+        );
+        assert_eq!(a.edit.auto, !init_auto);
+        assert_eq!(a.edit.eject, !init_eject);
+    }
+
+    #[test]
+    fn snapshot_app_construction_skips_background_scheduler_and_draws_capture_tab() {
+        let _env_lock = crate::overrides::test_env_lock();
+        let _data = crate::overrides::TestDataDir::new("snapshot-no-scheduler");
+        let mut a = App::try_new_with_options(start(true), false).unwrap();
+        assert!(
+            a.stream_scheduler.is_none(),
+            "one-shot snapshot construction must not spawn background stream scheduler threads"
+        );
+        a.page = Page::Capture;
+        let mut c = a.create_canvas();
+        a.draw(&mut c);
+        assert!(
+            a.hits.iter().any(|h| h.action == "cap_src_mgr_open"),
+            "capture tab must remain fully drawn in snapshot mode"
+        );
+    }
+
+    /// True when `text` is a standard three-part `full.lfe.height` surround
+    /// audio channel layout identifier rather than a version label:
+    /// - `5.1.2`, `5.1.4`, `5.1.6`, `7.1.2`, `7.1.4`, `7.1.6` (and LFE-free
+    ///   `5.0.2`, `5.0.4`, `5.0.6`, `7.0.2`, `7.0.4`, `7.0.6`) match the
+    ///   height-bearing surround layouts defined by `crate::surround_upmix::Layout`
+    ///   (WAVEFORMATEXTENSIBLE height speaker masks / ITU-R BS.2051-3).
+    /// - `9.1.2`, `9.1.4`, `9.1.6` (and `9.0.2`, `9.0.4`, `9.0.6`) match the
+    ///   standard nine-channel ear-level bed plus height layouts
+    ///   (ITU-R BS.2051-3 / SMPTE ST 2098).
+    fn is_audio_channel_layout(text: &str) -> bool {
+        matches!(
+            text,
+            "5.0.2"
+                | "5.0.4"
+                | "5.0.6"
+                | "5.1.2"
+                | "5.1.4"
+                | "5.1.6"
+                | "7.0.2"
+                | "7.0.4"
+                | "7.0.6"
+                | "7.1.2"
+                | "7.1.4"
+                | "7.1.6"
+                | "9.0.2"
+                | "9.0.4"
+                | "9.0.6"
+                | "9.1.2"
+                | "9.1.4"
+                | "9.1.6"
+        )
+    }
+
+    /// True when the characters immediately preceding a dotted numeric run
+    /// mark it as an explicit version label (e.g. `V5.1.2`, `v.5.1.2`,
+    /// `version 5.1.2`, `ver. 5.1.2`).
+    fn has_version_prefix(chars: &[char], run_start: usize) -> bool {
+        if run_start > 0
+            && chars[run_start - 1] == 'V'
+            && (run_start == 1 || !chars[run_start - 2].is_ascii_alphabetic())
+        {
+            return true;
+        }
+        if run_start > 0
+            && matches!(chars[run_start - 1], 'v' | 'V')
+            && chars.get(run_start) == Some(&'.')
+            && (run_start == 1 || !chars[run_start - 2].is_ascii_alphabetic())
+        {
+            return true;
+        }
+        let mut end = run_start;
+        let mut saw_sep = false;
+        while end > 0 && matches!(chars[end - 1], ' ' | '\t' | '\n' | '\r' | ':' | '.') {
+            saw_sep = true;
+            end -= 1;
+        }
+        if !saw_sep {
+            return false;
+        }
+        let mut word_start = end;
+        while word_start > 0 && chars[word_start - 1].is_ascii_alphabetic() {
+            word_start -= 1;
+        }
+        if word_start > 0 && chars[word_start - 1].is_ascii_alphanumeric() {
+            return false;
+        }
+        let word: String = chars[word_start..end]
+            .iter()
+            .map(|c| c.to_ascii_lowercase())
+            .collect();
+        matches!(word.as_str(), "version" | "ver")
+    }
+
     /// True when a maximal run of digits and dots is a version rather than an
-    /// IPv4 dotted quad (an address) or a bare two-part decimal (a measurement).
-    fn dotted_run_is_version(run: &[char]) -> bool {
+    /// IPv4 dotted quad (an address), a bare two-part decimal (a measurement),
+    /// or a standard three-part audio channel layout (e.g. `5.1.2`, `7.1.4`).
+    fn dotted_run_is_version(run: &[char], version_prefixed: bool) -> bool {
         let dotted = run
             .windows(3)
             .any(|w| w[0].is_ascii_digit() && w[1] == '.' && w[2].is_ascii_digit());
         if !dotted {
             return false;
         }
-        let text: String = run.iter().collect();
+        let raw: String = run.iter().collect();
+        let text = raw.strip_suffix('.').unwrap_or(&raw);
         let parts: Vec<&str> = text.split('.').collect();
         let numeric = |p: &str| !p.is_empty() && p.chars().all(|c| c.is_ascii_digit());
         if parts.len() == 4
@@ -4708,6 +8141,9 @@ mod ui_tests {
             return false;
         }
         if parts.len() == 2 && parts.iter().all(|p| numeric(p)) {
+            return false;
+        }
+        if !version_prefixed && parts.len() == 3 && is_audio_channel_layout(text) {
             return false;
         }
         true
@@ -4953,9 +8389,11 @@ mod ui_tests {
 
     /// True when s contains a version-like label: a lowercase `v<digit>`
     /// sequence label on an authored name (e.g. harness-v2.key), or a
-    /// multi-part dotted numeric run that is not an address or a measurement.
+    /// multi-part dotted numeric run that is not an address, a measurement,
+    /// or a standard audio channel layout.
     /// A letter before the v makes it part of a standard technical name
-    /// (IPv4, NV12, av1); v4l2 is a kernel standard name; uppercase V<digit>
+    /// (IPv4, NV12, av1); v4l2 is a kernel standard name and v210 is the
+    /// SMPTE 10-bit 4:2:2 Y'CbCr pixel format FourCC; uppercase V<digit>
     /// is a track name, not a version.
     fn has_version_like_number(s: &str) -> bool {
         let chars: Vec<char> = s.chars().collect();
@@ -4967,7 +8405,12 @@ mod ui_tests {
                 continue;
             }
             let tail: String = chars[i..].iter().collect();
-            if tail.starts_with("v4l2") {
+            if tail.starts_with("v4l2")
+                || (tail.starts_with("v210")
+                    && !chars
+                        .get(i + "v210".len())
+                        .is_some_and(|c| c.is_ascii_alphanumeric()))
+            {
                 continue;
             }
             return true;
@@ -4982,13 +8425,13 @@ mod ui_tests {
                 continue;
             }
             if let Some(start) = run_start.take() {
-                if dotted_run_is_version(&chars[start..i]) {
+                if dotted_run_is_version(&chars[start..i], has_version_prefix(&chars, start)) {
                     return true;
                 }
             }
         }
         if let Some(start) = run_start {
-            return dotted_run_is_version(&chars[start..]);
+            return dotted_run_is_version(&chars[start..], has_version_prefix(&chars, start));
         }
         false
     }
@@ -4997,7 +8440,8 @@ mod ui_tests {
     fn no_version_number_renders_in_ui_text() {
         // No version number is displayed until the product is complete. Scan every string
         // literal in the UI sources; IPv4 quads are addresses, bare decimals are
-        // measurements, and IPv4/NV12/v4l2 are standard technical names, not versions.
+        // measurements, three-part surround specs (e.g. 5.1.2, 7.1.4) are audio channel
+        // layouts, and IPv4/NV12/v4l2/v210 are standard technical names, not versions.
         let files: [(&str, &str); 10] = [
             ("ui.rs", include_str!("ui.rs")),
             ("bridge.rs", include_str!("bridge.rs")),
@@ -5066,9 +8510,92 @@ mod ui_tests {
         assert!(!has_version_like_number("IPv4"));
         assert!(!has_version_like_number("NV12"));
         assert!(!has_version_like_number("v4l2loopback"));
+        assert!(!has_version_like_number("v210"));
+        assert!(!has_version_like_number("10-bit v210 SDI pixel format"));
+        assert!(has_version_like_number(&format!("v{}", 2)));
+        assert!(has_version_like_number(&format!("v{}0", 210)));
         assert!(!has_version_like_number("ready (OS V4L2 loopback detected)"));
         assert!(!has_version_like_number("track V1"));
+        assert!(!has_version_like_number("V4.5"));
         assert!(!has_version_like_number("codec h264, hevc or av1"));
+        assert!(!has_version_like_number("5.1.2"));
+        assert!(!has_version_like_number("7.1.4"));
+    }
+
+    #[test]
+    fn version_scan_detector_recognizes_channel_layouts_and_still_catches_versions() {
+        // Height-bearing audio channel layouts used in surround_upmix and
+        // standard immersive audio specs are channel layouts, not version labels.
+        let surround_upmix_height_layouts = ["5.1.2", "5.1.4", "5.1.6", "7.1.2", "7.1.4", "7.1.6"];
+        let bridge_src = include_str!("bridge.rs");
+        for layout in surround_upmix_height_layouts {
+            assert!(
+                crate::surround_upmix::Layout::parse(layout).is_ok(),
+                "{layout} must parse as a real surround_upmix layout"
+            );
+            assert!(
+                bridge_src.contains(&format!("\"{layout}\"")),
+                "bridge.rs must retain channel layout {layout:?} in UI/schema text"
+            );
+            assert!(
+                !has_version_like_number(layout),
+                "channel layout {layout:?} must not be flagged as a version"
+            );
+            assert!(
+                !has_version_like_number(&format!("Upmix to {layout} surround")),
+                "UI sentence carrying channel layout {layout:?} must not be flagged"
+            );
+            assert!(
+                !has_version_like_number(&format!("It reads 5.1, 7.1 and {layout}.")),
+                "sentence-ending channel layout {layout:?} must not be flagged"
+            );
+        }
+        for layout in [
+            "5.0.2", "5.0.4", "5.0.6", "7.0.2", "7.0.4", "7.0.6", "9.0.2", "9.0.4", "9.0.6",
+            "9.1.2", "9.1.4", "9.1.6",
+        ] {
+            assert!(
+                !has_version_like_number(layout),
+                "channel layout {layout:?} must not be flagged as a version"
+            );
+        }
+
+        // Real version numbers — including those near channel-layout digits or
+        // explicitly prefixed as versions — must still be caught. Built at
+        // runtime so this file's own source scan stays clean of version literals.
+        for version in [
+            format!("{}.{}.{}", 0, 4, 10),
+            format!("{}.{}.{}", 0, 4, 41),
+            format!("{}.{}.{}", 1, 0, 0),
+            format!("{}.{}.{}", 1, 2, 3),
+            format!("{}.{}.{}", 2, 0, 0),
+            format!("{}.{}.{}", 2, 0, 2),
+            format!("{}.{}.{}", 2, 1, 0),
+            format!("{}.{}.{}", 3, 1, 2),
+            format!("{}.{}.{}", 4, 1, 2),
+            format!("{}.{}.{}", 5, 1, 0),
+            format!("{}.{}.{}", 5, 1, 1),
+            format!("{}.{}.{}", 5, 1, 3),
+            format!("{}.{}.{}", 5, 2, 4),
+            format!("{}.{}.{}", 7, 1, 0),
+            format!("{}.{}.{}", 7, 1, 3),
+            format!("{}.{}.{}", 7, 1, 8),
+            format!("{}.{}.{}", 8, 1, 2),
+            format!("0{}.{}.{}", 5, 1, 2),
+            format!("{}.{}.{}.{}.{}", 5, 1, 2, 0, 1),
+            format!("v{}.{}.{}", 5, 1, 2),
+            format!("V{}.{}.{}", 5, 1, 2),
+            format!("v.{}.{}.{}", 5, 1, 2),
+            format!("version {}.{}.{}", 5, 1, 2),
+            format!("Version: {}.{}.{}", 7, 1, 4),
+            format!("ver. {}.{}.{}", 5, 1, 2),
+            format!("studio {}.{}.{} settings", 1, 2, 3),
+        ] {
+            assert!(
+                has_version_like_number(&version),
+                "real version label {version:?} must still be caught"
+            );
+        }
     }
 
     #[test]
@@ -6557,6 +10084,1144 @@ audio_mute track=3 mute=true
     }
 
     #[test]
+    fn ui_poll_automatically_executes_due_radio_schedules() {
+        use std::io::Write;
+        use std::net::TcpListener;
+
+        let _lock = crate::overrides::test_env_lock();
+        let _dir = crate::overrides::TestDataDir::new("ui-radio-sched-autorun");
+        let lib_dir = _dir.path.join("library");
+        std::fs::create_dir_all(&lib_dir).unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock icy");
+        let port = listener.local_addr().unwrap().port();
+        let server = thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut req = [0u8; 512];
+                let _ = std::io::Read::read(&mut stream, &mut req);
+                let header = "ICY 200 OK\r\nicy-name:AutoSched FM\r\nicy-genre:Jazz\r\nicy-metaint:16\r\n\r\n";
+                let _ = stream.write_all(header.as_bytes());
+                let meta = b"StreamTitle='Miles Davis - So What';";
+                let blocks = (meta.len() + 15) / 16;
+                let mut meta_buf = vec![0u8; 1 + blocks * 16];
+                meta_buf[0] = blocks as u8;
+                meta_buf[1..1 + meta.len()].copy_from_slice(meta);
+                let _ = stream.write_all(&[0xAA; 16]);
+                let _ = stream.write_all(&meta_buf);
+                let _ = stream.write_all(&[0xBB; 16]);
+            }
+        });
+
+        let mut app = App::try_new(start(true)).unwrap();
+        app.cfg.dest = lib_dir.display().to_string();
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let entry = app.radio_schedule.add(
+            "AutoSched FM",
+            &format!("http://127.0.0.1:{port}/stream"),
+            now.saturating_sub(5),
+            5,
+            disc_library::radio_podcast::ScheduleRecurrence::Once,
+            true,
+        );
+        app.radio_schedule.save_to_library(&lib_dir).unwrap();
+        app.radio_schedule_checked = None;
+
+        // First poll must launch the due scheduled recording automatically in the background.
+        assert!(app.poll());
+        assert!(
+            app.radio_schedule_rx.is_some(),
+            "poll() must start due radio schedules automatically"
+        );
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while app.radio_schedule_rx.is_some() && Instant::now() < deadline {
+            app.poll();
+            thread::sleep(Duration::from_millis(20));
+        }
+        server.join().unwrap();
+
+        assert!(
+            app.radio_schedule_rx.is_none(),
+            "scheduled radio batch must complete and report back via poll()"
+        );
+        assert!(
+            app.radio_note.contains("Completed 1/1"),
+            "expected completed scheduled recording note, got: {}",
+            app.radio_note
+        );
+        let updated = app
+            .radio_schedule
+            .entries
+            .iter()
+            .find(|e| e.id == entry.id)
+            .expect("schedule entry preserved");
+        assert!(
+            !updated.enabled,
+            "one-shot scheduled recording must be marked executed and disabled after automatic run"
+        );
+    }
+
+    #[test]
+    fn gui_and_rpc_share_unified_capture_state_status_stop_pause_and_duplicate_guard() {
+        let _env_lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("gui-rpc-unified-capture");
+        let dest_root = data.path.join("library");
+        let captures_dir = data.path.join("captures");
+        fs::create_dir_all(&dest_root).unwrap();
+        fs::create_dir_all(&captures_dir).unwrap();
+
+        let mut studio_reg = crate::settings_registry::SettingsRegistry::new();
+        studio_reg
+            .set(
+                "capture.mode",
+                crate::settings_registry::SettingValue::Text("professional".into()),
+                crate::settings_registry::Origin::UserOverride,
+            )
+            .unwrap();
+        studio_reg
+            .set(
+                "output.directory",
+                crate::settings_registry::SettingValue::Text(captures_dir.display().to_string()),
+                crate::settings_registry::Origin::UserOverride,
+            )
+            .unwrap();
+        studio_reg
+            .set(
+                "output.container",
+                crate::settings_registry::SettingValue::Text("mp4".into()),
+                crate::settings_registry::Origin::UserOverride,
+            )
+            .unwrap();
+        studio_reg
+            .set(
+                "capture.auto_start",
+                crate::settings_registry::SettingValue::Bool(false),
+                crate::settings_registry::Origin::UserOverride,
+            )
+            .unwrap();
+        studio_reg.save_file(&data.path.join("studio.json")).unwrap();
+        let mut scenes = crate::screen_capture::studio::scene::SceneSet::default_set();
+        scenes.scenes[0].width = 64;
+        scenes.scenes[0].height = 64;
+        scenes.save().unwrap();
+
+        let mut app = App::try_new(start(true)).expect("App::try_new failed");
+        app.cfg.dest = dest_root.display().to_string();
+        app.edit.dest = app.cfg.dest.clone();
+        app.serve_controls.toggle(crate::serve_controls::Endpoint::Mcp);
+        app.serve_commit();
+        let port = app
+            .mcp
+            .bound_port()
+            .expect("App must bind live MCP server when MCP is toggled on");
+        let key_file = data.path.join("gui-rpc-capture.peer");
+        fs::write(&key_file, format!("127.0.0.1:{port}\n{}", app.mcp.key)).unwrap();
+        let peer = crate::net::Client::load(&key_file).unwrap();
+
+        let cmds = crate::capture_studio_widgets::PAD_KEY_COMMANDS;
+        let assign_via_gui = |app: &mut App, key_idx: usize, want_cmd: &str| {
+            app.pad_selected_key = key_idx;
+            app.pad_cmd_idx = cmds.iter().position(|c| *c == want_cmd).unwrap();
+            app.action("pad_assign").unwrap();
+        };
+        app.action("capture_page").unwrap();
+        assign_via_gui(&mut app, 0, "start_capture");
+        assign_via_gui(&mut app, 1, "stop_capture");
+
+        let call_mcp = |name: &str, args: serde_json::Value| -> (bool, serde_json::Value) {
+            let body = serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {"name": name, "arguments": args}
+            });
+            let raw = peer
+                .http(
+                    "POST",
+                    "/mcp",
+                    "Content-Type: application/json\r\n",
+                    body.to_string().as_bytes(),
+                )
+                .expect("MCP HTTP round-trip failed");
+            let envelope: serde_json::Value =
+                serde_json::from_slice(&raw).expect("valid JSON-RPC response");
+            let result = envelope
+                .get("result")
+                .unwrap_or_else(|| panic!("expected result envelope for {name}: {envelope}"));
+            let is_err = result["isError"].as_bool().unwrap_or(false);
+            let text = result["content"][0]["text"].as_str().unwrap_or("");
+            let parsed = serde_json::from_str::<serde_json::Value>(text)
+                .unwrap_or_else(|_| serde_json::json!({"text": text}));
+            (is_err, parsed)
+        };
+
+        // Baseline: neither GUI nor RPC sees a running capture.
+        let (err, baseline) = call_mcp("studio_status", serde_json::json!({}));
+        assert!(!err, "baseline studio_status failed: {baseline}");
+        assert_eq!(baseline["capture"]["running"], serde_json::json!(false));
+        assert!(!app.has_active_capture());
+
+        // 1. Start capture from the GUI (Macro Pad key 0 -> start_real_studio_capture).
+        app.cap_title = "GUI Cross Surface".into();
+        while app.capture_studio.selected_source().name != "Color" {
+            app.action("cs_src_next").unwrap();
+        }
+        app.action("pad_key:0").unwrap();
+        assert!(
+            app.has_active_capture(),
+            "GUI capture must be active in shared state: {}",
+            app.status
+        );
+        assert!(app.capture_studio.recording());
+        assert_eq!(
+            app.stream_deck.tally(0).unwrap(),
+            crate::capture_studio_widgets::TallyState::OnAir
+        );
+
+        // RPC studio_status must immediately report the GUI-started recording.
+        let (err, gui_status) = call_mcp("studio_status", serde_json::json!({}));
+        assert!(!err, "studio_status during GUI capture failed: {gui_status}");
+        assert_eq!(
+            gui_status["capture"]["running"],
+            serde_json::json!(true),
+            "studio_status must report running=true during a GUI-started recording: {gui_status}"
+        );
+        assert_eq!(gui_status["capture"]["mode"], serde_json::json!("Studio"));
+        assert_eq!(
+            gui_status["capture"]["name"],
+            serde_json::json!("GUI Cross Surface")
+        );
+        assert_eq!(
+            gui_status["tray_replay"]["feed"],
+            serde_json::json!("running"),
+            "RPC studio_status must report running tray_replay feed during GUI capture: {gui_status}"
+        );
+        assert_eq!(
+            app.tray_replay.lock().unwrap().feed_state(),
+            crate::capture_tray_replay::FeedState::Running,
+            "GUI tray_replay must share live feed state with Studio"
+        );
+
+        // RPC capture_start must refuse a duplicate recording while the GUI capture is active.
+        let (dup_err, dup_resp) = call_mcp(
+            "capture_start",
+            serde_json::json!({"name": "duplicate-attempt"}),
+        );
+        assert!(
+            dup_err,
+            "RPC capture_start must refuse a duplicate during an active GUI capture: {dup_resp}"
+        );
+        assert!(
+            dup_resp["text"]
+                .as_str()
+                .unwrap_or("")
+                .to_lowercase()
+                .contains("already running"),
+            "duplicate refusal must report already running: {dup_resp}"
+        );
+
+        // Wait for real encoded frames, then verify pause/resume consistency across GUI and RPC.
+        let frame_deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < frame_deadline {
+            app.poll();
+            if app.active_capture().is_some_and(|cap| cap.frames >= 2) {
+                break;
+            }
+            thread::sleep(Duration::from_millis(40));
+        }
+        assert!(
+            app.active_capture().is_some_and(|cap| cap.frames >= 1),
+            "GUI capture produced zero frames before pause check"
+        );
+
+        app.action("capture_pause_toggle").unwrap();
+        let (err, paused_status) = call_mcp("studio_status", serde_json::json!({}));
+        assert!(!err, "studio_status while paused failed: {paused_status}");
+        assert_eq!(
+            paused_status["capture"]["paused"],
+            serde_json::json!(true),
+            "RPC studio_status must reflect GUI pause: {paused_status}"
+        );
+
+        let (err, resumed) = call_mcp("capture_resume", serde_json::json!({}));
+        assert!(!err, "RPC capture_resume of GUI capture failed: {resumed}");
+        assert_eq!(
+            app.active_capture()
+                .and_then(|cap| cap.pause)
+                .map(|p| p.state),
+            Some(crate::recording_pause::PauseState::Recording),
+            "GUI snapshot must reflect RPC resume immediately"
+        );
+        thread::sleep(Duration::from_millis(120));
+
+        // Stop the GUI-started recording via RPC capture_stop and verify real playable MP4 output.
+        let (err, rpc_stopped) = call_mcp("capture_stop", serde_json::json!({}));
+        assert!(
+            !err,
+            "RPC capture_stop must stop a GUI-started recording cleanly: {rpc_stopped}"
+        );
+        assert_eq!(rpc_stopped["stopped"], serde_json::json!(true));
+        let gui_mp4 = PathBuf::from(
+            rpc_stopped["output"]
+                .as_str()
+                .expect("capture_stop must return output path"),
+        );
+        assert!(
+            gui_mp4.is_file(),
+            "RPC-stopped GUI capture must write a real output file: {}",
+            gui_mp4.display()
+        );
+        let decoded_gui = crate::footage::read(&gui_mp4)
+            .expect("RPC-stopped GUI capture MP4 must decode as real media");
+        assert!(
+            !decoded_gui.frames.is_empty(),
+            "RPC-stopped GUI capture must contain decoded video frames"
+        );
+
+        // GUI poll must reconcile recording widget state and tallies after RPC stop.
+        app.poll();
+        assert!(!app.has_active_capture());
+        assert!(!app.capture_studio.recording());
+        assert_eq!(
+            app.stream_deck.tally(0).unwrap(),
+            crate::capture_studio_widgets::TallyState::Off
+        );
+        let (err, after_rpc_stop) = call_mcp("studio_status", serde_json::json!({}));
+        assert!(!err);
+        assert_eq!(after_rpc_stop["capture"]["running"], serde_json::json!(false));
+        assert_eq!(
+            after_rpc_stop["tray_replay"]["feed"],
+            serde_json::json!("stopped"),
+            "tray_replay feed must stop after RPC capture_stop: {after_rpc_stop}"
+        );
+        assert_eq!(
+            app.tray_replay.lock().unwrap().feed_state(),
+            crate::capture_tray_replay::FeedState::Stopped
+        );
+
+        // 2. Start capture via RPC capture_start -> GUI observes, guards duplicates, and stops.
+        let (err, rpc_started) = call_mcp(
+            "capture_start",
+            serde_json::json!({"name": "rpc-cross-surface"}),
+        );
+        assert!(!err, "RPC capture_start failed: {rpc_started}");
+        assert_eq!(rpc_started["running"], serde_json::json!(true));
+
+        app.poll();
+        assert!(
+            app.has_active_capture(),
+            "GUI must immediately reflect an RPC-started recording"
+        );
+        assert_eq!(
+            app.tray_replay.lock().unwrap().feed_state(),
+            crate::capture_tray_replay::FeedState::Running,
+            "GUI tray_replay must reflect an RPC-started capture feed"
+        );
+        assert!(app.capture_studio.recording());
+        assert_eq!(
+            app.stream_deck.tally(0).unwrap(),
+            crate::capture_studio_widgets::TallyState::OnAir
+        );
+
+        // GUI start must refuse a duplicate recording while the RPC capture is active.
+        let gui_dup = app.start_real_studio_capture();
+        assert!(
+            gui_dup.is_err(),
+            "GUI start_real_studio_capture must refuse duplicate during RPC capture"
+        );
+
+        let rpc_deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < rpc_deadline {
+            app.poll();
+            if app.active_capture().is_some_and(|cap| cap.frames >= 2) {
+                break;
+            }
+            thread::sleep(Duration::from_millis(40));
+        }
+
+        // Stop the RPC-started recording via GUI Macro Pad key 1 (stop_capture).
+        let jobs_before = app.jobs.len();
+        app.action("pad_key:1").unwrap();
+        assert!(!app.has_active_capture());
+        assert!(!app.capture_studio.recording());
+        assert_eq!(
+            app.stream_deck.tally(0).unwrap(),
+            crate::capture_studio_widgets::TallyState::Off
+        );
+        assert!(
+            app.jobs.len() > jobs_before,
+            "GUI stopping an RPC capture must record the saved capture job: {}",
+            app.status
+        );
+        let rpc_mp4 = app.jobs[0].saved.clone();
+        assert!(
+            rpc_mp4.is_file(),
+            "GUI-stopped RPC capture must leave a real MP4 on disk: {}",
+            rpc_mp4.display()
+        );
+        let decoded_rpc = crate::footage::read(&rpc_mp4)
+            .expect("GUI-stopped RPC capture MP4 must decode as real media");
+        assert!(
+            !decoded_rpc.frames.is_empty(),
+            "GUI-stopped RPC capture must contain decoded video frames"
+        );
+
+        // RPC studio_status and capture_stop must agree the capture is now stopped.
+        let (err, final_status) = call_mcp("studio_status", serde_json::json!({}));
+        assert!(!err);
+        assert_eq!(final_status["capture"]["running"], serde_json::json!(false));
+        assert_eq!(
+            final_status["tray_replay"]["feed"],
+            serde_json::json!("stopped")
+        );
+        assert_eq!(
+            app.tray_replay.lock().unwrap().feed_state(),
+            crate::capture_tray_replay::FeedState::Stopped
+        );
+        let (stop_err, _) = call_mcp("capture_stop", serde_json::json!({}));
+        assert!(
+            stop_err,
+            "RPC capture_stop must refuse after GUI already stopped the capture"
+        );
+    }
+
+    fn setup_rpc_capture_test_app(
+        label: &str,
+    ) -> (
+        crate::overrides::TestDataDir,
+        App,
+        crate::net::Client,
+        PathBuf,
+    ) {
+        let data = crate::overrides::TestDataDir::new(label);
+        let dest_root = data.path.join("library");
+        let captures_dir = data.path.join("captures");
+        fs::create_dir_all(&dest_root).unwrap();
+        fs::create_dir_all(&captures_dir).unwrap();
+
+        let mut studio_reg = crate::settings_registry::SettingsRegistry::new();
+        studio_reg
+            .set(
+                "capture.mode",
+                crate::settings_registry::SettingValue::Text("professional".into()),
+                crate::settings_registry::Origin::UserOverride,
+            )
+            .unwrap();
+        studio_reg
+            .set(
+                "output.directory",
+                crate::settings_registry::SettingValue::Text(captures_dir.display().to_string()),
+                crate::settings_registry::Origin::UserOverride,
+            )
+            .unwrap();
+        studio_reg
+            .set(
+                "output.container",
+                crate::settings_registry::SettingValue::Text("mp4".into()),
+                crate::settings_registry::Origin::UserOverride,
+            )
+            .unwrap();
+        studio_reg
+            .set(
+                "capture.auto_start",
+                crate::settings_registry::SettingValue::Bool(false),
+                crate::settings_registry::Origin::UserOverride,
+            )
+            .unwrap();
+        studio_reg.save_file(&data.path.join("studio.json")).unwrap();
+
+        // Back the active Studio scene with a real playable MP4 clip so every
+        // replacement RPC recording captures real frames.
+        let real_media = crate::guided::tests::playback(&data.path, true);
+        let mut scenes = crate::screen_capture::studio::scene::SceneSet::default_set();
+        scenes.scenes[0].width = 192;
+        scenes.scenes[0].height = 128;
+        scenes.scenes[0].layers.push(
+            crate::screen_capture::studio::scene::Layer::full_canvas(
+                "clip",
+                crate::screen_capture::studio::scene::SourceSpec {
+                    kind: crate::screen_capture::studio::sources::SourceKind::MediaFile,
+                    id: real_media.to_string_lossy().into_owned(),
+                },
+                192,
+                128,
+            ),
+        );
+        scenes.save().unwrap();
+
+        let mut app = App::try_new(start(true)).expect("App::try_new failed");
+        app.cfg.dest = dest_root.display().to_string();
+        app.edit.dest = app.cfg.dest.clone();
+        app.serve_controls
+            .toggle(crate::serve_controls::Endpoint::Mcp);
+        app.serve_commit();
+        let port = app
+            .mcp
+            .bound_port()
+            .expect("App must bind live MCP server when MCP is toggled on");
+        let key_file = data.path.join("rpc-reconcile.peer");
+        fs::write(&key_file, format!("127.0.0.1:{port}\n{}", app.mcp.key)).unwrap();
+        let peer = crate::net::Client::load(&key_file).unwrap();
+        (data, app, peer, real_media)
+    }
+
+    fn call_mcp_tool(
+        peer: &crate::net::Client,
+        name: &str,
+        args: serde_json::Value,
+    ) -> (bool, serde_json::Value) {
+        let body = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {"name": name, "arguments": args}
+        });
+        let raw = peer
+            .http(
+                "POST",
+                "/mcp",
+                "Content-Type: application/json\r\n",
+                body.to_string().as_bytes(),
+            )
+            .expect("MCP HTTP round-trip failed");
+        let envelope: serde_json::Value =
+            serde_json::from_slice(&raw).expect("valid JSON-RPC response");
+        let result = envelope
+            .get("result")
+            .unwrap_or_else(|| panic!("expected result envelope for {name}: {envelope}"));
+        let is_err = result["isError"].as_bool().unwrap_or(false);
+        let text = result["content"][0]["text"].as_str().unwrap_or("");
+        let parsed = serde_json::from_str::<serde_json::Value>(text)
+            .unwrap_or_else(|_| serde_json::json!({"text": text}));
+        (is_err, parsed)
+    }
+
+    #[test]
+    fn gui_poll_completion_reconciliation_does_not_stop_rpc_replacement_capture() {
+        let _env_lock = crate::overrides::test_env_lock();
+        let (data, mut app, peer, real_media) =
+            setup_rpc_capture_test_app("gui-poll-reconcile-race");
+        let peer_path = data.path.join("rpc-reconcile.peer");
+
+        // Start a direct window capture (is_engine == false so poll_guided skips it
+        // and App::poll's own completion-reconciliation branch handles it) whose
+        // worker writes a real MP4 and finishes cleanly.
+        let first_out = data.path.join("captures").join("window-finished-1.mp4");
+        let first_out_worker = first_out.clone();
+        let real_media_worker = real_media.clone();
+        let (worker_done_tx, worker_done_rx) = mpsc::sync_channel::<()>(0);
+        app.mcp
+            .studio_start_window_capture("window-finished-1", || {
+                let worker = thread::spawn(move || {
+                    fs::copy(&real_media_worker, &first_out_worker)
+                        .map_err(|e| e.to_string())?;
+                    let _ = worker_done_tx.send(());
+                    Ok(crate::capture::CaptureSummary {
+                        output: first_out_worker,
+                        frames: 12,
+                        duration_ms: 1000,
+                        backend: "Window Capture".into(),
+                    })
+                });
+                Ok(crate::capture::CaptureHandle::from_worker_for_test(
+                    first_out.clone(),
+                    12,
+                    worker,
+                ))
+            })
+            .expect("start finished window capture");
+        worker_done_rx.recv().unwrap();
+        while !app.mcp.studio_capture_finished() {
+            thread::yield_now();
+        }
+
+        // Synchronize deterministically right between App::poll's completion
+        // check and its stop call: an RPC client thread reaps the completed
+        // capture and starts a fresh replacement capture backed by real media.
+        let (enter_tx, enter_rx) = mpsc::sync_channel::<()>(0);
+        let (done_tx, done_rx) = mpsc::sync_channel::<()>(0);
+        let rpc_peer = crate::net::Client::load(&peer_path).unwrap();
+        let rpc_thread = thread::spawn(move || {
+            enter_rx.recv().unwrap();
+            let (stop_err, reaped) = call_mcp_tool(&rpc_peer, "capture_stop", serde_json::json!({}));
+            assert!(!stop_err, "RPC capture_stop must reap finished capture: {reaped}");
+            assert_eq!(reaped["name"], serde_json::json!("window-finished-1"));
+
+            let (start_err, started) = call_mcp_tool(
+                &rpc_peer,
+                "capture_start",
+                serde_json::json!({"name": "rpc-replacement-poll"}),
+            );
+            assert!(
+                !start_err,
+                "RPC capture_start must launch replacement capture: {started}"
+            );
+            assert_eq!(started["running"], serde_json::json!(true));
+            done_tx.send(()).unwrap();
+        });
+
+        app.test_before_poll_reconcile_stop = Some(Box::new(move || {
+            enter_tx.send(()).unwrap();
+            done_rx.recv().unwrap();
+        }));
+
+        app.poll();
+        rpc_thread.join().unwrap();
+        assert!(
+            app.test_before_poll_reconcile_stop.is_none(),
+            "App::poll must reach its completion-reconciliation hook"
+        );
+
+        // The replacement RPC capture must still be running untouched.
+        let (status_err, status) = call_mcp_tool(&peer, "studio_status", serde_json::json!({}));
+        assert!(!status_err, "studio_status failed: {status}");
+        assert_eq!(
+            status["capture"]["running"],
+            serde_json::json!(true),
+            "App::poll completion reconciliation must not stop replacement RPC capture: {status}"
+        );
+        assert_eq!(
+            status["capture"]["name"],
+            serde_json::json!("rpc-replacement-poll")
+        );
+        assert!(
+            app.has_active_capture(),
+            "GUI must still report the replacement capture as active"
+        );
+        assert!(
+            app.capture_studio.recording(),
+            "GUI capture widget must stay in recording state for replacement capture"
+        );
+
+        // Let the replacement capture record real frames and stop cleanly via RPC.
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while app.active_capture().is_some_and(|c| c.frames < 2) && Instant::now() < deadline {
+            thread::yield_now();
+        }
+        let (stop_err, stopped) = call_mcp_tool(&peer, "capture_stop", serde_json::json!({}));
+        assert!(!stop_err, "replacement RPC capture must stop cleanly: {stopped}");
+        assert_eq!(stopped["name"], serde_json::json!("rpc-replacement-poll"));
+        let out_mp4 = PathBuf::from(stopped["output"].as_str().unwrap());
+        let decoded = crate::footage::read(&out_mp4).expect("replacement MP4 must decode");
+        assert!(
+            !decoded.frames.is_empty(),
+            "replacement capture must write real decoded frames"
+        );
+
+        // Non-raced completion: when no replacement arrives, App::poll still
+        // reconciles a finished capture cleanly.
+        let solo_out = data.path.join("captures").join("window-finished-solo.mp4");
+        let solo_out_worker = solo_out.clone();
+        let real_media_solo = real_media.clone();
+        let (solo_tx, solo_rx) = mpsc::sync_channel::<()>(0);
+        app.mcp
+            .studio_start_window_capture("window-finished-solo", || {
+                let worker = thread::spawn(move || {
+                    fs::copy(&real_media_solo, &solo_out_worker)
+                        .map_err(|e| e.to_string())?;
+                    let _ = solo_tx.send(());
+                    Ok(crate::capture::CaptureSummary {
+                        output: solo_out_worker,
+                        frames: 12,
+                        duration_ms: 1000,
+                        backend: "Window Capture".into(),
+                    })
+                });
+                Ok(crate::capture::CaptureHandle::from_worker_for_test(
+                    solo_out.clone(),
+                    12,
+                    worker,
+                ))
+            })
+            .expect("start solo finished window capture");
+        solo_rx.recv().unwrap();
+        while !app.mcp.studio_capture_finished() {
+            thread::yield_now();
+        }
+        app.poll();
+        let (status_err, solo_status) = call_mcp_tool(&peer, "studio_status", serde_json::json!({}));
+        assert!(!status_err);
+        assert_eq!(solo_status["capture"]["running"], serde_json::json!(false));
+        assert!(!app.capture_studio.recording());
+        assert!(
+            app.status.starts_with("Saved capture "),
+            "non-raced App::poll reconciliation must report saved capture: {}",
+            app.status
+        );
+    }
+
+    #[test]
+    fn guided_poll_completion_reconciliation_does_not_stop_rpc_replacement_capture() {
+        let _env_lock = crate::overrides::test_env_lock();
+        let (data, mut app, peer, _real_media) =
+            setup_rpc_capture_test_app("guided-poll-reconcile-race");
+        let peer_path = data.path.join("rpc-reconcile.peer");
+
+        // Start a real guided live capture (is_engine == true) whose media source
+        // exits immediately, leaving a finished engine capture waiting for
+        // poll_guided() reconciliation.
+        let corrupt_media = data.path.join("corrupt-guided.mp4");
+        fs::write(&corrupt_media, b"not a valid mp4 container").unwrap();
+        let reg = crate::engine_cli::runtime_settings().unwrap();
+        let plan = crate::guided::Request {
+            workflow: crate::guided::Workflow::Record,
+            source: Some(corrupt_media.clone()),
+            directory: Some(data.path.join("captures")),
+        }
+        .resolve(reg.clone())
+        .unwrap();
+        assert!(plan.live());
+        app.mcp
+            .studio_start_guided_plan(&plan)
+            .expect("start guided capture");
+        let finish_deadline = Instant::now() + Duration::from_secs(10);
+        while !app
+            .capture_snapshot()
+            .is_some_and(|cap| cap.is_engine && cap.finished)
+        {
+            assert!(
+                Instant::now() < finish_deadline,
+                "guided capture worker did not finish in time"
+            );
+            thread::yield_now();
+        }
+
+        // Synchronize deterministically right between poll_guided()'s finished
+        // snapshot check and its stop call: an RPC client thread starts a new
+        // capture (which atomically reaps the finished guided capture) backed
+        // by real media.
+        let (enter_tx, enter_rx) = mpsc::sync_channel::<()>(0);
+        let (done_tx, done_rx) = mpsc::sync_channel::<()>(0);
+        let rpc_peer = crate::net::Client::load(&peer_path).unwrap();
+        let rpc_thread = thread::spawn(move || {
+            enter_rx.recv().unwrap();
+            let (start_err, started) = call_mcp_tool(
+                &rpc_peer,
+                "capture_start",
+                serde_json::json!({"name": "rpc-replacement-guided"}),
+            );
+            assert!(
+                !start_err,
+                "RPC capture_start must reap finished guided capture and start replacement: {started}"
+            );
+            assert_eq!(started["running"], serde_json::json!(true));
+            done_tx.send(()).unwrap();
+        });
+
+        app.test_before_guided_reconcile_stop = Some(Box::new(move || {
+            enter_tx.send(()).unwrap();
+            done_rx.recv().unwrap();
+        }));
+
+        let reconciled = app.poll_guided();
+        rpc_thread.join().unwrap();
+        assert!(
+            app.test_before_guided_reconcile_stop.is_none(),
+            "poll_guided() must reach its completion-reconciliation hook"
+        );
+
+        // The replacement RPC capture must still be running untouched.
+        let (status_err, status) = call_mcp_tool(&peer, "studio_status", serde_json::json!({}));
+        assert!(!status_err, "studio_status failed: {status}");
+        assert_eq!(
+            status["capture"]["running"],
+            serde_json::json!(true),
+            "poll_guided() completion reconciliation must not stop replacement RPC capture: {status}"
+        );
+        assert_eq!(
+            status["capture"]["name"],
+            serde_json::json!("rpc-replacement-guided")
+        );
+        assert!(
+            !reconciled,
+            "poll_guided() must not report reconciling a replacement capture it did not stop"
+        );
+        assert!(
+            app.has_active_capture(),
+            "GUI must still report the replacement capture as active"
+        );
+
+        // Let the replacement capture record real frames and stop cleanly via RPC.
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while app.active_capture().is_some_and(|c| c.frames < 2) && Instant::now() < deadline {
+            thread::yield_now();
+        }
+        let (stop_err, stopped) = call_mcp_tool(&peer, "capture_stop", serde_json::json!({}));
+        assert!(!stop_err, "replacement RPC capture must stop cleanly: {stopped}");
+        assert_eq!(stopped["name"], serde_json::json!("rpc-replacement-guided"));
+        let out_mp4 = PathBuf::from(stopped["output"].as_str().unwrap());
+        let decoded = crate::footage::read(&out_mp4).expect("replacement MP4 must decode");
+        assert!(
+            !decoded.frames.is_empty(),
+            "replacement capture must write real decoded frames"
+        );
+
+        // Non-raced guided completion: when no replacement arrives, poll_guided()
+        // still reconciles a finished guided capture cleanly.
+        let solo_plan = crate::guided::Request {
+            workflow: crate::guided::Workflow::Record,
+            source: Some(corrupt_media),
+            directory: Some(data.path.join("captures")),
+        }
+        .resolve(reg)
+        .unwrap();
+        app.mcp
+            .studio_start_guided_plan(&solo_plan)
+            .expect("start solo guided capture");
+        let solo_deadline = Instant::now() + Duration::from_secs(10);
+        while !app
+            .capture_snapshot()
+            .is_some_and(|cap| cap.is_engine && cap.finished)
+        {
+            assert!(
+                Instant::now() < solo_deadline,
+                "solo guided capture worker did not finish in time"
+            );
+            thread::yield_now();
+        }
+        assert!(
+            app.poll_guided(),
+            "non-raced poll_guided() must reconcile a finished guided capture"
+        );
+        let (status_err, solo_status) = call_mcp_tool(&peer, "studio_status", serde_json::json!({}));
+        assert!(!status_err);
+        assert_eq!(solo_status["capture"]["running"], serde_json::json!(false));
+        assert!(!app.capture_studio.recording());
+    }
+
+    #[test]
+    fn midi_panel_lists_ports_preserves_bindings_and_starts_learn_listener() {
+        let _lock = crate::overrides::test_env_lock();
+        let _dir = crate::overrides::TestDataDir::new("midi-panel-gui");
+        let mut app = App::new(0);
+        app.action("cap_midi_open").expect("open midi panel");
+        assert!(app.midi_open);
+
+        let mut canvas = Canvas::new(1200, 750);
+        app.draw(&mut canvas);
+        for hit in [
+            "midi:input_prev",
+            "midi:input_next",
+            "midi:output_prev",
+            "midi:output_next",
+            "midi:action:midi_bind",
+            "midi:action:midi_learn",
+            "midi:action:midi_unbind",
+            "midi:action:midi_profile_save",
+            "midi:action:midi_profile_activate",
+            "midi:action:midi_feedback_toggle",
+        ] {
+            assert!(
+                app.hits.iter().any(|r| r.action == hit),
+                "MIDI panel missing hit target {hit}"
+            );
+        }
+
+        // Save profile -> bind -> save profile again: bindings must be preserved.
+        app.midi_profile_buf = "Live".into();
+        app.midi_action("action:midi_profile_save").expect("create Live");
+        app.midi_trigger_buf = "note:36".into();
+        app.midi_target_buf = "toggle_recording".into();
+        app.midi_action("action:midi_bind").expect("bind note:36");
+        assert_eq!(app.midi_bindings.len(), 1);
+        app.midi_action("action:midi_profile_save").expect("resave Live");
+        assert_eq!(
+            app.midi_bindings.len(),
+            1,
+            "GUI Save profile must preserve existing bindings"
+        );
+
+        // Learn arms state and starts listening (or reports truthful no-input-port note).
+        app.midi_target_buf = "toggle_streaming".into();
+        app.midi_action("action:midi_learn").expect("start learn");
+        assert!(app.midi_learning.is_some());
+        app.draw(&mut canvas);
+        assert!(
+            app.hits.iter().any(|r| r.action == "midi:learn_cancel"),
+            "Cancel learn button must appear while learning is armed"
+        );
+        if !app.midi_inputs.is_empty() {
+            assert!(
+                app.midi_listener.is_some(),
+                "GUI Learn must spawn background MIDI listener when an input port exists"
+            );
+        } else {
+            assert!(
+                app.midi_note.contains("no MIDI input port"),
+                "Unexpected note with no input ports: {}",
+                app.midi_note
+            );
+        }
+
+        // Cancelling learn clears armed state and listener.
+        app.midi_action("learn_cancel").expect("cancel learn");
+        assert!(app.midi_learning.is_none());
+        assert!(app.midi_listener.is_none());
+
+        // Polling a completed listener updates trigger buffer and status note.
+        let (tx, rx) = mpsc::channel();
+        app.midi_listener = Some(MidiListenSession {
+            stop: Arc::new(AtomicBool::new(false)),
+            rx,
+        });
+        tx.send(Ok(serde_json::json!({
+            "fired": [],
+            "learned": [{"trigger": "note:48@1", "action": {"kind": "toggle_streaming"}}],
+            "feedback": [],
+        })))
+        .unwrap();
+        assert!(app.poll());
+        assert_eq!(app.midi_trigger_buf, "note:48@1");
+        assert!(app.midi_note.contains("note:48@1"), "{}", app.midi_note);
+    }
+
+    #[test]
+    fn midi_gui_panel_and_operations_tab_expose_and_execute_actions_catalog() {
+        let _lock = crate::overrides::test_env_lock();
+        let _dir = crate::overrides::TestDataDir::new("midi-catalog-gui");
+        let mut app = App::new(0);
+        app.action("cap_midi_open").expect("open midi panel");
+        assert!(app.midi_open);
+        assert_eq!(
+            app.midi_catalog_actions.len(),
+            disc_library::midi_control::MidiAction::catalog().len()
+        );
+        assert_eq!(app.midi_catalog_triggers.len(), 6);
+
+        // Verify panel hit layout across both standard and compact sizes,
+        // in Bindings view and Catalog view, with zero overlaps and >= 24px hits.
+        for (width, height) in [(1200, 750), (920, 610)] {
+            let mut canvas = Canvas::new(width, height);
+            for catalog_open in [false, true] {
+                app.midi_catalog_open = catalog_open;
+                app.draw(&mut canvas);
+                for hit in [
+                    "midi:action:midi_actions",
+                    "midi:trigger_prev",
+                    "midi:trigger_next",
+                    "midi:catalog_action_prev",
+                    "midi:catalog_action_next",
+                ] {
+                    assert!(
+                        app.hits.iter().any(|r| r.action == hit),
+                        "MIDI panel ({width}x{height}, catalog={catalog_open}) missing {hit}"
+                    );
+                }
+                for (n, r) in app.hits.iter().enumerate() {
+                    assert!(r.w >= 24 && r.h >= 24, "tiny hit {}: {}x{}", r.action, r.w, r.h);
+                    for s in &app.hits[n + 1..] {
+                        assert!(
+                            r.x + r.w <= s.x
+                                || s.x + s.w <= r.x
+                                || r.y + r.h <= s.y
+                                || s.y + s.h <= r.y,
+                            "overlapping MIDI panel hits ({width}x{height}, catalog={catalog_open}): {} vs {}",
+                            r.action,
+                            s.action
+                        );
+                    }
+                }
+            }
+        }
+        app.midi_catalog_open = false;
+
+        // Verify text-input focus tracking (Wayland text-input / cursor integration).
+        app.action("midi:edit:target").expect("focus target field");
+        assert_eq!(app.focused_text_field().as_deref(), Some("midi:target"));
+
+        // Stepper buttons cycle catalog triggers and target actions.
+        app.action("midi:trigger_next").expect("next trigger");
+        assert!(!app.midi_trigger_buf.is_empty());
+        app.action("midi:catalog_action_next").expect("next action");
+        assert!(!app.midi_target_buf.is_empty());
+
+        // Toggle Catalog browser via the declared midi_actions command.
+        app.action("midi:action:midi_actions").expect("open catalog");
+        assert!(app.midi_catalog_open);
+        let mut canvas = Canvas::new(1200, 750);
+        app.draw(&mut canvas);
+        assert!(
+            app.hits.iter().any(|r| r.action == "midi:pick_action:0"),
+            "Catalog view must expose clickable action rows"
+        );
+
+        // Pick `library_report` from the catalog and bind it in a saved profile.
+        let lib_report_idx = app
+            .midi_catalog_actions
+            .iter()
+            .position(|(kind, _)| kind == "library_report")
+            .expect("library_report in GUI catalog");
+        app.action(&format!("midi:pick_action:{lib_report_idx}"))
+            .expect("pick library_report");
+        assert!(!app.midi_catalog_open);
+        assert_eq!(app.midi_target_buf, "library_report");
+        app.midi_profile_buf = "GuiCatalog".into();
+        app.action("midi:action:midi_profile_save")
+            .expect("save profile");
+        app.midi_trigger_buf = "note:40@2".into();
+        app.action("midi:action:midi_bind").expect("bind picked action");
+        assert!(
+            app.midi_bindings
+                .iter()
+                .any(|(t, a)| t == "note:40@2" && a == "library_report"),
+            "expected picked catalog action to be bound: {:?}",
+            app.midi_bindings
+        );
+
+        // Close MIDI panel and verify Operations tab exposes and executes midi_control `actions`.
+        app.action("midi:close").expect("close midi panel");
+        assert!(!app.midi_open);
+        app.action("operations_page").expect("open operations page");
+        app.action("op:kind:midi_control").expect("select midi_control");
+        app.action("op:action:actions").expect("select actions");
+        app.draw(&mut canvas);
+        assert!(
+            app.hits.iter().any(|r| r.action == "op:action:actions"),
+            "Operations tab must render the midi_control actions button"
+        );
+        app.action("op:execute").expect("execute operations tab actions");
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while app.operation.running {
+            assert!(Instant::now() < deadline, "{}", app.operation.result);
+            thread::sleep(Duration::from_millis(5));
+            app.draw(&mut canvas);
+        }
+        let result = app
+            .operation
+            .last_response
+            .as_ref()
+            .expect(&app.operation.result);
+        assert_eq!(
+            result["actions"],
+            disc_library::midi_control::action_catalog()
+        );
+        assert_eq!(
+            result["triggers"],
+            disc_library::midi_control::trigger_catalog()
+        );
+    }
+
+    #[test]
+    fn midi_panel_exposes_and_persists_runtime_learn_timeout_and_note_hold() {
+        let _lock = crate::overrides::test_env_lock();
+        let _dir = crate::overrides::TestDataDir::new("midi-timings-gui");
+        let mut app = App::new(0);
+        app.action("cap_midi_open").expect("open midi panel");
+        assert_eq!(
+            app.midi_learn_timeout_ms,
+            disc_library::midi_control::DEFAULT_LEARN_TIMEOUT_MS
+        );
+        assert_eq!(
+            app.midi_note_hold_ms,
+            disc_library::midi_control::DEFAULT_NOTE_HOLD_MS
+        );
+
+        // Verify all timing controls render cleanly with zero overlaps and >= 24px hits at standard and compact sizes.
+        for (width, height) in [(1200, 750), (920, 610)] {
+            let mut canvas = Canvas::new(width, height);
+            app.draw(&mut canvas);
+            for hit in [
+                "midi:learn_timeout_dec",
+                "midi:edit:learn_timeout",
+                "midi:learn_timeout_inc",
+                "midi:note_hold_dec",
+                "midi:edit:note_hold",
+                "midi:note_hold_inc",
+                "midi:timings_apply",
+            ] {
+                assert!(
+                    app.hits.iter().any(|r| r.action == hit),
+                    "MIDI panel ({width}x{height}) missing timing hit {hit}"
+                );
+            }
+            for (n, r) in app.hits.iter().enumerate() {
+                assert!(r.w >= 24 && r.h >= 24, "tiny hit {}: {}x{}", r.action, r.w, r.h);
+                for s in &app.hits[n + 1..] {
+                    assert!(
+                        r.x + r.w <= s.x
+                            || s.x + s.w <= r.x
+                            || r.y + r.h <= s.y
+                            || s.y + s.h <= r.y,
+                        "overlapping MIDI panel hits ({width}x{height}): {} vs {}",
+                        r.action,
+                        s.action
+                    );
+                }
+            }
+        }
+
+        // Text-input focus tracking for both timing fields.
+        app.action("midi:edit:learn_timeout").expect("focus learn_timeout");
+        assert_eq!(app.focused_text_field().as_deref(), Some("midi:learn_timeout"));
+        app.action("midi:edit:note_hold").expect("focus note_hold");
+        assert_eq!(app.focused_text_field().as_deref(), Some("midi:note_hold"));
+
+        // Stepper buttons persist immediately to settings and saved feedback.
+        app.midi_action("learn_timeout_dec").expect("dec learn timeout");
+        assert_eq!(app.midi_learn_timeout_ms, 25_000);
+        app.midi_action("note_hold_inc").expect("inc note hold");
+        assert_eq!(app.midi_note_hold_ms, 140);
+
+        // Direct text edits + Apply persist both timings to settings and midi-control.json.
+        app.midi_learn_timeout_buf = "4500".into();
+        app.midi_note_hold_buf = "220".into();
+        app.midi_action("timings_apply").expect("apply timings");
+        assert_eq!(app.midi_learn_timeout_ms, 4_500);
+        assert_eq!(app.midi_note_hold_ms, 220);
+        let settings = crate::engine_cli::runtime_settings().expect("runtime settings");
+        assert_eq!(settings.get_int("midi.learn_timeout_ms").unwrap(), 4_500);
+        assert_eq!(settings.get_int("midi.note_hold_ms").unwrap(), 220);
+        let saved = disc_library::midi_control::MidiControl::load(
+            &home().join(disc_library::midi_control::STATE_FILE),
+        )
+        .expect("saved mapping");
+        assert_eq!(saved.feedback.note_hold_ms, 220);
+
+        // Learn uses the configured 4500 ms timeout rather than a hardcoded 30000 ms window.
+        app.midi_profile_buf = "Live".into();
+        app.midi_action("action:midi_profile_save").expect("save Live");
+        app.midi_target_buf = "toggle_streaming".into();
+        app.midi_action("action:midi_learn").expect("start learn");
+        assert!(
+            app.midi_note.contains("4500 ms"),
+            "Learn status must reflect configured 4500 ms timeout, got: {}",
+            app.midi_note
+        );
+        app.midi_action("learn_cancel").expect("cancel learn");
+
+        // Zero learn timeout is refused with a truthful error.
+        app.midi_learn_timeout_buf = "0".into();
+        let err = app
+            .midi_action("timings_apply")
+            .expect_err("zero learn timeout must be rejected");
+        assert!(err.contains("greater than zero"), "{err}");
+
+        // Operations tab exposes learn_timeout_ms and note_hold_ms fields for midi_control actions.
+        app.action("midi:close").expect("close midi panel");
+        app.action("operations_page").expect("open operations page");
+        app.action("op:kind:midi_control").expect("select midi_control");
+        app.action("op:action:feedback").expect("select feedback");
+        assert!(
+            app.operation
+                .visible_fields()
+                .iter()
+                .any(|f| f.starts_with("note_hold_ms:")),
+            "Operations tab midi_control feedback must expose note_hold_ms"
+        );
+        app.action("op:action:learn_start").expect("select learn_start");
+        assert!(
+            app.operation
+                .visible_fields()
+                .iter()
+                .any(|f| f.starts_with("learn_timeout_ms:")),
+            "Operations tab midi_control learn_start must expose learn_timeout_ms"
+        );
+    }
+
+    #[test]
     fn preview_and_operations_viewport_render_alpha_checkerboard_and_clean_hit_geometry() {
         let _lock = crate::overrides::test_env_lock();
         let _data = crate::overrides::TestDataDir::new("preview-viewport-canvas-pixels");
@@ -6658,6 +11323,756 @@ audio_mute track=3 mute=true
             );
         }
     }
+
+    /// A real movie the built-in player can open: two frames of one flat
+    /// colour, written by the product's own encoder.
+    fn write_test_movie(path: &std::path::Path) {
+        use crate::media_pipeline::mp4::{Mp4Brand, Mp4Writer};
+        use crate::media_pipeline::types::MediaTags;
+        let mut writer =
+            Mp4Writer::create(path, 32, 24, 24, &MediaTags::default(), &[]).unwrap();
+        writer.set_brand(Mp4Brand::QuickTime);
+        writer.set_video_codec(*b"b64a", [0; 4], Vec::new());
+        for frame in 0..2u16 {
+            let level = ((40 + frame * 40) * 257).to_be_bytes();
+            let sample: Vec<u8> = (0..32 * 24)
+                .flat_map(|_| {
+                    let mut pixel = vec![0xffu8, 0xff];
+                    pixel.extend_from_slice(&level);
+                    pixel.extend_from_slice(&level);
+                    pixel.extend_from_slice(&level);
+                    pixel
+                })
+                .collect();
+            writer.write_video_sample(&sample, true).unwrap();
+        }
+        writer.finish().unwrap();
+    }
+
+    #[test]
+    fn library_playlist_panel_plays_audio_skips_a_missing_item_and_presents_video() {
+        use crate::audio_mastering::{write_wave, Soundtrack, WaveFormat};
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("playlist-panel");
+        let mut app = App::try_new(start(true)).unwrap();
+        let mut canvas = Canvas::new(1200, 750);
+        let audio = data.path.join("intro.wav");
+        let samples = (0..4800).map(|i| (i as f32 * 0.05).sin() * 0.5).collect();
+        write_wave(&audio, &Soundtrack::new(48_000, 1, samples), WaveFormat::Pcm16).unwrap();
+        let video = crate::guided::tests::playback(&data.path, true);
+        let missing = data.path.join("missing.wav");
+        let capture = |name: &str, canvas: &mut Canvas| {
+            if let Some(dir) = std::env::var_os("DISC_TEST_RENDER") {
+                let png = crate::snapshot_png::encode(1200, 750, canvas.data(), &[]);
+                fs::write(PathBuf::from(dir).join(name), png).unwrap();
+            }
+        };
+        let execute = |app: &mut App, canvas: &mut Canvas| {
+            app.action("op:execute").unwrap();
+            let deadline = Instant::now() + Duration::from_secs(60);
+            while app.operation.running {
+                assert!(Instant::now() < deadline, "{}", app.operation.result);
+                thread::sleep(Duration::from_millis(5));
+                app.draw(canvas);
+            }
+            assert!(app.operation.last_response.is_some(), "{}", app.operation.result);
+        };
+        app.action("lib:playlists").unwrap();
+        assert_eq!(app.operation.action, "status");
+        assert!(app.settings_category_keys(4).iter().any(|v| v.key == "library_playlists.mode"));
+        for action in crate::library_playlists::ACTIONS {
+            app.action(&format!("op:action:{action}")).unwrap();
+            let value: serde_json::Value = serde_json::from_str(&app.operation.payload().unwrap()).unwrap();
+            assert_eq!(value["action"], action);
+        }
+        app.action("op:action:create").unwrap();
+        app.action("op:field:name").unwrap();
+        app.input("Matinee");
+        execute(&mut app, &mut canvas);
+        app.action("op:action:add_item").unwrap();
+        app.action("op:list:items").unwrap();
+        for path in [&audio, &missing, &video] {
+            app.action("op:cell:path").unwrap();
+            app.input(path.to_str().unwrap());
+            app.action("op:row").unwrap();
+        }
+        app.action("op:row-close").unwrap();
+        execute(&mut app, &mut canvas);
+        assert_eq!(app.operation.last_response.as_ref().unwrap()["item_count"], 3);
+        app.action("op:action:status").unwrap();
+        execute(&mut app, &mut canvas);
+        let lines = operation_result_lines("library_playlists", app.operation.last_response.as_ref(), "").unwrap().0;
+        assert!(lines[0].contains("Matinee"));
+        assert!(lines.iter().any(|line| line.contains("missing.wav")));
+        app.action("op:action:play").unwrap();
+        app.draw(&mut canvas);
+        assert_clean_hit_geometry(&app, 1200, 750, "playlist panel");
+        capture("playlist-panel.png", &mut canvas);
+        execute(&mut app, &mut canvas);
+        assert!(app.page == Page::Preview);
+        assert_eq!(app.preview_source.as_ref(), Some(&audio));
+        let stats = app.playlist_audio_stats.clone();
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while app.preview_source.as_ref() != Some(&video) || app.ms == 0 {
+            assert!(Instant::now() < deadline && app.stream.is_some(),
+                "{} {:?} {}", app.playlist_status, app.playlist_missing, app.prev_error);
+            app.poll();
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(stats.samples.load(Ordering::Relaxed), 4800);
+        assert!(stats.peak.load(Ordering::Relaxed) > 0);
+        assert!(stats.done.load(Ordering::Acquire));
+        assert_eq!(app.playlist_missing.len(), 1);
+        assert!(app.playlist_missing[0].contains("missing.wav"));
+        assert!(app.viewing.as_ref().unwrap().presented);
+        app.draw(&mut canvas);
+        capture("playlist-player.png", &mut canvas);
+        app.action("preview").unwrap();
+        assert_eq!(app.preview_view.transport.position.ms, 0);
+        app.action("close").unwrap();
+        assert!(!app.playlist_active && app.stream.is_none());
+        assert!(app.page == Page::Operations);
+    }
+
+    #[test]
+    fn the_player_follows_a_playlist_and_offers_its_transport() {
+        let _lock = crate::overrides::test_env_lock();
+        let _data = crate::overrides::TestDataDir::new("playlist-transport");
+        let mut app = App::try_new(start(true)).unwrap();
+
+        let one = home().join("playlist-one.mp4");
+        let two = home().join("playlist-two.mp4");
+        write_test_movie(&one);
+        write_test_movie(&two);
+
+        crate::library_playlists::operation(&serde_json::json!({
+            "action": "create", "name": "GUI reel"
+        }))
+        .unwrap();
+        crate::library_playlists::operation(&serde_json::json!({
+            "action": "add_item", "name": "GUI reel", "path": one.display().to_string()
+        }))
+        .unwrap();
+        crate::library_playlists::operation(&serde_json::json!({
+            "action": "add_item", "name": "GUI reel", "path": two.display().to_string()
+        }))
+        .unwrap();
+
+        let play = || crate::library_playlists::operation(&serde_json::json!({
+            "action": "play", "name": "GUI reel"
+        })).unwrap();
+        app.playlist_follow(&play());
+        assert!(app.playlist_active, "the started list is live");
+        assert!(
+            app.playlist_status.contains("item 1 of 2"),
+            "the player opens the first item: {}",
+            app.playlist_status
+        );
+
+        // The transport row is drawn under the player and its hits stay clean
+        // at every supported window size.
+        for (label, cw, ch) in [
+            ("1280x720", 1280, 720),
+            ("1200x750", 1200, 750),
+            ("920x610", 920, 610),
+        ] {
+            let mut canvas = Canvas::new(cw, ch);
+            app.draw(&mut canvas);
+            let lw = (canvas.w as f32 / canvas.scale) as i32;
+            let lh = (canvas.h as f32 / canvas.scale) as i32;
+            assert_clean_hit_geometry(&app, lw, lh, &format!("playlist-{label}"));
+            for key in ["pl:previous", "pl:next", "pl:stop"] {
+                assert!(
+                    app.hits.iter().any(|h| h.action == key),
+                    "{label}: the {key} control is offered"
+                );
+            }
+        }
+
+        // The transport walks the list and ends the session.
+        app.action("pl:next").unwrap();
+        assert!(
+            app.playlist_status.contains("item 2 of 2"),
+            "Next opens the second item: {}",
+            app.playlist_status
+        );
+        app.action("pl:stop").unwrap();
+        assert!(!app.playlist_active, "Stop ends the session");
+        assert!(app.stream.is_none());
+        assert!(app.playlist_status.is_empty());
+
+        app.playlist_follow(&play());
+        crate::library_playlists::operation(&serde_json::json!({"action":"next"})).unwrap();
+        assert!(app.refresh_playlist_from_store());
+        assert_eq!(app.preview_source.as_ref(), Some(&two));
+        crate::library_playlists::operation(&serde_json::json!({"action":"stop"})).unwrap();
+        assert!(app.refresh_playlist_from_store());
+        assert!(app.stream.is_none());
+
+        // A list started from another surface is adopted by the player.
+        crate::library_playlists::operation(&serde_json::json!({
+            "action": "create", "name": "Outside"
+        }))
+        .unwrap();
+        crate::library_playlists::operation(&serde_json::json!({
+            "action": "add_item", "name": "Outside", "path": one.display().to_string()
+        }))
+        .unwrap();
+        crate::library_playlists::operation(&serde_json::json!({
+            "action": "play", "name": "Outside"
+        }))
+        .unwrap();
+        app.page = Page::Library;
+        app.playlist_checked = None;
+        app.poll();
+        assert!(app.page == Page::Preview);
+        assert!(app.playlist_active);
+        assert_eq!(app.playlist_name, "Outside");
+        assert!(
+            app.playlist_status.contains("item 1 of 1"),
+            "the adopted list opens its item: {}",
+            app.playlist_status
+        );
+        app.action("pl:stop").unwrap();
+
+        let _ = play();
+        fs::remove_file(&one).unwrap();
+        assert!(app.refresh_playlist_from_store());
+        assert_eq!(app.preview_source.as_ref(), Some(&two));
+        app.action("pl:stop").unwrap();
+        write_test_movie(&one);
+
+        // A vanished item is a scoped error the player survives: the session
+        // reports the missing item and finishes instead of failing.
+        fs::remove_file(&two).unwrap();
+        app.playlist_follow(&play());
+        assert!(
+            app.playlist_status.contains("item 1 of 2"),
+            "the surviving item opens: {}",
+            app.playlist_status
+        );
+        app.action("pl:next").unwrap();
+        assert!(
+            app.playlist_status.contains("no further item"),
+            "the session ends after the missing item: {}",
+            app.playlist_status
+        );
+        assert_eq!(
+            app.preview_view.message, "Playlist finished",
+            "the player says the list finished"
+        );
+        assert!(
+            !app.playlist_missing.is_empty(),
+            "the vanished item is reported as a scoped error"
+        );
+        assert!(
+            app.playlist_missing
+                .iter()
+                .any(|note| note.contains("the file is missing")),
+            "the scoped error names its reason: {:?}",
+            app.playlist_missing
+        );
+    }
+
+    #[test]
+    fn moved_media_gui_relinks_donor_folder_with_folder_picker() {
+        use disc_library::media_pipeline::mpeg2::{
+            generate_mpeg2_clip, Mpeg2ClipSpec, VideoAspect,
+        };
+        let _env_lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("mm-gui-donor-relink");
+        let library = data.path.join("library");
+        let incoming = data.path.join("incoming");
+        let donor_orig = incoming.join("donor_disc");
+        fs::create_dir_all(&library).unwrap();
+        fs::create_dir_all(donor_orig.join("VIDEO_TS")).unwrap();
+
+        let media_bytes = generate_mpeg2_clip(&Mpeg2ClipSpec {
+            width: 320,
+            height: 240,
+            aspect: VideoAspect::Ratio4x3,
+            frame_count: 6,
+            telecined: false,
+            letterboxed: false,
+            luma_level: 110,
+        });
+        let primary_clip = incoming.join("primary.mpg");
+        fs::write(&primary_clip, &media_bytes).unwrap();
+        fs::write(donor_orig.join("VIDEO_TS/VTS_01_1.VOB"), &media_bytes).unwrap();
+        let batch_clip = incoming.join("queued.mpg");
+        fs::write(&batch_clip, &media_bytes).unwrap();
+
+        // Persist a movie job with a repair donor folder, and a batch file item.
+        let job_id = "1700000000099-1";
+        let job_dir = data.path.join("cache").join(job_id);
+        fs::create_dir_all(&job_dir).unwrap();
+        let job_lines = [
+            "Repair Movie".to_owned(),
+            String::new(),
+            primary_clip.display().to_string(),
+            String::new(),
+            String::new(),
+            "Queued".to_owned(),
+            String::new(),
+            "0".to_owned(),
+            String::new(),
+            "0".to_owned(),
+            String::new(),
+            String::new(),
+            donor_orig.display().to_string(),
+        ];
+        fs::write(job_dir.join("job"), job_lines.join("\n")).unwrap();
+
+        let mut bq = crate::batch_queue::BatchQueue::open(
+            &crate::batch_queue::BatchQueue::default_path(),
+        )
+        .unwrap();
+        let batch_item = bq.enqueue_file("Queued Clip", &batch_clip).unwrap();
+        let batch_record_id = format!("batch:{}", batch_item.id);
+        let donor_record_id = format!("movie:{job_id}{}", crate::moved_media::DONOR_SUFFIX);
+
+        let mut cfg = Config::load();
+        cfg.dest = library.display().to_string();
+        let policy = crate::moved_media::RecoveryPolicy::from_config(&cfg);
+        let mut store = crate::moved_media::RecoveryStore::open(
+            &crate::moved_media::RecoveryStore::default_path(),
+        )
+        .unwrap();
+        let initial = crate::moved_media::scan(&mut store, &policy).unwrap();
+        assert_eq!(initial.present, 3);
+
+        // Move both the repair donor folder and the batch clip into the library.
+        let donor_moved = library.join("relocated_donor_disc");
+        let batch_moved = library.join("relocated_queued.mpg");
+        fs::rename(&donor_orig, &donor_moved).unwrap();
+        fs::rename(&batch_clip, &batch_moved).unwrap();
+
+        let after_move = crate::moved_media::scan(&mut store, &policy).unwrap();
+        assert_eq!(after_move.missing, 2);
+
+        // Open the moved-media recovery panel in the real GUI App and draw it.
+        let mut app = App::new(start(true));
+        app.cfg.dest = library.display().to_string();
+        app.action("mm:open").unwrap();
+        assert!(app.moved_media_open);
+
+        let mut canvas = Canvas::new(1280, 800);
+        app.draw_moved_media_panel(&mut canvas, 1280, 800);
+        let donor_action = format!("mm:relink:{donor_record_id}");
+        let batch_action = format!("mm:relink:{batch_record_id}");
+        assert!(
+            app.hits.iter().any(|h| h.action == donor_action),
+            "recovery panel must render a Relink button for the repair donor folder"
+        );
+        assert!(
+            app.hits.iter().any(|h| h.action == batch_action),
+            "recovery panel must render a Relink button for the batch file item"
+        );
+
+        // Capture the folder flag and dialog title requested by the GUI picker.
+        let recorded = std::sync::Arc::new(std::sync::Mutex::new(Vec::<(bool, String)>::new()));
+        let recorded_cb = recorded.clone();
+        let donor_target = donor_moved.clone();
+        let batch_target = batch_moved.clone();
+        app.test_moved_media_picker = Some(Box::new(move |folder, title| {
+            recorded_cb
+                .lock()
+                .unwrap()
+                .push((folder, title.to_owned()));
+            if folder {
+                Some(donor_target.clone())
+            } else {
+                Some(batch_target.clone())
+            }
+        }));
+
+        // Relink the repair donor folder via the GUI action path.
+        app.action(&donor_action).unwrap();
+        // Relink the file item via the GUI action path.
+        app.action(&batch_action).unwrap();
+
+        let calls = recorded.lock().unwrap().clone();
+        assert_eq!(calls.len(), 2);
+        assert!(
+            calls[0].0,
+            "relinking a donor folder must open the folder picker (folder=true), got {:?}",
+            calls[0]
+        );
+        assert!(
+            !calls[1].0,
+            "relinking a file item must open the file picker (folder=false), got {:?}",
+            calls[1]
+        );
+
+        // Verify persisted movie job donor path and recovery ledger state.
+        let reloaded_job = crate::queue::load_job(job_id).unwrap();
+        assert_eq!(
+            reloaded_job.donor.as_deref().and_then(|p| p.canonicalize().ok()),
+            Some(donor_moved.canonicalize().unwrap()),
+            "movie job donor path must be updated to the moved donor folder"
+        );
+        let reloaded_store = crate::moved_media::RecoveryStore::open(
+            &crate::moved_media::RecoveryStore::default_path(),
+        )
+        .unwrap();
+        let donor_rec = reloaded_store.record(&donor_record_id).unwrap();
+        assert_eq!(donor_rec.state, crate::moved_media::RecoveryState::Linked);
+        assert!(donor_rec.identity.is_folder);
+        assert!(donor_rec.identity.digest.is_some());
+        let panel_donor = app
+            .moved_media
+            .iter()
+            .find(|r| r.id == donor_record_id)
+            .expect("relinked donor remains visible in the recovery panel");
+        assert_eq!(panel_donor.state, crate::moved_media::RecoveryState::Linked);
+    }
+
+    #[test]
+    fn moved_media_gui_recovery_settings_wire_to_effective_scanner_store() {
+        use disc_library::media_pipeline::mpeg2::{
+            generate_mpeg2_clip, Mpeg2ClipSpec, VideoAspect,
+        };
+        let _env_lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("mm-gui-settings");
+        let incoming = data.path.join("incoming");
+        let extra_archive = data.path.join("extra_archive");
+        let deep_dir = extra_archive.join("d1/d2/d3/d4/d5/d6");
+        fs::create_dir_all(&incoming).unwrap();
+        fs::create_dir_all(&deep_dir).unwrap();
+
+        let media_bytes = generate_mpeg2_clip(&Mpeg2ClipSpec {
+            width: 320,
+            height: 240,
+            aspect: VideoAspect::Ratio4x3,
+            frame_count: 6,
+            telecined: false,
+            letterboxed: false,
+            luma_level: 105,
+        });
+        let original = incoming.join("deep_clip.mpg");
+        fs::write(&original, &media_bytes).unwrap();
+
+        let mut bq = crate::batch_queue::BatchQueue::open(
+            &crate::batch_queue::BatchQueue::default_path(),
+        )
+        .unwrap();
+        let item = bq.enqueue_file("Deep Clip", &original).unwrap();
+        let record_id = format!("batch:{}", item.id);
+
+        // Initial scan observes the present clip before it is moved.
+        let mut init_store = crate::moved_media::RecoveryStore::open(
+            &crate::moved_media::RecoveryStore::default_path(),
+        )
+        .unwrap();
+        let init_policy = crate::moved_media::RecoveryPolicy::from_config(&Config::load());
+        assert_eq!(
+            crate::moved_media::scan(&mut init_store, &init_policy)
+                .unwrap()
+                .present,
+            1
+        );
+
+        // Move clip 6 levels deep inside an extra recovery folder (outside dest/watch/ai).
+        let moved = deep_dir.join("deep_clip.mpg");
+        fs::rename(&original, &moved).unwrap();
+
+        let mut app = App::new(start(true));
+        app.action(&format!(
+            "cfg:set:media_recovery.folders:{}",
+            extra_archive.display()
+        ))
+        .unwrap();
+        app.action("cfg:set:media_recovery.search_depth:7").unwrap();
+        app.action("cfg:toggle:media_recovery.verify_digest").unwrap();
+        assert_eq!(
+            app.studio_settings
+                .get_bool("media_recovery.verify_digest")
+                .unwrap(),
+            false
+        );
+        assert!(!Config::load().extra.recovery_verify_digest);
+        app.action("cfg:toggle:media_recovery.verify_digest").unwrap();
+        app.action("cfg:set:media_recovery.max_matches:24").unwrap();
+        app.action("cfg:set:media_recovery.workers:3").unwrap();
+
+        // Scoped failure: invalid depth 0 is refused and leaves valid settings intact.
+        assert!(app.action("cfg:set:media_recovery.search_depth:0").is_err());
+
+        // Effective persisted config read by the scanner must match all 5 GUI settings.
+        let persisted = Config::load();
+        assert_eq!(
+            persisted.extra.recovery_folders,
+            extra_archive.display().to_string()
+        );
+        assert_eq!(persisted.extra.recovery_search_depth, 7);
+        assert!(persisted.extra.recovery_verify_digest);
+        assert_eq!(persisted.extra.recovery_max_matches, 24);
+        assert_eq!(persisted.extra.recovery_workers, 3);
+        assert_eq!(app.cfg.extra.recovery_folders, persisted.extra.recovery_folders);
+        assert_eq!(app.cfg.extra.recovery_search_depth, 7);
+
+        // Trigger the GUI background scan and wait for completion.
+        app.action("mm:open").unwrap();
+        app.action("mm:scan").unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while app.moved_media_busy.load(Ordering::Acquire) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "GUI recovery scan did not finish in time"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        app.moved_media_poll();
+
+        // The scan must have used the GUI-configured folder and depth 7 to find the clip.
+        let store = crate::moved_media::RecoveryStore::open(
+            &crate::moved_media::RecoveryStore::default_path(),
+        )
+        .unwrap();
+        let rec = store.record(&record_id).unwrap();
+        assert_eq!(rec.state, crate::moved_media::RecoveryState::Missing);
+        assert!(
+            rec.matches.iter().any(|m| {
+                m.path.canonicalize().ok() == moved.canonicalize().ok()
+                    && m.grade == crate::moved_media::MatchGrade::Identical
+            }),
+            "GUI recovery scan must find deeply nested moved clip using GUI settings: {rec:?}"
+        );
+
+        // A freshly created App (simulating restart) must load all 5 effective values.
+        let mut restarted = App::new(start(true));
+        assert_eq!(
+            restarted
+                .studio_settings
+                .get_text("media_recovery.folders")
+                .unwrap(),
+            extra_archive.display().to_string()
+        );
+        assert_eq!(
+            restarted
+                .studio_settings
+                .get_int("media_recovery.search_depth")
+                .unwrap(),
+            7
+        );
+        assert_eq!(
+            restarted
+                .studio_settings
+                .get_bool("media_recovery.verify_digest")
+                .unwrap(),
+            true
+        );
+        assert_eq!(
+            restarted
+                .studio_settings
+                .get_int("media_recovery.max_matches")
+                .unwrap(),
+            24
+        );
+        assert_eq!(
+            restarted
+                .studio_settings
+                .get_int("media_recovery.workers")
+                .unwrap(),
+            3
+        );
+
+        // Clearing one recovery setting restores its default in both GUI and effective store.
+        restarted.action("cfg:clear:media_recovery.search_depth").unwrap();
+        assert_eq!(
+            restarted
+                .studio_settings
+                .get_int("media_recovery.search_depth")
+                .unwrap(),
+            crate::moved_media::DEFAULT_SEARCH_DEPTH as i64
+        );
+        assert_eq!(
+            Config::load().extra.recovery_search_depth,
+            crate::moved_media::DEFAULT_SEARCH_DEPTH
+        );
+    }
+
+    #[test]
+    fn moved_media_gui_blocks_item_actions_while_scan_is_busy() {
+        use disc_library::media_pipeline::mpeg2::{
+            generate_mpeg2_clip, Mpeg2ClipSpec, VideoAspect,
+        };
+        let _env_lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("mm-gui-busy-guard");
+        let incoming = data.path.join("incoming");
+        fs::create_dir_all(&incoming).unwrap();
+        let clip_path = incoming.join("busy.mpg");
+        fs::write(
+            &clip_path,
+            generate_mpeg2_clip(&Mpeg2ClipSpec {
+                width: 320,
+                height: 240,
+                aspect: VideoAspect::Ratio4x3,
+                frame_count: 6,
+                telecined: false,
+                letterboxed: false,
+                luma_level: 95,
+            }),
+        )
+        .unwrap();
+
+        let mut bq = crate::batch_queue::BatchQueue::open(
+            &crate::batch_queue::BatchQueue::default_path(),
+        )
+        .unwrap();
+        let item = bq.enqueue_file("Busy Clip", &clip_path).unwrap();
+        let record_id = format!("batch:{}", item.id);
+
+        let mut store = crate::moved_media::RecoveryStore::open(
+            &crate::moved_media::RecoveryStore::default_path(),
+        )
+        .unwrap();
+        let policy = crate::moved_media::RecoveryPolicy::from_config(&Config::load());
+        assert_eq!(crate::moved_media::scan(&mut store, &policy).unwrap().present, 1);
+        fs::remove_file(&clip_path).unwrap();
+        assert_eq!(crate::moved_media::scan(&mut store, &policy).unwrap().missing, 1);
+
+        let mut app = App::new(start(true));
+        app.action("mm:open").unwrap();
+        app.moved_media_busy.store(true, Ordering::Release);
+
+        let mut canvas = Canvas::new(1280, 800);
+        app.draw_moved_media_panel(&mut canvas, 1280, 800);
+        for blocked in [
+            "mm:scan".to_owned(),
+            format!("mm:relink:{record_id}"),
+            format!("mm:retry:{record_id}"),
+            format!("mm:skip:{record_id}"),
+            format!("mm:remove:{record_id}"),
+        ] {
+            assert!(
+                !app.hits.iter().any(|h| h.action == blocked),
+                "button {blocked} must be disabled while recovery scan is running"
+            );
+        }
+
+        for cmd in [
+            format!("mm:relink:{record_id}"),
+            format!("mm:retry:{record_id}"),
+            format!("mm:skip:{record_id}"),
+            format!("mm:remove:{record_id}"),
+        ] {
+            let err = app.action(&cmd).unwrap_err();
+            assert!(
+                err.contains("Wait for the recovery scan to finish"),
+                "busy guard error for {cmd}: {err}"
+            );
+        }
+
+        // Record stays Missing while blocked.
+        let still_missing = crate::moved_media::RecoveryStore::open(
+            &crate::moved_media::RecoveryStore::default_path(),
+        )
+        .unwrap();
+        assert_eq!(
+            still_missing.record(&record_id).unwrap().state,
+            crate::moved_media::RecoveryState::Missing
+        );
+
+        // Once the scan finishes, item controls re-enable and execute normally.
+        app.moved_media_busy.store(false, Ordering::Release);
+        app.draw_moved_media_panel(&mut canvas, 1280, 800);
+        assert!(app.hits.iter().any(|h| h.action == format!("mm:skip:{record_id}")));
+        app.action(&format!("mm:skip:{record_id}")).unwrap();
+        let skipped = crate::moved_media::RecoveryStore::open(
+            &crate::moved_media::RecoveryStore::default_path(),
+        )
+        .unwrap();
+        assert_eq!(
+            skipped.record(&record_id).unwrap().state,
+            crate::moved_media::RecoveryState::Skipped
+        );
+    }
+
+    #[test]
+    fn settings_ui_reflects_flv_speech_boost_default_and_explicit_toggle() {
+        let _env_lock = crate::overrides::test_env_lock();
+        let _data = crate::overrides::TestDataDir::new("flv-speech-boost-ui");
+        let mut app = App::try_new(start(true)).expect("load fresh app");
+        let mut canvas = Canvas::new(1440, 900);
+        app.page = Page::Settings;
+        app.settings_tab = 5; // studio.json / all settings
+
+        // Under default MP4, speech_boost.enabled is BuiltInDefault=true with no FLV notice.
+        let mp4_view = app.studio_settings.view("speech_boost.enabled").unwrap();
+        assert_eq!(
+            mp4_view.value,
+            crate::settings_registry::SettingValue::Bool(true)
+        );
+        assert!(mp4_view.notice.is_none());
+
+        // Switch recording container to FLV via the settings UI action.
+        app.action("cfg:set:output.container:flv").unwrap();
+        let flv_view = app.studio_settings.view("speech_boost.enabled").unwrap();
+        assert_eq!(
+            flv_view.value,
+            crate::settings_registry::SettingValue::Bool(false)
+        );
+        assert_eq!(
+            flv_view.default,
+            crate::settings_registry::SettingValue::Bool(false)
+        );
+        assert_eq!(
+            flv_view.origin,
+            crate::settings_registry::Origin::BuiltInDefault
+        );
+        assert!(flv_view.notice.is_some_and(|n| n.contains("FLV")));
+
+        // Filter to speech_boost.enabled in the native Settings UI and verify clean layout.
+        app.action("cfg:search").unwrap();
+        app.input("speech_boost.enabled");
+        app.draw(&mut canvas);
+        assert_clean_hit_geometry(&app, 1440, 900, "flv-speech-boost-default-1440x900");
+        assert!(
+            app.hits
+                .iter()
+                .any(|h| h.action == "cfg:toggle:speech_boost.enabled"),
+            "speech_boost.enabled toggle must be present in Settings UI"
+        );
+
+        // Clicking toggle explicitly opts into Enhanced FLV multitrack (UserOverride=true).
+        app.action("cfg:toggle:speech_boost.enabled").unwrap();
+        let toggled_view = app.studio_settings.view("speech_boost.enabled").unwrap();
+        assert_eq!(
+            toggled_view.value,
+            crate::settings_registry::SettingValue::Bool(true)
+        );
+        assert_eq!(
+            toggled_view.origin,
+            crate::settings_registry::Origin::UserOverride
+        );
+        assert!(toggled_view.notice.is_some_and(|n| n.contains("multitrack")));
+        app.draw(&mut canvas);
+        assert_clean_hit_geometry(&app, 1440, 900, "flv-speech-boost-override-1440x900");
+
+        // Resetting restores the truthful FLV built-in default (false).
+        app.action("cfg:clear:speech_boost.enabled").unwrap();
+        let cleared_view = app.studio_settings.view("speech_boost.enabled").unwrap();
+        assert_eq!(
+            cleared_view.value,
+            crate::settings_registry::SettingValue::Bool(false)
+        );
+        assert_eq!(
+            cleared_view.origin,
+            crate::settings_registry::Origin::BuiltInDefault
+        );
+
+        // Switching back to MP4 restores speech_boost.enabled=true with no FLV notice.
+        app.action("cfg:set:output.container:mp4").unwrap();
+        let restored_view = app.studio_settings.view("speech_boost.enabled").unwrap();
+        assert_eq!(
+            restored_view.value,
+            crate::settings_registry::SettingValue::Bool(true)
+        );
+        assert!(restored_view.notice.is_none());
+    }
 }
 
+include!("conversion_controls.rs");
 include!("library_ui.rs");
+include!("radio_ui.rs");

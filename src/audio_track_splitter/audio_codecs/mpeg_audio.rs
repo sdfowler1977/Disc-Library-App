@@ -2044,6 +2044,273 @@ fn imdct_and_synth(
     out
 }
 
+/// Stateful streaming MPEG Audio Layer II/III decoder that decodes frames as
+/// packets arrive under the R16 memory budget without buffering the full track
+/// or retaining decoded PCM.
+pub struct MpegAudioStreamDecoder {
+    channels: usize,
+    sample_rate: u32,
+    pqmf: Vec<PqmfSynthesis>,
+    overlap: Vec<[[f64; 18]; 32]>,
+    reservoir: Vec<u8>,
+    sf_state: Vec<ScaleFactors>,
+    pending: Vec<u8>,
+    pending_lease: crate::memory_budget::BudgetLease,
+    scratch: Vec<f32>,
+    id3_skip_remaining: Option<usize>,
+    done: bool,
+}
+
+impl Default for MpegAudioStreamDecoder {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl MpegAudioStreamDecoder {
+    pub fn new() -> Self {
+        Self {
+            channels: 0,
+            sample_rate: 0,
+            pqmf: Vec::new(),
+            overlap: Vec::new(),
+            reservoir: Vec::new(),
+            sf_state: Vec::new(),
+            pending: Vec::new(),
+            pending_lease: crate::memory_budget::BudgetLease::empty(),
+            scratch: Vec::new(),
+            id3_skip_remaining: None,
+            done: false,
+        }
+    }
+
+    pub fn sample_rate(&self) -> u32 {
+        self.sample_rate
+    }
+
+    pub fn channels(&self) -> usize {
+        self.channels
+    }
+
+    /// Feed one packet of MPEG audio bytes, decode every complete frame now
+    /// available into a temporary frame buffer, and return the decoded PCM
+    /// sample-frame count.
+    pub fn push_packet_frame_count(&mut self, pkt: &[u8]) -> Result<u64, String> {
+        self.decode_chunk(pkt, None)
+    }
+
+    pub fn push_bytes(&mut self, chunk: &[u8], out: &mut Vec<f32>) -> Result<(), String> {
+        self.decode_chunk(chunk, Some(out)).map(|_| ())
+    }
+
+    fn decode_chunk(&mut self, chunk: &[u8], mut out: Option<&mut Vec<f32>>) -> Result<u64, String> {
+        if self.done || chunk.is_empty() {
+            return Ok(0);
+        }
+        let mut slice = chunk;
+        if let Some(rem) = self.id3_skip_remaining {
+            if rem > 0 {
+                if slice.len() <= rem {
+                    self.id3_skip_remaining = Some(rem - slice.len());
+                    return Ok(0);
+                }
+                slice = &slice[rem..];
+                self.id3_skip_remaining = Some(0);
+            }
+        }
+        let required = self.pending.len().checked_add(slice.len())
+            .ok_or("MPEG audio streaming buffer overflow")?;
+        if required > self.pending.capacity() {
+            self.pending_lease.resize("mkv-audio-mpeg-pending", required as u64, false)?;
+            self.pending.try_reserve_exact(slice.len())
+                .map_err(|_| "Unable to allocate MPEG audio streaming buffer")?;
+            self.pending_lease.resize("mkv-audio-mpeg-pending", self.pending.capacity() as u64, false)?;
+        }
+        self.pending.extend_from_slice(slice);
+        if self.id3_skip_remaining.is_none() {
+            if self.pending.len() < 10 {
+                return Ok(0);
+            }
+            if &self.pending[..3] == b"ID3" {
+                let tag_len = skip_id3v2(&self.pending);
+                if tag_len <= self.pending.len() {
+                    self.pending.drain(..tag_len);
+                    self.id3_skip_remaining = Some(0);
+                } else {
+                    let rem = tag_len - self.pending.len();
+                    self.pending.clear();
+                    self.id3_skip_remaining = Some(rem);
+                    return Ok(0);
+                }
+            } else {
+                self.id3_skip_remaining = Some(0);
+            }
+        }
+
+        let mut pos = 0usize;
+        let mut decoded_pcm_frames = 0u64;
+        while pos + 4 <= self.pending.len() {
+            if self.pending.len() - pos >= 128 && &self.pending[pos..pos + 3] == b"TAG" {
+                self.done = true;
+                pos = self.pending.len();
+                break;
+            }
+            let Some(h) = parse_header(&self.pending, pos) else {
+                pos += 1;
+                continue;
+            };
+            if pos + h.frame_bytes > self.pending.len() {
+                break;
+            }
+            if self.channels == 0 {
+                self.channels = h.channels;
+                self.sample_rate = h.sample_rate;
+                self.pqmf = (0..self.channels).map(|_| PqmfSynthesis::new()).collect();
+                self.overlap = vec![[[0.0f64; 18]; 32]; self.channels];
+                self.sf_state = vec![ScaleFactors::default(); self.channels];
+                self.reservoir
+                    .try_reserve(4096)
+                    .map_err(|_| "Unable to allocate MPEG audio bit reservoir")?;
+            }
+            if h.channels != self.channels || h.sample_rate != self.sample_rate {
+                pos += h.frame_bytes;
+                continue;
+            }
+            let frame = &self.pending[pos..pos + h.frame_bytes];
+            pos += h.frame_bytes;
+
+            if h.layer == 2 {
+                self.scratch.clear();
+                decode_mp2_frame(frame, &h, &mut self.pqmf, &mut self.scratch)?;
+                let frames = (self.scratch.len() / self.channels.max(1)) as u64;
+                if let Some(out) = &mut out {
+                    out.extend_from_slice(&self.scratch);
+                }
+                self.scratch.clear();
+                decoded_pcm_frames = decoded_pcm_frames
+                    .checked_add(frames)
+                    .ok_or("MPEG audio frame count overflow")?;
+                continue;
+            }
+
+            let side_offset = if h.crc { 6 } else { 4 };
+            let side_len = match (h.mpeg_version, self.channels) {
+                (1, 1) => 17,
+                (1, _) => 32,
+                (_, 1) => 9,
+                (_, _) => 17,
+            };
+            if side_offset + side_len > frame.len() {
+                continue;
+            }
+            let mut sbr = BitReader::new(frame, side_offset * 8);
+            let (main_data_begin, scfsi, mut grs) = if h.mpeg_version == 1 {
+                read_side_info_mpeg1(&mut sbr, self.channels)?
+            } else {
+                let (mdb, grs) = read_side_info_mpeg2(&mut sbr, self.channels)?;
+                (mdb, [[0u8; 4]; 2], grs)
+            };
+
+            let main_chunk = &frame[side_offset + side_len..];
+            let reservoir_len = self.reservoir.len();
+            self.reservoir.extend_from_slice(main_chunk);
+            if main_data_begin > reservoir_len {
+                if self.reservoir.len() > 2048 {
+                    let drop_n = self.reservoir.len() - 2048;
+                    self.reservoir.drain(..drop_n);
+                }
+                continue;
+            }
+            let data_start_byte = reservoir_len - main_data_begin;
+            let mut mbr = BitReader::new(&self.reservoir, data_start_byte * 8);
+
+            let sfb_long = if h.mpeg_version == 1 {
+                &SFB_LONG_MPEG1[h.rate_idx]
+            } else {
+                &SFB_LONG_MPEG2[h.rate_idx]
+            };
+            let sfb_short = if h.mpeg_version == 1 {
+                &SFB_SHORT_MPEG1[h.rate_idx]
+            } else {
+                &SFB_SHORT_MPEG2[h.rate_idx]
+            };
+
+            for (gr_idx, gr_chs) in grs.iter_mut().enumerate() {
+                let mut xr_ch = [[0.0f64; 576]; 2];
+                for ch in 0..self.channels {
+                    let part2_start = mbr.bit_pos;
+                    let part2_3_end =
+                        (part2_start + gr_chs[ch].part2_3_length).min(self.reservoir.len() * 8);
+                    if h.mpeg_version == 1 {
+                        read_scalefactors_mpeg1(
+                            &mut mbr,
+                            gr_idx,
+                            &scfsi[ch],
+                            &gr_chs[ch],
+                            &mut self.sf_state[ch],
+                        )?;
+                    } else {
+                        let is_int =
+                            self.channels == 2 && ch == 1 && h.mode == 1 && (h.mode_ext & 1) != 0;
+                        read_scalefactors_mpeg2(
+                            &mut mbr,
+                            &mut gr_chs[ch],
+                            &mut self.sf_state[ch],
+                            is_int,
+                        )?;
+                    }
+                    let is = decode_huffman_granule(&mut mbr, part2_3_end, &gr_chs[ch], sfb_long)?;
+                    xr_ch[ch] = requantize_and_reorder(
+                        &is,
+                        &gr_chs[ch],
+                        &self.sf_state[ch],
+                        sfb_long,
+                        sfb_short,
+                    );
+                }
+                if self.channels == 2 && h.mode == 1 && (h.mode_ext & 2) != 0 {
+                    let inv_sqrt2 = std::f64::consts::FRAC_1_SQRT_2;
+                    for i in 0..576 {
+                        let m = xr_ch[0][i];
+                        let s = xr_ch[1][i];
+                        xr_ch[0][i] = (m + s) * inv_sqrt2;
+                        xr_ch[1][i] = (m - s) * inv_sqrt2;
+                    }
+                }
+                let mut pcm = [[0.0f64; 576]; 2];
+                for ch in 0..self.channels {
+                    pcm[ch] = imdct_and_synth(
+                        &mut xr_ch[ch],
+                        &gr_chs[ch],
+                        &mut self.overlap[ch],
+                        &mut self.pqmf[ch],
+                    );
+                }
+                if let Some(out) = &mut out {
+                    for i in 0..576 {
+                        for channel in &pcm[..self.channels] {
+                            out.push(channel[i] as f32);
+                        }
+                    }
+                }
+                decoded_pcm_frames = decoded_pcm_frames
+                    .checked_add(576)
+                    .ok_or("MPEG audio frame count overflow")?;
+            }
+
+            if self.reservoir.len() > 511 {
+                let drop_n = self.reservoir.len() - 511;
+                self.reservoir.drain(..drop_n);
+            }
+        }
+
+        if pos > 0 {
+            self.pending.drain(..pos);
+        }
+        Ok(decoded_pcm_frames)
+    }
+}
+
 /// Decode an MPEG Audio Layer II or Layer III bitstream (`.mp2` or `.mp3`) into a `PcmTrack`.
 pub fn decode_mpeg_audio(bytes: &[u8]) -> Result<PcmTrack, String> {
     let mut pos = skip_id3v2(bytes);

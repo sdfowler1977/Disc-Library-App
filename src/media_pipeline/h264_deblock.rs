@@ -605,6 +605,7 @@ pub fn deblock_decoded_picture(
     let mb_w = w / 16;
     let cw = w / 2;
     let ch = h / 2;
+    let has_chroma = !u.is_empty() && !v.is_empty();
     if mb_w == 0 || h < 16 {
         return;
     }
@@ -688,7 +689,7 @@ pub fn deblock_decoded_picture(
                         }
                     }
 
-                    if edge == 0 || edge == 2 {
+                    if has_chroma && (edge == 0 || edge == 2) {
                         let qpc_u = ((chroma_qpc(p_mb.qp, p_mb.chroma_qp_offset_u)
                             + chroma_qpc(q_mb.qp, q_mb.chroma_qp_offset_u)
                             + 1)
@@ -824,7 +825,7 @@ pub fn deblock_decoded_picture(
                         }
                     }
 
-                    if edge == 0 || edge == 2 {
+                    if has_chroma && (edge == 0 || edge == 2) {
                         let qpc_u = ((chroma_qpc(p_mb.qp, p_mb.chroma_qp_offset_u)
                             + chroma_qpc(q_mb.qp, q_mb.chroma_qp_offset_u)
                             + 1)
@@ -1008,7 +1009,7 @@ pub fn deblock_decoded_picture(
                         y[row + x_edge + 3] = q[3];
                     }
 
-                    if edge == 0 || edge == 2 {
+                    if has_chroma && (edge == 0 || edge == 2) {
                         let cx_edge = px_pair * 8 + (edge / 2) * 4;
                         for cdy in 0..8usize {
                             let cy_in_pair = if is_field { 2 * cdy + bot } else { bot * 8 + cdy };
@@ -1175,7 +1176,7 @@ pub fn deblock_decoded_picture(
                         }
                     }
 
-                    if edge == 0 || edge == 2 {
+                    if has_chroma && (edge == 0 || edge == 2) {
                         let q_fcy0 = py_pair * 16
                             + if is_field {
                                 2 * ((edge / 2) * 4) + bot

@@ -100,6 +100,8 @@ fn encode_sample(dir: &Path, name: &str) -> (PathBuf, Vec<u8>) {
         cleanup: Cleanup::default(),
         target: None,
         neural: None,
+        reframe: None,
+        picture_hook: None,
         deinterlace: None,
         resampler: super::scale::Resampler::Bicubic,
         frame_rate: None,
@@ -314,12 +316,24 @@ fn the_pipeline_holds_no_way_to_start_a_program() {
         module_files.len()
     );
     assert!(
-        module_files.iter().any(|(name, _)| name == "prores.rs"),
-        "expected prores.rs to be scanned in src/media_pipeline"
+        module_files.iter().any(|(name, _)| name == "rdd36.rs"),
+        "expected rdd36.rs to be scanned in src/media_pipeline"
+    );
+    assert!(
+        module_files.iter().any(|(name, _)| name == "av1.rs"),
+        "expected av1.rs to be scanned in src/media_pipeline"
     );
     assert!(
         module_files.iter().any(|(name, _)| name == "ffv1.rs"),
         "expected ffv1.rs to be scanned in src/media_pipeline"
+    );
+    assert!(
+        module_files.iter().any(|(name, _)| name == "vc3.rs"),
+        "expected vc3.rs to be scanned in src/media_pipeline"
+    );
+    assert!(
+        module_files.iter().any(|(name, _)| name == "reframe.rs"),
+        "expected reframe.rs to be scanned in src/media_pipeline"
     );
     paths.extend(module_files);
 

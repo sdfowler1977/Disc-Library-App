@@ -13,6 +13,7 @@ use super::filters::{ChromaKey, ColorCorrection, FitMode};
 use super::super::frame::R;
 use super::sources::SourceKind;
 use crate::queue;
+use disc_library::chroma_key::{KeySpace, MattePreview, SpillMode};
 
 /// Where a layer sits on the scene canvas.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -41,6 +42,16 @@ pub struct Layer {
     pub fit: FitMode,
     pub chroma_key: Option<ChromaKey>,
     pub color: Option<ColorCorrection>,
+    /// How the layer is laid over the layers below it, by the name the
+    /// compositor module writes ("normal", "add", "multiply", ...).
+    pub blend_mode: String,
+    /// The share of the layer that is drawn, from 0 to 1.
+    pub opacity: f32,
+    /// The turn of the layer about its centre, in degrees.
+    pub rotation: f32,
+    /// The filter chain the layer's picture passes through before it is
+    /// placed: luma keys, 3D LUTs, crop and pad, sharpen, scale.
+    pub filters: Vec<crate::studio_compositor::Filter>,
 }
 
 impl Layer {
@@ -59,12 +70,31 @@ impl Layer {
             fit: FitMode::Fit,
             chroma_key: None,
             color: None,
+            blend_mode: crate::studio_compositor::BlendMode::Normal.name().to_string(),
+            opacity: 1.0,
+            rotation: 0.0,
+            filters: Vec::new(),
         }
     }
 
     pub fn validate(&self) -> R<()> {
         if self.transform.width == 0 || self.transform.height == 0 {
             return Err(format!("The layer '{}' has no extent", self.name));
+        }
+        if crate::studio_compositor::BlendMode::parse(&self.blend_mode).is_none() {
+            return Err(format!(
+                "The layer '{}' names an unknown blend: {}",
+                self.name, self.blend_mode
+            ));
+        }
+        if !self.opacity.is_finite() || self.opacity < 0.0 || self.opacity > 1.0 {
+            return Err(format!(
+                "The layer '{}' opacity is outside 0 to 1",
+                self.name
+            ));
+        }
+        if !self.rotation.is_finite() {
+            return Err(format!("The layer '{}' rotation is not a number", self.name));
         }
         if let Some(key) = &self.chroma_key {
             key.validate()?;
@@ -264,20 +294,23 @@ impl Scene {
         let width = value
             .get("width")
             .and_then(Value::as_u64)
-            .ok_or(format!("The scene '{name}' holds no width"))? as u32;
+            .and_then(|n| u32::try_from(n).ok())
+            .ok_or(format!("The scene '{name}' holds no valid width"))?;
         let height = value
             .get("height")
             .and_then(Value::as_u64)
-            .ok_or(format!("The scene '{name}' holds no height"))? as u32;
-        let layers = match value.get("layers").and_then(Value::as_array) {
-            Some(array) => {
+            .and_then(|n| u32::try_from(n).ok())
+            .ok_or(format!("The scene '{name}' holds no valid height"))?;
+        let layers = match value.get("layers") {
+            Some(Value::Array(array)) => {
                 let mut out = Vec::with_capacity(array.len());
                 for layer_value in array {
                     out.push(Layer::from_json(layer_value, width, height)?);
                 }
                 out
             }
-            None => Vec::new(),
+            None | Some(Value::Null) => Vec::new(),
+            Some(_) => return Err(format!("The scene '{name}' layers must be an array")),
         };
         let scene = Self {
             name,
@@ -296,8 +329,21 @@ impl Layer {
         let chroma_key = self.chroma_key.as_ref().map(|key| {
             json!({
                 "color": key.color,
+                "colours": key.colours,
+                "space": key.space.key(),
                 "similarity": key.similarity,
                 "smoothing": key.smoothing,
+                "invert": key.invert,
+                "clip_black": key.clip_black,
+                "clip_white": key.clip_white,
+                "shadow": key.shadow,
+                "highlight": key.highlight,
+                "choke": key.choke,
+                "feather": key.feather,
+                "spill_mode": key.spill_mode.key(),
+                "spill_strength": key.spill_strength,
+                "preview": key.preview.key(),
+                "workers": key.workers,
             })
         });
         let color = self.color.as_ref().map(|cc| {
@@ -308,7 +354,7 @@ impl Layer {
                 "saturation": cc.saturation,
             })
         });
-        json!({
+        let mut out = json!({
             "name": self.name,
             "source": {
                 "kind": self.source.kind.name(),
@@ -322,7 +368,25 @@ impl Layer {
             "fit": self.fit.name(),
             "chroma_key": chroma_key,
             "color": color,
-        })
+        });
+        if self.blend_mode != crate::studio_compositor::BlendMode::Normal.name() {
+            out["blend_mode"] = json!(self.blend_mode);
+        }
+        if self.opacity != 1.0 {
+            out["opacity"] = json!(self.opacity);
+        }
+        if self.rotation != 0.0 {
+            out["rotation"] = json!(self.rotation);
+        }
+        if !self.filters.is_empty() {
+            out["filters"] = Value::Array(
+                self.filters
+                    .iter()
+                    .map(crate::studio_compositor::filter_to_json)
+                    .collect(),
+            );
+        }
+        out
     }
 
     pub fn from_json(value: &Value, canvas_width: u32, canvas_height: u32) -> R<Self> {
@@ -373,27 +437,177 @@ impl Layer {
         let chroma_key = match value.get("chroma_key") {
             Some(Value::Null) | None => None,
             Some(key_value) => {
-                let color = {
-                    let array = key_value
-                        .get("color")
-                        .and_then(Value::as_array)
-                        .ok_or(format!("The layer '{name}' chroma key holds no colour"))?;
+                let colour_array = |entry: &Value| -> R<[u8; 4]> {
+                    let array = entry
+                        .as_array()
+                        .ok_or(format!("The layer '{name}' chroma key colour needs four channels"))?;
                     if array.len() != 4 {
-                        return Err(format!("The layer '{name}' chroma key colour needs four channels"));
+                        return Err(format!(
+                            "The layer '{name}' chroma key colour needs four channels"
+                        ));
                     }
                     let mut out = [0u8; 4];
-                    for (slot, channel) in out.iter_mut().zip(array.iter()) {
-                        *slot = channel.as_u64().unwrap_or(0) as u8;
+                    for (index, (slot, channel)) in out.iter_mut().zip(array.iter()).enumerate() {
+                        let byte = channel
+                            .as_u64()
+                            .and_then(|n| u8::try_from(n).ok())
+                            .ok_or_else(|| {
+                                format!(
+                                    "The layer '{name}' chroma key colour channel {index} must be an integer from 0 to 255, got {channel}"
+                                )
+                            })?;
+                        *slot = byte;
                     }
-                    out
+                    Ok(out)
                 };
-                let similarity = key_value.get("similarity").and_then(Value::as_f64).unwrap_or(0.2) as f32;
-                let smoothing = key_value.get("smoothing").and_then(Value::as_f64).unwrap_or(0.1) as f32;
-                Some(ChromaKey {
+                let color = colour_array(
+                    key_value
+                        .get("color")
+                        .ok_or(format!("The layer '{name}' chroma key holds no colour"))?,
+                )?;
+                let colours = match key_value.get("colours") {
+                    Some(Value::Null) | None => Vec::new(),
+                    Some(list) => {
+                        let entries = list.as_array().ok_or(format!(
+                            "The layer '{name}' chroma key colours must be a list"
+                        ))?;
+                        if entries.is_empty() {
+                            Vec::new()
+                        } else {
+                            let bytes = u64::try_from(
+                                entries
+                                    .len()
+                                    .checked_mul(std::mem::size_of::<[u8; 4]>())
+                                    .ok_or_else(|| {
+                                        format!(
+                                            "The layer '{name}' chroma key colours list byte size overflows"
+                                        )
+                                    })?,
+                            )
+                            .map_err(|_| {
+                                format!(
+                                    "The layer '{name}' chroma key colours list byte size overflows"
+                                )
+                            })?;
+                            let policy = disc_library::memory_budget::shared_system_policy();
+                            let _lease = disc_library::memory_budget::reserve_dispatch(
+                                &policy, bytes, None,
+                            )
+                            .map_err(|err| {
+                                format!(
+                                    "The layer '{name}' chroma key colours ({} entries, {bytes} bytes) requires {bytes} bytes under the {} memory policy: {err}",
+                                    entries.len(),
+                                    policy.mode.label()
+                                )
+                            })?;
+                            let mut out = Vec::new();
+                            out.try_reserve_exact(entries.len()).map_err(|err| {
+                                format!(
+                                    "The layer '{name}' chroma key could not allocate colours list: {err}"
+                                )
+                            })?;
+                            for entry in entries {
+                                out.push(colour_array(entry)?);
+                            }
+                            out
+                        }
+                    }
+                };
+                let mut key = ChromaKey {
                     color,
-                    similarity,
-                    smoothing,
-                })
+                    colours,
+                    ..ChromaKey::default()
+                };
+                let optional = |field: &str| key_value.get(field).filter(|item| !item.is_null());
+                let share = |field: &str, slot: &mut f32| -> R<()> {
+                    match optional(field) {
+                        Some(number) => {
+                            *slot = number.as_f64().ok_or(format!(
+                                "The layer '{name}' chroma key {field} must be a number"
+                            ))? as f32;
+                        }
+                        None => {}
+                    }
+                    Ok(())
+                };
+                let count = |field: &str, slot: &mut usize| -> R<()> {
+                    match optional(field) {
+                        Some(number) => {
+                            *slot = number.as_u64().ok_or(format!(
+                                "The layer '{name}' chroma key {field} must be a whole number"
+                            ))? as usize;
+                        }
+                        None => {}
+                    }
+                    Ok(())
+                };
+                let flag = |field: &str, slot: &mut bool| -> R<()> {
+                    match optional(field) {
+                        Some(state) => {
+                            *slot = state.as_bool().ok_or(format!(
+                                "The layer '{name}' chroma key {field} must be a switch"
+                            ))?;
+                        }
+                        None => {}
+                    }
+                    Ok(())
+                };
+                let space = |field: &str, slot: &mut KeySpace| -> R<()> {
+                    match optional(field) {
+                        Some(text) => {
+                            let text = text.as_str().ok_or(format!(
+                                "The layer '{name}' chroma key {field} must be text"
+                            ))?;
+                            *slot = KeySpace::parse(text)
+                                .map_err(|error| format!("The layer '{name}' chroma key: {error}"))?;
+                        }
+                        None => {}
+                    }
+                    Ok(())
+                };
+                let spill_mode = |field: &str, slot: &mut SpillMode| -> R<()> {
+                    match optional(field) {
+                        Some(text) => {
+                            let text = text.as_str().ok_or(format!(
+                                "The layer '{name}' chroma key {field} must be text"
+                            ))?;
+                            *slot = SpillMode::parse(text).map_err(|error| {
+                                format!("The layer '{name}' chroma key: {error}")
+                            })?;
+                        }
+                        None => {}
+                    }
+                    Ok(())
+                };
+                let preview = |field: &str, slot: &mut MattePreview| -> R<()> {
+                    match optional(field) {
+                        Some(text) => {
+                            let text = text.as_str().ok_or(format!(
+                                "The layer '{name}' chroma key {field} must be text"
+                            ))?;
+                            *slot = MattePreview::parse(text).map_err(|error| {
+                                format!("The layer '{name}' chroma key: {error}")
+                            })?;
+                        }
+                        None => {}
+                    }
+                    Ok(())
+                };
+                share("similarity", &mut key.similarity)?;
+                share("smoothing", &mut key.smoothing)?;
+                share("clip_black", &mut key.clip_black)?;
+                share("clip_white", &mut key.clip_white)?;
+                share("shadow", &mut key.shadow)?;
+                share("highlight", &mut key.highlight)?;
+                share("choke", &mut key.choke)?;
+                share("feather", &mut key.feather)?;
+                share("spill_strength", &mut key.spill_strength)?;
+                count("workers", &mut key.workers)?;
+                flag("invert", &mut key.invert)?;
+                space("space", &mut key.space)?;
+                spill_mode("spill_mode", &mut key.spill_mode)?;
+                preview("preview", &mut key.preview)?;
+                Some(key)
             }
         };
         let color = match value.get("color") {
@@ -410,6 +624,47 @@ impl Layer {
                 })
             }
         };
+        let blend_mode = match value.get("blend_mode") {
+            Some(Value::Null) | None => {
+                crate::studio_compositor::BlendMode::Normal.name().to_string()
+            }
+            Some(blend_value) => {
+                let blend_name = blend_value
+                    .as_str()
+                    .ok_or(format!("The layer '{name}' blend mode is not a name"))?;
+                if crate::studio_compositor::BlendMode::parse(blend_name).is_none() {
+                    return Err(format!(
+                        "The layer '{name}' names an unknown blend: {blend_name}"
+                    ));
+                }
+                blend_name.to_string()
+            }
+        };
+        let opacity = match value.get("opacity") {
+            Some(Value::Null) | None => 1.0,
+            Some(opacity_value) => opacity_value
+                .as_f64()
+                .ok_or(format!("The layer '{name}' opacity is not a number"))?
+                as f32,
+        };
+        let rotation = match value.get("rotation") {
+            Some(Value::Null) | None => 0.0,
+            Some(rotation_value) => rotation_value
+                .as_f64()
+                .ok_or(format!("The layer '{name}' rotation is not a number"))?
+                as f32,
+        };
+        let filters = match value.get("filters") {
+            Some(Value::Array(array)) => {
+                let mut out = Vec::with_capacity(array.len());
+                for filter_value in array {
+                    out.push(crate::studio_compositor::filter_from_json(filter_value)?);
+                }
+                out
+            }
+            Some(Value::Null) | None => Vec::new(),
+            Some(_) => return Err(format!("The layer '{name}' filters must be an array")),
+        };
         let layer = Self {
             name,
             source: SourceSpec { kind, id },
@@ -418,6 +673,10 @@ impl Layer {
             fit,
             chroma_key,
             color,
+            blend_mode,
+            opacity,
+            rotation,
+            filters,
         };
         layer.validate()?;
         Ok(layer)
@@ -669,5 +928,118 @@ mod tests {
         set.save().unwrap();
         let restored = SceneSet::load_or_default().unwrap();
         assert_eq!(restored, set);
+    }
+
+    #[test]
+    fn chroma_key_colour_channels_refuse_out_of_range_and_non_integers() {
+        let make_scene = |color: Value, colours: Value| {
+            json!({
+                "version": 1,
+                "active": 0,
+                "scenes": [{
+                    "name": "Stage",
+                    "width": 64,
+                    "height": 64,
+                    "layers": [{
+                        "name": "KeyedCamera",
+                        "source": {"kind": "color", "id": "c"},
+                        "chroma_key": {
+                            "color": color,
+                            "colours": colours
+                        }
+                    }]
+                }]
+            })
+        };
+
+        // Boundary 0..=255 integers succeed and keep exact bytes.
+        let valid = make_scene(json!([0, 255, 128, 0]), json!([[255, 0, 1, 254]]));
+        let parsed = SceneSet::from_json(&valid).expect("valid 0..=255 channels load");
+        let key = parsed.scenes[0].layers[0]
+            .chroma_key
+            .as_ref()
+            .expect("chroma_key present");
+        assert_eq!(key.color, [0, 255, 128, 0]);
+        assert_eq!(key.colours, vec![[255, 0, 1, 254]]);
+
+        let invalid_channels: [Value; 8] = [
+            json!([0, 256, 0, 255]),
+            json!([300, 0, 0, 255]),
+            json!([-1, 255, 0, 255]),
+            json!([0, 12.5, 0, 255]),
+            json!([0, 1.0, 0, 255]),
+            json!([0, "255", 0, 255]),
+            json!([0, null, 0, 255]),
+            json!([0, true, 0, 255]),
+        ];
+
+        for bad in &invalid_channels {
+            let err = SceneSet::from_json(&make_scene(bad.clone(), json!([])))
+                .expect_err(&format!("color={bad} must be refused"));
+            assert!(
+                err.contains("KeyedCamera") && err.contains("0") && err.contains("255"),
+                "scoped error for color={bad} must name layer and 0..255 range, got: {err}"
+            );
+
+            let err = SceneSet::from_json(&make_scene(json!([0, 255, 0, 255]), json!([bad])))
+                .expect_err(&format!("colours=[{bad}] must be refused"));
+            assert!(
+                err.contains("KeyedCamera") && err.contains("0") && err.contains("255"),
+                "scoped error for colours=[{bad}] must name layer and 0..255 range, got: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn chroma_key_scene_colours_honor_memory_policy_and_yolo() {
+        let _lock = crate::overrides::test_env_lock();
+        let _budget_guard = disc_library::memory_budget::SharedBudgetTestGuard::lock();
+        let saved = disc_library::memory_budget::shared_config();
+        let make_large_scene = || {
+            let colours = vec![json!([0, 255, 0, 255]); 2048];
+            json!({
+                "version": 1,
+                "active": 0,
+                "scenes": [{
+                    "name": "Stage",
+                    "width": 64,
+                    "height": 64,
+                    "layers": [{
+                        "name": "KeyedCamera",
+                        "source": {"kind": "color", "id": "c"},
+                        "chroma_key": {
+                            "color": [0, 255, 0, 255],
+                            "colours": colours
+                        }
+                    }]
+                }]
+            })
+        };
+
+        let mut tight = saved.clone();
+        tight.mode = disc_library::memory_budget::ResourceMode::Standard;
+        tight.ceiling = disc_library::memory_budget::Ceiling::Bytes(1024);
+        disc_library::memory_budget::set_shared_config(tight);
+        let err = SceneSet::from_json(&make_large_scene())
+            .expect_err("Standard 1 KiB ceiling must refuse 8 KiB scene chroma_key.colours");
+        assert!(err.contains("Standard") && err.contains("ceiling"), "{err}");
+
+        let mut yolo = saved.clone();
+        yolo.mode = disc_library::memory_budget::ResourceMode::Yolo;
+        yolo.ceiling = disc_library::memory_budget::Ceiling::Bytes(1024);
+        disc_library::memory_budget::set_shared_config(yolo);
+        let parsed = SceneSet::from_json(&make_large_scene())
+            .expect("YOLO must remain uncapped for scene chroma_key.colours");
+        assert_eq!(
+            parsed.scenes[0].layers[0]
+                .chroma_key
+                .as_ref()
+                .unwrap()
+                .colours
+                .len(),
+            2048
+        );
+
+        disc_library::memory_budget::set_shared_config(saved);
     }
 }

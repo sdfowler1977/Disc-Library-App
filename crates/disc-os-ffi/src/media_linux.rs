@@ -44,6 +44,209 @@ pub enum EncoderInterface {
     GraphicsInterface,
 }
 
+impl EncoderInterface {
+    /// Neutral interface label without vendor or product names.
+    pub fn neutral_label(self) -> &'static str {
+        match self {
+            EncoderInterface::Nvenc => "hardware-media",
+            EncoderInterface::DriverLibrary => "driver-video",
+            EncoderInterface::GraphicsInterface => "graphics-video",
+        }
+    }
+}
+
+/// Platform hardware live video encoder façade over available Linux hardware
+/// media interfaces, returning neutral backend labels and verified bitstreams.
+pub enum PlatformLiveVideoEncoder {
+    DiscreteMedia(NvencLiveVideoEncoder),
+    GraphicsVideo(crate::vulkan_video::VulkanVideoLiveEncoder),
+    DriverVideo(VaapiLiveVideoEncoder),
+}
+
+impl PlatformLiveVideoEncoder {
+    /// Probe and open the first compatible hardware video encoder on this host
+    /// that produces a valid codec configuration record of at least `min_cfg_len`
+    /// bytes. Returns the freshly opened encoder alongside its config record.
+    pub fn open_probed_codec(
+        codec: VideoCodec,
+        pixel_format: PixelFormat,
+        width: u32,
+        height: u32,
+        fps: u32,
+        bitrate_kbps: u32,
+        gop: u32,
+        min_cfg_len: usize,
+    ) -> Option<(Self, Vec<u8>)> {
+        fn probe_hw<E>(
+            enc: &mut E,
+            width: u32,
+            height: u32,
+            fps: u32,
+            min_cfg_len: usize,
+            initial: Option<Vec<u8>>,
+            encode_fn: impl Fn(
+                &mut E,
+                &[u8],
+                u64,
+                u64,
+                bool,
+            ) -> Result<Vec<crate::h264_annexb::EncodedVideoFrame>, String>,
+            flush_fn: impl Fn(&mut E) -> Result<Vec<crate::h264_annexb::EncodedVideoFrame>, String>,
+        ) -> Option<Vec<u8>> {
+            if let Some(cfg) = initial.filter(|c| c.len() >= min_cfg_len) {
+                return Some(cfg);
+            }
+            let y_len = (width as usize) * (height as usize);
+            let mut probe_nv12 = vec![16u8; y_len + y_len / 2];
+            probe_nv12[y_len..].fill(128);
+            let dur_us = (1_000_000u64 / u64::from(fps.max(1))).max(1);
+            for i in 0..4u64 {
+                if let Ok(frames) = encode_fn(enc, &probe_nv12, i * dur_us, dur_us, i == 0) {
+                    if let Some(cfg) = frames
+                        .into_iter()
+                        .find_map(|fr| fr.config_record)
+                        .filter(|c| c.len() >= min_cfg_len)
+                    {
+                        return Some(cfg);
+                    }
+                }
+            }
+            flush_fn(enc).ok().and_then(|frames| {
+                frames
+                    .into_iter()
+                    .find_map(|fr| fr.config_record)
+                    .filter(|c| c.len() >= min_cfg_len)
+            })
+        }
+
+        // 1. Discrete hardware media encoder
+        if let Ok(mut enc) =
+            NvencLiveVideoEncoder::open_codec(codec, pixel_format, width, height, fps, bitrate_kbps, gop)
+        {
+            let initial = enc.config_record();
+            if let Some(cfg) = probe_hw(
+                &mut enc,
+                width,
+                height,
+                fps,
+                min_cfg_len,
+                initial,
+                |e, nv, pts, dur, k| e.encode_frame(nv, pts, dur, k),
+                |e| e.flush_frames(),
+            ) {
+                drop(enc);
+                if let Ok(fresh) = NvencLiveVideoEncoder::open_codec(
+                    codec,
+                    pixel_format,
+                    width,
+                    height,
+                    fps,
+                    bitrate_kbps,
+                    gop,
+                ) {
+                    return Some((Self::DiscreteMedia(fresh), cfg));
+                }
+            }
+        }
+
+        // 2. Graphics interface hardware video encoder
+        if let Ok(mut enc) = crate::vulkan_video::VulkanVideoLiveEncoder::open_codec(
+            codec,
+            pixel_format,
+            width,
+            height,
+            fps,
+            bitrate_kbps,
+            gop,
+        ) {
+            if let Some(cfg) = probe_hw(
+                &mut enc,
+                width,
+                height,
+                fps,
+                min_cfg_len,
+                None,
+                |e, nv, pts, dur, k| e.encode_frame(nv, pts, dur, k),
+                |e| e.flush_frames(),
+            ) {
+                drop(enc);
+                if let Ok(fresh) = crate::vulkan_video::VulkanVideoLiveEncoder::open_codec(
+                    codec,
+                    pixel_format,
+                    width,
+                    height,
+                    fps,
+                    bitrate_kbps,
+                    gop,
+                ) {
+                    return Some((Self::GraphicsVideo(fresh), cfg));
+                }
+            }
+        }
+
+        // 3. Driver library hardware video encoder
+        if let Ok(mut enc) =
+            VaapiLiveVideoEncoder::open_codec(codec, pixel_format, width, height, fps, bitrate_kbps, gop)
+        {
+            if let Some(cfg) = probe_hw(
+                &mut enc,
+                width,
+                height,
+                fps,
+                min_cfg_len,
+                None,
+                |e, nv, pts, dur, k| e.encode_frame(nv, pts, dur, k),
+                |e| e.flush_frames(),
+            ) {
+                drop(enc);
+                if let Ok(fresh) = VaapiLiveVideoEncoder::open_codec(
+                    codec,
+                    pixel_format,
+                    width,
+                    height,
+                    fps,
+                    bitrate_kbps,
+                    gop,
+                ) {
+                    return Some((Self::DriverVideo(fresh), cfg));
+                }
+            }
+        }
+
+        None
+    }
+
+    pub fn backend_label(&self) -> &'static str {
+        match self {
+            Self::DiscreteMedia(_) => "hardware-media",
+            Self::GraphicsVideo(_) => "graphics-video",
+            Self::DriverVideo(_) => "driver-video",
+        }
+    }
+
+    pub fn encode_frame(
+        &mut self,
+        nv12: &[u8],
+        pts_us: u64,
+        dur_us: u64,
+        force_keyframe: bool,
+    ) -> Result<Vec<crate::h264_annexb::EncodedVideoFrame>, String> {
+        match self {
+            Self::DiscreteMedia(enc) => enc.encode_frame(nv12, pts_us, dur_us, force_keyframe),
+            Self::GraphicsVideo(enc) => enc.encode_frame(nv12, pts_us, dur_us, force_keyframe),
+            Self::DriverVideo(enc) => enc.encode_frame(nv12, pts_us, dur_us, force_keyframe),
+        }
+    }
+
+    pub fn flush_frames(&mut self) -> Result<Vec<crate::h264_annexb::EncodedVideoFrame>, String> {
+        match self {
+            Self::DiscreteMedia(enc) => enc.flush_frames(),
+            Self::GraphicsVideo(enc) => enc.flush_frames(),
+            Self::DriverVideo(enc) => enc.flush_frames(),
+        }
+    }
+}
+
 /// One encoder the machine's driver stack offers.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct EncoderFamily {
@@ -2707,17 +2910,8 @@ impl VaapiLiveVideoEncoder {
                 let main10 = self.pixel_format == PixelFormat::P010;
                 let order_hint = if is_idr { 0u8 } else { (self.frame_idx & 0x7F) as u8 };
                 let refresh_flags: u8 = if is_idr { 0xFF } else { 0x01 };
-                let pixels_per_sec =
-                    u64::from(self.width) * u64::from(self.height) * u64::from(self.fps.max(1));
-                let seq_level_idx: u8 = if pixels_per_sec > 267_386_880 {
-                    13
-                } else if pixels_per_sec > 133_693_440 {
-                    12
-                } else if pixels_per_sec > 66_846_720 {
-                    9
-                } else {
-                    8
-                };
+                let seq_level_idx: u8 =
+                    crate::h264_annexb::av1_level_idx(self.width, self.height, self.fps) as u8;
                 if is_idr {
                     let seq_obu = crate::h264_annexb::build_vaapi_av1_seq_header_obu(
                         main10,

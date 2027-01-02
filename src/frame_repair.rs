@@ -24,7 +24,7 @@ use std::fs::File;
 use std::path::Path;
 
 use crate::media_pipeline::{
-    aac, ac3, analysis, cleanup,
+    aac, ac3, cleanup,
     compute::{parallel_for, SyncPtr},
     h264::{DecodedYuvFrame, H264EncoderConfig, H264FieldOrder, RealH264Encoder},
     mp4::{self, AudioTrackSpec, Mp4Writer},
@@ -103,7 +103,7 @@ pub(crate) fn decode_boundary_frames(
     if !from_tail {
         let mut first: Option<DecodedYuvFrame> = None;
         let mut second: Option<DecodedYuvFrame> = None;
-        analysis::stream_ordered_avc_frames_from(&mut file, video, 0, |_idx, frame| {
+        crate::media_pipeline::video_track::stream_ordered_avc_frames_from(&mut file, video, 0, |_idx, frame| {
             if first.is_none() {
                 first = Some(frame);
                 Ok(true)
@@ -124,7 +124,7 @@ pub(crate) fn decode_boundary_frames(
         .unwrap_or(0);
     let mut prev: Option<DecodedYuvFrame> = None;
     let mut last: Option<DecodedYuvFrame> = None;
-    analysis::stream_ordered_avc_frames_from(&mut file, video, start, |_idx, frame| {
+    crate::media_pipeline::video_track::stream_ordered_avc_frames_from(&mut file, video, start, |_idx, frame| {
         prev = last.take();
         last = Some(frame);
         Ok(true)
@@ -445,14 +445,14 @@ pub(crate) fn synthesize_gap_frames(
 
             // Restore crisp edge micro-contrast attenuated by bilinear subpixel warping.
             cleanup::cas_luma(&mut out_y, w, h, 0.25);
-            frames.push(DecodedYuvFrame {
-                width: w,
-                height: h,
-                y: out_y,
-                u: out_u,
-                v: out_v,
-                field_order: H264FieldOrder::Unknown,
-            });
+            frames.push(DecodedYuvFrame::from_8bit_420(
+                w,
+                h,
+                out_y,
+                out_u,
+                out_v,
+                H264FieldOrder::Unknown,
+            ));
         }
         return (frames, GapBridgeKind::MotionInterpolated, mean_bidir_mad);
     }
@@ -535,14 +535,14 @@ pub(crate) fn synthesize_gap_frames(
             }
         }
 
-        frames.push(DecodedYuvFrame {
-            width: w,
-            height: h,
-            y: out_y,
-            u: out_u,
-            v: out_v,
-            field_order: H264FieldOrder::Unknown,
-        });
+        frames.push(DecodedYuvFrame::from_8bit_420(
+            w,
+            h,
+            out_y,
+            out_u,
+            out_v,
+            H264FieldOrder::Unknown,
+        ));
     }
     (frames, GapBridgeKind::SceneCutDissolve, mean_bidir_mad)
 }
@@ -601,7 +601,7 @@ pub(crate) fn render_ai_gap_bridge(
     let mut enc_cfg = H264EncoderConfig::new(left.width, left.height, fps, bitrate_kbps);
     ProTuning::load_active().apply_to_h264(&mut enc_cfg);
     let mut encoder = RealH264Encoder::with_config(enc_cfg);
-    let topology = crate::media_pipeline::active_topology(false);
+    let topology = crate::media_pipeline::active_topology(crate::overrides::accelerators_enabled());
 
     let mut writer = Mp4Writer::create(
         bridge_mp4,
@@ -735,14 +735,7 @@ mod tests {
                 }
             }
         }
-        DecodedYuvFrame {
-            width: w,
-            height: h,
-            y,
-            u,
-            v,
-            field_order: H264FieldOrder::Unknown,
-        }
+        DecodedYuvFrame::from_8bit_420(w, h, y, u, v, H264FieldOrder::Unknown)
     }
 
     fn luma_psnr(a: &[u8], b: &[u8]) -> f64 {
@@ -792,22 +785,22 @@ mod tests {
     #[test]
     fn hard_scene_cut_uses_cinematic_dissolve_without_artifacts() {
         let (w, h) = (160, 96);
-        let left = DecodedYuvFrame {
-            width: w,
-            height: h,
-            y: vec![24u8; w * h],
-            u: vec![90u8; (w / 2) * (h / 2)],
-            v: vec![160u8; (w / 2) * (h / 2)],
-            field_order: H264FieldOrder::Unknown,
-        };
-        let right = DecodedYuvFrame {
-            width: w,
-            height: h,
-            y: vec![210u8; w * h],
-            u: vec![160u8; (w / 2) * (h / 2)],
-            v: vec![95u8; (w / 2) * (h / 2)],
-            field_order: H264FieldOrder::Unknown,
-        };
+        let left = DecodedYuvFrame::from_8bit_420(
+            w,
+            h,
+            vec![24u8; w * h],
+            vec![90u8; (w / 2) * (h / 2)],
+            vec![160u8; (w / 2) * (h / 2)],
+            H264FieldOrder::Unknown,
+        );
+        let right = DecodedYuvFrame::from_8bit_420(
+            w,
+            h,
+            vec![210u8; w * h],
+            vec![160u8; (w / 2) * (h / 2)],
+            vec![95u8; (w / 2) * (h / 2)],
+            H264FieldOrder::Unknown,
+        );
         let (synth, kind, _mad) = synthesize_gap_frames(&left, None, &right, None, 5);
         assert_eq!(synth.len(), 5);
         assert_eq!(kind, GapBridgeKind::SceneCutDissolve);
@@ -886,7 +879,7 @@ mod tests {
         )
         .expect("concat succeeds");
 
-        let decoded = analysis::count_decoded_frames(&joined).expect("every frame decodes");
+        let decoded = crate::media_pipeline::video_track::count_decoded_frames(&joined).expect("every frame decodes");
         assert_eq!(decoded, 12 + 65 + 12);
 
         // Verify 5.1 AC-3 audio stays aligned with exact 23.976 fps video timeline.

@@ -56,7 +56,7 @@ mod media_pipeline {
 //! Pure-Rust media pipeline: probe, decode, encode, mux.
 //!
 //! Everything the rip, convert, mux and probe stages need runs inside this
-//! process. No stage spawns `ffmpeg` or `ffprobe`; the codecs below are owned
+//! process. No stage spawns external media or probe executables; the codecs below are owned
 //! Rust implementations and the only operating-system calls live in
 //! `disc-os-ffi`, where the unsafe code is isolated.
 //!
@@ -90,18 +90,41 @@ mod media_pipeline {
     pub mod containers;
     #[path = "../../src/media_pipeline/deinterlace.rs"]
     pub mod deinterlace;
+    #[path = "../../src/media_pipeline/vc3_mezzanine.rs"]
+    pub mod vc3_mezzanine;
+    #[path = "../../src/media_pipeline/vc3_tables.rs"]
+    pub mod vc3_tables;
     #[path = "../../src/media_pipeline/ffv1.rs"]
     pub mod ffv1;
     #[path = "../../src/media_pipeline/h264.rs"]
     pub mod h264;
+    #[allow(dead_code)]
+    #[path = "../../src/media_pipeline/av1_cdf.rs"]
+    pub mod av1_cdf;
+    #[allow(dead_code)]
+    #[path = "../../src/media_pipeline/av1_dsp.rs"]
+    pub mod av1_dsp;
+    #[allow(dead_code)]
+    #[path = "../../src/media_pipeline/av1.rs"]
+    pub mod av1;
+    #[path = "../../src/media_pipeline/av1_comparison_codec.rs"]
+    pub mod av1_comparison_codec;
+    #[path = "../../src/media_pipeline/av1_cpu.rs"]
+    pub mod av1_cpu;
+    #[path = "../../src/media_pipeline/av1_tables.rs"]
+    pub(crate) mod av1_tables;
+    #[path = "../../src/media_pipeline/hardware_decode.rs"]
+    pub mod hardware_decode;
+    #[path = "../../src/media_pipeline/hw_decode.rs"]
+    pub mod hw_decode;
     #[path = "../../src/media_pipeline/h264_cabac.rs"]
     mod h264_cabac;
     #[path = "../../src/media_pipeline/h264_deblock.rs"]
     mod h264_deblock;
     #[path = "../../src/media_pipeline/legacy.rs"]
     pub mod legacy;
-    #[path = "../../src/media_pipeline/prores.rs"]
-    pub mod prores;
+    #[path = "../../src/media_pipeline/vc3.rs"]
+    pub mod vc3;
     #[path = "../../src/media_pipeline/metadata.rs"]
     pub mod metadata;
     #[path = "../../src/media_pipeline/mkv.rs"]
@@ -120,10 +143,15 @@ mod media_pipeline {
     pub mod picture_clock;
     #[path = "../../src/media_pipeline/profile.rs"]
     pub mod profile;
+    #[path = "../../src/media_pipeline/rdd36.rs"]
+    pub mod rdd36;
+    pub use rdd36 as prores;
     #[path = "../../src/media_pipeline/ps.rs"]
     pub mod ps;
     #[path = "../../src/media_pipeline/quality.rs"]
     pub mod quality;
+    #[path = "../../src/media_pipeline/reframe.rs"]
+    pub mod reframe;
     #[path = "../../src/media_pipeline/scale.rs"]
     pub mod scale;
     #[path = "../../src/media_pipeline/transport.rs"]
@@ -132,6 +160,8 @@ mod media_pipeline {
     pub mod source;
     #[path = "../../src/media_pipeline/types.rs"]
     pub mod types;
+    #[path = "../../src/media_pipeline/video_track.rs"]
+    pub mod video_track;
     #[path = "../../src/media_pipeline/vorbis.rs"]
     pub mod vorbis;
     #[path = "../../src/media_pipeline/vp8.rs"]
@@ -144,7 +174,7 @@ mod media_pipeline {
 pub use source::{probe, SourceKind};
 pub use types::{MarkerSpan, MediaTags};
 // The legacy footage shim decodes AAC through the pipeline-level name.
-#[cfg(windows)]
+#[allow(unused_imports)]
 pub use aac_lc::decode_audio;
 
 use types::MemoryPolicy;
@@ -180,6 +210,16 @@ mod topology;
 pub use topology::{active_memory_policy, active_topology};
 
 type R<T> = Result<T, String>;
+
+/// The engine that treats each decoded picture.
+///
+/// The engine is handed the luma, the two chroma planes and the geometry of
+/// the picture at the size of the source, and answers with the three planes
+/// that are written. It is the directional relief, and it keeps the size of
+/// the picture it is handed.
+pub type PictureHook = Box<
+    dyn FnMut(&[u8], &[u8], &[u8], usize, usize) -> Result<(Vec<u8>, Vec<u8>, Vec<u8>), String>,
+>;
 
 /// What to encode and how.
 pub struct EncodeRequest<'a> {
@@ -238,6 +278,18 @@ pub struct EncodeRequest<'a> {
     /// source, and returns the picture that is encoded. The picture it
     /// returns sets the size of the output.
     pub neural: Option<&'a mut dyn FnMut(&[u8], usize, usize, usize, usize) -> R<Vec<u8>>>,
+    /// The engine that decides what part of each picture is kept.
+    ///
+    /// The engine is given each decoded picture at the size of the source and
+    /// answers with the part of it the delivery keeps. It is the automatic
+    /// reframe, and it never lets the delivery carry a black bar.
+    pub reframe: Option<reframe::ReframeHook>,
+    /// The engine that treats each decoded picture.
+    ///
+    /// The engine is given each decoded picture at the size of the source and
+    /// answers with the picture that is written. It is the directional
+    /// relief, and it keeps the size of the picture it is handed.
+    pub picture_hook: Option<PictureHook>,
     /// Called with the fraction of the source that has been read.
     pub progress: &'a mut dyn FnMut(f32) -> R<()>,
 }
@@ -310,6 +362,8 @@ struct PictureState<'a> {
     detail_enabled: bool,
     grain: Option<grain_dither::Settings>,
     neural: Option<&'a mut dyn FnMut(&[u8], usize, usize, usize, usize) -> R<Vec<u8>>>,
+    reframe: Option<reframe::ReframeHook>,
+    picture_hook: Option<PictureHook>,
     rescale: scale::Scratch,
     out_y: Vec<u8>,
     out_u: Vec<u8>,
@@ -324,11 +378,34 @@ impl<'a> PictureState<'a> {
             detail_enabled: detail,
             grain,
             neural,
+            reframe: None,
+            picture_hook: None,
             rescale: scale::Scratch::new(),
             out_y: Vec::new(),
             out_u: Vec::new(),
             out_v: Vec::new(),
         }
+    }
+
+    /// Carry a reframe engine with the pictures.
+    ///
+    /// The engine decides what part of each picture is kept. It is given the
+    /// picture at the size of the source and answers before the picture is
+    /// cleaned up, scaled or written.
+    fn with_reframe(mut self, reframe: Option<reframe::ReframeHook>) -> Self {
+        self.reframe = reframe;
+        self
+    }
+
+    /// Carry a picture engine with the pictures.
+    ///
+    /// The engine treats each decoded picture. It is given the picture at
+    /// the size of the source and answers before the picture is cleaned up,
+    /// scaled or written, so the treatment it casts lands on the picture the
+    /// delivery carries.
+    fn with_picture_hook(mut self, picture_hook: Option<PictureHook>) -> Self {
+        self.picture_hook = picture_hook;
+        self
     }
 }
 
@@ -459,8 +536,8 @@ fn prepare<'s>(
     luma_in: &[u8],
     cb_in: &[u8],
     cr_in: &[u8],
-    source_width: usize,
-    source_height: usize,
+    mut source_width: usize,
+    mut source_height: usize,
     width: usize,
     height: usize,
     pad: Option<(usize, usize)>,
@@ -469,6 +546,58 @@ fn prepare<'s>(
     resampler: scale::Resampler,
     state: &'s mut PictureState,
 ) -> R<(&'s [u8], &'s [u8], &'s [u8])> {
+    // The reframe engine decides what part of the picture is kept before
+    // anything else looks at it, so the clean-up, the scale and the write all
+    // work on the part of the picture the delivery carries.
+    let plan = match state.reframe.as_mut() {
+        Some(reframe) => reframe(luma_in, cb_in, cr_in, source_width, source_height)?,
+        None => reframe::ReframePlan::Keep,
+    };
+    let mut cut_planes: Option<(Vec<u8>, Vec<u8>, Vec<u8>)> = None;
+    if let reframe::ReframePlan::Crop {
+        x,
+        y,
+        width: cut_width,
+        height: cut_height,
+    } = plan
+    {
+        cut_planes = Some(reframe::crop_yuv420(
+            luma_in,
+            cb_in,
+            cr_in,
+            source_width,
+            source_height,
+            x,
+            y,
+            cut_width,
+            cut_height,
+        )?);
+        source_width = cut_width;
+        source_height = cut_height;
+    }
+    let (luma_in, cb_in, cr_in): (&[u8], &[u8], &[u8]) = match &cut_planes {
+        Some((luma, cb, cr)) => (luma, cb, cr),
+        None => (luma_in, cb_in, cr_in),
+    };
+    // The picture engine treats the picture before the clean-up, the scale
+    // and the write, so the treatment it casts lands on the picture the
+    // delivery carries.
+    let mut treated_planes: Option<(Vec<u8>, Vec<u8>, Vec<u8>)> = None;
+    let mut hook = state.picture_hook.take();
+    if let Some(picture_hook) = hook.as_mut() {
+        treated_planes = Some(picture_hook(
+            luma_in,
+            cb_in,
+            cr_in,
+            source_width,
+            source_height,
+        )?);
+    }
+    state.picture_hook = hook;
+    let (luma_in, cb_in, cr_in): (&[u8], &[u8], &[u8]) = match &treated_planes {
+        Some((luma, cb, cr)) => (luma, cb, cr),
+        None => (luma_in, cb_in, cr_in),
+    };
     // Avoid pre-upscale sharpening halos when upscaling (neural SR or HD/4K CAS
     // restores crisp edges cleanly at the target resolution after scaling).
     let post_cas_active =
@@ -512,6 +641,75 @@ fn prepare<'s>(
         ),
         _ => (width, height, 0, 0),
     };
+    let filled_blur_radius = match plan {
+        reframe::ReframePlan::Filled => Some(0usize),
+        reframe::ReframePlan::FilledWithRadius { radius } => Some(radius),
+        _ => None,
+    };
+    if let Some(blur_radius) = filled_blur_radius {
+        // The picture keeps its own shape and the shape it is written at is
+        // filled around it with a blurred copy of the picture, so the delivery
+        // never carries a black bar.
+        if source_height < 720 && final_h >= 720 {
+            color::bt601_to_bt709_yuv420p(&mut luma, &mut cb, &mut cr, source_width, source_height);
+        }
+        let (active_width, active_height) =
+            reframe::fit_inside(source_width, source_height, width, height);
+        let (active_luma, active_cb, active_cr) = if let Some(neural) = state.neural.as_mut() {
+            let rgb = if source_height >= 720 {
+                color::yuv420p_bt709_to_rgb24(&luma, &cb, &cr, source_width, source_height)?
+            } else {
+                color::yuv420p_to_rgb24(&luma, &cb, &cr, source_width, source_height)?
+            };
+            let raised = neural(&rgb, source_width, source_height, active_width, active_height)?;
+            if raised.len() != active_width * active_height * 3 {
+                return Err("The neural engine returned the wrong picture size".into());
+            }
+            if active_height >= 720 {
+                color::rgb24_to_yuv420p_bt709(&raised, active_width, active_height)?
+            } else {
+                color::rgb24_to_yuv420p(&raised, active_width, active_height)?
+            }
+        } else {
+            scale::rescale_yuv420p(
+                topology,
+                resampler,
+                &luma,
+                &cb,
+                &cr,
+                source_width,
+                source_height,
+                active_width,
+                active_height,
+            )
+        };
+        let PictureState {
+            rescale,
+            out_y,
+            out_u,
+            out_v,
+            ..
+        } = state;
+        reframe::compose_filled_with_radius(
+            rescale,
+            resampler,
+            &luma,
+            &cb,
+            &cr,
+            source_width,
+            source_height,
+            (&active_luma, &active_cb, &active_cr),
+            active_width,
+            active_height,
+            final_w,
+            final_h,
+            blur_radius,
+            out_y,
+            out_u,
+            out_v,
+        );
+        return Ok((&state.out_y, &state.out_u, &state.out_v));
+    }
     if let Some(neural) = state.neural.as_mut() {
         // The neural engine works in colour, so the picture is turned into
         // colour for it and turned back again afterwards. Use BT.709 decode for
@@ -792,27 +990,22 @@ fn calibrate_block_in_movie(source: &Path, step: usize, frames: usize) -> R<usiz
         .iter()
         .find(|t| t.is_video())
         .ok_or("The file has no picture track")?;
-    if !matches!(video.codec.as_str(), "avc1" | "avc3") {
-        return Err("The file does not hold H.264 video".into());
+    if !matches!(video.codec.as_str(), "avc1" | "avc3" | "av01") {
+        return Err("The file does not hold H.264 or AV1 video".into());
     }
-    let mut decoder = BaselineH264Decoder::from_avcc(&video.avcc_record)?;
     let mut file = std::fs::File::open(source).map_err(|e| format!("Cannot read the file: {e}"))?;
     let mut samples: Vec<u8> = Vec::new();
     let mut taken = 0usize;
     let mut index = 0usize;
-    for sample_index in 0..video.sizes.len() {
-        let sample = mp4::read_sample(&mut file, video, sample_index)?;
-        let frame = decoder.decode_avcc_sample(&sample)?;
+    analysis::stream_ordered_video_frames(&mut file, video, |_, frame| {
         index += 1;
         if step > 1 && index % step == 0 {
-            continue;
+            return Ok(true);
         }
         measure_block(&mut samples, &frame.y, frame.width, frame.height);
         taken += 1;
-        if taken >= frames.max(1) || samples.len() >= 320 * 240 * 4 * 4 {
-            break;
-        }
-    }
+        Ok(!(taken >= frames.max(1) || samples.len() >= 320 * 240 * 4 * 4))
+    })?;
     if samples.len() < 320 * 240 * 4 {
         return Err("No frames available to check for blocking".into());
     }
@@ -940,6 +1133,7 @@ fn encode_with_pool_inner(
                 || request.grain.is_some()
                 || request.cleanup != cleanup::Cleanup::default()
                 || request.pad.is_some()
+                || request.reframe.is_some()
                 || mp4::read_tracks(request.source).ok().is_some_and(|tracks| {
                     tracks.iter().find(|t| t.is_video()).is_some_and(|v| {
                         output_size(request, (v.width, v.height))
@@ -1339,7 +1533,9 @@ fn encode_program_stream(
         (None, None)
     };
 
-    let mut state = PictureState::new(request.detail, request.grain.clone(), request.neural.take());
+    let mut state = PictureState::new(request.detail, request.grain.clone(), request.neural.take())
+        .with_reframe(request.reframe.take())
+        .with_picture_hook(request.picture_hook.take());
     let source_path = request.source.to_path_buf();
     let audio_stream = effective_audio_stream;
     let deinterlace = request.deinterlace;
@@ -2520,7 +2716,9 @@ fn encode_mpeg2_elementary(request: &mut EncodeRequest) -> R<String> {
     writer.set_video_config(encoder.avcc_record());
 
     let mut reader = Mpeg2Reader::new();
-    let mut state = PictureState::new(request.detail, request.grain.clone(), request.neural.take());
+    let mut state = PictureState::new(request.detail, request.grain.clone(), request.neural.take())
+        .with_reframe(request.reframe.take())
+        .with_picture_hook(request.picture_hook.take());
     let mut pictures = Pictures::new(request.deinterlace);
     let mut frame_index = 0u64;
     let mut pictures_written = 0u64;
@@ -2631,11 +2829,13 @@ fn encode_movie(
         .iter()
         .find(|t| t.is_video())
         .ok_or("The movie has no video track")?;
-    if !matches!(video.codec.as_str(), "avc1" | "avc3") {
-        return Err("The movie does not hold H.264 video".into());
+    if !matches!(video.codec.as_str(), "avc1" | "avc3" | "av01") {
+        return Err("The movie does not hold H.264 or AV1 video".into());
     }
-    let sound = tracks.iter().find(|t| t.handler == *b"soun");
-    if let Some(track) = sound {
+    // Every sound track is carried over, so a movie that holds more than one
+    // language keeps all of them.
+    let sounds: Vec<&mp4::Mp4Track> = tracks.iter().filter(|t| t.is_audio()).collect();
+    for track in &sounds {
         if track.codec == "mp4a" {
             aac_lc::validate_aac_lc_config(track.aac_config())?;
         }
@@ -2671,12 +2871,14 @@ fn encode_movie(
     )?;
     writer.set_picture_rate(video.timescale, video.sample_delta)?;
     writer.set_video_config(encoder.avcc_record());
-    let mut mp2_aac_encoder = None;
-    let audio_track = sound.map(|track| {
+    let mut mp2_aac_encoders: Vec<Option<aac::AacEncoder>> = Vec::new();
+    let mut audio_tracks: Vec<usize> = Vec::new();
+    for track in &sounds {
+        let mut mp2_aac_encoder: Option<aac::AacEncoder> = None;
         let spec = if track.is_ac3 {
             AudioTrackSpec::ac3(
                 "Stereo",
-                *b"eng",
+                track.language,
                 track.sample_rate.max(1),
                 track.channels.max(1),
             )
@@ -2693,18 +2895,19 @@ fn encode_movie(
             let enc = aac::AacEncoder::new(out_rate, out_ch, 192);
             let asc = enc.audio_specific_config();
             mp2_aac_encoder = Some(enc);
-            AudioTrackSpec::aac("Stereo", *b"eng", out_rate, out_ch, asc)
+            AudioTrackSpec::aac("Stereo", track.language, out_rate, out_ch, asc)
         } else {
             AudioTrackSpec::aac(
                 "Stereo",
-                *b"eng",
+                track.language,
                 track.sample_rate.max(1),
                 track.channels.max(1),
                 track.audio_specific_config,
             )
         };
-        writer.add_audio(spec)
-    });
+        mp2_aac_encoders.push(mp2_aac_encoder);
+        audio_tracks.push(writer.add_audio(spec));
+    }
     let mut file = std::fs::File::open(request.source)
         .map_err(|e| format!("Cannot read the movie: {e}"))?;
     let mut pool_temporal = pool.map(|p| p.new_temporal());
@@ -2728,12 +2931,14 @@ fn encode_movie(
         } else {
             None
         };
-    let mut state = PictureState::new(request.detail, request.grain.clone(), neural_cb);
+    let mut state = PictureState::new(request.detail, request.grain.clone(), neural_cb)
+        .with_reframe(request.reframe.take())
+        .with_picture_hook(request.picture_hook.take());
     let total = video.sizes.len().max(1) as f32;
     let mut pictures_written = 0u64;
     let cleanup = request.cleanup;
     let resampler = request.resampler;
-    analysis::stream_ordered_avc_frames(&mut file, video, |index, frame| {
+    analysis::stream_ordered_video_frames(&mut file, video, |index, frame| {
         let (y, u, v) = prepare(
             &frame.y,
             &frame.u,
@@ -2754,14 +2959,16 @@ fn encode_movie(
             encoder.encode_yuv420p(&topology, &y, &u, &v, pts_us, keyframe);
         writer.write_video_sample(&encoded.avcc_sample, encoded.keyframe)?;
         pictures_written += 1;
-        request.progress(index as f32 / total)?;
+        request.progress((index as f32 / total).min(1.0))?;
         Ok(true)
     })?;
     if pictures_written == 0 {
         return Err("No pictures could be decoded from the source".into());
     }
-    if let (Some(track_index), Some(track)) = (audio_track, sound) {
-        if let Some(aac_enc) = mp2_aac_encoder {
+    for (position, track) in sounds.iter().enumerate() {
+        let track = *track;
+        let track_index = audio_tracks[position];
+        if let Some(aac_enc) = mp2_aac_encoders[position].take() {
             let mut bytes = Vec::new();
             for index in 0..track.sizes.len() {
                 bytes.extend(mp4::read_sample(&mut file, track, index)?);
@@ -2959,7 +3166,9 @@ fn encode_matroska_from(
         } else {
             None
         };
-    let mut state = PictureState::new(request.detail, request.grain.clone(), neural_cb);
+    let mut state = PictureState::new(request.detail, request.grain.clone(), neural_cb)
+        .with_reframe(request.reframe.take())
+        .with_picture_hook(request.picture_hook.take());
     let cleanup = request.cleanup;
     let resampler = request.resampler;
 
@@ -3208,7 +3417,15 @@ fn remux_mp4(request: &mut EncodeRequest) -> R<String> {
         &tags,
         &src_chapters,
     )?;
-    writer.set_video_config(video.avcc_record.clone());
+    if video.timescale > 0 && video.sample_delta > 0 {
+        writer.set_picture_rate(video.timescale, video.sample_delta)?;
+    }
+    match video.codec.as_str() {
+        "av01" => writer.set_video_codec(*b"av01", *b"av1C", video.avcc_record.clone()),
+        "hvc1" => writer.set_video_codec(*b"hvc1", *b"hvcC", video.avcc_record.clone()),
+        "hev1" => writer.set_video_codec(*b"hev1", *b"hvcC", video.avcc_record.clone()),
+        _ => writer.set_video_config(video.avcc_record.clone()),
+    }
     let audio_track = audio.map(|track| {
         let spec = if track.is_ac3 {
             AudioTrackSpec::ac3(
@@ -3261,84 +3478,20 @@ fn remux_mp4(request: &mut EncodeRequest) -> R<String> {
     ))
 }
 
-/// Decode the pictures of a source and hand them out one at a time.
-///
-/// The pictures are scaled to fit a 640 by 360 frame, which is the shape the
-/// preview surface expects. The callback is given the picture, the size the
-/// picture carries and the time it appears at, and returns false to stop the
-/// preview. The size travels with the picture because a picture that keeps a
-/// ratio other than the frame's is smaller than the frame, and a surface that
-/// does not know the size would read past the end of the picture.
-pub fn preview_stream(
-    source: &Path,
-    mut frame: impl FnMut(Vec<u32>, (u32, u32), i64) -> bool,
+fn stream_preview_video_frames(
+    file: &mut std::fs::File,
+    video: &mp4::Mp4Track,
+    start: usize,
+    on_frame: impl FnMut(usize, h264::DecodedYuvFrame) -> R<bool>,
 ) -> R<()> {
-    if matches!(source::detect(source)?, SourceKind::Mp4) {
-        let tracks = mp4::read_tracks(source)?;
-        let video = tracks
-            .iter()
-            .find(|t| t.is_video() && matches!(t.codec.as_str(), "avc1" | "avc3"))
-            .ok_or("Preview requires an AVC picture track")?;
-        if video.sizes.is_empty() || video.timescale == 0 || video.sample_delta == 0 {
-            return Err("The movie has no timed pictures".into());
-        }
-        let mut file = std::fs::File::open(source).map_err(|e| e.to_string())?;
-        let topology = active_topology(false);
-        analysis::stream_ordered_avc_frames(&mut file, video, |index, picture| {
-            let (w, h) = fit(picture.width, picture.height);
-            let (y, u, v) = if (w, h) == (picture.width, picture.height) {
-                (picture.y, picture.u, picture.v)
-            } else {
-                scale::upscale_yuv420p(
-                    &topology, &picture.y, &picture.u, &picture.v,
-                    picture.width, picture.height, w, h,
-                )
-            };
-            let ticks = index as i128 * i128::from(video.sample_delta);
-            let ms = i64::try_from(ticks * 1000 / i128::from(video.timescale))
-                .map_err(|_| "Picture time exceeds the preview clock")?;
-            Ok(frame(to_rgba(&y, &u, &v, w, h), (w as u32, h as u32), ms))
-        })?;
-        return Ok(());
+    if matches!(video.codec.as_str(), "avc1" | "avc3") {
+        analysis::stream_ordered_avc_frames_from(file, video, start, on_frame)
+    } else {
+        analysis::stream_ordered_video_frames(file, video, on_frame)
     }
-    let es = read_video(source)?;
-    let fps = frame_rate(source::probe(source)?.fps).max(1);
-    let topology = active_topology(false);
-    let mut reader = Mpeg2Reader::new();
-    reader.push(&es);
-    reader.finish();
-    let mut index = 0i64;
-    loop {
-        let pictures = reader.next_pictures()?;
-        if pictures.is_empty() {
-            break;
-        }
-        for picture in pictures {
-            let (dw, dh) = fit(picture.width, picture.height);
-            let (y, u, v) = if dw == picture.width && dh == picture.height {
-                (picture.y, picture.cb, picture.cr)
-            } else {
-                scale::upscale_yuv420p(
-                    &topology,
-                    &picture.y,
-                    &picture.cb,
-                    &picture.cr,
-                    picture.width,
-                    picture.height,
-                    dw,
-                    dh,
-                )
-            };
-            let pixels = to_rgba(&y, &u, &v, dw, dh);
-            let at = index * 1000 / i64::from(fps);
-            if !frame(pixels, (dw as u32, dh as u32), at) {
-                return Ok(());
-            }
-            index += 1;
-        }
-    }
-    Ok(())
 }
+
+include!("../src/media_pipeline/preview_stream.rs");
 
 /// Read the video of a source into one elementary stream.
 fn read_video(source: &Path) -> R<Vec<u8>> {
@@ -3417,6 +3570,7 @@ mod active_topology_tests {
     #[test]
     fn active_topology_follows_standard_performance_and_yolo() {
         let _lock = crate::overrides::test_env_lock();
+        let _budget_lock = crate::memory_budget::shared_budget_test_lock();
         let saved = crate::memory_budget::shared_config();
         struct Restore(BudgetConfig);
         impl Drop for Restore {
@@ -3437,10 +3591,18 @@ mod active_topology_tests {
         crate::memory_budget::apply_shared_config(BudgetConfig::new(ResourceMode::Performance));
         let perf_topo = active_topology(false);
         assert_eq!(perf_topo.memory.policy, MemoryPolicy::Performance);
+        let expected_perf = perf_topo
+            .memory
+            .total_system_bytes
+            .saturating_sub(crate::memory_budget::DEFAULT_RESERVE_BYTES)
+            .max(perf_topo.memory.total_system_bytes / 2);
+        assert_eq!(perf_topo.memory.resident_ceiling_bytes, expected_perf);
         assert_eq!(
             perf_topo.memory.resident_ceiling_bytes,
             crate::memory_budget::shared_system_policy().system_ceiling()
         );
+        assert!(perf_topo.memory.resident_ceiling_bytes > std_topo.memory.resident_ceiling_bytes);
+        assert!(perf_topo.memory.resident_ceiling_bytes < perf_topo.memory.total_system_bytes);
 
         crate::memory_budget::apply_shared_config(BudgetConfig::new(ResourceMode::Yolo));
         let yolo_topo = active_topology(false);
@@ -3514,24 +3676,55 @@ mod native;
 #[cfg(windows)]
 #[path = "../src/capture.rs"]
 mod capture;
-#[cfg(windows)]
+#[allow(dead_code)]
+#[path = "../src/comparison.rs"]
+mod comparison;
+#[allow(dead_code)]
+#[path = "../src/post_save_verification.rs"]
+mod post_save_verification;
 #[path = "../src/capture_select.rs"]
 mod capture_select;
-#[cfg(windows)]
 #[path = "../src/mp4_mux.rs"]
 mod mp4_mux;
-#[cfg(windows)]
-#[path = "../src/replay_buffer.rs"]
-mod replay_buffer;
-#[cfg(windows)]
 #[path = "../src/streaming_backend/camera.rs"]
 mod streaming_backend;
+#[cfg(windows)]
+use disc_library::replay_buffer;
+
+#[cfg(windows)]
+#[test]
+fn legacy_hevc_intake_rejects_incomplete_parameter_sets() {
+    let incomplete = [0, 0, 0, 1, 0x40, 1];
+    assert!(legacy_footage::hevc::decode_annexb_timed(&incomplete).is_err());
+    assert!(legacy_footage::hevc::decode_hvcc_samples(&[1, 1], &[]).is_err());
+}
+
+static LIVE_VCAM_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[cfg(windows)]
+#[test]
+fn recorder_frames_reach_the_streaming_camera_ring() {
+    let _guard = LIVE_VCAM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    streaming_outputs::reset_live_vcam_ring();
+    let bgra = [11, 22, 33, 255].repeat(64 * 48);
+    let receipt = streaming_backend::publish_live_recorder_vcam_frame(1, 64, 48, 25, 40, &bgra)
+        .expect("recorder frame publishes through shared streaming camera ring");
+    assert!(receipt.accepted);
+    assert_eq!(receipt.frames_published, 1);
+    assert_eq!(receipt.width, 64);
+    assert_eq!(receipt.height, 48);
+    assert_eq!(receipt.pts_ms, 40);
+    streaming_outputs::reset_live_vcam_ring();
+}
+
 // The planner's full tree reaches the queue, playback and provider stack,
 // which this standalone harness does not carry. The weights lookup the
 // quality module needs is copied verbatim from the source file.
 mod planner {
     use crate::disc::R;
     use std::{fs, path::PathBuf};
+
+    include!("../src/audio_loudness.rs");
 
     #[cfg(windows)]
     pub fn classify(_prompt: &str) -> Result<serde_json::Value, String> {
@@ -3583,56 +3776,358 @@ mod queue {
             .map(std::path::PathBuf::from)
             .unwrap_or_else(|| std::env::temp_dir().join("disc-library-sota-e2e-capture-data"))
     }
+
+    #[cfg(windows)]
+    pub struct Config {
+        pub device: String,
+    }
+
+    #[cfg(windows)]
+    impl Config {
+        pub fn load() -> Self {
+            let saved = std::fs::read_to_string(home().join("settings")).unwrap_or_default();
+            let device = saved.lines().nth(12).filter(|value| !value.is_empty()).unwrap_or("cpu");
+            Self { device: device.to_owned() }
+        }
+    }
 }
 
 #[cfg(windows)]
 #[path = "../src/queue_device.rs"]
 mod queue_device;
 
-pub use disc_library::{layout_scaling, live_chapter_markers, settings_registry};
+// The capture tree reports its per-frame cost through the performance
+// monitor, which reads its levels from the settings registry through the
+// engine_cli stub this harness carries.
+#[path = "../src/capture_performance.rs"]
+mod capture_performance;
+
+pub use disc_library::{
+    audio_track_splitter, interchange_atoms, layout_scaling, live_chapter_markers, media_organizer,
+    monitor_picker, settings_registry, studio_compositor, tape_media, vhs_restore, web_page,
+};
+// The browser source resolves a redirect with the product's own URL rules,
+// and a camera layer registers the capture device behind it. The capture
+// studio sources are shared with the product, so the test build carries the
+// same two modules the product carries.
+pub use disc_library::stream_ingest;
 #[cfg(windows)]
-pub use disc_library::{monitor_picker, streaming_outputs, transport_srt};
+#[path = "../src/video_capture_device.rs"]
+mod video_capture_device;
+#[cfg(windows)]
+pub use disc_library::{
+    captions_engine, motion_graphics, playback_loops, streaming_outputs, transport_rist,
+    transport_srt,
+};
+
+#[cfg(windows)]
+#[path = "../src/captions_operation.rs"]
+mod captions_operation;
+#[cfg(windows)]
+#[path = "../src/caption_burn_in.rs"]
+mod caption_burn_in;
+#[cfg(windows)]
+#[path = "../src/private_data_redaction/live.rs"]
+mod private_data_redaction;
 
 #[cfg(windows)]
 #[path = "../src/stream.rs"]
 mod stream;
-#[cfg(windows)]
+// The recording sink derives an extra speech-boost track from the primary
+// audio, so the derivation ships with the container on every platform.
+#[allow(dead_code)]
 #[path = "../src/audio_mastering.rs"]
 mod audio_mastering;
+// The capture studio sources are shared with the product, and on Windows
+// the shared studio module reaches the dereverberation operation and its
+// media writer. The test build carries the same modules the product
+// carries, so the shared sources resolve exactly as they do in the app.
+// The dereverberation operation is carried by the readers module below,
+// and the memory budget comes from the library so both sides share one
+// ResourceMode type instead of a second path-loaded copy.
+#[allow(dead_code)]
+#[cfg(windows)]
+#[path = "../src/audio_io.rs"]
+mod audio_io;
+#[allow(dead_code)]
+#[cfg(windows)]
+#[path = "../src/conversion_resources.rs"]
+mod conversion_resources;
+#[allow(dead_code)]
+#[path = "../src/speech_boost.rs"]
+mod speech_boost;
 
 #[path = "../src/output_audit.rs"]
 mod output_audit;
 #[path = "../src/hevc_av1.rs"]
 mod hevc_av1;
+// The video track reaches the legacy HEVC syntax and decoder through the
+// library's hevc_root, so this harness carries the same root.
+#[path = "../src/legacy_footage"]
+mod hevc_root {
+    pub mod hevc;
+}
 #[path = "../src/crash_safe_mp4.rs"]
 mod crash_safe_mp4;
 #[path = "../src/container_recording.rs"]
 mod container_recording;
+#[path = "../src/recording_recovery_prompt.rs"]
+mod recording_recovery_prompt;
 use disc_library::recording_pause;
 
-#[cfg(windows)]
+#[allow(dead_code)]
 mod playback {
     use crate::disc::R;
     use serde_json::json;
     use std::{fs, path::Path};
     include!("../src/audio_route.rs");
 }
-#[cfg(windows)]
+#[allow(dead_code)]
 #[path = "../src/dvd_reader.rs"]
 mod dvd_reader;
-#[cfg(windows)]
+#[allow(dead_code)]
 #[path = "../src/css.rs"]
 mod css;
-#[cfg(windows)]
+// The legacy footage decoder uses explicit paths for its path-loaded children.
+// The dereverberation operation is carried here too: a module declared with a
+// file path resolves its children from that file's own directory, which would
+// send the media child to src/media.rs, while a directory-path module with
+// inline children keeps the product's stem-based child resolution, so the
+// media child lands in src/dereverberation exactly as it does in the app.
 #[path = "../src"]
 mod readers {
+    #[cfg(windows)]
+    pub mod ad_breaks;
+    #[cfg(windows)]
+    pub mod dereverberation;
+    #[allow(dead_code)]
     pub mod legacy_footage;
 }
 #[cfg(windows)]
+use readers::{ad_breaks, dereverberation};
 use readers::legacy_footage;
-#[cfg(windows)]
+#[allow(dead_code)]
+#[path = "../src/color_scopes.rs"]
+mod color_scopes;
+#[allow(dead_code)]
 #[path = "../src/footage.rs"]
 mod footage;
+#[cfg(windows)]
+#[path = "../src/subtitles_chapters.rs"]
+mod subtitles_chapters;
+#[cfg(windows)]
+mod scene_qc {
+    use crate::disc::R;
+
+    fn chroma_area(width: u32, height: u32) -> usize {
+        ((width + 1) as usize / 2) * ((height + 1) as usize / 2)
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub struct Picture {
+        pub width: u32,
+        pub height: u32,
+        pub luma: Vec<u8>,
+        pub cb: Vec<u8>,
+        pub cr: Vec<u8>,
+    }
+
+    impl Picture {
+        pub fn new(width: u32, height: u32, luma: Vec<u8>, cb: Vec<u8>, cr: Vec<u8>) -> R<Self> {
+            if width == 0 || height == 0 {
+                return Err("A picture needs a width and a height".into());
+            }
+            let area = width as usize * height as usize;
+            if luma.len() != area {
+                return Err(format!(
+                    "The luma plane carries {} bytes, the picture needs {area}",
+                    luma.len()
+                ));
+            }
+            let chroma = chroma_area(width, height);
+            if cb.len() != chroma || cr.len() != chroma {
+                return Err(format!(
+                    "A colour plane carries {} bytes, the picture needs {chroma}",
+                    cb.len().min(cr.len())
+                ));
+            }
+            Ok(Self {
+                width,
+                height,
+                luma,
+                cb,
+                cr,
+            })
+        }
+
+        pub fn solid(width: u32, height: u32, luma: u8) -> Self {
+            Self {
+                width,
+                height,
+                luma: vec![luma; width as usize * height as usize],
+                cb: vec![128; chroma_area(width, height)],
+                cr: vec![128; chroma_area(width, height)],
+            }
+        }
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct Run {
+        pub first: u32,
+        pub frames: u32,
+    }
+
+    impl Run {
+        pub fn last(&self) -> u32 {
+            self.first + self.frames - 1
+        }
+    }
+}
+#[cfg(windows)]
+mod scene_chapters {
+    use crate::scene_qc::{Picture, Run};
+
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub struct ChapterSettings {
+        pub histogram_bins: u32,
+        pub block_step: u32,
+        pub block_change_level: u8,
+        pub cut_distance_percent: u32,
+        pub cut_change_percent: u32,
+        pub cut_dominant_percent: u32,
+        pub fade_distance_percent: u32,
+        pub fade_min_frames: u32,
+        pub fade_total_level: u8,
+        pub window: u32,
+        pub cut_gap_frames: u32,
+        pub black_luma: u8,
+        pub black_spread: u8,
+        pub black_chroma: u8,
+        pub black_min_frames: u32,
+        pub silence_level: u32,
+        pub silence_min_frames: u32,
+        pub min_chapter_frames: u32,
+        pub trim_interior_black: bool,
+    }
+
+    impl Default for ChapterSettings {
+        fn default() -> Self {
+            Self {
+                histogram_bins: 32,
+                block_step: 8,
+                block_change_level: 12,
+                cut_distance_percent: 55,
+                cut_change_percent: 30,
+                cut_dominant_percent: 70,
+                fade_distance_percent: 12,
+                fade_min_frames: 3,
+                fade_total_level: 24,
+                window: 4,
+                cut_gap_frames: 4,
+                black_luma: 24,
+                black_spread: 12,
+                black_chroma: 12,
+                black_min_frames: 12,
+                silence_level: 1_000,
+                silence_min_frames: 188,
+                min_chapter_frames: 60,
+                trim_interior_black: false,
+            }
+        }
+    }
+
+    fn round_div(value: u64, count: u64) -> u32 {
+        if count == 0 {
+            return 0;
+        }
+        ((value * 2 + count) / (count * 2)) as u32
+    }
+
+    pub fn histogram(picture: &Picture, bins: u32) -> Vec<u32> {
+        let bins = bins.clamp(2, 256) as usize;
+        let mut counts = vec![0u32; bins];
+        for &value in &picture.luma {
+            let band = (value as usize) * bins / 256;
+            counts[band.min(bins - 1)] += 1;
+        }
+        counts
+    }
+
+    pub fn histogram_distance(first: &[u32], second: &[u32]) -> u32 {
+        let total_first: u64 = first.iter().map(|&v| u64::from(v)).sum();
+        let total_second: u64 = second.iter().map(|&v| u64::from(v)).sum();
+        if total_first == 0 || total_second == 0 {
+            return 0;
+        }
+        let shared: u64 = first
+            .iter()
+            .zip(second)
+            .map(|(&a, &b)| u64::from(a.min(b)))
+            .sum();
+        let ceiling = total_first.max(total_second);
+        round_div((ceiling - shared.min(ceiling)) * 100, ceiling)
+    }
+
+    pub fn mean_luma(picture: &Picture) -> u32 {
+        let sum: u64 = picture.luma.iter().map(|&v| u64::from(v)).sum();
+        round_div(sum, picture.luma.len() as u64)
+    }
+
+    pub fn is_black_picture(picture: &Picture, settings: &ChapterSettings) -> bool {
+        let mut floor = u8::MAX;
+        let mut ceiling = 0u8;
+        for &value in &picture.luma {
+            floor = floor.min(value);
+            ceiling = ceiling.max(value);
+        }
+        if mean_luma(picture) > u32::from(settings.black_luma)
+            || u32::from(ceiling) - u32::from(floor) > u32::from(settings.black_spread)
+        {
+            return false;
+        }
+        let du: u64 = picture
+            .cb
+            .iter()
+            .map(|&v| u64::from(v).abs_diff(128))
+            .sum();
+        let dv: u64 = picture
+            .cr
+            .iter()
+            .map(|&v| u64::from(v).abs_diff(128))
+            .sum();
+        let deviation = round_div(du + dv, (picture.cb.len() + picture.cr.len()) as u64);
+        deviation <= u32::from(settings.black_chroma)
+    }
+
+    pub(crate) fn runs_of(flags: impl Iterator<Item = bool>) -> Vec<Run> {
+        let mut runs = Vec::new();
+        let mut start: Option<u32> = None;
+        let mut len = 0;
+        for (index, flag) in flags.enumerate() {
+            len = index as u32 + 1;
+            if flag {
+                if start.is_none() {
+                    start = Some(index as u32);
+                }
+            } else if let Some(first) = start.take() {
+                runs.push(Run {
+                    first,
+                    frames: index as u32 - first,
+                });
+            }
+        }
+        if let Some(first) = start {
+            runs.push(Run {
+                first,
+                frames: len - first,
+            });
+        }
+        runs
+    }
+}
+#[cfg(all(test, windows))]
+#[path = "support/recorded_break.rs"]
+mod recorded_break;
 #[cfg(windows)]
 mod per_app_audio {
     #[path = "../../src/per_app_audio/source.rs"]
@@ -3653,6 +4148,10 @@ mod per_app_audio {
     }
 }
 
+#[cfg(windows)]
+#[path = "../src/game_capture.rs"]
+mod game_capture;
+
 mod engine_cli {
     pub fn runtime_settings() -> Result<disc_library::settings_registry::SettingsRegistry, String> {
         let path = crate::queue::home().join("studio.json");
@@ -3663,6 +4162,86 @@ mod engine_cli {
                 .map_err(|e| e.to_string())
         } else {
             Ok(disc_library::settings_registry::SettingsRegistry::new())
+        }
+    }
+
+    pub fn sync_memory_budget_settings() -> Result<(), String> {
+        let _ = runtime_settings()?;
+        Ok(())
+    }
+
+    pub(crate) fn load_streaming_outputs_secrets_snapshot(
+    ) -> Result<std::collections::BTreeMap<String, String>, String> {
+        Ok(std::collections::BTreeMap::new())
+    }
+
+    pub(crate) fn operation_input(
+        name: &str,
+        input: &str,
+        _gui: bool,
+    ) -> Result<serde_json::Value, String> {
+        let mut parsed: serde_json::Value =
+            serde_json::from_str(input).map_err(|e| e.to_string())?;
+        let prefix = match name {
+            crate::post_save_verification::OPERATION => Some(crate::post_save_verification::SETTINGS_PREFIX),
+            "ad_breaks" => Some("ad_breaks."),
+            _ => None,
+        };
+        if let (Some(prefix), Some(fields)) = (prefix, parsed.as_object_mut()) {
+            if let Ok(settings) = runtime_settings() {
+                for descriptor in settings.descriptors() {
+                    if let Some(field) = descriptor.key.strip_prefix(prefix) {
+                        if !fields.contains_key(field) {
+                            if let Ok(value) = settings.get(descriptor.key) {
+                                fields.insert(field.to_owned(), value.to_json());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Ok(parsed)
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn operation(name: &str, payload: &str) -> Result<serde_json::Value, String> {
+        let mut parsed: serde_json::Value =
+            serde_json::from_str(payload).map_err(|e| e.to_string())?;
+        match name {
+            "ad_breaks" => {
+                if let Some(fields) = parsed.as_object_mut() {
+                    if let Ok(settings) = runtime_settings() {
+                        for descriptor in settings.descriptors() {
+                            if let Some(field) = descriptor.key.strip_prefix("ad_breaks.") {
+                                if !fields.contains_key(field) {
+                                    if let Ok(value) = settings.get(descriptor.key) {
+                                        fields.insert(field.to_owned(), value.to_json());
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                crate::ad_breaks::operation(&parsed)
+            }
+            "audio_dereverberation" => {
+                sync_memory_budget_settings()?;
+                crate::dereverberation::validate_request(&parsed)?;
+                if let Some(fields) = parsed.as_object_mut() {
+                    let settings = runtime_settings()?;
+                    let raw = settings
+                        .get_text("audio_dereverberation")
+                        .map_err(|e| e.to_string())?;
+                    let defaults: serde_json::Map<String, serde_json::Value> =
+                        serde_json::from_str(&raw).map_err(|e| e.to_string())?;
+                    crate::dereverberation::validate_defaults(&defaults)?;
+                    for (k, v) in defaults {
+                        fields.entry(k).or_insert(v);
+                    }
+                }
+                crate::dereverberation::operation(&parsed, None)
+            }
+            other => Err(format!("Unsupported standalone test operation: {other}")),
         }
     }
 
@@ -3718,10 +4297,67 @@ mod engine_cli {
     }
 
     #[cfg(windows)]
+    pub(crate) fn rist_passphrase() -> Result<Option<String>, String> {
+        use std::io::Read;
+        if let Some((_, value)) = crate::overrides::studio_environment("rist.passphrase")? {
+            return Ok(Some(value));
+        }
+        let file = match crate::overrides::studio_environment("rist.passphrase_file")? {
+            Some((_, value)) => value,
+            None => runtime_settings()?
+                .get_text("rist.passphrase_file")
+                .map_err(|e| e.to_string())?,
+        };
+        if file.is_empty() {
+            return Ok(None);
+        }
+        let mut input =
+            std::fs::File::open(file).map_err(|_| "Unable to open the RIST passphrase file")?;
+        let meta = input
+            .metadata()
+            .map_err(|_| "Unable to inspect the RIST passphrase file")?;
+        if !meta.is_file() {
+            return Err("Expected a regular RIST passphrase file".into());
+        }
+        let mut text = String::new();
+        input
+            .read_to_string(&mut text)
+            .map_err(|_| "Unable to read the RIST passphrase")?;
+        Ok(Some(text.trim_end_matches(['\r', '\n']).to_owned()))
+    }
+
     pub(crate) fn save_studio_settings(
         registry: &disc_library::settings_registry::SettingsRegistry,
     ) -> Result<(), String> {
         let path = crate::queue::home().join("studio.json");
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+        std::fs::write(&path, registry.to_json_string()).map_err(|e| e.to_string())
+    }
+
+    // The dereverberation studio action holds the shared settings lock and
+    // saves under it, mirroring the product's engine_cli contract.
+    #[cfg(windows)]
+    pub(crate) fn lock_studio_settings() -> Result<std::fs::File, String> {
+        let dir = crate::queue::home();
+        std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        let lock = std::fs::OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .open(dir.join("studio.lock"))
+            .map_err(|e| e.to_string())?;
+        lock.lock().map_err(|e| e.to_string())?;
+        Ok(lock)
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn save_studio_settings_unlocked(
+        registry: &disc_library::settings_registry::SettingsRegistry,
+        dir: &std::path::Path,
+    ) -> Result<(), String> {
+        let path = dir.join("studio.json");
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
         }
@@ -3786,7 +4422,7 @@ impl ScratchDir {
             .unwrap()
             .subsec_nanos();
         let path = root()
-            .join("target")
+            .join("bloat").join("tmp")
             .join("sota-e2e-scratch")
             .join(format!("{label}-{}-{seq}-{nanos}", std::process::id()));
         fs::create_dir_all(&path).unwrap_or_else(|e| panic!("create scratch {}: {e}", path.display()));
@@ -4387,6 +5023,34 @@ fn ssim_and_banding_rank_picture_quality() {
     let flat = vec![100u8; 64 * 64];
     assert!(blocking_index(&flat, 64, 64) < 0.01);
     assert!(grain_retention(&reference, &reference, w, h) > 0.99);
+}
+
+#[test]
+fn watch_state_preview_starts_on_the_saved_picture_and_preserves_timing() {
+    let dir = ScratchDir::new("watch-preview");
+    let path = dir.path().join("clip.mp4");
+    let config = H264EncoderConfig::new(160, 128, 25, 600);
+    encode_scene_to_mp4(&busy_scene, 12, 160, 128, config, &path).unwrap();
+    let mut all = Vec::new();
+    media_pipeline::preview_stream(&path, |pixels, size, ms| {
+        all.push((pixels, size, ms));
+        true
+    })
+    .unwrap();
+    assert_eq!(all.len(), 12);
+    assert_eq!(all[5].2 - all[4].2, 40);
+    let mut resumed = Vec::new();
+    media_pipeline::preview_stream_from(&path, all[5].2 as u64 + 3, |pixels, size, ms| {
+        resumed.push((pixels, size, ms));
+        resumed.len() < 3
+    })
+    .unwrap();
+    assert_eq!(resumed.len(), 3);
+    for (actual, expected) in resumed.iter().zip(&all[5..8]) {
+        assert_eq!(actual.2, expected.2);
+        assert_eq!(actual.1, expected.1);
+        assert!(actual.0 == expected.0);
+    }
 }
 
 #[test]
@@ -5167,6 +5831,16 @@ fn capture_geometry_resolves_focus_region_and_physical_size() {
     let union = resolve_capture_region(&MonitorFocus::AutoDetect, &monitors).expect("region");
     assert_eq!(union, CaptureRect::new(-1280, 0, 5760, 1440));
 
+    // A saved display ID and the recorder's indexed focus must agree on physical pixels.
+    let displays: Vec<_> = monitors
+        .iter()
+        .map(|m| capture_select::DisplayRecord::from_monitor_with_logical(m, m.index, false))
+        .collect();
+    let source = capture_select::SourceSelection::DisplayId(monitors[1].id.clone());
+    let selected = capture_select::resolve_selection(&source, &displays, &[], None, true).unwrap();
+    assert_eq!(selected.grab, pinned);
+    assert_eq!(resolve_capture_region(&selected.focus, &monitors).unwrap(), pinned);
+
     // Capture dimensions follow the DPI awareness: a DPI-aware process
     // captures the logical size, and a non-aware one the scaled size. Odd
     // extents are rounded down to even, as every encoder plane requires.
@@ -5239,6 +5913,7 @@ fn multi_monitor_enumeration_reports_sane_geometry() {
 
 #[test]
 fn production_virtual_camera_wiring_validates_inputs_and_returns_receipts() {
+    let _guard = LIVE_VCAM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     disc_library::streaming_outputs::reset_live_vcam_ring();
     // Invalid geometry and truncated BGRA payloads must truthfully fail, never silently succeed.
     assert!(
@@ -5281,4 +5956,235 @@ fn production_virtual_camera_wiring_validates_inputs_and_returns_receipts() {
     assert_eq!(last.frames_published, 2);
     assert_eq!(last.pts_ms, 33);
     disc_library::streaming_outputs::reset_live_vcam_ring();
+}
+
+#[test]
+fn av1_mp4_transcode_and_lossless_remux_end_to_end() {
+    let dir = media_pipeline::scratch_dir("av1-convert-e2e", "mp4");
+    let src_mp4 = dir.join("input_av1.mp4");
+    let transcoded_mp4 = dir.join("transcoded_h264.mp4");
+    let remuxed_mp4 = dir.join("remuxed_av1.mp4");
+
+    let (w, h) = (128usize, 128usize);
+    let mut enc = media_pipeline::av1::RealAv1Encoder::new(w, h, 30, 16, 1);
+    let y0: Vec<u8> = (0..(w * h)).map(|i| (40 + (i % 160)) as u8).collect();
+    let y1: Vec<u8> = (0..(w * h)).map(|i| (56 + ((i * 3) % 150)) as u8).collect();
+    let uv = vec![128u8; (w / 2) * (h / 2)];
+    let tu0 = enc.encode_yuv420p(&y0, &uv, &uv, true, true, 0xFF).unwrap();
+    let tu1 = enc.encode_yuv420p(&y1, &uv, &uv, false, true, 1 << 1).unwrap();
+
+    let mut writer = media_pipeline::mp4::Mp4Writer::create(
+        &src_mp4,
+        w as u32,
+        h as u32,
+        30,
+        &media_pipeline::MediaTags::default(),
+        &[],
+    )
+    .expect("create AV1 input MP4");
+    writer.set_video_codec(*b"av01", *b"av1C", enc.av1c_record());
+    writer.write_video_sample(&tu0, true).unwrap();
+    writer.write_video_sample(&tu1, false).unwrap();
+    writer.finish().unwrap();
+
+    // 1. Source probe identifies AV1.
+    let info = media_pipeline::source::probe(&src_mp4).expect("probe AV1 MP4");
+    assert_eq!(info.video, media_pipeline::source::VIDEO_AV1);
+    assert_eq!(info.size, (w as u32, h as u32));
+
+    // 2. Normal transcode path (used by --convert) decodes AV1 and writes valid H.264 MP4.
+    let mut progress = |_p: f32| Ok(());
+    let mut req = media_pipeline::EncodeRequest {
+        source: &src_mp4,
+        output: &transcoded_mp4,
+        height: 0,
+        bitrate_kbps: 800,
+        tags: media_pipeline::MediaTags::default(),
+        chapters: Vec::new(),
+        cleanup: media_pipeline::cleanup::Cleanup::default(),
+        deinterlace: None,
+        resampler: media_pipeline::scale::Resampler::Lanczos,
+        frame_rate: None,
+        target: None,
+        pad: None,
+        detail: false,
+        grain: None,
+        audio_stream: None,
+        audio_out: None,
+        neural: None,
+        reframe: None,
+        picture_hook: None,
+        progress: &mut progress,
+    };
+    let summary = media_pipeline::transcode(&mut req).expect("AV1 MP4 transcode succeeds");
+    assert!(summary.contains("2 pictures"), "unexpected summary: {summary}");
+    let decoded = media_pipeline::analysis::decode_video(&transcoded_mp4)
+        .expect("transcoded output decodes cleanly");
+    assert_eq!(decoded.frames.len(), 2);
+    assert_eq!((decoded.width, decoded.height), (w, h));
+
+    // 3. Lossless remux preserves av01 / av1C codec identity.
+    let mut remux_progress = |_p: f32| Ok(());
+    let mut remux_req = media_pipeline::EncodeRequest {
+        source: &src_mp4,
+        output: &remuxed_mp4,
+        height: 0,
+        bitrate_kbps: 0,
+        tags: media_pipeline::MediaTags::default(),
+        chapters: Vec::new(),
+        cleanup: media_pipeline::cleanup::Cleanup::default(),
+        deinterlace: None,
+        resampler: media_pipeline::scale::Resampler::Lanczos,
+        frame_rate: None,
+        target: None,
+        pad: None,
+        detail: false,
+        grain: None,
+        audio_stream: None,
+        audio_out: None,
+        neural: None,
+        reframe: None,
+        picture_hook: None,
+        progress: &mut remux_progress,
+    };
+    media_pipeline::remux(&mut remux_req).expect("AV1 MP4 lossless remux succeeds");
+    let remux_tracks = media_pipeline::mp4::read_tracks(&remuxed_mp4).unwrap();
+    let remux_video = remux_tracks.iter().find(|t| t.is_video()).unwrap();
+    assert_eq!(remux_video.codec, "av01");
+    let remux_decoded = media_pipeline::analysis::decode_video(&remuxed_mp4)
+        .expect("remuxed AV1 MP4 decodes cleanly");
+    assert_eq!(remux_decoded.frames.len(), 2);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[cfg(windows)]
+#[test]
+fn pipeline_e2e_wires_real_ad_breaks_tracker_into_studio_recorder() {
+    use screen_capture::analysis::FrameAnalysisConfig;
+    use screen_capture::frame::Frame;
+    use screen_capture::studio::recorder::{AdSkipDebounceConfig, LiveAdSkipTracker};
+    use settings_registry::{SettingValue, SettingsRegistry};
+
+    let mut reg = SettingsRegistry::new();
+    reg.set_user("ad_breaks.stream_chunk_bytes", SettingValue::Int(16_777_216))
+        .unwrap();
+    reg.set_user("ad_breaks.audio_working_bytes", SettingValue::Int(4_194_304))
+        .unwrap();
+    let offline = ad_breaks::thresholds_from_registry(Some(&reg));
+    assert_eq!(offline.stream_chunk_bytes, 16_777_216);
+    assert_eq!(offline.audio_working_bytes, 4_194_304);
+
+    let mut tracker = LiveAdSkipTracker::with_thresholds(
+        AdSkipDebounceConfig {
+            enter_frames: 2,
+            resume_frames: 2,
+        },
+        FrameAnalysisConfig::default(),
+        offline,
+        true,
+        true,
+    );
+    let make_frame = |r: u8, g: u8, b: u8| {
+        let mut bgra = Vec::with_capacity(64 * 48 * 4);
+        for _ in 0..(64 * 48) {
+            bgra.extend_from_slice(&[b, g, r, 255]);
+        }
+        Frame {
+            width: 64,
+            height: 48,
+            bgra,
+            pts_ms: 0,
+        }
+    };
+    let mut markers = Vec::new();
+    let prog = make_frame(70, 90, 80);
+    let _ = tracker.observe_frame(&prog, None, None, 0, &mut markers);
+    assert!(!tracker.in_ad_break());
+    let bright_ad_a = make_frame(250, 20, 220);
+    let bright_ad_b = make_frame(20, 250, 220);
+    let _ = tracker.observe_frame(&bright_ad_a, Some(&prog), None, 33, &mut markers);
+    let (_, gate) = tracker.observe_frame(&bright_ad_b, Some(&bright_ad_a), None, 66, &mut markers);
+    assert_eq!(gate, Some(true));
+    assert!(tracker.in_ad_break());
+    assert!(tracker.ads_skipped_frames() >= 1);
+}
+
+#[test]
+fn pipeline_e2e_planner_exposes_live_loudness_normalizer_and_readings() {
+    let settings = planner::LiveLoudnessSettings {
+        target_lufs: -23.0,
+        ceiling_dbtp: -1.0,
+        response_ms: 200.0,
+        bypass: false,
+        channel_positions: None,
+        render_context: None,
+    };
+    let rate = 48_000u32;
+    let channels = 2usize;
+    let mut normalizer = planner::LiveLoudnessNormalizer::new(settings.clone(), channels, rate).unwrap();
+
+    // Feed multiple 400 ms momentary blocks of a quiet 1 kHz stereo sine (~-36 LUFS)
+    // and confirm the normalizer lifts loudness toward -23 LUFS while staying under -1 dBTP.
+    let block_frames = (rate as usize * 400) / 1000;
+    let mut reading = planner::LiveLoudnessReading::default();
+    let mut phase = 0usize;
+    for _ in 0..8 {
+        let mut buf = Vec::with_capacity(block_frames * channels);
+        for _ in 0..block_frames {
+            let s = (2.0 * std::f64::consts::PI * 1000.0 * (phase as f64) / (rate as f64)).sin()
+                * (32768.0 * 0.02);
+            buf.push(s);
+            buf.push(s);
+            phase += 1;
+        }
+        reading = normalizer.process(&mut buf, channels, rate).unwrap();
+    }
+    let input_lufs = reading.input_lufs.expect("input LUFS reading populated");
+    let output_lufs = reading.output_lufs.expect("output LUFS reading populated");
+    let output_peak = reading
+        .output_peak_dbtp
+        .expect("output true-peak reading populated");
+    assert!(!reading.bypass);
+    assert!(
+        output_lufs > input_lufs + 5.0,
+        "quiet tone must be lifted toward target: in={input_lufs:.2} out={output_lufs:.2}"
+    );
+    assert!(
+        (output_lufs - (-23.0)).abs() <= 2.5,
+        "output LUFS must converge near target -23.0: got {output_lufs:.2}"
+    );
+    assert!(
+        output_peak <= -0.9,
+        "output true peak must respect -1.0 dBTP ceiling: got {output_peak:.2}"
+    );
+
+    // Bypass passes samples through unmodified while preserving live meter readings.
+    let mut bypass_settings = settings;
+    bypass_settings.bypass = true;
+    normalizer.set_settings(bypass_settings).unwrap();
+    let mut dry = Vec::with_capacity(block_frames * channels);
+    for i in 0..block_frames {
+        let s = (2.0 * std::f64::consts::PI * 1000.0 * (i as f64) / (rate as f64)).sin()
+            * (32768.0 * 0.02);
+        dry.push(s);
+        dry.push(s);
+    }
+    let original = dry.clone();
+    let bypass_reading = normalizer.process(&mut dry, channels, rate).unwrap();
+    assert!(bypass_reading.bypass);
+    assert_eq!(dry, original, "bypass must preserve samples verbatim");
+}
+
+#[test]
+fn pipeline_e2e_resolves_studio_compositor_surface_and_blend_modes() {
+    assert_eq!(
+        studio_compositor::BlendMode::parse("normal"),
+        Some(studio_compositor::BlendMode::Normal)
+    );
+    let work = studio_compositor::surface::Render::new(None);
+    let surface = studio_compositor::surface::Surface::new(&work, 4, 4, [0.25, 0.5, 0.75, 1.0])
+        .expect("studio_compositor surface allocates cleanly");
+    assert_eq!(surface.width, 4);
+    assert_eq!(surface.height, 4);
 }

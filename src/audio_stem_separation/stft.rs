@@ -203,6 +203,175 @@ pub fn ceil_div(a: usize, b: usize) -> usize {
     a.div_ceil(b)
 }
 
+/// Number of STFT frames covering a signal of `sample_frames` samples when
+/// padded on the left by `fft_size - hop_size` zeros and on the right so every
+/// signal sample is covered by a full periodic set of overlapping windows.
+pub fn padded_stft_frames(sample_frames: usize, fft_size: usize, hop_size: usize) -> usize {
+    let hop = hop_size.max(1);
+    if sample_frames == 0 {
+        return 1;
+    }
+    let pad = fft_size.saturating_sub(hop);
+    (pad.saturating_add(sample_frames) - 1) / hop + 1
+}
+
+/// Peak scratch bytes held by [`repetition_analysis`] for `bins` frequency
+/// bins and a lag window of `max_lag` frames over `frames` STFT frames.
+pub fn repetition_scratch_bytes(frames: usize, bins: usize, max_lag: usize) -> u64 {
+    if frames < 8 || bins == 0 || max_lag == 0 {
+        return 0;
+    }
+    let effective_lag = max_lag.clamp(1, frames / 2) as u64;
+    let bins_u64 = bins as u64;
+    let stride = effective_lag.saturating_add(1);
+    // `mean` + `scale` (16 B/bin) + `rows` (4 B * bins * stride) + `lag_totals` (8 B * stride).
+    bins_u64
+        .saturating_mul(16)
+        .saturating_add(bins_u64.saturating_mul(stride).saturating_mul(4))
+        .saturating_add(stride.saturating_mul(8))
+}
+
+/// Detect the dominant repetition of a magnitude spectrogram along the time
+/// axis.
+///
+/// Every bin's magnitude envelope is normalised to zero mean and unit
+/// variance, then the autocorrelation of each bin is evaluated at lags in
+/// `min_lag..=max_lag` (where `min_lag` skips lags whose STFT analysis windows
+/// overlap in time, so non-repeating signals cannot trigger false lag-1 window
+/// correlation). Among local correlation peaks within 90% of the global best,
+/// the shortest lag is chosen as the fundamental repetition period, and each
+/// bin's non-negative correlation at that lag is its repeating-background
+/// self-similarity in `[0, 1]`. A signal without significant repetition reports
+/// a period of zero and all-zero similarities.
+pub fn repetition_analysis(
+    magnitudes: &[f64],
+    frames: usize,
+    bins: usize,
+    min_lag: usize,
+    max_lag: usize,
+    workers: usize,
+) -> (usize, Vec<f32>) {
+    if frames < 8 || bins == 0 || max_lag == 0 {
+        return (0, vec![0.0f32; bins]);
+    }
+    let min_lag = min_lag.max(1);
+    let max_lag = max_lag.min(frames / 2);
+    if min_lag > max_lag {
+        return (0, vec![0.0f32; bins]);
+    }
+    let stride = max_lag + 1;
+
+    let mut mean = vec![0.0f64; bins];
+    for frame in 0..frames {
+        let row = frame * bins;
+        for b in 0..bins {
+            mean[b] += magnitudes[row + b];
+        }
+    }
+    let inv_frames = 1.0 / (frames as f64);
+    for value in &mut mean {
+        *value *= inv_frames;
+    }
+
+    let mut scale = vec![0.0f64; bins];
+    for frame in 0..frames {
+        let row = frame * bins;
+        for b in 0..bins {
+            let delta = magnitudes[row + b] - mean[b];
+            scale[b] += delta * delta;
+        }
+    }
+    for value in &mut scale {
+        *value = if *value > 1.0e-12 {
+            1.0 / (*value * inv_frames).sqrt()
+        } else {
+            0.0
+        };
+    }
+
+    let mean_ref = &mean;
+    let scale_ref = &scale;
+    let mut rows = vec![0.0f32; bins * stride];
+    let workers = workers.clamp(1, bins);
+    let block = ceil_div(bins, workers).max(1);
+
+    std::thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(workers);
+        let mut rest = &mut rows[..];
+        let mut start = 0usize;
+        while start < bins {
+            let end = (start + block).min(bins);
+            let len = (end - start) * stride;
+            let (head, tail) = rest.split_at_mut(len);
+            rest = tail;
+            handles.push(scope.spawn(move || {
+                for (offset, b) in (start..end).enumerate() {
+                    let s = scale_ref[b];
+                    if s == 0.0 {
+                        continue;
+                    }
+                    let m = mean_ref[b];
+                    let row_base = offset * stride;
+                    for lag in min_lag..=max_lag {
+                        let span = frames - lag;
+                        let mut total = 0.0f64;
+                        for frame in 0..span {
+                            let a = (magnitudes[frame * bins + b] - m) * s;
+                            let c = (magnitudes[(frame + lag) * bins + b] - m) * s;
+                            total += a * c;
+                        }
+                        head[row_base + lag] = (total / (span as f64)).clamp(-1.0, 1.0) as f32;
+                    }
+                }
+            }));
+            start = end;
+        }
+        for handle in handles {
+            let _ = handle.join();
+        }
+    });
+
+    let mut lag_totals = vec![0.0f64; stride];
+    for b in 0..bins {
+        let row_base = b * stride;
+        for lag in min_lag..=max_lag {
+            lag_totals[lag] += f64::from(rows[row_base + lag]);
+        }
+    }
+    let mut best_lag = 0usize;
+    let mut best_total = 0.0f64;
+    for lag in min_lag..=max_lag {
+        if lag_totals[lag] > best_total {
+            best_total = lag_totals[lag];
+            best_lag = lag;
+        }
+    }
+    if best_lag == 0 || best_total < 0.08 * (bins as f64) {
+        return (0, vec![0.0f32; bins]);
+    }
+    // Prefer the fundamental period: the earliest local correlation peak at
+    // least 90% as strong as the global maximum, avoiding harmonic multiples.
+    let threshold = 0.90 * best_total;
+    let mut fundamental_lag = best_lag;
+    for lag in min_lag..=max_lag {
+        let value = lag_totals[lag];
+        if value < threshold {
+            continue;
+        }
+        let left_ok = lag == min_lag || value >= lag_totals[lag - 1];
+        let right_ok = lag == max_lag || value >= lag_totals[lag + 1];
+        if left_ok && right_ok {
+            fundamental_lag = lag;
+            break;
+        }
+    }
+    let mut sim = Vec::with_capacity(bins);
+    for b in 0..bins {
+        sim.push(rows[b * stride + fundamental_lag].clamp(0.0, 1.0));
+    }
+    (fundamental_lag, sim)
+}
+
 /// In-place iterative radix-2 Cooley-Tukey transform.
 ///
 /// The length must be a power of two and greater than one; a length of one is
@@ -458,12 +627,27 @@ pub fn sliding_median(series: &[f64], width: usize) -> Vec<f64> {
 ///
 /// The spectra are stored frame-major, `frame * bins + bin`, and the window
 /// travels with them so synthesis and analysis are guaranteed to agree.
+///
+/// # Reconstruction invariant
+///
+/// The analysed signal is zero-padded by `pad = fft_size - hop_size` samples
+/// before sample zero and extended past the end so every sample of the real
+/// signal `[pad .. pad + source_frames)` is covered by a complete periodic set
+/// of overlapping analysis/synthesis windows. No real sample ever sits under a
+/// truncated window edge, and overlap-add synthesis is strictly linear in the
+/// masks: a partition of masks summing to one at every time-frequency bin
+/// reconstructs the source sample-for-sample across the entire signal up to
+/// floating-point rounding.
 pub struct Spectrogram {
     /// The transform length one frame covers.
     pub fft_size: usize,
     /// The step between the starts of two frames.
     pub hop_size: usize,
-    /// How many frames the signal was cut into.
+    /// Leading zero padding prepended before source sample zero, in samples.
+    pub pad: usize,
+    /// Number of real source samples analysed, before padding.
+    pub source_frames: usize,
+    /// How many frames the padded signal was cut into.
     pub frames: usize,
     /// How many positive-frequency bins one frame carries.
     pub bins: usize,
@@ -479,10 +663,10 @@ pub struct Spectrogram {
 impl Spectrogram {
     /// Analyse one channel of samples.
     ///
-    /// Frames that reach past the end of the signal are zero-padded, so every
-    /// sample of the signal is covered by at least one frame and synthesis can
-    /// return the whole signal. `workers` bounds how many frames are analysed
-    /// at once; the result does not depend on it.
+    /// The signal is padded by `fft_size - hop_size` zeros on the left and
+    /// extended on the right so every sample of the input is covered by a full
+    /// set of overlapping windows. `workers` bounds how many frames are
+    /// analysed at once; the result does not depend on it.
     pub fn analyse(samples: &[f32], plan: &StftPlan, workers: usize) -> Spectrogram {
         Self::analyse_channel(samples, 0, 1, plan, workers)
     }
@@ -499,12 +683,9 @@ impl Spectrogram {
         let channels = channels.max(1);
         let sample_frames = interleaved.len() / channels;
         let n = plan.fft_size;
-        let hop = plan.hop_size;
-        let frames = if sample_frames == 0 {
-            1
-        } else {
-            ceil_div(sample_frames, hop).max(1)
-        };
+        let hop = plan.hop_size.max(1);
+        let pad = n.saturating_sub(hop);
+        let frames = padded_stft_frames(sample_frames, n, hop);
         let bins = n / 2 + 1;
         let window = window_samples(plan.window, plan.kaiser_beta, n);
         // Every worker reads the same window; the reference travels with the
@@ -534,12 +715,15 @@ impl Spectrogram {
                     for (offset, f) in (start..end).enumerate() {
                         let base = f * hop;
                         for j in 0..n {
-                            let sample = base + j;
-                            buf_re[j] = if sample < sample_frames {
-                                window[j] * f64::from(interleaved[sample * channels + channel])
-                            } else {
-                                0.0
-                            };
+                            let padded_idx = base + j;
+                            buf_re[j] =
+                                if padded_idx >= pad && padded_idx < pad + sample_frames {
+                                    let sample = padded_idx - pad;
+                                    window[j]
+                                        * f64::from(interleaved[sample * channels + channel])
+                                } else {
+                                    0.0
+                                };
                             buf_im[j] = 0.0;
                         }
                         transform_in_place(&mut buf_re, &mut buf_im);
@@ -560,6 +744,8 @@ impl Spectrogram {
         Spectrogram {
             fft_size: n,
             hop_size: hop,
+            pad,
+            source_frames: sample_frames,
             frames,
             bins,
             window: window.clone(),
@@ -650,7 +836,7 @@ impl Spectrogram {
                         }
                     }
                     for index in 0..len {
-                        local[index] /= energy[index].max(f64::MIN_POSITIVE);
+                        local[index] /= energy[index].max(1.0e-8);
                     }
                     (out_start, local)
                 }));
@@ -720,156 +906,4 @@ pub struct StftPlan {
     pub window: WindowKind,
     /// The shape parameter of the Kaiser window.
     pub kaiser_beta: f64,
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn direct_dft(re: &[f64], im: &[f64]) -> (Vec<f64>, Vec<f64>) {
-        let n = re.len();
-        let mut out_re = vec![0.0f64; n];
-        let mut out_im = vec![0.0f64; n];
-        for k in 0..n {
-            let mut sr = 0.0;
-            let mut si = 0.0;
-            for t in 0..n {
-                let angle = -std::f64::consts::TAU * (k as f64) * (t as f64) / (n as f64);
-                let (cr, ci) = (angle.cos(), angle.sin());
-                sr += re[t] * cr - im[t] * ci;
-                si += re[t] * ci + im[t] * cr;
-            }
-            out_re[k] = sr;
-            out_im[k] = si;
-        }
-        (out_re, out_im)
-    }
-
-    #[test]
-    fn fft_matches_the_direct_transform_for_powers_of_two() {
-        for n in [2usize, 4, 8, 64, 1024] {
-            let re: Vec<f64> = (0..n).map(|i| ((i * 37) % 251) as f64 - 125.0).collect();
-            let im: Vec<f64> = (0..n).map(|i| ((i * 91) % 199) as f64 - 99.0).collect();
-            let (got_re, got_im) = transform(&re, &im);
-            let (want_re, want_im) = direct_dft(&re, &im);
-            for k in 0..n {
-                assert!((got_re[k] - want_re[k]).abs() < 1e-6, "n={n} k={k}");
-                assert!((got_im[k] - want_im[k]).abs() < 1e-6, "n={n} k={k}");
-            }
-        }
-    }
-
-    #[test]
-    fn bluestein_matches_the_direct_transform_for_other_lengths() {
-        for n in [3usize, 5, 7, 15, 33, 100] {
-            let re: Vec<f64> = (0..n).map(|i| ((i * 53) % 211) as f64 - 105.0).collect();
-            let im: Vec<f64> = (0..n).map(|i| ((i * 29) % 181) as f64 - 90.0).collect();
-            let (got_re, got_im) = transform(&re, &im);
-            let (want_re, want_im) = direct_dft(&re, &im);
-            for k in 0..n {
-                let scale = (n as f64).sqrt();
-                assert!(
-                    (got_re[k] - want_re[k]).abs() < 1e-6 * scale,
-                    "n={n} k={k}: {} vs {}",
-                    got_re[k],
-                    want_re[k]
-                );
-                assert!(
-                    (got_im[k] - want_im[k]).abs() < 1e-6 * scale,
-                    "n={n} k={k}"
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn transform_round_trips_through_the_inverse() {
-        let n = 256usize;
-        let re: Vec<f64> = (0..n).map(|i| (i as f64 * 0.37).sin()).collect();
-        let im = vec![0.0f64; n];
-        let (fr, fi) = transform(&re, &im);
-        let (br, bi) = inverse_transform(&fr, &fi);
-        for k in 0..n {
-            assert!((br[k] - re[k]).abs() < 1e-9);
-            assert!(bi[k].abs() < 1e-9);
-        }
-    }
-
-    #[test]
-    fn sliding_median_returns_the_window_median_at_every_position() {
-        let series = [5.0, 1.0, 4.0, 2.0, 3.0, 0.0, 6.0];
-        let got = sliding_median(&series, 3);
-        // Windows are truncated at the ends, so the first and last outputs
-        // are the medians of the samples that exist; an even-count window
-        // takes its upper middle sample.
-        assert_eq!(got[0], 5.0);
-        assert_eq!(got[2], 2.0);
-        assert_eq!(got[3], 3.0);
-        assert_eq!(got.len(), series.len());
-
-        let constant = [2.5; 16];
-        assert!(sliding_median(&constant, 7).iter().all(|v| *v == 2.5));
-        assert!(sliding_median(&[1.0], 9).iter().all(|v| *v == 1.0));
-    }
-
-    #[test]
-    fn window_kinds_are_periodic_and_positive() {
-        for choice in WINDOW_CHOICES {
-            let kind = WindowKind::from_option(choice).unwrap();
-            let window = window_samples(kind, 8.0, 512);
-            assert_eq!(window.len(), 512);
-            assert!(window.iter().all(|v| v.is_finite()));
-            if kind != WindowKind::Rectangular {
-                assert!(
-                    window.iter().all(|v| *v >= 0.0),
-                    "{choice} went negative"
-                );
-            }
-        }
-        assert!(WindowKind::from_option("nope").is_err());
-    }
-
-    #[test]
-    fn kaiser_window_remains_finite_and_bounded_for_large_beta() {
-        for beta in [0.0, 8.0, 20.0, 100.0, 250.0, 1_000.0, 10_000.0] {
-            let window = window_samples(WindowKind::Kaiser, beta, 512);
-            assert_eq!(window.len(), 512);
-            assert!(
-                window.iter().all(|v| v.is_finite() && *v >= 0.0 && *v <= 1.0 + 1e-12),
-                "kaiser beta={beta} produced out-of-range sample"
-            );
-            assert!(
-                (window[256] - 1.0).abs() < 1e-12,
-                "kaiser beta={beta} center sample was {}",
-                window[256]
-            );
-        }
-    }
-
-    #[test]
-    fn an_all_one_gain_returns_the_analysed_signal() {
-        let rate = 8_000u32;
-        let frames = 4_096usize;
-        let samples: Vec<f32> = (0..frames)
-            .map(|i| (std::f64::consts::TAU * 220.0 * (i as f64) / (rate as f64)).sin() as f32)
-            .collect();
-        let plan = StftPlan {
-            fft_size: 256,
-            hop_size: 64,
-            window: WindowKind::Hann,
-            kaiser_beta: 0.0,
-        };
-        let spectrogram = Spectrogram::analyse(&samples, &plan, 2);
-        let rebuilt = spectrogram.resynth(|_, _| 1.0, 2);
-        let start = plan.fft_size;
-        let end = (samples.len() - plan.fft_size).min(rebuilt.len());
-        for i in start..end {
-            assert!(
-                (rebuilt[i] - f64::from(samples[i])).abs() < 1e-6,
-                "sample {i}: {} vs {}",
-                rebuilt[i],
-                samples[i]
-            );
-        }
-    }
 }

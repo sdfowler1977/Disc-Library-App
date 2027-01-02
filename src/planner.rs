@@ -736,15 +736,27 @@ fn encode_pictures(job: &Path, idx: &V, vf: &str, cadence: Cadence) -> R<String>
         // over by hand.
         audio_out:if elementary{None}else{Some(&audio_path)},
         neural:if use_neural_callback{Some(&mut neural)}else{None},
+        reframe:None,
+        picture_hook:None,
         progress:&mut progress_report,
     };
     let report=match parallel_pool.as_ref() {
         Some(pool)=>crate::media_pipeline::encode_with_neural_pool(&mut request,pool),
         None=>crate::media_pipeline::encode(&mut request),
     }
-    .map_err(|e|{ if e.contains("damaged")||e.contains("corrupt"){format!("Damaged DVD picture or sound. Clean the disc and retry. {e}")}else{e} })?;
+    .map_err(|e|{ if !e.starts_with("Damaged DVD")&&(e.contains("damaged")||e.contains("corrupt")){format!("Damaged DVD picture or sound. Clean the disc and retry. {e}")}else{e} })?;
     drop(request);
     drop(neural);
+    // Record what error concealment repaired, so verification can account for
+    // pictures refilled in place of pictures lost with unreadable sectors.
+    let damage=crate::media_pipeline::mpeg2::take_published_damage();
+    if damage.any() {
+        eprintln!("{damage}");
+        save(&job.join("concealment.json"),&json!({"source_bytes":bytes,"selection":idx,
+            "concealed_macroblocks":damage.concealed_macroblocks,"decoded_macroblocks":damage.decoded_macroblocks,
+            "damaged_pictures":damage.damaged_pictures,"inserted_pictures":damage.inserted_pictures,
+            "skipped_packets":damage.skipped_packets,"resynced_packets":damage.resynced_packets}).to_string())?;
+    }
     let ai_report=if let Some(pool)=parallel_pool.as_ref() {
         pool.describe(720,480,plan.scaled.0 as usize,plan.scaled.1 as usize)
     } else if resolved_tier==crate::temporal_vsr::ResolvedUpscaleMode::Fast {
@@ -903,6 +915,15 @@ pub(crate) fn audit_program(job:&Path,idx:&V)->R<(u64,u64)>{
     let src=inspect_source(job,idx,None)?;
     Ok((src.frames,src.duration))
 }
+fn concealment_refill(job: &Path, idx: &V) -> u64 {
+    let Ok(report) = read(&job.join("concealment.json")) else { return 0 };
+    let bytes = job.join("feature.mpg").metadata().map(|m| m.len()).unwrap_or(0);
+    let selection = read(&job.join("selection.json")).unwrap_or_default();
+    if report["source_bytes"] != bytes || (report["selection"] != *idx && report["selection"] != selection) {
+        return 0;
+    }
+    report["inserted_pictures"].as_u64().unwrap_or(0)
+}
 fn inspect_source(job: &Path, idx: &V, encoded: Option<(u64,u64)>) -> R<SourceInspection> {
     let played=crate::playback::played_index(job,idx)?;
     let idx=&played;
@@ -935,7 +956,11 @@ fn inspect_source(job: &Path, idx: &V, encoded: Option<(u64,u64)>) -> R<SourceIn
     let cadence = Cadence::from_counts(pal, pics, fields)?;
     let unit = cadence.timing().2;
     let (frames, duration) = encoded.unwrap_or((pics, (pics as f64 * unit).round() as u64));
-    if pics != frames || frames == 0 {
+    // Pictures refilled by error concealment in place of pictures lost with
+    // unreadable sectors keep the delivered clock whole; the source scan
+    // cannot see them, so add exactly the recorded count for this source.
+    let refilled = if encoded.is_some() { concealment_refill(job, idx) } else { 0 };
+    if pics + refilled != frames || frames == 0 {
         return Err(format!("Picture count mismatch: {pics} vs {frames}"));
     }
     let fieldms = if pal { 20.0 } else { 1001. / 60. };
@@ -1429,6 +1454,7 @@ pub fn verify(job: &Path, name: &str) -> R<String> {
                     height: sub.height,
                     palette_yuv: sub.palette_yuv,
                     enabled: sub.default_enabled,
+                    format: crate::media_pipeline::mux::SubtitleFormat::VobSub,
                     samples: sub
                         .samples
                         .into_iter()
@@ -1479,7 +1505,7 @@ pub fn verify(job: &Path, name: &str) -> R<String> {
     }
     // The delivery file is decoded in process, so a file that was never
     // finished is not counted as finished.
-    if crate::media_pipeline::analysis::count_decoded_frames_with_progress(
+    if crate::media_pipeline::video_track::count_decoded_frames_with_progress(
         &delivery,
         Some(&job.join("decode.txt")),
         duration.saturating_mul(1000),
@@ -1904,8 +1930,11 @@ fn verified_owned_read_rejects_skipped_or_scrambled_sectors() {
 pub(crate) const MEDIA_OPERATIONS: &[&str] = &[
     "timeline_edl", "capture_playbooks", "hotkey_macros", "proxy_smartrender",
     "studio_audio_mixer", "scene_transitions", "time_remap", "multicam_sync",
+    "rolling_shutter",
+    "frame_interpolation",
     "video_filters", "keyframe_motion", "motion_graphics", "interchange_atoms",
-    "audio_restoration", "mixer_widgets", "media_organizer",
+    "audio_restoration", "live_voice_chain", "mixer_widgets", "media_organizer",
+    "nested_sequences",
 ];
 
 /// A media chain owns its input and output paths. Validate the entire list
@@ -1927,11 +1956,21 @@ pub(crate) fn media_steps(value: &V) -> R<Vec<(&str, serde_json::Map<String, V>)
         if ["source", "source_path", "output"].iter().any(|k| options.contains_key(*k)) {
             return Err(format!("The pipeline supplies the paths for {name}"));
         }
-        crate::operation_contract::check(name, &V::Object(options.clone()), false)
+        // The voice operation requires paths for a direct invocation. A
+        // pipeline owns both paths and supplies them at execution time.
+        crate::operation_contract::check(name, &V::Object(options.clone()), name == "live_voice_chain")
             .map_err(|e| format!("steps[{i}]: {e}"))?;
+        if name == "live_voice_chain" {
+            crate::sound::validate_saved_audio_operation_defaults(name, &options)
+                .map_err(|e| format!("Voice chain in step {}: {e}", i + 1))?;
+        }
         if name == "time_remap" {
             crate::sound::validate_remap_options(&options)
                 .map_err(|e| format!("Time remap in step {}: {e}", i + 1))?;
+        }
+        if name == "frame_interpolation" {
+            crate::frame_interpolation::validate_defaults(&options)
+                .map_err(|e| format!("Frame interpolation in step {}: {e}", i + 1))?;
         }
         plan.push((name, options));
     }

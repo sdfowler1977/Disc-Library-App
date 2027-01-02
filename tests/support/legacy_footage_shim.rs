@@ -11,6 +11,7 @@ mod bink;
 mod dv;
 #[path = "../../src/legacy_footage/smacker.rs"]
 mod smacker;
+// Use the complete decoder tree, including its syntax and DSP modules.
 pub(crate) use disc_library::media_pipeline::hevc;
 
 fn u16le(data: &[u8], at: usize) -> Result<u16, String> {
@@ -760,6 +761,7 @@ pub(crate) fn matroska_compressed_audio(
             media_start: u64::try_from(delay / 1_000_000_000)
                 .map_err(|_| "Matroska AAC codec delay exceeds track precision")?,
             video_delay_ms: 0,
+            audio_delay_ms: 0,
         });
     }
     let mut first_time = vec![None; audio.len()];
@@ -1224,6 +1226,7 @@ pub(crate) struct MkvPrecisionIndex {
     pub(crate) chroma: disc_library::time_remap::ChromaSubsampling,
     pub(crate) has_alpha: bool,
     pub(crate) color: disc_library::time_remap::ColorMetadata,
+    pub(crate) color_explicit: bool,
     pub(crate) codec: String,
     pub(crate) private: Vec<u8>,
     pub(crate) fourcc: [u8; 4],
@@ -1275,6 +1278,7 @@ pub(crate) fn probe_matroska_precision_index(path: &Path) -> Result<MkvPrecision
         chroma: disc_library::time_remap::ChromaSubsampling::Yuv420,
         has_alpha: false,
         color: disc_library::time_remap::ColorMetadata::bt709(),
+        color_explicit: false,
         codec: String::new(),
         private: Vec::new(),
         fourcc: [0; 4],

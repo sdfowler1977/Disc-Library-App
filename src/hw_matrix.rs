@@ -294,6 +294,165 @@ fn probe_platform_encoders(quick: bool) -> Value {
     }
 }
 
+/// Probe the hardware video decoders the operating system offers and, when
+/// enabled and supported, run a live multi-frame hardware decode check and
+/// verify pixel parity against the software H.264 decoder.
+fn probe_video_decoders() -> Value {
+    use crate::media_pipeline::hw_decode::{self, DecoderChoice};
+    use disc_os_ffi::video_decode::{self, BitDepth, VideoCodec};
+
+    let policy = hw_decode::active_accelerator_policy();
+    if let Some(disabled_reason) = hw_decode::disabled_reason_for(&policy) {
+        return json!({
+            "available": false,
+            "disabled": true,
+            "reason": disabled_reason,
+            "adapter": "",
+            "adapter_luid": "",
+            "feature_level": 0,
+            "unified_memory": false,
+            "adapters": [],
+            "profiles": [],
+            "h264_decoder": "software",
+            "h264_decoder_reason": disabled_reason,
+            "hevc_decoder": "software",
+            "av1_decoder": "software",
+            "live_hw_decode": {"ok": false, "skipped": true, "reason": disabled_reason},
+        });
+    }
+
+    let pinned_luid = hw_decode::pinned_gpu_luid_for(&policy);
+    let caps = hw_decode::capabilities_for(pinned_luid.as_deref());
+    let live_mem = {
+        let luid = (!caps.adapter_luid.is_empty()).then_some(caps.adapter_luid.as_str());
+        video_decode::query_adapter_memory(luid).unwrap_or(caps.video_memory)
+    };
+    let profiles: Vec<Value> = caps
+        .profiles
+        .iter()
+        .map(|profile| {
+            json!({
+                "codec": profile.profile.codec.label(),
+                "bit_depth": profile.profile.bit_depth.bits(),
+                "supports_8bit": profile.profile.supports_8bit,
+                "supports_10bit": profile.profile.supports_10bit,
+                "profile": profile.profile.label,
+                "nv12": profile.nv12,
+                "p010": profile.p010,
+            })
+        })
+        .collect();
+    let plan = hw_decode::plan_for_policy(VideoCodec::H264, BitDepth::Eight, &policy);
+    let hevc_plan = hw_decode::plan_for_policy(VideoCodec::Hevc, BitDepth::Eight, &policy);
+    let av1_plan = hw_decode::plan_for_policy(VideoCodec::Av1, BitDepth::Eight, &policy);
+    let live = if plan.choice != DecoderChoice::Hardware {
+        json!({"ok": false, "skipped": true, "reason": plan.reason})
+    } else {
+        smoke_verify_hardware_video_decode()
+    };
+    json!({
+        "available": caps.available || hw_decode::all_capabilities().iter().any(|a| a.available),
+        "disabled": false,
+        "reason": caps.reason,
+        "adapter": caps.adapter,
+        "adapter_luid": caps.adapter_luid,
+        "feature_level": caps.feature_level,
+        "dedicated_video_memory": caps.dedicated_video_memory,
+        "shared_system_memory": caps.shared_system_memory,
+        "os_video_memory_budget_bytes": live_mem.os_budget_bytes,
+        "process_video_memory_usage_bytes": live_mem.current_usage_bytes,
+        "video_memory_available_bytes": live_mem.available_bytes,
+        "live_os_budget": live_mem.live_os_budget,
+        "unified_memory": caps.unified_memory,
+        "adapter_count": hw_decode::all_capabilities().len(),
+        "profiles": profiles,
+        "h264_decoder": if plan.choice == DecoderChoice::Hardware { "hardware" } else { "software" },
+        "h264_decoder_reason": plan.reason,
+        "hevc_decoder": if hevc_plan.choice == DecoderChoice::Hardware { "hardware" } else { "software" },
+        "hevc_decoder_reason": hevc_plan.reason,
+        "av1_decoder": if av1_plan.choice == DecoderChoice::Hardware { "hardware" } else { "software" },
+        "av1_decoder_reason": av1_plan.reason,
+        "live_hw_decode": live,
+    })
+}
+
+/// Decode a multi-frame I+P sequence with the operating system's hardware
+/// decoder and verify luma and chroma pixel parity against the software decoder.
+fn smoke_verify_hardware_video_decode() -> Value {
+    use crate::media_pipeline::h264::{compute_psnr_db, BaselineH264Decoder, RealH264Encoder};
+    use crate::media_pipeline::hw_decode::HardwareH264;
+
+    let (w, h) = (128usize, 72usize); // Non-mod-16 height exercises NV12 coded_height cropping (80 -> 72)
+    let mut enc = RealH264Encoder::new(w, h, 30, 800);
+    let avcc = enc.avcc_record();
+    let topology = crate::media_pipeline::compute::ComputeTopology::discover(
+        crate::media_pipeline::types::MemoryPolicy::Standard,
+        false,
+    );
+    let mut samples = Vec::new();
+    for idx in 0..3usize {
+        let mut y = vec![0u8; w * h];
+        for row in 0..h {
+            for col in 0..w {
+                y[row * w + col] = ((row * 3 + col * 2 + idx * 17) & 0xFF) as u8;
+            }
+        }
+        let u = vec![(110 + idx * 8) as u8; (w / 2) * (h / 2)];
+        let v = vec![(150 - idx * 6) as u8; (w / 2) * (h / 2)];
+        let (frame, _) = enc.encode_yuv420p(&topology, &y, &u, &v, idx as u64, idx == 0);
+        samples.push(frame.avcc_sample);
+    }
+
+    let started = Instant::now();
+    let mut hw = match HardwareH264::from_avcc(&avcc) {
+        Ok(dec) => dec,
+        Err(e) => return json!({"ok": false, "reason": e}),
+    };
+    let mut sw = match BaselineH264Decoder::from_avcc(&avcc) {
+        Ok(dec) => dec,
+        Err(e) => return json!({"ok": false, "reason": e}),
+    };
+
+    let mut min_y_psnr = f64::INFINITY;
+    let mut min_u_psnr = f64::INFINITY;
+    let mut min_v_psnr = f64::INFINITY;
+    for sample in &samples {
+        let hw_pic = match hw.decode_avcc_sample(sample) {
+            Ok(Some(pic)) => pic,
+            Ok(None) => {
+                return json!({"ok": false, "reason": "the hardware decoder returned no picture"})
+            }
+            Err(e) => return json!({"ok": false, "reason": e}),
+        };
+        let sw_pic = match sw.decode_avcc_sample(sample) {
+            Ok(pic) => pic,
+            Err(e) => return json!({"ok": false, "reason": e}),
+        };
+        if hw_pic.width != w || hw_pic.height != h {
+            return json!({
+                "ok": false,
+                "reason": format!("size mismatch: got {}x{}, expected {w}x{h}", hw_pic.width, hw_pic.height),
+            });
+        }
+        min_y_psnr = min_y_psnr.min(compute_psnr_db(&hw_pic.y, &sw_pic.y));
+        min_u_psnr = min_u_psnr.min(compute_psnr_db(&hw_pic.u, &sw_pic.u));
+        min_v_psnr = min_v_psnr.min(compute_psnr_db(&hw_pic.v, &sw_pic.v));
+    }
+    let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
+    let parity_ok = min_y_psnr >= 45.0 && min_u_psnr >= 45.0 && min_v_psnr >= 45.0;
+    json!({
+        "ok": parity_ok,
+        "adapter": hw.adapter(),
+        "decoded_size": format!("{w}x{h}"),
+        "frames_decoded": hw.frames_decoded(),
+        "bytes_read_back": hw.bytes_read_back(),
+        "min_y_psnr_db": if min_y_psnr.is_finite() { (min_y_psnr * 100.0).round() / 100.0 } else { 99.99 },
+        "min_u_psnr_db": if min_u_psnr.is_finite() { (min_u_psnr * 100.0).round() / 100.0 } else { 99.99 },
+        "min_v_psnr_db": if min_v_psnr.is_finite() { (min_v_psnr * 100.0).round() / 100.0 } else { 99.99 },
+        "elapsed_ms": (elapsed_ms * 100.0).round() / 100.0,
+    })
+}
+
 /// Probe live display capture, OS audio, virtual camera, optical drives, and Blu-ray AACS.
 fn probe_io_and_peripherals() -> Value {
     let displays = crate::capture_select::list_displays();
@@ -371,6 +530,7 @@ fn probe_io_and_peripherals() -> Value {
 pub fn run_hw_verify(quick: bool) -> R<Value> {
     let started = Instant::now();
     let _ = crate::engine_cli::sync_memory_budget_settings();
+    let _ = crate::engine_cli::sync_hardware_decode_settings();
     let budget = crate::memory_budget::shared_status();
     let simd = detect_cpu_simd_features();
     let cores = std::thread::available_parallelism()
@@ -406,6 +566,10 @@ pub fn run_hw_verify(quick: bool) -> R<Value> {
     let h264_smoke = smoke_verify_h264_roundtrip();
     let aac_smoke = smoke_verify_aac();
     let hw_encoders = probe_platform_encoders(quick);
+    let mut decoders_report = probe_video_decoders();
+    if let Some(map) = decoders_report.as_object_mut() {
+        map.insert("hardware".to_owned(), probe_platform_decoders(quick));
+    }
     let peripherals = probe_io_and_peripherals();
 
     let cpu_budget_ok = cores >= 1 && budget.measured_system_total > 0;
@@ -481,13 +645,213 @@ pub fn run_hw_verify(quick: bool) -> R<Value> {
             "pure_rust_h264_smoke": h264_smoke,
             "pure_rust_aac_smoke": aac_smoke,
         },
+        "decoders": decoders_report,
         "peripherals": peripherals,
     }))
+}
+
+/// Report the hardware video decoders implemented by the product alongside
+/// raw driver-advertised video decode operations and a live decode execution
+/// receipt.
+///
+/// Only codecs with a shipped hardware decode implementation (currently H.264
+/// via Vulkan Video on Linux) appear in `families`, and each entry carries the
+/// live execution receipt (or `{skipped: true}` under `--quick`). Unimplemented
+/// codecs reported by the driver's queue families are listed separately under
+/// `driver_advertised_decode_codecs` with `implemented_by_product: false` so
+/// advertised driver capabilities are never presented as shipped decoders.
+fn probe_platform_decoders(quick: bool) -> Value {
+    #[cfg(target_os = "linux")]
+    {
+        let support = disc_os_ffi::vulkan_video::vulkan_video_support();
+        let codec_name = |codec: disc_os_ffi::media_linux::VideoCodec| match codec {
+            disc_os_ffi::media_linux::VideoCodec::H264 => "H.264",
+            disc_os_ffi::media_linux::VideoCodec::Hevc => "HEVC",
+            disc_os_ffi::media_linux::VideoCodec::Av1 => "AV1",
+        };
+        let live_hw_open = if quick {
+            json!({"skipped": true})
+        } else {
+            match crate::media_pipeline::hardware_decode::live_decode_probe() {
+                Ok(receipt) => json!({
+                    "ok": receipt.pixel_verified,
+                    "decoder": receipt.decoder,
+                    "device": receipt.device,
+                    "codec": receipt.codec,
+                    "interface": "VulkanVideo",
+                    "width": receipt.width,
+                    "height": receipt.height,
+                    "frames_decoded": receipt.frames_decoded,
+                    "mad_y": receipt.mad_y,
+                    "mad_u": receipt.mad_u,
+                    "mad_v": receipt.mad_v,
+                    "pixel_verified": receipt.pixel_verified,
+                    "elapsed_ms": receipt.elapsed_ms,
+                }),
+                Err(e) => json!({
+                    "ok": false,
+                    "fallback": "pure_rust_h264",
+                    "reason": e,
+                }),
+            }
+        };
+        let live_av1_open = if quick {
+            json!({"skipped": true})
+        } else {
+            match crate::media_pipeline::hardware_decode::live_av1_decode_probe() {
+                Ok(receipt) => json!({
+                    "ok": receipt.pixel_verified,
+                    "decoder": receipt.decoder,
+                    "device": receipt.device,
+                    "codec": receipt.codec,
+                    "interface": "VulkanVideo",
+                    "width": receipt.width,
+                    "height": receipt.height,
+                    "frames_decoded": receipt.frames_decoded,
+                    "mad_y": receipt.mad_y,
+                    "mad_u": receipt.mad_u,
+                    "mad_v": receipt.mad_v,
+                    "pixel_verified": receipt.pixel_verified,
+                    "elapsed_ms": receipt.elapsed_ms,
+                }),
+                Err(e) => json!({
+                    "ok": false,
+                    "fallback": "pure_rust_multicore_av1",
+                    "reason": e,
+                }),
+            }
+        };
+        // Only advertise codecs that this product actually implements in hardware.
+        let mut families: Vec<Value> = Vec::new();
+        if support
+            .decode
+            .contains(&disc_os_ffi::media_linux::VideoCodec::H264)
+        {
+            families.push(json!({
+                "codec": "H.264",
+                "interface": "VulkanVideo",
+                "execution_receipt": live_hw_open,
+            }));
+        }
+        if support
+            .decode
+            .contains(&disc_os_ffi::media_linux::VideoCodec::Av1)
+        {
+            families.push(json!({
+                "codec": "AV1",
+                "interface": "VulkanVideo",
+                "execution_receipt": live_av1_open,
+            }));
+        }
+        let driver_advertised: Vec<Value> = support
+            .decode
+            .iter()
+            .map(|&codec| {
+                json!({
+                    "codec": codec_name(codec),
+                    "interface": "VulkanVideo",
+                    "implemented_by_product": matches!(
+                        codec,
+                        disc_os_ffi::media_linux::VideoCodec::H264
+                            | disc_os_ffi::media_linux::VideoCodec::Av1
+                    ),
+                })
+            })
+            .collect();
+        let hw_dec_cfg = crate::media_pipeline::hardware_decode::hardware_decode_config();
+        json!({
+            "platform": "linux_vulkan_video",
+            "families": families,
+            "driver_advertised_decode_codecs": driver_advertised,
+            "live_hw_decoder_probe": live_hw_open,
+            "live_av1_hw_decoder_probe": live_av1_open,
+            "native_bit_depth_preserved": true,
+            "av1_profiles_supported": [
+                "Main (8/10-bit 4:2:0, 4:0:0)",
+                "High (8/10-bit 4:4:4)",
+                "Professional (8/10/12-bit 4:2:2, 12-bit 4:2:0/4:4:4/4:0:0)"
+            ],
+            "hardware_decode_config": {
+                "enabled": hw_dec_cfg.enabled,
+                "av1_enabled": hw_dec_cfg.av1_enabled,
+                "av1_verify_window_frames": hw_dec_cfg.av1_verify_window_frames,
+                "av1_verify_max_plane_mae": hw_dec_cfg.av1_verify_max_plane_mae,
+            },
+        })
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = quick;
+        let hw_dec_cfg = crate::media_pipeline::hardware_decode::hardware_decode_config();
+        json!({
+            "platform": "no_hardware_video_decoder",
+            "families": [],
+            "driver_advertised_decode_codecs": [],
+            "live_hw_decoder_probe": {
+                "ok": false,
+                "fallback": "pure_rust_h264",
+                "reason": "this platform carries no hardware video decoder",
+            },
+            "native_bit_depth_preserved": true,
+            "av1_profiles_supported": [
+                "Main (8/10-bit 4:2:0, 4:0:0)",
+                "High (8/10-bit 4:4:4)",
+                "Professional (8/10/12-bit 4:2:2, 12-bit 4:2:0/4:4:4/4:0:0)"
+            ],
+            "hardware_decode_config": {
+                "enabled": hw_dec_cfg.enabled,
+                "av1_enabled": hw_dec_cfg.av1_enabled,
+                "av1_verify_window_frames": hw_dec_cfg.av1_verify_window_frames,
+                "av1_verify_max_plane_mae": hw_dec_cfg.av1_verify_max_plane_mae,
+            },
+        })
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hw_verify_reports_only_implemented_hardware_decoders_with_receipts() {
+        let report = run_hw_verify(true).expect("The hardware matrix runs");
+        let decoders = report
+            .get("decoders")
+            .and_then(|d| d.get("hardware"))
+            .expect("The matrix reports the decoders");
+        assert!(decoders.get("platform").is_some(), "the platform is named");
+        let families = decoders
+            .get("families")
+            .and_then(|f| f.as_array())
+            .expect("the implemented hardware decoders are listed");
+        for entry in families {
+            assert!(
+                matches!(
+                    entry.get("codec").and_then(|c| c.as_str()),
+                    Some("H.264") | Some("AV1")
+                ),
+                "only implemented hardware decoders may be advertised in families"
+            );
+            assert!(
+                entry.get("execution_receipt").is_some(),
+                "every advertised hardware decoder entry must carry an execution receipt"
+            );
+        }
+        assert!(
+            decoders
+                .get("driver_advertised_decode_codecs")
+                .and_then(|a| a.as_array())
+                .is_some(),
+            "driver-advertised codecs are reported separately from implemented decoders"
+        );
+        let probe = decoders
+            .get("live_hw_decoder_probe")
+            .expect("the probe answers");
+        assert!(
+            probe.get("ok").is_some() || probe.get("skipped").is_some(),
+            "the probe answers whether a decoder ran"
+        );
+    }
 
     #[test]
     fn hw_verify_simd_detection_is_non_empty() {
@@ -506,5 +870,113 @@ mod tests {
         assert!(report["vsr"]["smoke_benchmark"]["measured_fps"].as_f64().unwrap_or(0.0) > 0.0);
         assert!(report["encoders"]["pure_rust_h264_smoke"]["encoded_bytes"].as_u64().unwrap_or(0) > 0);
         assert!(report["encoders"]["pure_rust_aac_smoke"]["encoded_bytes"].as_u64().unwrap_or(0) > 0);
+    }
+
+    #[test]
+    fn hardware_decode_settings_wire_cli_rpc_and_hw_verify_end_to_end() {
+        let _lock = crate::overrides::test_env_lock();
+        crate::overrides::clear_cli_overrides();
+        let _data = crate::overrides::TestDataDir::new("hw-decode-settings-e2e");
+
+        // CLI overrides strip cleanly, reject invalid inputs, and sync live config.
+        let args: Vec<String> = [
+            "disc-library",
+            "--no-hw-decode-av1",
+            "--av1-verify-frames",
+            "0",
+            "--av1-verify-max-mae",
+            "0.75",
+            "--hw-verify",
+        ]
+        .iter()
+        .map(|s| (*s).to_owned())
+        .collect();
+        let stripped = crate::engine_cli::configure_and_strip_hardware_decode_cli(&args)
+            .expect("valid hardware decode CLI flags");
+        assert_eq!(stripped, vec!["disc-library", "--hw-verify"]);
+        let cfg = crate::media_pipeline::hardware_decode::hardware_decode_config();
+        assert!(cfg.enabled);
+        assert!(!cfg.av1_enabled);
+        assert_eq!(cfg.av1_verify_window_frames, 0);
+        assert!((cfg.av1_verify_max_plane_mae - 0.75).abs() < 1e-9);
+
+        // Invalid CLI values fail locally without corrupting the active config.
+        let bad_args: Vec<String> = [
+            "disc-library",
+            "--av1-verify-max-mae",
+            "-1.0",
+        ]
+        .iter()
+        .map(|s| (*s).to_owned())
+        .collect();
+        assert!(crate::engine_cli::configure_and_strip_hardware_decode_cli(&bad_args).is_err());
+        assert_eq!(
+            crate::media_pipeline::hardware_decode::hardware_decode_config().av1_verify_window_frames,
+            0
+        );
+
+        // hw_verify reflects live hardware_decode_config, native bit-depth, and AV1 profiles.
+        let report = run_hw_verify(true).expect("run_hw_verify(true)");
+        let hw = &report["decoders"]["hardware"];
+        assert_eq!(hw["native_bit_depth_preserved"], json!(true));
+        let profiles = hw["av1_profiles_supported"]
+            .as_array()
+            .expect("av1_profiles_supported array");
+        assert!(profiles.iter().any(|v| v.as_str().is_some_and(|s| s.starts_with("Main "))));
+        assert!(profiles.iter().any(|v| v.as_str().is_some_and(|s| s.starts_with("High "))));
+        assert!(profiles.iter().any(|v| v.as_str().is_some_and(|s| s.starts_with("Professional "))));
+        assert_eq!(hw["hardware_decode_config"]["av1_enabled"], json!(false));
+        assert_eq!(hw["hardware_decode_config"]["av1_verify_window_frames"], json!(0));
+
+        // RPC settings.describe / settings.get / settings.set manage all 4 keys and clear CLI override.
+        let described = crate::engine_cli::settings_rpc("settings.describe", &json!({}))
+            .expect("settings.describe");
+        let described_text = described.to_string();
+        for key in [
+            "hardware_decode.enabled",
+            "hardware_decode.av1_enabled",
+            "hardware_decode.av1_verify_window_frames",
+            "hardware_decode.av1_verify_max_plane_mae",
+        ] {
+            assert!(
+                described_text.contains(key),
+                "settings.describe must advertise {key}"
+            );
+        }
+
+        let _ = crate::engine_cli::settings_rpc(
+            "settings.set",
+            &json!({"key": "hardware_decode.av1_enabled", "value": true}),
+        )
+        .expect("settings.set hardware_decode.av1_enabled");
+        let _ = crate::engine_cli::settings_rpc(
+            "settings.set",
+            &json!({"key": "hardware_decode.av1_verify_window_frames", "value": 6}),
+        )
+        .expect("settings.set hardware_decode.av1_verify_window_frames");
+        let _ = crate::engine_cli::settings_rpc(
+            "settings.set",
+            &json!({"key": "hardware_decode.av1_verify_max_plane_mae", "value": 0.5}),
+        )
+        .expect("settings.set hardware_decode.av1_verify_max_plane_mae");
+
+        let got = crate::engine_cli::settings_rpc(
+            "settings.get",
+            &json!({"key": "hardware_decode.av1_verify_window_frames"}),
+        )
+        .expect("settings.get");
+        assert_eq!(got["value"], json!(6));
+
+        let synced = crate::media_pipeline::hardware_decode::hardware_decode_config();
+        assert!(synced.enabled);
+        assert!(synced.av1_enabled);
+        assert_eq!(synced.av1_verify_window_frames, 6);
+        assert!((synced.av1_verify_max_plane_mae - 0.5).abs() < 1e-9);
+
+        // Restore defaults for other tests.
+        crate::overrides::clear_cli_overrides();
+        crate::media_pipeline::hardware_decode::set_hardware_decode_config(
+            crate::media_pipeline::hardware_decode::HardwareDecodeConfig::default(),
+        );
     }
 }

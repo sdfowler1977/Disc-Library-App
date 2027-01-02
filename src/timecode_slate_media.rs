@@ -607,7 +607,7 @@ fn burn_video_attempt(
                 depth,
             )
         }
-        "apch" | "apcn" | "apcs" | "apco" => (Source::ProRes, 10u8),
+        "apch" | "apcn" | "apcs" | "apco" | "ap4h" | "ap4x" => (Source::ProRes, 10u8),
         "png " => (Source::Png, peek_png_track_depth(source, video)?),
         other => {
             return Err(format!(
@@ -645,7 +645,12 @@ fn burn_video_attempt(
             }
             8
         }
-        VideoCodecChoice::ProRes => {
+        VideoCodecChoice::ProRes | VideoCodecChoice::ProRes4444 | VideoCodecChoice::ProRes4444Xq => {
+            let profile_label = match resolved_codec {
+                VideoCodecChoice::ProRes4444 => "4444",
+                VideoCodecChoice::ProRes4444Xq => "4444 XQ",
+                _ => "422 HQ",
+            };
             if container != "mov" {
                 return Err(
                     "ProRes video requires a .mov output path; choose a .mov output path or use codec \"h264\""
@@ -654,7 +659,7 @@ fn burn_video_attempt(
             }
             if let Some(explicit_depth @ (12 | 16)) = settings.output_depth {
                 return Err(format!(
-                    "ProRes 422 HQ encodes 10-bit video and cannot preserve {explicit_depth}-bit output_depth; set output_depth to 10 or \"source\", or use codec \"png\""
+                    "ProRes {profile_label} encodes 10-bit video and cannot preserve {explicit_depth}-bit output_depth; set output_depth to 10 or \"source\", or use codec \"png\""
                 )
                 .into());
             }
@@ -847,6 +852,41 @@ fn burn_video_attempt(
                 1u32,
             )
         }
+        VideoCodecChoice::ProRes4444 | VideoCodecChoice::ProRes4444Xq => {
+            writer.set_brand(Mp4Brand::QuickTime);
+            let primaries = base_primaries.unwrap_or(if base_matrix == 1 { 1 } else { 6 });
+            let transfer = base_transfer.unwrap_or(if base_matrix == 1 { 1 } else { 6 });
+            writer.set_color_info(primaries, transfer, base_matrix, base_full_range);
+            let (profile, fourcc, profile_name) = match resolved_codec {
+                VideoCodecChoice::ProRes4444Xq => {
+                    (prores::ProResProfile::ProRes4444Xq, "ap4x", "prores_4444_xq")
+                }
+                _ => (prores::ProResProfile::ProRes4444, "ap4h", "prores_4444"),
+            };
+            let enc = prores::ProResEncoder::new(width as usize, height as usize, profile)
+                .with_color(prores::ProResColorInfo {
+                    primaries: u8::try_from(primaries).unwrap_or(1),
+                    transfer: u8::try_from(transfer).unwrap_or(1),
+                    matrix: u8::try_from(base_matrix).unwrap_or(1),
+                    interlace_mode: 0,
+                })
+                .with_fps((rate.numerator, rate.denominator));
+            writer.set_video_codec(enc.fourcc(), [0; 4], Vec::new());
+            if policy_allows_accel && fallback_reason.is_none() {
+                fallback_reason = Some(
+                    "10-bit ProRes 4444 output uses pure-Rust multicore CPU encoder".to_string(),
+                );
+            }
+            (
+                VideoEncoder::ProRes(Box::new(enc)),
+                fourcc,
+                profile_name,
+                "intra",
+                None,
+                None,
+                1u32,
+            )
+        }
         VideoCodecChoice::H264 | VideoCodecChoice::Auto => {
             // Proportional auto bitrate without an artificial 800 kbps floor;
             // explicit `bitrate_kbps` passes straight through uncapped.
@@ -869,58 +909,19 @@ fn burn_video_attempt(
                 base_matrix,
                 base_full_range,
             );
-            let hw_rc_incompatible = match settings.rate_control {
-                VideoRateControl::Crf => Some(
-                    "hardware H.264 encoder does not support CRF rate control; executed on pure-Rust CPU encoder",
-                ),
-                VideoRateControl::Cqp => Some(
-                    "hardware H.264 encoder does not support CQP rate control; executed on pure-Rust CPU encoder",
-                ),
-                VideoRateControl::Vbr => Some(
-                    "hardware H.264 live encoder uses CBR; VBR rate control executed on pure-Rust CPU encoder",
-                ),
-                VideoRateControl::Auto if settings.quality.is_some() => Some(
-                    "hardware H.264 encoder does not support CRF quality targeting; executed on pure-Rust CPU encoder",
-                ),
-                VideoRateControl::Auto | VideoRateControl::Cbr => None,
-            };
-            let hw_encoder = if try_hardware {
-                if let Some(reason) = hw_rc_incompatible {
-                    if fallback_reason.is_none() {
-                        fallback_reason = Some(reason.to_string());
-                    }
-                    None
-                } else if base_full_range || width < 128 || height < 128 {
-                    if fallback_reason.is_none() {
-                        fallback_reason = Some(if base_full_range {
-                            "hardware H.264 NV12 encoder requires limited-range video; fell back to pure-Rust CPU encoder".to_string()
-                        } else {
-                            format!(
-                                "hardware H.264 encoder requires dimensions >= 128x128 (got {width}x{height}); fell back to pure-Rust CPU encoder"
-                            )
-                        });
-                    }
-                    None
-                } else {
-                    match LiveVideoEncoder::open_hardware_h264(
-                        width as usize,
-                        height as usize,
-                        rounded,
-                        bitrate,
-                        gop,
-                    ) {
-                        Ok(hw) => Some(hw),
-                        Err(reason) => {
-                            if fallback_reason.is_none() {
-                                fallback_reason = Some(reason);
-                            }
-                            None
-                        }
-                    }
-                }
-            } else {
-                None
-            };
+            let hw_encoder = select_hardware_h264_encoder(
+                try_hardware,
+                settings.rate_control,
+                settings.quality,
+                base_full_range,
+                width,
+                height,
+                rounded,
+                bitrate,
+                gop,
+                &mut fallback_reason,
+                LiveVideoEncoder::open_hardware_h264,
+            );
 
             if let Some(hw) = hw_encoder {
                 let device_id = hw.execution_device_id();
@@ -1324,20 +1325,38 @@ fn burn_video_attempt(
                     vui,
                     video.color_description,
                 );
-                yuv422_10_to_picture(
-                    &decoded.y10,
-                    &decoded.cb10,
-                    &decoded.cr10,
-                    decoded.width,
-                    decoded.height,
-                    output_depth,
-                    primaries,
-                    transfer,
-                    matrix,
-                    full_range,
-                    topology.default_workers,
-                    settings.yolo,
-                )?
+                if decoded.chroma_format == 3 {
+                    yuv444_10_to_picture(
+                        &decoded.y10,
+                        &decoded.cb10,
+                        &decoded.cr10,
+                        decoded.alpha16.as_deref(),
+                        decoded.width,
+                        decoded.height,
+                        output_depth,
+                        primaries,
+                        transfer,
+                        matrix,
+                        full_range,
+                        topology.default_workers,
+                        settings.yolo,
+                    )?
+                } else {
+                    yuv422_10_to_picture(
+                        &decoded.y10,
+                        &decoded.cb10,
+                        &decoded.cr10,
+                        decoded.width,
+                        decoded.height,
+                        output_depth,
+                        primaries,
+                        transfer,
+                        matrix,
+                        full_range,
+                        topology.default_workers,
+                        settings.yolo,
+                    )?
+                }
             }
             Source::Png => {
                 mp4::read_sample_into(&mut input, video, target, &mut sample_buf)?;
@@ -1718,6 +1737,98 @@ fn yuv422_10_to_picture(
     Ok(picture)
 }
 
+/// Converts 10-bit YUV 4:4:4 planes into a 16-bit RGB picture using the
+/// active H.273 matrix and range with multicore row striping.
+///
+/// A coded lossless 16-bit alpha plane, when the frame carries one, is copied
+/// directly into the picture's own alpha buffer so the memory lease covers it.
+fn yuv444_10_to_picture(
+    y: &[u16],
+    cb: &[u16],
+    cr: &[u16],
+    alpha16: Option<&[u16]>,
+    width: usize,
+    height: usize,
+    output_depth: u8,
+    primaries: Option<u16>,
+    transfer: Option<u16>,
+    matrix: u16,
+    full_range: bool,
+    workers: usize,
+    yolo: bool,
+) -> R<Picture> {
+    let pixels = width
+        .checked_mul(height)
+        .ok_or("ProRes picture geometry overflows")?;
+    if y.len() < pixels || cb.len() < pixels || cr.len() < pixels {
+        return Err("ProRes 4:4:4 picture planes are shorter than declared dimensions".into());
+    }
+    if let Some(alpha) = alpha16 {
+        if alpha.len() < pixels {
+            return Err("ProRes 4:4:4 alpha plane is shorter than declared dimensions".into());
+        }
+    }
+    let (kr, kb) = match matrix {
+        1 => (0.2126, 0.0722),
+        4 => (0.30, 0.11),
+        5 | 6 => (0.299, 0.114),
+        7 => (0.212, 0.087),
+        9 | 10 => (0.2627, 0.0593),
+        _ => (0.2126, 0.0722),
+    };
+    let kg = 1.0 - kr - kb;
+    let y_min = if full_range { 0.0 } else { 64.0 };
+    let y_span = if full_range { 1023.0 } else { 876.0 };
+    let c_mid = 512.0;
+    let c_span = if full_range { 1023.0 } else { 896.0 };
+
+    let w = u32::try_from(width).map_err(|_| "ProRes width exceeds 32 bits")?;
+    let h = u32::try_from(height).map_err(|_| "ProRes height exceeds 32 bits")?;
+    let mut picture = Picture::allocate(w, h, output_depth, alpha16.is_some(), yolo)?;
+    let convert_rows = |start_row: usize, rgb_band: &mut [u16]| {
+        let encode = |v: f64| (v.clamp(0.0, 1.0) * 65535.0).round() as u16;
+        let row_stride = width * 3;
+        for (local_row, dst_row) in rgb_band.chunks_exact_mut(row_stride).enumerate() {
+            let row = start_row + local_row;
+            let y_row = &y[row * width..(row + 1) * width];
+            let cb_row = &cb[row * width..(row + 1) * width];
+            let cr_row = &cr[row * width..(row + 1) * width];
+            for col in 0..width {
+                let yn = (f64::from(y_row[col]) - y_min) / y_span;
+                let u = (f64::from(cb_row[col]) - c_mid) / c_span;
+                let v = (f64::from(cr_row[col]) - c_mid) / c_span;
+                let r = yn + 2.0 * (1.0 - kr) * v;
+                let b = yn + 2.0 * (1.0 - kb) * u;
+                let g = yn - 2.0 * kb * (1.0 - kb) / kg * u - 2.0 * kr * (1.0 - kr) / kg * v;
+                let off = col * 3;
+                dst_row[off] = encode(r);
+                dst_row[off + 1] = encode(g);
+                dst_row[off + 2] = encode(b);
+            }
+        }
+    };
+
+    let threads = workers.max(1).min(height.max(1));
+    if height >= 32 && threads > 1 {
+        let rows = height.div_ceil(threads).max(8);
+        std::thread::scope(|scope| {
+            for (i, rgb_band) in picture.rgb.chunks_mut(rows * width * 3).enumerate() {
+                scope.spawn(move || convert_rows(i * rows, rgb_band));
+            }
+        });
+    } else {
+        convert_rows(0, &mut picture.rgb);
+    }
+    if let (Some(dst), Some(src)) = (picture.alpha.as_mut(), alpha16) {
+        dst.copy_from_slice(&src[..pixels]);
+    }
+    picture.primaries = primaries;
+    picture.transfer = transfer;
+    picture.matrix = Some(matrix);
+    picture.full_range = Some(full_range);
+    Ok(picture)
+}
+
 /// Converts 16-bit RGB into 10-bit YUV 4:2:2 (ProRes) using the active H.273
 /// matrix and range with multicore row striping and fallible allocation.
 fn rgb16_to_yuv422p10(
@@ -1801,6 +1912,89 @@ fn rgb16_to_yuv422p10(
                 .chunks_mut(rows * width)
                 .zip(cb10.chunks_mut(rows * cw))
                 .zip(cr10.chunks_mut(rows * cw))
+                .enumerate()
+            {
+                scope.spawn(move || convert_band(i * rows, y_band, cb_band, cr_band));
+            }
+        });
+    } else {
+        convert_band(0, &mut y10, &mut cb10, &mut cr10);
+    }
+    Ok((y10, cb10, cr10))
+}
+
+/// Converts 16-bit RGB into 10-bit YUV 4:4:4 (ProRes 4444) using the active
+/// H.273 matrix and range with multicore row striping and fallible allocation.
+fn rgb16_to_yuv444p10(
+    rgb: &[u16],
+    width: usize,
+    height: usize,
+    matrix: u16,
+    full_range: bool,
+    workers: usize,
+) -> R<(Vec<u16>, Vec<u16>, Vec<u16>)> {
+    if width == 0 || height == 0 {
+        return Err("10-bit YUV444 encoding requires positive dimensions".into());
+    }
+    let count = width
+        .checked_mul(height)
+        .ok_or("YUV444 dimensions overflow")?;
+    let mut y10 = try_zeroed_vec(count, 0u16, "Y10 plane")?;
+    let mut cb10 = try_zeroed_vec(count, 0u16, "Cb10 plane")?;
+    let mut cr10 = try_zeroed_vec(count, 0u16, "Cr10 plane")?;
+
+    let (kr, kb) = match matrix {
+        1 => (0.2126, 0.0722),
+        4 => (0.30, 0.11),
+        5 | 6 => (0.299, 0.114),
+        7 => (0.212, 0.087),
+        9 | 10 => (0.2627, 0.0593),
+        _ => (0.2126, 0.0722),
+    };
+    let kg = 1.0 - kr - kb;
+    let y_lo = if full_range { 0.0 } else { 64.0 };
+    let y_hi = if full_range { 1023.0 } else { 940.0 };
+    let y_span = y_hi - y_lo;
+    let c_lo = if full_range { 0.0 } else { 64.0 };
+    let c_hi = if full_range { 1023.0 } else { 960.0 };
+    let c_span = c_hi - c_lo;
+    let cb_div = 2.0 * (1.0 - kb);
+    let cr_div = 2.0 * (1.0 - kr);
+
+    let convert_band = |row0: usize, y_band: &mut [u16], cb_band: &mut [u16], cr_band: &mut [u16]| {
+        for (local_row, ((y_row, u_row), v_row)) in y_band
+            .chunks_exact_mut(width)
+            .zip(cb_band.chunks_exact_mut(width))
+            .zip(cr_band.chunks_exact_mut(width))
+            .enumerate()
+        {
+            let row = row0 + local_row;
+            let row_off = row * width;
+            for px in 0..width {
+                let at = (row_off + px) * 3;
+                let r = f64::from(rgb[at]) / 65535.0;
+                let g = f64::from(rgb[at + 1]) / 65535.0;
+                let b = f64::from(rgb[at + 2]) / 65535.0;
+                let luma = kr * r + kg * g + kb * b;
+                y_row[px] = (y_lo + y_span * luma).round().clamp(y_lo, y_hi) as u16;
+                u_row[px] = (512.0 + c_span * ((b - luma) / cb_div))
+                    .round()
+                    .clamp(c_lo, c_hi) as u16;
+                v_row[px] = (512.0 + c_span * ((r - luma) / cr_div))
+                    .round()
+                    .clamp(c_lo, c_hi) as u16;
+            }
+        }
+    };
+
+    let threads = workers.max(1).min(height.max(1));
+    if height >= 32 && threads > 1 {
+        let rows = height.div_ceil(threads).max(8);
+        std::thread::scope(|scope| {
+            for (i, ((y_band, cb_band), cr_band)) in y10
+                .chunks_mut(rows * width)
+                .zip(cb10.chunks_mut(rows * width))
+                .zip(cr10.chunks_mut(rows * width))
                 .enumerate()
             {
                 scope.spawn(move || convert_band(i * rows, y_band, cb_band, cr_band));
@@ -1996,20 +2190,49 @@ fn write_video_frame(
             }
         }
         VideoEncoder::ProRes(enc) => {
-            let (y10, cb10, cr10) = rgb16_to_yuv422p10(
-                &picture.rgb,
-                picture.width as usize,
-                picture.height as usize,
-                matrix,
-                full_range,
-                topology.default_workers,
-            )?;
-            let sample = enc.encode_yuv422p10(&y10, &cb10, &cr10)?;
-            writer.write_video_sample(&sample, true)?;
-            ActualEncoderReceipt {
-                device_id: "cpu:0".to_string(),
-                engine: "owned-prores-hq-cpu".to_string(),
-                hardware_accelerated: false,
+            let profile = enc.profile;
+            if profile.is_444() {
+                let (y10, cb10, cr10) = rgb16_to_yuv444p10(
+                    &picture.rgb,
+                    picture.width as usize,
+                    picture.height as usize,
+                    matrix,
+                    full_range,
+                    topology.default_workers,
+                )?;
+                // The unified 12-bit 4:4:4 encoder takes 12-bit planes; the
+                // 10-bit planes computed above scale exactly by four.
+                let y12: Vec<u16> = y10.iter().map(|&v| v << 2).collect();
+                let cb12: Vec<u16> = cb10.iter().map(|&v| v << 2).collect();
+                let cr12: Vec<u16> = cr10.iter().map(|&v| v << 2).collect();
+                let sample = match picture.alpha.as_deref() {
+                    Some(alpha16) => {
+                        enc.encode_yuv444p12_alpha(&y12, &cb12, &cr12, Some(alpha16), 2)?
+                    }
+                    None => enc.encode_yuv444p12_alpha(&y12, &cb12, &cr12, None, 0)?,
+                };
+                writer.write_video_sample(&sample, true)?;
+                ActualEncoderReceipt {
+                    device_id: "cpu:0".to_string(),
+                    engine: "owned-prores-4444-cpu".to_string(),
+                    hardware_accelerated: false,
+                }
+            } else {
+                let (y10, cb10, cr10) = rgb16_to_yuv422p10(
+                    &picture.rgb,
+                    picture.width as usize,
+                    picture.height as usize,
+                    matrix,
+                    full_range,
+                    topology.default_workers,
+                )?;
+                let sample = enc.encode_yuv422p10(&y10, &cb10, &cr10)?;
+                writer.write_video_sample(&sample, true)?;
+                ActualEncoderReceipt {
+                    device_id: "cpu:0".to_string(),
+                    engine: "owned-prores-hq-cpu".to_string(),
+                    hardware_accelerated: false,
+                }
             }
         }
         VideoEncoder::LosslessPng => {
@@ -2027,6 +2250,70 @@ fn write_video_frame(
     Ok(receipt)
 }
 
+/// Selects and opens a hardware H.264 encoder when permitted by policy,
+/// rate-control compatibility, and colour range, delegating all dimension and
+/// device capability validation directly to the hardware adapter opener.
+#[allow(clippy::too_many_arguments)]
+fn select_hardware_h264_encoder<T, F>(
+    try_hardware: bool,
+    rate_control: VideoRateControl,
+    explicit_quality: Option<u8>,
+    base_full_range: bool,
+    width: u32,
+    height: u32,
+    fps: u32,
+    bitrate_kbps: u32,
+    gop: u32,
+    fallback_reason: &mut Option<String>,
+    open_hw: F,
+) -> Option<T>
+where
+    F: FnOnce(usize, usize, u32, u32, u32) -> R<T>,
+{
+    if !try_hardware {
+        return None;
+    }
+    let hw_rc_incompatible = match rate_control {
+        VideoRateControl::Crf => Some(
+            "hardware H.264 encoder does not support CRF rate control; executed on pure-Rust CPU encoder",
+        ),
+        VideoRateControl::Cqp => Some(
+            "hardware H.264 encoder does not support CQP rate control; executed on pure-Rust CPU encoder",
+        ),
+        VideoRateControl::Vbr => Some(
+            "hardware H.264 live encoder uses CBR; VBR rate control executed on pure-Rust CPU encoder",
+        ),
+        VideoRateControl::Auto if explicit_quality.is_some() => Some(
+            "hardware H.264 encoder does not support CRF quality targeting; executed on pure-Rust CPU encoder",
+        ),
+        VideoRateControl::Auto | VideoRateControl::Cbr => None,
+    };
+    if let Some(reason) = hw_rc_incompatible {
+        if fallback_reason.is_none() {
+            *fallback_reason = Some(reason.to_string());
+        }
+        return None;
+    }
+    if base_full_range {
+        if fallback_reason.is_none() {
+            *fallback_reason = Some(
+                "hardware H.264 NV12 encoder requires limited-range video; fell back to pure-Rust CPU encoder"
+                    .to_string(),
+            );
+        }
+        return None;
+    }
+    match open_hw(width as usize, height as usize, fps, bitrate_kbps, gop) {
+        Ok(hw) => Some(hw),
+        Err(reason) => {
+            if fallback_reason.is_none() {
+                *fallback_reason = Some(reason);
+            }
+            None
+        }
+    }
+}
+
 /// Resolve the truthful bitrate receipt for a hardware CBR H.264 encoder.
 /// Always reports the bitrate the hardware adapter actually applied instead of
 /// echoing an unverified requested value.
@@ -2036,7 +2323,10 @@ fn resolve_hardware_h264_receipt_bitrate_kbps(applied_bitrate_kbps: u32) -> u32 
 
 #[cfg(test)]
 mod tests {
-    use super::resolve_hardware_h264_receipt_bitrate_kbps;
+    use super::{
+        resolve_hardware_h264_receipt_bitrate_kbps, select_hardware_h264_encoder,
+        LiveVideoEncoder, VideoRateControl,
+    };
 
     #[test]
     fn hardware_h264_receipt_reports_applied_sub_128_kbps_and_device_adjustments_truthfully() {
@@ -2062,5 +2352,172 @@ mod tests {
         let applied_kbps =
             disc_os_ffi::encode_settings::applied_bitrate_kbps_from_bps(driver_clamped_bps);
         assert_eq!(resolve_hardware_h264_receipt_bitrate_kbps(applied_kbps), 192);
+    }
+
+    #[test]
+    fn sub_128_dimensions_delegate_to_hardware_device_capability_checks() {
+        // Every sub-128 even dimension must reach the hardware adapter opener
+        // directly instead of being short-circuited by a blanket 128x128 check.
+        for (width, height) in [
+            (16u32, 16u32),
+            (64, 64),
+            (96, 64),
+            (64, 128),
+            (128, 64),
+            (126, 126),
+        ] {
+            let mut probed = None;
+            let mut fallback = None;
+            let selected = select_hardware_h264_encoder(
+                true,
+                VideoRateControl::Auto,
+                None,
+                false,
+                width,
+                height,
+                25,
+                256,
+                25,
+                &mut fallback,
+                |w, h, fps, br, gop| {
+                    probed = Some((w, h, fps, br, gop));
+                    Ok("hw-accepted")
+                },
+            );
+            assert_eq!(selected, Some("hw-accepted"));
+            assert_eq!(
+                probed,
+                Some((width as usize, height as usize, 25, 256, 25)),
+                "{width}x{height} must be passed directly to the hardware adapter"
+            );
+            assert!(
+                fallback.is_none(),
+                "{width}x{height} accepted by hardware must not record a fallback reason"
+            );
+
+            // When a device's capability check rejects a sub-128 extent, CPU
+            // fallback is used and the device's own rejection reason is recorded.
+            let mut rejected_fallback = None;
+            let rejected = select_hardware_h264_encoder::<&str, _>(
+                true,
+                VideoRateControl::Cbr,
+                None,
+                false,
+                width,
+                height,
+                25,
+                256,
+                25,
+                &mut rejected_fallback,
+                |w, h, _, _, _| {
+                    Err(format!(
+                        "device capability check rejected {w}x{h} below min_coded_extent"
+                    ))
+                },
+            );
+            assert!(rejected.is_none());
+            assert_eq!(
+                rejected_fallback.as_deref(),
+                Some(
+                    format!("device capability check rejected {width}x{height} below min_coded_extent")
+                        .as_str()
+                )
+            );
+        }
+
+        // Full-range video, incompatible rate controls, and disabled hardware
+        // still avoid probing hardware and preserve truthful fallback reasons.
+        let mut called = false;
+        let mut full_range_reason = None;
+        assert!(select_hardware_h264_encoder::<(), _>(
+            true,
+            VideoRateControl::Auto,
+            None,
+            true,
+            64,
+            64,
+            25,
+            256,
+            25,
+            &mut full_range_reason,
+            |_, _, _, _, _| {
+                called = true;
+                Ok(())
+            },
+        )
+        .is_none());
+        assert!(!called);
+        assert!(full_range_reason
+            .as_deref()
+            .is_some_and(|r| r.contains("limited-range")));
+
+        let mut crf_reason = None;
+        assert!(select_hardware_h264_encoder::<(), _>(
+            true,
+            VideoRateControl::Crf,
+            Some(18),
+            false,
+            64,
+            64,
+            25,
+            256,
+            25,
+            &mut crf_reason,
+            |_, _, _, _, _| {
+                called = true;
+                Ok(())
+            },
+        )
+        .is_none());
+        assert!(!called);
+        assert!(crf_reason.as_deref().is_some_and(|r| r.contains("CRF")));
+
+        let mut disabled_reason = None;
+        assert!(select_hardware_h264_encoder::<(), _>(
+            false,
+            VideoRateControl::Auto,
+            None,
+            false,
+            64,
+            64,
+            25,
+            256,
+            25,
+            &mut disabled_reason,
+            |_, _, _, _, _| {
+                called = true;
+                Ok(())
+            },
+        )
+        .is_none());
+        assert!(!called);
+        assert!(disabled_reason.is_none());
+
+        // Real hardware adapter opener rejects sub-16 dimensions itself
+        // without needing a blanket 128x128 precheck in timecode_slate_media.
+        let mut sub16_reason = None;
+        let sub16 = select_hardware_h264_encoder(
+            true,
+            VideoRateControl::Auto,
+            None,
+            false,
+            12,
+            12,
+            25,
+            128,
+            25,
+            &mut sub16_reason,
+            LiveVideoEncoder::open_hardware_h264,
+        );
+        assert!(sub16.is_none());
+        let reason = sub16_reason.expect("sub-16 rejection reason from hardware adapter");
+        assert!(
+            !reason.contains("requires dimensions >= 128x128"),
+            "sub-16 rejection must come from adapter capability validation, got: {reason}"
+        );
+        assert!(
+            reason.contains("12x12") || reason.contains("dimensions") || reason.contains("compiled"),
+            "sub-16 rejection should report adapter dimension validation: {reason}"
+        );
     }
 }

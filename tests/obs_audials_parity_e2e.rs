@@ -513,6 +513,8 @@ fn obs_studio_feature_parity_matrix_is_exposed_tunable_and_wired_live() {
         ("recording.chapter_markers_enabled", SettingValue::Bool(true)),
         // Audials One: Radio, Podcast, Audiobook, Ad Auto-Skip, Audio Track Splitter
         ("capture.auto_skip_ads", SettingValue::Bool(true)),
+        ("capture.ad_skip_enter_frames", SettingValue::Int(3)),
+        ("capture.ad_skip_resume_frames", SettingValue::Int(2)),
         ("radio.split_songs", SettingValue::Bool(true)),
         ("radio.skip_ads", SettingValue::Bool(true)),
         ("podcast.auto_download", SettingValue::Bool(true)),
@@ -562,6 +564,7 @@ fn obs_studio_feature_parity_matrix_is_exposed_tunable_and_wired_live() {
                 Route::post_fader(bus_out, 0.0),
                 Route::pre_fader(bus_mon, -3.0),
             ],
+            ..Default::default()
         })
         .unwrap();
     mixer.set_output_limiter(Some(LimiterSettings::default()));

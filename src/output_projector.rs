@@ -248,7 +248,18 @@ fn validate_output_writable(path: &Path, overwrite: bool) -> R<std::path::PathBu
     };
     match fs::symlink_metadata(&target) {
         Ok(metadata) => {
-            if metadata.file_type().is_symlink() {
+            let is_reparse_link = {
+                #[cfg(windows)]
+                {
+                    use std::os::windows::fs::MetadataExt;
+                    (metadata.file_attributes() & 0x0400) != 0
+                }
+                #[cfg(not(windows))]
+                {
+                    false
+                }
+            };
+            if metadata.file_type().is_symlink() || is_reparse_link {
                 return Err(format!("output {} is a symbolic link", target.display()));
             }
             if metadata.is_dir() {
@@ -3416,7 +3427,7 @@ fn encode_mp4(canvas_width: u32, canvas_height: u32, rgba: &[u8], path: &Path) -
         }
     }
     let (y_plane, u_plane, v_plane) = rgb24_to_yuv420p(&rgb, w, h)?;
-    let topology = crate::media_pipeline::active_topology(false);
+    let topology = crate::media_pipeline::active_topology(crate::overrides::accelerators_enabled());
     let mut encoder = RealH264Encoder::new(w, h, 30, 8_000);
     let (compressed, _) = encoder.encode_yuv420p(&topology, &y_plane, &u_plane, &v_plane, 0, true);
     let result = (|| -> R<()> {
@@ -3690,7 +3701,7 @@ fn action_configure(fields: &Map<String, Value>) -> R<Value> {
             return Err(disc_library::projector_limits::monitor_index_refusal(index, displays.len()));
         }
         settings
-            .set_user(KEY_DEFAULT_MONITOR, SettingValue::Int(index))
+            .set_user(KEY_DEFAULT_MONITOR, SettingValue::Int(i128::from(index)))
             .map_err(|e| e.to_string())?;
         written.push(KEY_DEFAULT_MONITOR.to_owned());
         values.insert("default_monitor".to_owned(), json!(index));
@@ -3705,7 +3716,7 @@ fn action_configure(fields: &Map<String, Value>) -> R<Value> {
                 return Err(format!("{key} {edge} is out of range (1..={MAX_WINDOW_EDGE})"));
             }
             settings
-                .set_user(key, SettingValue::Int(edge))
+                .set_user(key, SettingValue::Int(i128::from(edge)))
                 .map_err(|e| e.to_string())?;
             written.push(key.to_owned());
             values.insert(field.to_owned(), json!(edge));

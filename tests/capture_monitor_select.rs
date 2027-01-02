@@ -9,6 +9,8 @@
 //! runs. Nothing is mocked, and every spawned process runs against its own
 //! data folder so the checks never read or write the operator's settings.
 
+#[path = "support/media_oracle.rs"]
+mod media_oracle;
 use std::collections::HashSet;
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -25,10 +27,63 @@ static SCRATCH_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// A fresh data folder inside the target directory, named by a counter so two
 /// runs never collide.
+// Own the pixels used for desktop and window capture. Keep the GUI queue
+// serviced while the product reads the window from a different process.
+#[cfg(windows)]
+fn capture_surface() -> u64 {
+    use disc_os_ffi::platform_win as win;
+    static WINDOW: OnceLock<u64> = OnceLock::new();
+    *WINDOW.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            win::set_per_monitor_dpi_aware();
+            disc_os_ffi::capture_devices::set_keep_awake(true);
+            let hwnd = win::create_window(
+                &win::wide("STATIC"),
+                &win::wide("Capture chart"),
+                0x80000000,
+                0,
+                0,
+                960,
+                640,
+                0,
+                win::module_handle(),
+            );
+            assert_ne!(hwnd, 0);
+            let dc = win::create_compatible_dc();
+            let (bitmap, pixels) = win::create_dib_section_32(dc, 960, 640);
+            assert_ne!(bitmap, 0);
+            win::select_object(dc, bitmap);
+            for (i, p) in win::dib_pixels(pixels, 960, 640).iter_mut().enumerate() {
+                *p = 0x00284466 + ((i % 960 / 120) as u32 * 0x180508)
+                    ^ ((i / 960 / 80) as u32 * 0x060906);
+            }
+            win::show_window(hwnd, 4);
+            let mut msg = win::Msg::default();
+            let mut ready = Some(tx);
+            loop {
+                while win::peek_window_message(hwnd, &mut msg) {
+                    win::translate_message(&msg);
+                    win::dispatch_message(&msg);
+                }
+                win::blit_to_window(hwnd, dc, 960, 640);
+                if let Some(tx) = ready.take() {
+                    tx.send(hwnd as u64).unwrap();
+                }
+                std::thread::sleep(Duration::from_millis(30));
+            }
+        });
+        rx.recv_timeout(Duration::from_secs(10))
+            .expect("capture chart")
+    })
+}
 fn scratch(label: &str) -> PathBuf {
+    #[cfg(windows)]
+    capture_surface();
     let seq = SCRATCH_SEQ.fetch_add(1, Ordering::SeqCst);
     let path = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("target")
+        .join("bloat")
+        .join("tmp")
         .join("capture-monitor-harness-scratch")
         .join(format!("{label}-{}-{seq}", std::process::id()));
     fs::create_dir_all(&path).expect("the scratch folder is created");
@@ -61,22 +116,19 @@ fn raw_x_display() -> String {
 }
 
 #[cfg(target_os = "linux")]
+#[path = "support/display_server.rs"]
+mod display_server;
+#[cfg(target_os = "linux")]
 mod test_x11_fixture {
     use std::io::{BufRead, BufReader, Read, Write};
     use std::os::unix::net::UnixStream;
     use std::path::Path;
-    use std::process::{Child, Command, Stdio};
+
     use std::sync::{
         atomic::{AtomicBool, AtomicU32, Ordering},
         mpsc, Arc, Mutex,
     };
     use std::time::Duration;
-
-    const DISPLAY_RANGE_START: u32 = 96;
-    const DISPLAY_RANGE_LEN: u32 = 144; // 96..240 (keeps :253 permanently unbacked)
-
-    static DISPLAY_ALLOC_LOCK: Mutex<()> = Mutex::new(());
-    static NEXT_DISPLAY_NUM: AtomicU32 = AtomicU32::new(DISPLAY_RANGE_START);
 
     fn push_u16(buf: &mut Vec<u8>, v: u16) {
         buf.extend_from_slice(&v.to_le_bytes());
@@ -151,90 +203,21 @@ mod test_x11_fixture {
 
     pub struct IsolatedTestDisplay {
         pub display: String,
-        xvfb_guard: Child,
+        pub server: super::display_server::Display,
         stop: Arc<AtomicBool>,
         worker: Option<std::thread::JoinHandle<()>>,
     }
 
     impl IsolatedTestDisplay {
         pub fn start() -> Option<Self> {
-            let mut chosen_display = None;
-            let mut chosen_sock = None;
-            let mut guard_child = None;
-            {
-                let _alloc_guard = DISPLAY_ALLOC_LOCK
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner());
-                for _ in 0..DISPLAY_RANGE_LEN {
-                    let seq = NEXT_DISPLAY_NUM.fetch_add(1, Ordering::SeqCst);
-                    let num = DISPLAY_RANGE_START + ((seq - DISPLAY_RANGE_START) % DISPLAY_RANGE_LEN);
-                    let sock = format!("/tmp/.X11-unix/X{num}");
-                    let lock = format!("/tmp/.X{num}-lock");
-                    if Path::new(&sock).exists() || Path::new(&lock).exists() {
-                        continue;
-                    }
-                    let disp = format!(":{num}");
-                    // Hold stdin pipe open for the lifetime of this display guard;
-                    // when the guard drops or the test process exits, stdin closes ->
-                    // `cat` returns EOF -> EXIT trap terminates our Xvfb cleanly.
-                    // Verify our own spawned Xvfb PID stays alive after the socket
-                    // appears so a bind collision with any external process retries
-                    // the next display number instead of sharing a socket.
-                    let script = format!(
-                        "Xvfb {disp} -screen 0 1920x1080x24 -nolisten tcp -ac >/dev/null 2>&1 & \
-                         pid=$!; \
-                         trap 'kill $pid 2>/dev/null || true; wait $pid 2>/dev/null || true' EXIT INT TERM; \
-                         i=0; \
-                         while [ $i -lt 60 ]; do \
-                           if ! kill -0 $pid 2>/dev/null; then echo FAIL; exit 1; fi; \
-                           if [ -S {sock} ]; then \
-                             sleep 0.05; \
-                             if kill -0 $pid 2>/dev/null; then echo READY; break; else echo FAIL; exit 1; fi; \
-                           fi; \
-                           sleep 0.025; \
-                           i=$((i + 1)); \
-                         done; \
-                         if ! kill -0 $pid 2>/dev/null || [ ! -S {sock} ]; then echo FAIL; exit 1; fi; \
-                         cat >/dev/null"
-                    );
-                    if let Ok(mut child) = Command::new("sh")
-                        .args(["-c", &script])
-                        .stdin(Stdio::piped())
-                        .stdout(Stdio::piped())
-                        .stderr(Stdio::null())
-                        .spawn()
-                    {
-                        let ready = child
-                            .stdout
-                            .take()
-                            .and_then(|out| {
-                                let mut line = String::new();
-                                BufReader::new(out).read_line(&mut line).ok()?;
-                                Some(line.trim() == "READY")
-                            })
-                            .unwrap_or(false);
-                        let alive = matches!(child.try_wait(), Ok(None));
-                        if ready && alive && Path::new(&sock).exists() {
-                            chosen_display = Some(disp);
-                            chosen_sock = Some(sock);
-                            guard_child = Some(child);
-                            break;
-                        } else {
-                            drop(child.stdin.take());
-                            let _ = child.kill();
-                            let _ = child.wait();
-                        }
-                    }
-                }
-            }
-            let display = chosen_display?;
-            let sock_path = chosen_sock?;
-            let mut guard = guard_child?;
+            let server = super::display_server::Display::new(1920, 1080, false);
+            let display = server.display.clone();
+            let sock_path = std::path::PathBuf::from(&display);
             let stop = Arc::new(AtomicBool::new(false));
             let stop_c = stop.clone();
             let (tx, rx) = mpsc::channel();
             let worker = std::thread::spawn(move || {
-                let Ok(mut sock) = UnixStream::connect(&sock_path) else {
+                let Ok(mut sock) = super::display_server::connect(&sock_path) else {
                     let _ = tx.send(false);
                     return;
                 };
@@ -410,7 +393,7 @@ mod test_x11_fixture {
                     let _ = tx.send(false);
                     return;
                 }
-                // Round-trip sync via InternAtom("WM_NAME") to guarantee Xvfb finished rendering
+                // Round-trip sync via InternAtom("WM_NAME") to guarantee X11 finished rendering
                 let _ = intern_atom(&mut sock, b"WM_NAME");
                 let _ = tx.send(true);
                 while !stop_c.load(Ordering::Relaxed) {
@@ -423,15 +406,14 @@ mod test_x11_fixture {
             match rx.recv_timeout(Duration::from_secs(3)) {
                 Ok(true) => Some(Self {
                     display,
-                    xvfb_guard: guard,
+                    server,
                     stop,
                     worker: Some(worker),
                 }),
                 _ => {
                     stop.store(true, Ordering::Relaxed);
                     let _ = worker.join();
-                    drop(guard.stdin.take());
-                    let _ = guard.wait();
+
                     None
                 }
             }
@@ -444,14 +426,12 @@ mod test_x11_fixture {
             if let Some(w) = self.worker.take() {
                 let _ = w.join();
             }
-            drop(self.xvfb_guard.stdin.take());
-            let _ = self.xvfb_guard.wait();
         }
     }
 }
 
 /// Use the host's live X display when it carries readable root pixels and
-/// visible windows; otherwise spin up an isolated Xvfb test server strictly
+/// visible windows; otherwise spin up an isolated X11 test server strictly
 /// inside this integration test harness without touching the operator's `:0`.
 fn x_display() -> String {
     #[cfg(target_os = "linux")]
@@ -501,26 +481,20 @@ fn x_display() -> String {
     }
     #[cfg(not(target_os = "linux"))]
     {
-        raw_x_display()
+        String::new()
     }
 }
 
-/// Wake the display when the session has blanked it. An idle session blanks
-/// the screen - through DPMS power management or the X screensaver - and a
-/// blanked screen honestly reads as black, so a content check would measure
-/// the blank instead of the desktop. The wake forces DPMS on and resets the
-/// saver; it is best-effort, because when the screen already stands live it
-/// changes nothing and when xset is absent the checks proceed against
-/// whatever screen state the machine holds.
 fn wake_screen() {
-    let display = x_display();
-    for args in [vec!["s", "reset"], vec!["dpms", "force", "on"]] {
-        let _ = Command::new("xset")
-            .args(args)
-            .env("DISPLAY", &display)
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
+    #[cfg(target_os = "linux")]
+    {
+        let _ = x_display();
+        use disc_os_ffi::platform_linux as x;
+        let display = x::safe_XOpenDisplay(std::ptr::null_mut());
+        if !display.is_null() {
+            x::reset_screen_saver(display);
+            x::safe_XCloseDisplay(display);
+        }
     }
 }
 
@@ -1008,6 +982,10 @@ fn window_selection_captures_the_window_geometry() {
         let window = windows
             .iter()
             .find(|window| {
+                #[cfg(windows)]
+                if window["id"].as_u64() != Some(capture_surface()) {
+                    return false;
+                }
                 let x = window["x"].as_i64().unwrap_or(i64::MIN);
                 let y = window["y"].as_i64().unwrap_or(i64::MIN);
                 let w = window["width"].as_i64().unwrap_or(0);
@@ -1104,10 +1082,19 @@ fn region_detection_measures_and_ai_refines_a_real_frame() {
     ];
     let w = width as i64;
     let h = height as i64;
-    assert!(bounds[0] >= 0 && bounds[1] >= 0 && bounds[2] <= w && bounds[3] <= h, "the measurement stays inside the frame: {bounds:?}");
-    assert!(bounds[0] < bounds[2] && bounds[1] < bounds[3], "the measurement carries area: {bounds:?}");
     assert!(
-        proposal[0] >= bounds[0] && proposal[1] >= bounds[1] && proposal[2] <= bounds[2] && proposal[3] <= bounds[3],
+        bounds[0] >= 0 && bounds[1] >= 0 && bounds[2] <= w && bounds[3] <= h,
+        "the measurement stays inside the frame: {bounds:?}"
+    );
+    assert!(
+        bounds[0] < bounds[2] && bounds[1] < bounds[3],
+        "the measurement carries area: {bounds:?}"
+    );
+    assert!(
+        proposal[0] >= bounds[0]
+            && proposal[1] >= bounds[1]
+            && proposal[2] <= bounds[2]
+            && proposal[3] <= bounds[3],
         "the proposal tightens the measurement without leaving it: {proposal:?} inside {bounds:?}"
     );
     assert!(
@@ -1533,7 +1520,7 @@ fn invalid_targets_rejected_without_mutation_and_corrupt_studio_json_fails_clean
 /// (`.mkv`, `.wav`, `.avi`, `.txt`, no extension) are rejected with non-zero
 /// exit / RPC `isError: true` leaving NO output file behind; supported formats
 /// (`.png`, `.bmp`, `.ppm`, `.jpg`, `.mp4`) write genuine valid bytes verified
-/// by magic headers and `ffprobe`.
+/// by magic headers and `parser`.
 #[test]
 fn strict_r5_output_format_enforcement_blocks_spoofing_and_writes_genuine_formats() {
     let data = scratch("r5-formats");
@@ -1557,7 +1544,7 @@ fn strict_r5_output_format_enforcement_blocks_spoofing_and_writes_genuine_format
         );
     }
 
-    // Supported formats write genuine matching bytes (verified by header + ffprobe).
+    // Supported formats write genuine matching bytes (verified by header + parser).
     let formats: [(&str, &[u8], &str); 5] = [
         ("real.png", b"\x89PNG\r\n\x1a\n", "png"),
         ("real.bmp", b"BM", "bmp"),
@@ -1586,34 +1573,41 @@ fn strict_r5_output_format_enforcement_blocks_spoofing_and_writes_genuine_format
             assert!(bytes.starts_with(magic), "{name} must start with genuine format magic");
         }
         if name.ends_with(".jpg") {
-            assert!(bytes.ends_with(b"\xFF\xD9"), "JPEG must end with EOI marker");
-        }
-        if let Ok(probe) = Command::new("ffprobe")
-            .args([
-                "-v",
-                "error",
-                "-select_streams",
-                "v:0",
-                "-show_entries",
-                "stream=codec_name,width,height",
-                "-of",
-                "csv=p=0",
-                path.to_str().unwrap(),
-            ])
-            .output()
-        {
             assert!(
-                probe.status.success(),
-                "ffprobe failed on {name}: {}",
-                String::from_utf8_lossy(&probe.stderr)
-            );
-            let line = String::from_utf8_lossy(&probe.stdout).trim().to_owned();
-            assert_eq!(
-                line,
-                format!("{expected_codec},160,120"),
-                "ffprobe must confirm genuine {expected_codec} 160x120 for {name}, got {line}"
+                bytes.ends_with(b"\xFF\xD9"),
+                "JPEG must end with EOI marker"
             );
         }
+        let (codec, w, h) = if bytes.starts_with(b"BM") {
+            let u = |i| u32::from_le_bytes(bytes[i..i + 4].try_into().unwrap());
+            ("bmp", u(18), (u(22) as i32).unsigned_abs())
+        } else if bytes.starts_with(b"P6") {
+            let header = bytes
+                .split(|x| x.is_ascii_whitespace())
+                .filter(|x| !x.is_empty())
+                .take(4)
+                .map(|x| std::str::from_utf8(x).unwrap())
+                .collect::<Vec<_>>();
+            assert_eq!(header[3], "255");
+            (
+                "ppm",
+                header[1].parse().unwrap(),
+                header[2].parse().unwrap(),
+            )
+        } else if bytes.starts_with(&[255, 216]) {
+            let (w, h, data) = disc_library::jpeg::decode_to_rgba16(&bytes).unwrap();
+            assert_eq!(data.len(), (w * h * 4) as usize);
+            ("mjpeg", w, h)
+        } else if bytes.starts_with(&[137, 80]) {
+            let pic = read_picture(&path);
+            ("png", pic.width, pic.height)
+        } else {
+            let v = media_oracle::mp4_video_track(&path);
+            assert_eq!(v.codec, "avc1");
+            media_oracle::verify(&path);
+            ("h264", v.width, v.height)
+        };
+        assert_eq!((codec, w, h), (expected_codec, 160, 120), "{name}");
     }
 
     // Same anti-spoofing enforcement on --serve capture_display RPC.
@@ -1983,7 +1977,11 @@ fn negative_origin_and_multi_monitor_layout_capture_unclipped_full_dimensions() 
         &data,
         &[
             "--capture-display",
-            "monitor:PRIMARY",
+            if cfg!(windows) {
+                "monitor:UNAVAILABLE"
+            } else {
+                "monitor:PRIMARY"
+            },
             "--layout",
             layout_path.to_str().unwrap(),
             "--out",
@@ -2090,18 +2088,9 @@ fn negative_origin_and_multi_monitor_layout_capture_unclipped_full_dimensions() 
 #[test]
 fn negative_origin_randr_monitor_keeps_primary_capturing_and_refuses_virtual_left() {
     let Some(iso) = test_x11_fixture::IsolatedTestDisplay::start() else {
-        panic!("isolated Xvfb display is required for negative-origin RandR regression test");
+        panic!("isolated X11 display is required for negative-origin RandR regression test");
     };
-    let setmon = Command::new("xrandr")
-        .env("DISPLAY", &iso.display)
-        .args(["--setmonitor", "gapleft", "1920/508x1080/285+-1920+0", "none"])
-        .output()
-        .expect("xrandr is available");
-    assert!(
-        setmon.status.success(),
-        "xrandr --setmonitor gapleft failed: {}",
-        String::from_utf8_lossy(&setmon.stderr)
-    );
+    iso.server.gap_left();
 
     let data = scratch("b42-neg-randr");
     let env_disp = [("DISPLAY", iso.display.as_str())];
@@ -2134,7 +2123,7 @@ fn negative_origin_randr_monitor_keeps_primary_capturing_and_refuses_virtual_lef
     assert_eq!((real_pic.width, real_pic.height), (1920, 1080));
     assert!(
         nonzero_pixels(&real_pic.pixels) * 20 >= (real_pic.width * real_pic.height) as usize,
-        "real (0,0) monitor capture must carry real painted Xvfb pixels"
+        "real (0,0) monitor capture must carry real painted X11 pixels"
     );
 
     // 2. Virtual negative-origin RandR monitor `gapleft` MUST be refused honestly (no file).
@@ -2206,18 +2195,9 @@ fn negative_origin_randr_monitor_keeps_primary_capturing_and_refuses_virtual_lef
 #[test]
 fn negative_origin_randr_all_recording_refuses_honestly_without_black_bars() {
     let Some(iso) = test_x11_fixture::IsolatedTestDisplay::start() else {
-        panic!("isolated Xvfb display is required for negative-origin RandR recording test");
+        panic!("isolated X11 display is required for negative-origin RandR recording test");
     };
-    let setmon = Command::new("xrandr")
-        .env("DISPLAY", &iso.display)
-        .args(["--setmonitor", "gapleft", "1920/508x1080/285+-1920+0", "none"])
-        .output()
-        .expect("xrandr is available");
-    assert!(
-        setmon.status.success(),
-        "xrandr --setmonitor gapleft failed: {}",
-        String::from_utf8_lossy(&setmon.stderr)
-    );
+    iso.server.gap_left();
 
     let data = scratch("g54-neg-randr-all-rec");
     let env_disp = [("DISPLAY", iso.display.as_str())];
@@ -2291,7 +2271,8 @@ fn negative_origin_randr_all_recording_refuses_honestly_without_black_bars() {
     }
 
     // 3. Studio recording of "all" (manual and ai modes) MUST refuse honestly
-    // on capture_stop with zero .mp4 written instead of writing 3840x1080 black bars.
+    // at capture_start with studio_status consistent (running=false) and zero
+    // .mp4 written instead of writing 3840x1080 black bars.
     for mode in ["manual", "ai"] {
         server.ok(
             "settings_set",
@@ -2299,12 +2280,15 @@ fn negative_origin_randr_all_recording_refuses_honestly_without_black_bars() {
         );
         server.ok("capture_select_source", json!({"source": "all"}));
         let rec_name = format!("studio-all-{mode}-refused");
-        let _ = server.ok("capture_start", json!({"name": rec_name}));
-        std::thread::sleep(Duration::from_millis(250));
-        let studio_err = server.err("capture_stop", json!({}));
+        let studio_err = server.err("capture_start", json!({"name": rec_name}));
         assert!(
             studio_err.contains("outside the live framebuffer"),
             "Studio recording of 'all' ({mode}) must report framebuffer refusal: {studio_err}"
+        );
+        assert_eq!(
+            server.ok("studio_status", json!({}))["capture"]["running"],
+            json!(false),
+            "studio_status must stay running=false after refused capture_start"
         );
         assert!(
             !data.join("captures").join(format!("{rec_name}.mp4")).exists(),
@@ -2368,7 +2352,7 @@ fn negative_origin_randr_all_recording_refuses_honestly_without_black_bars() {
 
 /// Pure-Rust ISO-BMFF MP4 track inspector so video dimensions, `avcC` presence,
 /// AAC sample rate/channels/`esds`, and non-zero sample/chunk tables are
-/// verified even on hosts without `ffprobe` in `/usr/bin`.
+/// verified even on hosts without `parser` in `/usr/bin`.
 #[derive(Debug, Default)]
 struct Mp4TrackSummary {
     video_width: u32,
@@ -2548,7 +2532,7 @@ fn studio_recording_uncropped_nonblack_valid_aac_and_cropped_exact_dimensions_ze
     let full_mp4 = PathBuf::from(stopped["output"].as_str().expect("mp4 output path"));
     assert!(full_mp4.is_file());
 
-    // Unconditional ISO-BMFF + in-process H.264 decode proof (works even without external ffprobe).
+    // Unconditional ISO-BMFF + in-process H.264 decode proof.
     let full_info = inspect_mp4(&full_mp4);
     assert_eq!((full_info.video_width, full_info.video_height), (full_w, full_h));
     assert!(full_info.has_avcc && full_info.video_samples > 0);
@@ -2565,27 +2549,15 @@ fn studio_recording_uncropped_nonblack_valid_aac_and_cropped_exact_dimensions_ze
         "decoded uncropped H.264 frames must carry real non-black luminance: {hdr_meta}"
     );
 
-    // When ffprobe and ffmpeg are installed on PATH, run external ffprobe + PSNR check too.
-    if let Ok(probe_warn) = Command::new("ffprobe")
-        .args([
-            "-v",
-            "warning",
-            "-show_entries",
-            "stream=codec_type,codec_name,width,height,sample_rate,channels",
-            "-of",
-            "json",
-            full_mp4.to_str().unwrap(),
-        ])
-        .output()
+    // Decode the recording and compare the still with the actual recorded pixels.
     {
-        let warn_stderr = String::from_utf8_lossy(&probe_warn.stderr);
-        assert!(
-            probe_warn.status.success()
-                && !warn_stderr.contains("missing mandatory atoms")
-                && !warn_stderr.contains("broken header"),
-            "ffprobe reported broken container/AAC header: {warn_stderr}"
+        let probe_json = media_oracle::describe(&full_mp4);
+        let tracks = media_oracle::mp4_read_tracks(&full_mp4);
+        let a = tracks.iter().find(|t| t.is_audio()).unwrap();
+        assert_eq!(
+            disc_library::media_pipeline::aac_lc::validate_aac_lc_config(a.aac_config()).unwrap(),
+            (48000, 2)
         );
-        let probe_json: V = serde_json::from_slice(&probe_warn.stdout).expect("ffprobe json");
         let streams = probe_json["streams"].as_array().expect("streams array");
         let v_stream = streams
             .iter()
@@ -2599,41 +2571,21 @@ fn studio_recording_uncropped_nonblack_valid_aac_and_cropped_exact_dimensions_ze
             .find(|s| s["codec_type"] == "audio")
             .expect("audio stream present");
         assert_eq!(a_stream["codec_name"], "aac");
-        assert_eq!(a_stream["sample_rate"], "48000");
+        assert_eq!(a_stream["sample_rate"], 48000);
         assert_eq!(a_stream["channels"], json!(2));
     }
 
-    if let Ok(decoded) = Command::new("ffmpeg")
-        .args([
-            "-v",
-            "error",
-            "-i",
-            full_mp4.to_str().unwrap(),
-            "-frames:v",
-            "1",
-            "-f",
-            "rawvideo",
-            "-pix_fmt",
-            "rgb24",
-            "-",
-        ])
-        .output()
     {
-        assert!(
-            decoded.status.success(),
-            "ffmpeg decode failed: {}",
-            String::from_utf8_lossy(&decoded.stderr)
-        );
+        let decoded = media_oracle::rgb(&media_oracle::decoded(&full_mp4).video[0]);
         let expected_rgb_len = (full_w * full_h * 3) as usize;
-        assert_eq!(decoded.stdout.len(), expected_rgb_len);
-        let nonblack = nonzero_pixels(&decoded.stdout);
+        assert_eq!(decoded.len(), expected_rgb_len);
+        let nonblack = nonzero_pixels(&decoded);
         assert!(
             nonblack * 20 >= (full_w * full_h) as usize,
             "uncropped Studio recording must not be black: {nonblack} / {} non-black pixels",
             full_w * full_h
         );
         let mse: f64 = decoded
-            .stdout
             .iter()
             .zip(still.pixels.iter())
             .map(|(&a, &b)| {
@@ -2677,55 +2629,29 @@ fn studio_recording_uncropped_nonblack_valid_aac_and_cropped_exact_dimensions_ze
             run_cli(&data, &["--hdr-dynamic-meta", mp4.to_str().unwrap()], &[]).trim(),
         )
         .expect("in-process H.264 decode of cropped recording");
-        assert!(crop_meta["max_frame_average_light_level"].as_f64().unwrap_or(0.0) > 1.0);
+        assert!(
+            crop_meta["max_frame_average_light_level"]
+                .as_f64()
+                .unwrap_or(0.0)
+                > 1.0
+        );
 
-        if let Ok(v_probe) = Command::new("ffprobe")
-            .args([
-                "-v",
-                "error",
-                "-select_streams",
-                "v:0",
-                "-show_entries",
-                "stream=codec_name,width,height",
-                "-of",
-                "csv=p=0",
-                mp4.to_str().unwrap(),
-            ])
-            .output()
         {
-            assert!(v_probe.status.success());
+            let video = media_oracle::mp4_video_track(&mp4);
             assert_eq!(
-                String::from_utf8_lossy(&v_probe.stdout).trim(),
-                format!("h264,{cw},{ch}"),
-                "{rec_name} must encode at exact crop size {cw}x{ch}, never stretched to 1920x1080"
+                (video.codec.as_str(), video.width, video.height),
+                ("avc1", cw, ch),
+                "{rec_name}"
             );
-        }
-
-        if let Ok(crop_rgb) = Command::new("ffmpeg")
-            .args([
-                "-v",
-                "error",
-                "-i",
-                mp4.to_str().unwrap(),
-                "-frames:v",
-                "1",
-                "-f",
-                "rawvideo",
-                "-pix_fmt",
-                "rgb24",
-                "-",
-            ])
-            .output()
-        {
-            assert!(crop_rgb.status.success());
-            assert_eq!(crop_rgb.stdout.len(), (cw * ch * 3) as usize);
+            let crop_rgb = media_oracle::rgb(&media_oracle::decoded(&mp4).video[0]);
+            assert_eq!(crop_rgb.len(), (cw * ch * 3) as usize);
 
             let mut ref_black_border = 0usize;
             let mut rec_black_border = 0usize;
             for x in 0..cw as usize {
                 for y in [0usize, (ch - 1) as usize] {
                     let rp = (y * cw as usize + x) * 3;
-                    if crop_rgb.stdout[rp..rp + 3] == [0, 0, 0] {
+                    if crop_rgb[rp..rp + 3] == [0, 0, 0] {
                         rec_black_border += 1;
                     }
                     let sx = rx as usize + x;
@@ -2739,7 +2665,7 @@ fn studio_recording_uncropped_nonblack_valid_aac_and_cropped_exact_dimensions_ze
             for y in 1..ch.saturating_sub(1) as usize {
                 for x in [0usize, (cw - 1) as usize] {
                     let rp = (y * cw as usize + x) * 3;
-                    if crop_rgb.stdout[rp..rp + 3] == [0, 0, 0] {
+                    if crop_rgb[rp..rp + 3] == [0, 0, 0] {
                         rec_black_border += 1;
                     }
                     let sx = rx as usize + x;
@@ -2776,39 +2702,26 @@ fn studio_recording_uncropped_nonblack_valid_aac_and_cropped_exact_dimensions_ze
         (exp_ai_w, exp_ai_h),
         "AI-mode Studio recording must output at AI-detected size {exp_ai_w}x{exp_ai_h}"
     );
-    if let Ok(ai_probe) = Command::new("ffprobe")
-        .args([
-            "-v",
-            "error",
-            "-select_streams",
-            "v:0",
-            "-show_entries",
-            "stream=codec_name,width,height",
-            "-of",
-            "csv=p=0",
-            ai_mp4.to_str().unwrap(),
-        ])
-        .output()
-    {
-        assert!(ai_probe.status.success());
-        assert_eq!(
-            String::from_utf8_lossy(&ai_probe.stdout).trim(),
-            format!("h264,{exp_ai_w},{exp_ai_h}"),
-            "AI-mode Studio recording must output at AI-detected size {exp_ai_w}x{exp_ai_h}"
-        );
-    }
+    let video = media_oracle::mp4_video_track(&ai_mp4);
+    assert_eq!(
+        (video.codec.as_str(), video.width, video.height),
+        ("avc1", exp_ai_w, exp_ai_h)
+    );
 
     // 4. Honest refusal when the X display cannot be read: Studio recording
-    // must report `isError: true` on `capture_stop` and never leave a solid-black
-    // `.mp4` on disk.
+    // must report `isError: true` on `capture_start`, keep `studio_status`
+    // consistent (`running: false`), and never leave a solid-black `.mp4` on disk.
     let unbacked_data = scratch("g2-unbacked-display-refusal");
     let unbacked_server = Server::start(&unbacked_data, &[("DISPLAY", ":253")]);
-    let _ = unbacked_server.ok("capture_start", json!({"name": "unbacked-should-fail"}));
-    std::thread::sleep(Duration::from_millis(250));
-    let unbacked_err = unbacked_server.err("capture_stop", json!({}));
+    let unbacked_err = unbacked_server.err("capture_start", json!({"name": "unbacked-should-fail"}));
     assert!(
         !unbacked_err.is_empty(),
-        "unreadable display must return an error on capture_stop"
+        "unreadable display must return an error on capture_start"
+    );
+    assert_eq!(
+        unbacked_server.ok("studio_status", json!({}))["capture"]["running"],
+        json!(false),
+        "studio_status must stay running=false after unreadable display refusal"
     );
     assert!(
         !unbacked_data

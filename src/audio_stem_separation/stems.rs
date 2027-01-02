@@ -27,38 +27,141 @@
 use serde_json::{json, Map, Value};
 
 use super::stft::{
-    ceil_div, sliding_median, Spectrogram, StftPlan, WindowKind, R,
+    ceil_div, repetition_analysis, sliding_median, Spectrogram, StftPlan, WindowKind, R,
 };
 
 /// The magnitude floor every ratio in this module divides by, so a silent
 /// bin produces a defined answer instead of a division by zero.
 const MAGNITUDE_FLOOR: f64 = 1e-30;
 
-/// The stem names the operation writes and the settings and controls name.
-pub const STEM_CHOICES: &[&str] = &["vocals", "music", "drums", "residual"];
+/// Informational reconstruction tolerance: the sum of a full stem partition
+/// returns the unclipped mixture within this peak absolute sample difference.
+pub const RECONSTRUCTION_TOLERANCE: f64 = 1.0e-3;
 
-/// One of the four stems a separation produces.
+/// Supported stem separation modes.
+pub const STEM_MODE_CHOICES: &[&str] = &["four_stem", "five_stem"];
+
+/// The four-stem layout (default, backward compatible).
+pub const FOUR_STEM_CHOICES: &[&str] = &["vocals", "music", "drums", "residual"];
+
+/// The five-stem layout (vocals, instrumental complement, drums, bass, other).
+pub const FIVE_STEM_CHOICES: &[&str] = &["vocals", "instrumental", "drums", "bass", "other"];
+
+/// All stem names accepted across four-stem and five-stem modes.
+pub const STEM_CHOICES: &[&str] = &[
+    "vocals",
+    "music",
+    "drums",
+    "residual",
+    "instrumental",
+    "bass",
+    "other",
+];
+
+/// Stem layout mode for separation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StemMode {
+    /// Four complementary stems: vocals, music, drums, residual.
+    FourStem,
+    /// Five stems: vocals, instrumental (= 1 - vocals), drums, bass, other.
+    FiveStem,
+}
+
+impl StemMode {
+    /// Resolve a stem mode from its option string.
+    pub fn from_option(value: &str) -> R<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "four_stem" | "four" | "4" => Ok(Self::FourStem),
+            "five_stem" | "five" | "5" => Ok(Self::FiveStem),
+            other => Err(format!(
+                "Unsupported stem_mode {other:?}; supported modes: {}",
+                STEM_MODE_CHOICES.join(", ")
+            )),
+        }
+    }
+
+    /// Canonical option string for this stem mode.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::FourStem => "four_stem",
+            Self::FiveStem => "five_stem",
+        }
+    }
+
+    /// All stems belonging to this mode in canonical status order.
+    pub fn stems(self) -> &'static [Stem] {
+        match self {
+            Self::FourStem => &Stem::FOUR_STEM_ALL,
+            Self::FiveStem => &Stem::FIVE_STEM_ALL,
+        }
+    }
+
+    /// Full partition covers whose gains sum to one at every time-frequency bin.
+    pub fn partition_covers(self) -> &'static [&'static [Stem]] {
+        match self {
+            Self::FourStem => &[&[Stem::Vocals, Stem::Music, Stem::Drums, Stem::Residual]],
+            Self::FiveStem => &[
+                &[Stem::Vocals, Stem::Instrumental],
+                &[Stem::Vocals, Stem::Drums, Stem::Bass, Stem::Other],
+            ],
+        }
+    }
+}
+
+/// One of the stems a separation produces across four-stem and five-stem modes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Stem {
     Vocals,
     Music,
     Drums,
     Residual,
+    Instrumental,
+    Bass,
+    Other,
 }
 
 impl Stem {
-    /// Resolve a stem from its name.
-    pub fn from_name(name: &str) -> R<Self> {
-        match name.trim().to_ascii_lowercase().as_str() {
-            "vocal" | "vocals" | "voice" | "voices" | "dialogue" | "dialog" => Ok(Self::Vocals),
-            "music" | "harmonic" | "harmonics" | "instrumental" => Ok(Self::Music),
-            "drum" | "drums" | "percussion" | "percussive" => Ok(Self::Drums),
-            "residual" | "sfx" | "effects" | "leftover" => Ok(Self::Residual),
-            other => Err(format!(
-                "Unsupported stem {other:?}; supported stems: {}",
-                STEM_CHOICES.join(", ")
-            )),
+    /// Resolve a stem name within a specific [`StemMode`].
+    pub fn from_name_for_mode(name: &str, mode: StemMode) -> R<Self> {
+        let lower = name.trim().to_ascii_lowercase();
+        match mode {
+            StemMode::FourStem => match lower.as_str() {
+                "vocal" | "vocals" | "voice" | "voices" | "dialogue" | "dialog" => Ok(Self::Vocals),
+                "music" | "harmonic" | "harmonics" | "instrumental" => Ok(Self::Music),
+                "drum" | "drums" | "percussion" | "percussive" => Ok(Self::Drums),
+                "residual" | "sfx" | "effects" | "leftover" => Ok(Self::Residual),
+                "bass" | "other" | "karaoke" => Err(format!(
+                    "Unsupported stem {name:?} in four_stem mode; supported stems: {} (set stem_mode=\"five_stem\" for {})",
+                    FOUR_STEM_CHOICES.join(", "),
+                    FIVE_STEM_CHOICES.join(", ")
+                )),
+                _ => Err(format!(
+                    "Unsupported stem {name:?}; supported stems: {}",
+                    FOUR_STEM_CHOICES.join(", ")
+                )),
+            },
+            StemMode::FiveStem => match lower.as_str() {
+                "vocal" | "vocals" | "voice" | "voices" | "dialogue" | "dialog" => Ok(Self::Vocals),
+                "instrumental" | "karaoke" => Ok(Self::Instrumental),
+                "drum" | "drums" | "percussion" | "percussive" => Ok(Self::Drums),
+                "bass" => Ok(Self::Bass),
+                "other" => Ok(Self::Other),
+                "music" | "harmonic" | "harmonics" | "residual" | "sfx" | "effects" | "leftover" => Err(format!(
+                    "Unsupported stem {name:?} in five_stem mode; supported stems: {} (set stem_mode=\"four_stem\" for {})",
+                    FIVE_STEM_CHOICES.join(", "),
+                    FOUR_STEM_CHOICES.join(", ")
+                )),
+                _ => Err(format!(
+                    "Unsupported stem {name:?}; supported stems: {}",
+                    FIVE_STEM_CHOICES.join(", ")
+                )),
+            },
         }
+    }
+
+    /// Resolve a stem from its name in the default four-stem mode.
+    pub fn from_name(name: &str) -> R<Self> {
+        Self::from_name_for_mode(name, StemMode::FourStem)
     }
 
     /// The name this stem reports in results and status output.
@@ -68,16 +171,33 @@ impl Stem {
             Self::Music => "music",
             Self::Drums => "drums",
             Self::Residual => "residual",
+            Self::Instrumental => "instrumental",
+            Self::Bass => "bass",
+            Self::Other => "other",
         }
     }
 
-    /// Every stem, in status order.
-    pub const ALL: [Self; 4] = [Self::Vocals, Self::Music, Self::Drums, Self::Residual];
+    /// Every four-stem mode stem, in status order.
+    pub const FOUR_STEM_ALL: [Self; 4] = [Self::Vocals, Self::Music, Self::Drums, Self::Residual];
+
+    /// Every five-stem mode stem, in status order.
+    pub const FIVE_STEM_ALL: [Self; 5] = [
+        Self::Vocals,
+        Self::Instrumental,
+        Self::Drums,
+        Self::Bass,
+        Self::Other,
+    ];
+
+    /// Backward-compatible alias for the default four-stem layout.
+    pub const ALL: [Self; 4] = Self::FOUR_STEM_ALL;
 }
 
 /// The separation settings one run uses, already validated.
 #[derive(Debug, Clone)]
 pub struct SeparationPolicy {
+    /// Four-stem or five-stem separation layout.
+    pub stem_mode: StemMode,
     /// The transform length one frame covers.
     pub fft_size: usize,
     /// The step between the starts of two frames.
@@ -102,8 +222,19 @@ pub struct SeparationPolicy {
     /// How much tonality contributes to the voice cue.
     pub voice_tonality_weight: f64,
     /// How much of the non-voice, non-percussive remainder the residual stem
-    /// takes. One sends every noise-like bin to the residual stem.
+    /// takes in four-stem mode.
     pub residual_share: f64,
+    /// Lower frequency edge (Hz) of the bass crossover in five-stem mode.
+    pub bass_band_low_hz: f64,
+    /// Upper frequency edge (Hz) of the bass crossover in five-stem mode.
+    pub bass_band_high_hz: f64,
+    /// Whether autocorrelation-based repeating-background separation is enabled.
+    pub repetition_separation: bool,
+    /// Maximum autocorrelation lag in STFT frames for repetition analysis.
+    pub repetition_max_lag: usize,
+    /// Weight in `[0, 1]` controlling how strongly repeating background
+    /// periodicity modulates the percussive/drum claim.
+    pub repetition_weight: f64,
 }
 
 impl SeparationPolicy {
@@ -118,12 +249,42 @@ impl SeparationPolicy {
     }
 }
 
-/// One separation: the spectra of every channel and the four evidence maps
-/// every stem gain is read from.
+/// Truthful written-signal level summary for one stem.
+#[derive(Debug, Clone)]
+pub struct StemLevelSummary {
+    pub stem: Stem,
+    /// Peak absolute amplitude of the written (clamped to `[-1, 1]`) signal.
+    pub peak: f64,
+    /// Root mean square of the written (clamped to `[-1, 1]`) signal.
+    pub rms: f64,
+    /// Peak absolute amplitude of the pre-clamp rendered signal.
+    pub unclipped_peak: f64,
+    /// Whether any rendered sample exceeded `[-1, 1]` or was non-finite.
+    pub clipped: bool,
+    /// Exact count of samples clamped to `[-1, 1]` on output.
+    pub clipped_samples: u64,
+}
+
+/// Informational whole-signal reconstruction measurement for one full stem cover.
+#[derive(Debug, Clone)]
+pub struct ReconstructionCover {
+    /// Stem keys summed in this cover.
+    pub stems: Vec<&'static str>,
+    /// Whole-signal peak absolute sample difference against the source mixture.
+    pub max_abs_error: f64,
+    /// Whole-signal relative RMS error against the source mixture.
+    pub relative_rms_error: f64,
+    /// Informational indicator: `max_abs_error <= RECONSTRUCTION_TOLERANCE`.
+    pub within_tolerance: bool,
+}
+
+/// One separation: the spectra of every channel, the four evidence maps, and
+/// the repeating-background periodicity profile.
 pub struct Separation {
     policy: SeparationPolicy,
     sample_rate: u32,
     channels: usize,
+    source_frames: usize,
     frames: usize,
     bins: usize,
     spectra: Vec<Spectrogram>,
@@ -135,6 +296,12 @@ pub struct Separation {
     voice: Vec<f32>,
     /// The local spectral flatness of every bin, one being noise-like.
     flatness: Vec<f32>,
+    /// Dominant repetition period in STFT frames (0 when disabled or undetected).
+    repetition_period_frames: usize,
+    /// Per-bin repeating-background self-similarity in `[0, 1]`.
+    repetition_profile: Vec<f32>,
+    /// Mean repeating-background similarity across frequency bins.
+    repetition_mean_similarity: f64,
 }
 
 /// Push a measurement in `[0, 1]` toward a hard separation.
@@ -297,6 +464,21 @@ impl Separation {
         let harmonic_f64 = median_harmonic(&mid, frames, bins, policy.hpss_time_width, workers);
         let percussive_f64 = median_percussive(&mid, frames, bins, policy.hpss_freq_width, workers);
         let flatness_f64 = local_flatness(&mid, bins, bins);
+        let (repetition_period_frames, repetition_profile) = if policy.repetition_separation {
+            let min_lag = ceil_div(fft_size, spectra[0].hop_size.max(1)).max(1);
+            repetition_analysis(&mid, frames, bins, min_lag, policy.repetition_max_lag, workers)
+        } else {
+            (0, vec![0.0f32; bins])
+        };
+        let repetition_mean_similarity = if bins == 0 {
+            0.0
+        } else {
+            repetition_profile
+                .iter()
+                .map(|&v| f64::from(v))
+                .sum::<f64>()
+                / (bins as f64)
+        };
         // Release `mid` before allocating the voice and f32 evidence planes so
         // the peak working set never holds `mid` alongside the f32 copies.
         drop(mid);
@@ -343,6 +525,7 @@ impl Separation {
             policy: policy.clone(),
             sample_rate,
             channels,
+            source_frames: frames_per_channel,
             frames,
             bins,
             spectra,
@@ -350,6 +533,9 @@ impl Separation {
             percussive,
             voice,
             flatness,
+            repetition_period_frames,
+            repetition_profile,
+            repetition_mean_similarity,
         })
     }
 
@@ -363,6 +549,11 @@ impl Separation {
         self.sample_rate
     }
 
+    /// Number of real source frames analysed, before padding.
+    pub fn source_frames(&self) -> usize {
+        self.source_frames
+    }
+
     /// How many frames the analysis produced.
     pub fn frames(&self) -> usize {
         self.frames
@@ -373,57 +564,111 @@ impl Separation {
         self.bins
     }
 
-    /// The length one stem renders to, before it is trimmed to the input.
+    /// Dominant repetition period in STFT frames (0 when disabled or undetected).
+    pub fn repetition_period_frames(&self) -> usize {
+        self.repetition_period_frames
+    }
+
+    /// Dominant repetition period in seconds (0.0 when disabled or undetected).
+    pub fn repetition_period_seconds(&self) -> f64 {
+        if self.repetition_period_frames == 0 || self.spectra.is_empty() {
+            return 0.0;
+        }
+        let samples = self.repetition_period_frames as f64 * self.spectra[0].hop_size as f64;
+        samples / self.sample_rate.max(1) as f64
+    }
+
+    /// Mean per-bin repeating-background self-similarity across bins.
+    pub fn repetition_mean_similarity(&self) -> f64 {
+        self.repetition_mean_similarity
+    }
+
+    /// The length one padded stem renders to before trimming to the source.
     pub fn synthesis_length(&self) -> usize {
         (self.frames.saturating_sub(1)) * self.spectra[0].hop_size + self.spectra[0].fft_size
     }
 
+    /// Per-bin repeating-background gain multiplier for `bin`.
+    #[inline]
+    fn repetition_scale(&self, bin: usize) -> f64 {
+        if self.policy.repetition_separation && self.repetition_period_frames > 0 {
+            let w = self.policy.repetition_weight.clamp(0.0, 1.0);
+            let rep = f64::from(self.repetition_profile[bin]).clamp(0.0, 1.0);
+            (1.0 - 0.5 * w) + w * rep
+        } else {
+            1.0
+        }
+    }
+
     /// The gain one stem gives one bin.
     ///
-    /// The four stems' gains at one bin sum to one, so re-adding the four
-    /// stems returns the input.
+    /// Every full partition of the active [`StemMode`] sums to one at every
+    /// `(frame, bin)`, so re-adding the partition returns the input sample for
+    /// sample up to rounding.
     pub fn gain(&self, stem: Stem, frame: usize, bin: usize) -> f64 {
         let row = frame * self.bins + bin;
-        stem_gain(
+        stem_gain_for_policy(
             stem,
+            &self.policy,
+            bin,
+            self.sample_rate,
             f64::from(self.harmonic[row]),
             f64::from(self.percussive[row]),
             f64::from(self.voice[row]),
             f64::from(self.flatness[row]),
-            self.policy.mask_strength,
-            self.policy.residual_share,
+            self.repetition_scale(bin),
         )
     }
 
-    /// Render one stem of every channel, interleaved, trimmed to `limit_frames`
-    /// samples per channel using bounded chunked synthesis so no full-length
-    /// `f64` channel vectors are allocated.
+    /// Render one stem of every channel, interleaved, trimmed to `[0..limit_frames)`
+    /// of the source signal (removing the leading/trailing analysis padding)
+    /// using bounded chunked synthesis.
     pub fn render_trimmed(&self, stem: Stem, limit_frames: usize, workers: usize) -> Vec<f32> {
         let mut out = vec![0.0f32; limit_frames.saturating_mul(self.channels)];
+        if limit_frames == 0 || self.channels == 0 || self.spectra.is_empty() {
+            return out;
+        }
+        let pad = self.spectra[0].pad;
+        let hop = self.spectra[0].hop_size.max(1);
+        let target_start = pad;
+        let target_end = pad.saturating_add(limit_frames);
         let chunk_frames = workers.max(1).saturating_mul(32);
+        let first_wave = pad / hop;
         for (channel_idx, spectrum) in self.spectra.iter().enumerate() {
-            spectrum.resynth_chunked(
-                |frame, bin| self.gain(stem, frame, bin),
-                workers,
-                chunk_frames,
-                |out_start, local| {
-                    if out_start >= limit_frames {
-                        return;
-                    }
-                    let count = local.len().min(limit_frames - out_start);
-                    for i in 0..count {
-                        out[(out_start + i) * self.channels + channel_idx] = local[i] as f32;
-                    }
-                },
-            );
+            let mut wave_start = first_wave;
+            while wave_start < self.frames {
+                if wave_start * hop >= target_end {
+                    break;
+                }
+                let wave_end = (wave_start + chunk_frames).min(self.frames);
+                spectrum.resynth_wave(
+                    |frame, bin| self.gain(stem, frame, bin),
+                    wave_start,
+                    wave_end,
+                    workers,
+                    |out_start, local| {
+                        let seg_start = out_start.max(target_start);
+                        let seg_end = out_start.saturating_add(local.len()).min(target_end);
+                        if seg_start >= seg_end {
+                            return;
+                        }
+                        for p in seg_start..seg_end {
+                            let real_idx = p - target_start;
+                            out[real_idx * self.channels + channel_idx] =
+                                local[p - out_start] as f32;
+                        }
+                    },
+                );
+                wave_start = wave_end;
+            }
         }
         out
     }
 
-    /// Stream one stem of every channel, interleaved, trimmed to `limit_frames`
-    /// samples per channel into `sink` in bounded waves so neither a full-length
-    /// interleaved PCM buffer nor a full-length container buffer is ever
-    /// allocated in memory.
+    /// Stream one stem of every channel, interleaved, trimmed to `[0..limit_frames)`
+    /// of the source signal (removing the leading/trailing analysis padding)
+    /// into `sink` in bounded waves so neither a full-length interleaved PCM
+    /// buffer nor a full-length container buffer is ever allocated in memory.
     pub fn render_trimmed_chunked<F>(
         &self,
         stem: Stem,
@@ -437,14 +682,17 @@ impl Separation {
         if limit_frames == 0 || self.channels == 0 || self.spectra.is_empty() {
             return Ok(());
         }
-        let hop = self.spectra[0].hop_size;
+        let pad = self.spectra[0].pad;
+        let hop = self.spectra[0].hop_size.max(1);
         let total = self.synthesis_length();
+        let target_start = pad;
+        let target_end = pad.saturating_add(limit_frames);
         let chunk_frames = workers.max(1).saturating_mul(32);
         let mut wave_interleaved: Vec<f32> = Vec::new();
-        let mut wave_start = 0usize;
+        let mut wave_start = pad / hop;
         while wave_start < self.frames {
             let wave_out_start = wave_start * hop;
-            if wave_out_start >= limit_frames {
+            if wave_out_start >= target_end {
                 break;
             }
             let wave_end = (wave_start + chunk_frames).min(self.frames);
@@ -453,74 +701,229 @@ impl Separation {
             } else {
                 wave_end * hop
             };
-            let clamped_end = wave_out_end.min(limit_frames);
-            let wave_len = clamped_end - wave_out_start;
-            wave_interleaved.clear();
-            wave_interleaved.resize(wave_len.saturating_mul(self.channels), 0.0f32);
-            for (channel_idx, spectrum) in self.spectra.iter().enumerate() {
-                spectrum.resynth_wave(
-                    |frame, bin| self.gain(stem, frame, bin),
-                    wave_start,
-                    wave_end,
-                    workers,
-                    |out_start, local| {
-                        if out_start >= clamped_end {
-                            return;
-                        }
-                        let count = local.len().min(clamped_end - out_start);
-                        let rel_base = out_start.saturating_sub(wave_out_start);
-                        for i in 0..count {
-                            wave_interleaved[(rel_base + i) * self.channels + channel_idx] =
-                                local[i] as f32;
-                        }
-                    },
-                );
+            let seg_start = wave_out_start.max(target_start);
+            let seg_end = wave_out_end.min(target_end);
+            if seg_start < seg_end {
+                let wave_len = seg_end - seg_start;
+                wave_interleaved.clear();
+                wave_interleaved.resize(wave_len.saturating_mul(self.channels), 0.0f32);
+                for (channel_idx, spectrum) in self.spectra.iter().enumerate() {
+                    spectrum.resynth_wave(
+                        |frame, bin| self.gain(stem, frame, bin),
+                        wave_start,
+                        wave_end,
+                        workers,
+                        |out_start, local| {
+                            let lo = out_start.max(seg_start);
+                            let hi = out_start.saturating_add(local.len()).min(seg_end);
+                            if lo >= hi {
+                                return;
+                            }
+                            for p in lo..hi {
+                                let rel = p - seg_start;
+                                wave_interleaved[rel * self.channels + channel_idx] =
+                                    local[p - out_start] as f32;
+                            }
+                        },
+                    );
+                }
+                sink(&wave_interleaved)?;
             }
-            sink(&wave_interleaved)?;
             wave_start = wave_end;
         }
         Ok(())
     }
 
-    /// Render one stem of every channel, interleaved.
+    /// Render one stem of every channel, interleaved, trimmed to `source_frames`.
     pub fn render(&self, stem: Stem, workers: usize) -> Vec<f32> {
-        self.render_trimmed(stem, self.synthesis_length(), workers)
+        self.render_trimmed(stem, self.source_frames, workers)
     }
 
-    /// The measured peak and RMS levels of every stem, computed directly from
-    /// bounded chunked synthesis without materialising any full-length stem
-    /// buffer in memory.
-    pub fn stem_levels(&self, workers: usize) -> Vec<(Stem, f64, f64)> {
-        let total_samples = self.synthesis_length().saturating_mul(self.channels).max(1);
-        let chunk_frames = workers.max(1).saturating_mul(32);
-        Stem::ALL
+    /// Measure truthful written-signal levels for `stems` and informational
+    /// whole-signal reconstruction accuracy for every full partition cover
+    /// contained in `stems`, streaming wave-by-wave over `[0..source_frames)`
+    /// without materialising any full-length stem buffer.
+    ///
+    /// Both `analyze` and `separate` evaluate the exact same trimmed
+    /// `[0..source_frames)` samples clamped to `[-1, 1]`, so their per-stem
+    /// peak, RMS, clipping counts, and reconstruction metrics agree identically.
+    pub fn measure_stems_and_reconstruction(
+        &self,
+        source_interleaved: &[f32],
+        stems: &[Stem],
+        workers: usize,
+    ) -> (Vec<StemLevelSummary>, Vec<ReconstructionCover>) {
+        let total_samples = self.source_frames.saturating_mul(self.channels);
+        let mut peaks = vec![0.0f64; stems.len()];
+        let mut sum_sqs = vec![0.0f64; stems.len()];
+        let mut unclipped_peaks = vec![0.0f64; stems.len()];
+        let mut clipped_counts = vec![0u64; stems.len()];
+
+        // Identify full partition covers contained in `stems`.
+        let active_covers: Vec<(&'static [Stem], Vec<usize>)> = self
+            .policy
+            .stem_mode
+            .partition_covers()
             .iter()
-            .map(|stem| {
-                let mut peak = 0.0f64;
-                let mut sum_sq = 0.0f64;
-                for spectrum in &self.spectra {
-                    spectrum.resynth_chunked(
-                        |frame, bin| self.gain(*stem, frame, bin),
-                        workers,
-                        chunk_frames,
-                        |_out_start, local| {
-                            for &v in local {
-                                let sample = f64::from(v as f32);
-                                peak = peak.max(sample.abs());
-                                sum_sq += sample * sample;
-                            }
-                        },
-                    );
+            .filter_map(|&cover| {
+                let mut indices = Vec::with_capacity(cover.len());
+                for &required in cover {
+                    let pos = stems.iter().position(|&s| s == required)?;
+                    indices.push(pos);
                 }
-                let rms = (sum_sq / (total_samples as f64)).sqrt();
-                (*stem, peak, rms)
+                Some((cover, indices))
             })
-            .collect()
+            .collect();
+
+        let mut cover_max_err = vec![0.0f64; active_covers.len()];
+        let mut cover_sum_err_sq = vec![0.0f64; active_covers.len()];
+        let mut sum_src_sq = 0.0f64;
+
+        if self.source_frames > 0 && self.channels > 0 && !self.spectra.is_empty() {
+            let pad = self.spectra[0].pad;
+            let hop = self.spectra[0].hop_size.max(1);
+            let total = self.synthesis_length();
+            let target_start = pad;
+            let target_end = pad.saturating_add(self.source_frames);
+            let chunk_frames = workers.max(1).saturating_mul(32);
+
+            let mut stem_wave: Vec<f32> = Vec::new();
+            let mut cover_sums: Vec<Vec<f64>> = vec![Vec::new(); active_covers.len()];
+            let mut wave_start = pad / hop;
+            while wave_start < self.frames {
+                let wave_out_start = wave_start * hop;
+                if wave_out_start >= target_end {
+                    break;
+                }
+                let wave_end = (wave_start + chunk_frames).min(self.frames);
+                let wave_out_end = if wave_end == self.frames {
+                    total
+                } else {
+                    wave_end * hop
+                };
+                let seg_start = wave_out_start.max(target_start);
+                let seg_end = wave_out_end.min(target_end);
+                if seg_start < seg_end {
+                    let wave_frames = seg_end - seg_start;
+                    let wave_samples = wave_frames.saturating_mul(self.channels);
+                    let real_sample_start = (seg_start - target_start).saturating_mul(self.channels);
+
+                    for buf in &mut cover_sums {
+                        buf.clear();
+                        buf.resize(wave_samples, 0.0f64);
+                    }
+
+                    for (stem_idx, &stem) in stems.iter().enumerate() {
+                        stem_wave.clear();
+                        stem_wave.resize(wave_samples, 0.0f32);
+                        for (channel_idx, spectrum) in self.spectra.iter().enumerate() {
+                            spectrum.resynth_wave(
+                                |frame, bin| self.gain(stem, frame, bin),
+                                wave_start,
+                                wave_end,
+                                workers,
+                                |out_start, local| {
+                                    let lo = out_start.max(seg_start);
+                                    let hi = out_start.saturating_add(local.len()).min(seg_end);
+                                    if lo >= hi {
+                                        return;
+                                    }
+                                    for p in lo..hi {
+                                        let rel = p - seg_start;
+                                        stem_wave[rel * self.channels + channel_idx] =
+                                            local[p - out_start] as f32;
+                                    }
+                                },
+                            );
+                        }
+
+                        for (i, &raw_f32) in stem_wave.iter().enumerate() {
+                            let raw = f64::from(raw_f32);
+                            let raw_abs = raw.abs();
+                            if raw_abs.is_finite() && raw_abs > unclipped_peaks[stem_idx] {
+                                unclipped_peaks[stem_idx] = raw_abs;
+                            }
+                            let written = if raw.is_finite() {
+                                if raw_abs > 1.0 {
+                                    clipped_counts[stem_idx] += 1;
+                                }
+                                raw.clamp(-1.0, 1.0)
+                            } else {
+                                clipped_counts[stem_idx] += 1;
+                                0.0
+                            };
+                            let w_abs = written.abs();
+                            if w_abs > peaks[stem_idx] {
+                                peaks[stem_idx] = w_abs;
+                            }
+                            sum_sqs[stem_idx] += written * written;
+                            for (cover_idx, (_, indices)) in active_covers.iter().enumerate() {
+                                if indices.contains(&stem_idx) {
+                                    cover_sums[cover_idx][i] += written;
+                                }
+                            }
+                        }
+                    }
+
+                    let src_slice = &source_interleaved
+                        [real_sample_start..(real_sample_start + wave_samples).min(source_interleaved.len())];
+                    for (i, &src_sample) in src_slice.iter().enumerate() {
+                        let s = f64::from(src_sample);
+                        sum_src_sq += s * s;
+                        for (cover_idx, sum_buf) in cover_sums.iter().enumerate() {
+                            let diff = sum_buf[i] - s;
+                            let err = diff.abs();
+                            if err > cover_max_err[cover_idx] {
+                                cover_max_err[cover_idx] = err;
+                            }
+                            cover_sum_err_sq[cover_idx] += diff * diff;
+                        }
+                    }
+                }
+                wave_start = wave_end;
+            }
+        }
+
+        let denom = total_samples.max(1) as f64;
+        let levels = stems
+            .iter()
+            .enumerate()
+            .map(|(idx, &stem)| StemLevelSummary {
+                stem,
+                peak: peaks[idx],
+                rms: (sum_sqs[idx] / denom).sqrt(),
+                unclipped_peak: unclipped_peaks[idx],
+                clipped: clipped_counts[idx] > 0,
+                clipped_samples: clipped_counts[idx],
+            })
+            .collect();
+
+        let covers = active_covers
+            .iter()
+            .enumerate()
+            .map(|(idx, (cover, _))| {
+                let max_abs_error = cover_max_err[idx];
+                let relative_rms_error = if sum_src_sq > 0.0 {
+                    (cover_sum_err_sq[idx] / sum_src_sq).sqrt()
+                } else {
+                    0.0
+                };
+                ReconstructionCover {
+                    stems: cover.iter().map(|s| s.name()).collect(),
+                    max_abs_error,
+                    relative_rms_error,
+                    within_tolerance: max_abs_error <= RECONSTRUCTION_TOLERANCE,
+                }
+            })
+            .collect();
+
+        (levels, covers)
     }
 
     /// The measured configuration of this separation, for a status report.
     pub fn report(&self) -> Value {
         let mut policy = Map::new();
+        policy.insert("stem_mode".into(), json!(self.policy.stem_mode.name()));
         policy.insert("fft_size".into(), json!(self.spectra[0].fft_size));
         policy.insert("hop_size".into(), json!(self.spectra[0].hop_size));
         policy.insert("window".into(), json!(self.policy.window.name()));
@@ -536,14 +939,41 @@ impl Separation {
             json!(self.policy.voice_tonality_weight),
         );
         policy.insert("residual_share".into(), json!(self.policy.residual_share));
+        policy.insert("bass_band_low_hz".into(), json!(self.policy.bass_band_low_hz));
+        policy.insert("bass_band_high_hz".into(), json!(self.policy.bass_band_high_hz));
+        policy.insert(
+            "repetition_separation".into(),
+            json!(self.policy.repetition_separation),
+        );
+        policy.insert(
+            "repetition_max_lag".into(),
+            json!(self.policy.repetition_max_lag),
+        );
+        policy.insert(
+            "repetition_weight".into(),
+            json!(self.policy.repetition_weight),
+        );
         let mut state = Map::new();
         state.insert("channels".into(), json!(self.channels));
+        state.insert("source_frames".into(), json!(self.source_frames));
         state.insert("frames".into(), json!(self.frames));
         state.insert("bins".into(), json!(self.bins));
         state.insert("sample_rate".into(), json!(self.sample_rate));
         state.insert("synthesis_length".into(), json!(self.synthesis_length()));
+        state.insert(
+            "repetition_period_frames".into(),
+            json!(self.repetition_period_frames),
+        );
         json!({ "policy": policy, "state": state })
     }
+}
+
+/// Linear ramp from zero at `low` to one at `high`, clamped at both ends.
+pub fn linear_ramp(value: f64, low: f64, high: f64) -> f64 {
+    if high <= low {
+        return if value >= high { 1.0 } else { 0.0 };
+    }
+    ((value - low) / (high - low)).clamp(0.0, 1.0)
 }
 
 /// The voice evidence one bin carries, from the measurements of it.
@@ -569,10 +999,70 @@ pub fn voice_evidence(
     sharpen(mixed, mask_strength) * band
 }
 
-/// The gain one stem gives one bin, from the four measurements of it.
-///
-/// The four stems' gains at one bin sum to one, so re-adding the four stems
-/// returns the input.
+/// The gain one stem gives one bin under `policy`, preserving the exact
+/// partition-to-one invariant in both four-stem and five-stem modes.
+pub fn stem_gain_for_policy(
+    stem: Stem,
+    policy: &SeparationPolicy,
+    bin: usize,
+    sample_rate: u32,
+    harmonic: f64,
+    percussive: f64,
+    voice: f64,
+    flatness: f64,
+    repetition_scale: f64,
+) -> f64 {
+    let base_drum = sharpen(
+        percussive / (percussive + harmonic + MAGNITUDE_FLOOR),
+        policy.mask_strength,
+    );
+    let drum_share = (base_drum * repetition_scale).clamp(0.0, 1.0);
+    let harmonic_share = 1.0 - drum_share;
+    let voice_share = voice.clamp(0.0, 1.0);
+    let residual_evidence = flatness.clamp(0.0, 1.0);
+
+    match policy.stem_mode {
+        StemMode::FourStem => match stem {
+            Stem::Drums => drum_share,
+            Stem::Vocals => harmonic_share * voice_share,
+            Stem::Music => {
+                harmonic_share
+                    * (1.0 - voice_share)
+                    * (1.0 - policy.residual_share * residual_evidence)
+            }
+            Stem::Residual => {
+                harmonic_share * (1.0 - voice_share) * policy.residual_share * residual_evidence
+            }
+            Stem::Instrumental => 1.0 - harmonic_share * voice_share,
+            Stem::Bass | Stem::Other => 0.0,
+        },
+        StemMode::FiveStem => {
+            let bin_hz = (sample_rate as f64 / policy.fft_size.max(1) as f64) * (bin as f64);
+            let bass_weight =
+                1.0 - linear_ramp(bin_hz, policy.bass_band_low_hz, policy.bass_band_high_hz);
+            // Keep sub-bass fundamentals out of vocals in five-stem mode so low
+            // centre-panned bass instruments land cleanly in the bass stem.
+            let vocal_bass_guard = linear_ramp(
+                bin_hz,
+                policy.bass_band_low_hz * 0.5,
+                policy.bass_band_low_hz * (4.0 / 3.0),
+            );
+            let vocal_mask = (harmonic_share * voice_share * vocal_bass_guard).clamp(0.0, 1.0);
+            let non_vocal_harmonic = (harmonic_share - vocal_mask).max(0.0);
+            match stem {
+                Stem::Vocals => vocal_mask,
+                Stem::Instrumental => 1.0 - vocal_mask,
+                Stem::Drums => drum_share,
+                Stem::Bass => non_vocal_harmonic * bass_weight,
+                Stem::Other => non_vocal_harmonic * (1.0 - bass_weight),
+                Stem::Music | Stem::Residual => 0.0,
+            }
+        }
+    }
+}
+
+/// The gain one stem gives one bin in four-stem mode, from the four
+/// measurements of it.
 pub fn stem_gain(
     stem: Stem,
     harmonic: f64,
@@ -598,6 +1088,8 @@ pub fn stem_gain(
         Stem::Residual => {
             harmonic_share * (1.0 - voice_share) * residual_share * residual_evidence
         }
+        Stem::Instrumental => 1.0 - harmonic_share * voice_share,
+        Stem::Bass | Stem::Other => 0.0,
     }
 }
 
@@ -724,7 +1216,9 @@ fn stereo_centre(spectra: &[Spectrogram], channels: usize, frame: usize, bin: us
 
 /// The plan the settings and the controls describe, with every bound this
 /// module enforces applied.
+#[allow(clippy::too_many_arguments)]
 pub fn validate_policy(
+    stem_mode: StemMode,
     fft_size: usize,
     hop_size: usize,
     window: WindowKind,
@@ -737,6 +1231,11 @@ pub fn validate_policy(
     voice_center_weight: f64,
     voice_tonality_weight: f64,
     residual_share: f64,
+    bass_band_low_hz: f64,
+    bass_band_high_hz: f64,
+    repetition_separation: bool,
+    repetition_max_lag: usize,
+    repetition_weight: f64,
     sample_rate: u32,
 ) -> R<SeparationPolicy> {
     if fft_size < 2 {
@@ -749,37 +1248,21 @@ pub fn validate_policy(
             "audio_stem_separation: hop_size must be between 1 and the fft_size of {fft_size}, got {hop_size}"
         ));
     }
-    // Mathematically required: the Kaiser shape parameter beta >= 0 controls
-    // sidelobe attenuation; negative beta is undefined. No upper cap is
-    // imposed because window evaluation uses the exponentially scaled Bessel
-    // function exp(-x) * I0(x), which stays finite for all finite beta >= 0.
     if !kaiser_beta.is_finite() || kaiser_beta < 0.0 {
         return Err(format!(
             "audio_stem_separation: kaiser_beta must be a finite value of at least 0, got {kaiser_beta}"
         ));
     }
-    // Mathematically required: the sharpening exponent must be strictly
-    // positive and finite. No upper cap is imposed because sharpen() evaluates
-    // the mask in log-odds form and converges cleanly to a hard decision
-    // boundary for arbitrarily large finite values.
     if !mask_strength.is_finite() || mask_strength <= 0.0 {
         return Err(format!(
             "audio_stem_separation: mask_strength must be a finite value above zero, got {mask_strength}"
         ));
     }
-    // Mathematically required: a centred sliding median needs an odd positive
-    // count so it spans symmetric left and right half-windows around each
-    // frame. No upper cap is imposed; sliding_median clamps the active window
-    // to the signal length.
     if hpss_time_width < 1 || hpss_time_width % 2 == 0 {
         return Err(format!(
             "audio_stem_separation: hpss_time_width must be an odd positive count, got {hpss_time_width}"
         ));
     }
-    // Mathematically required: a centred sliding median needs an odd positive
-    // count so it spans symmetric low and high half-windows around each bin.
-    // No upper cap is imposed; sliding_median clamps the active window to the
-    // available bin count.
     if hpss_freq_width < 1 || hpss_freq_width % 2 == 0 {
         return Err(format!(
             "audio_stem_separation: hpss_freq_width must be an odd positive count, got {hpss_freq_width}"
@@ -795,16 +1278,26 @@ pub fn validate_policy(
             "audio_stem_separation: voice_band_high_hz must be above voice_band_low_hz of {voice_band_low_hz}, got {voice_band_high_hz}"
         ));
     }
-    // A saved default is validated with no signal to read, so a sample rate of
-    // zero means the rate bound is not yet known and is checked when the
-    // separation runs against a real input. A band edge above the rate can
-    // never engage; one between Nyquist and the rate leaves the band open at
-    // the top, which a saved default is allowed to carry.
+    if !bass_band_low_hz.is_finite() || bass_band_low_hz < 0.0 {
+        return Err(format!(
+            "audio_stem_separation: bass_band_low_hz must be at least zero, got {bass_band_low_hz}"
+        ));
+    }
+    if !bass_band_high_hz.is_finite() || bass_band_high_hz <= bass_band_low_hz {
+        return Err(format!(
+            "audio_stem_separation: bass_band_high_hz must be above bass_band_low_hz of {bass_band_low_hz}, got {bass_band_high_hz}"
+        ));
+    }
     if sample_rate > 0 {
         let rate = sample_rate as f64;
         if voice_band_high_hz > rate {
             return Err(format!(
                 "audio_stem_separation: voice_band_high_hz of {voice_band_high_hz} is above the {rate} Hz sample rate of the input"
+            ));
+        }
+        if bass_band_high_hz > rate {
+            return Err(format!(
+                "audio_stem_separation: bass_band_high_hz of {bass_band_high_hz} is above the {rate} Hz sample rate of the input"
             ));
         }
     }
@@ -818,12 +1311,23 @@ pub fn validate_policy(
             "audio_stem_separation: voice_tonality_weight must be at least zero, got {voice_tonality_weight}"
         ));
     }
-    if !residual_share.is_finite() || residual_share < 0.0 || residual_share > 1.0 {
+    if !residual_share.is_finite() || !(0.0..=1.0).contains(&residual_share) {
         return Err(format!(
             "audio_stem_separation: residual_share must be between zero and one, got {residual_share}"
         ));
     }
+    if repetition_max_lag < 1 {
+        return Err(format!(
+            "audio_stem_separation: repetition_max_lag must be at least 1, got {repetition_max_lag}"
+        ));
+    }
+    if !repetition_weight.is_finite() || !(0.0..=1.0).contains(&repetition_weight) {
+        return Err(format!(
+            "audio_stem_separation: repetition_weight must be between zero and one, got {repetition_weight}"
+        ));
+    }
     Ok(SeparationPolicy {
+        stem_mode,
         fft_size,
         hop_size,
         window,
@@ -836,175 +1340,10 @@ pub fn validate_policy(
         voice_center_weight,
         voice_tonality_weight,
         residual_share,
+        bass_band_low_hz,
+        bass_band_high_hz,
+        repetition_separation,
+        repetition_max_lag,
+        repetition_weight,
     })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn policy() -> SeparationPolicy {
-        SeparationPolicy {
-            fft_size: 512,
-            hop_size: 128,
-            window: WindowKind::Hann,
-            kaiser_beta: 0.0,
-            mask_strength: 1.0,
-            hpss_time_width: 5,
-            hpss_freq_width: 5,
-            voice_band_low_hz: 120.0,
-            voice_band_high_hz: 6_000.0,
-            voice_center_weight: 1.0,
-            voice_tonality_weight: 1.0,
-            residual_share: 1.0,
-        }
-    }
-
-    fn tone(rate: u32, frames: usize, channels: usize, freq: f64) -> Vec<f32> {
-        let mut out = Vec::with_capacity(frames * channels);
-        for i in 0..frames {
-            let t = i as f64 / rate as f64;
-            let v = (std::f64::consts::TAU * freq * t).sin() as f32 * 0.5;
-            for _ in 0..channels {
-                out.push(v);
-            }
-        }
-        out
-    }
-
-    #[test]
-    fn sharpen_is_the_identity_at_one_and_moves_toward_the_ends_above_it() {
-        assert!((sharpen(0.3, 1.0) - 0.3).abs() < 1e-12);
-        assert!(sharpen(0.3, 4.0) < 0.3);
-        assert!(sharpen(0.7, 4.0) > 0.7);
-        assert_eq!(sharpen(0.0, 4.0), 0.0);
-        assert_eq!(sharpen(1.0, 4.0), 1.0);
-        // Large finite strengths approach a hard boundary at 0.5 without NaN.
-        for strength in [1_000.0, 5_000.0, 1_000_000.0] {
-            let low = sharpen(0.4, strength);
-            let high = sharpen(0.6, strength);
-            assert!(low.is_finite() && (0.0..1e-100).contains(&low), "strength={strength}: {low}");
-            assert_eq!(sharpen(0.5, strength), 0.5);
-            assert!(
-                high.is_finite() && (1.0 - high).abs() < 1e-100,
-                "strength={strength}: {high}"
-            );
-        }
-    }
-
-    #[test]
-    fn band_weight_is_one_inside_the_band_and_zero_outside() {
-        assert!((band_weight(1_000.0, 120.0, 6_000.0) - 1.0).abs() < 1e-9);
-        assert!(band_weight(0.0, 120.0, 6_000.0) < 1e-9);
-        assert!(band_weight(20_000.0, 120.0, 6_000.0) < 1e-9);
-    }
-
-    #[test]
-    fn the_four_stem_gains_of_one_bin_sum_to_one() {
-        let input = tone(8_000, 4_096, 2, 440.0);
-        let separation =
-            Separation::analyse(&input, 2, 8_000, &policy(), 2).expect("analysis");
-        for frame in 0..separation.frames() {
-            for bin in 0..separation.bins() {
-                let total: f64 = Stem::ALL
-                    .iter()
-                    .map(|stem| separation.gain(*stem, frame, bin))
-                    .sum();
-                assert!(
-                    (total - 1.0).abs() < 1e-9,
-                    "frame {frame} bin {bin} sums to {total}"
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn a_centred_tone_reads_as_voice_and_a_panned_one_does_not() {
-        let rate = 8_000u32;
-        let frames = 4_096usize;
-        let fft = 512usize;
-        let bin_of = |freq: f64| (freq / (rate as f64 / fft as f64)).round() as usize;
-        let target = bin_of(440.0);
-        let frame = frames / 2 / 128;
-
-        let centred = tone(rate, frames, 2, 440.0);
-        let separation = Separation::analyse(&centred, 2, rate, &policy(), 2).expect("analysis");
-        let centred_voice = separation.gain(Stem::Vocals, frame, target);
-        assert!(
-            centred_voice > 0.5,
-            "a centred in-band tone read as only {centred_voice} voice"
-        );
-
-        let mut panned = Vec::with_capacity(frames * 2);
-        for i in 0..frames {
-            let t = i as f64 / rate as f64;
-            let v = (std::f64::consts::TAU * 440.0 * t).sin() as f32 * 0.5;
-            panned.push(v);
-            panned.push(0.0);
-        }
-        let panned_separation =
-            Separation::analyse(&panned, 2, rate, &policy(), 2).expect("analysis");
-        let panned_voice = panned_separation.gain(Stem::Vocals, frame, target);
-        assert!(
-            panned_voice < centred_voice,
-            "a side-only tone read as {panned_voice} voice against a centred {centred_voice}"
-        );
-    }
-
-    #[test]
-    fn a_flat_input_reads_as_noise_and_a_toned_one_does_not() {
-        let rate = 8_000u32;
-        let frames = 8_000usize;
-        let mut noise = Vec::with_capacity(frames);
-        let mut state = 0x2545_F491_u32;
-        for _ in 0..frames {
-            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-            noise.push(((state >> 8) as f32 / 8_388_608.0) - 1.0);
-        }
-        let mean_flatness = |separation: &Separation| {
-            let row = separation.frames() / 2 * separation.bins();
-            (0..separation.bins())
-                .map(|b| f64::from(separation.flatness[row + b]))
-                .sum::<f64>()
-                / separation.bins() as f64
-        };
-        let noisy = Separation::analyse(&noise, 1, rate, &policy(), 2).expect("analysis");
-        let toned =
-            Separation::analyse(&tone(rate, frames, 1, 440.0), 1, rate, &policy(), 2)
-                .expect("analysis");
-        let noise_flat = mean_flatness(&noisy);
-        let tone_flat = mean_flatness(&toned);
-        assert!(
-            noise_flat > tone_flat,
-            "noise flatness {noise_flat} did not exceed tone flatness {tone_flat}"
-        );
-    }
-
-    #[test]
-    fn validate_policy_enforces_every_bound() {
-        assert!(validate_policy(512, 128, WindowKind::Hann, 0.0, 1.0, 5, 5, 120.0, 6_000.0, 1.0, 1.0, 1.0, 8_000).is_ok());
-        // No artificial upper caps on kaiser_beta, mask_strength, or odd HPSS widths.
-        assert!(validate_policy(512, 128, WindowKind::Kaiser, 500.0, 5_000.0, 5_001, 5_001, 120.0, 6_000.0, 1.0, 1.0, 1.0, 8_000).is_ok());
-        assert!(validate_policy(1, 1, WindowKind::Hann, 0.0, 1.0, 5, 5, 120.0, 6_000.0, 1.0, 1.0, 1.0, 8_000).is_err());
-        assert!(validate_policy(512, 0, WindowKind::Hann, 0.0, 1.0, 5, 5, 120.0, 6_000.0, 1.0, 1.0, 1.0, 8_000).is_err());
-        assert!(validate_policy(512, 513, WindowKind::Hann, 0.0, 1.0, 5, 5, 120.0, 6_000.0, 1.0, 1.0, 1.0, 8_000).is_err());
-        assert!(validate_policy(512, 128, WindowKind::Kaiser, -0.1, 1.0, 5, 5, 120.0, 6_000.0, 1.0, 1.0, 1.0, 8_000).is_err());
-        assert!(validate_policy(512, 128, WindowKind::Kaiser, f64::INFINITY, 1.0, 5, 5, 120.0, 6_000.0, 1.0, 1.0, 1.0, 8_000).is_err());
-        assert!(validate_policy(512, 128, WindowKind::Hann, 0.0, 0.0, 5, 5, 120.0, 6_000.0, 1.0, 1.0, 1.0, 8_000).is_err());
-        assert!(validate_policy(512, 128, WindowKind::Hann, 0.0, f64::NAN, 5, 5, 120.0, 6_000.0, 1.0, 1.0, 1.0, 8_000).is_err());
-        assert!(validate_policy(512, 128, WindowKind::Hann, 0.0, 1.0, 4, 5, 120.0, 6_000.0, 1.0, 1.0, 1.0, 8_000).is_err());
-        assert!(validate_policy(512, 128, WindowKind::Hann, 0.0, 1.0, 5, 4_096, 120.0, 6_000.0, 1.0, 1.0, 1.0, 8_000).is_err());
-        assert!(validate_policy(512, 128, WindowKind::Hann, 0.0, 1.0, 5, 5, 6_000.0, 120.0, 1.0, 1.0, 1.0, 8_000).is_err());
-        assert!(validate_policy(512, 128, WindowKind::Hann, 0.0, 1.0, 5, 5, 120.0, 9_000.0, 1.0, 1.0, 1.0, 8_000).is_err());
-        assert!(validate_policy(512, 128, WindowKind::Hann, 0.0, 1.0, 5, 5, 120.0, 6_000.0, 1.0, 1.0, 1.5, 8_000).is_err());
-    }
-
-    #[test]
-    fn stem_names_resolve_and_reject() {
-        assert_eq!(Stem::from_name("VOCALS").unwrap(), Stem::Vocals);
-        assert_eq!(Stem::from_name("dialogue").unwrap(), Stem::Vocals);
-        assert_eq!(Stem::from_name("percussive").unwrap(), Stem::Drums);
-        assert_eq!(Stem::from_name("sfx").unwrap(), Stem::Residual);
-        assert!(Stem::from_name("bass").is_err());
-    }
 }

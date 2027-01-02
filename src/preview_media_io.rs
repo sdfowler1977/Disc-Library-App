@@ -1465,6 +1465,160 @@ pub fn checked_u16_buffer(samples: usize, resident_bytes: usize) -> Result<Vec<u
     Ok(buf)
 }
 
+/// Read per-frame presentation timestamps in milliseconds in display order when
+/// the media container carries a frame timestamp index (such as MP4/MOV
+/// `stts`/`ctts` or Matroska/WebM block timestamps), without decoding video
+/// pixels. Returns `Ok(None)` for containers or stills without a separate
+/// timestamp index.
+///
+/// Every index allocation is accounted for against the process-wide R16
+/// resident-memory ledger before it is made: the caller-held `resident_bytes`
+/// are checked against the measured headroom first, container parse tables
+/// (`mp4_reader` `moov`/`stts`/`stsz`/`ctts` or `mkv_reader` headers and
+/// packet indices) are reserved while they parse, and the display-order and
+/// millisecond indices are reserved via [`crate::memory_budget::AccountedVec`]
+/// before they are allocated. Temporary parse and display-order leases release
+/// before return, while the returned [`crate::memory_budget::AccountedVec`]
+/// keeps its `preview_media_io:timestamp_index` [`crate::memory_budget::BudgetLease`]
+/// pinned in the shared ledger for the entire resident lifetime of the
+/// timestamp vector, releasing automatically on drop (and on every error or
+/// cancellation path). Standard mode holds the index within half of the
+/// measured memory, Performance mode within the configured budget, and YOLO
+/// mode lifts the ceiling without an artificial cap.
+pub fn read_source_frame_timestamps_ms(
+    path: &Path,
+    resident_bytes: usize,
+) -> Result<Option<crate::memory_budget::AccountedVec<u64>>, String> {
+    let kind = match source::detect(path) {
+        Ok(kind) => kind,
+        Err(_) => return Ok(None),
+    };
+    match kind {
+        SourceKind::Mp4 => {
+            // The bytes the caller already holds without a lease must fit the
+            // active budget before any timestamp-index memory is reserved;
+            // YOLO mode lifts the ceiling and returns `None`.
+            let _headroom = active_preview_headroom(resident_bytes)?;
+            let yolo = crate::memory_budget::effective_config().mode.is_yolo();
+            let caller_resident = crate::memory_budget::BudgetLease::reserve(
+                "preview_media_io:timestamp_caller_resident",
+                resident_bytes as u64,
+                yolo,
+            )?;
+            // The `moov` buffer and every per-sample table that feeds the
+            // timestamp index are reserved in the shared ledger while they
+            // parse; the leases release when the parse drops on success, on
+            // error, or on cancellation alike.
+            let budgeted = mp4::read_tracks_budgeted(path, yolo)?;
+            let Some(video) = budgeted.tracks().iter().find(|t| t.is_video()) else {
+                return Ok(None);
+            };
+            if video.sizes.is_empty() || video.timescale == 0 {
+                return Ok(None);
+            }
+            let sample_delta = video.sample_delta.max(1);
+            let frame_count = video.sizes.len();
+            let timescale = video.timescale;
+            // Reserve the display-order index before allocating it; the
+            // ledger reservation grows with every entry and releases on drop.
+            let mut order = crate::memory_budget::AccountedVec::try_with_exact_capacity(
+                frame_count,
+                "preview_media_io:timestamp_order",
+                "MP4 presentation timestamp display-order index",
+                yolo,
+            )?;
+            let mut dts = 0i128;
+            for i in 0..frame_count {
+                let cto = i128::from(video.composition_offsets.get(i).copied().unwrap_or(0));
+                order.push((dts + cto, i))?;
+                let dur = video
+                    .sample_durations
+                    .get(i)
+                    .copied()
+                    .unwrap_or(sample_delta)
+                    .max(1);
+                dts += i128::from(dur);
+            }
+            order.sort_unstable_by_key(|&(pts, idx)| (pts, idx));
+            let min_pts = order.first().map(|&(p, _)| p).unwrap_or(0);
+            // Reserve the millisecond timestamp index before allocating it;
+            // its `BudgetLease` stays alive inside the returned `AccountedVec`
+            // for as long as the caller holds the vector resident.
+            let mut timestamps = crate::memory_budget::AccountedVec::try_with_exact_capacity(
+                frame_count,
+                "preview_media_io:timestamp_index",
+                "MP4 presentation timestamp index",
+                yolo,
+            )?;
+            for &(pts, _) in order.iter() {
+                let rel = (pts - min_pts).max(0) as u128;
+                let ms = rel
+                    .checked_mul(1000)
+                    .map(|v| v / u128::from(timescale))
+                    .and_then(|v| u64::try_from(v).ok())
+                    .ok_or("MP4 presentation timestamp overflows 64-bit milliseconds")?;
+                timestamps.push(ms)?;
+            }
+            // Release temporary display-order, parse, and caller-resident
+            // reservations; `timestamps` keeps its own `BudgetLease` alive
+            // until the caller drops it.
+            drop(order);
+            drop(budgeted);
+            drop(caller_resident);
+            Ok(Some(timestamps))
+        }
+        SourceKind::Matroska => {
+            let _headroom = active_preview_headroom(resident_bytes)?;
+            let yolo = crate::memory_budget::effective_config().mode.is_yolo();
+            let caller_resident = crate::memory_budget::BudgetLease::reserve(
+                "preview_media_io:timestamp_caller_resident",
+                resident_bytes as u64,
+                yolo,
+            )?;
+            let Some(budgeted) = mkv::index_mkv_video_streaming_budgeted(path, yolo)? else {
+                return Ok(None);
+            };
+            let packets = &budgeted.track().packets;
+            if packets.is_empty() {
+                return Ok(None);
+            }
+            let frame_count = packets.len();
+            let has_reordered_pts = packets
+                .windows(2)
+                .any(|w| w[1].timestamp_ms < w[0].timestamp_ms);
+            let mut order = crate::memory_budget::AccountedVec::try_with_exact_capacity(
+                frame_count,
+                "preview_media_io:timestamp_order",
+                "Matroska presentation timestamp display-order index",
+                yolo,
+            )?;
+            for (idx, p) in packets.iter().enumerate() {
+                order.push((p.timestamp_ms, idx))?;
+            }
+            if has_reordered_pts {
+                order.sort_unstable_by_key(|&(pts, idx)| (pts, idx));
+            }
+            let mut timestamps = crate::memory_budget::AccountedVec::try_with_exact_capacity(
+                frame_count,
+                "preview_media_io:timestamp_index",
+                "Matroska presentation timestamp index",
+                yolo,
+            )?;
+            for &(pts, _) in order.iter() {
+                timestamps.push(pts)?;
+            }
+            // Release temporary display-order, parse, and caller-resident
+            // reservations; `timestamps` keeps its own `BudgetLease` alive
+            // until the caller drops it.
+            drop(order);
+            drop(budgeted);
+            drop(caller_resident);
+            Ok(Some(timestamps))
+        }
+        _ => Ok(None),
+    }
+}
+
 /// Read any supported still image (PNG, PAM, PPM/PGM/PBM/PFM, BMP, JPEG, TIFF,
 /// TGA, QOI, GIF, DPX, WebP) or media video/mezzanine/legacy source (MP4/MOV/M4V,
 /// MKV/WebM, MPEG-2 PS/VOB/MPG, MPEG-2 TS/M2TS, MPEG-2 ES, IVF, Y4M, AVI, FLV,
@@ -1544,8 +1698,10 @@ pub fn read_source_frame_with_chunk(
         return Ok(frame);
     }
     if head_len >= 4
-        && ((&magic[0..2] == b"II" && u16::from_le_bytes([magic[2], magic[3]]) == 42)
-            || (&magic[0..2] == b"MM" && u16::from_be_bytes([magic[2], magic[3]]) == 42))
+        && ((&magic[0..2] == b"II"
+            && matches!(u16::from_le_bytes([magic[2], magic[3]]), 42 | 43))
+            || (&magic[0..2] == b"MM"
+                && matches!(u16::from_be_bytes([magic[2], magic[3]]), 42 | 43)))
     {
         let bytes = reserve_file_within_budget(path, resident_bytes)?;
         let file_len = bytes.len();
@@ -1601,6 +1757,28 @@ pub fn read_source_frame_with_chunk(
             .max(frame.retained_bytes().saturating_add(file_len));
         return Ok(frame);
     }
+    if head_len >= 4
+        && magic[0] == crate::pcx::MANUFACTURER
+        && matches!(magic[1], 0 | 2 | 3 | 4 | 5)
+        && magic[2] <= 1
+        && matches!(magic[3], 1 | 2 | 4 | 8)
+    {
+        let bytes = reserve_file_within_budget(path, resident_bytes)?;
+        let file_len = bytes.len();
+        let mut frame = crate::preview_stills::decode_pcx_bytes(&bytes, resident_bytes)?;
+        drop(bytes);
+        frame.decode.peak_bytes = frame
+            .decode
+            .peak_bytes
+            .max(frame.retained_bytes().saturating_add(file_len));
+        return Ok(frame);
+    }
+
+    if (head_len >= 10 && &magic[..10] == b"#?RADIANCE")
+        || (head_len >= 6 && &magic[..6] == b"#?RGBE")
+    {
+        return read_hdr(path, resident_bytes);
+    }
 
     // Specialized video / broadcast / VHS container magic signatures.
     if head_len >= 9 && &magic[0..9] == b"DISCTAPE1" {
@@ -1628,6 +1806,27 @@ pub fn read_source_frame_with_chunk(
         let mut frame = mezzanine_to_frame(dec, "prores", 0, 1, (24, 1), 0, 0, resident_bytes)?;
         frame.decode.peak_bytes = frame.decode.peak_bytes.max(peak_with_file);
         return Ok(frame);
+    }
+    if crate::media_pipeline::vc3_mezzanine::has_vc3_prefix(&magic[..head_len]) {
+        let mut file = std::fs::File::open(path).map_err(io_error)?;
+        let index = crate::media_pipeline::vc3_mezzanine::Vc3StreamIndex::read(
+            &mut file, false, 0, None,
+        )?;
+        // An elementary stream has no clock. Use the viewport's standalone
+        // playback cadence solely for time seeking and timeline labels.
+        let fps = (24, 1);
+        let frame = resolve_frame_index(selector, fps, index.len(), None)?;
+        let cadence = Cadence::from_parts(fps.0, fps.1);
+        let size = index.sample_size(frame);
+        check_preview_allocation(size, resident_bytes)?;
+        let _sample = crate::memory_budget::BudgetLease::reserve("VC-3 preview packet", size as u64, false)?;
+        let bytes = index.sample(&mut file, frame)?;
+        let dec = crate::mezzanine_codecs::decode_dnx_frame_within_budget(
+            &bytes, resident_bytes.saturating_add(size),
+        )?;
+        let count = index.len() as u64;
+        return mezzanine_to_frame(dec, "vc3", frame as u64, count, fps,
+            cadence.time_at(frame as u64), cadence.time_at(count), resident_bytes);
     }
     if head_len >= 5 && magic[0..5] == [0x00, 0x00, 0x02, 0x80, 0x01] {
         let bytes = reserve_file_within_budget(path, resident_bytes)?;
@@ -1691,6 +1890,63 @@ fn mezzanine_to_frame(
     duration_ms: u64,
     resident_bytes: usize,
 ) -> Result<FrameData, String> {
+    mezzanine_to_frame_with_source_color(
+        dec,
+        container,
+        frame_index,
+        frame_count,
+        fps,
+        time_ms,
+        duration_ms,
+        resident_bytes,
+        None,
+        (1, 1),
+    )
+}
+
+fn preview_color_to_cicp(color: &ColorMetadata) -> crate::time_remap::ColorMetadata {
+    let primaries = match color.primaries.as_str() {
+        "bt2020" => 9,
+        "display_p3" => 12,
+        "bt601" => 6,
+        _ => 1,
+    };
+    let transfer_characteristics = match color.transfer.as_str() {
+        "pq" => 16,
+        "hlg" => 18,
+        "linear" => 8,
+        "srgb" => 13,
+        "bt601" => 6,
+        _ => 1,
+    };
+    let matrix_coefficients = match color.matrix.as_str() {
+        "bt2020nc" => 9,
+        "bt2020c" => 10,
+        "bt601" => 6,
+        "rgb" => 0,
+        _ => 1,
+    };
+    crate::time_remap::ColorMetadata {
+        primaries,
+        transfer_characteristics,
+        matrix_coefficients,
+        full_range: color.range == "full",
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn mezzanine_to_frame_with_source_color(
+    dec: crate::mezzanine_codecs::DecodedMezzanineFrame,
+    container: &str,
+    frame_index: u64,
+    frame_count: u64,
+    fps: (u32, u32),
+    time_ms: u64,
+    duration_ms: u64,
+    resident_bytes: usize,
+    source_color: Option<&ColorMetadata>,
+    par: (u32, u32),
+) -> Result<FrameData, String> {
     let primaries = match dec.primaries {
         9 => "bt2020",
         12 => "display_p3",
@@ -1702,10 +1958,12 @@ fn mezzanine_to_frame(
         18 => "hlg",
         8 => "linear",
         13 => "srgb",
+        6 => "bt601",
         _ => "bt709",
     };
     let matrix = match dec.matrix {
-        9 | 10 => "bt2020nc",
+        9 => "bt2020nc",
+        10 => "bt2020c",
         5 | 6 => "bt601",
         0 => "rgb",
         _ => "bt709",
@@ -1717,9 +1975,16 @@ fn mezzanine_to_frame(
         primaries: primaries.to_owned(),
         matrix: matrix.to_owned(),
         range: if dec.full_range { "full" } else { "limited" }.to_owned(),
-        hdr,
-        content_peak_nits: if hdr { 1000.0 } else { 100.0 },
-        display_peak_nits: if hdr { 1000.0 } else { 100.0 },
+        hdr: source_color.map_or(hdr, |c| c.hdr || hdr),
+        content_peak_nits: source_color
+            .map(|c| c.content_peak_nits)
+            .unwrap_or(if hdr { 1000.0 } else { 100.0 }),
+        display_peak_nits: source_color
+            .map(|c| c.display_peak_nits)
+            .unwrap_or(if hdr { 1000.0 } else { 100.0 }),
+        mastering_max_nits: source_color.and_then(|c| c.mastering_max_nits),
+        max_cll: source_color.and_then(|c| c.max_cll),
+        max_fall: source_color.and_then(|c| c.max_fall),
         target_space: primaries.to_owned(),
         target_transfer: transfer.to_owned(),
         ..Default::default()
@@ -1740,7 +2005,7 @@ fn mezzanine_to_frame(
         frame_count,
         duration_ms,
         fps,
-        pixel_aspect: (1, 1),
+        pixel_aspect: par,
         time_ms,
         timecode: format_smpte_timecode(frame_index, fps),
         interlaced: dec.interlaced,
@@ -1993,6 +2258,12 @@ fn read_media_frame(
     resident_bytes: usize,
 ) -> Result<FrameData, String> {
     let prof = profile::profile(path).ok();
+    let container_color_explicit = prof.as_ref().is_some_and(|p| {
+        p.colour.primaries.is_some()
+            || p.colour.transfer.is_some()
+            || p.colour.space.is_some()
+            || p.colour.range.is_some()
+    });
     let color = prof
         .as_ref()
         .map(|p| ColorMetadata::from_profile(&p.colour))
@@ -2009,8 +2280,26 @@ fn read_media_frame(
     let interlaced = prof.as_ref().is_some_and(|p| p.interlaced);
 
     match kind {
-        SourceKind::Mp4 => read_mp4_frame(path, selector, resident_bytes, color, bit_depth, par, interlaced),
-        SourceKind::Matroska => read_mkv_frame(path, selector, resident_bytes, color, bit_depth, par, interlaced),
+        SourceKind::Mp4 => read_mp4_frame(
+            path,
+            selector,
+            resident_bytes,
+            color,
+            container_color_explicit,
+            bit_depth,
+            par,
+            interlaced,
+        ),
+        SourceKind::Matroska => read_mkv_frame(
+            path,
+            selector,
+            resident_bytes,
+            color,
+            container_color_explicit,
+            bit_depth,
+            par,
+            interlaced,
+        ),
         SourceKind::ProgramStream => {
             read_mpeg2_frame(path, true, selector, resident_bytes, color, bit_depth, par, interlaced)
         }
@@ -2048,12 +2337,14 @@ fn read_media_frame(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn read_mp4_frame(
     path: &Path,
     selector: &FrameSelector,
     resident_bytes: usize,
     color: ColorMetadata,
-    bit_depth: u8,
+    container_color_explicit: bool,
+    mut bit_depth: u8,
     par: (u32, u32),
     interlaced: bool,
 ) -> Result<FrameData, String> {
@@ -2159,14 +2450,34 @@ fn read_mp4_frame(
                 resident_bytes,
             );
         }
-        "AVdn" => {
+        "AVdn" | "AVdh" => {
             let sample = read_mp4_sample_budgeted(&mut file, video, target_decode_idx, resident_bytes)?;
-            let dec = crate::mezzanine_codecs::decode_dnx_frame_within_budget(
+            let container_cicp = video
+                .color_nclx
+                .map(|(p, t, m, f)| crate::time_remap::ColorMetadata {
+                    primaries: p,
+                    transfer_characteristics: t,
+                    matrix_coefficients: m,
+                    full_range: f,
+                })
+                .or_else(|| {
+                    video.color_description.map(|(p, t, m, f)| {
+                        crate::time_remap::ColorMetadata {
+                            primaries: p,
+                            transfer_characteristics: t,
+                            matrix_coefficients: m,
+                            full_range: f.unwrap_or(false),
+                        }
+                    })
+                })
+                .or_else(|| container_color_explicit.then(|| preview_color_to_cicp(&color)));
+            let dec = crate::mezzanine_codecs::decode_dnx_frame_within_budget_with_color(
                 &sample,
                 resident_bytes.saturating_add(sample.len()),
+                container_cicp,
             )?;
             drop(sample);
-            return mezzanine_to_frame(
+            return mezzanine_to_frame_with_source_color(
                 dec,
                 "mov",
                 display_idx as u64,
@@ -2175,6 +2486,8 @@ fn read_mp4_frame(
                 time_ms,
                 duration_ms,
                 resident_bytes,
+                (container_cicp.is_some() || container_color_explicit).then_some(&color),
+                par,
             );
         }
         "FFV1" => {
@@ -2430,14 +2743,36 @@ fn read_mp4_frame(
             }
         }
         other => {
-            return crate::preview_av_codecs::decode_via_os_media_reader(
-                path,
-                selector,
-                Some(color),
-                "mp4",
-                other,
-                resident_bytes,
-            );
+            let Some(chroma) = crate::planar_video::yuv16_chroma_for_fourcc(other.as_bytes()) else {
+                return crate::preview_av_codecs::decode_via_os_media_reader(
+                    path, selector, Some(color), "mp4", other, resident_bytes,
+                );
+            };
+            // Use the same planar sample layout and transfer metadata as
+            // the precision reader. Narrow only at the display boundary.
+            let sample = read_mp4_sample_budgeted(&mut file, video, target_decode_idx, resident_bytes)?;
+            let (w, h) = (video.width as usize, video.height as usize);
+            let pixels = w.checked_mul(h).ok_or("Planar picture size overflow")?;
+            let _workspace = reserve_preview_memory(
+                pixels.checked_mul(20).ok_or("Planar picture size overflow")?,
+                resident_bytes.saturating_add(sample.len()),
+            )?;
+            let metadata = video.color_nclx
+                .map(|(primaries, transfer_characteristics, matrix_coefficients, full_range)| {
+                    crate::time_remap::ColorMetadata {
+                        primaries, transfer_characteristics, matrix_coefficients, full_range,
+                    }
+                })
+                .unwrap_or_else(crate::time_remap::ColorMetadata::bt709);
+            let frame = crate::planar_video::unpack_yuv16(&sample, w, h, chroma, metadata)?;
+            let picture = frame.to_picture16();
+            let mut rgba = Vec::new();
+            rgba.try_reserve_exact(pixels * 4).map_err(|e| e.to_string())?;
+            for p in picture.pixels() {
+                rgba.extend_from_slice(&[p.r, p.g, p.b, u16::MAX]);
+            }
+            bit_depth = 16;
+            (video.width, video.height, rgba, other.to_owned())
         }
     };
 
@@ -2469,11 +2804,13 @@ fn read_mp4_frame(
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn read_mkv_frame(
     path: &Path,
     selector: &FrameSelector,
     resident_bytes: usize,
     color: ColorMetadata,
+    container_color_explicit: bool,
     bit_depth: u8,
     par: (u32, u32),
     interlaced: bool,
@@ -2821,13 +3158,19 @@ fn read_mkv_frame(
                     resident_bytes,
                 );
             }
-            if qt_fourcc.as_ref() == Some(b"AVdn")
+            if matches!(qt_fourcc.as_ref(), Some(b"AVdn" | b"AVdh"))
+                || crate::media_pipeline::vc3_mezzanine::has_vc3_prefix(&pkt)
                 || (pkt.len() >= 5 && pkt[0..5] == [0x00, 0x00, 0x02, 0x80, 0x01])
             {
-                let dec =
-                    crate::mezzanine_codecs::decode_dnx_frame_within_budget(&pkt, res_with_pkt)?;
+                let container_cicp =
+                    container_color_explicit.then(|| preview_color_to_cicp(&color));
+                let dec = crate::mezzanine_codecs::decode_dnx_frame_within_budget_with_color(
+                    &pkt,
+                    res_with_pkt,
+                    container_cicp,
+                )?;
                 drop(pkt);
-                return mezzanine_to_frame(
+                return mezzanine_to_frame_with_source_color(
                     dec,
                     "mkv",
                     display_idx as u64,
@@ -2836,6 +3179,8 @@ fn read_mkv_frame(
                     time_ms,
                     duration_ms,
                     resident_bytes,
+                    container_color_explicit.then_some(&color),
+                    par,
                 );
             }
             if matches!(qt_fourcc.as_ref(), Some(b"jpeg" | b"mjpa" | b"mjpg" | b"AVDJ")) {
@@ -3012,11 +3357,17 @@ fn read_mkv_frame(
         "V_MS/VFW/FOURCC" => {
             let pkt = read_pkt(&mut file, target_decode_idx, resident_bytes)?;
             let res_with_pkt = resident_bytes.saturating_add(pkt.len());
-            if pkt.len() >= 5 && pkt[0..5] == [0x00, 0x00, 0x02, 0x80, 0x01] {
-                let dec =
-                    crate::mezzanine_codecs::decode_dnx_frame_within_budget(&pkt, res_with_pkt)?;
+            if crate::media_pipeline::vc3_mezzanine::has_vc3_prefix(&pkt)
+                || (pkt.len() >= 5 && pkt[0..5] == [0x00, 0x00, 0x02, 0x80, 0x01]) {
+                let container_cicp =
+                    container_color_explicit.then(|| preview_color_to_cicp(&color));
+                let dec = crate::mezzanine_codecs::decode_dnx_frame_within_budget_with_color(
+                    &pkt,
+                    res_with_pkt,
+                    container_cicp,
+                )?;
                 drop(pkt);
-                return mezzanine_to_frame(
+                return mezzanine_to_frame_with_source_color(
                     dec,
                     "mkv",
                     display_idx as u64,
@@ -3025,6 +3376,8 @@ fn read_mkv_frame(
                     time_ms,
                     duration_ms,
                     resident_bytes,
+                    container_color_explicit.then_some(&color),
+                    par,
                 );
             }
             if pkt.len() >= 8 && &pkt[4..8] == b"icpf" {
@@ -3851,6 +4204,98 @@ fn read_pam(path: &Path, resident: usize) -> Result<FrameData, String> {
     Ok(frame)
 }
 
+/// Read a Radiance HDR picture as a still source. The decoded light values
+/// ride a 16-bit carrier: pictures that reach past 1.0 travel on the PQ curve
+/// against the 10000 nit reference, and pictures that stay at or below 1.0
+/// travel as linear light. Source CIE 1931 `PRIMARIES` are preserved when the
+/// header carries them.
+fn read_hdr(path: &Path, resident: usize) -> Result<FrameData, String> {
+    let bytes = reserve_file_within_budget(path, resident)?;
+    let decoded = crate::radiance_hdr::decode_with_resident(&bytes, resident)?;
+    let width = decoded.width as usize;
+    let height = decoded.height as usize;
+    let peak = decoded
+        .pixels
+        .iter()
+        .flat_map(|pixel| pixel.iter().copied())
+        .fold(0.0f64, f64::max);
+    let hdr = peak > 1.0;
+    let pixels = decoded.pixels.len();
+    let mut rgba16 = reserve_u16_buffer(pixels * 4, resident)?;
+    for dst_row in 0..height {
+        let src_row = if decoded.top_down {
+            dst_row
+        } else {
+            height - 1 - dst_row
+        };
+        for col in 0..width {
+            let channels = decoded.pixels[src_row * width + col];
+            let base = (dst_row * width + col) * 4;
+            for c in 0..3 {
+                let light = channels[c].max(0.0);
+                let signal = if hdr {
+                    TransferFunction::PerceptualQuantiser
+                        .from_linear(light / crate::hdr_color::QUANTISER_PEAK)
+                } else {
+                    light.min(1.0)
+                };
+                rgba16[base + c] = (signal * 65_535.0).round().clamp(0.0, 65_535.0) as u16;
+            }
+            rgba16[base + 3] = 65_535;
+        }
+    }
+    let peak_with_file = bytes
+        .len()
+        .saturating_add(decoded.leased_bytes() as usize)
+        .saturating_add(rgba16.len().saturating_mul(std::mem::size_of::<u16>()));
+    let decoded_width = decoded.width;
+    let decoded_height = decoded.height;
+    let decoded_primaries = decoded.primaries;
+    drop(decoded);
+    drop(bytes);
+    let primaries_name = decoded_primaries
+        .as_ref()
+        .and_then(crate::radiance_hdr::primaries_name)
+        .unwrap_or(if hdr { "bt2020" } else { "bt709" });
+    let space_name = if primaries_name == "bt709" && !hdr {
+        "srgb"
+    } else {
+        primaries_name
+    };
+    let media = MediaMetadata {
+        kind: "image".to_owned(),
+        container: "radiance_hdr".to_owned(),
+        codec: "rgbe".to_owned(),
+        bit_depth: 16,
+        channels: 3,
+        has_alpha: false,
+        ..Default::default()
+    };
+    let color = ColorMetadata {
+        primaries: primaries_name.to_owned(),
+        transfer: if hdr { "pq" } else { "linear" }.to_owned(),
+        matrix: "rgb".to_owned(),
+        range: "full".to_owned(),
+        space: space_name.to_owned(),
+        hdr: hdr || primaries_name == "bt2020",
+        content_peak_nits: if hdr { 1000.0 } else { 100.0 },
+        display_peak_nits: if hdr { 1000.0 } else { 100.0 },
+        ..Default::default()
+    };
+    let mut frame = FrameData::from_leased_rgba16(
+        decoded_width,
+        decoded_height,
+        rgba16,
+        16,
+        false,
+        color,
+        media,
+        resident,
+    )?;
+    frame.decode.peak_bytes = frame.decode.peak_bytes.max(peak_with_file);
+    Ok(frame)
+}
+
 /// Read uncompressed 24-bit BGR or 32-bit BGRA BMP into 16-bit RGBA.
 fn read_bmp(path: &Path, resident: usize) -> Result<FrameData, String> {
     let data = reserve_file_within_budget(path, resident)?;
@@ -4064,7 +4509,7 @@ impl HuffTable {
     }
 }
 
-pub(crate) fn inflate_zlib_into_public(
+pub fn inflate_zlib_into_public(
     data: &[u8],
     out: &mut Vec<u8>,
     max_bytes: usize,
@@ -4767,6 +5212,7 @@ pub enum OutputFormat {
     Pam,
     Png,
     Bmp,
+    Tiff,
 }
 
 impl OutputFormat {
@@ -4776,10 +5222,15 @@ impl OutputFormat {
             Some(ext) if ext.eq_ignore_ascii_case("pam") => Ok(Self::Pam),
             Some(ext) if ext.eq_ignore_ascii_case("png") => Ok(Self::Png),
             Some(ext) if ext.eq_ignore_ascii_case("bmp") => Ok(Self::Bmp),
+            Some(ext) if ext.eq_ignore_ascii_case("tif") || ext.eq_ignore_ascii_case("tiff") => {
+                Ok(Self::Tiff)
+            }
             Some(ext) => Err(format!(
-                "The preview output must use .ppm, .pam, .png, or .bmp, got .{ext}"
+                "The preview output must use .ppm, .pam, .png, .bmp, .tif or .tiff, got .{ext}"
             )),
-            None => Err("The preview output must use .ppm, .pam, .png, or .bmp".into()),
+            None => Err(
+                "The preview output must use .ppm, .pam, .png, .bmp, .tif or .tiff".into()
+            ),
         }
     }
 
@@ -4789,6 +5240,7 @@ impl OutputFormat {
             Self::Pam => "pam",
             Self::Png => "png",
             Self::Bmp => "bmp",
+            Self::Tiff => "tiff",
         }
     }
 }
@@ -4808,8 +5260,9 @@ fn write_new_file(path: &Path, bytes: &[u8]) -> Result<(), String> {
     Ok(())
 }
 
-/// Write a rendered [`FrameData`] in the format indicated by `path` (`.ppm`, `.pam`,
-/// `.png`, or `.bmp`), never overwriting an existing file.
+/// Write a rendered [`FrameData`] in the format indicated by `path` (`.ppm`,
+/// `.pam`, `.png`, `.bmp`, `.tif` or `.tiff`), never overwriting an existing
+/// file.
 pub fn write_output_frame(
     path: &Path,
     frame: &FrameData,
@@ -4866,6 +5319,19 @@ pub fn write_output_frame(
         }
         OutputFormat::Bmp => {
             let bytes = encode_bmp_bgra(frame);
+            write_new_file(path, &bytes)?;
+        }
+        OutputFormat::Tiff => {
+            let bytes = crate::tiff::encode(
+                frame.width,
+                frame.height,
+                &frame.rgba16,
+                frame.has_alpha,
+                crate::tiff::PixelFormat::Rgba,
+                if depth == 16 { 16 } else { 8 },
+                crate::tiff::SampleFormat::Unsigned,
+                &crate::tiff::EncodeOptions::default(),
+            )?;
             write_new_file(path, &bytes)?;
         }
     }
@@ -5421,10 +5887,7 @@ mod tests {
     }
 
     fn budget_test_lock() -> std::sync::MutexGuard<'static, ()> {
-        static LOCK: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
-        LOCK.get_or_init(|| std::sync::Mutex::new(()))
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+        crate::memory_budget::shared_budget_test_lock()
     }
 
     #[test]
@@ -5981,5 +6444,1220 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    // ------------------------------------------------------------------
+    // Timestamp-index memory accounting (MP4/MOV & Matroska/WebM) tests.
+    // ------------------------------------------------------------------
+
+    /// Restore the shared budget configuration when a test finishes.
+    struct TimestampBudgetGuard(crate::memory_budget::BudgetConfig);
+    impl Drop for TimestampBudgetGuard {
+        fn drop(&mut self) {
+            let _ = crate::memory_budget::apply_shared_config(self.0);
+        }
+    }
+
+    /// Write a constant-rate 24 fps `b64a` video through the real
+    /// `Mp4Writer` so the timestamp-index tests parse a genuine container.
+    /// `brand` selects the container: `Mp4Brand::Isom` writes an ISO BMFF
+    /// movie, `Mp4Brand::QuickTime` writes a QuickTime `.mov`.
+    fn write_timestamp_test_movie(path: &std::path::Path, frames: usize, brand: mp4::Mp4Brand) {
+        let mut writer = crate::media_pipeline::mp4::Mp4Writer::create(
+            path,
+            16,
+            12,
+            24,
+            &crate::media_pipeline::MediaTags::default(),
+            &[],
+        )
+        .expect("the timestamp test movie is created");
+        writer.set_brand(brand);
+        writer.set_video_codec(*b"b64a", [0u8; 4], Vec::new());
+        for _ in 0..frames {
+            writer
+                .write_video_sample(&[0xABu8; 32], true)
+                .expect("the timestamp test sample is written");
+        }
+        writer.finish().expect("the timestamp test movie is finalized");
+    }
+
+    /// Write a real Matroska `.mkv` movie (`V_UNCOMPRESSED` RGB24) with
+    /// explicit millisecond presentation timestamps via `MkvWriter::create`.
+    fn write_timestamp_test_mkv(path: &std::path::Path, timestamps_ms: &[u64]) {
+        let track = mkv::MkvTrackSpec {
+            track_number: 1,
+            codec_id: "V_UNCOMPRESSED".to_owned(),
+            codec_private: Vec::new(),
+            language: *b"und",
+            name: "video".to_owned(),
+            default_track: true,
+            kind: mkv::MkvTrackKind::Video {
+                width: 16,
+                height: 12,
+                default_duration_ns: 40_000_000,
+                colour: Colour::default(),
+                bits_per_channel: 8,
+            },
+        };
+        let mut writer = mkv::MkvWriter::create(path, "Timestamp Test MKV", &[track])
+            .expect("the timestamp test mkv is created");
+        let payload = [0x42u8; 16 * 12 * 3];
+        for &pts_ms in timestamps_ms {
+            writer
+                .write_block(1, pts_ms, true, &payload)
+                .expect("the mkv timestamp test block is written");
+        }
+        writer.finish(None).expect("the timestamp test mkv is finalized");
+    }
+
+    /// Write a real WebM `.webm` movie (`DocType = "webm"`, `V_VP8`) with
+    /// real VP8 keyframes encoded by `Vp8Encoder` at explicit millisecond
+    /// presentation timestamps.
+    fn write_timestamp_test_webm(path: &std::path::Path, timestamps_ms: &[u64]) {
+        let mut enc = crate::media_pipeline::vp8::Vp8Encoder::new(16, 16, 18, 0);
+        let y = vec![128u8; 16 * 16];
+        let u = vec![128u8; 8 * 8];
+        let v = vec![128u8; 8 * 8];
+        let vp8_frame = enc.encode_keyframe(&y, &u, &v);
+        let track = mkv::MkvTrackSpec {
+            track_number: 1,
+            codec_id: "V_VP8".to_owned(),
+            codec_private: Vec::new(),
+            language: *b"und",
+            name: "vp8-video".to_owned(),
+            default_track: true,
+            kind: mkv::MkvTrackKind::Video {
+                width: 16,
+                height: 16,
+                default_duration_ns: 40_000_000,
+                colour: Colour::default(),
+                bits_per_channel: 8,
+            },
+        };
+        let mut writer = mkv::MkvWriter::create_webm(path, "Timestamp Test WebM", &[track])
+            .expect("the timestamp test webm is created");
+        for &pts_ms in timestamps_ms {
+            writer
+                .write_block(1, pts_ms, true, &vp8_frame)
+                .expect("the webm timestamp test block is written");
+        }
+        writer.finish(None).expect("the timestamp test webm is finalized");
+    }
+
+    /// The ledger entries whose scope name begins with `prefix`, as
+    /// `(name, system_bytes)` pairs.
+    fn ledger_entries_with_prefix(prefix: &str) -> Vec<(String, u64)> {
+        let ledger = crate::memory_budget::shared_ledger()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        ledger
+            .resident_modules()
+            .into_iter()
+            .filter(|m| m.name.starts_with(prefix))
+            .map(|m| (m.name, m.system_bytes))
+            .collect()
+    }
+
+    /// Sum of reserved system bytes across all ledger entries whose scope
+    /// name begins with `prefix`.
+    fn ledger_bytes_with_prefix(prefix: &str) -> u64 {
+        ledger_entries_with_prefix(prefix)
+            .into_iter()
+            .fold(0u64, |acc, (_, b)| acc.saturating_add(b))
+    }
+
+    /// A constant-rate 24 fps source lands frame `i` at
+    /// `floor(i * 1000 / 24)` milliseconds — the precision the timestamp
+    /// index must preserve.
+    fn expected_cfr_timestamps_ms(frames: usize) -> Vec<u64> {
+        (0..frames).map(|i| (i as u64) * 1000 / 24).collect()
+    }
+
+    /// Apply `config` to the shared budget and return a guard restoring the
+    /// configuration that was in force.
+    fn apply_timestamp_budget(
+        config: crate::memory_budget::BudgetConfig,
+    ) -> TimestampBudgetGuard {
+        let previous = crate::memory_budget::shared_config();
+        let _ = crate::memory_budget::apply_shared_config(config);
+        TimestampBudgetGuard(previous)
+    }
+
+    #[test]
+    fn mp4_timestamp_index_is_accounted_and_released_in_standard_mode() {
+        use crate::memory_budget::{BudgetConfig, BudgetLease, Ceiling, ResourceMode};
+        let _test_lock = budget_test_lock();
+        let _guard = apply_timestamp_budget(BudgetConfig {
+            mode: ResourceMode::Standard,
+            ceiling: Ceiling::Bytes(8 << 20),
+            reserve: None,
+        });
+
+        let tmp = std::env::temp_dir().join(format!(
+            "preview-media-io-timestamp-standard-{}.mp4",
+            std::process::id()
+        ));
+        write_timestamp_test_movie(&tmp, 6, mp4::Mp4Brand::Isom);
+
+        // A generous Standard ceiling accepts the index and returns the
+        // exact presentation timestamps at full precision paired with its
+        // live RAII BudgetLease.
+        let timestamps = read_source_frame_timestamps_ms(&tmp, 0)
+            .expect("a generous Standard ceiling must read the timestamp index")
+            .expect("the b64a movie must carry a timestamp index");
+        assert_eq!(timestamps.as_slice(), expected_cfr_timestamps_ms(6).as_slice());
+
+        // Temporary parse and display-order leases have already released,
+        // while the returned timestamp vector stays charged in the ledger
+        // for its full resident lifetime.
+        let expected_min_bytes = (6 * std::mem::size_of::<u64>()) as u64;
+        assert!(
+            timestamps.reserved_bytes() >= expected_min_bytes,
+            "live timestamp vector must report its reserved bytes: {}",
+            timestamps.reserved_bytes()
+        );
+        let live_index = ledger_entries_with_prefix("preview_media_io:timestamp_index");
+        assert_eq!(
+            live_index.len(),
+            1,
+            "returned timestamp vector must keep its lease pinned in the ledger while alive: {live_index:?}"
+        );
+        assert_eq!(live_index[0].1, timestamps.reserved_bytes());
+        assert!(
+            ledger_entries_with_prefix("preview_media_io:timestamp_order").is_empty(),
+            "temporary display-order reservation must release before return"
+        );
+        assert!(
+            ledger_entries_with_prefix("mp4_reader:").is_empty(),
+            "temporary mp4 parse reservations must release before return"
+        );
+
+        // Concurrent work in Standard mode sees the live timestamp charge
+        // and cannot double-spend its budget while `timestamps` is resident.
+        let live_total = crate::memory_budget::shared_status().resident_system;
+        let reserved = timestamps.reserved_bytes();
+        assert!(
+            live_total >= reserved,
+            "shared ledger must account for live timestamp reservation ({live_total} vs {reserved})"
+        );
+        let _tight = apply_timestamp_budget(BudgetConfig {
+            mode: ResourceMode::Standard,
+            ceiling: Ceiling::Bytes(live_total + reserved / 2),
+            reserve: None,
+        });
+        assert!(
+            BudgetLease::reserve("test:concurrent", reserved, false).is_err(),
+            "concurrent reservation must be blocked while returned timestamps remain resident"
+        );
+
+        // Dropping the returned timestamp vector releases the ledger charge
+        // immediately so headroom recovers.
+        drop(timestamps);
+        let lingering = ledger_entries_with_prefix("preview_media_io:timestamp");
+        assert!(
+            lingering.is_empty(),
+            "timestamp reservations must release when the returned vector drops: {lingering:?}"
+        );
+        let recovered = BudgetLease::reserve("test:concurrent", reserved, false)
+            .expect("headroom must recover immediately once returned timestamps drop");
+        drop(recovered);
+
+        let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn mov_timestamp_index_is_accounted_and_released_in_standard_mode() {
+        use crate::memory_budget::{BudgetConfig, Ceiling, ResourceMode};
+        let _test_lock = budget_test_lock();
+        let _guard = apply_timestamp_budget(BudgetConfig {
+            mode: ResourceMode::Standard,
+            ceiling: Ceiling::Bytes(8 << 20),
+            reserve: None,
+        });
+
+        // QuickTime-brand content is detected as an MP4-family source no
+        // matter of the file extension, and its timestamp index is charged
+        // against the budget for its entire resident lifetime.
+        let tmp = std::env::temp_dir().join(format!(
+            "preview-media-io-timestamp-mov-{}.mov",
+            std::process::id()
+        ));
+        write_timestamp_test_movie(&tmp, 6, mp4::Mp4Brand::QuickTime);
+
+        let timestamps = read_source_frame_timestamps_ms(&tmp, 0)
+            .expect("a generous Standard ceiling must read the MOV timestamp index")
+            .expect("the QuickTime movie must carry a timestamp index");
+        assert_eq!(timestamps.as_slice(), expected_cfr_timestamps_ms(6).as_slice());
+
+        // While live: timestamp_index is charged; temporary scopes are released.
+        assert_eq!(
+            ledger_bytes_with_prefix("preview_media_io:timestamp_index"),
+            timestamps.reserved_bytes(),
+            "MOV timestamp index must stay charged in the ledger while resident"
+        );
+        assert!(timestamps.reserved_bytes() >= (6 * std::mem::size_of::<u64>()) as u64);
+        assert!(
+            ledger_entries_with_prefix("preview_media_io:timestamp_order").is_empty(),
+            "MOV display-order reservation must release before return"
+        );
+        assert!(
+            ledger_entries_with_prefix("mp4_reader:").is_empty(),
+            "MOV mp4 parse reservations must release before return"
+        );
+
+        // Once dropped: ledger is completely clean.
+        drop(timestamps);
+        let lingering = ledger_entries_with_prefix("preview_media_io:timestamp");
+        assert!(
+            lingering.is_empty(),
+            "MOV timestamp reservations must release on drop: {lingering:?}"
+        );
+        let readers = ledger_entries_with_prefix("mp4_reader:");
+        assert!(
+            readers.is_empty(),
+            "MOV mp4 parse reservations must remain empty on drop: {readers:?}"
+        );
+
+        let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn mp4_timestamp_index_refusal_is_scoped_and_leaves_the_ledger_clean() {
+        use crate::memory_budget::{BudgetConfig, Ceiling, ResourceMode};
+        let _test_lock = budget_test_lock();
+
+        let tmp = std::env::temp_dir().join(format!(
+            "preview-media-io-timestamp-refusal-{}.mp4",
+            std::process::id()
+        ));
+        write_timestamp_test_movie(&tmp, 1000, mp4::Mp4Brand::Isom);
+
+        // A ceiling below even the `moov` buffer refuses the indexed read
+        // with a scoped budget error instead of silently parsing, and the
+        // refused load registers nothing in the ledger.
+        {
+            let _guard = apply_timestamp_budget(BudgetConfig {
+                mode: ResourceMode::Standard,
+                ceiling: Ceiling::Bytes(2048),
+                reserve: None,
+            });
+            let error = read_source_frame_timestamps_ms(&tmp, 0)
+                .expect_err("a 2048-byte ceiling must refuse the timestamp index");
+            assert!(
+                error.contains("resident memory"),
+                "the refusal must be a scoped memory-budget error: {error}"
+            );
+            assert!(
+                error.contains("mp4_reader"),
+                "the refusal must name the charging scope: {error}"
+            );
+            let lingering = ledger_entries_with_prefix("preview_media_io:timestamp");
+            assert!(
+                lingering.is_empty(),
+                "a refused indexed read must register no timestamp reservation: {lingering:?}"
+            );
+            let readers = ledger_entries_with_prefix("mp4_reader:");
+            assert!(
+                readers.is_empty(),
+                "a refused indexed read must register no parse reservation: {readers:?}"
+            );
+        }
+
+        // An unrelated later operation under the same source succeeds once
+        // the ceiling allows the index: the refusal disturbed nothing.
+        let _guard = apply_timestamp_budget(BudgetConfig {
+            mode: ResourceMode::Standard,
+            ceiling: Ceiling::Bytes(8 << 20),
+            reserve: None,
+        });
+        let timestamps = read_source_frame_timestamps_ms(&tmp, 0)
+            .expect("the same source must read once the ceiling allows the index")
+            .expect("the b64a movie must carry a timestamp index");
+        assert_eq!(
+            timestamps.as_slice(),
+            expected_cfr_timestamps_ms(1000).as_slice()
+        );
+        assert_eq!(
+            ledger_bytes_with_prefix("preview_media_io:timestamp_index"),
+            timestamps.reserved_bytes(),
+            "timestamp index must stay charged while live"
+        );
+        drop(timestamps);
+        let lingering = ledger_entries_with_prefix("preview_media_io:timestamp");
+        assert!(
+            lingering.is_empty(),
+            "timestamp reservations must release on drop after a later success: {lingering:?}"
+        );
+
+        let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn mp4_timestamp_index_boundary_refuses_exactly_at_the_index_reservation() {
+        use crate::memory_budget::{BudgetConfig, Ceiling, ResourceMode};
+        let _test_lock = budget_test_lock();
+        let _guard = apply_timestamp_budget(BudgetConfig {
+            mode: ResourceMode::Standard,
+            ceiling: Ceiling::Bytes(16 << 20),
+            reserve: None,
+        });
+
+        let frames = 1000usize;
+        let tmp = std::env::temp_dir().join(format!(
+            "preview-media-io-timestamp-boundary-{}.mp4",
+            std::process::id()
+        ));
+        write_timestamp_test_movie(&tmp, frames, mp4::Mp4Brand::Isom);
+
+        let held = mp4::read_tracks_budgeted(&tmp, false)
+            .expect("the parse must succeed under a generous ceiling");
+        let tables = held.reserved_bytes();
+        assert!(tables > 0, "the parse must reserve the per-sample tables");
+        drop(held);
+
+        let order_bytes =
+            frames as u64 * std::mem::size_of::<(i128, usize)>() as u64;
+        let index_bytes =
+            frames as u64 * std::mem::size_of::<u64>() as u64;
+        let index_total = order_bytes + index_bytes;
+        assert!(index_total > 0);
+
+        {
+            let _guard = apply_timestamp_budget(BudgetConfig {
+                mode: ResourceMode::Standard,
+                ceiling: Ceiling::Bytes(tables + order_bytes + index_bytes / 2),
+                reserve: None,
+            });
+            let error = read_source_frame_timestamps_ms(&tmp, 0).expect_err(
+                "a ceiling half a timestamp index short must refuse the index",
+            );
+            assert!(
+                error.contains("preview_media_io:timestamp_index"),
+                "the refusal must name the timestamp index scope: {error}"
+            );
+            let lingering = ledger_entries_with_prefix("preview_media_io:timestamp");
+            assert!(
+                lingering.is_empty(),
+                "a refused index must release every reservation: {lingering:?}"
+            );
+            let readers = ledger_entries_with_prefix("mp4_reader:");
+            assert!(
+                readers.is_empty(),
+                "a refused index must release the parse reservations: {readers:?}"
+            );
+        }
+
+        // Exactly enough: the whole index fits, the timestamps stay charged
+        // while live, and release immediately on drop.
+        {
+            let _guard = apply_timestamp_budget(BudgetConfig {
+                mode: ResourceMode::Standard,
+                ceiling: Ceiling::Bytes(tables + index_total),
+                reserve: None,
+            });
+            let timestamps = read_source_frame_timestamps_ms(&tmp, 0)
+                .expect("an exactly sufficient ceiling must read the index")
+                .expect("the b64a movie must carry a timestamp index");
+            assert_eq!(
+                timestamps.as_slice(),
+                expected_cfr_timestamps_ms(frames).as_slice()
+            );
+            assert_eq!(
+                ledger_bytes_with_prefix("preview_media_io:timestamp_index"),
+                timestamps.reserved_bytes(),
+                "timestamp index must remain charged while resident"
+            );
+            assert!(
+                ledger_entries_with_prefix("preview_media_io:timestamp_order").is_empty(),
+                "display-order scratch must be released before return"
+            );
+            assert!(
+                ledger_entries_with_prefix("mp4_reader:").is_empty(),
+                "mp4 parse tables must be released before return"
+            );
+            drop(timestamps);
+            let lingering = ledger_entries_with_prefix("preview_media_io:timestamp");
+            assert!(
+                lingering.is_empty(),
+                "timestamp reservations must release on drop: {lingering:?}"
+            );
+        }
+
+        let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn mp4_timestamp_index_honors_the_performance_mode_budget() {
+        use crate::memory_budget::{BudgetConfig, Ceiling, ResourceMode};
+        let _test_lock = budget_test_lock();
+
+        let tmp = std::env::temp_dir().join(format!(
+            "preview-media-io-timestamp-performance-{}.mp4",
+            std::process::id()
+        ));
+        write_timestamp_test_movie(&tmp, 1000, mp4::Mp4Brand::Isom);
+
+        // Performance mode charges the index against the configured budget
+        // while resident and releases it on drop.
+        {
+            let _guard = apply_timestamp_budget(BudgetConfig {
+                mode: ResourceMode::Performance,
+                ceiling: Ceiling::Bytes(8 << 20),
+                reserve: None,
+            });
+            let timestamps = read_source_frame_timestamps_ms(&tmp, 0)
+                .expect("the configured Performance budget must read the index")
+                .expect("the b64a movie must carry a timestamp index");
+            assert_eq!(
+                timestamps.as_slice(),
+                expected_cfr_timestamps_ms(1000).as_slice()
+            );
+            assert_eq!(
+                ledger_bytes_with_prefix("preview_media_io:timestamp_index"),
+                timestamps.reserved_bytes(),
+                "Performance mode must keep the timestamp index charged while live"
+            );
+            drop(timestamps);
+            let lingering = ledger_entries_with_prefix("preview_media_io:timestamp");
+            assert!(
+                lingering.is_empty(),
+                "Performance-mode timestamp reservations must release on drop: {lingering:?}"
+            );
+        }
+
+        // A configured budget below the index refuses the indexed read in
+        // Performance mode just as it does in Standard mode.
+        {
+            let _guard = apply_timestamp_budget(BudgetConfig {
+                mode: ResourceMode::Performance,
+                ceiling: Ceiling::Bytes(2048),
+                reserve: None,
+            });
+            let error = read_source_frame_timestamps_ms(&tmp, 0)
+                .expect_err("a 2048-byte Performance ceiling must refuse the index");
+            assert!(
+                error.contains("resident memory"),
+                "the Performance refusal must be scoped: {error}"
+            );
+            let readers = ledger_entries_with_prefix("mp4_reader:");
+            assert!(
+                readers.is_empty(),
+                "a refused Performance read must register nothing: {readers:?}"
+            );
+        }
+
+        let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn mp4_timestamp_index_yolo_lifts_the_ceiling_without_an_artificial_cap() {
+        use crate::memory_budget::{BudgetConfig, Ceiling, ResourceMode};
+        let _test_lock = budget_test_lock();
+        let _guard = apply_timestamp_budget(BudgetConfig {
+            mode: ResourceMode::Yolo,
+            ceiling: Ceiling::Bytes(128),
+            reserve: None,
+        });
+
+        let tmp = std::env::temp_dir().join(format!(
+            "preview-media-io-timestamp-yolo-{}.mp4",
+            std::process::id()
+        ));
+        write_timestamp_test_movie(&tmp, 6, mp4::Mp4Brand::Isom);
+
+        let timestamps = read_source_frame_timestamps_ms(&tmp, 0)
+            .expect("YOLO mode must read the timestamp index without an artificial cap")
+            .expect("the b64a movie must carry a timestamp index");
+        assert_eq!(
+            timestamps.as_slice(),
+            expected_cfr_timestamps_ms(6).as_slice()
+        );
+        assert_eq!(
+            timestamps.reserved_bytes(),
+            0,
+            "YOLO lifts software budget reservations"
+        );
+        assert!(ledger_entries_with_prefix("preview_media_io:timestamp").is_empty());
+        assert!(ledger_entries_with_prefix("mp4_reader:").is_empty());
+        drop(timestamps);
+        assert!(ledger_entries_with_prefix("preview_media_io:timestamp").is_empty());
+
+        let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn mp4_timestamp_index_charges_caller_resident_bytes_against_the_budget() {
+        use crate::memory_budget::{BudgetConfig, Ceiling, ResourceMode};
+        let _test_lock = budget_test_lock();
+        let _guard = apply_timestamp_budget(BudgetConfig {
+            mode: ResourceMode::Standard,
+            ceiling: Ceiling::Bytes(8 << 20),
+            reserve: None,
+        });
+
+        let tmp = std::env::temp_dir().join(format!(
+            "preview-media-io-timestamp-resident-{}.mp4",
+            std::process::id()
+        ));
+        write_timestamp_test_movie(&tmp, 6, mp4::Mp4Brand::Isom);
+
+        let headroom = crate::memory_budget::shared_status().headroom_system;
+        let too_much = headroom
+            .checked_add(1 << 20)
+            .expect("the headroom plus one mebibyte must not overflow");
+        let error = read_source_frame_timestamps_ms(&tmp, too_much as usize)
+            .expect_err("caller resident bytes beyond the headroom must be refused");
+        assert!(
+            error.contains("memory budget"),
+            "the resident-bytes refusal must name the memory budget: {error}"
+        );
+        let lingering = ledger_entries_with_prefix("preview_media_io:timestamp");
+        assert!(
+            lingering.is_empty(),
+            "a resident-bytes refusal must register no timestamp reservation: {lingering:?}"
+        );
+
+        let timestamps = read_source_frame_timestamps_ms(&tmp, 0)
+            .expect("zero resident bytes must read the timestamp index")
+            .expect("the b64a movie must carry a timestamp index");
+        assert_eq!(
+            timestamps.as_slice(),
+            expected_cfr_timestamps_ms(6).as_slice()
+        );
+        assert_eq!(
+            ledger_bytes_with_prefix("preview_media_io:timestamp_index"),
+            timestamps.reserved_bytes()
+        );
+        drop(timestamps);
+        assert!(ledger_entries_with_prefix("preview_media_io:timestamp").is_empty());
+
+        let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn mkv_timestamp_index_is_accounted_while_resident_and_released_on_drop() {
+        use crate::memory_budget::{BudgetConfig, BudgetLease, Ceiling, ResourceMode};
+        let _test_lock = budget_test_lock();
+        let _guard = apply_timestamp_budget(BudgetConfig {
+            mode: ResourceMode::Standard,
+            ceiling: Ceiling::Bytes(8 << 20),
+            reserve: None,
+        });
+
+        let tmp = std::env::temp_dir().join(format!(
+            "preview-media-io-timestamp-mkv-standard-{}.mkv",
+            std::process::id()
+        ));
+        // Include out-of-order presentation timestamps (B-frame style) to
+        // verify display-order sorting through the accounted order vector.
+        let raw_pts = [0u64, 120, 40, 80, 200, 160];
+        let expected_sorted = [0u64, 40, 80, 120, 160, 200];
+        write_timestamp_test_mkv(&tmp, &raw_pts);
+
+        let timestamps = read_source_frame_timestamps_ms(&tmp, 0)
+            .expect("a generous Standard ceiling must read the MKV timestamp index")
+            .expect("the MKV movie must carry a timestamp index");
+        assert_eq!(timestamps.as_slice(), expected_sorted.as_slice());
+
+        // While live: timestamp_index stays charged in the ledger; temporary
+        // display-order and mkv_reader parse leases are already released.
+        let expected_min = (raw_pts.len() * std::mem::size_of::<u64>()) as u64;
+        assert!(timestamps.reserved_bytes() >= expected_min);
+        let live_index = ledger_entries_with_prefix("preview_media_io:timestamp_index");
+        assert_eq!(
+            live_index.len(),
+            1,
+            "MKV timestamp index must stay pinned in the ledger while resident: {live_index:?}"
+        );
+        assert_eq!(live_index[0].1, timestamps.reserved_bytes());
+        assert!(
+            ledger_entries_with_prefix("preview_media_io:timestamp_order").is_empty(),
+            "MKV display-order reservation must release before return"
+        );
+        assert!(
+            ledger_entries_with_prefix("mkv_reader:").is_empty(),
+            "MKV parse reservations must release before return"
+        );
+
+        // Concurrent allocation cannot double-spend the resident MKV index.
+        let live_total = crate::memory_budget::shared_status().resident_system;
+        let reserved = timestamps.reserved_bytes();
+        assert!(
+            live_total >= reserved,
+            "shared ledger must account for live MKV timestamp reservation ({live_total} vs {reserved})"
+        );
+        let _tight = apply_timestamp_budget(BudgetConfig {
+            mode: ResourceMode::Standard,
+            ceiling: Ceiling::Bytes(live_total + reserved / 2),
+            reserve: None,
+        });
+        assert!(
+            BudgetLease::reserve("test:mkv_concurrent", reserved, false).is_err(),
+            "concurrent reservation must be blocked while MKV timestamps remain resident"
+        );
+
+        // Dropping releases the lease and restores headroom immediately.
+        drop(timestamps);
+        assert!(
+            ledger_entries_with_prefix("preview_media_io:timestamp").is_empty(),
+            "MKV timestamp reservation must release when dropped"
+        );
+        let recovered = BudgetLease::reserve("test:mkv_concurrent", reserved, false)
+            .expect("headroom must recover immediately once MKV timestamps drop");
+        drop(recovered);
+
+        let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn webm_timestamp_index_is_accounted_while_resident_and_released_on_drop() {
+        use crate::memory_budget::{BudgetConfig, Ceiling, ResourceMode};
+        let _test_lock = budget_test_lock();
+        let _guard = apply_timestamp_budget(BudgetConfig {
+            mode: ResourceMode::Standard,
+            ceiling: Ceiling::Bytes(8 << 20),
+            reserve: None,
+        });
+
+        let tmp = std::env::temp_dir().join(format!(
+            "preview-media-io-timestamp-webm-{}.webm",
+            std::process::id()
+        ));
+        let pts = [0u64, 33, 67, 100, 133, 167, 200, 233];
+        write_timestamp_test_webm(&tmp, &pts);
+        let raw_bytes = std::fs::read(&tmp).expect("read webm bytes");
+        assert!(
+            raw_bytes.windows(4).any(|w| w == b"webm"),
+            "fixture must declare WebM DocType"
+        );
+        assert!(
+            raw_bytes.windows(5).any(|w| w == b"V_VP8"),
+            "fixture must declare V_VP8 codec"
+        );
+
+        let timestamps = read_source_frame_timestamps_ms(&tmp, 0)
+            .expect("a generous Standard ceiling must read the WebM timestamp index")
+            .expect("the WebM movie must carry a timestamp index");
+        assert_eq!(timestamps.as_slice(), pts.as_slice());
+
+        // While live: timestamp_index stays pinned; temporary parse/order leases dropped.
+        assert!(timestamps.reserved_bytes() >= (pts.len() * std::mem::size_of::<u64>()) as u64);
+        assert_eq!(
+            ledger_bytes_with_prefix("preview_media_io:timestamp_index"),
+            timestamps.reserved_bytes(),
+            "WebM timestamp index must stay charged in the ledger while resident"
+        );
+        assert!(ledger_entries_with_prefix("preview_media_io:timestamp_order").is_empty());
+        assert!(ledger_entries_with_prefix("mkv_reader:").is_empty());
+
+        // Once dropped: ledger is clean.
+        drop(timestamps);
+        assert!(
+            ledger_entries_with_prefix("preview_media_io:timestamp").is_empty(),
+            "WebM timestamp reservation must release on drop"
+        );
+        assert!(ledger_entries_with_prefix("mkv_reader:").is_empty());
+
+        let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn mkv_timestamp_index_boundary_and_modes_are_accounted_and_scoped() {
+        use crate::memory_budget::{BudgetConfig, Ceiling, ResourceMode};
+        let _test_lock = budget_test_lock();
+        let _guard = apply_timestamp_budget(BudgetConfig {
+            mode: ResourceMode::Standard,
+            ceiling: Ceiling::Bytes(16 << 20),
+            reserve: None,
+        });
+
+        let frames = 1024usize;
+        let pts: Vec<u64> = (0..frames).map(|i| (i as u64) * 40).collect();
+        let tmp = std::env::temp_dir().join(format!(
+            "preview-media-io-timestamp-mkv-boundary-{}.mkv",
+            std::process::id()
+        ));
+        write_timestamp_test_mkv(&tmp, &pts);
+
+        // 1. Tight ceiling below packet table refuses cleanly at mkv_reader.
+        {
+            let _tight = apply_timestamp_budget(BudgetConfig {
+                mode: ResourceMode::Standard,
+                ceiling: Ceiling::Bytes(2048),
+                reserve: None,
+            });
+            let error = read_source_frame_timestamps_ms(&tmp, 0)
+                .expect_err("a 2048-byte ceiling must refuse the MKV packet index");
+            assert!(
+                error.contains("resident memory"),
+                "MKV refusal must be a scoped memory-budget error: {error}"
+            );
+            assert!(
+                error.contains("mkv_reader"),
+                "MKV refusal must name the mkv_reader charging scope: {error}"
+            );
+            assert!(ledger_entries_with_prefix("preview_media_io:timestamp").is_empty());
+            assert!(ledger_entries_with_prefix("mkv_reader:").is_empty());
+        }
+
+        // Measure the exact budgeted MKV packet-index reservation.
+        let held = mkv::index_mkv_video_streaming_budgeted(&tmp, false)
+            .expect("budgeted MKV parse must succeed under generous ceiling")
+            .expect("MKV must carry a video track");
+        let tables = held.reserved_bytes();
+        assert!(tables > 0, "MKV parse must reserve its packet table");
+        drop(held);
+        assert!(ledger_entries_with_prefix("mkv_reader:").is_empty());
+
+        let order_bytes = frames as u64 * std::mem::size_of::<(u64, usize)>() as u64;
+        let index_bytes = frames as u64 * std::mem::size_of::<u64>() as u64;
+        let index_total = order_bytes + index_bytes;
+
+        // 2. Ceiling fitting mkv_reader + order but only half of timestamp_index
+        //    refuses specifically at preview_media_io:timestamp_index and cleans up.
+        {
+            let _boundary = apply_timestamp_budget(BudgetConfig {
+                mode: ResourceMode::Standard,
+                ceiling: Ceiling::Bytes(tables + order_bytes + index_bytes / 2),
+                reserve: None,
+            });
+            let error = read_source_frame_timestamps_ms(&tmp, 0)
+                .expect_err("a ceiling half a timestamp index short must refuse MKV index");
+            assert!(
+                error.contains("preview_media_io:timestamp_index"),
+                "MKV boundary refusal must name preview_media_io:timestamp_index: {error}"
+            );
+            assert!(ledger_entries_with_prefix("preview_media_io:timestamp").is_empty());
+            assert!(ledger_entries_with_prefix("mkv_reader:").is_empty());
+        }
+
+        // 3. Ceiling fitting mkv_reader + order + index succeeds, holds its
+        //    lease while resident, and releases on drop.
+        {
+            let _exact = apply_timestamp_budget(BudgetConfig {
+                mode: ResourceMode::Standard,
+                ceiling: Ceiling::Bytes(tables + index_total),
+                reserve: None,
+            });
+            let timestamps = read_source_frame_timestamps_ms(&tmp, 0)
+                .expect("exact-fit ceiling must read MKV timestamps")
+                .expect("MKV must carry timestamps");
+            assert_eq!(timestamps.as_slice(), pts.as_slice());
+            assert_eq!(
+                ledger_bytes_with_prefix("preview_media_io:timestamp_index"),
+                timestamps.reserved_bytes()
+            );
+            assert!(ledger_entries_with_prefix("preview_media_io:timestamp_order").is_empty());
+            assert!(ledger_entries_with_prefix("mkv_reader:").is_empty());
+            drop(timestamps);
+            assert!(ledger_entries_with_prefix("preview_media_io:timestamp").is_empty());
+        }
+
+        // 4. Performance mode honors configured budget while resident and on refusal.
+        {
+            let _perf = apply_timestamp_budget(BudgetConfig {
+                mode: ResourceMode::Performance,
+                ceiling: Ceiling::Bytes(8 << 20),
+                reserve: None,
+            });
+            let timestamps = read_source_frame_timestamps_ms(&tmp, 0)
+                .expect("Performance mode generous ceiling must read MKV timestamps")
+                .expect("MKV must carry timestamps");
+            assert_eq!(timestamps.as_slice(), pts.as_slice());
+            assert_eq!(
+                ledger_bytes_with_prefix("preview_media_io:timestamp_index"),
+                timestamps.reserved_bytes()
+            );
+            drop(timestamps);
+            assert!(ledger_entries_with_prefix("preview_media_io:timestamp").is_empty());
+        }
+        {
+            let _perf_tight = apply_timestamp_budget(BudgetConfig {
+                mode: ResourceMode::Performance,
+                ceiling: Ceiling::Bytes(2048),
+                reserve: None,
+            });
+            let error = read_source_frame_timestamps_ms(&tmp, 0)
+                .expect_err("Performance mode tight ceiling must refuse MKV timestamps");
+            assert!(error.contains("resident memory"), "{error}");
+            assert!(ledger_entries_with_prefix("mkv_reader:").is_empty());
+            assert!(ledger_entries_with_prefix("preview_media_io:timestamp").is_empty());
+        }
+
+        // 5. YOLO mode lifts the ceiling without an artificial cap.
+        {
+            let _yolo = apply_timestamp_budget(BudgetConfig {
+                mode: ResourceMode::Yolo,
+                ceiling: Ceiling::Bytes(128),
+                reserve: None,
+            });
+            let timestamps = read_source_frame_timestamps_ms(&tmp, 0)
+                .expect("YOLO mode must read MKV timestamps without an artificial cap")
+                .expect("MKV must carry timestamps");
+            assert_eq!(timestamps.as_slice(), pts.as_slice());
+            assert_eq!(timestamps.reserved_bytes(), 0);
+            assert!(ledger_entries_with_prefix("preview_media_io:timestamp").is_empty());
+            assert!(ledger_entries_with_prefix("mkv_reader:").is_empty());
+            drop(timestamps);
+        }
+
+        // 6. Caller resident_bytes beyond headroom is refused cleanly.
+        {
+            let _std = apply_timestamp_budget(BudgetConfig {
+                mode: ResourceMode::Standard,
+                ceiling: Ceiling::Bytes(8 << 20),
+                reserve: None,
+            });
+            let headroom = crate::memory_budget::shared_status().headroom_system;
+            let too_much = headroom.checked_add(1 << 20).expect("no overflow");
+            let error = read_source_frame_timestamps_ms(&tmp, too_much as usize)
+                .expect_err("caller resident bytes beyond headroom must refuse MKV read");
+            assert!(error.contains("memory budget"), "{error}");
+            assert!(ledger_entries_with_prefix("preview_media_io:timestamp").is_empty());
+            assert!(ledger_entries_with_prefix("mkv_reader:").is_empty());
+        }
+
+        let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn mkv_and_webm_timestamp_index_large_codec_id_budget_boundary_is_accounted() {
+        use crate::memory_budget::{BudgetConfig, Ceiling, ResourceMode};
+        let _test_lock = budget_test_lock();
+
+        let pts = [0u64, 40, 80, 120, 160, 200];
+        let large_codec_id = format!("V_CUSTOM/{}", "C".repeat(64 * 1024));
+        let codec_id_len = large_codec_id.len() as u64;
+
+        for (label, webm) in [("mkv", false), ("webm", true)] {
+            let tmp = std::env::temp_dir().join(format!(
+                "preview-media-io-timestamp-large-cid-{}-{}.{label}",
+                label,
+                std::process::id()
+            ));
+            let track = mkv::MkvTrackSpec {
+                track_number: 1,
+                codec_id: large_codec_id.clone(),
+                codec_private: Vec::new(),
+                language: *b"und",
+                name: "large-cid-ts".to_owned(),
+                default_track: true,
+                kind: mkv::MkvTrackKind::Video {
+                    width: 16,
+                    height: 16,
+                    default_duration_ns: 40_000_000,
+                    colour: Colour::default(),
+                    bits_per_channel: 8,
+                },
+            };
+            let mut writer = if webm {
+                mkv::MkvWriter::create_webm(&tmp, "Large CodecID WebM TS", &[track])
+                    .expect("create webm")
+            } else {
+                mkv::MkvWriter::create(&tmp, "Large CodecID MKV TS", &[track])
+                    .expect("create mkv")
+            };
+            for &pts_ms in &pts {
+                writer
+                    .write_block(1, pts_ms, true, &[0xAA, 0xBB, 0xCC, 0xDD])
+                    .expect("write block");
+            }
+            writer.finish(None).expect("finish container");
+
+            // Estimate Tracks body size: Tracks header wraps CodecID + small track metadata (~128 B).
+            // Under a ceiling of `baseline + codec_id_len + 16 KiB`, `Tracks` (~64.1 KiB) fits cleanly,
+            // while copying the 64 KiB `CodecID` beside the live `Tracks` buffer (~128.1 KiB peak)
+            // must refuse at `mkv_reader:codec_id`.
+            {
+                let baseline = crate::memory_budget::shared_status().resident_system;
+                let _tight = apply_timestamp_budget(BudgetConfig {
+                    mode: ResourceMode::Standard,
+                    ceiling: Ceiling::Bytes(baseline + codec_id_len + 16 * 1024),
+                    reserve: None,
+                });
+                let err = read_source_frame_timestamps_ms(&tmp, 0)
+                    .expect_err("ceiling fitting Tracks but not Tracks + CodecID must refuse");
+                assert!(
+                    err.contains("mkv_reader:codec_id"),
+                    "{label}: refusal must name mkv_reader:codec_id: {err}"
+                );
+                assert!(
+                    err.contains("resident memory"),
+                    "{label}: refusal must name resident memory: {err}"
+                );
+                assert!(ledger_entries_with_prefix("mkv_reader:").is_empty());
+                assert!(ledger_entries_with_prefix("preview_media_io:timestamp").is_empty());
+            }
+
+            // Under a ceiling fitting Tracks + CodecID + packet/timestamp tables,
+            // the timestamp index succeeds, releases `mkv_reader:codec_id` before
+            // returning, and keeps `preview_media_io:timestamp_index` alive until drop.
+            {
+                let baseline = crate::memory_budget::shared_status().resident_system;
+                let _fit = apply_timestamp_budget(BudgetConfig {
+                    mode: ResourceMode::Standard,
+                    ceiling: Ceiling::Bytes(baseline + codec_id_len * 2 + 32 * 1024),
+                    reserve: None,
+                });
+                let timestamps = read_source_frame_timestamps_ms(&tmp, 0)
+                    .expect("ceiling fitting Tracks + CodecID + index must succeed")
+                    .expect("container carries timestamps");
+                assert_eq!(timestamps.as_slice(), pts.as_slice());
+                assert!(
+                    ledger_entries_with_prefix("mkv_reader:").is_empty(),
+                    "{label}: mkv_reader leases including codec_id must release before return"
+                );
+                assert_eq!(
+                    ledger_bytes_with_prefix("preview_media_io:timestamp_index"),
+                    timestamps.reserved_bytes()
+                );
+                drop(timestamps);
+                assert!(ledger_entries_with_prefix("preview_media_io:timestamp").is_empty());
+            }
+
+            // YOLO mode lifts the ceiling even at 128 bytes.
+            {
+                let _yolo = apply_timestamp_budget(BudgetConfig {
+                    mode: ResourceMode::Yolo,
+                    ceiling: Ceiling::Bytes(128),
+                    reserve: None,
+                });
+                let timestamps = read_source_frame_timestamps_ms(&tmp, 0)
+                    .expect("YOLO mode must lift CodecID budget ceiling")
+                    .expect("container carries timestamps");
+                assert_eq!(timestamps.as_slice(), pts.as_slice());
+                assert_eq!(timestamps.reserved_bytes(), 0);
+                drop(timestamps);
+            }
+
+            let _ = std::fs::remove_file(&tmp);
+        }
+    }
+
+    #[test]
+    fn large_codec_id_cross_module_mkv_and_timestamp_budget_tests_serialize_cleanly_in_parallel() {
+        use crate::memory_budget::{
+            enter_local_config, shared_budget_test_lock, shared_status, BudgetConfig, Ceiling,
+            ResourceMode,
+        };
+        use std::sync::{Arc, Barrier};
+
+        let pts = [0u64, 40, 80, 120];
+        let large_codec_id = format!("V_CUSTOM/{}", "P".repeat(64 * 1024));
+        let codec_id_len = large_codec_id.len() as u64;
+
+        let mkv_path = std::env::temp_dir().join(format!(
+            "preview-media-io-cross-mod-large-cid-{}.mkv",
+            std::process::id()
+        ));
+        let webm_path = std::env::temp_dir().join(format!(
+            "preview-media-io-cross-mod-large-cid-{}.webm",
+            std::process::id()
+        ));
+
+        for (path, webm) in [(&mkv_path, false), (&webm_path, true)] {
+            let track = mkv::MkvTrackSpec {
+                track_number: 1,
+                codec_id: large_codec_id.clone(),
+                codec_private: Vec::new(),
+                language: *b"und",
+                name: "cross-mod-cid".to_owned(),
+                default_track: true,
+                kind: mkv::MkvTrackKind::Video {
+                    width: 16,
+                    height: 16,
+                    default_duration_ns: 40_000_000,
+                    colour: Colour::default(),
+                    bits_per_channel: 8,
+                },
+            };
+            let mut writer = if webm {
+                mkv::MkvWriter::create_webm(path, "Cross-Module WebM", &[track])
+                    .expect("create webm")
+            } else {
+                mkv::MkvWriter::create(path, "Cross-Module MKV", &[track]).expect("create mkv")
+            };
+            for &pts_ms in &pts {
+                writer
+                    .write_block(1, pts_ms, true, &[0x10, 0x20, 0x30, 0x40])
+                    .expect("write block");
+            }
+            writer.finish(None).expect("finish container");
+        }
+
+        // Launch two concurrent threads mirroring the cross-module `mkv` and
+        // `preview_media_io` large-CodecID tests, racing across multiple rounds.
+        // Because both synchronize on `shared_budget_test_lock()`, neither can
+        // starve the other into refusing early at `mkv_reader:tracks`.
+        let barrier = Arc::new(Barrier::new(2));
+        let mkv_for_thread = mkv_path.clone();
+        let webm_for_thread = webm_path.clone();
+        let expected_cid = large_codec_id.clone();
+
+        let b1 = Arc::clone(&barrier);
+        let mkv_handle = std::thread::spawn(move || {
+            b1.wait();
+            for _ in 0..4 {
+                let _lock = shared_budget_test_lock();
+                let baseline = shared_status().resident_system;
+                {
+                    let _tight = enter_local_config(BudgetConfig {
+                        mode: ResourceMode::Standard,
+                        ceiling: Ceiling::Bytes(baseline + codec_id_len + 16 * 1024),
+                        reserve: None,
+                    });
+                    let err = mkv::index_mkv_video_streaming_budgeted(&mkv_for_thread, false)
+                        .expect_err("mkv indexer must refuse Tracks + CodecID");
+                    assert!(
+                        err.contains("mkv_reader:codec_id"),
+                        "mkv thread must hit mkv_reader:codec_id boundary: {err}"
+                    );
+                    assert!(ledger_entries_with_prefix("mkv_reader:").is_empty());
+                }
+                {
+                    let _fit = enter_local_config(BudgetConfig {
+                        mode: ResourceMode::Standard,
+                        ceiling: Ceiling::Bytes(baseline + codec_id_len * 2 + 32 * 1024),
+                        reserve: None,
+                    });
+                    let held = mkv::index_mkv_video_streaming_budgeted(&mkv_for_thread, false)
+                        .expect("mkv indexer must succeed with headroom")
+                        .expect("video track present");
+                    assert_eq!(held.track().codec_id, expected_cid);
+                    assert!(held.reserved_bytes() >= codec_id_len);
+                    drop(held);
+                    assert!(ledger_entries_with_prefix("mkv_reader:").is_empty());
+                }
+            }
+        });
+
+        let b2 = Arc::clone(&barrier);
+        let preview_handle = std::thread::spawn(move || {
+            b2.wait();
+            for _ in 0..4 {
+                let _lock = budget_test_lock();
+                let baseline = shared_status().resident_system;
+                {
+                    let _tight = apply_timestamp_budget(BudgetConfig {
+                        mode: ResourceMode::Standard,
+                        ceiling: Ceiling::Bytes(baseline + codec_id_len + 16 * 1024),
+                        reserve: None,
+                    });
+                    let err = read_source_frame_timestamps_ms(&webm_for_thread, 0)
+                        .expect_err("timestamp reader must refuse Tracks + CodecID");
+                    assert!(
+                        err.contains("mkv_reader:codec_id"),
+                        "preview thread must hit mkv_reader:codec_id boundary: {err}"
+                    );
+                    assert!(ledger_entries_with_prefix("mkv_reader:").is_empty());
+                    assert!(ledger_entries_with_prefix("preview_media_io:timestamp").is_empty());
+                }
+                {
+                    let _fit = apply_timestamp_budget(BudgetConfig {
+                        mode: ResourceMode::Standard,
+                        ceiling: Ceiling::Bytes(baseline + codec_id_len * 2 + 32 * 1024),
+                        reserve: None,
+                    });
+                    let timestamps = read_source_frame_timestamps_ms(&webm_for_thread, 0)
+                        .expect("timestamp reader must succeed with headroom")
+                        .expect("webm carries timestamps");
+                    assert_eq!(timestamps.as_slice(), pts.as_slice());
+                    assert!(ledger_entries_with_prefix("mkv_reader:").is_empty());
+                    assert_eq!(
+                        ledger_bytes_with_prefix("preview_media_io:timestamp_index"),
+                        timestamps.reserved_bytes()
+                    );
+                    drop(timestamps);
+                    assert!(ledger_entries_with_prefix("preview_media_io:timestamp").is_empty());
+                }
+            }
+        });
+
+        mkv_handle.join().expect("mkv worker thread must succeed");
+        preview_handle
+            .join()
+            .expect("preview worker thread must succeed");
+
+        let _ = std::fs::remove_file(&mkv_path);
+        let _ = std::fs::remove_file(&webm_path);
+    }
+
+    #[test]
+    fn vc3_preview_preserves_raw_and_mov_container_color_metadata() {
+        use crate::media_pipeline::mp4::{self, Mp4Writer};
+        use crate::media_pipeline::vc3_mezzanine::{
+            Vc3Chroma, Vc3Encoder, Vc3Family, Vc3Picture, Vc3Settings,
+        };
+
+        let dir = std::env::temp_dir().join(format!(
+            "disc-vc3-preview-color-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // 1. Raw .vc3 elementary stream with BT.2020 + PQ + full range tags.
+        let raw_path = dir.join("bt2020_pq.vc3");
+        let raw_settings = Vc3Settings {
+            family: Vc3Family::Hr,
+            width: 32,
+            height: 16,
+            bit_depth: 10,
+            chroma: Vc3Chroma::Yuv422,
+            bitrate_mbps: 220,
+            color_primaries: Some(9),
+            color_transfer: Some(16),
+            color_matrix: Some(9),
+            full_range: Some(true),
+            ..Vc3Settings::default()
+        };
+        let pic = Vc3Picture::uniform(32, 16, 10, Vc3Chroma::Yuv422, false);
+        let raw_frame = Vc3Encoder::new(&raw_settings)
+            .unwrap()
+            .encode_frame(&pic)
+            .unwrap();
+        std::fs::write(&raw_path, &raw_frame.bytes).unwrap();
+        let preview_raw = read_source_frame(&raw_path, &FrameSelector::default(), 0).unwrap();
+        assert_eq!(preview_raw.color.primaries, "bt2020");
+        assert_eq!(preview_raw.color.transfer, "pq");
+        assert_eq!(preview_raw.color.matrix, "bt2020nc");
+        assert_eq!(preview_raw.color.range, "full");
+        assert!(preview_raw.color.hdr);
+
+        // 2. MOV container with nclx `colr` (Display-P3 primaries=12, HLG transfer=18, BT.2020nc matrix=9, full range)
+        // wrapping an untagged VC-3 frame.
+        let mov_path = dir.join("display_p3_hlg.mov");
+        let untagged_settings = Vc3Settings {
+            family: Vc3Family::Hr,
+            width: 32,
+            height: 16,
+            bit_depth: 10,
+            chroma: Vc3Chroma::Yuv422,
+            bitrate_mbps: 220,
+            ..Vc3Settings::default()
+        };
+        let untagged_frame = Vc3Encoder::new(&untagged_settings)
+            .unwrap()
+            .encode_frame(&pic)
+            .unwrap();
+        let mut writer =
+            Mp4Writer::create(&mov_path, 32, 16, 25, &crate::media_pipeline::MediaTags::default(), &[])
+                .unwrap();
+        writer.set_video_codec(*b"AVdh", [0; 4], Vec::new());
+        writer.set_color_info(12, 18, 9, true);
+        writer.write_video_sample(&untagged_frame.bytes, true).unwrap();
+        writer.finish().unwrap();
+
+        let tracks = mp4::read_tracks(&mov_path).unwrap();
+        assert_eq!(tracks[0].color_nclx, Some((12, 18, 9, true)));
+        let preview_mov = read_source_frame(&mov_path, &FrameSelector::default(), 0).unwrap();
+        assert_eq!(preview_mov.color.primaries, "display_p3");
+        assert_eq!(preview_mov.color.transfer, "hlg");
+        assert_eq!(preview_mov.color.matrix, "bt2020nc");
+        assert_eq!(preview_mov.color.range, "full");
+        assert!(preview_mov.color.hdr);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -42,6 +42,9 @@ pub const CAPTURE_PLAYBOOKS_SOURCE: &str =
 /// The hotkeys and macros declaration, compiled into the binary.
 pub const HOTKEY_MACROS_SOURCE: &str =
     include_str!("../design/widgets/widget.disc-library.hotkey-macros.dzv3");
+/// The MIDI control surface declaration, compiled into the binary.
+pub const MIDI_CONTROL_SOURCE: &str =
+    include_str!("../design/widgets/widget.disc-library.midi-control.dzv3");
 /// The media organizer catalog declaration, compiled into the binary.
 pub const ORGANIZER_CATALOG_SOURCE: &str =
     include_str!("../design/widgets/widget.disc-library.organizer-catalog.dzv3");
@@ -329,6 +332,17 @@ pub fn hotkey_macros_widget() -> &'static Declaration {
         parse_runtime(HOTKEY_MACROS_SOURCE, &WIDGET, WIDGET_CATALOG, "widget")
             .unwrap_or_else(|error| {
                 panic!("the hotkeys and macros declaration is unreadable: {error}")
+            })
+    })
+}
+
+/// The MIDI control surface declaration.
+pub fn midi_control_widget() -> &'static Declaration {
+    static DECLARATION: OnceLock<Declaration> = OnceLock::new();
+    DECLARATION.get_or_init(|| {
+        parse_runtime(MIDI_CONTROL_SOURCE, &WIDGET, WIDGET_CATALOG, "widget")
+            .unwrap_or_else(|error| {
+                panic!("the MIDI control surface declaration is unreadable: {error}")
             })
     })
 }
@@ -1225,6 +1239,8 @@ pub struct TitleRow {
     pub seasons: usize,
     /// How many episode numbers the group holds more than once.
     pub repeated: usize,
+    /// How many files in the group carry intro/credits marker sidecars.
+    pub marked: usize,
 }
 
 /// One duplicate badge as the widget draws it: the badge the basis earns,
@@ -1317,12 +1333,26 @@ pub fn library_view(catalog: &Catalog) -> R<LibraryView> {
     let titles = catalog
         .title_groups()
         .into_values()
-        .map(|group| TitleRow {
-            title: group.title,
-            episode: group.episode,
-            files: group.paths.len(),
-            seasons: group.seasons.len(),
-            repeated: group.repeated.len(),
+        .map(|group| {
+            // A file counts as marked when its sidecar carries at least one
+            // intro, recap, preview, or end-credits marker.
+            let marked = group
+                .paths
+                .iter()
+                .filter(|path| {
+                    crate::intro_credits_markers::markers_for(std::path::Path::new(path))
+                        .map(|store| !store.markers.is_empty())
+                        .unwrap_or(false)
+                })
+                .count();
+            TitleRow {
+                title: group.title,
+                episode: group.episode,
+                files: group.paths.len(),
+                seasons: group.seasons.len(),
+                repeated: group.repeated.len(),
+                marked,
+            }
         })
         .collect();
     let mut exact = Vec::new();
@@ -1418,6 +1448,19 @@ pub fn hotkey_macros_actions() -> [&'static str; 5] {
         "macro_run",
         "macro_record_toggle",
         "scene_rule_save",
+    ]
+}
+
+/// The actions the MIDI control surface exposes, in declaration order.
+pub fn midi_control_actions() -> [&'static str; 7] {
+    [
+        "midi_bind",
+        "midi_learn",
+        "midi_unbind",
+        "midi_profile_save",
+        "midi_profile_activate",
+        "midi_feedback_toggle",
+        "midi_actions",
     ]
 }
 
@@ -1901,6 +1944,10 @@ mod tests {
             hotkey_macros_actions().map(str::to_owned)
         );
         assert_eq!(
+            action_commands(midi_control_widget()),
+            midi_control_actions().map(str::to_owned)
+        );
+        assert_eq!(
             action_commands(organizer_catalog_widget()),
             organizer_catalog_actions().map(str::to_owned)
         );
@@ -1913,6 +1960,7 @@ mod tests {
             LIBRARY_SOURCE,
             CAPTURE_PLAYBOOKS_SOURCE,
             HOTKEY_MACROS_SOURCE,
+            MIDI_CONTROL_SOURCE,
             ORGANIZER_CATALOG_SOURCE,
             LIBRARY_FORMATS_SOURCE,
         ] {
@@ -1926,7 +1974,7 @@ mod tests {
 
     #[test]
     fn playbook_hotkey_organizer_and_format_declarations_conform_strictly() {
-        let specs: [(&str, &str, &Declaration, &[&str], &str); 4] = [
+        let specs: [(&str, &str, &Declaration, &[&str], &str); 5] = [
             (
                 "design/widgets/widget.disc-library.capture-playbooks.dzv3",
                 CAPTURE_PLAYBOOKS_SOURCE,
@@ -1940,6 +1988,13 @@ mod tests {
                 hotkey_macros_widget(),
                 &hotkey_macros_actions(),
                 "capture.hotkeys",
+            ),
+            (
+                "design/widgets/widget.disc-library.midi-control.dzv3",
+                MIDI_CONTROL_SOURCE,
+                midi_control_widget(),
+                &midi_control_actions(),
+                "capture.midi.bindings",
             ),
             (
                 "design/widgets/widget.disc-library.organizer-catalog.dzv3",

@@ -11,8 +11,8 @@ use super::dsp::{
     mc_luma_pred, write_bi_pred, write_uni_pred, CtuSaoParams, DeblockBlockInfo,
 };
 use super::syntax::{
-    parse_pps, parse_slice_header, parse_sps, HevcPps, HevcSps, SliceHeader, SLICE_B, SLICE_I,
-    SLICE_P,
+    parse_pps, parse_slice_header, parse_sps_any_depth, HevcPps, HevcSps, SliceHeader, SLICE_B,
+    SLICE_I, SLICE_P,
 };
 use super::tables::{
     ctx, map_chroma_qp_420, CABAC_INIT_VALUES, DIAG_SCAN_2X2_X, DIAG_SCAN_2X2_Y, DIAG_SCAN_4X4_X,
@@ -28,7 +28,8 @@ use crate::hevc_av1::{
 
 type R<T> = Result<T, String>;
 
-/// Eight-bit delivery picture after conformance cropping. Higher-depth sources are rounded.
+/// Delivery picture after conformance cropping, preserving high-bit-depth planes
+/// and VUI colour metadata alongside an eight-bit view.
 #[derive(Clone)]
 pub struct DecodedHevcFrame {
     pub width: usize,
@@ -36,6 +37,15 @@ pub struct DecodedHevcFrame {
     pub y: Vec<u8>,
     pub u: Vec<u8>,
     pub v: Vec<u8>,
+    pub bit_depth_luma: u8,
+    pub bit_depth_chroma: u8,
+    pub y16: Option<Vec<u16>>,
+    pub u16: Option<Vec<u16>>,
+    pub v16: Option<Vec<u16>>,
+    pub color_primaries: Option<u8>,
+    pub transfer_characteristics: Option<u8>,
+    pub matrix_coefficients: Option<u8>,
+    pub full_range: bool,
 }
 
 // ---------------------------------------------------------------------------
@@ -187,14 +197,15 @@ impl<'a> CabacDecoder<'a> {
     }
 
     /// Return the current RBSP byte index right after `decode_terminate() == 1` + alignment
-    /// (used for PCM coding unit payloads).
+    /// (used for PCM coding unit payloads and tile/WPP subset boundaries).
     fn pcm_aligned_byte_pos(&self) -> usize {
-        // Because CABAC prefetches 9 bits into `offset`, rewind the unconsumed buffered bits.
+        // ITU-T H.265 Clause 9.3.4.5 / 7.3.8.5: after `m` normal renormalizations,
+        // `EncodeTerminate(1)` + `Flush()` emits `m + 9` bits followed by zero alignment bits
+        // (`pcm_alignment_zero_bit` / `end_of_subset_zero_bit`) to the next byte boundary.
+        // Because `reinit_arithmetic` reads 9 bits and each renorm reads 1 bit, `total_bits_read`
+        // equals `start_byte * 8 + m + 9`, so the aligned byte position is `total_bits_read.div_ceil(8)`.
         let total_bits_read = self.byte_pos * 8 - usize::from(self.bits_left);
-        // After terminate == 1 (which consumed the trailing bit), the PCM alignment ends at the
-        // byte boundary following `(total_bits_read - 7)` bits.
-        let consumed_bits = total_bits_read.saturating_sub(7);
-        consumed_bits.div_ceil(8)
+        total_bits_read.div_ceil(8).min(self.data.len())
     }
 
     fn decode_tu_bypass(&mut self, max_val: usize) -> usize {
@@ -639,6 +650,31 @@ pub(super) struct HevcMainDecoder {
 }
 
 impl HevcMainDecoder {
+    pub(super) fn picture_bytes(&self) -> u64 {
+        // Full coded rectangles, including any conformance crop. Reference
+        // pictures have their own u16 luma/chroma, motion and reorder storage.
+        let mut bytes = 0u64;
+        for p in &self.dpb {
+            bytes += ((p.y.capacity() + p.u.capacity() + p.v.capacity()) * 2
+                + p.mv_16.capacity() * std::mem::size_of::<MvField>()) as u64;
+            if p.output_needed {
+                let high = p.depth > 8;
+                bytes += (p.width * p.height * if high { 9 } else { 3 } / 2) as u64;
+            }
+        }
+        let pixels = self
+            .sps_map
+            .iter()
+            .flatten()
+            .chain(self.active.iter().map(|a| &a.sps))
+            .map(|s| (s.width * s.height) as u64)
+            .max()
+            .unwrap_or(0);
+        // Active and incoming picture maps, slice scratch, filtering planes,
+        // cropped copies and the packed display frame can coexist at IDR.
+        bytes.saturating_add(pixels.saturating_mul(36))
+    }
+
     pub(super) fn new() -> Self {
         Self {
             sps_map: vec![None; 16],
@@ -674,7 +710,7 @@ impl HevcMainDecoder {
             }
             SEQUENCE_PARAMETER_SET => {
                 let rbsp = remove_emulation_prevention(&nal[2..]);
-                let sps = parse_sps(&rbsp)?;
+                let sps = parse_sps_any_depth(&rbsp)?;
                 if let Some(fr) = sps.frame_rate {
                     self.frame_rate = Some(fr);
                 }
@@ -3578,7 +3614,26 @@ pub struct HvccStreamDecoder {
     len_size: usize,
 }
 
+pub(crate) struct HevcCoding<'a> {
+    pub quantizers: &'a [i8],
+    pub skips: &'a [bool],
+    pub intra: bool,
+    pub bidirectional: bool,
+}
+
 impl HvccStreamDecoder {
+    /// Quantizers for the last submitted access unit, before DPB reordering.
+    pub(crate) fn coding_units(&self) -> Option<HevcCoding<'_>> {
+        let p = self.dec.active.as_ref()?;
+        let kind = self.dec.prev_indep_hdr.as_ref()?.slice_type;
+        Some(HevcCoding {
+            quantizers: &p.cb_qp_y,
+            skips: &p.cb_skip,
+            intra: kind == SLICE_I,
+            bidirectional: kind == SLICE_B,
+        })
+    }
+
     pub fn from_hvcc(configuration: &[u8]) -> R<Self> {
         let config = parse_hvcc(configuration)?;
         let mut dec = HevcMainDecoder::new();
@@ -3620,7 +3675,7 @@ impl HvccStreamDecoder {
     }
 }
 
-fn signal_to_legacy(frame: SignalPicture) -> DecodedHevcFrame {
+pub(super) fn signal_to_legacy(frame: SignalPicture) -> DecodedHevcFrame {
     let shift = frame.depth.saturating_sub(8);
     let to_byte = |v: u16| -> u8 {
         if shift == 0 {
@@ -3630,12 +3685,29 @@ fn signal_to_legacy(frame: SignalPicture) -> DecodedHevcFrame {
             ((u32::from(v) + round) >> shift).min(255) as u8
         }
     };
+    let y8: Vec<u8> = frame.y.iter().copied().map(to_byte).collect();
+    let u8p: Vec<u8> = frame.u.iter().copied().map(to_byte).collect();
+    let v8p: Vec<u8> = frame.v.iter().copied().map(to_byte).collect();
+    let (y16, u16p, v16p) = if frame.depth > 8 {
+        (Some(frame.y), Some(frame.u), Some(frame.v))
+    } else {
+        (None, None, None)
+    };
     DecodedHevcFrame {
         width: frame.width,
         height: frame.height,
-        y: frame.y.into_iter().map(to_byte).collect(),
-        u: frame.u.into_iter().map(to_byte).collect(),
-        v: frame.v.into_iter().map(to_byte).collect(),
+        y: y8,
+        u: u8p,
+        v: v8p,
+        bit_depth_luma: frame.depth,
+        bit_depth_chroma: frame.depth,
+        y16,
+        u16: u16p,
+        v16: v16p,
+        color_primaries: frame.color.0.and_then(|v| u8::try_from(v).ok()),
+        transfer_characteristics: frame.color.1.and_then(|v| u8::try_from(v).ok()),
+        matrix_coefficients: frame.color.2.and_then(|v| u8::try_from(v).ok()),
+        full_range: frame.color.3.unwrap_or(false),
     }
 }
 

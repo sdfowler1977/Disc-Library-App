@@ -31,6 +31,18 @@ pub mod overrides;
 #[path = "../src/hw_encoder_tuning.rs"]
 pub mod hw_encoder_tuning;
 
+/// The recording sink derives an extra speech-boost track from the primary
+/// audio, and the derivation is written against the crate's own result alias.
+pub mod disc {
+    pub type R<T> = Result<T, String>;
+}
+#[allow(dead_code)]
+#[path = "../src/audio_mastering.rs"]
+pub mod audio_mastering;
+#[allow(dead_code)]
+#[path = "../src/speech_boost.rs"]
+pub mod speech_boost;
+
 pub mod media_pipeline {
     #[path = "../../src/media_pipeline/aac.rs"]
     pub mod aac;
@@ -46,10 +58,25 @@ pub mod media_pipeline {
     pub mod compute;
     #[path = "../../src/media_pipeline/containers.rs"]
     pub mod containers;
+    #[path = "../../src/media_pipeline/vc3_mezzanine.rs"]
+    pub mod vc3_mezzanine;
+    #[path = "../../src/media_pipeline/vc3_tables.rs"]
+    pub mod vc3_tables;
     #[path = "../../src/media_pipeline/ffv1.rs"]
     pub mod ffv1;
     #[path = "../../src/media_pipeline/h264.rs"]
     pub mod h264;
+    #[allow(dead_code)]
+    #[path = "../../src/media_pipeline/av1_cdf.rs"]
+    pub mod av1_cdf;
+    #[allow(dead_code)]
+    #[path = "../../src/media_pipeline/av1_dsp.rs"]
+    pub mod av1_dsp;
+    #[allow(dead_code)]
+    #[path = "../../src/media_pipeline/av1.rs"]
+    pub mod av1;
+    #[path = "../../src/media_pipeline/hardware_decode.rs"]
+    pub mod hardware_decode;
     #[path = "../../src/media_pipeline/h264_cabac.rs"]
     pub mod h264_cabac;
     #[path = "../../src/media_pipeline/h264_deblock.rs"]
@@ -68,8 +95,11 @@ pub mod media_pipeline {
     pub mod picture_clock;
     #[path = "../../src/media_pipeline/profile.rs"]
     pub mod profile;
-    #[path = "../../src/media_pipeline/prores.rs"]
-    pub mod prores;
+    #[path = "../../src/media_pipeline/rdd36.rs"]
+    pub mod rdd36;
+    pub use rdd36 as prores;
+    #[path = "../../src/media_pipeline/vc3.rs"]
+    pub mod vc3;
     #[path = "../../src/media_pipeline/ps.rs"]
     pub mod ps;
     #[path = "../../src/media_pipeline/source.rs"]
@@ -375,6 +405,9 @@ fn assert_magic(path: &Path, container: RecordingContainer) {
             }
         }
         RecordingContainer::Flv => assert_eq!(&bytes[..3], b"FLV", "{} is FLV", path.display()),
+        RecordingContainer::Vc3 => {
+            assert_eq!(&bytes[..4], &[0x00, 0x00, 0x02, 0x80], "{} is SMPTE VC-3", path.display())
+        }
     }
 }
 

@@ -22,7 +22,7 @@ impl Work {
             .unwrap()
             .as_nanos();
         let path = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("bloat/tmp")
+            .join("bloat").join("tmp")
             .join(format!("studio-media-{}-{stamp}", std::process::id()));
         fs::create_dir_all(&path).unwrap();
         let mut settings = [""; 11];
@@ -158,7 +158,7 @@ fn served_watch_keeps_scanning_until_stopped() {
     let mut finished = false;
     while std::time::Instant::now() < deadline {
         let status = server.tool("render_queue", json!({"action":"watch_status"}));
-        assert_eq!(status["directory"], json!(folder), "{status}");
+        assert_eq!(status["directory"], json!(folder.canonicalize().unwrap()), "{status}");
         if status["queue"]["completed"].as_u64().unwrap_or(0) == 2 {
             finished = true;
             break;
@@ -300,9 +300,17 @@ fn scene_listener_records_the_live_program_with_sound() {
     let mixer = sender.call("studio_status", json!({}));
     assert_eq!(
         mixer["source_tracks"][0],
-        json!({"track":2,"source":program})
+        json!({"track":2,"source":"Microphone"})
     );
-    sender.call("audio_gain", json!({"track":2,"gain_db":-3.0}));
+    assert_eq!(
+        mixer["source_tracks"][1],
+        json!({"track":3,"source":"Desktop"})
+    );
+    assert_eq!(
+        mixer["source_tracks"][2],
+        json!({"track":4,"source":program})
+    );
+    sender.call("audio_gain", json!({"track":4,"gain_db":-3.0}));
     receiver.call("capture_start", json!({"name":"incoming"}));
     let started = std::time::Instant::now();
     while UdpSocket::bind(addr).is_ok() {
@@ -314,15 +322,30 @@ fn scene_listener_records_the_live_program_with_sound() {
     }
     sender.call("capture_start", json!({"name":"outgoing"}));
     let started = std::time::Instant::now();
+    let mut audible_since = None;
     loop {
+        let sending = sender.call("studio_status", json!({}));
+        if sending["capture"]["running"] != true {
+            panic!("Sender stopped early. {}", sender.call("capture_stop", json!({})));
+        }
         let status = receiver.call("studio_status", json!({}));
-        if status["replay"]["packet_count"].as_u64().unwrap() > 45 {
+        if status["capture"]["running"] != true {
+            panic!("Receiver stopped early. {}", receiver.call("capture_stop", json!({})));
+        }
+        // Local silence can fill the replay buffer before the network input
+        // arrives. Retain a full second after the program meter sees signal.
+        if status["audio_tracks"][0]["peak"].as_f64().unwrap_or(0.0) > 0.01 {
+            audible_since.get_or_insert_with(std::time::Instant::now);
+        }
+        if status["replay"]["packet_count"].as_u64().unwrap() > 45
+            && audible_since.is_some_and(|t| t.elapsed() >= Duration::from_secs(1)) {
             break;
         }
-        assert!(started.elapsed() < Duration::from_secs(40), "{status}");
+        assert!(started.elapsed() < Duration::from_secs(40), "Receiver {status}. Sender {sending}");
         std::thread::sleep(Duration::from_millis(100));
     }
-    sender.call("capture_stop", json!({}));
+    let sent = sender.call("capture_stop", json!({}));
+    assert!(!sent["backend"].as_str().unwrap().contains("stream stopped"), "{sent}");
     receiver.call("capture_stop", json!({}));
     let clip = receiver.call("replay_save", json!({"duration_seconds":5,"name":"return"}));
     assert!(clip["audio_packet_count"].as_u64().unwrap() > 0, "{clip}");

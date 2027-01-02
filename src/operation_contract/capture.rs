@@ -1,6 +1,6 @@
 use crate::capture_studio_widgets::{
-    CAPTURE_STUDIO_WIDGET as STUDIO, MACRO_PAD_WIDGET, PAD_KEY_COMMANDS,
-    STREAM_DECK_PAD_WIDGET as PAD,
+    legacy_compat::LEGACY_MACRO_PAD_WIDGET as LEGACY_PAD, CAPTURE_STUDIO_WIDGET as STUDIO,
+    MACRO_PAD_WIDGET, PAD_KEY_COMMANDS,
 };
 use serde_json::{json, Value};
 
@@ -31,15 +31,18 @@ fn command(
     closed(Value::Object(props), &required_fields)
 }
 
+// Both the widget commands and the state they persist accept the same
+// mode spellings as ProductMode::parse, including previously saved aliases.
+fn product_mode() -> Value {
+    json!({"type":"string","enum":["standard","professional","basic","advanced"]})
+}
+
 fn variants(widget: Option<&str>) -> Vec<Value> {
     let mut result = Vec::new();
     let text = json!({"type":"string"});
     let count = json!({"type":"integer", "minimum":0});
     let required_text = [
-        (
-            "set_mode",
-            json!({"type":"string","enum":["basic","professional"]}),
-        ),
+        ("set_mode", product_mode()),
         ("set_frame_rate", text.clone()),
         ("set_bitrate_kbps", text.clone()),
         ("select_source", text.clone()),
@@ -60,7 +63,7 @@ fn variants(widget: Option<&str>) -> Vec<Value> {
             json!({"type":"string","enum":["cut","fade","swipe","luma_wipe"]}),
         ),
     ];
-    if !matches!(widget, Some(PAD | MACRO_PAD_WIDGET)) {
+    if !matches!(widget, Some(LEGACY_PAD | MACRO_PAD_WIDGET)) {
         for (name, parameter) in required_text {
             result.push(command(
                 widget,
@@ -94,6 +97,40 @@ fn variants(widget: Option<&str>) -> Vec<Value> {
             json!({}),
             &[],
         ));
+        result.push(command(
+            widget,
+            "set_web_page_url",
+            Some(json!({"type":"string","minLength":0})),
+            json!({"url":{"type":"string","minLength":0}}),
+            &[],
+        ));
+        result.push(command(
+            widget,
+            "configure_web_page",
+            Some(text.clone()),
+            json!({
+                "name":text.clone(),
+                "url":text.clone(),
+                "width":count.clone(),
+                "height":count.clone(),
+                "fps":count.clone(),
+                "css":{"type":"string","minLength":0},
+                "refresh_ms":count.clone(),
+                "transparent":{"type":"boolean"},
+                "max_http_bytes":count.clone(),
+                "fetch_timeout_ms":count.clone(),
+                "max_input_bytes":count.clone(),
+                "max_refreshes":count.clone(),
+                "max_workers":count.clone(),
+                "javascript":{"type":"boolean"},
+                "max_js_ops":count.clone(),
+                "js_timeout_ms":count.clone(),
+                "js_time_advance_ms":count.clone(),
+                "max_js_string_bytes":count.clone(),
+                "max_js_iterable_items":count.clone()
+            }),
+            &[],
+        ));
     } else {
         // The pad forwards all studio commands it can bind to a key.
         for mut forwarded in variants(None) {
@@ -113,7 +150,7 @@ fn variants(widget: Option<&str>) -> Vec<Value> {
         result.push(command(
             widget,
             "set_mode",
-            Some(json!({"type":"string","enum":["basic","professional"]})),
+            Some(product_mode()),
             json!({}),
             &["parameter"],
         ));
@@ -174,14 +211,15 @@ fn variants(widget: Option<&str>) -> Vec<Value> {
 /// snapshot only; the server derives authoritative values from its runtime.
 pub(super) fn properties(props: &mut Value) {
     let source = closed(
-        json!({"kind":{"type":"string","enum":["screen","window","camera","microphone","media","sdi","color"]},"name":{"type":"string"}}),
+        json!({"kind":{"type":"string","enum":["screen","window","game_capture","camera","microphone","media","image","text","browser","sdi","color","web_page"]},"name":{"type":"string"}}),
         &["kind", "name"],
     );
     let studio = closed(
         json!({
-            "mode":{"type":"string","enum":["basic","professional"]},
+            "mode":product_mode(),
             "sources":{"type":"array","items":source},
-            "source":{"type":"string"}, "frame_rate":{"type":"integer"},
+            "source":{"type":"string"}, "web_page_url":{"type":"string","minLength":0},
+            "frame_rate":{"type":"integer"},
             "bitrate_kbps":{"type":"integer"},
             "codec":{"type":"string","enum":["h264","hevc","av1"]},
             "constant_frame_rate":{"type":"boolean"}, "multi_track_audio":{"type":"boolean"},
@@ -199,7 +237,7 @@ pub(super) fn properties(props: &mut Value) {
     );
     let pad = closed(
         json!({
-            "mode":{"type":"string","enum":["basic","professional"]},
+            "mode":product_mode(),
             "rows":{"type":"integer"}, "columns":{"type":"integer"},
             "keys":{"type":"array","items":key},
             "playbooks":{"type":"array","items":{"type":"string"}},
@@ -210,14 +248,14 @@ pub(super) fn properties(props: &mut Value) {
     );
     let mut state_props = serde_json::Map::new();
     state_props.insert(STUDIO.into(), json!({"anyOf":[{"type":"null"},studio]}));
-    for id in [PAD, MACRO_PAD_WIDGET] {
+    for id in [MACRO_PAD_WIDGET, LEGACY_PAD] {
         state_props.insert(id.into(), json!({"anyOf":[{"type":"null"},pad]}));
     }
     let state = closed(Value::Object(state_props), &[]);
     let mut commands = variants(None);
     commands.extend(variants(Some(STUDIO)));
-    commands.extend(variants(Some(PAD)));
     commands.extend(variants(Some(MACRO_PAD_WIDGET)));
+    commands.extend(variants(Some(LEGACY_PAD)));
     let object = props
         .as_object_mut()
         .expect("operation properties must be an object");
@@ -254,7 +292,7 @@ mod tests {
             false
         );
         assert_eq!(
-            state["properties"][PAD]["anyOf"][1]["properties"]["keys"]["items"]
+            state["properties"][MACRO_PAD_WIDGET]["anyOf"][1]["properties"]["keys"]["items"]
                 ["additionalProperties"],
             false
         );
@@ -270,7 +308,7 @@ mod tests {
             assert!(
                 commands
                     .iter()
-                    .any(|v| v["properties"]["widget"]["const"] == PAD
+                    .any(|v| v["properties"]["widget"]["const"] == MACRO_PAD_WIDGET
                         && v["properties"]["command"]["const"] == name),
                 "{name}"
             );
@@ -286,7 +324,7 @@ mod tests {
         assert!(commands
             .iter()
             .any(|v| v["properties"]["command"]["const"] == "press_key"
-                && v["properties"]["widget"]["const"] == PAD));
+                && v["properties"]["widget"]["const"] == MACRO_PAD_WIDGET));
         assert_eq!(props["state"]["anyOf"][0]["type"], "null");
     }
 }

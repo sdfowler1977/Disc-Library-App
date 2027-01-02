@@ -1138,7 +1138,9 @@ impl LivePlayer {
                 let elapsed_ms = started.elapsed().as_millis() as u64;
                 let num = u64::from(self.fps.0.max(1));
                 let den = u64::from(self.fps.1.max(1));
-                let target_frame = elapsed_ms.saturating_mul(num) / (1000u64.saturating_mul(den));
+                let origin = self.stream_key.as_ref().map_or(0, |k| k.chapter_anchor_ms);
+                let target_frame = self.anchor_ms.saturating_sub(origin)
+                    .saturating_add(elapsed_ms).saturating_mul(num) / (1000u64.saturating_mul(den));
 
                 // Progressively decode forward windows until `target_frame` sits
                 // in the current window or genuine end-of-stream is reached.
@@ -1187,7 +1189,7 @@ impl LivePlayer {
                     .saturating_mul(1000)
                     .saturating_mul(den)
                     / num;
-                let eos_pos = self.anchor_ms.saturating_add(media_span_ms);
+                let eos_pos = origin.saturating_add(media_span_ms);
                 let final_pos = if self.title_duration_ms > 0 {
                     clamped_pos.min(eos_pos).min(self.title_duration_ms)
                 } else {
@@ -1215,8 +1217,6 @@ impl LivePlayer {
 
     /// Explicitly advance the live player to an exact target frame index (used by
     /// progressive window tests and frame-accurate seeking).
-    #[cfg(test)]
-    #[allow(dead_code)]
     pub(crate) fn seek_to_frame(&mut self, target_frame: u64) -> Option<&DecodedFrame> {
         while target_frame >= self.window_start_frame.saturating_add(self.frames.len() as u64)
             && !self.eos
@@ -1226,13 +1226,16 @@ impl LivePlayer {
             }
         }
         let window_end = self.window_start_frame.saturating_add(self.frames.len() as u64);
-        if target_frame < window_end {
+        if target_frame >= self.window_start_frame && target_frame < window_end {
             let local_idx = (target_frame - self.window_start_frame) as usize;
             self.current_frame_idx = local_idx;
             self.frames_presented = target_frame.saturating_add(1);
             self.snapshot.current_frame_index = target_frame as usize;
             self.snapshot.frames_presented = self.frames_presented;
             self.snapshot.end_of_stream = false;
+            self.snapshot.frame_digest = Some(self.frames[local_idx].digest.clone());
+            self.snapshot.mean_luma = Some(self.frames[local_idx].mean_luma);
+            self.sync_origin_to_snapshot(local_idx);
             self.frames.get(local_idx)
         } else {
             self.eos = true;
@@ -1331,7 +1334,7 @@ pub fn unload_all_players() -> usize {
     count
 }
 
-pub(crate) fn get_or_create_player(dir: &Path, medium: &DiscMedium) -> Arc<Mutex<LivePlayer>> {
+fn get_or_create_player(dir: &Path, medium: &DiscMedium) -> Arc<Mutex<LivePlayer>> {
     let key = canonical_key(dir, medium.source());
     let module_name = player_module_name(&key);
     let mut map = registry().lock().unwrap_or_else(|e| e.into_inner());
@@ -1437,7 +1440,8 @@ pub(crate) fn sync_live_playback(
         chapter_anchor_ms: req.chapter_anchor_ms,
     };
 
-    let stream_changed = guard.stream_key.as_ref() != Some(&new_key);
+    let stream_changed = guard.stream_key.as_ref() != Some(&new_key)
+        || (req.reset_clock && guard.window_start_frame > 0);
 
     if req.freeze_clock_now && !stream_changed {
         let frozen_ms = guard.tick();
@@ -1449,6 +1453,11 @@ pub(crate) fn sync_live_playback(
     }
 
     if stream_changed {
+        // A new player restores the saved clock, including an explicit
+        // Continue Watching request. A live angle, subtitle or audio change
+        // already has a running clock and must present its new cell and
+        // soundtrack without discarding the beginning as resume preroll.
+        let restoring = guard.stream_key.is_none();
         let budget = PlaybackBudget::active();
         let decoded = if req.format == "dvd" {
             decode_dvd_state(&req, &budget)?
@@ -1580,6 +1589,31 @@ pub(crate) fn sync_live_playback(
             clock_running: req.in_title && !req.paused && decoded.media_backed,
             media_note: decoded.media_note,
         };
+        if restoring && req.in_title && guard.snapshot.media_backed && initial_ms > req.chapter_anchor_ms {
+            let target = (initial_ms - req.chapter_anchor_ms)
+                .saturating_mul(u64::from(guard.fps.0.max(1)))
+                / (1000 * u64::from(guard.fps.1.max(1)));
+            guard.seek_to_frame(target);
+            // The decoder starts at a chapter boundary. Skip the same preroll
+            // in the soundtrack as in the picture, on whole sample frames.
+            let mut skip_ms = initial_ms - req.chapter_anchor_ms;
+            while let Some(chunk) = guard.pending_audio.front_mut() {
+                let rate = u64::from(chunk.sample_rate.max(1));
+                let channels = usize::from(chunk.channels.max(1));
+                let count = chunk.pcm_i16.len() / channels;
+                let frames = skip_ms.saturating_mul(rate) / 1000;
+                if frames < count as u64 {
+                    chunk.pcm_i16.drain(..frames as usize * channels);
+                    chunk.pts_ms = initial_ms;
+                    break;
+                }
+                skip_ms = skip_ms.saturating_sub(count as u64 * 1000 / rate);
+                guard.pending_audio.pop_front();
+            }
+            if !req.paused {
+                guard.started_at = Some(Instant::now());
+            }
+        }
     } else {
         guard.in_title = req.in_title;
         guard.paused = req.paused;
@@ -2275,7 +2309,7 @@ fn convert_h264_yuvs_parallel(yuvs: &[h264::DecodedYuvFrame]) -> Result<Vec<Deco
         .map(|n| n.get())
         .unwrap_or(1);
     let convert_one = |yuv: &h264::DecodedYuvFrame| -> Result<DecodedFrame, String> {
-        let rgb = color::yuv420p_to_rgb24(&yuv.y, &yuv.u, &yuv.v, yuv.width, yuv.height)?;
+        let rgb = yuv.to_rgb24(6, false)?;
         let mut rgba = Vec::new();
         let needed = yuv.width.saturating_mul(yuv.height).saturating_mul(4);
         rgba.try_reserve(needed)
@@ -3958,6 +3992,7 @@ mod tests {
         assert_eq!(yolo_b.read_window_bytes, usize::MAX);
 
         // Verify shared config switching is respected dynamically.
+        let _budget_guard = memory_budget::SharedBudgetTestGuard::lock();
         let prev = memory_budget::set_shared_config(BudgetConfig::new(ResourceMode::Yolo));
         assert!(PlaybackBudget::active().software_caps_lifted);
         memory_budget::set_shared_config(prev);

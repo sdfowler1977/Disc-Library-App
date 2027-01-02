@@ -1,21 +1,264 @@
 # Disc Library
 
-Pure-Rust, zero-third-party-binary optical disc intake (DVD-Video & Blu-ray AACS/BD+), universal file & Hi-Res audio converter, unified multi-architecture AI video super-resolution (Hexagon NPU / DirectML / CUDA / CPU), and OBS/Audials-exceeding dual-mode live capture & broadcast studio engine for **Windows (ARM64 & x64)** and **Linux (x86_64 & ARM64)**.
+Pure-Rust desktop and command-line media conversion, optical disc archival, audio extraction, internet radio/podcast recording, and live streaming capture software for Windows and Linux (`x86_64` and `aarch64`).
 
-> **Master Architecture, Completed Progress & Agent Handoff:** See **[BUILD_PLAN.md](BUILD_PLAN.md)** before making architectural changes or starting new features.
+> **Architecture and development reference:** See **[BUILD_PLAN.md](BUILD_PLAN.md)** before making architectural changes.
 
-## Highlights
+## Capabilities
 
-- **Optical Disc & Damaged-DVD Recovery**: Pure-Rust SCSI MMC 16× pipelined DVD extraction, Blu-ray AACS/BD+ decryption (`KEYDB.cfg` Manager UI + `--aacs-status`/`--aacs-import` + volume ID), lossless MKV/MP4 preservation with PGS & selectable DVD VobSub (`mp4s`) subtitles, multi-track preferred-language audio (never defaults to commentary), adaptive progressive-aware BWDIF + zero-drift mixed-cadence `120,000 Hz` NTSC timing, pure-Rust bidirectional optical-flow AI missing-frame gap repair, automatic clean-title delivery to the Movies library, and lossless in-place MP4 title editing (`--set-title`).
-- **Unified Multi-Architecture AI Super-Resolution (`--vsr-status`)**: One pure-Rust causal VSR runtime powering Disc, File Converter, Basic Capture, Pro Studio, and `disc-node` workers across `SRVGGNetCompact` (fused 34-layer FP16 QNN HTP / DirectML / CUDA PTX + Temporal Neural VSR @ ~49 fps on Snapdragon X Elite), `RecurrentMultiFrame` (`npu-sr` class), `DeformableMamba` (BasicVSR++/MambaVSR class), and `StreamingDiffusion` (FlashVSR/InfVSR/STAR 480p→4K class). Dynamic Windows ML QNN EP discovery picks up OS-installed `v73`/`v79`/`v81` runtimes automatically with zero bundled DLLs.
-- **Universal File & Hi-Res Audio Converter (`--convert`)**: Bidirectional `.mp4`/`.mkv`/`.mov`/`.m2ts`/`.ts` conversion & AI upscaling with chapter preservation, pure-Rust RFC 9639 compressed lossless FLAC (16/24-bit), Hi-Res WAV, AAC-LC `.m4a`, `.ac3`, `.srt` export, chapter-split albums, EBU R128 mastering, and 5-stage `RestorationRack` audio cleanup.
-- **Dual-Mode Live Capture, Direct Stream Ingest & Broadcast Studio**:
-  - **[Application audio](docs/application_audio.md)** records selected processes or windows to separate files or labeled Studio tracks with independent program, stream, VOD and isolated routing.
-  - **Capture & Virtual Camera**: Windows **Zero-Copy D3D11 WGC → `ID3D11VideoProcessor` → HW MFT/SinkWriter** (`151.1 fps @ 1080p` zero-copy GPU VRAM H.264 on Snapdragon X Elite) + **Windows Virtual Camera In-Process COM `IMFMediaSource` DLL (`disc_vcam_source.dll` + `--vcam-register`/`--vcam-status`)**; Linux native **Wayland PipeWire ScreenCast** (`xdg-desktop-portal` D-Bus + `libpipewire-0.3.so.0`) + X11 + `v4l2loopback` + HiDPI GTK3/Cairo GUI parity with cross-platform mouse-wheel scrolling.
-  - **Audio & Multi-Track Replay**: Windows WASAPI Desktop Loopback + Mic and Linux PipeWire/PulseAudio (`libpulse-simple.so.0`) + ALSA (`libasound.so.2`) live dual-track capture with streaming-safe 5-stage `RestorationRack`, ITU-R BS.1770-4 K-weighted LUFS metering, and **Multi-Track Studio Replay Buffer** (`Program Mix`, `Microphone`, `VOD Clean`, `Desktop Audio` saved in one selectable ISO BMFF MP4).
-  - **Live Hardware Multi-Codec Encoding**: Windows Media Foundation Hardware **H.264 / HEVC (8&10-bit) / AV1** MFT (`145–226 fps` H.264, `101–154 fps` HW AV1 @ 1080p on Snapdragon X Elite), Linux dynamic NVIDIA **NVENC v12.0** (H.264/HEVC/AV1), **Linux Vulkan Video (`VK_KHR_video_encode_h264`/`h265`)**, and **Linux VA-API** (`libva.so.2`/`libva-drm.so.2` H.264/HEVC/AV1) with automatic zero-drop pure-Rust parallel CABAC fallback.
-  - **Broadcast Protocols & Direct Stream Ingest (`--stream-ingest` + Desktop GUI + Studio Network Source)**: OS-native TLS 1.2/1.3 (`TlsStream`), Adobe RTMP 1.0 / RTMPS / **Enhanced RTMP v2 (`hvc1` / `av01`)** + AAC-LC, SRT, pure-Rust **WHIP (RFC 9725)** WebRTC sub-second ingest with **H.264 / HEVC (RFC 7798) / AV1 OBU RTP**, full-band 48 kHz stereo **Opus (RFC 6716 CELT)** + PCMU fallback, **RFC 3711 SRTCP** + **RTCP NACK/PLI/FIR/REMB/TWCC** live congestion control, simultaneous multi-destination simulcast, and pure-Rust **Direct Stream Capture Engine** (**HLS** AES-128-CBC + discontinuity episode auto-split, **MPEG-DASH**, **RTSP/RTP**, **MPEG-TS** HTTP/UDP + DRM Black-Frame Guard + Movies/TV organizer) wired into the `[Stream URL]` GUI and Studio `SourceKind::NetworkStream`.
-  - **Hardware Verification & Packaging**: Built-in pure-Rust **`--hw-verify`** live hardware matrix & micro-benchmark harness, turnkey **QNAP QTS/QuTS hero QPKG** (`packaging/qnap/`), and modernized **Linux x86_64 & aarch64 (DGX Spark / dual-RTX)** systemd packaging (`packaging/linux/`, `Install Linux.sh`).
+- **Optical Disc Archival & Recovery**: Native SCSI optical drive reading, DVD-Video and Blu-ray disc extraction with key database management, lossless MP4/MKV preservation with selectable subtitle tracks and preferred-language multi-track audio ordering, adaptive deinterlacing with mixed-cadence timing preservation, optical-flow missing-frame gap repair, and disc mastering/burning.
+- **File & Audio Conversion**: In-process conversion across `.mp4`, `.m4v`, `.mov`, `.mkv`, `.m2ts`, `.ts`, `.mpg`, `.mpeg`, `.vob`, `.m2v`, `.avi`, `.wmv`, `.flac`, `.wav`, `.m4a`, `.ac3`, `.mp3`, `.ogg`, and `.srt`. Supports constant frame rate (CFR) cadence enforcement, 1-pass and 2-pass VBR with target and maximum bitrate ceilings, CBR, CQP, CRF, edit-ready All-Intra mezzanine output, lossless container-level A/V resynchronization with waveform cross-correlation auto-sync, EBU R128 loudness mastering, multi-stage audio restoration, and chapter-split album export.
+- **Super-Resolution & Tape Restoration**: In-process multicore CPU and hardware-accelerated video enhancement and legacy analog tape restoration (interlaced field handling, chroma alignment, temporal denoising, dropout and hum cleanup) across disc, file conversion, and live capture paths.
+- **Internet Radio & Podcast Recording (`--radio-podcast`)**: Searchable station directory with `.m3u`/`.m3u8`/`.pls` playlist import, live HTTP/HTTPS stream recording with interleaved metadata track splitting and tagging, radio wishlists, recurring scheduled recordings, and RSS 2.0 / Atom 1.0 podcast subscriptions with automatic episode downloading and verification.
+- **Live Capture & Broadcast Studio**: Standard Mode (automated defaults with full tuning access) and Professional Mode (multi-pane studio workspace), both exposing **[application audio](docs/application_audio.md)** (per-process and per-window capture to separate files or labeled Studio tracks with independent program, stream, VOD, and isolated routing), sources, scenes, transitions, video/audio filters, multi-track audio mixing, hotkeys, replay buffers, output projectors, scene collections/profiles, crash-safe hybrid MP4 recording, virtual camera output, hardware H.264/HEVC/AV1 encoding with multicore CPU fallback, and native RTMP/RTMPS, SRT, WHIP/WHEP, HLS, MPEG-DASH, RTSP, and MPEG-TS stream protocols.
+- **Native Desktop Interface & Headless Automation**: Native Windows GUI and native Linux X11/Wayland wire-protocol GUI (zero external UI toolkits), paired with full CLI parity and local JSON-RPC/MCP/ACP/A2A operation surfaces, measured Autopilot planning with explicit review/acceptance and reversible review-folder undo.
+- **[Batch conversion and NLE ingest](docs/conversion-profiles.md)** — Choose a goal, save an encoding and audio routing preset, or export a frame-based XML timeline and JSON marker manifest for an existing recording.
+- **[Lip-sync correction](docs/lip-sync-correction.md)** measures speech against mouth motion and corrects a fixed delay or gradual drift while preserving pitch.
+- **[Save locations](docs/save-locations.md)** — Route audio-only and video conversion outputs to separate folders at runtime with destination previews and collision-safe naming.
+- **[Audio vibrato](docs/audio-vibrato.md)** — Modulate pitch in a recording or a selected movie soundtrack with adjustable depth, timing, stereo phase and wet/dry mix.
+
+
+## Live capture loudness
+
+See [speaker controls, measurement references and recording timing](docs/live-loudness.md).
+
+In the Studio audio mixer, select **LUFS** on an input row. Enable the
+filter, choose the target in LUFS, the ceiling in dBTP and the gain response
+in milliseconds, then select **Back** to see the input and output levels.
+**Bypass** leaves the audio unchanged and keeps both meters running. A dash
+means the first 400 ms window is incomplete or the window is digital silence.
+
+For precise values, edit `audio.source_filters_json` in Settings or use the CLI.
+Read the current map before replacing it so you keep other source settings.
+
+```sh
+disc-library --settings-get audio.source_filters_json
+disc-library --settings-set 'audio.source_filters_json={"mic":{"loudness_enabled":true,"loudness_target_lufs":-23,"loudness_ceiling_dbtp":-1,"loudness_response_ms":400,"loudness_bypass":false}}'
+```
+
+The keys can be `mic`, `desktop`, an application label, a scene source ID or
+`track:N`. Named sources take precedence over track numbers. The filter is
+off by default. A response of zero applies the new gain immediately after
+measurement. The ceiling must be at or below 0 dBTP and applies to the
+source before mixing. Summing multiple sources or encoding can change the
+peak of the finished programme.
+
+The filter uses the standard channel order for layouts through eight channels.
+For an advanced layout, add one `loudness_channel_positions` entry per channel
+in interleaved PCM order. Each entry has `azimuth_degrees`, `elevation_degrees`
+and an optional `low_frequency_effect` flag. The positions drive the Annex 3
+weighting; an advanced source without a complete map fails only that capture
+operation instead of receiving equal weights. Object-based audio must already
+be rendered to PCM before this filter runs. Add `loudness_render_context` with
+`loudspeaker_configuration` and `rendering_algorithm` to report that upstream
+render context with the live readings.
+
+```json
+{
+  "mic": {
+    "loudness_enabled": true,
+    "loudness_channel_positions": [
+      {"azimuth_degrees": -90, "elevation_degrees": 0},
+      {"azimuth_degrees": 90, "elevation_degrees": 0}
+    ],
+    "loudness_render_context": {
+      "loudspeaker_configuration": "custom 2-channel layout",
+      "rendering_algorithm": "render path"
+    }
+  }
+}
+```
+
+## Job notifications
+
+Choose **Notifications** on the import queue to see recent disc and conversion
+results. **Settings** lets you choose successful jobs, failed jobs, or both.
+Turning off an event excludes it from new history entries and desktop alerts.
+Both events are recorded locally by default. Desktop banners and sound are off.
+The app sends no notification data to a remote service.
+
+Quiet hours use the computer's local clock, including overnight ranges.
+The start minute is quiet and the end minute resumes alerts. Matching times
+mute the full day. Quiet jobs stay in history. Desktop sound requires banners
+and is subject to the operating system's sound and focus settings.
+
+```sh
+disc-library --job-notifications configure '{"desktop":true,"sound":true,"quiet_enabled":true,"quiet_start":"22:00","quiet_end":"07:00"}'
+disc-library --settings-set job_notifications.success=false
+disc-library --job-notifications history '{"offset":0,"limit":20}'
+disc-library --job-notifications clear '{"confirm_clear":true}'
+```
+
+The `job_notifications` RPC/MCP operation accepts the same fields with
+`"action"` set to `"configure"`, `"history"` or `"clear"`. Configuration
+changes only the supplied fields. On Linux, `bus_timeout_ms` sets the local
+desktop bus timeout in milliseconds. Its default is 5000.
+
+On Windows, open **Notifications → Settings → Shortcut** to adjust Start menu
+shortcut repair. The shell supplies the full target where available. For a
+path-only shortcut, `shortcut_path_units` sets the initial UTF-16 buffer size.
+Zero selects automatic sizing, and the buffer grows as needed. The initial
+write can be followed by `shortcut_retries` more attempts (default 2) spaced
+`shortcut_retry_delay_ms` milliseconds apart (default 25). Zero retries means
+one write. A delay of zero retries immediately.
+
+```sh
+disc-library --job-notifications configure '{"shortcut_path_units":0,"shortcut_retries":6,"shortcut_retry_delay_ms":100}'
+```
+
+History is newest first. A limit of zero returns all remaining entries.
+Each entry records the job name, local time, outcome and delivery status.
+`submitted` means the desktop service accepted the request. `unavailable`
+means desktop submission failed. Neither changes the saved job result.
+**Clear** requires confirmation and leaves queue status, eject settings and
+media files intact.
+
+## Continue Watching
+
+Open **Library catalog → Continue Watching** or choose **Continue Watching**
+in Operations. **Library** shows catalog files, including unwatched titles. You
+can also open a video directly with **Play / resume**. For a disc, enter the
+path and title number.
+
+Playback remembers the last displayed position anonymously on this device
+without storing viewer names or user profiles. **Replay** starts over.
+Completed items stay in **History**. Marking an item unwatched clears its
+resume point, and **Clear saved** removes one item or clears all saved resume
+entries. Resume state lives in the local application data folder and leaves
+media files unchanged.
+
+```sh
+disc-library --watch-state update '{"source":"movies/Trip.mp4","position_ms":12500}'
+disc-library --watch-state continue
+disc-library --watch-state resume '{"source":"movies/Trip.mp4"}'
+disc-library --watch-state clear '{"source":"movies/Trip.mp4"}'
+disc-library --watch-state clear '{}'
+disc-library --settings-set watch_state.threshold_percent=92.5
+```
+
+Settings also offers `watch_state.auto_resume` for ordinary file playback and
+`watch_state.checkpoint_ms` for the save interval. The defaults are automatic
+resume on, 90 percent watched and a five-second interval. Zero milliseconds
+saves each displayed frame. Explicit Resume works with automatic resume off.
+
+## Capture performance
+
+During recording, the Capture page shows CPU and memory load, render and
+encode times, output write lag, dropped frames and audio underruns. Write lag
+is the time spent writing beyond one frame interval. A dash means a reading
+is unavailable. Warnings leave the recording running.
+
+Use **Operations → Capture performance → Thresholds** to change warning and
+critical levels. The monitor evaluates peak measurements and counts dropped
+frames and underruns over each window. The `capture_performance` RPC tool
+accepts the same JSON objects as the command line.
+
+```sh
+disc-library --capture-performance '{"action":"thresholds","cpu_warn_percent":80,"cpu_critical_percent":95,"window_frames":30}'
+disc-library --capture-performance '{"action":"status"}'
+disc-library --capture-performance '{"action":"summary"}'
+disc-library --settings-set capture_performance.record_summary=true
+```
+
+Settings also controls monitoring, the system load sampling interval
+(`sample_every_frames`), the interval between local snapshots
+(`persist_every_frames`) and the retained history (`ring_capacity`, zero
+keeps all samples). Each key uses the `capture_performance.` prefix. Status
+and Summary read the live monitor or its latest local snapshot. Enable
+`record_summary` to save measurements and warnings beside the recording as
+`name.capture-performance.json`. This extra file is off by default. A
+failure to write it leaves the recording intact.
+
+## Remove commercial breaks or mark chapters
+
+Choose **Operations → Ad breaks & chapters**. In Standard, choose a finished recording and run **Auto cut**. The app saves a separate `name.clean.ext` and an adjacent `.chapters.json` file. Existing files are never overwritten. Enable `capture.clean_copy` to request the same edit when a Studio capture stops. This is independent of live recording pause.
+
+In Professional, use **Analyze** to inspect the evidence for each break. Quiet or black intervals alone create chapter points. A change in sound, picture, logo or repeated material must also support removal. Music, station IDs and scene transitions can resemble ads. Use **Export → Cuts** to adjust, remove or add intervals and **Markers** to name chapters. **Chapters** exports just the marker file on the original timeline.
+
+The command line and the `ad_breaks` RPC method use the same parameters. For RPC, put the action in the request object. The default is `analyze`.
+
+```sh
+disc-library --ad-breaks analyze '{"source":"episode.wav","silence_db":-50}'
+disc-library --ad-breaks auto '{"source":"recording.mp4"}'
+disc-library --ad-breaks export '{"source":"episode.wav","cuts":[{"start_ms":9000,"end_ms":24000}],"markers":[{"at_ms":26000,"label":"Interview"}]}'
+disc-library --ad-breaks chapters '{"source":"capture.ts"}'
+```
+
+Times are source milliseconds. Each cut includes its start and excludes its end. For `export`, supplying `cuts` replaces all proposals. An empty array keeps everything. A marker inside a removal is an error. The response separates `proposed_cuts` from actual sample-aligned `cuts` and reports markers on the delivered timeline. Use `--settings-describe` for ranges and defaults or `--settings-set ad_breaks.score=80` to require stronger evidence. Explicit request values take priority.
+
+Wave and native tape exports preserve retained sample words or picture planes. Finalized single-angle MP4, MOV and audio-only M4A files with supported audio, video and subtitle tracks use sample copying with adjusted edit lists and trimmed subtitles. If there is no safe sync point within `snap_ms`, adjust the interval or export chapters. Other decodable audio becomes float WAV. MPEG-2 program and elementary video use lossless FFV1 in Matroska. Other decoded video uses uncompressed RGB in Matroska and preserves trimmed Matroska/transport subtitle tracks; uncompressed video can require substantial memory and disk space. Keep the original for archival metadata. The sidecar holds the full chapter list even when a container cannot embed every marker.
+
+## Bloom lighting
+
+In **Operations → Bloom lighting**, select a photo or movie and a new output
+file. **View bloom** shows the processed photo or the first video frame.
+Use **Run operation** to save it. Cancellation discards the staged file, and
+existing destinations are never replaced.
+
+```sh
+disc-library --bloom-effect '{"source":"evening.mp4","output":"lights.mov","threshold":0.7,"softness":0.2,"radius":12,"intensity":1,"tint":"#ffd4a8","blend":0.8,"workers":0}'
+```
+
+The served `bloom_effect` tool accepts the same fields. Save preferred values
+with `--settings-set 'bloom_effect={"radius":18,"blend":0.6}'`. Paths belong
+to each request. Explicit controls override saved defaults.
+
+- **Threshold** measures the brightest RGB channel in linear light. A value
+  of 1 corresponds to diffuse white, including 203 nits for PQ and 75% signal
+  for HLG. **Softness** sets the half-width of the transition around that
+  level. Zero selects a hard threshold.
+- **Radius** sets the broadest halo in pixels. Two narrower halos at half
+  and quarter radius keep detail near the light source.
+- **Intensity** scales the light added to the original. **Tint** multiplies
+  the red, green and blue contributions, with `#ffffff` preserving their hue.
+  **Blend** ranges from 0 for the original to 1 for the full effect.
+- **CPU workers** uses all available logical CPUs at 0. A positive count
+  selects the worker budget for the effect.
+
+For JPEG, BMP, PNG and binary PPM inputs, choose PNG to retain alpha and
+HDR signalling. PPM is available for opaque SDR pictures. Both retain up
+to 16 bits per channel. Use HDR or RGBE for floating-point Radiance input.
+Video outputs are MOV, MP4 and MKV. MOV and MP4 inputs exported to MOV or
+MP4 keep the original audio packets, presentation timing and timed captions.
+Use MOV for 16-bit RGBA playback or to retain audio edit lists.
+
+## Silence splitting
+
+In **Operations → Silence splitting**, select a recording and choose **Analyze**
+to review the proposed source intervals without creating files. **Split** saves
+numbered tracks in a folder. **Trim** removes just the quiet head and tail,
+keeping internal pauses. **Chapters** writes an ordered Matroska chapter XML
+or a JSON chapter list for the original recording.
+
+```text
+disc-library --silence-splitting analyze '{"source":"talk.wav","threshold_db":-48,"min_silence_ms":500}'
+disc-library --silence-splitting split '{"source":"show.mp4","output":"parts","audio_track":1,"keep_silence_ms":100,"min_segment_ms":1000,"workers":0}'
+disc-library --silence-splitting trim '{"source":"side.wav","output":"edit.wav"}'
+disc-library --silence-splitting chapters '{"source":"show.mp4","output":"show.xml"}'
+```
+
+The served `silence_splitting` operation takes the same fields plus `action`.
+Set defaults with `--settings-set silence_splitting.min_silence_ms=750` or
+in Settings. The examples show the initial values. Zero workers selects all
+available CPU cores. Positive counts request that exact number of workers.
+
+A gap qualifies when every channel of the selected audio track stays at or
+below the threshold in dBFS for the minimum silence duration. The first audio
+track is 1. Padding is kept on each side, dividing a short gap at its midpoint.
+If a cut would create a segment shorter than the selected minimum, the two
+sides remain together with their original pause. Frame positions in the result
+are exact audio sample frames, with the end excluded. Milliseconds are rounded
+down for display. An entirely quiet recording produces no tracks. When the
+selected audio starts late or finishes early, unrecorded picture time stays
+with the adjacent segment.
+
+PCM WAVE retains the original format and sample bytes. Finalized MP4, MOV,
+M4V, M4A and M4B recordings use sample copying and edit lists, so a decoder can start at
+the preceding keyframe while playback starts at the cut. A player must honor
+edit lists for accurate seeking and playback. For MP3, FLAC, Ogg, AIFF and
+single-track Matroska audio, use a .wav destination for decoded float audio.
+The source stays in place. Replacing files requires `"overwrite":true` or
+**Replace files** on that export. Cancel discards the staged set.
 
 ## Photo slideshow movies
 
@@ -66,6 +309,61 @@ MOV also accepts `h264`. Use `--settings-describe` to inspect the `slideshow.*`
 defaults and `--settings-set slideshow.duration_ms=5000` to change the hold time.
 Explicit request fields take priority over saved preferences.
 
+## Concurrent online metadata fetching
+
+In **Operations → Actor & director tag search**, choose **Online search** or
+enable `online` on **Search** to query multiple configured metadata sources in
+parallel. Pass `metadata_sources` as a JSON array or a comma-, semicolon-,
+pipe-, or newline-separated list of source names or explicit URLs. Set
+`source_workers` to `0` for automatic multicore worker selection, or pass any
+positive count to run that many worker threads across the requested sources.
+
+```sh
+disc-library --actor-director-tag-search '{"action":"online_search","director":"Denis Villeneuve","metadata_sources":["catalog_a","catalog_b"],"source_workers":4}'
+disc-library --settings-set library.credits.source_workers=4
+```
+
+The served `actor_director_tag_search` RPC/MCP operation accepts the same
+`metadata_sources` and `source_workers` fields and supports cancellation while
+streaming responses. Worker count resolution follows explicit `source_workers`,
+then explicit `workers`, then `library.credits.source_workers`, then automatic
+multicore sizing. Results are assembled in deterministic source and record
+order, per-source failures are isolated in `source_errors` with
+`online_status` set to `"partial"` when any source succeeds, and in-flight
+metadata memory is accounted against the shared resident memory budget. Local
+library files remain untouched unless credits are explicitly applied.
+
+## Audio stem separation and voice isolation
+
+In **Operations → Audio Stem Separation**, split mixed audio into complementary
+stems or run the streaming live voice-isolate filter without external models or
+third-party runtime tools.
+
+- **Four-stem mode (`stem_mode: "four_stem"`, default)**: separates `vocals`,
+  `music`, `drums`, and `residual` with masks summing to one at every
+  time-frequency bin.
+- **Five-stem mode (`stem_mode: "five_stem"`)**: separates `vocals`,
+  `instrumental` (exact vocal complement), `drums`, `bass` (configurable
+  `bass_band_low_hz` / `bass_band_high_hz`), and `other`.
+- **Repetition-based background separation (`repetition_separation: true`)**:
+  autocorrelation of the spectrogram magnitude envelope (configurable
+  `repetition_max_lag` and `repetition_weight`) identifies periodic background
+  beds and drum loops and reports the detected period and mean similarity.
+- **Live voice isolation (`action: "voice_isolate"`)**: block-streaming STFT
+  filter with padded overlap-add synthesis and bounded memory leases.
+- **Truthful receipts and informational reconstruction**: `analyze`, `separate`,
+  and `voice_isolate` report written-file `peak`, `rms`, `unclipped_peak`,
+  `clipped`, and `clipped_samples`. `analyze` and `separate` also report
+  whole-signal informational `reconstruction` cover metrics (`max_abs_error`,
+  `relative_rms_error`, `within_tolerance`) without blocking output.
+
+```sh
+disc-library --audio-stem-separation '{"action":"analyze","input":"mix.wav","stem_mode":"five_stem","repetition_separation":true}'
+disc-library --audio-stem-separation '{"action":"separate","input":"mix.wav","output_dir":"stems","stem_mode":"five_stem","repetition_separation":true}'
+disc-library --audio-stem-separation '{"action":"voice_isolate","input":"mix.wav","output_dir":"vocals"}'
+disc-library --settings-set audio_stem_separation.stem_mode=five_stem
+```
+
 ## Quick Build & Verification
 
-See **[Build.md](Build.md)** for full Windows ARM64/x64 and Linux x86_64/ARM64 build, cross-check, and test instructions.
+See **[Build.md](Build.md)** for Windows and Linux build, cross-compilation, and test commands.

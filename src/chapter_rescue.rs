@@ -1051,6 +1051,8 @@ impl Job {
                 audio_out: None,
                 pad: None,
                 neural: None,
+                reframe: None,
+                picture_hook: None,
                 progress: &mut render_report,
             };
             match parallel_pool.as_ref() {
@@ -1247,6 +1249,7 @@ impl Job {
                                     height: tr.height,
                                     palette_yuv: tr.palette_yuv,
                                     enabled: tr.default_enabled,
+                                    format: crate::media_pipeline::mux::SubtitleFormat::VobSub,
                                     samples: Vec::new(),
                                 }
                             });
@@ -1331,7 +1334,7 @@ impl Job {
             0.84,
             0.16,
             |_report| {
-                crate::media_pipeline::analysis::count_decoded_frames(&temp).map(|_| ())
+                crate::media_pipeline::video_track::count_decoded_frames(&temp).map(|_| ())
             },
         )?;
         let info = crate::media_pipeline::source::probe(&temp)?;
@@ -1500,6 +1503,8 @@ pub fn resume_chapters(id: &str) -> R<String> {
     let _ = printer.join();
     job.persist()?;
     crate::reliability::finish(&job);
+    drop(_owner);
+    job.notify_outcome();
     result.map(|p| p.display().to_string())
 }
 #[test]

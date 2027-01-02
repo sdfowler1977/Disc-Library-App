@@ -26,14 +26,17 @@ pub struct CaptureSource {
 }
 
 /// Persisted capture framing resolved from `studio.json` (`capture.source`,
-/// `capture.region`, `capture.region_mode`, `capture.dpi_framing`) and passed
-/// into real video recording.
+/// `capture.region`, `capture.region_mode`, `capture.dpi_framing`,
+/// `capture.window_method`, `capture.capture_cursor`) and passed into real
+/// video recording.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CaptureFraming {
     pub source: crate::capture_select::SourceSelection,
     pub region: Option<(i32, i32, u32, u32)>,
     pub region_mode: crate::capture_select::RegionMode,
     pub dpi_framing: bool,
+    pub window_method: disc_os_ffi::capture_devices::WindowCaptureMethod,
+    pub capture_cursor: bool,
 }
 
 impl CaptureFraming {
@@ -43,6 +46,15 @@ impl CaptureFraming {
             region: settings.region,
             region_mode: settings.region_mode,
             dpi_framing: settings.dpi_framing,
+            window_method: settings.window_method,
+            capture_cursor: settings.capture_cursor,
+        }
+    }
+
+    pub fn capture_options(&self) -> disc_os_ffi::capture_devices::WindowCaptureOptions {
+        disc_os_ffi::capture_devices::WindowCaptureOptions {
+            method: self.window_method,
+            capture_cursor: self.capture_cursor,
         }
     }
 }
@@ -267,6 +279,9 @@ impl CaptureHandle {
     pub fn frames(&self) -> u64 {
         self.frames.load(Ordering::Relaxed)
     }
+    pub fn finished(&self) -> bool {
+        self.worker.as_ref().is_none_or(JoinHandle::is_finished)
+    }
     pub fn pause_controller(&self) -> Arc<Mutex<PauseController>> {
         self.pause.clone()
     }
@@ -277,11 +292,31 @@ impl CaptureHandle {
             .map(|controller| controller.status())
     }
     pub fn stop(mut self) -> R<CaptureSummary> {
-        crate::recording_pause::clear_active(&self.pause);
+        let end = Instant::now();
+        if let Ok(mut clock) = self.pause.lock() {
+            clock.finish_recording(end);
+        }
         self.stop.store(true, Ordering::SeqCst);
+        crate::recording_pause::clear_active(&self.pause);
         match self.worker.take() {
             Some(j) => j.join().map_err(|_| "Capture worker panicked".to_string())?,
             None => Err("Capture already stopped".into()),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn from_worker_for_test(
+        output: PathBuf,
+        frames: u64,
+        worker: JoinHandle<R<CaptureSummary>>,
+    ) -> Self {
+        Self {
+            stop: Arc::new(AtomicBool::new(false)),
+            started: Instant::now(),
+            frames: Arc::new(AtomicU64::new(frames)),
+            pause: Arc::new(Mutex::new(PauseController::new())),
+            _output: output,
+            worker: Some(worker),
         }
     }
 }
@@ -320,7 +355,7 @@ impl CaptureMode {
     pub fn engine_mode(self) -> Option<crate::screen_capture::engine::EngineMode> {
         match self {
             CaptureMode::Window => None,
-            CaptureMode::Automatic => Some(crate::screen_capture::engine::EngineMode::Basic),
+            CaptureMode::Automatic => Some(crate::screen_capture::engine::EngineMode::Standard),
             CaptureMode::Studio => Some(crate::screen_capture::engine::EngineMode::Studio),
         }
     }
@@ -352,6 +387,14 @@ impl ActiveCapture {
         }
     }
 
+    /// Whether the capture worker has exited.
+    pub fn finished(&self) -> bool {
+        match self {
+            ActiveCapture::Window(handle) => handle.finished(),
+            ActiveCapture::Engine(handle) => handle.finished(),
+        }
+    }
+
     /// The pause controller shared with this capture's recording sink.
     pub fn pause_controller(&self) -> Arc<Mutex<PauseController>> {
         match self {
@@ -365,6 +408,29 @@ impl ActiveCapture {
         match self {
             ActiveCapture::Window(handle) => handle.pause_status(),
             ActiveCapture::Engine(handle) => handle.pause_status(),
+        }
+    }
+
+    /// Whether this active capture runs through the capture engine rather than direct window capture.
+    pub fn is_engine(&self) -> bool {
+        matches!(self, ActiveCapture::Engine(_))
+    }
+
+    /// Stop the capture and collect what it produced.
+    pub fn stop(self) -> R<crate::screen_capture::engine::CaptureSummary> {
+        match self {
+            ActiveCapture::Window(handle) => handle.stop().map(|summary| {
+                crate::screen_capture::engine::CaptureSummary {
+                    mode: crate::screen_capture::engine::EngineMode::Standard,
+                    output: summary.output,
+                    frames: summary.frames,
+                    duration_ms: summary.duration_ms,
+                    backend: summary.backend,
+                    chapters_sidecar: None,
+                    warnings: Vec::new(),
+                }
+            }),
+            ActiveCapture::Engine(handle) => handle.stop(),
         }
     }
 }
@@ -538,19 +604,22 @@ pub fn qpc_delta_to_hns(delta_ticks: i64, freq: i64) -> i64 {
 }
 
 #[cfg(not(windows))]
-pub fn list_sources() -> Vec<CaptureSource> {
-    let mut out = Vec::new();
-    for display in crate::capture_select::list_displays() {
+pub(crate) fn sources_from_inventory(
+    displays: &[crate::capture_select::DisplayRecord],
+    windows: &[crate::capture_select::WindowRecord],
+) -> Vec<CaptureSource> {
+    let mut out = Vec::with_capacity(displays.len() + windows.len());
+    for display in displays {
         out.push(CaptureSource {
             id: format!("monitor:{}", display.index),
-            label: display.name,
+            label: display.name.clone(),
             hwnd: -(display.index as isize),
         });
     }
-    for window in crate::capture_select::list_windows() {
+    for window in windows {
         out.push(CaptureSource {
             id: format!("hwnd:{}", window.id),
-            label: window.title,
+            label: window.title.clone(),
             hwnd: window.id as isize,
         });
     }
@@ -562,6 +631,12 @@ pub fn list_sources() -> Vec<CaptureSource> {
         });
     }
     out
+}
+
+#[cfg(not(windows))]
+pub fn list_sources() -> Vec<CaptureSource> {
+    let (displays, windows) = crate::capture_select::list_displays_and_windows();
+    sources_from_inventory(&displays, &windows)
 }
 
 fn cfr_slot_time_ns(slot: u64, fps_num: u128, fps_den: u128) -> u128 {
@@ -579,6 +654,7 @@ fn cfr_final_frame_target(elapsed_ns: u128, fps_num: u128, fps_den: u128) -> u64
 
 #[cfg(not(windows))]
 trait CaptureMediaOutput {
+    fn video_write_time(&self) -> Duration { Duration::ZERO }
     fn request_keyframe(&mut self);
     fn push_bgra(&mut self, bgra: &[u8]) -> R<()>;
     fn push_duplicate_frame(&mut self) -> R<()>;
@@ -601,6 +677,10 @@ trait CaptureMediaOutput {
 
 #[cfg(not(windows))]
 impl CaptureMediaOutput for crate::container_recording::ContainerMediaSink {
+    fn video_write_time(&self) -> Duration {
+        crate::container_recording::ContainerMediaSink::video_write_time(self)
+    }
+
     fn request_keyframe(&mut self) {
         crate::container_recording::ContainerMediaSink::request_keyframe(self);
     }
@@ -690,11 +770,14 @@ impl LoopbackAudioFifo {
         self.fifo.clear();
     }
 
+    /// Pull one frame's worth of audio, zero-padding a starved ring. The
+    /// second element reports whether the ring could not supply the whole
+    /// block: one honest underrun event per starved pull.
     fn pull_block<S: Pcm48kStereoSource>(
         &mut self,
         source: Option<&mut S>,
         frames: usize,
-    ) -> Vec<f32> {
+    ) -> (Vec<f32>, bool) {
         let needed = frames * self.channels;
         if let Some(cap) = source {
             let bytes = cap.drain_stereo_48k_pcm();
@@ -726,10 +809,11 @@ impl LoopbackAudioFifo {
         let mut block = Vec::with_capacity(needed);
         let take = needed.min(self.fifo.len());
         block.extend(self.fifo.drain(..take));
-        if block.len() < needed {
+        let underrun = block.len() < needed;
+        if underrun {
             block.resize(needed, 0.0f32);
         }
-        block
+        (block, underrun)
     }
 }
 
@@ -741,14 +825,18 @@ fn emit_container_audio<O: CaptureMediaOutput, S: Pcm48kStereoSource>(
     audio_emitted: &mut u64,
     target_frames: u64,
     reference_video_us: u64,
-) -> R<()> {
+) -> R<u64> {
+    let mut underruns = 0;
     if fifo.sample_rate > 0 && fifo.channels > 0 && target_frames > *audio_emitted {
         let delta = (target_frames - *audio_emitted) as usize;
-        let block = fifo.pull_block(source, delta);
+        let (block, starved) = fifo.pull_block(source, delta);
+        if starved {
+            underruns = 1;
+        }
         sink.push_audio_with_video_pts(&block, reference_video_us)?;
         *audio_emitted = target_frames;
     }
-    Ok(())
+    Ok(underruns)
 }
 
 #[cfg(not(windows))]
@@ -760,6 +848,10 @@ struct CaptureLoopConfig {
     audio_channels: usize,
 }
 
+/// Run one direct capture loop into a container sink.
+///
+/// Time video conversion separately from the muxer's writes. Duplicate
+/// fills and zero-padded audio blocks report losses without stopping capture.
 #[cfg(not(windows))]
 fn run_non_windows_capture_loop<O, S, F>(
     sink: &mut O,
@@ -769,6 +861,7 @@ fn run_non_windows_capture_loop<O, S, F>(
     pause_c: &Arc<Mutex<PauseController>>,
     mut audio_source: Option<S>,
     mut grab_fitted: F,
+    mut perf: Option<&mut crate::capture_performance::PerformanceSession>,
 ) -> R<(u64, u64)>
 where
     O: CaptureMediaOutput,
@@ -803,6 +896,7 @@ where
                 sink.request_keyframe();
             }
             let capture_elapsed = active;
+            let mut dropped = 0u64;
             if count > 0 {
                 let slots_before =
                     cfr_elapsed_slots(capture_elapsed.as_nanos(), cfg.fps_num, cfg.fps_den);
@@ -810,10 +904,18 @@ where
                     sink.push_duplicate_frame()?;
                     count += 1;
                     frames_c.store(count, Ordering::Relaxed);
+                    dropped += 1;
                 }
             }
+            let render_started = Instant::now();
             let bgra = grab_fitted(capture_elapsed.as_millis() as u64)?;
+            let render_ms = render_started.elapsed().as_secs_f64() * 1000.0;
+            let before = sink.video_write_time();
+            let write_started = Instant::now();
             sink.push_bgra(&bgra)?;
+            let timing = crate::capture_performance::FrameMetrics::video(
+                render_ms, write_started, before, sink.video_write_time(),
+            );
             count += 1;
             frames_c.store(count, Ordering::Relaxed);
 
@@ -821,7 +923,7 @@ where
                 ((u128::from(count) * u128::from(cfg.audio_rate) * cfg.fps_den) / cfg.fps_num)
                     as u64;
             let video_pts_us = ((u128::from(count) * 1_000_000 * cfg.fps_den) / cfg.fps_num) as u64;
-            emit_container_audio(
+            let underruns = emit_container_audio(
                 sink,
                 audio_source.as_mut(),
                 &mut audio_fifo,
@@ -829,6 +931,13 @@ where
                 target_audio,
                 video_pts_us,
             )?;
+            if let Some(session) = perf.as_deref_mut() {
+                session.frame(crate::capture_performance::FrameMetrics {
+                    dropped_frames: dropped,
+                    audio_underruns: underruns,
+                    ..timing
+                });
+            }
         }
 
         if pause_c.lock().is_ok_and(|controller| controller.is_paused()) {
@@ -839,23 +948,39 @@ where
             .map(|controller| controller.recorded_duration())
             .unwrap_or_default();
         if count == 0 {
+            let render_started = Instant::now();
             let bgra = grab_fitted(0)?;
+            let render_ms = render_started.elapsed().as_secs_f64() * 1000.0;
+            let before = sink.video_write_time();
+            let write_started = Instant::now();
             sink.push_bgra(&bgra)?;
+            let timing = crate::capture_performance::FrameMetrics::video(
+                render_ms, write_started, before, sink.video_write_time(),
+            );
             count = 1;
             frames_c.store(1, Ordering::Relaxed);
+            if let Some(session) = perf.as_deref_mut() {
+                session.frame(crate::capture_performance::FrameMetrics {
+                    dropped_frames: 0,
+                    audio_underruns: 0,
+                    ..timing
+                });
+            }
         }
         let final_target =
             cfr_final_frame_target(final_elapsed.as_nanos(), cfg.fps_num, cfg.fps_den);
+        let mut dropped = 0u64;
         while count < final_target {
             sink.push_duplicate_frame()?;
             count += 1;
             frames_c.store(count, Ordering::Relaxed);
+            dropped += 1;
         }
         let target_audio =
             ((u128::from(count) * u128::from(cfg.audio_rate) * cfg.fps_den) / cfg.fps_num) as u64;
         let final_video_pts_us =
             ((u128::from(count) * 1_000_000 * cfg.fps_den) / cfg.fps_num) as u64;
-        emit_container_audio(
+        let underruns = emit_container_audio(
             sink,
             audio_source.as_mut(),
             &mut audio_fifo,
@@ -863,8 +988,11 @@ where
             target_audio,
             final_video_pts_us,
         )?;
+        if let Some(session) = perf.as_deref_mut() {
+            session.tail(dropped, underruns);
+        }
     } else {
-        let mut pending: Option<(Vec<u8>, u64)> = None;
+        let mut pending: Option<(Vec<u8>, u64, f64)> = None;
         let mut last_capture_ns: u128 = 0;
 
         while !stop_c.load(Ordering::Relaxed) {
@@ -892,16 +1020,23 @@ where
                 elapsed.as_micros() as u64
             };
             last_capture_ns = elapsed.as_nanos();
+            let render_started = Instant::now();
             let bgra = grab_fitted(elapsed.as_millis() as u64)?;
-            if let Some((prev_bgra, prev_pts_us)) = pending.replace((bgra, capture_pts_us)) {
+            let render_ms = render_started.elapsed().as_secs_f64() * 1000.0;
+            if let Some((prev_bgra, prev_pts_us, render_ms)) = pending.replace((bgra, capture_pts_us, render_ms)) {
                 let dur_us = capture_pts_us.saturating_sub(prev_pts_us).max(1_000);
+                let before = sink.video_write_time();
+                let write_started = Instant::now();
                 sink.push_bgra_vfr(&prev_bgra, prev_pts_us, dur_us)?;
+                let timing = crate::capture_performance::FrameMetrics::video(
+                    render_ms, write_started, before, sink.video_write_time(),
+                );
                 count += 1;
                 frames_c.store(count, Ordering::Relaxed);
                 let target_audio = (u128::from(prev_pts_us.saturating_add(dur_us))
                     * u128::from(cfg.audio_rate)
                     / 1_000_000) as u64;
-                emit_container_audio(
+                let underruns = emit_container_audio(
                     sink,
                     audio_source.as_mut(),
                     &mut audio_fifo,
@@ -909,6 +1044,13 @@ where
                     target_audio,
                     prev_pts_us.saturating_add(dur_us),
                 )?;
+                if let Some(session) = perf.as_deref_mut() {
+                    session.frame(crate::capture_performance::FrameMetrics {
+                        dropped_frames: 0,
+                        audio_underruns: underruns,
+                        ..timing
+                    });
+                }
             }
         }
 
@@ -920,18 +1062,24 @@ where
             .map(|controller| controller.recorded_duration().as_micros() as u64)
             .unwrap_or_else(|_| start_time.elapsed().as_micros() as u64);
         if pending.is_none() {
+            let started = Instant::now();
             let bgra = grab_fitted(0)?;
-            pending = Some((bgra, 0));
+            pending = Some((bgra, 0, started.elapsed().as_secs_f64() * 1000.0));
         }
-        if let Some((last_bgra, last_pts_us)) = pending {
+        if let Some((last_bgra, last_pts_us, render_ms)) = pending {
             let dur_us = end_us.saturating_sub(last_pts_us).max(min_frame_us);
+            let before = sink.video_write_time();
+            let write_started = Instant::now();
             sink.push_bgra_vfr(&last_bgra, last_pts_us, dur_us)?;
+            let timing = crate::capture_performance::FrameMetrics::video(
+                render_ms, write_started, before, sink.video_write_time(),
+            );
             count += 1;
             frames_c.store(count, Ordering::Relaxed);
             let target_audio = (u128::from(last_pts_us.saturating_add(dur_us))
                 * u128::from(cfg.audio_rate)
                 / 1_000_000) as u64;
-            emit_container_audio(
+            let underruns = emit_container_audio(
                 sink,
                 audio_source.as_mut(),
                 &mut audio_fifo,
@@ -939,6 +1087,13 @@ where
                 target_audio,
                 last_pts_us.saturating_add(dur_us),
             )?;
+            if let Some(session) = perf.as_deref_mut() {
+                session.frame(crate::capture_performance::FrameMetrics {
+                    dropped_frames: 0,
+                    audio_underruns: underruns,
+                    ..timing
+                });
+            }
         }
     }
 
@@ -947,6 +1102,27 @@ where
         .map(|controller| controller.recorded_duration().as_millis() as u64)
         .unwrap_or_else(|_| start_time.elapsed().as_millis() as u64);
     Ok((count, duration_ms))
+}
+
+/// Snapshot the capture loop's timeline and track plan before closing the
+/// writer. Verification reads the finalized file without affecting the save.
+fn finish_capture(
+    sink: crate::container_recording::ContainerMediaSink,
+    output: &std::path::Path,
+    job: &str,
+    frames: u64,
+    duration_ms: u64,
+    primary_audio: bool,
+) -> R<()> {
+    use crate::post_save_verification::{verify_after_save, CaptureExpectation, Reference};
+    let expected = CaptureExpectation {
+        frames,
+        duration_ms,
+        audio_tracks: usize::from(primary_audio) + sink.extra_audio_tracks_carried(),
+    };
+    sink.finish()?;
+    verify_after_save(output, Reference::Capture(expected), job);
+    Ok(())
 }
 
 #[cfg(not(windows))]
@@ -972,8 +1148,9 @@ pub fn start_capture_with_container(
         }
     };
     #[cfg(target_os = "linux")]
-    let (mut x11_session, rect) = {
-        let mut session = cd::LinuxDisplaySession::open()?;
+    let (mut x11_session, rect, capture_options, target_window_id) = {
+        let capture_options = framing.capture_options();
+        let mut session = cd::LinuxDisplaySession::open_with_options(capture_options)?;
         let displays = crate::capture_select::list_displays();
         let windows = if framing.source.is_window() || source.id.starts_with("hwnd:") {
             crate::capture_select::list_windows()
@@ -987,7 +1164,14 @@ pub fn start_capture_with_container(
             &displays,
             &windows,
             (fallback_bounds.width as i32, fallback_bounds.height as i32),
-            crate::capture_select::grab_frame,
+            |grab| {
+                let (width, height, bgra) = session.capture_region_bgra(*grab)?;
+                Ok(crate::capture_select::GrabbedFrame {
+                    width: width as u32,
+                    height: height as u32,
+                    bgra,
+                })
+            },
         )?;
         let rect = planned
             .resolved
@@ -1000,12 +1184,24 @@ pub fn start_capture_with_container(
             .as_ref()
             .map(|r| r.selection.is_window())
             .unwrap_or_else(|| framing.source.is_window() || source.id.starts_with("hwnd:"));
+        let target_window_id = if allow_partial_clip && planned.hwnd > 0 {
+            Some(planned.hwnd as u64)
+        } else {
+            None
+        };
         // Validate readable framebuffer pixels covering the full requested rectangle
         // before creating the output container on disk so off-framebuffer monitors
         // or "all" spans refuse honestly instead of padding black bars.
-        let (gw, gh, _) = session.capture_region_bgra(rect)?;
+        let (gw, gh, _) = if let Some(win_id) = target_window_id {
+            match session.capture_window_bgra(win_id, Some(rect)) {
+                Ok(frame) => (frame.width, frame.height, frame.bgra),
+                Err(_) => session.capture_region_bgra(rect)?,
+            }
+        } else {
+            session.capture_region_bgra(rect)?
+        };
         disc_os_ffi::capture_devices::validate_framebuffer_coverage(rect, gw, gh, allow_partial_clip)?;
-        (session, rect)
+        (session, rect, capture_options, target_window_id)
     };
     #[cfg(not(target_os = "linux"))]
     let rect = {
@@ -1057,7 +1253,10 @@ pub fn start_capture_with_container(
     }
     opts.container = container;
     opts.cfr = cfr;
-    opts.video_codec = crate::container_recording::RecordingVideoCodec::parse(video.codec.as_str())?;
+    opts.video_codec = crate::container_recording::RecordingVideoCodec::parse_for_container(
+        video.codec.as_str(),
+        container,
+    )?;
     opts.rate_control = video.rate_control.as_str().to_owned();
     if video.keyframe_interval_frames > 0 {
         opts.keyframe_interval_frames = video.keyframe_interval_frames;
@@ -1070,7 +1269,8 @@ pub fn start_capture_with_container(
         .collect();
 
     let out_c = crate::container_recording::with_container_extension(&out, container);
-    let mut sink = crate::container_recording::ContainerMediaSink::create(&out_c, opts)?;
+    let primary_audio = opts.audio_format.is_some();
+    let mut sink = crate::recording_recovery_prompt::open_container(&out_c, opts)?;
 
     let stop = Arc::new(AtomicBool::new(false));
     let frames = Arc::new(AtomicU64::new(0));
@@ -1079,6 +1279,15 @@ pub fn start_capture_with_container(
     let frames_c = frames.clone();
     let pause_c = pause.clone();
     let out_worker = out_c.clone();
+
+    // Use the actual frame interval, including fractional frame rates.
+    let budget_ms = 1000.0 * fps_den as f64 / fps_num as f64;
+    let mut perf = match registry {
+        Some(reg) => {
+            crate::capture_performance::PerformanceSession::from_registry(reg, budget_ms)
+        }
+        None => crate::capture_performance::PerformanceSession::start(budget_ms),
+    };
 
     let worker = thread::spawn(move || -> R<CaptureSummary> {
         let (a_rate, a_ch) = audio_fmt.unwrap_or((0, 0));
@@ -1117,6 +1326,7 @@ pub fn start_capture_with_container(
                         disc_os_ffi::audio_linux::LinuxAudioCapture::open_device(dev, dev)
                     }
                     crate::container_recording::AudioTrackSource::MixBus(_) => None,
+                    crate::container_recording::AudioTrackSource::Derived => None,
                 })
                 .collect();
         #[cfg(not(target_os = "linux"))]
@@ -1138,9 +1348,31 @@ pub fn start_capture_with_container(
         let mut live_vsr = use_live_vsr.then(|| {
             crate::screen_capture::upscale::LiveVsrUpscaler::from_runtime(None)
         });
+        #[cfg(target_os = "linux")]
+        let mut active_method = x11_session.method_used();
+        #[cfg(target_os = "linux")]
+        let mut active_fallback: Option<String> =
+            x11_session.fallback_reason().map(str::to_owned);
         let grab_fitted = |pts_ms: u64| -> R<Vec<u8>> {
             #[cfg(target_os = "linux")]
-            let (gw, gh, bgra) = x11_session.capture_region_bgra(rect)?;
+            let (gw, gh, bgra) = if let Some(win_id) = target_window_id {
+                match x11_session.capture_window_bgra(win_id, Some(rect)) {
+                    Ok(frame) => {
+                        active_method = frame.method_used;
+                        active_fallback = frame.fallback_reason;
+                        (frame.width, frame.height, frame.bgra)
+                    }
+                    Err(_) => {
+                        active_method = x11_session.method_used();
+                        active_fallback = x11_session.fallback_reason().map(str::to_owned);
+                        x11_session.capture_region_bgra(rect)?
+                    }
+                }
+            } else {
+                active_method = x11_session.method_used();
+                active_fallback = x11_session.fallback_reason().map(str::to_owned);
+                x11_session.capture_region_bgra(rect)?
+            };
             #[cfg(not(target_os = "linux"))]
             let (gw, gh, bgra) = cd::capture_region_bgra(rect)?;
             if let Some(ref mut vsr) = live_vsr {
@@ -1187,26 +1419,50 @@ pub fn start_capture_with_container(
             &pause_c,
             linux_audio,
             grab_fitted,
+            perf.as_mut(),
         )?;
         #[cfg(target_os = "linux")]
         for (idx, extra) in linux_extra_audio.iter().enumerate() {
             if let Some(cap) = extra {
                 let pcm = cap.read_stereo_48k_pcm();
                 if !pcm.is_empty() {
-                    let _ = sink.push_extra_audio_i16_le(idx, &pcm);
+                    sink.push_extra_audio_i16_le(idx, &pcm)?;
                 }
             }
         }
-        sink.finish()?;
+        finish_capture(sink, &out_worker, "capture", count, duration_ms, primary_audio)?;
+        // Close the performance record: the diagnostic summary rides next
+        // to the media when the operator asked for one, and a monitoring
+        // error never reaches back into the recording.
+        if let Some(session) = perf.as_mut() {
+            let _summary = session.finish(Some(&out_worker));
+        }
+        #[cfg(target_os = "linux")]
+        let display_backend = {
+            let method_label = match active_method {
+                cd::WindowCaptureMethod::WaylandPipeWire => "Wayland PipeWire ScreenCast",
+                cd::WindowCaptureMethod::X11Composite => "X11 Composite",
+                _ => "X11",
+            };
+            let fallback_suffix = active_fallback
+                .as_deref()
+                .map(|r| format!(" [fallback: {r}]"))
+                .unwrap_or_default();
+            format!(
+                "{} Display Capture (cursor {}){}{}",
+                method_label,
+                if capture_options.capture_cursor { "on" } else { "off" },
+                fallback_suffix,
+                audio_backend_label
+            )
+        };
+        #[cfg(not(target_os = "linux"))]
+        let display_backend = format!("Display Capture{}", audio_backend_label);
         Ok(CaptureSummary {
             output: out_worker,
             frames: count,
             duration_ms,
-            backend: format!(
-                "X11 Display Capture{} + Owned Rust {}",
-                audio_backend_label,
-                container.label()
-            ),
+            backend: format!("{} + Owned Rust {}", display_backend, container.label()),
         })
     });
 
@@ -1334,35 +1590,13 @@ pub fn start_capture_with_framing_and_container(
         Some((uw, uh)) => (uw as usize, uh as usize, true),
         None => (grab_w, grab_h, false),
     };
+    let capture_options = framing.capture_options();
+    let capture_method = capture_options.method;
+    let capture_cursor = capture_options.capture_cursor;
     let out = crate::container_recording::with_container_extension(&out, container);
 
-    let needs_owned_container_sink = container
-        != crate::container_recording::RecordingContainer::Mp4
-        || registry.is_some_and(|reg| {
-            reg.get_bool("audio.app_capture_enabled").unwrap_or(false)
-                || ["2", "3", "4", "5", "6"].iter().any(|n| {
-                    reg.get_int(&format!("audio.track_{n}_app_pid"))
-                        .unwrap_or(0)
-                        > 0
-                        || !reg
-                            .get_text(&format!("audio.track_{n}_app_name"))
-                            .unwrap_or_default()
-                            .trim()
-                            .is_empty()
-                })
-                || matches!(
-                    reg.get_text("output.multipass").unwrap_or_default().as_str(),
-                    "quarter_res" | "full_res"
-                )
-                || reg
-                    .get_text("output.video_encoder")
-                    .map(|c| {
-                        let lc = c.to_ascii_lowercase();
-                        lc.starts_with("prores") || lc.starts_with("dnx")
-                    })
-                    .unwrap_or(false)
-        });
-    if needs_owned_container_sink {
+    let use_owned_container = true;
+    if use_owned_container {
         let fps = video.fps.max(1);
         let kbps = (video.bitrate_bps / 1_000).max(64) as u32;
         let a_fmt = audio
@@ -1381,13 +1615,22 @@ pub fn start_capture_with_framing_and_container(
         }
         opts.container = container;
         opts.cfr = cfr;
+        opts.video_codec = crate::container_recording::RecordingVideoCodec::parse_for_container(
+            video.codec.as_str(),
+            container,
+        )?;
+        opts.rate_control = video.rate_control.as_str().to_owned();
+        if video.keyframe_interval_frames > 0 {
+            opts.keyframe_interval_frames = video.keyframe_interval_frames;
+        }
         let extra_audio_sources: Vec<crate::container_recording::AudioTrackSource> = opts
             .extra_audio_tracks
             .iter()
             .map(|t| t.source.clone())
             .collect();
         let (fps_num, fps_den) = (u128::from(opts.fps.0.max(1)), u128::from(opts.fps.1.max(1)));
-        let mut sink = crate::container_recording::ContainerMediaSink::create(&out, opts)?;
+        let primary_audio = opts.audio_format.is_some();
+        let mut sink = crate::recording_recovery_prompt::open_container(&out, opts)?;
         let stop = Arc::new(AtomicBool::new(false));
         let frames = Arc::new(AtomicU64::new(0));
         let pause = Arc::new(Mutex::new(PauseController::new()));
@@ -1395,6 +1638,11 @@ pub fn start_capture_with_framing_and_container(
         let frames_c = frames.clone();
         let pause_c = pause.clone();
         let out_c = out.clone();
+        let budget_ms = 1000.0 * fps_den as f64 / fps_num as f64;
+        let mut perf = match registry {
+            Some(reg) => crate::capture_performance::PerformanceSession::from_registry(reg, budget_ms),
+            None => crate::capture_performance::PerformanceSession::start(budget_ms),
+        };
         let worker = thread::spawn(move || -> R<CaptureSummary> {
             enum WinExtraAudio {
                 Loopback(ffi::WasapiLoopback),
@@ -1440,6 +1688,25 @@ pub fn start_capture_with_framing_and_container(
                     _ => None,
                 })
                 .collect();
+            let mut wgc_cpu = if custom_grab.is_none()
+                && matches!(
+                    capture_method,
+                    cd::WindowCaptureMethod::Auto | cd::WindowCaptureMethod::Wgc
+                )
+            {
+                ffi::WgcSession::open_with_cursor(hwnd, capture_cursor).ok()
+            } else {
+                None
+            };
+            let mut active_method = if wgc_cpu.is_some() {
+                cd::WindowCaptureMethod::Wgc
+            } else {
+                capture_method
+                    .resolve_for_target(custom_grab.is_none() && hwnd > 0)
+                    .0
+            };
+            let mut active_fallback: Option<String> = None;
+            let mut have_wgc_frame = false;
             let mut raw_bgra = vec![0u8; grab_w * grab_h * 4];
             let mut bgra = vec![0u8; w * h * 4];
             let mut live_vsr = use_live_vsr.then(|| {
@@ -1454,17 +1721,79 @@ pub fn start_capture_with_framing_and_container(
                         bgra_dst.as_mut_slice()
                     };
                     if let Some(grab) = custom_grab {
-                        let (gw, gh, raw) = cd::capture_region_bgra(grab)?;
-                        let copy_w = tw.min(gw);
-                        let copy_h = th.min(gh);
+                        let captured = cd::capture_region_bgra_with_options(grab, capture_options)?;
+                        active_method = captured.method_used;
+                        if captured.fallback_reason.is_some() {
+                            active_fallback = captured.fallback_reason;
+                        }
+                        let copy_w = tw.min(captured.width);
+                        let copy_h = th.min(captured.height);
                         for row in 0..copy_h {
-                            let src_start = row * gw * 4;
+                            let src_start = row * captured.width * 4;
                             let dst_start = row * tw * 4;
                             target[dst_start..dst_start + copy_w * 4]
-                                .copy_from_slice(&raw[src_start..src_start + copy_w * 4]);
+                                .copy_from_slice(&captured.bgra[src_start..src_start + copy_w * 4]);
+                        }
+                    } else if let Some(ref mut wgc) = wgc_cpu {
+                        let wait_ms = if have_wgc_frame { 0 } else { 400 };
+                        match wgc.next_bgra_wait(wait_ms, tw, th, target) {
+                            Ok(true) => {
+                                if capture_cursor && !wgc.cursor_control_supported() {
+                                    let (ox, oy) = match ffi::display_index_for_hwnd(hwnd) {
+                                        Some(idx) => ffi::display_at(idx)
+                                            .map(|d| (d.left, d.top))
+                                            .unwrap_or((0, 0)),
+                                        None => ffi::window_bounds(hwnd)
+                                            .map(|r| (r.x, r.y))
+                                            .unwrap_or((0, 0)),
+                                    };
+                                    let _ = ffi::composite_cursor_on_bgra(target, tw, th, ox, oy);
+                                }
+                                have_wgc_frame = true;
+                                active_method = cd::WindowCaptureMethod::Wgc;
+                            }
+                            Ok(false) => {
+                                if !have_wgc_frame {
+                                    let (used, reason) = ffi::capture_window_bgra_with_options(
+                                        hwnd,
+                                        tw as i32,
+                                        th as i32,
+                                        target,
+                                        capture_options,
+                                    )?;
+                                    active_method = used;
+                                    if reason.is_some() {
+                                        active_fallback = reason;
+                                    }
+                                }
+                            }
+                            Err(_) => {
+                                wgc_cpu = None;
+                                let (used, reason) = ffi::capture_window_bgra_with_options(
+                                    hwnd,
+                                    tw as i32,
+                                    th as i32,
+                                    target,
+                                    capture_options,
+                                )?;
+                                active_method = used;
+                                if reason.is_some() {
+                                    active_fallback = reason;
+                                }
+                            }
                         }
                     } else {
-                        ffi::capture_window_bgra(hwnd, tw as i32, th as i32, target)?;
+                        let (used, reason) = ffi::capture_window_bgra_with_options(
+                            hwnd,
+                            tw as i32,
+                            th as i32,
+                            target,
+                            capture_options,
+                        )?;
+                        active_method = used;
+                        if reason.is_some() {
+                            active_fallback = reason;
+                        }
                     }
                 }
                 if let Some(ref mut vsr) = live_vsr {
@@ -1515,6 +1844,7 @@ pub fn start_capture_with_framing_and_container(
                         sink.request_keyframe();
                     }
                     let capture_elapsed = active;
+                    let previous = v_idx;
                     if v_idx > 0 {
                         let slots_before =
                             cfr_elapsed_slots(capture_elapsed.as_nanos(), fps_num, fps_den);
@@ -1524,8 +1854,16 @@ pub fn start_capture_with_framing_and_container(
                             frames_c.store(v_idx, Ordering::Relaxed);
                         }
                     }
+                    let render = Instant::now();
                     grab_into(&mut bgra, capture_elapsed.as_millis() as u64)?;
+                    let render_ms = render.elapsed().as_secs_f64() * 1000.0;
+                    let before = sink.video_write_time();
+                    let started = Instant::now();
                     sink.push_bgra(&bgra)?;
+                    let mut metrics = crate::capture_performance::FrameMetrics::video(
+                        render_ms, started, before, sink.video_write_time(),
+                    );
+                    metrics.dropped_frames = v_idx - previous;
                     v_idx += 1;
                     frames_c.store(v_idx, Ordering::Relaxed);
                     let ref_video_us =
@@ -1534,8 +1872,11 @@ pub fn start_capture_with_framing_and_container(
                         let pcm = wa.read_stereo_48k_pcm(resample_stereo_i16);
                         if !pcm.is_empty() {
                             sink.push_audio_i16_le_with_pts(&pcm, ref_video_us)?;
+                        } else if a_fmt.is_some() {
+                            metrics.audio_underruns += 1;
                         }
                     }
+                    if let Some(session) = perf.as_mut() { session.frame(metrics); }
                     for (idx, cap) in extra_caps.iter().enumerate() {
                         if let Some(c) = cap {
                             let pcm = c.read_pcm();
@@ -1550,19 +1891,31 @@ pub fn start_capture_with_framing_and_container(
                     .map(|controller| controller.recorded_duration())
                     .unwrap_or_default();
                 if v_idx == 0 {
+                    let render = Instant::now();
                     grab_into(&mut bgra, 0)?;
+                    let render_ms = render.elapsed().as_secs_f64() * 1000.0;
+                    let before = sink.video_write_time();
+                    let started = Instant::now();
                     sink.push_bgra(&bgra)?;
+                    if let Some(session) = perf.as_mut() {
+                        session.frame(crate::capture_performance::FrameMetrics::video(
+                            render_ms, started, before, sink.video_write_time(),
+                        ));
+                    }
                     v_idx = 1;
                     frames_c.store(1, Ordering::Relaxed);
                 }
                 let final_target = cfr_final_frame_target(final_elapsed.as_nanos(), fps_num, fps_den);
+                if let Some(session) = perf.as_mut() {
+                    session.tail(final_target.saturating_sub(v_idx), 0);
+                }
                 while v_idx < final_target {
                     sink.push_duplicate_frame()?;
                     v_idx += 1;
                     frames_c.store(v_idx, Ordering::Relaxed);
                 }
             } else {
-                let mut pending: Option<(Vec<u8>, u64)> = None;
+                let mut pending: Option<(Vec<u8>, u64, f64, u64)> = None;
                 let mut last_capture_ns: u128 = 0;
                 while !stop_c.load(Ordering::Relaxed) {
                     if pending.is_some()
@@ -1595,11 +1948,16 @@ pub fn start_capture_with_framing_and_container(
                         elapsed.as_micros() as u64
                     };
                     last_capture_ns = elapsed.as_nanos();
+                    let render = Instant::now();
                     grab_into(&mut bgra, capture_pts_us / 1_000)?;
+                    let render_ms = render.elapsed().as_secs_f64() * 1000.0;
+                    let mut underruns = 0;
                     if let Some(ref wa) = wasapi {
                         let pcm = wa.read_stereo_48k_pcm(resample_stereo_i16);
                         if !pcm.is_empty() {
                             sink.push_audio_i16_le_with_pts(&pcm, capture_pts_us)?;
+                        } else if a_fmt.is_some() {
+                            underruns += 1;
                         }
                     }
                     for (idx, cap) in extra_caps.iter().enumerate() {
@@ -1610,11 +1968,20 @@ pub fn start_capture_with_framing_and_container(
                             }
                         }
                     }
-                    if let Some((prev_bgra, prev_pts_us)) =
-                        pending.replace((bgra.clone(), capture_pts_us))
+                    if let Some((prev_bgra, prev_pts_us, render_ms, underruns)) =
+                        pending.replace((bgra.clone(), capture_pts_us, render_ms, underruns))
                     {
                         let dur_us = capture_pts_us.saturating_sub(prev_pts_us).max(1_000);
+                        let before = sink.video_write_time();
+                        let started = Instant::now();
                         sink.push_bgra_vfr(&prev_bgra, prev_pts_us, dur_us)?;
+                        if let Some(session) = perf.as_mut() {
+                            let mut metrics = crate::capture_performance::FrameMetrics::video(
+                                render_ms, started, before, sink.video_write_time(),
+                            );
+                            metrics.audio_underruns = underruns;
+                            session.frame(metrics);
+                        }
                         v_idx += 1;
                         frames_c.store(v_idx, Ordering::Relaxed);
                     }
@@ -1624,26 +1991,49 @@ pub fn start_capture_with_framing_and_container(
                     .map(|controller| controller.recorded_duration().as_micros() as u64)
                     .unwrap_or_else(|_| start_time.elapsed().as_micros() as u64);
                 if pending.is_none() {
+                    let started = Instant::now();
                     grab_into(&mut bgra, 0)?;
-                    pending = Some((bgra.clone(), 0));
+                    pending = Some((bgra.clone(), 0, started.elapsed().as_secs_f64() * 1000.0, 0));
                 }
-                if let Some((last_bgra, last_pts_us)) = pending {
+                if let Some((last_bgra, last_pts_us, render_ms, underruns)) = pending {
                     let dur_us = end_us.saturating_sub(last_pts_us).max(min_frame_us);
+                    let before = sink.video_write_time();
+                    let started = Instant::now();
                     sink.push_bgra_vfr(&last_bgra, last_pts_us, dur_us)?;
+                    if let Some(session) = perf.as_mut() {
+                        let mut metrics = crate::capture_performance::FrameMetrics::video(
+                            render_ms, started, before, sink.video_write_time(),
+                        );
+                        metrics.audio_underruns = underruns;
+                        session.frame(metrics);
+                    }
                     v_idx += 1;
                     frames_c.store(v_idx, Ordering::Relaxed);
                 }
             }
-            sink.finish()?;
             let duration_ms = pause_c
                 .lock()
                 .map(|controller| controller.recorded_duration().as_millis() as u64)
                 .unwrap_or_else(|_| start_time.elapsed().as_millis() as u64);
+            finish_capture(sink, &out_c, "recording", v_idx, duration_ms, primary_audio)?;
+            if let Some(session) = perf.as_mut() {
+                session.finish(Some(&out_c));
+            }
+            let fallback_suffix = active_fallback
+                .as_deref()
+                .map(|r| format!(" [fallback: {r}]"))
+                .unwrap_or_default();
             Ok(CaptureSummary {
                 output: out_c,
                 frames: v_idx,
                 duration_ms,
-                backend: format!("Win32 Capture + WASAPI + Owned Rust {}", container.label()),
+                backend: format!(
+                    "Win32 {} (cursor {}){} + WASAPI + Owned Rust {}",
+                    active_method.label(),
+                    if capture_cursor { "on" } else { "off" },
+                    fallback_suffix,
+                    container.label()
+                ),
             })
         });
         let handle = CaptureHandle {
@@ -1679,7 +2069,8 @@ pub fn start_capture_with_framing_and_container(
         sink.enable_hardware_transforms()?;
 
         // Prefer true zero-copy WGC -> GPU ID3D11VideoProcessor (BGRA->NV12/P010)
-        // -> Hardware Media Foundation MFT whenever no CPU crop or live VSR is active.
+        // -> Hardware Media Foundation MFT whenever the selected method allows WGC
+        // and no CPU crop or live VSR is active.
         let mf_pix = match video.pixel_format {
             disc_os_ffi::encode_settings::EncodePixelFormat::P010 => {
                 disc_os_ffi::media_mf::PixelFormat::P010
@@ -1688,23 +2079,39 @@ pub fn start_capture_with_framing_and_container(
                 disc_os_ffi::media_mf::PixelFormat::Nv12
             }
         };
-        let mut wgc_zerocopy = if custom_grab.is_none() && !use_live_vsr {
-            ffi::WgcZeroCopyPipeline::open_for_sink_writer(
+        let allow_wgc = matches!(
+            capture_method,
+            cd::WindowCaptureMethod::Auto | cd::WindowCaptureMethod::Wgc
+        );
+        let allow_dxgi = matches!(
+            capture_method,
+            cd::WindowCaptureMethod::Auto | cd::WindowCaptureMethod::DxgiDwm
+        );
+        let mut wgc_zerocopy = if allow_wgc && custom_grab.is_none() && !use_live_vsr {
+            ffi::WgcZeroCopyPipeline::open_for_sink_writer_with_cursor(
                 hwnd,
                 &mut sink,
                 w as u32,
                 h as u32,
                 fps,
                 mf_pix,
+                capture_cursor,
             )
             .ok()
         } else {
             None
         };
+        // Persistent WGC CPU-readback fallback when WGC is selected or Auto but zero-copy
+        // GPU path is unavailable (for example, when live VSR is active or hardware MFT rejected D3D11).
+        let mut wgc_cpu = if wgc_zerocopy.is_none() && allow_wgc && custom_grab.is_none() {
+            ffi::WgcSession::open_with_cursor(hwnd, capture_cursor).ok()
+        } else {
+            None
+        };
 
-        // Fallback to DXGI Desktop Duplication / Region Capture / PrintWindow when
-        // WGC zero-copy isn't active.
-        let mut dxgi = if wgc_zerocopy.is_none() {
+        // Fallback to DXGI Desktop Duplication / Region Capture / PrintWindow / BitBlt when
+        // WGC isn't active or another method was chosen.
+        let mut dxgi = if wgc_zerocopy.is_none() && wgc_cpu.is_none() && allow_dxgi {
             match dxgi_display_index {
                 Some(0) => ffi::DxgiDuplicator::open().ok(),
                 Some(idx) => ffi::DxgiDuplicator::open_at(idx).ok(),
@@ -1713,17 +2120,18 @@ pub fn start_capture_with_framing_and_container(
         } else {
             None
         };
-        let backend = if wgc_zerocopy.is_some() {
-            "WGC Zero-Copy D3D11 GPU VideoProcessor -> Hardware Media Foundation"
-        } else if custom_grab.is_some() {
-            "Win32 Region Capture (DPI/Crop Framed) + WASAPI Loopback + Media Foundation H.264/AAC"
+        let cursor_tag = if capture_cursor { "cursor on" } else { "cursor off" };
+        let mut used_wgc_zerocopy = false;
+        let mut active_method = if wgc_zerocopy.is_some() || wgc_cpu.is_some() {
+            cd::WindowCaptureMethod::Wgc
         } else if dxgi.is_some() {
-            "DXGI Desktop Duplication (D3D11) + WASAPI Loopback + Media Foundation H.264/AAC"
-        } else if hwnd > 0 {
-            "Win32 Window Capture + WASAPI Loopback + Media Foundation H.264/AAC"
+            cd::WindowCaptureMethod::DxgiDwm
         } else {
-            "Win32 Display Capture + WASAPI Loopback + Media Foundation H.264/AAC"
+            capture_method
+                .resolve_for_target(custom_grab.is_none() && hwnd > 0)
+                .0
         };
+        let mut active_fallback: Option<String> = None;
 
         let wasapi = ffi::WasapiLoopback::open();
 
@@ -1732,6 +2140,7 @@ pub fn start_capture_with_framing_and_container(
         sink.configure_video(&video)?;
         sink.configure_audio_tracks(&audio)?;
         sink.begin_writing()?;
+        let mut journal = crate::recording_recovery_prompt::Recording::start(&out_c, container.key());
 
         let mut raw_bgra = vec![0u8; grab_w * grab_h * 4];
         let mut bgra = vec![0u8; w * h * 4];
@@ -1753,6 +2162,13 @@ pub fn start_capture_with_framing_and_container(
             let prime_dst = if live_vsr.is_some() { &mut raw_bgra } else { &mut bgra };
             let (pw, ph) = if live_vsr.is_some() { (grab_w, grab_h) } else { (w, h) };
             if let Ok(true) = d.acquire_bgra(100, pw, ph, prime_dst) {
+                if capture_cursor {
+                    let (ox, oy) = dxgi_display_index
+                        .and_then(ffi::display_at)
+                        .map(|disp| (disp.left, disp.top))
+                        .unwrap_or((0, 0));
+                    let _ = ffi::composite_cursor_on_bgra(prime_dst, pw, ph, ox, oy);
+                }
                 have_frame = true;
             }
         }
@@ -1787,6 +2203,8 @@ pub fn start_capture_with_framing_and_container(
                     match zc.write_next_to_sink_writer(&sink, v_ts, v_dur) {
                         Ok(true) => {
                             wrote_gpu = true;
+                            used_wgc_zerocopy = true;
+                            active_method = cd::WindowCaptureMethod::Wgc;
                             have_frame = true;
                         }
                         Ok(false) => {}
@@ -1802,23 +2220,97 @@ pub fn start_capture_with_framing_and_container(
                     let (tw, th) = if live_vsr.is_some() { (grab_w, grab_h) } else { (w, h) };
 
                     if let Some(grab) = custom_grab {
-                        let (gw, gh, raw) = cd::capture_region_bgra(grab)?;
-                        let copy_w = tw.min(gw);
-                        let copy_h = th.min(gh);
+                        let captured = cd::capture_region_bgra_with_options(grab, capture_options)?;
+                        active_method = captured.method_used;
+                        if captured.fallback_reason.is_some() {
+                            active_fallback = captured.fallback_reason;
+                        }
+                        let copy_w = tw.min(captured.width);
+                        let copy_h = th.min(captured.height);
                         for row in 0..copy_h {
-                            let src_start = row * gw * 4;
+                            let src_start = row * captured.width * 4;
                             let dst_start = row * tw * 4;
                             grab_dst[dst_start..dst_start + copy_w * 4]
-                                .copy_from_slice(&raw[src_start..src_start + copy_w * 4]);
+                                .copy_from_slice(&captured.bgra[src_start..src_start + copy_w * 4]);
                         }
-                    } else if let Some(ref mut d) = dxgi {
-                        match d.acquire_bgra(timeout_ms, tw, th, grab_dst) {
+                    } else if let Some(ref mut wgc) = wgc_cpu {
+                        let wait_ms = if have_frame { 0 } else { 400 };
+                        match wgc.next_bgra_wait(wait_ms, tw, th, grab_dst) {
                             Ok(true) => {
+                                if capture_cursor && !wgc.cursor_control_supported() {
+                                    let (ox, oy) = match ffi::display_index_for_hwnd(hwnd) {
+                                        Some(idx) => ffi::display_at(idx)
+                                            .map(|d| (d.left, d.top))
+                                            .unwrap_or((0, 0)),
+                                        None => ffi::window_bounds(hwnd)
+                                            .map(|r| (r.x, r.y))
+                                            .unwrap_or((0, 0)),
+                                    };
+                                    let _ = ffi::composite_cursor_on_bgra(grab_dst, tw, th, ox, oy);
+                                }
+                                active_method = cd::WindowCaptureMethod::Wgc;
                                 have_frame = true;
                             }
                             Ok(false) => {
                                 if !have_frame {
-                                    let _ = ffi::capture_window_bgra(hwnd, tw as i32, th as i32, grab_dst);
+                                    if let Ok((used, reason)) = ffi::capture_window_bgra_with_options(
+                                        hwnd,
+                                        tw as i32,
+                                        th as i32,
+                                        grab_dst,
+                                        capture_options,
+                                    ) {
+                                        active_method = used;
+                                        if reason.is_some() {
+                                            active_fallback = reason;
+                                        }
+                                    }
+                                    have_frame = true;
+                                }
+                            }
+                            Err(_) => {
+                                wgc_cpu = None;
+                                if let Ok((used, reason)) = ffi::capture_window_bgra_with_options(
+                                    hwnd,
+                                    tw as i32,
+                                    th as i32,
+                                    grab_dst,
+                                    capture_options,
+                                ) {
+                                    active_method = used;
+                                    if reason.is_some() {
+                                        active_fallback = reason;
+                                    }
+                                }
+                            }
+                        }
+                    } else if let Some(ref mut d) = dxgi {
+                        match d.acquire_bgra(timeout_ms, tw, th, grab_dst) {
+                            Ok(true) => {
+                                if capture_cursor {
+                                    let (ox, oy) = dxgi_display_index
+                                        .and_then(ffi::display_at)
+                                        .map(|disp| (disp.left, disp.top))
+                                        .unwrap_or((0, 0));
+                                    let _ = ffi::composite_cursor_on_bgra(grab_dst, tw, th, ox, oy);
+                                }
+                                active_method = cd::WindowCaptureMethod::DxgiDwm;
+                                have_frame = true;
+                            }
+                            Ok(false) => {
+                                if !have_frame {
+                                    if let Ok((used, reason)) = ffi::capture_window_bgra_with_options(
+                                        hwnd,
+                                        tw as i32,
+                                        th as i32,
+                                        grab_dst,
+                                        capture_options,
+                                    ) {
+                                        active_method = used;
+                                        if reason.is_some() {
+                                            active_fallback = reason;
+                                        }
+                                    }
                                     have_frame = true;
                                 }
                             }
@@ -1832,7 +2324,17 @@ pub fn start_capture_with_framing_and_container(
                             Err(_) => {}
                         }
                     } else {
-                        ffi::capture_window_bgra(hwnd, tw as i32, th as i32, grab_dst)?;
+                        let (used, reason) = ffi::capture_window_bgra_with_options(
+                            hwnd,
+                            tw as i32,
+                            th as i32,
+                            grab_dst,
+                            capture_options,
+                        )?;
+                        active_method = used;
+                        if reason.is_some() {
+                            active_fallback = reason;
+                        }
                     }
 
                     if let Some(ref mut vsr) = live_vsr {
@@ -1891,15 +2393,42 @@ pub fn start_capture_with_framing_and_container(
         sink.finalize()?;
         // Tag audio track with ISO 639-2 language code via mp4_mux
         tag_captured_mp4(&out_c);
+        journal.finish();
         let duration_ms = pause_c
             .lock()
             .map(|controller| controller.recorded_duration().as_millis() as u64)
             .unwrap_or_else(|_| start_time.elapsed().as_millis() as u64);
+        let fallback_suffix = active_fallback
+            .as_deref()
+            .map(|r| format!(" [fallback: {r}]"))
+            .unwrap_or_default();
+        let backend = if used_wgc_zerocopy && active_method == cd::WindowCaptureMethod::Wgc {
+            format!("WGC Zero-Copy D3D11 GPU VideoProcessor ({cursor_tag}) -> Hardware Media Foundation")
+        } else if custom_grab.is_some() {
+            format!(
+                "Win32 Region {} ({cursor_tag}){} + WASAPI Loopback + Media Foundation H.264/AAC",
+                active_method.label(),
+                fallback_suffix
+            )
+        } else if active_method == cd::WindowCaptureMethod::Wgc {
+            format!("WGC ({cursor_tag}){} + WASAPI Loopback + Media Foundation H.264/AAC", fallback_suffix)
+        } else if active_method == cd::WindowCaptureMethod::DxgiDwm {
+            format!(
+                "DXGI Desktop Duplication ({cursor_tag}){} + WASAPI Loopback + Media Foundation H.264/AAC",
+                fallback_suffix
+            )
+        } else {
+            format!(
+                "Win32 {} ({cursor_tag}){} + WASAPI Loopback + Media Foundation H.264/AAC",
+                active_method.label(),
+                fallback_suffix
+            )
+        };
         Ok(ffi::CaptureSummary {
             output: out_c,
             frames: v_idx,
             duration_ms,
-            backend: backend.into(),
+            backend,
         })
     });
     let worker = thread::spawn(move || -> R<CaptureSummary> {
@@ -1921,6 +2450,44 @@ pub fn start_capture_with_framing_and_container(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn post_save_verification_checks_finalized_capture_frames_without_blocking_the_save() {
+        use crate::container_recording::{ContainerEncodeOptions, ContainerMediaSink, RecordingContainer};
+        use crate::post_save_verification::operation;
+        use serde_json::json;
+
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("capture-verification");
+        for (container, file, submitted) in [
+            (RecordingContainer::Mp4, "full.mp4", 5),
+            (RecordingContainer::Matroska, "full.mkv", 5),
+            (RecordingContainer::Mp4, "short.mp4", 6),
+        ] {
+            let output = data.path.join(file);
+            let options = ContainerEncodeOptions::basic_default(container, 64, 48, (10, 1), 256, None);
+            let mut sink = ContainerMediaSink::create(&output, options).unwrap();
+            let picture = vec![128; 64 * 48 * 4];
+            for _ in 0..5 {
+                sink.push_bgra(&picture).unwrap();
+            }
+            // A missing frame is shorter than the default runtime tolerance.
+            // The exact submission count must still expose the short save.
+            finish_capture(sink, &output, "capture", submitted, submitted * 100, false).unwrap();
+            assert!(output.is_file());
+            let listing = operation(&json!({"action": "list"})).unwrap();
+            let record = listing["records"].as_array().unwrap().iter()
+                .find(|r| r["output"] == json!(output)).unwrap();
+            assert!(record["source"].is_null());
+            let expected_status = if submitted == 5 { "passed" } else { "issues" };
+            let full = operation(&json!({"action": "reverify", "id": record["id"]})).unwrap();
+            assert_eq!(record["status"], expected_status, "{full}");
+            assert_eq!(full["status"], expected_status, "{full}");
+            assert_eq!(full["capture"]["frames"], submitted);
+            assert_eq!(full["checks"][0]["measured"], 5);
+            assert!(full["quality"].is_null());
+        }
+    }
 
     #[test]
     fn bgra_to_nv12_converts_pure_colors() {
@@ -2005,6 +2572,8 @@ mod tests {
             region: Some((40, 20, 800, 600)),
             region_mode: crate::capture_select::RegionMode::Manual,
             dpi_framing: true,
+            window_method: disc_os_ffi::capture_devices::WindowCaptureMethod::Auto,
+            capture_cursor: true,
         };
         let plan = resolve_recording_plan(&picked, &framing, &displays, &[]).unwrap();
         assert_eq!(plan.scope.x, 1920);
@@ -2053,6 +2622,8 @@ mod tests {
                 region: None,
                 region_mode: crate::capture_select::RegionMode::Manual,
                 dpi_framing: true,
+                window_method: disc_os_ffi::capture_devices::WindowCaptureMethod::Auto,
+                capture_cursor: true,
             },
             &displays,
             &[],
@@ -2073,6 +2644,8 @@ mod tests {
                     region: Some((rx, ry, rw, rh)),
                     region_mode: crate::capture_select::RegionMode::Manual,
                     dpi_framing: true,
+                    window_method: disc_os_ffi::capture_devices::WindowCaptureMethod::Auto,
+                    capture_cursor: true,
                 },
                 &displays,
                 &[],
@@ -2096,6 +2669,8 @@ mod tests {
                 region: None,
                 region_mode: crate::capture_select::RegionMode::Manual,
                 dpi_framing: false,
+                window_method: disc_os_ffi::capture_devices::WindowCaptureMethod::Auto,
+                capture_cursor: true,
             },
             &displays,
             &[],
@@ -2117,6 +2692,8 @@ mod tests {
                 region: None,
                 region_mode: crate::capture_select::RegionMode::Ai,
                 dpi_framing: true,
+                window_method: disc_os_ffi::capture_devices::WindowCaptureMethod::Auto,
+                capture_cursor: true,
             },
             &displays,
             &[],
@@ -2154,6 +2731,8 @@ mod tests {
                 region: Some((99999, 99999, 5, 5)),
                 region_mode: crate::capture_select::RegionMode::Manual,
                 dpi_framing: true,
+                window_method: disc_os_ffi::capture_devices::WindowCaptureMethod::Auto,
+                capture_cursor: true,
             },
             &displays,
             &[],
@@ -2198,6 +2777,8 @@ mod tests {
                 region: None,
                 region_mode: crate::capture_select::RegionMode::Ai,
                 dpi_framing: true,
+                window_method: disc_os_ffi::capture_devices::WindowCaptureMethod::Auto,
+                capture_cursor: true,
             },
             &neg_displays,
             &[],
@@ -2304,6 +2885,7 @@ mod tests {
                     }
                     Ok(vec![0u8; 4 * 4 * 4])
                 },
+                None,
             )
         });
 
@@ -2408,5 +2990,48 @@ mod tests {
             let expected = ((c as i16) + 1) * 1500;
             assert!((dst[200 * 8 + c] - expected).abs() <= 1, "channel {c} drifted");
         }
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn sources_from_inventory_reuses_displays_and_windows_with_headless_fallback() {
+        let empty = sources_from_inventory(&[], &[]);
+        assert_eq!(empty.len(), 1);
+        assert_eq!(empty[0].id, "screen:0");
+        assert_eq!(empty[0].label, "Primary Display");
+        assert_eq!(empty[0].hwnd, 0);
+
+        let displays = vec![crate::capture_select::DisplayRecord {
+            id: "x11-output-0".into(),
+            index: 0,
+            name: "DP-1".into(),
+            x: 0,
+            y: 0,
+            width: 1920,
+            height: 1080,
+            primary: true,
+            scale_percent: 100,
+            dpi_x1000: 96_000,
+            bounds_are_logical: false,
+        }];
+        let windows = vec![crate::capture_select::WindowRecord {
+            id: 42,
+            title: "Preview".into(),
+            pid: 7,
+            x: 10,
+            y: 20,
+            width: 800,
+            height: 600,
+            visible: true,
+            monitor_index: Some(0),
+        }];
+        let populated = sources_from_inventory(&displays, &windows);
+        assert_eq!(populated.len(), 2);
+        assert_eq!(populated[0].id, "monitor:0");
+        assert_eq!(populated[0].label, "DP-1");
+        assert_eq!(populated[0].hwnd, 0);
+        assert_eq!(populated[1].id, "hwnd:42");
+        assert_eq!(populated[1].label, "Preview");
+        assert_eq!(populated[1].hwnd, 42);
     }
 }

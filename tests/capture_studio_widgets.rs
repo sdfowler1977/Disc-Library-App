@@ -4,6 +4,9 @@
 //! the uncapped rate controls, the live record, stream and replay-save state,
 //! the configurable macro grid, the tally, the playbook and the instant clip.
 
+#[path = "support/scene_audio.rs"]
+mod scene_audio;
+
 use disc_library::capture_studio_widgets;
 
 use capture_studio_widgets::{
@@ -46,12 +49,12 @@ fn mode_node_of(tree: &Value) -> &Value {
                 .and_then(|properties| properties.get("modes"))
                 .and_then(|modes| modes.as_array())
                 .map(|modes| {
-                    modes.iter().any(|mode| mode == "basic")
+                    modes.iter().any(|mode| mode == "standard")
                         && modes.iter().any(|mode| mode == "professional")
                 })
                 .unwrap_or(false)
         })
-        .expect("the declaration carries a Basic and Professional mode state")
+        .expect("the declaration carries a Standard and Professional mode state")
 }
 
 /// The sorted strings of a flat string array.
@@ -312,10 +315,7 @@ fn both_declarations_carry_basic_and_professional_mode_states() {
             .iter()
             .filter_map(|state| state.as_str())
             .collect();
-        assert!(
-            matrix.contains(&"basic"),
-            "{widget} state matrix carries basic"
-        );
+        assert!(matrix.contains(&"standard"), "{widget} state matrix carries standard");
         assert!(
             matrix.contains(&"professional"),
             "{widget} state matrix carries professional"
@@ -333,7 +333,7 @@ fn both_declarations_carry_basic_and_professional_mode_states() {
             .get("children")
             .and_then(|v| v.as_array())
             .expect("the mode state carries toggles");
-        for mode in ["basic", "professional"] {
+        for mode in ["standard", "professional"] {
             let carried = children.iter().any(|child| {
                 child
                     .get("properties")
@@ -524,7 +524,7 @@ fn the_label_rule_finds_every_forbidden_token() {
         "Constant Frame Rate",
         "Multi-track Audio",
         "Scene Transition",
-        "Basic Mode",
+        "Standard Mode",
         "Professional Mode",
         "Record",
         "Stream",
@@ -615,32 +615,46 @@ fn the_source_selector_selects_by_name_index_and_wraps() {
     // The source family vocabulary is the declaration's vocabulary.
     assert_eq!(SourceKind::Screen.label(), "screen");
     assert_eq!(SourceKind::Window.label(), "window");
+    assert_eq!(SourceKind::GameCapture.label(), "game_capture");
     assert_eq!(SourceKind::Camera.label(), "camera");
     assert_eq!(SourceKind::Microphone.label(), "microphone");
     assert_eq!(SourceKind::Media.label(), "media");
+    assert_eq!(SourceKind::Image.label(), "image");
+    assert_eq!(SourceKind::Text.label(), "text");
+    assert_eq!(SourceKind::Browser.label(), "browser");
     assert_eq!(SourceKind::Sdi.label(), "sdi");
     assert_eq!(SourceKind::Color.label(), "color");
+    assert_eq!(SourceKind::WebPage.label(), "web_page");
     assert_eq!(SourceKind::parse("screen"), Some(SourceKind::Screen));
+    assert_eq!(SourceKind::parse("game_capture"), Some(SourceKind::GameCapture));
+    assert_eq!(SourceKind::parse("image"), Some(SourceKind::Image));
+    assert_eq!(SourceKind::parse("text"), Some(SourceKind::Text));
+    assert_eq!(SourceKind::parse("browser"), Some(SourceKind::Browser));
     assert_eq!(SourceKind::parse("sdi"), Some(SourceKind::Sdi));
+    assert_eq!(SourceKind::parse("web_page"), Some(SourceKind::WebPage));
+    assert_eq!(SourceKind::parse("web-page"), Some(SourceKind::WebPage));
     assert_eq!(SourceKind::parse("hue"), None);
     let mut studio = CaptureStudioState::new();
-    assert_eq!(studio.source_count(), 7);
+    assert_eq!(studio.source_count(), 12);
     assert_eq!(studio.selected_source().name, "Screen");
     studio
         .select_source_named("Camera")
         .expect("the source is taken");
     assert_eq!(studio.selected_source().name, "Camera");
-    studio.select_source(5).expect("the source is taken");
+    studio.select_source(9).expect("the source is taken");
     assert_eq!(studio.selected_source().name, "SDI");
-    assert_eq!(studio.selected_source_index(), 5);
+    assert_eq!(studio.selected_source_index(), 9);
     studio.select_next_source().expect("the source is taken");
     assert_eq!(studio.selected_source().name, "Color");
+    studio.select_next_source().expect("the source is taken");
+    assert_eq!(studio.selected_source().name, "Web Page");
+    assert_eq!(studio.selected_source().kind, SourceKind::WebPage);
     studio.select_next_source().expect("the source wraps");
     assert_eq!(studio.selected_source().name, "Screen");
     studio
         .select_previous_source()
         .expect("the source is taken");
-    assert_eq!(studio.selected_source().name, "Color");
+    assert_eq!(studio.selected_source().name, "Web Page");
     let error = studio.select_source(99).expect_err("the index is refused");
     assert!(matches!(error, BindingError::Engine { .. }));
     let error = studio
@@ -719,61 +733,34 @@ fn the_frame_rate_and_bitrate_carry_no_ceiling() {
 fn basic_mode_holds_the_capture_controls() {
     let mut studio = CaptureStudioState::new();
     assert_eq!(studio.mode(), ProductMode::Professional);
-    studio.set_mode(ProductMode::Basic);
-    assert_eq!(studio.mode(), ProductMode::Basic);
-    // Every control the engine holds is refused in Basic mode.
-    assert!(matches!(
-        studio.set_frame_rate(60),
-        Err(BindingError::Engine { .. })
-    ));
-    assert!(matches!(
-        studio.set_bitrate_kbps(12_000),
-        Err(BindingError::Engine { .. })
-    ));
-    assert!(matches!(
-        studio.set_codec(VideoCodec::Av1),
-        Err(BindingError::Engine { .. })
-    ));
-    assert!(matches!(
-        studio.set_constant_frame_rate(true),
-        Err(BindingError::Engine { .. })
-    ));
-    assert!(matches!(
-        studio.set_multi_track_audio(true),
-        Err(BindingError::Engine { .. })
-    ));
-    assert!(matches!(
-        studio.set_transition(SceneTransition::Fade),
-        Err(BindingError::Engine { .. })
-    ));
-    assert!(matches!(
-        studio.select_source(1),
-        Err(BindingError::Engine { .. })
-    ));
-    assert!(matches!(
-        studio.select_source_named("Camera"),
-        Err(BindingError::Engine { .. })
-    ));
-    assert!(matches!(
-        studio.select_next_source(),
-        Err(BindingError::Engine { .. })
-    ));
-    assert!(matches!(
-        studio.select_previous_source(),
-        Err(BindingError::Engine { .. })
-    ));
-    // The live operations and the mode itself stay open in Basic mode.
+    studio.set_mode(ProductMode::Standard);
+    assert_eq!(studio.mode(), ProductMode::Standard);
+    // Standard Mode provides automated defaults while keeping 100% of studio
+    // capture controls accessible and tunable.
+    studio.set_frame_rate(60).expect("rate tunable in Standard Mode");
+    studio.set_bitrate_kbps(12_000).expect("bitrate tunable in Standard Mode");
+    studio.set_codec(VideoCodec::Av1).expect("codec tunable in Standard Mode");
+    studio.set_constant_frame_rate(true).expect("CFR tunable in Standard Mode");
+    studio.set_multi_track_audio(true).expect("multi-track audio tunable in Standard Mode");
+    studio.set_transition(SceneTransition::Fade).expect("transition tunable in Standard Mode");
+    studio.select_source(1).expect("source index tunable in Standard Mode");
+    studio.select_source_named("Camera").expect("source name tunable in Standard Mode");
+    studio.select_next_source().expect("next source tunable in Standard Mode");
+    studio.select_previous_source().expect("previous source tunable in Standard Mode");
+    // Live operations stay open in Standard Mode.
     studio.start_recording().expect("the capture starts");
     studio.stop_recording().expect("the capture stops");
     studio.start_streaming().expect("the stream starts");
     studio.stop_streaming().expect("the stream stops");
-    // Professional mode carries the controls again.
+    // Professional Mode carries the controls as well and preserves tuned state.
     studio.set_mode(ProductMode::Professional);
     studio.set_frame_rate(60).expect("the rate is accepted");
     studio
         .set_codec(VideoCodec::Av1)
         .expect("the codec is accepted");
     studio.select_source(2).expect("the source is taken");
+    assert_eq!(studio.selected_source().name, "Game Capture");
+    studio.select_source(3).expect("the source is taken");
     assert_eq!(studio.frame_rate(), 60);
     assert_eq!(studio.codec(), VideoCodec::Av1);
     assert_eq!(studio.selected_source().name, "Camera");
@@ -961,8 +948,17 @@ fn the_studio_binding_answers_every_command_it_declares() {
         studio
             .run_command("rescan_sources", None)
             .expect("the command lands"),
-        StudioCommandOutcome::SourcesRescanned { count: 7 }
+        StudioCommandOutcome::SourcesRescanned { count: 12 }
     ));
+    assert_eq!(
+        studio
+            .run_command("configure_web_page", Some("data:text/html,<body>hi</body>"))
+            .expect("the command lands"),
+        StudioCommandOutcome::WebPageConfigured {
+            name: "Web Page".to_owned(),
+            url: "data:text/html,<body>hi</body>".to_owned(),
+        }
+    );
     assert_eq!(
         studio
             .run_command("select_codec", Some("av1"))
@@ -1332,19 +1328,20 @@ fn the_pad_binding_answers_its_commands_and_forwards_the_studios() {
 
 #[test]
 fn the_product_modes_parse_and_label() {
-    assert_eq!(ProductMode::parse("basic"), Some(ProductMode::Basic));
+    assert_eq!(ProductMode::parse("standard"), Some(ProductMode::Standard));
+    assert_eq!(ProductMode::parse("basic"), Some(ProductMode::Standard));
     assert_eq!(
         ProductMode::parse("professional"),
         Some(ProductMode::Professional)
     );
     assert_eq!(ProductMode::parse("idle"), None);
-    assert_eq!(ProductMode::Basic.label(), "Basic");
+    assert_eq!(ProductMode::Standard.label(), "Standard");
     assert_eq!(ProductMode::Professional.label(), "Professional");
     // The pad carries the mode state too.
     let mut pad = StreamDeckPadState::new();
     assert_eq!(pad.mode(), ProductMode::Professional);
-    pad.set_mode(ProductMode::Basic);
-    assert_eq!(pad.mode(), ProductMode::Basic);
+    pad.set_mode(ProductMode::Standard);
+    assert_eq!(pad.mode(), ProductMode::Standard);
 }
 
 #[test]
@@ -1352,7 +1349,7 @@ fn the_widget_identities_and_fields_are_the_declared_ones() {
     assert_eq!(CAPTURE_STUDIO_WIDGET, "widget.disc-library.capture-studio");
     assert_eq!(
         STREAM_DECK_PAD_WIDGET,
-        "widget.disc-library.stream-deck-pad"
+        "widget.disc-library.macro-pad"
     );
     assert_eq!(
         CAPTURE_STUDIO_DOCUMENT_PATH,
@@ -1360,9 +1357,12 @@ fn the_widget_identities_and_fields_are_the_declared_ones() {
     );
     assert_eq!(
         STREAM_DECK_PAD_DOCUMENT_PATH,
-        "design/widgets/widget.disc-library.stream-deck-pad.dzv3"
+        "design/widgets/widget.disc-library.macro-pad.dzv3"
     );
-    assert_eq!(CAPTURE_STUDIO_FIELDS, ["frame_rate", "bitrate"]);
+    assert_eq!(
+        CAPTURE_STUDIO_FIELDS,
+        ["frame_rate", "bitrate", "web_page_url"]
+    );
     // The declared text fields bind the declared fields.
     let document: Value = serde_json::from_str(CAPTURE_STUDIO_SOURCE).expect("parses");
     let mut fields = Vec::new();
@@ -1388,6 +1388,7 @@ fn the_widget_identities_and_fields_are_the_declared_ones() {
     // The command surfaces are the declared ones.
     for command in [
         "select_source",
+        "configure_web_page",
         "select_codec",
         "set_constant_frame_rate",
         "set_multi_track_audio",
@@ -1472,6 +1473,25 @@ fn verify_mp4_playback(path: &std::path::Path) {
         "media output is empty: {}",
         path.display()
     );
+    #[cfg(windows)]
+    {
+        // Exercise the installed system decoder even on hosts without
+        // additional command line inspection tools. Decode to end of stream.
+        use disc_os_ffi::media_mf::{kind, ALL, C, V, VID};
+        let reader = C::reader(path).unwrap();
+        let info = reader.info().unwrap();
+        assert!(info.size.0 > 0 && info.size.1 > 0);
+        reader.select(ALL, false).unwrap();
+        reader.select(V, true).unwrap();
+        reader.set(V, &C::ty(VID, kind(u32::from_le_bytes(*b"NV12"))).unwrap()).unwrap();
+        let mut frames = 0;
+        loop {
+            let (sample, _, flags) = reader.read(V).unwrap();
+            if !sample.is_null() { frames += 1; }
+            if flags & 2 != 0 { break; }
+        }
+        assert!(frames > 0, "No pictures in {}", path.display());
+    }
     // Always verify container structure, codec configuration, dimensions, and real
     // encoded sample payloads using our owned pure-Rust MP4 parser (R1).
     let tracks = disc_library::media_pipeline::mp4::read_tracks(path)
@@ -1487,6 +1507,7 @@ fn verify_mp4_playback(path: &std::path::Path) {
         video.height,
         path.display()
     );
+    assert_eq!(video.codec, "avc1");
     assert!(
         !video.sizes.is_empty() && !video.avcc_record.is_empty(),
         "video track carries no encoded samples or avcC config in {}",
@@ -1504,13 +1525,26 @@ fn verify_mp4_playback(path: &std::path::Path) {
 
     let mut decoder = disc_library::media_pipeline::h264::BaselineH264Decoder::from_avcc(
         &video.avcc_record,
-    ).expect("initialize clip decoder");
+    )
+    .expect("initialize clip decoder");
     for index in 0..video.sizes.len() {
         let sample = disc_library::media_pipeline::mp4::read_sample(&mut file, video, index)
             .expect("read saved clip sample");
-        decoder.decode_avcc_sample_checked(&sample)
+        decoder
+            .decode_avcc_sample_checked(&sample)
             .unwrap_or_else(|e| panic!("clip sample {index} failed to decode: {e}"));
+        assert_eq!((decoder.width(), decoder.height()), (video.width as usize, video.height as usize));
     }
+}
+
+fn parse_serve_port(line: &str) -> Option<u16> {
+    let trimmed = line.trim();
+    let after_scheme = trimmed
+        .strip_prefix("http://")
+        .or_else(|| trimmed.strip_prefix("https://"))?;
+    let host_port = after_scheme.split('/').next()?;
+    let (_, port_text) = host_port.rsplit_once(':')?;
+    port_text.parse::<u16>().ok().filter(|&p| p != 0)
 }
 
 fn start_serve_process(
@@ -1520,14 +1554,11 @@ fn start_serve_process(
     extra_env: &[(&str, &str)],
 ) -> (ChildGuard, u16, String) {
     use std::io::{BufRead, BufReader};
-    let port = std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port();
-    let mut cmd = std::process::Command::new(bin);
+    // Port 0 requests an atomic kernel-assigned ephemeral TCP port inside
+    // `--serve`, avoiding TOCTOU port races across concurrent widget tests.
+    let mut cmd = std::process::Command::new(workspace_binary::verified(bin));
     cmd.env("DISC_LIBRARY_DATA", data_dir)
-        .args(["--serve", &port.to_string()])
+        .args(["--serve", "0"])
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
     if let Some(dir) = cwd {
@@ -1570,8 +1601,22 @@ fn start_serve_process(
             .unwrap_or_default();
         panic!("--serve failed to advertise /mcp (got {line:?}, stderr={err:?})");
     }
+    let port = parse_serve_port(&line)
+        .unwrap_or_else(|| panic!("--serve advertised unparseable endpoint: {line:?}"));
     let key = std::fs::read_to_string(data_dir.join("server.key")).unwrap();
     (child, port, key.trim().to_owned())
+}
+
+fn drain_pipe<R: std::io::Read + Send + 'static>(
+    pipe: Option<R>,
+) -> Option<std::thread::JoinHandle<Vec<u8>>> {
+    pipe.map(|mut reader| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = reader.read_to_end(&mut buf);
+            buf
+        })
+    })
 }
 
 fn bounded_output(command: &mut std::process::Command) -> std::process::Output {
@@ -1580,38 +1625,93 @@ fn bounded_output(command: &mut std::process::Command) -> std::process::Output {
         .stderr(std::process::Stdio::piped())
         .spawn()
         .expect("spawn bounded command");
+    // Drain stdout and stderr concurrently while polling so output exceeding
+    // the OS pipe buffer never stalls the child until the 30-second deadline.
+    let stdout_drain = drain_pipe(child.stdout.take());
+    let stderr_drain = drain_pipe(child.stderr.take());
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
-    loop {
-        if child.try_wait().expect("poll bounded command").is_some() {
-            return child.wait_with_output().expect("collect bounded command");
+    let status = loop {
+        if let Some(status) = child.try_wait().expect("poll bounded command") {
+            break status;
         }
         if std::time::Instant::now() >= deadline {
             let _ = child.kill();
-            let output = child.wait_with_output().expect("collect timed out command");
-            panic!("command timed out: {}", String::from_utf8_lossy(&output.stderr));
+            let _ = child.wait();
+            let stdout = stdout_drain
+                .and_then(|h| h.join().ok())
+                .unwrap_or_default();
+            let stderr = stderr_drain
+                .and_then(|h| h.join().ok())
+                .unwrap_or_default();
+            panic!(
+                "command timed out: stderr={} stdout={}",
+                String::from_utf8_lossy(&stderr),
+                String::from_utf8_lossy(&stdout)
+            );
         }
         std::thread::sleep(std::time::Duration::from_millis(25));
+    };
+    let stdout = stdout_drain
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
+    let stderr = stderr_drain
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
+    std::process::Output {
+        status,
+        stdout,
+        stderr,
     }
 }
 
 fn rpc_call(port: u16, key: &str, method: &str, params: Value) -> Value {
+    // Keep the widget RPC deadline of 30 seconds for single-phase calls.
+    rpc_with_timeout(port, key, method, params, std::time::Duration::from_secs(30))
+}
+
+fn rpc_with_timeout(
+    port: u16,
+    key: &str,
+    method: &str,
+    params: Value,
+    timeout: std::time::Duration,
+) -> Value {
     use std::io::{Read, Write};
     let body = json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params}).to_string();
     let mut stream = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
-    stream
-        .set_read_timeout(Some(std::time::Duration::from_secs(30)))
-        .unwrap();
+    stream.set_read_timeout(Some(timeout)).unwrap();
     write!(
         stream,
-        "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {key}\r\nContent-Length: {}\r\n\r\n{body}",
+        "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {key}\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
         body.len()
     )
     .unwrap();
     let mut response = String::new();
-    stream.read_to_string(&mut response).unwrap();
+    stream
+        .read_to_string(&mut response)
+        .unwrap_or_else(|e| panic!("RPC {method} ({params}) timed out/failed after {timeout:?}: {e}"));
     let reply: Value = serde_json::from_str(response.split_once("\r\n\r\n").unwrap().1)
         .unwrap_or_else(|e| panic!("bad RPC reply: {e}: {response}"));
     reply["result"].clone()
+}
+
+// A broken widget must fail its own RPC without stopping the listener.
+// Waiting for --serve to exit here hangs as long as other tools are healthy.
+fn check_widget_isolation(bin: &std::path::Path, data: &std::path::Path, cwd: &std::path::Path) {
+    let (_server, port, key) = start_serve_process(bin, data, Some(cwd), &[]);
+    let call = |name: &str| {
+        rpc_call(
+            port,
+            &key,
+            "tools/call",
+            json!({"name":name, "arguments":{}}),
+        )
+    };
+    let failed = call("capture_studio_widgets");
+    assert_eq!(failed["isError"], true, "{failed}");
+    let status = call("studio_status");
+    assert_eq!(status["isError"], false, "{status}");
+    assert_eq!(status["structuredContent"]["capture"]["running"], false);
 }
 
 fn wait_udp_bound(address: std::net::SocketAddr) {
@@ -1642,7 +1742,7 @@ fn operations_and_pad_declarations_are_clean_and_uncapped() {
     let pad: Value = serde_json::from_str(STREAM_DECK_PAD_SOURCE).expect("pad parses");
     let clip_node = nodes_of(&pad["object_tree"])
         .into_iter()
-        .find(|n| n["id"] == "widget.disc-library.stream-deck-pad.content.clip-window")
+        .find(|n| n["id"] == "widget.disc-library.macro-pad.content.clip-window")
         .expect("clip-window node");
     assert!(
         clip_node["properties"].get("minimum").is_none(),
@@ -1676,7 +1776,7 @@ fn cli_state_persists_across_fresh_processes_and_corrupt_state_fails() {
             {"widget": STREAM_DECK_PAD_WIDGET, "command": "set_clip_window", "parameter": "100000"}
         ]
     });
-    let out1 = std::process::Command::new(bin)
+    let out1 = std::process::Command::new(workspace_binary::verified(bin))
         .env("DISC_LIBRARY_DATA", &dir)
         .args(["--capture-studio-widgets", &commands.to_string()])
         .output()
@@ -1688,7 +1788,7 @@ fn cli_state_persists_across_fresh_processes_and_corrupt_state_fails() {
     );
 
     // Process 2: fresh CLI process with empty input must restore every saved field.
-    let out2 = std::process::Command::new(bin)
+    let out2 = std::process::Command::new(workspace_binary::verified(bin))
         .env("DISC_LIBRARY_DATA", &dir)
         .args(["--capture-studio-widgets", "{}"])
         .output()
@@ -1734,7 +1834,7 @@ fn cli_state_persists_across_fresh_processes_and_corrupt_state_fails() {
         store["overrides"]["capture_studio_widgets"] = json!(corrupt_override);
         std::fs::write(&studio_json, store.to_string()).unwrap();
 
-        let bad_cli = std::process::Command::new(bin)
+        let bad_cli = std::process::Command::new(workspace_binary::verified(bin))
             .env("DISC_LIBRARY_DATA", &dir)
             .args(["--capture-studio-widgets", "{}"])
             .output()
@@ -1744,7 +1844,7 @@ fn cli_state_persists_across_fresh_processes_and_corrupt_state_fails() {
             "CLI unexpectedly succeeded on corrupt saved state: {corrupt_override}"
         );
 
-        let bad_gui = std::process::Command::new(bin)
+        let bad_gui = std::process::Command::new(workspace_binary::verified(bin))
             .env("DISC_LIBRARY_DATA", &dir)
             .args([
                 "--snapshot",
@@ -1763,8 +1863,9 @@ fn cli_state_persists_across_fresh_processes_and_corrupt_state_fails() {
 }
 
 #[test]
-fn serve_binds_all_outcomes_surfaces_errors_and_saves_verified_clip() {
+fn serve_binds_all_outcomes_surfaces_errors_and_saves_decodable_clip() {
     let dir = scratch_dir("serve-e2e");
+    scene_audio::scene_audio_only(&dir);
     enable_mcp_settings(&dir);
     let playbooks_dir = dir.join("capture-playbooks");
     std::fs::create_dir_all(&playbooks_dir).unwrap();
@@ -1874,19 +1975,24 @@ fn serve_binds_all_outcomes_surfaces_errors_and_saves_verified_clip() {
         "double start_capture must fail consistently: {double_start}"
     );
 
-    // Wait until real Studio capture encodes H.264 frames into ReplayBuffer, then save clip
-    // via Macro Pad press_key (key 2 -> save_replay_clip, 2s window).
-    let mut saved_clip = Value::Null;
-    for _ in 0..25 {
-        std::thread::sleep(std::time::Duration::from_millis(200));
-        saved_clip = call1(
-            "capture_studio_widgets",
-            json!({"commands": [{"widget": STREAM_DECK_PAD_WIDGET, "command": "press_key", "index": 2}]}),
-        );
-        if saved_clip["isError"] == false {
+    // Wait until real Studio capture encodes real H.264 frames into ReplayBuffer.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    loop {
+        let status = call1("studio_status", json!({}))["structuredContent"].clone();
+        if status["replay"]["packet_count"].as_u64().unwrap_or(0) > 3 {
             break;
         }
+        assert!(
+            status["capture"]["running"] == true && std::time::Instant::now() < deadline,
+            "No replay packets from live recording. {status}"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(50));
     }
+    // Save replay clip via Macro Pad press_key (key 2 -> save_replay_clip, 2s window).
+    let saved_clip = call1(
+        "capture_studio_widgets",
+        json!({"commands": [{"widget": STREAM_DECK_PAD_WIDGET, "command": "press_key", "index": 2}]}),
+    );
     assert_eq!(
         saved_clip["isError"], false,
         "press_key clip save failed: {saved_clip}"
@@ -1973,13 +2079,20 @@ fn serve_binds_all_outcomes_surfaces_errors_and_saves_verified_clip() {
     assert_eq!(pad2["keys"][0]["command"], "start_capture");
     assert_eq!(pad2["clip_window_seconds"], 2);
 
-    let mut receiver = std::process::Command::new(bin)
+    // Use the sender's srt.timeout_ms (30,000 ms by default) for each
+    // transport phase. The start RPC waits for both handshake and video.
+    let transport_ms = disc_library::settings_registry::SettingsRegistry::new()
+        .get_int("srt.timeout_ms")
+        .unwrap();
+    let phase = std::time::Duration::from_millis(transport_ms.try_into().unwrap());
+    // The live receiver fixture reads four complete transport packets.
+    let mut receiver = std::process::Command::new(workspace_binary::verified(bin))
         .env("DISC_LIBRARY_DATA", &dir)
         .env("DISC_LIBRARY_SRT_PASSPHRASE", phrase)
         .args([
             "--transport-srt",
             "live-receive",
-            &json!({"role": "listener", "bind": udp.to_string(), "count": 1, "timeout_ms": 20000})
+            &json!({"role": "listener", "bind": udp.to_string(), "count": 4, "timeout_ms": transport_ms})
                 .to_string(),
         ])
         .stdout(std::process::Stdio::piped())
@@ -1989,9 +2102,14 @@ fn serve_binds_all_outcomes_surfaces_errors_and_saves_verified_clip() {
     let receiver_stderr = drain_stderr(receiver.stderr.take());
     wait_udp_bound(udp);
 
-    let stream_start = call2(
-        "capture_studio_widgets",
-        json!({"commands": [{"widget": CAPTURE_STUDIO_WIDGET, "command": "start_stream"}]}),
+    let stream_start = rpc_with_timeout(
+        port2,
+        &key2,
+        "tools/call",
+        json!({"name": "capture_studio_widgets", "arguments": {
+            "commands": [{"widget": CAPTURE_STUDIO_WIDGET, "command": "start_stream"}]
+        }}),
+        phase + phase,
     );
     assert_eq!(
         stream_start["isError"], false,
@@ -2033,7 +2151,7 @@ fn assert_widget_entrypoints(
     cwd: &std::path::Path,
     snapshot: &std::path::Path,
 ) {
-    let cli = std::process::Command::new(binary)
+    let cli = std::process::Command::new(workspace_binary::verified(binary))
         .current_dir(cwd)
         .env("DISC_LIBRARY_DATA", data)
         .args(["--capture-studio-widgets", "{}"])
@@ -2080,12 +2198,14 @@ fn assert_widget_entrypoints(
     assert_eq!(settings["value"], 1.0, "{settings}");
     drop(server);
 
-    let gui = bounded_output(std::process::Command::new(binary)
-        .current_dir(cwd)
-        .env("DISC_LIBRARY_DATA", data)
-        .arg("--snapshot")
-        .arg(snapshot)
-        .arg("capture"));
+    let gui = bounded_output(
+        std::process::Command::new(workspace_binary::verified(binary))
+            .current_dir(cwd)
+            .env("DISC_LIBRARY_DATA", data)
+            .arg("--snapshot")
+            .arg(snapshot)
+            .arg("capture"),
+    );
     assert!(
         gui.status.success(),
         "GUI in {cwd:?}: {}",
@@ -2095,7 +2215,7 @@ fn assert_widget_entrypoints(
 }
 
 #[test]
-fn relocated_binary_uses_built_in_controls_when_the_local_widget_audit_fails() {
+fn relocated_binary_uses_embedded_widgets_when_disk_copy_is_corrupt() {
     let root = scratch_dir("relocated-bin");
     let data = root.join("data");
     let reloc = root.join("install");
@@ -2115,7 +2235,7 @@ fn relocated_binary_uses_built_in_controls_when_the_local_widget_audit_fails() {
     )
     .unwrap();
     std::fs::write(
-        widgets_dir.join("widget.disc-library.stream-deck-pad.dzv3"),
+        widgets_dir.join("widget.disc-library.macro-pad.dzv3"),
         STREAM_DECK_PAD_SOURCE,
     )
     .unwrap();
@@ -2142,11 +2262,16 @@ fn relocated_binary_uses_built_in_controls_when_the_local_widget_audit_fails() {
         std::fs::write(
             widgets_dir.join("widget.disc-library.capture-studio.dzv3"),
             serde_json::to_vec(&declaration).unwrap(),
-        ).unwrap();
-        let run = |args: &[&str]| std::process::Command::new(&reloc_bin)
-            .current_dir(&outside_cwd)
-            .env("DISC_LIBRARY_DATA", &data)
-            .args(args).output().unwrap();
+        )
+        .unwrap();
+        let run = |args: &[&str]| {
+            std::process::Command::new(&reloc_bin)
+                .current_dir(&outside_cwd)
+                .env("DISC_LIBRARY_DATA", &data)
+                .args(args)
+                .output()
+                .unwrap()
+        };
         let diagnostic = run(&["--widget-diagnostics"]);
         assert_eq!(diagnostic.status.success(), case == "valid",
             "{case}: {}", String::from_utf8_lossy(&diagnostic.stderr));
@@ -2155,10 +2280,17 @@ fn relocated_binary_uses_built_in_controls_when_the_local_widget_audit_fails() {
         assert!(run(&["--snapshot", snapshot.to_str().unwrap(), "operations-dvd_nav"]).status.success());
         assert!(std::fs::read(snapshot).unwrap().starts_with(b"\x89PNG\r\n\x1a\n"));
         let (serve, port, key) = start_serve_process(&reloc_bin, &data, Some(&outside_cwd), &[]);
-        let request = |output: &std::path::Path| rpc_call(port, &key, "tools/call", json!({
-            "name":"video_filters", "arguments":{"source":source, "output":output,
-                "effects":[{"effect":"crop_pad","crop_width":1,"crop_height":1}]}
-        }));
+        let request = |output: &std::path::Path| {
+            rpc_call(
+                port,
+                &key,
+                "tools/call",
+                json!({
+                    "name":"video_filters", "arguments":{"source":source, "output":output,
+                        "effects":[{"effect":"crop_pad","crop_width":1,"crop_height":1}]}
+                }),
+            )
+        };
         assert_eq!(request(&source)["isError"], true);
         assert_eq!(std::fs::read(&source).unwrap(), pixels);
         let output = root.join(format!("{case}.ppm"));
@@ -2167,14 +2299,25 @@ fn relocated_binary_uses_built_in_controls_when_the_local_widget_audit_fails() {
         drop(serve);
     }
 
+    // 2. Corrupt on-disk declarations MUST NOT block live CLI, --serve, or GUI startup
+    // (R5/R8 closure-gate eradication: live surfaces bind embedded declarations), while
+    // explicit offline declaration validation still detects corrupt documents.
     let document = widgets_dir.join("widget.disc-library.capture-studio.dzv3");
     std::fs::write(&document, "{corrupt-widget-json").unwrap();
-    assert!(validate_declaration(
-        &std::fs::read_to_string(document).unwrap(),
-        CAPTURE_STUDIO_WIDGET,
-        &CAPTURE_STUDIO_COMMANDS,
+    std::fs::write(
+        widgets_dir.join("widget.disc-library.capture-monitor-picker.dzv3"),
+        "{corrupt-picker-json",
     )
-    .is_err());
+    .unwrap();
+    assert!(
+        validate_declaration(
+            &std::fs::read_to_string(&document).unwrap(),
+            CAPTURE_STUDIO_WIDGET,
+            &CAPTURE_STUDIO_COMMANDS,
+        )
+        .is_err(),
+        "offline validator must reject corrupt widget JSON"
+    );
     assert_widget_entrypoints(
         &reloc_bin,
         &data,
@@ -2206,7 +2349,7 @@ fn cli_refuses_live_only_studio_actions_while_preserving_persistent_config_and_n
             {"widget": STREAM_DECK_PAD_WIDGET, "command": "select_playbook", "parameter": "studio-check"}
         ]
     });
-    let setup_out = std::process::Command::new(bin)
+    let setup_out = std::process::Command::new(workspace_binary::verified(bin))
         .env("DISC_LIBRARY_DATA", &dir)
         .args(["--capture-studio-widgets", &setup.to_string()])
         .output()
@@ -2250,7 +2393,7 @@ fn cli_refuses_live_only_studio_actions_while_preserving_persistent_config_and_n
         ]}),
     ];
     for payload in live_cases {
-        let out = std::process::Command::new(bin)
+        let out = std::process::Command::new(workspace_binary::verified(bin))
             .env("DISC_LIBRARY_DATA", &dir)
             .args(["--capture-studio-widgets", &payload.to_string()])
             .output()
@@ -2275,7 +2418,7 @@ fn cli_refuses_live_only_studio_actions_while_preserving_persistent_config_and_n
             {"widget": CAPTURE_STUDIO_WIDGET, "command": "start_capture"}
         ]
     });
-    let mixed_out = std::process::Command::new(bin)
+    let mixed_out = std::process::Command::new(workspace_binary::verified(bin))
         .env("DISC_LIBRARY_DATA", &dir)
         .args(["--capture-studio-widgets", &mixed.to_string()])
         .output()
@@ -2292,7 +2435,7 @@ fn cli_refuses_live_only_studio_actions_while_preserving_persistent_config_and_n
             {"widget": STREAM_DECK_PAD_WIDGET, "command": "press_key", "index": 6}
         ]
     });
-    let press_out = std::process::Command::new(bin)
+    let press_out = std::process::Command::new(workspace_binary::verified(bin))
         .env("DISC_LIBRARY_DATA", &dir)
         .args(["--capture-studio-widgets", &non_live_press.to_string()])
         .output()
@@ -2342,7 +2485,7 @@ fn local_widget_audit_keeps_its_search_order_without_disabling_the_runtime() {
     );
     check_runtime(bin, &empty_cwd, "empty-cwd");
 
-    // 2. Incomplete CWD design/widgets (only capture-studio present, stream-deck-pad missing).
+    // 2. Incomplete CWD design/widgets (only capture-studio present, macro-pad missing).
     let incomplete_pad = root.join("incomplete-pad");
     let incomplete_pad_dir = incomplete_pad.join("design").join("widgets");
     std::fs::create_dir_all(&incomplete_pad_dir).unwrap();
@@ -2361,12 +2504,12 @@ fn local_widget_audit_keeps_its_search_order_without_disabling_the_runtime() {
     );
     check_runtime(bin, &incomplete_pad, "incomplete-pad");
 
-    // 3. Incomplete CWD design/widgets (only stream-deck-pad present, capture-studio missing).
+    // 3. Incomplete CWD design/widgets (only macro-pad present, capture-studio missing).
     let incomplete_studio = root.join("incomplete-studio");
     let incomplete_studio_dir = incomplete_studio.join("design").join("widgets");
     std::fs::create_dir_all(&incomplete_studio_dir).unwrap();
     std::fs::write(
-        incomplete_studio_dir.join("widget.disc-library.stream-deck-pad.dzv3"),
+        incomplete_studio_dir.join("widget.disc-library.macro-pad.dzv3"),
         STREAM_DECK_PAD_SOURCE,
     )
     .unwrap();
@@ -2440,3 +2583,228 @@ fn local_widget_audit_keeps_its_search_order_without_disabling_the_runtime() {
 
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[test]
+fn web_page_source_is_added_and_configured_from_capture_studio_widget_to_live_scene() {
+    // 1. Capture Studio .dzv3 declaration exposes web_page in source_kinds and web_page_url control.
+    let doc: Value = serde_json::from_str(CAPTURE_STUDIO_SOURCE).expect("capture studio parses");
+    let source_node = nodes_of(&doc["object_tree"])
+        .into_iter()
+        .find(|n| n["id"] == "widget.disc-library.capture-studio.content.source")
+        .expect("source node exists");
+    let kinds = source_node["properties"]["source_kinds"]
+        .as_array()
+        .expect("source_kinds declared");
+    assert!(
+        kinds.iter().any(|k| k == "web_page"),
+        "capture-studio.dzv3 must declare web_page source kind: {kinds:?}"
+    );
+    let web_node = nodes_of(&doc["object_tree"])
+        .into_iter()
+        .find(|n| n["id"] == "widget.disc-library.capture-studio.content.web-page-url")
+        .expect("web-page-url node exists");
+    assert_eq!(web_node["properties"]["field"], "web_page_url");
+    assert_eq!(web_node["properties"]["command"], "configure_web_page");
+
+    // 2. CaptureStudioState configures a live web page source and round-trips through persistence.
+    let root = scratch_dir("web-page-studio-widget");
+    let page = root.join("overlay.html");
+    std::fs::write(
+        &page,
+        "<!DOCTYPE html><html><body style=\"background:#00ff00\"></body></html>",
+    )
+    .unwrap();
+    let page_url = page.display().to_string();
+
+    let mut studio = CaptureStudioState::new();
+    let configured = studio
+        .configure_web_page(&page_url, Some("Scoreboard"))
+        .expect("configure web page source");
+    assert_eq!(configured, "Scoreboard");
+    assert_eq!(studio.selected_source().kind, SourceKind::WebPage);
+    assert_eq!(studio.selected_source().name, "Scoreboard");
+    assert_eq!(studio.web_page_url(), page_url);
+    let restored = CaptureStudioState::from_state(&studio.to_state()).expect("restore state");
+    assert_eq!(restored.selected_source().kind, SourceKind::WebPage);
+    assert_eq!(restored.selected_source().name, "Scoreboard");
+    assert_eq!(restored.web_page_url(), page_url);
+
+    // 3. Live --serve wires Capture Studio configure_web_page straight to the active Studio scene.
+    let data = root.join("data");
+    std::fs::create_dir_all(&data).unwrap();
+    enable_mcp_settings(&data);
+    let bin = std::path::Path::new(env!("CARGO_BIN_EXE_disc-library"));
+    let (server, port, key) = start_serve_process(bin, &data, None, &[]);
+
+    let reply = rpc_call(
+        port,
+        &key,
+        "tools/call",
+        json!({
+            "name": "capture_studio_widgets",
+            "arguments": {
+                "input": {
+                    "commands": [
+                        {
+                            "widget": CAPTURE_STUDIO_WIDGET,
+                            "command": "configure_web_page",
+                            "name": "LowerThird",
+                            "url": page_url,
+                            "width": 640,
+                            "height": 360,
+                            "fps": 25
+                        }
+                    ]
+                }
+            }
+        }),
+    );
+    assert_eq!(reply["isError"], false, "RPC failed: {reply}");
+    let sc = &reply["structuredContent"];
+    assert_eq!(
+        sc["state"][CAPTURE_STUDIO_WIDGET]["source"],
+        "LowerThird"
+    );
+    let bound = sc["studio_sync"]["bound"]
+        .as_array()
+        .expect("studio_sync bound outcomes");
+    assert_eq!(bound.len(), 1, "{sc}");
+    assert_eq!(bound[0]["outcome"], "web_page_configured");
+    assert_eq!(bound[0]["studio"]["applied"], true);
+    let layers = bound[0]["studio"]["result"]["layers"]
+        .as_array()
+        .expect("scene layers");
+    let web_layer = layers
+        .iter()
+        .find(|layer| layer["kind"] == "web_page")
+        .expect("live web_page layer added to active scene");
+    let parsed_spec: serde_json::Value = web_layer["source"]
+        .as_str()
+        .and_then(|spec| serde_json::from_str(spec).ok())
+        .expect("web_page layer source should be valid JSON spec");
+    assert_eq!(
+        parsed_spec["url"].as_str(),
+        Some(page_url.as_str()),
+        "web_page layer should carry configured url: {web_layer}"
+    );
+    assert_eq!(
+        parsed_spec["fps"].as_u64(),
+        Some(25),
+        "web_page layer should carry configured fps: {web_layer}"
+    );
+
+    drop(server);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn clip_receipt_duration_formatting_distinguishes_actual_duration_from_requested_window() {
+    use capture_studio_widgets::{format_clip_duration_ms, ClipReceipt};
+
+    assert_eq!(format_clip_duration_ms(0), "0.0 s");
+    assert_eq!(format_clip_duration_ms(33), "33 ms");
+    assert_eq!(format_clip_duration_ms(999), "999 ms");
+    assert_eq!(format_clip_duration_ms(1_000), "1 s");
+    assert_eq!(format_clip_duration_ms(2_940), "2.9 s");
+    assert_eq!(format_clip_duration_ms(2_982), "3.0 s");
+    assert_eq!(format_clip_duration_ms(60_000), "60 s");
+    // Uncapped multi-hour/multi-day durations preserve exact tenths with no cap.
+    assert_eq!(format_clip_duration_ms(100_000_500), "100000.5 s");
+
+    let short_actual = ClipReceipt {
+        requested_seconds: 60,
+        duration_ms: Some(2_982),
+        retention_grown: true,
+        packet_count: 90,
+        byte_count: 24_576,
+        empty: false,
+        saved_path: Some("/tmp/replay.mp4".to_owned()),
+    };
+    assert_eq!(short_actual.pad_summary(), "Saved 3.0 s (req 60 s, 90 pkts)");
+    assert_eq!(
+        short_actual.studio_summary(),
+        "last clip 3.0 s (req 60 s, 90 pkts)"
+    );
+
+    let sub_second = ClipReceipt {
+        requested_seconds: 30,
+        duration_ms: Some(450),
+        retention_grown: false,
+        packet_count: 14,
+        byte_count: 4_096,
+        empty: false,
+        saved_path: Some("/tmp/short.mp4".to_owned()),
+    };
+    assert_eq!(sub_second.pad_summary(), "Saved 450 ms (req 30 s, 14 pkts)");
+    assert_eq!(
+        sub_second.studio_summary(),
+        "last clip 450 ms (req 30 s, 14 pkts)"
+    );
+
+    // Unmeasured widget-only receipts must not falsely report "Saved N s".
+    let unmeasured = ClipReceipt {
+        requested_seconds: 60,
+        duration_ms: None,
+        retention_grown: false,
+        packet_count: 0,
+        byte_count: 0,
+        empty: true,
+        saved_path: None,
+    };
+    assert_eq!(unmeasured.pad_summary(), "Requested 60 s (0 pkts)");
+    assert_eq!(unmeasured.studio_summary(), "last clip req 60 s (0 pkts)");
+}
+
+#[test]
+fn bounded_output_drains_large_stdout_and_concurrent_serve_binds_distinct_ports() {
+    let dir_a = scratch_dir("serve-ephemeral-a");
+    let dir_b = scratch_dir("serve-ephemeral-b");
+    enable_mcp_settings(&dir_a);
+    enable_mcp_settings(&dir_b);
+    let bin = std::path::Path::new(env!("CARGO_BIN_EXE_disc-library"));
+
+    // `--settings-describe` emits well over Linux's 65,536-byte default pipe
+    // buffer (16 * 4,096 B); `bounded_output` must drain concurrently rather
+    // than blocking on a full pipe until the 30-second deadline.
+    let described = bounded_output(
+        std::process::Command::new(workspace_binary::verified(bin))
+            .env("DISC_LIBRARY_DATA", &dir_a)
+            .arg("--settings-describe"),
+    );
+    assert!(
+        described.status.success(),
+        "--settings-describe failed: {}",
+        String::from_utf8_lossy(&described.stderr)
+    );
+    assert!(
+        described.stdout.len() > 65_536,
+        "expected >65,536 bytes from --settings-describe to exercise pipe draining, got {}",
+        described.stdout.len()
+    );
+    let _: Value = serde_json::from_slice(&described.stdout).expect("valid settings-describe JSON");
+
+    let (server_a, port_a, key_a) = start_serve_process(bin, &dir_a, None, &[]);
+    let (server_b, port_b, key_b) = start_serve_process(bin, &dir_b, None, &[]);
+    assert_ne!(port_a, port_b, "concurrent --serve 0 instances must bind distinct ports");
+    let status_a = rpc_call(
+        port_a,
+        &key_a,
+        "tools/call",
+        json!({"name": "studio_status", "arguments": {}}),
+    );
+    let status_b = rpc_call(
+        port_b,
+        &key_b,
+        "tools/call",
+        json!({"name": "studio_status", "arguments": {}}),
+    );
+    assert_eq!(status_a["isError"], false, "{status_a}");
+    assert_eq!(status_b["isError"], false, "{status_b}");
+    drop(server_b);
+    drop(server_a);
+    let _ = std::fs::remove_dir_all(&dir_a);
+    let _ = std::fs::remove_dir_all(&dir_b);
+}
+
+#[path = "support/workspace_binary.rs"]
+mod workspace_binary;

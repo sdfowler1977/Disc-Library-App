@@ -1009,3 +1009,33 @@ fn a_save_that_cannot_write_reports_an_error() {
     assert!(error.contains("write"), "{error}");
     assert!(!path.exists());
 }
+
+#[test]
+fn the_catalog_names_every_action_the_vocabulary_offers() {
+    // The catalog is the shared list of actions a control surface and a
+    // keystroke both bind, so it names every one of them and each name is
+    // the one the persisted form carries.
+    let catalog = Operation::catalog();
+    let names: Vec<&str> = catalog.iter().map(|operation| operation.name()).collect();
+    assert_eq!(
+        names,
+        vec![
+            "switch_scene",
+            "toggle_source_mute",
+            "flush_replay_buffer",
+            "toggle_recording",
+            "toggle_streaming",
+            "add_chapter_marker",
+            "split_recording",
+            "run_macro",
+        ]
+    );
+    for operation in &catalog {
+        let document = operation.to_json();
+        assert_eq!(
+            document.get("kind").and_then(|kind| kind.as_str()),
+            Some(operation.name()),
+            "{document}"
+        );
+    }
+}

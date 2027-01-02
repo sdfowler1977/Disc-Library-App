@@ -9,13 +9,11 @@
 //! the owner action queue, and the tray no-op parity on platforms without
 //! a shell notification area.
 
-#[path = "../src/capture_tray_replay.rs"]
-mod capture_tray_replay;
-
-use capture_tray_replay::{
-    read_clip_file, tray_available, CaptureError, EncodeTier, FeedState, FrameObservation,
-    OwnerAction, PacketKind, ReplayPacket, TrayReplayController, CaptureMode,
-    MENU_KEEP_MEDIUM, MENU_OPEN_WINDOW, MENU_QUIT, MENU_SAVE_REPLAY, MENU_START_STOP,
+use disc_library::capture_tray_replay::{
+    is_compliant_clip_filename, read_clip_file, tray_available, CaptureError, CaptureMode,
+    EncodeTier, FeedState, FrameObservation, OwnerAction, PacketKind, ReplayPacket,
+    TrayReplayController, MENU_KEEP_MEDIUM, MENU_OPEN_WINDOW, MENU_QUIT, MENU_SAVE_REPLAY,
+    MENU_START_STOP,
 };
 use disc_os_ffi::tray_win::TrayEvent;
 use std::path::{Path, PathBuf};
@@ -25,7 +23,7 @@ fn packet(kind: PacketKind, pts_ms: u64, size: usize) -> ReplayPacket {
     ReplayPacket {
         kind,
         pts_ms,
-        bytes: vec![kind.code(); size],
+        bytes: vec![kind.code().unwrap(); size],
     }
 }
 
@@ -50,7 +48,7 @@ impl Drop for Scratch {
 fn scratch_directory(label: &str) -> Scratch {
     let root = Path::new(option_env!("CARGO_MANIFEST_DIR").unwrap_or("."));
     let path = root
-        .join("target")
+        .join("bloat").join("tmp")
         .join("capture-tray-replay-checks-scratch")
         .join(format!(
             "{label}-{}-{}",
@@ -70,7 +68,7 @@ fn scratch_directory(label: &str) -> Scratch {
 #[test]
 fn the_whole_headless_path_runs_end_to_end() {
     let directory = scratch_directory("headless-session");
-    let mut controller = TrayReplayController::new(CaptureMode::Basic);
+    let mut controller = TrayReplayController::new(CaptureMode::Standard);
 
     // The tray shows on every platform; here it is the no-op parity.
     assert_eq!(tray_available(), cfg!(windows));
@@ -141,17 +139,18 @@ fn the_whole_headless_path_runs_end_to_end() {
     assert_eq!(controller.tier(), EncodeTier::Full);
     assert_eq!(controller.tooltip(), "Disc Library - capturing");
 
-    // The first save: the tray's save entry writes the counter-named clip
-    // file, and the clip round-trips through the container.
+    // The first save: the tray's save entry writes a compliant unique clip
+    // file (without sequence numbers), and the clip round-trips through the container.
     controller.dispatch_tray_event(TrayEvent::Menu(MENU_SAVE_REPLAY));
     let saved = controller
         .last_save()
         .expect("the tray save succeeded")
         .clone();
     assert!(controller.last_error().is_none());
-    assert_eq!(
-        saved.path.file_name().unwrap().to_string_lossy(),
-        "replay-000000.dclip"
+    let first_name = saved.path.file_name().unwrap().to_string_lossy();
+    assert!(
+        is_compliant_clip_filename(&first_name),
+        "first clip name must be compliant without sequence numbers: {first_name}"
     );
     assert!(saved.clip.starts_at_keyframe);
     assert_eq!(saved.clip.video_packet_count, 40);
@@ -180,17 +179,18 @@ fn the_whole_headless_path_runs_end_to_end() {
     ));
     assert_eq!(controller.status().window.packet_count, 1);
 
-    // The second save is counter-named and carries that key frame. The
-    // front-trim receipt says the clip does not cover the requested window:
-    // it starts at the only key frame the ring holds.
+    // The second save receives a distinct compliant name and carries that key
+    // frame without overwriting the first clip.
     controller.dispatch_tray_event(TrayEvent::Menu(MENU_SAVE_REPLAY));
     let second = controller
         .last_save()
         .expect("the second tray save succeeded")
         .clone();
-    assert_eq!(
-        second.path.file_name().unwrap().to_string_lossy(),
-        "replay-000001.dclip"
+    assert_ne!(second.path, saved.path);
+    let second_name = second.path.file_name().unwrap().to_string_lossy();
+    assert!(
+        is_compliant_clip_filename(&second_name),
+        "second clip name must be compliant without sequence numbers: {second_name}"
     );
     assert_eq!(second.clip.packet_count, 1);
     assert_eq!(second.clip.packets[0].kind, PacketKind::KeyFrame);
@@ -199,6 +199,7 @@ fn the_whole_headless_path_runs_end_to_end() {
     assert!(second.clip.front_trimmed);
     let second_back = read_clip_file(&second.path).expect("the second clip reads back");
     assert_eq!(second_back, second.clip.packets);
+    assert_eq!(read_clip_file(&saved.path).unwrap(), saved.clip.packets);
 
     // The owner action queue carries the window and the quit.
     controller.dispatch_tray_event(TrayEvent::Menu(MENU_OPEN_WINDOW));
@@ -223,7 +224,7 @@ fn the_whole_headless_path_runs_end_to_end() {
 #[test]
 fn a_step_down_mid_stream_keeps_the_buffer_and_the_feed_alive() {
     let directory = scratch_directory("overload-mid-stream");
-    let mut controller = TrayReplayController::new(CaptureMode::Basic);
+    let mut controller = TrayReplayController::new(CaptureMode::Standard);
     controller.set_save_directory(directory.path().to_path_buf());
     controller.dispatch_tray_event(TrayEvent::Menu(MENU_START_STOP));
 

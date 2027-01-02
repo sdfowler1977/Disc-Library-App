@@ -39,7 +39,7 @@ use disc_library::time_remap::{
     SpeedProfile, SpeedRamp, YuvPicture,
 };
 use serde_json::{json, Map, Value};
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::io::{BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -388,6 +388,8 @@ struct Options {
     points: Vec<SpeedPointSpec>,
     segments: Vec<SegmentSpec>,
     method: Interpolation,
+    scene_cut_threshold: Option<f64>,
+    requested_workers: usize,
     refinements: Option<u32>,
     search_radius: Option<u32>,
     window_radius: Option<u32>,
@@ -613,6 +615,8 @@ impl Options {
                 | "speed_points"
                 | "segments"
                 | "interpolation"
+                | "scene_cut_threshold"
+                | "workers"
                 | "refinements"
                 | "search_radius"
                 | "window_radius"
@@ -749,10 +753,7 @@ impl Options {
         let crf_tenths = match fields.get("crf") {
             None => None,
             Some(v) => {
-                let n = v.as_f64().filter(|f| f.is_finite()).ok_or("Invalid crf")?;
-                if !(0.0..=51.0).contains(&n) {
-                    return Err("Invalid crf: must be within 0.0..=51.0".into());
-                }
+                let n = crate::frame_interpolation::validate_crf(v)?;
                 Some((n * 10.0).round() as u16)
             }
         };
@@ -888,19 +889,11 @@ impl Options {
             }
         };
         let audio_bitrate_kbps = uint("audio_bitrate_kbps")?.filter(|&v| v > 0);
-        let audio_bit_depth = match fields.get("audio_bit_depth") {
-            Some(Value::String(s)) if s.trim().eq_ignore_ascii_case("auto") => None,
-            _ => match uint("audio_bit_depth")? {
-                None | Some(0) => None,
-                Some(16) => Some(16),
-                Some(24) => Some(24),
-                Some(other) => {
-                    return Err(format!(
-                        "Invalid audio_bit_depth {other} (expected auto, 16 or 24)"
-                    ));
-                }
-            },
-        };
+        let audio_bit_depth = fields
+            .get("audio_bit_depth")
+            .map(crate::frame_interpolation::validate_audio_bit_depth)
+            .transpose()?
+            .flatten();
         let accelerator = match fields.get("accelerator") {
             None => AcceleratorChoice::Auto,
             Some(v) => AcceleratorChoice::parse(v.as_str().ok_or("Invalid accelerator")?)?,
@@ -911,6 +904,25 @@ impl Options {
             Some(Some("blend")) => Interpolation::Blend,
             _ => return Err("Unknown interpolation method".into()),
         };
+        let scene_cut_threshold = fields
+            .get("scene_cut_threshold")
+            .map(|value| {
+                value
+                    .as_f64()
+                    .filter(|threshold| threshold.is_finite() && (0.0..=1.0).contains(threshold))
+                    .ok_or("Invalid scene_cut_threshold: expected a fraction from 0 to 1")
+            })
+            .transpose()?;
+        let requested_workers = fields
+            .get("workers")
+            .map(|value| {
+                value
+                    .as_u64()
+                    .and_then(|number| usize::try_from(number).ok())
+                    .ok_or("Invalid workers: expected a non-negative worker count")
+            })
+            .transpose()?
+            .unwrap_or(0);
         let speed = fields
             .get("speed")
             .map_or(Some(1.0), Value::as_f64)
@@ -1146,6 +1158,8 @@ impl Options {
             points,
             segments,
             method,
+            scene_cut_threshold,
+            requested_workers,
             refinements: uint("refinements")?,
             search_radius: uint("search_radius")?,
             window_radius: uint("window_radius")?,
@@ -2180,6 +2194,171 @@ impl RemapExecTelemetry {
             primary.map(|(_, id, name, backend)| (id, name, backend)),
             rows,
         )
+    }
+}
+
+/// Native accelerator route for the separable smoothing pass used by keyframe
+/// motion pyramids. It shares the product's verified GPU/NPU discovery and
+/// keeps a per-operation receipt of device work that actually completed.
+pub(crate) struct KeyframeMotionConvolver {
+    choice: AcceleratorChoice,
+    plan: AccelRoutePlan,
+    telemetry: RemapExecTelemetry,
+    fallback_reason: Mutex<Option<String>>,
+}
+
+impl KeyframeMotionConvolver {
+    pub(crate) fn new(raw: &str) -> Result<Self, String> {
+        let choice = AcceleratorChoice::parse(raw)?;
+        let mut plan = resolve_hw_compute(choice);
+        // The keyframe pyramid filter is independent for every pixel and can
+        // use the native convolution path at any image extent.
+        plan.min_pixels = 0;
+        Ok(Self {
+            choice,
+            plan,
+            telemetry: RemapExecTelemetry::new(),
+            fallback_reason: Mutex::new(None),
+        })
+    }
+
+    pub(crate) fn convolve(
+        &self,
+        pixels: &[f32],
+        width: usize,
+        height: usize,
+        kernel: &[f32; 9],
+    ) -> Option<Vec<f32>> {
+        let Some(pixel_count) = width.checked_mul(height).filter(|n| *n > 0) else {
+            self.record_fallback("motion convolution dimensions overflow".into());
+            return None;
+        };
+        if pixel_count != pixels.len()
+            || pixels.iter().chain(kernel).any(|value| !value.is_finite())
+        {
+            self.record_fallback("motion convolution input is invalid".into());
+            return None;
+        }
+        if pixel_count < self.plan.min_pixels || self.plan.scheduled_devices.is_empty() {
+            return None;
+        }
+
+        let output_bytes = match pixel_count
+            .checked_mul(size_of::<f32>())
+            .and_then(|bytes| u64::try_from(bytes).ok())
+        {
+            Some(bytes) => bytes,
+            None => {
+                self.record_fallback("motion convolution output size overflow".into());
+                return None;
+            }
+        };
+        let _output_lease = match crate::memory_budget::reserve_dispatch(
+            &crate::memory_budget::shared_system_policy(),
+            output_bytes,
+            None,
+        ) {
+            Ok(lease) => lease,
+            Err(error) => {
+                self.record_fallback(format!("accelerator output residency refused: {error}"));
+                return None;
+            }
+        };
+
+        let start = self.plan.rr_cursor.fetch_add(1, Ordering::Relaxed)
+            % self.plan.scheduled_devices.len();
+        let mut failures = Vec::new();
+        for offset in 0..self.plan.scheduled_devices.len() {
+            let device = &self.plan.scheduled_devices
+                [(start + offset) % self.plan.scheduled_devices.len()];
+            let started = Instant::now();
+            let result = if device.backend == "npu" {
+                disc_os_ffi::signal::convolve(pixels, width, height, 1, 1, kernel)
+            } else {
+                let _pin = JobDeviceGuard::set(device.route_id.clone());
+                disc_os_ffi::compute::convolve(false, pixels, width, height, 1, 1, kernel)
+            };
+            match result {
+                Ok(output)
+                    if output.len() == pixel_count
+                        && output.iter().all(|value| value.is_finite()) =>
+                {
+                    let input_bytes = (pixels.len() * size_of::<f32>()) as u64;
+                    let kernel_bytes = (kernel.len() * size_of::<f32>()) as u64;
+                    self.telemetry.record_device_dispatch(
+                        device,
+                        input_bytes,
+                        kernel_bytes,
+                        output_bytes,
+                        started.elapsed().as_micros() as u64,
+                    );
+                    return Some(output);
+                }
+                Ok(_) => failures.push(format!(
+                    "{} returned an invalid motion convolution result",
+                    device.route_id
+                )),
+                Err(error) => failures.push(format!("{}: {error}", device.route_id)),
+            }
+        }
+        self.record_fallback(format!(
+            "all compatible accelerators rejected the motion pass: {}",
+            failures.join("; ")
+        ));
+        None
+    }
+
+    fn record_fallback(&self, reason: String) {
+        self.telemetry.runtime_fallbacks.fetch_add(1, Ordering::Relaxed);
+        *self
+            .fallback_reason
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = Some(reason);
+    }
+
+    pub(crate) fn receipt(&self) -> Value {
+        let (primary, devices) = self.telemetry.executed_devices_summary();
+        let dispatches = self
+            .telemetry
+            .accelerator_dispatches
+            .load(Ordering::Relaxed);
+        let fallback_dispatches = self
+            .telemetry
+            .runtime_fallbacks
+            .load(Ordering::Relaxed);
+        let selected = primary
+            .as_ref()
+            .map_or("cpu", |(_, _, backend)| backend.as_str());
+        let fallback_reason = self
+            .fallback_reason
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone()
+            .or_else(|| self.plan.fallback_reason.clone())
+            .or_else(|| {
+                (dispatches == 0 && self.choice != AcceleratorChoice::Cpu).then(|| {
+                    if self.plan.discovered_devices.is_empty() {
+                        "no compatible accelerator was discovered; motion ran on the multicore CPU"
+                            .to_owned()
+                    } else {
+                        "no accelerator motion pass completed; motion ran on the multicore CPU"
+                            .to_owned()
+                    }
+                })
+            });
+        json!({
+            "requested": self.choice.key(),
+            "selected": selected,
+            "device_id": primary.as_ref().map(|(id, _, _)| id),
+            "discovered_devices": self.plan.discovered_ids,
+            "executed_devices": devices,
+            "dispatches": dispatches,
+            "fallback_dispatches": fallback_dispatches,
+            "fallback_used": fallback_dispatches > 0
+                || (self.choice != AcceleratorChoice::Cpu && selected == "cpu"),
+            "fallback_reason": fallback_reason,
+            "precision": "fp32",
+        })
     }
 }
 
@@ -3895,6 +4074,33 @@ fn rgb16_picture_bytes(p: &Picture) -> u64 {
     pixels.saturating_mul(if p.has_alpha() { 8 } else { 6 })
 }
 
+fn luma_change_u16(left: &[u16], right: &[u16], max_sample: f64) -> f64 {
+    if left.is_empty() || left.len() != right.len() {
+        return 0.0;
+    }
+    left.iter()
+        .zip(right)
+        .map(|(&a, &b)| (f64::from(a) - f64::from(b)).abs() / max_sample)
+        .sum::<f64>()
+        / left.len() as f64
+}
+
+fn luma_change_rgb(left: &Picture, right: &Picture) -> f64 {
+    if left.width() != right.width() || left.height() != right.height() || left.pixels().is_empty() {
+        return 0.0;
+    }
+    left.pixels()
+        .iter()
+        .zip(right.pixels())
+        .map(|(a, b)| {
+            let luma_a = 0.2126 * f64::from(a.r) + 0.7152 * f64::from(a.g) + 0.0722 * f64::from(a.b);
+            let luma_b = 0.2126 * f64::from(b.r) + 0.7152 * f64::from(b.g) + 0.0722 * f64::from(b.b);
+            (luma_a - luma_b).abs() / 65535.0
+        })
+        .sum::<f64>()
+        / left.pixels().len() as f64
+}
+
 #[allow(clippy::too_many_arguments)]
 fn render_chunk(
     reader: &mut PrecisionVideoReader,
@@ -3904,6 +4110,7 @@ fn render_chunk(
     out_chroma: ChromaSubsampling,
     color: ColorMetadata,
     method: Interpolation,
+    scene_cut_threshold: Option<f64>,
     motion: MotionSettings,
     topology: &ComputeTopology,
     accel_plan: &AccelRoutePlan,
@@ -3939,14 +4146,12 @@ fn render_chunk(
         })
         .collect();
     let mut unique_pairs: Vec<(usize, usize)> = Vec::new();
-    let mut pair_index: BTreeMap<(usize, usize), usize> = BTreeMap::new();
+    let mut seen_pairs = BTreeSet::new();
     if method == Interpolation::Motion {
         for s in &remapped {
             let a = s.source_frame as usize;
             let b = s.next_source_frame as usize;
-            if s.fraction > 0.0 && a != b && !pair_index.contains_key(&(a, b)) {
-                let idx = unique_pairs.len();
-                pair_index.insert((a, b), idx);
+            if s.fraction > 0.0 && a != b && seen_pairs.insert((a, b)) {
                 unique_pairs.push((a, b));
             }
         }
@@ -3983,12 +4188,29 @@ fn render_chunk(
         let _src_lease = telemetry.working_set.lease(local_bytes);
         let _motion_lease = telemetry.working_set.lease(motion_scratch_est);
 
+        let mut cut_pairs = BTreeSet::new();
+        let mut pair_index = BTreeMap::new();
+        let mut motion_pairs_to_estimate = Vec::new();
+        for &(a, b) in &unique_pairs {
+            let is_cut = scene_cut_threshold.is_some_and(|threshold| {
+                luma_change_u16(local_yuv[a].y(), local_yuv[b].y(), f64::from(local_yuv[a].max_sample()))
+                    > threshold
+            });
+            if is_cut {
+                cut_pairs.insert((a, b));
+            } else {
+                let index = motion_pairs_to_estimate.len();
+                motion_pairs_to_estimate.push((a, b));
+                pair_index.insert((a, b), index);
+            }
+        }
+
         // Stage 2: Topology-scheduled bidirectional optical flow (forward & backward
         // directions scheduled concurrently across CPU cores + GPU/self-owned CDSP).
-        let motion_pairs: Vec<MotionPair> = if has_motion {
+        let motion_pairs: Vec<MotionPair> = if !motion_pairs_to_estimate.is_empty() {
             let motion_t0 = Instant::now();
-            let mut dir_tasks = Vec::with_capacity(unique_pairs.len() * 2);
-            for (p_idx, &(a, b)) in unique_pairs.iter().enumerate() {
+            let mut dir_tasks = Vec::with_capacity(motion_pairs_to_estimate.len() * 2);
+            for (p_idx, &(a, b)) in motion_pairs_to_estimate.iter().enumerate() {
                 dir_tasks.push((p_idx, a, b));
                 dir_tasks.push((p_idx, b, a));
             }
@@ -4007,12 +4229,12 @@ fn render_chunk(
             for f in flows_res {
                 flows.push(f.map_err(|e| e.to_string())?);
             }
-            let pair_ids: Vec<usize> = (0..unique_pairs.len()).collect();
+            let pair_ids: Vec<usize> = (0..motion_pairs_to_estimate.len()).collect();
             let (occlusions, _) = parallel_map(topology, "time_remap_occ_yuv", &pair_ids, |&p_idx| {
                 occlusion_from_flows(&flows[p_idx * 2], &flows[p_idx * 2 + 1])
             });
             let mut flow_iter = flows.into_iter();
-            let mut pairs_out = Vec::with_capacity(unique_pairs.len());
+            let mut pairs_out = Vec::with_capacity(motion_pairs_to_estimate.len());
             for occ in occlusions {
                 let forward = flow_iter.next().expect("forward flow");
                 let backward = flow_iter.next().expect("backward flow");
@@ -4025,7 +4247,7 @@ fn render_chunk(
             // Per pair: 2 luma f64 inputs + 2 (Ix,Iy) gradient fields + 2 (u,v) f64 flow fields + 2 bool occlusion masks.
             let pair_compute_b = pixels.saturating_mul(8 * 8 + 2);
             telemetry.motion_compute_bytes.fetch_add(
-                pair_compute_b.saturating_mul(unique_pairs.len() as u64),
+                pair_compute_b.saturating_mul(motion_pairs_to_estimate.len() as u64),
                 Ordering::Relaxed,
             );
             telemetry
@@ -4050,6 +4272,13 @@ fn render_chunk(
             match method {
                 Interpolation::Blend => blend_yuv(&local_yuv[a], &local_yuv[b], sample.fraction),
                 Interpolation::Motion => {
+                    if cut_pairs.contains(&(a, b)) {
+                        return Ok(if sample.fraction < 0.5 {
+                            local_yuv[a].clone()
+                        } else {
+                            local_yuv[b].clone()
+                        });
+                    }
                     let p_idx = pair_index[&(a, b)];
                     synthesize_yuv(&local_yuv[a], &local_yuv[b], sample.fraction, &motion_pairs[p_idx])
                 }
@@ -4093,10 +4322,25 @@ fn render_chunk(
         let _src_lease = telemetry.working_set.lease(local_bytes);
         let _motion_lease = telemetry.working_set.lease(motion_scratch_est);
 
-        let motion_pairs: Vec<MotionPair> = if has_motion {
+        let mut cut_pairs = BTreeSet::new();
+        let mut pair_index = BTreeMap::new();
+        let mut motion_pairs_to_estimate = Vec::new();
+        for &(a, b) in &unique_pairs {
+            let is_cut = scene_cut_threshold
+                .is_some_and(|threshold| luma_change_rgb(&local_rgb[a], &local_rgb[b]) > threshold);
+            if is_cut {
+                cut_pairs.insert((a, b));
+            } else {
+                let index = motion_pairs_to_estimate.len();
+                motion_pairs_to_estimate.push((a, b));
+                pair_index.insert((a, b), index);
+            }
+        }
+
+        let motion_pairs: Vec<MotionPair> = if !motion_pairs_to_estimate.is_empty() {
             let motion_t0 = Instant::now();
-            let mut dir_tasks = Vec::with_capacity(unique_pairs.len() * 2);
-            for (p_idx, &(a, b)) in unique_pairs.iter().enumerate() {
+            let mut dir_tasks = Vec::with_capacity(motion_pairs_to_estimate.len() * 2);
+            for (p_idx, &(a, b)) in motion_pairs_to_estimate.iter().enumerate() {
                 dir_tasks.push((p_idx, a, b));
                 dir_tasks.push((p_idx, b, a));
             }
@@ -4115,12 +4359,12 @@ fn render_chunk(
             for f in flows_res {
                 flows.push(f.map_err(|e| e.to_string())?);
             }
-            let pair_ids: Vec<usize> = (0..unique_pairs.len()).collect();
+            let pair_ids: Vec<usize> = (0..motion_pairs_to_estimate.len()).collect();
             let (occlusions, _) = parallel_map(topology, "time_remap_occ_rgb", &pair_ids, |&p_idx| {
                 occlusion_from_flows(&flows[p_idx * 2], &flows[p_idx * 2 + 1])
             });
             let mut flow_iter = flows.into_iter();
-            let mut pairs_out = Vec::with_capacity(unique_pairs.len());
+            let mut pairs_out = Vec::with_capacity(motion_pairs_to_estimate.len());
             for occ in occlusions {
                 let forward = flow_iter.next().expect("forward flow");
                 let backward = flow_iter.next().expect("backward flow");
@@ -4132,7 +4376,7 @@ fn render_chunk(
             }
             let pair_compute_b = pixels.saturating_mul(8 * 8 + 2);
             telemetry.motion_compute_bytes.fetch_add(
-                pair_compute_b.saturating_mul(unique_pairs.len() as u64),
+                pair_compute_b.saturating_mul(motion_pairs_to_estimate.len() as u64),
                 Ordering::Relaxed,
             );
             telemetry
@@ -4156,6 +4400,13 @@ fn render_chunk(
             match method {
                 Interpolation::Blend => blend(&local_rgb[a], &local_rgb[b], sample.fraction),
                 Interpolation::Motion => {
+                    if cut_pairs.contains(&(a, b)) {
+                        return Ok(if sample.fraction < 0.5 {
+                            local_rgb[a].clone()
+                        } else {
+                            local_rgb[b].clone()
+                        });
+                    }
                     let p_idx = pair_index[&(a, b)];
                     synthesize(&local_rgb[a], &local_rgb[b], sample.fraction, &motion_pairs[p_idx])
                 }
@@ -4330,6 +4581,7 @@ fn run_streaming_two_pass_pass1(
             out_chroma,
             color,
             options.method,
+            options.scene_cut_threshold,
             motion,
             topology,
             accel_plan,
@@ -4761,6 +5013,17 @@ pub(super) fn execute_video(x: &Value) -> Result<Value, String> {
                 .min(u128::from(u64::MAX)) as u64;
         }
     }
+    // An explicit worker count is honoured per R16: the policy ceiling
+    // applies and YOLO stays uncapped. The memory bound the planner chose
+    // above still wins, because that ceiling is physical.
+    if options.requested_workers > 0 {
+        let honored = topology.resolve_workers(options.requested_workers, usize::MAX);
+        topology.default_workers = if is_yolo {
+            honored
+        } else {
+            honored.min(topology.default_workers.max(1))
+        };
+    }
     let samples = &timeline.samples;
     let layout = &timeline.layout;
     let out_fps = timeline.rate;
@@ -5160,6 +5423,7 @@ pub(super) fn execute_video(x: &Value) -> Result<Value, String> {
                                 out_chroma,
                                 header.color,
                                 options.method,
+                                options.scene_cut_threshold,
                                 motion,
                                 &topology,
                                 &accel_plan,
@@ -5215,6 +5479,7 @@ pub(super) fn execute_video(x: &Value) -> Result<Value, String> {
                                 out_chroma,
                                 header.color,
                                 options.method,
+                                options.scene_cut_threshold,
                                 motion,
                                 &topology,
                                 &accel_plan,
@@ -5258,6 +5523,7 @@ pub(super) fn execute_video(x: &Value) -> Result<Value, String> {
                                 ChromaSubsampling::Yuv422,
                                 header.color,
                                 options.method,
+                                options.scene_cut_threshold,
                                 motion,
                                 &topology,
                                 &accel_plan,
@@ -5295,6 +5561,7 @@ pub(super) fn execute_video(x: &Value) -> Result<Value, String> {
                                 out_chroma,
                                 header.color,
                                 options.method,
+                                options.scene_cut_threshold,
                                 motion,
                                 &topology,
                                 &accel_plan,
@@ -5331,6 +5598,7 @@ pub(super) fn execute_video(x: &Value) -> Result<Value, String> {
                                 ChromaSubsampling::Yuv444,
                                 header.color,
                                 options.method,
+                                options.scene_cut_threshold,
                                 motion,
                                 &topology,
                                 &accel_plan,
@@ -5410,8 +5678,18 @@ pub(super) fn execute_video(x: &Value) -> Result<Value, String> {
                     )?;
                     for chunk in samples.chunks(chunk_frames) {
                         let rendered = render_chunk(
-                            &mut reader, chunk, use_yuv_space, out_bit_depth, out_chroma, header.color,
-                            options.method, motion, &topology, &accel_plan, &telemetry,
+                            &mut reader,
+                            chunk,
+                            use_yuv_space,
+                            out_bit_depth,
+                            out_chroma,
+                            header.color,
+                            options.method,
+                            options.scene_cut_threshold,
+                            motion,
+                            &topology,
+                            &accel_plan,
+                            &telemetry,
                         )?;
                         for (i, frame) in chunk.iter().enumerate() {
                             let idx = frame.output_index as usize;
@@ -5466,6 +5744,7 @@ pub(super) fn execute_video(x: &Value) -> Result<Value, String> {
                             out_chroma,
                             header.color,
                             options.method,
+                            options.scene_cut_threshold,
                             motion,
                             &topology,
                             &accel_plan,
@@ -5516,6 +5795,7 @@ pub(super) fn execute_video(x: &Value) -> Result<Value, String> {
                             ChromaSubsampling::Yuv422,
                             header.color,
                             options.method,
+                            options.scene_cut_threshold,
                             motion,
                             &topology,
                             &accel_plan,
@@ -5560,6 +5840,7 @@ pub(super) fn execute_video(x: &Value) -> Result<Value, String> {
                             out_chroma,
                             header.color,
                             options.method,
+                            options.scene_cut_threshold,
                             motion,
                             &topology,
                             &accel_plan,
@@ -5603,6 +5884,7 @@ pub(super) fn execute_video(x: &Value) -> Result<Value, String> {
                             ChromaSubsampling::Yuv444,
                             header.color,
                             options.method,
+                            options.scene_cut_threshold,
                             motion,
                             &topology,
                             &accel_plan,
@@ -5688,6 +5970,7 @@ pub(super) fn execute_video(x: &Value) -> Result<Value, String> {
                             ChromaSubsampling::Yuv422,
                             header.color,
                             options.method,
+                            options.scene_cut_threshold,
                             motion,
                             &topology,
                             &accel_plan,
@@ -5732,6 +6015,7 @@ pub(super) fn execute_video(x: &Value) -> Result<Value, String> {
                             out_chroma,
                             header.color,
                             options.method,
+                            options.scene_cut_threshold,
                             motion,
                             &topology,
                             &accel_plan,
@@ -5776,6 +6060,7 @@ pub(super) fn execute_video(x: &Value) -> Result<Value, String> {
                             ChromaSubsampling::Yuv444,
                             header.color,
                             options.method,
+                            options.scene_cut_threshold,
                             motion,
                             &topology,
                             &accel_plan,
@@ -5830,6 +6115,7 @@ pub(super) fn execute_video(x: &Value) -> Result<Value, String> {
                             ChromaSubsampling::Yuv420,
                             header.color,
                             options.method,
+                            options.scene_cut_threshold,
                             motion,
                             &topology,
                             &accel_plan,
@@ -5905,6 +6191,7 @@ pub(super) fn execute_video(x: &Value) -> Result<Value, String> {
             enc_opts.cfr = matches!(timeline.timing, Timing::Constant(_));
             enc_opts.video_codec = match video_codec {
                 VideoCodecChoice::HevcIntra => RecordingVideoCodec::Hevc,
+                VideoCodecChoice::Vp8 => RecordingVideoCodec::Vp8,
                 _ => RecordingVideoCodec::H264,
             };
             enc_opts.video_bit_depth = out_bit_depth;
@@ -5971,6 +6258,7 @@ pub(super) fn execute_video(x: &Value) -> Result<Value, String> {
                         ChromaSubsampling::Yuv420,
                         header.color,
                         options.method,
+                        options.scene_cut_threshold,
                         motion,
                         &topology,
                         &accel_plan,
@@ -6537,8 +6825,11 @@ mod tests {
                 let spooled_track = Soundtrack {
                     sample_rate: sr,
                     channels: ch,
+                    channel_mask: input.channel_mask,
                     samples: streamed,
                     source_pcm_bits: input.source_pcm_bits,
+                    source_pcm_float: input.source_pcm_float,
+                    source_f64_samples: None,
                     language: input.language,
                     name: input.name.clone(),
                 };
@@ -6571,5 +6862,81 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn webm_default_codec_and_incompatible_codec_rejection_in_delivery_plan() {
+        let auto_opts = Options::parse(&Map::new()).unwrap();
+        let webm_plan = resolve_video_codec(
+            &auto_opts,
+            VideoContainer::WebM,
+            8,
+            ChromaSubsampling::Yuv420,
+            false,
+            ColorMetadata::bt709(),
+        )
+        .unwrap();
+        assert_eq!(webm_plan.video_codec, VideoCodecChoice::Vp8);
+        assert_eq!(webm_plan.audio_codec, AudioCodecChoice::Vorbis);
+
+        let mut explicit_vp8 = Map::new();
+        explicit_vp8.insert("video_codec".into(), json!("vp8"));
+        let vp8_plan = resolve_video_codec(
+            &Options::parse(&explicit_vp8).unwrap(),
+            VideoContainer::WebM,
+            8,
+            ChromaSubsampling::Yuv420,
+            false,
+            ColorMetadata::bt709(),
+        )
+        .unwrap();
+        assert_eq!(vp8_plan.video_codec, VideoCodecChoice::Vp8);
+        assert_eq!(vp8_plan.audio_codec, AudioCodecChoice::Vorbis);
+
+        for incompatible in ["h264", "h264_intra", "hevc_intra", "v210", "yuv16", "rgba16"] {
+            let mut fields = Map::new();
+            fields.insert("video_codec".into(), json!(incompatible));
+            let err = resolve_video_codec(
+                &Options::parse(&fields).unwrap(),
+                VideoContainer::WebM,
+                8,
+                ChromaSubsampling::Yuv420,
+                false,
+                ColorMetadata::bt709(),
+            )
+            .err()
+            .unwrap_or_else(|| panic!("WebM must reject incompatible codec {incompatible}"));
+            assert!(
+                !err.is_empty(),
+                "WebM refusal for {incompatible} must produce a non-empty error"
+            );
+        }
+
+        // Default behavior for non-WebM containers remains H.264 for 8-bit 4:2:0 SDR.
+        for other in [
+            VideoContainer::Mp4,
+            VideoContainer::HybridMp4,
+            VideoContainer::Fmp4,
+            VideoContainer::Mov,
+            VideoContainer::Mkv,
+            VideoContainer::Avi,
+            VideoContainer::Ts,
+            VideoContainer::Flv,
+        ] {
+            let plan = resolve_video_codec(
+                &auto_opts,
+                other,
+                8,
+                ChromaSubsampling::Yuv420,
+                false,
+                ColorMetadata::bt709(),
+            )
+            .unwrap();
+            assert_eq!(
+                plan.video_codec,
+                VideoCodecChoice::H264,
+                "default 8-bit 4:2:0 SDR codec for {other:?} must remain H.264"
+            );
+        }
     }
 }

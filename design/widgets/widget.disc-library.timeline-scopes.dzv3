@@ -12,11 +12,11 @@
     {
       "expected": [
         "the ripple tool and the cut tool are set in the professional mode",
-        "the same tools are refused in the basic mode",
+        "the same tools are refused in the standard mode",
         "a cut lands where the playhead rests when the cut tool is in use"
       ],
       "id": "acceptance.widget.timeline_scopes.tools_are_gated",
-      "statement": "The edit tools stay out of the basic mode."
+      "statement": "The edit tools stay out of the standard mode."
     },
     {
       "expected": [
@@ -150,7 +150,7 @@
   },
   "consumer_pack": "disc-library",
   "consumer_policy_authorizes_web": false,
-  "content_digest": "sha256:2c68db7fe51354f5468d6250c03040edaee78bf9f7b44c14133982566f23bee3",
+  "content_digest": "sha256:1e120ff457bdbdd5955767a5f0f522eaed18fbfbde3061ac250dd0408dcf35b1",
   "data_contracts": [
     "timeline.position",
     "timeline.edit_tools",
@@ -286,7 +286,7 @@
               "gap_dip": 8,
               "label": "Mode",
               "modes": [
-                "basic",
+                "standard",
                 "professional"
               ],
               "title": "Mode"

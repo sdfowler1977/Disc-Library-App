@@ -18,11 +18,12 @@
 //! a whole-file run agree on every sample both of them cover.
 
 use super::stems::{
-    band_weight, local_flatness, sharpen, stem_gain, voice_evidence, SeparationPolicy, Stem,
+    band_weight, local_flatness, sharpen, stem_gain_for_policy, voice_evidence, SeparationPolicy,
+    Stem,
 };
 use super::stft::{
-    ceil_div, fft_worker_scratch_bytes, inverse_transform_in_place, sliding_median,
-    transform_in_place,
+    ceil_div, fft_worker_scratch_bytes, inverse_transform_in_place, padded_stft_frames,
+    sliding_median, transform_in_place,
 };
 
 /// The magnitude floor the filter divides by.
@@ -44,11 +45,18 @@ pub struct VoiceIsolateFilter {
     policy: SeparationPolicy,
     channels: usize,
     sample_rate: u32,
+    pad: usize,
     window: Vec<f64>,
-    /// The samples that arrived and have not yet been consumed by a frame.
+    /// The samples that arrived and have not yet been consumed by a frame,
+    /// seeded with `pad` leading zero frames so sample zero sits under a full
+    /// set of overlapping analysis windows.
     pending: Vec<f32>,
-    /// The absolute index of `pending[0]` in the stream.
+    /// The absolute interleaved index of `pending[0]` in the padded stream.
     pending_base: usize,
+    /// Total real per-channel frames pushed into the filter so far.
+    total_input_frames: usize,
+    /// Total padded per-channel frames already produced by `emit_frame`.
+    emitted_padded_frames: usize,
     /// The analysed frames held, one vector per channel, oldest first.
     spectra: Vec<Vec<FrameSpectrum>>,
     /// The global frame index of `spectra[channel][0]`.
@@ -76,13 +84,17 @@ impl VoiceIsolateFilter {
             return Err("audio_stem_separation: the filter needs at least one channel".to_owned());
         }
         let n = policy.fft_size;
+        let pad = n.saturating_sub(policy.hop_size.max(1));
         Ok(VoiceIsolateFilter {
             policy: policy.clone(),
             channels,
             sample_rate,
+            pad,
             window: super::stft::window_samples(policy.window, policy.kaiser_beta, n),
-            pending: Vec::new(),
+            pending: vec![0.0f32; pad.saturating_mul(channels)],
             pending_base: 0,
+            total_input_frames: 0,
+            emitted_padded_frames: 0,
             spectra: (0..channels).map(|_| Vec::new()).collect(),
             spectra_base: 0,
             next_frame: 0,
@@ -94,13 +106,18 @@ impl VoiceIsolateFilter {
     }
 
     /// The number of samples the filter waits for before it can complete the
-    /// first frame: the frame itself plus the frames the harmonic median
-    /// reads on both sides of it.
+    /// first real output frame: the padded alignment plus the frames the
+    /// harmonic median reads ahead.
     pub fn latency_samples(&self) -> usize {
+        let hop = self.policy.hop_size.max(1);
+        let pad = self.policy.fft_size.saturating_sub(hop);
+        let first_real_frame = pad / hop;
         let half = self.policy.hpss_time_width / 2;
-        self.policy
-            .fft_size
-            .saturating_add(half.saturating_mul(self.policy.hop_size))
+        first_real_frame
+            .saturating_add(half)
+            .saturating_mul(hop)
+            .saturating_add(self.policy.fft_size)
+            .saturating_sub(pad)
     }
 
     /// Estimate the peak resident bytes the live filter holds while streaming
@@ -137,8 +154,8 @@ impl VoiceIsolateFilter {
         let spectra_bytes = channels_u64
             .saturating_mul(held_frames)
             .saturating_mul(bins.saturating_mul(16).saturating_add(48));
-        // `pending` holds up to `fft_size` unframed carry samples per channel
-        // plus the full incoming block pushed into it.
+        // `pending` holds up to `fft_size` unframed carry samples (including
+        // leading padding) per channel plus the full incoming block pushed in.
         let pending_bytes = fft
             .saturating_add(block_frames)
             .saturating_mul(channels_u64)
@@ -240,6 +257,9 @@ impl VoiceIsolateFilter {
                 self.channels
             ));
         }
+        self.total_input_frames = self
+            .total_input_frames
+            .saturating_add(block.len() / self.channels);
         self.pending.extend_from_slice(block);
         self.run_into(false, sink)
     }
@@ -299,10 +319,10 @@ impl VoiceIsolateFilter {
         let available = self.pending_base + self.pending.len();
         let available_samples = available / channels;
         let target = if ended {
-            if available_samples == 0 {
+            if self.total_input_frames == 0 {
                 self.next_frame
             } else {
-                ceil_div(available_samples, hop).max(self.next_frame)
+                padded_stft_frames(self.total_input_frames, n, hop).max(self.next_frame)
             }
         } else if available_samples >= n {
             ((available_samples - n) / hop + 1).max(self.next_frame)
@@ -316,14 +336,14 @@ impl VoiceIsolateFilter {
                 && self.next_emit.saturating_add(half) < self.next_frame
             {
                 let emitted = self.emit_frame(self.next_emit)?;
-                sink(&emitted)?;
+                self.forward_emitted(&emitted, sink)?;
                 self.next_emit += 1;
             }
         }
         if ended {
             while self.next_emit < self.next_frame {
                 let emitted = self.emit_frame(self.next_emit)?;
-                sink(&emitted)?;
+                self.forward_emitted(&emitted, sink)?;
                 self.next_emit += 1;
             }
         }
@@ -340,6 +360,30 @@ impl VoiceIsolateFilter {
             self.pending.drain(..skip);
         }
         self.pending_base = drop_to;
+        Ok(())
+    }
+
+    /// Forward only the slice of `emitted` belonging to the real unpadded
+    /// stream `[pad .. pad + total_input_frames)` so leading padding and any
+    /// trailing flush padding are stripped cleanly.
+    fn forward_emitted<F>(&mut self, emitted: &[f32], sink: &mut F) -> Result<(), String>
+    where
+        F: FnMut(&[f32]) -> Result<(), String>,
+    {
+        let frame_count = emitted.len() / self.channels.max(1);
+        let frame_start = self.emitted_padded_frames;
+        let frame_end = frame_start.saturating_add(frame_count);
+        self.emitted_padded_frames = frame_end;
+
+        let real_start = self.pad;
+        let real_end = self.pad.saturating_add(self.total_input_frames);
+        let seg_start = frame_start.max(real_start);
+        let seg_end = frame_end.min(real_end);
+        if seg_start < seg_end {
+            let lo = (seg_start - frame_start).saturating_mul(self.channels);
+            let hi = (seg_end - frame_start).saturating_mul(self.channels);
+            sink(&emitted[lo..hi])?;
+        }
         Ok(())
     }
 
@@ -465,14 +509,16 @@ impl VoiceIsolateFilter {
                 self.policy.voice_tonality_weight,
                 self.policy.mask_strength,
             );
-            gains[b] = stem_gain(
+            gains[b] = stem_gain_for_policy(
                 Stem::Vocals,
+                &self.policy,
+                b,
+                self.sample_rate,
                 harmonic[b],
                 percussive[b],
                 voice,
                 flatness[b],
-                self.policy.mask_strength,
-                self.policy.residual_share,
+                1.0,
             );
         }
 
@@ -498,8 +544,7 @@ impl VoiceIsolateFilter {
             }
             for k in 0..hop {
                 out[k * self.channels + channel] =
-                    (self.carry[channel][k] / self.energy[channel][k].max(f64::MIN_POSITIVE))
-                        as f32;
+                    (self.carry[channel][k] / self.energy[channel][k].max(1.0e-8)) as f32;
             }
             // The carry and the energy behind it describe the same samples and
             // must travel together: rotating only the carry would leave every

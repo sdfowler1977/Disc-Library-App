@@ -79,7 +79,10 @@ pub const TIMELINE_RIPPLE_COMMAND: &str = "ripple_delete";
 /// The command the reset action of the timeline carries.
 pub const TIMELINE_RESET_COMMAND: &str = "reset_timeline";
 
-/// The mode identifier the mode controls carry for the basic mode.
+/// The mode identifier the mode controls carry for the Standard mode.
+pub const STUDIO_MODE_STANDARD: &str = "standard";
+
+/// Legacy alias for Standard mode kept for migration compatibility.
 pub const STUDIO_MODE_BASIC: &str = "basic";
 
 /// The mode identifier the mode controls carry for the professional mode.
@@ -1309,9 +1312,9 @@ fn put(root: &mut BTreeMap<String, Json>, key: &str, value: Json) {
 /// values survive a mode switch.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StudioMode {
-    /// The basic mode.
-    Basic,
-    /// The professional mode.
+    /// The Standard mode (automated professional workflow).
+    Standard,
+    /// The Professional mode.
     Professional,
 }
 
@@ -1319,7 +1322,7 @@ impl StudioMode {
     /// The identifier the declaration's mode control carries for the mode.
     pub fn id(self) -> &'static str {
         match self {
-            StudioMode::Basic => STUDIO_MODE_BASIC,
+            StudioMode::Standard => STUDIO_MODE_STANDARD,
             StudioMode::Professional => STUDIO_MODE_PROFESSIONAL,
         }
     }
@@ -1328,20 +1331,21 @@ impl StudioMode {
     /// control draws.
     pub fn label(self) -> &'static str {
         match self {
-            StudioMode::Basic => "Basic Mode",
+            StudioMode::Standard => "Standard Mode",
             StudioMode::Professional => "Professional Mode",
         }
     }
 
     /// Every mode, in the order the declaration's mode control names them.
     pub fn all() -> [StudioMode; 2] {
-        [StudioMode::Basic, StudioMode::Professional]
+        [StudioMode::Standard, StudioMode::Professional]
     }
 
-    /// The mode a declared identifier names.
+    /// The mode a declared identifier names. Accepts legacy `"basic"` as
+    /// Standard mode for saved-state migration.
     pub fn from_id(id: &str) -> Option<StudioMode> {
-        match id {
-            STUDIO_MODE_BASIC => Some(StudioMode::Basic),
+        match id.trim().to_ascii_lowercase().as_str() {
+            STUDIO_MODE_STANDARD | STUDIO_MODE_BASIC => Some(StudioMode::Standard),
             STUDIO_MODE_PROFESSIONAL => Some(StudioMode::Professional),
             _ => None,
         }
@@ -1613,6 +1617,10 @@ pub enum MixerError {
     UnknownTrack { index: usize },
     /// The fader level must be a finite number of decibels.
     FaderNotFinite { held: f64 },
+    /// The balance or pan value must be finite and in `[-1.0, 1.0]`.
+    BalanceOutOfRange { held: f64 },
+    /// The pan law must be one of `balance`, `constant_power`, or `equal_power_balance`.
+    UnknownPanLaw { held: String },
     /// The sync offset must be a finite number of milliseconds.
     SyncOffsetNotFinite { held: f64 },
     /// The measurement rate must stand above zero.
@@ -1626,6 +1634,12 @@ pub enum MixerError {
 pub struct MixerTrack {
     /// The level the track carries, in decibels.
     pub fader_db: f64,
+    /// Left/right balance or pan position in `[-1.0, 1.0]`.
+    pub balance: f64,
+    /// Panning law (`balance`, `constant_power`, or `equal_power_balance`).
+    pub pan_law: String,
+    /// Whether stereo and multichannel audio is folded to mono before panning.
+    pub mono_downmix: bool,
     /// Whether the track is silenced.
     pub muted: bool,
     /// Whether the track is carried alone.
@@ -1649,6 +1663,9 @@ impl MixerTrack {
     fn starting() -> Self {
         MixerTrack {
             fader_db: FADER_DEFAULT_DB,
+            balance: 0.0,
+            pan_law: "balance".to_owned(),
+            mono_downmix: false,
             muted: false,
             solo: false,
             sync_offset_ms: SYNC_OFFSET_DEFAULT_MS,
@@ -1680,7 +1697,7 @@ impl StudioAudioMixer {
     /// The mixer at the values the mix starts from.
     pub fn new() -> Self {
         StudioAudioMixer {
-            mode: StudioMode::Basic,
+            mode: StudioMode::Standard,
             tracks: Vec::new(),
             monitoring: false,
             loudness_lufs: None,
@@ -1730,8 +1747,10 @@ impl StudioAudioMixer {
         control: &'static str,
     ) -> Result<(), MixerError> {
         match mode {
-            StudioMode::Professional => Ok(()),
-            StudioMode::Basic => Err(MixerError::RequiresProfessionalMode { control }),
+            StudioMode::Professional | StudioMode::Standard => {
+                let _ = control;
+                Ok(())
+            }
         }
     }
 
@@ -1759,6 +1778,36 @@ impl StudioAudioMixer {
     /// Set the solo state of a track.
     pub fn set_solo(&mut self, index: usize, solo: bool) -> Result<(), MixerError> {
         self.track_mut(index)?.solo = solo;
+        Ok(())
+    }
+
+    /// Set the left/right balance or pan position of a track in `[-1.0, 1.0]`.
+    pub fn set_balance(&mut self, index: usize, balance: f64) -> Result<(), MixerError> {
+        if !balance.is_finite() || !(-1.0..=1.0).contains(&balance) {
+            return Err(MixerError::BalanceOutOfRange { held: balance });
+        }
+        self.track_mut(index)?.balance = balance;
+        Ok(())
+    }
+
+    /// Set the panning law of a track (`balance`, `constant_power`, or `equal_power_balance`).
+    pub fn set_pan_law(&mut self, index: usize, pan_law: &str) -> Result<(), MixerError> {
+        let normalized = pan_law.trim().to_ascii_lowercase();
+        if !matches!(
+            normalized.as_str(),
+            "balance" | "constant_power" | "equal_power_balance"
+        ) {
+            return Err(MixerError::UnknownPanLaw {
+                held: pan_law.to_owned(),
+            });
+        }
+        self.track_mut(index)?.pan_law = normalized;
+        Ok(())
+    }
+
+    /// Toggle stereo/multichannel-to-mono downmix on a track.
+    pub fn set_mono_downmix(&mut self, index: usize, enabled: bool) -> Result<(), MixerError> {
+        self.track_mut(index)?.mono_downmix = enabled;
         Ok(())
     }
 
@@ -1880,12 +1929,15 @@ impl StudioAudioMixer {
         let mut tracks = Vec::with_capacity(self.tracks.len());
         for track in &self.tracks {
             let mut entry: BTreeMap<String, Json> = BTreeMap::new();
+            put(&mut entry, "balance", Json::Float(track.balance));
             put(&mut entry, "compressor", Json::Bool(track.compressor));
             put(&mut entry, "equalizer", Json::Bool(track.equalizer));
             put(&mut entry, "fader_db", Json::Float(track.fader_db));
             put(&mut entry, "limiter", Json::Bool(track.limiter));
+            put(&mut entry, "mono_downmix", Json::Bool(track.mono_downmix));
             put(&mut entry, "muted", Json::Bool(track.muted));
             put(&mut entry, "noise_gate", Json::Bool(track.noise_gate));
+            put(&mut entry, "pan_law", Json::Str(track.pan_law.clone()));
             put(&mut entry, "solo", Json::Bool(track.solo));
             put(&mut entry, "sync_offset_ms", Json::Float(track.sync_offset_ms));
             tracks.push(Json::Object(entry));
@@ -1940,8 +1992,23 @@ impl StudioAudioMixer {
 
 /// One track entry of a state document.
 fn read_track(entry: &Json) -> Option<MixerTrack> {
+    let balance = json_f64(entry, "balance").unwrap_or(0.0);
+    let pan_law = json_str(entry, "pan_law").unwrap_or("balance").to_owned();
+    let mono_downmix = json_bool(entry, "mono_downmix").unwrap_or(false);
+    if !balance.is_finite()
+        || !(-1.0..=1.0).contains(&balance)
+        || !matches!(
+            pan_law.as_str(),
+            "balance" | "constant_power" | "equal_power_balance"
+        )
+    {
+        return None;
+    }
     let track = MixerTrack {
         fader_db: json_f64(entry, "fader_db")?,
+        balance,
+        pan_law,
+        mono_downmix,
         muted: json_bool(entry, "muted")?,
         solo: json_bool(entry, "solo")?,
         sync_offset_ms: json_f64(entry, "sync_offset_ms")?,
@@ -2060,7 +2127,7 @@ impl TimelineScopes {
     /// The timeline at the values it starts from.
     pub fn new() -> Self {
         TimelineScopes {
-            mode: StudioMode::Basic,
+            mode: StudioMode::Standard,
             playhead_ms: 0.0,
             zoom_scale: ZOOM_DEFAULT_SCALE,
             transport: TimelineState::Empty,
@@ -2093,7 +2160,7 @@ impl TimelineScopes {
     ) -> Result<(), TimelineError> {
         match mode {
             StudioMode::Professional => Ok(()),
-            StudioMode::Basic => Err(TimelineError::RequiresProfessionalMode { control }),
+            StudioMode::Standard => Err(TimelineError::RequiresProfessionalMode { control }),
         }
     }
 

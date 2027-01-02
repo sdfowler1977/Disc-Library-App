@@ -19,20 +19,16 @@
 
 use crate::disc::{clean, Io, R};
 use serde_json::{json, Value};
-use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs::{self, File, OpenOptions},
-    io::{ErrorKind, Read, Seek, SeekFrom, Write},
+    io::{ErrorKind, Read, Write},
     path::{Path, PathBuf},
     time::{SystemTime, UNIX_EPOCH},
 };
 
 /// Bytes read per digest chunk while a file is hashed.
 const CHUNK: usize = 1024 * 1024;
-/// The window sampled at the head, the middle and the tail of a file for
-/// its structural fingerprint.
-const FINGERPRINT_WINDOW: u64 = 64 * 1024;
 /// The staging directory created inside a destination root.
 pub const STAGING_DIR: &str = ".catalog-staging";
 /// The name of the catalog state file inside the catalog directory.
@@ -89,6 +85,9 @@ pub struct Config {
     /// Whether a scan takes the content digest of every file the catalog
     /// does not hold one for.
     pub digest_content: bool,
+    /// Whether a library scan also writes standard collection metadata for
+    /// confidently detected movie franchises.
+    pub auto_group_franchises: bool,
 }
 
 /// Whether `path` is a media file: it carries one of the configured
@@ -334,51 +333,17 @@ fn season_from_folder(name: &str) -> Option<u32> {
 // Content hashes
 // ---------------------------------------------------------------------------
 
-/// The full content digest of a file: the SHA-256 of every byte, read in
-/// fixed-size chunks so a large rip is never held in memory.
-pub fn content_digest(path: &Path) -> R<String> {
-    let mut file = File::open(path).msg()?;
-    let mut digest = Sha256::new();
-    let mut buffer = vec![0u8; CHUNK];
-    loop {
-        let read = file.read(&mut buffer).msg()?;
-        if read == 0 {
-            break;
-        }
-        digest.update(&buffer[..read]);
-    }
-    Ok(format!("{:x}", digest.finalize()))
-}
-
-/// The structural fingerprint of a file: its size together with the
-/// digest of a window at the head, the middle and the tail.
+/// The full content digest of a file.
 ///
-/// Two files with the same fingerprint and size share those sampled
-/// regions byte for byte. The fingerprint proves that much and no more:
-/// bytes outside the windows may differ, and a re-encoded file shares
-/// nothing with its source. It is a cheap first pass over a large
-/// library; the content digest is the final word.
-pub fn fingerprint(path: &Path, size: u64) -> R<String> {
-    let mut file = File::open(path).msg()?;
-    let mut digest = Sha256::new();
-    digest.update(size.to_be_bytes());
-    let middle = size / 2;
-    let windows = [
-        0u64,
-        middle.saturating_sub(FINGERPRINT_WINDOW / 2),
-        size.saturating_sub(FINGERPRINT_WINDOW),
-    ];
-    for start in windows {
-        let len = FINGERPRINT_WINDOW.min(size.saturating_sub(start));
-        let mut window = vec![0u8; len as usize];
-        if len > 0 {
-            file.seek(SeekFrom::Start(start)).msg()?;
-            file.read_exact(&mut window).msg()?;
-        }
-        digest.update(&window);
-    }
-    Ok(format!("{:x}", digest.finalize()))
-}
+/// The digest is computed by the shared hashing module, so the catalog and
+/// the music-video ripper read the same bytes the same way.
+pub use disc_library::content_fingerprint::content_digest;
+
+/// The structural fingerprint of a file.
+///
+/// The fingerprint is computed by the shared hashing module, so the catalog
+/// and the music-video ripper read the same bytes the same way.
+pub use disc_library::content_fingerprint::fingerprint;
 
 // ---------------------------------------------------------------------------
 // Catalog state types
@@ -1596,7 +1561,7 @@ pub fn operation(input: &Value, config: &Config) -> R<Value> {
     let action = match map.get("action") {
         None | Some(Value::Null) => {
             return Err(
-                "The catalog operation needs an action: scan, report, save, recover or status."
+                "The catalog operation needs an action: scan, report, save, recover, status or a collection action."
                     .into(),
             );
         }
@@ -1611,6 +1576,13 @@ pub fn operation(input: &Value, config: &Config) -> R<Value> {
         "scan" => &["action", "root", "directory", "digest"],
         "report" | "recover" | "status" => &["action", "directory"],
         "save" => &["action", "source", "destination", "file_name", "directory"],
+        "collections" | "auto_group_franchises" => &["action", "root"],
+        "create_collection" => &["action", "root", "name"],
+        "rename_collection" => &["action", "root", "collection", "new_name"],
+        "order_collections" => &["action", "root", "names"],
+        "order_items" => &["action", "root", "collection", "items"],
+        "delete_collection" => &["action", "root", "collection"],
+        "assign_items" | "remove_items" => &["action", "root", "collection", "items"],
         other => return Err(format!("The catalog operation has no {other} action.")),
     };
     for key in map.keys() {
@@ -1624,6 +1596,15 @@ pub fn operation(input: &Value, config: &Config) -> R<Value> {
         "save" => save(input, config),
         "recover" => recover(input, config),
         "status" => status(input, config),
+        "collections"
+        | "create_collection"
+        | "rename_collection"
+        | "order_collections"
+        | "order_items"
+        | "delete_collection"
+        | "assign_items"
+        | "remove_items"
+        | "auto_group_franchises" => crate::library::collection_operation(input),
         other => Err(format!("The catalog operation has no {other} action.")),
     }
 }
@@ -1650,6 +1631,11 @@ fn scan(input: &Value, config: &Config) -> R<Value> {
     let duplicates = catalog.find_duplicates();
     let journal_scan = catalog.scan_journal()?;
     let integrity = read_only_integrity(&journal_scan);
+    let franchise_collections = if config.auto_group_franchises {
+        Some(crate::library::auto_group_franchises(&root)?)
+    } else {
+        None
+    };
     Ok(json!({
         "action": "scan",
         "root": root.display().to_string(),
@@ -1670,6 +1656,7 @@ fn scan(input: &Value, config: &Config) -> R<Value> {
         "quality_duplicates": quality_duplicates_json(&catalog),
         "journal": journal_records_json(&journal_scan.records),
         "journal_integrity": journal_integrity_json(&integrity),
+        "franchise_collections": franchise_collections,
     }))
 }
 
@@ -2409,7 +2396,7 @@ fn now_ns() -> u64 {
 }
 
 /// A file's modification time in nanoseconds since the epoch.
-fn modified_ns(meta: &fs::Metadata) -> i64 {
+pub(crate) fn modified_ns(meta: &fs::Metadata) -> i64 {
     meta.modified()
         .ok()
         .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
@@ -2420,6 +2407,7 @@ fn modified_ns(meta: &fs::Metadata) -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use sha2::{Digest, Sha256};
 
     /// A scratch folder for one test, emptied before the test uses it.
     fn scratch(name: &str) -> PathBuf {
@@ -3203,6 +3191,7 @@ mod tests {
             catalog_dir: default_cat.clone(),
             scan: ScanOptions::default(),
             digest_content: true,
+            auto_group_franchises: false,
         };
         assert!(!default_cat.exists());
         assert!(!explicit_cat.exists());
@@ -3230,6 +3219,7 @@ mod tests {
             catalog_dir: dir.join("catalog"),
             scan: ScanOptions::default(),
             digest_content: true,
+            auto_group_franchises: false,
         };
         for bad in [
             json!({"action": "status", "bogus_field": 1}),
@@ -3273,6 +3263,7 @@ mod tests {
             catalog_dir: cat_dir.clone(),
             scan: ScanOptions::default(),
             digest_content: true,
+            auto_group_franchises: false,
         };
         let catalog = Catalog::open(&cat_dir).unwrap();
         let journal = catalog.journal_path();
@@ -3326,6 +3317,7 @@ mod tests {
             catalog_dir: dir.join("catalog"),
             scan: ScanOptions::default(),
             digest_content: true,
+            auto_group_franchises: false,
         };
 
         let first = operation(&json!({"action": "scan", "root": root.display().to_string()}), &config).unwrap();
@@ -3379,6 +3371,7 @@ mod tests {
             catalog_dir: catalog_dir.clone(),
             scan: ScanOptions::default(),
             digest_content: true,
+            auto_group_franchises: false,
         };
         for bad in [
             json!("false"),

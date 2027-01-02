@@ -807,6 +807,100 @@ impl ProtocolVerdict {
                     _ => {}
                 }
             }
+            StreamProtocol::Rist => {
+                match sample.rtt_ms {
+                    Some(_) if is_local_only(sample.measurement_sources.rtt_ms) => note(
+                        &mut advisories,
+                        &mut healthy,
+                        "RIST round-trip time is a local estimate, not a receiver measurement; health cannot be confirmed".into(),
+                    ),
+                    Some(rtt_ms) if rtt_ms >= DEFAULT_RTT_STEP_DOWN_MS => note(
+                        &mut advisories,
+                        &mut healthy,
+                        format!(
+                            "RIST round-trip time is {rtt_ms:.1} ms, at or above the {:.1} ms the \
+                             retransmission budget is sized for; raise the buffer duration or \
+                             lower the ladder",
+                            DEFAULT_RTT_STEP_DOWN_MS
+                        ),
+                    ),
+                    None => note(
+                        &mut advisories,
+                        &mut healthy,
+                        "RIST round-trip time was not measured; health cannot be confirmed".into(),
+                    ),
+                    _ => {}
+                }
+                match sample.jitter_ms {
+                    Some(_) if is_local_only(sample.measurement_sources.jitter_ms) => note(
+                        &mut advisories,
+                        &mut healthy,
+                        "RIST jitter is a local estimate, not a receiver measurement; health cannot be confirmed".into(),
+                    ),
+                    Some(jitter_ms) if jitter_ms >= DEFAULT_JITTER_STEP_DOWN_MS => note(
+                        &mut advisories,
+                        &mut healthy,
+                        format!(
+                            "RIST jitter is {jitter_ms:.1} ms, at or above the {:.1} ms the receiver \
+                             buffer absorbs; raise the receive buffer before raising the ladder",
+                            DEFAULT_JITTER_STEP_DOWN_MS
+                        ),
+                    ),
+                    None => note(
+                        &mut advisories,
+                        &mut healthy,
+                        "RIST jitter was not measured; health cannot be confirmed".into(),
+                    ),
+                    _ => {}
+                }
+                match sample.packet_loss_percent {
+                    Some(_) if is_local_only(sample.measurement_sources.packet_loss_percent) => note(
+                        &mut advisories,
+                        &mut healthy,
+                        "RIST packet loss is a local estimate, not a receiver measurement; health cannot be confirmed".into(),
+                    ),
+                    Some(packet_loss_percent)
+                        if packet_loss_percent >= DEFAULT_PACKET_LOSS_STEP_DOWN_PERCENT =>
+                    {
+                        note(
+                            &mut advisories,
+                            &mut healthy,
+                            format!(
+                                "RIST lost {packet_loss_percent:.2}% of packets, at or above the {:.2}% the \
+                                 ARQ window carries; raise the buffer or lower the bitrate",
+                                DEFAULT_PACKET_LOSS_STEP_DOWN_PERCENT
+                            ),
+                        );
+                    }
+                    None => note(
+                        &mut advisories,
+                        &mut healthy,
+                        "RIST packet loss was not measured; health cannot be confirmed".into(),
+                    ),
+                    _ => {}
+                }
+                match sample.send_buffer_percent {
+                    Some(send_buffer_percent)
+                        if send_buffer_percent >= DEFAULT_SEND_BUFFER_STEP_DOWN_PERCENT =>
+                    {
+                        note(
+                            &mut advisories,
+                            &mut healthy,
+                            format!(
+                                "the RIST retransmission buffer is {send_buffer_percent:.1}% full, at or above the {:.1}% it \
+                                 drains at; the sender is outrunning the path",
+                                DEFAULT_SEND_BUFFER_STEP_DOWN_PERCENT
+                            ),
+                        );
+                    }
+                    None => note(
+                        &mut advisories,
+                        &mut healthy,
+                        "RIST send-buffer depth was not measured; health cannot be confirmed".into(),
+                    ),
+                    _ => {}
+                }
+            }
             StreamProtocol::Rtmp | StreamProtocol::Rtmps => {
                 if let Some(rtt_ms) = sample.rtt_ms {
                     if !is_local_only(sample.measurement_sources.rtt_ms)
@@ -3044,6 +3138,7 @@ fn protocol_response(state: &StreamHealthState, destination_name: &str) -> R<Val
             StreamProtocol::Rtmp => "rtmp",
             StreamProtocol::Rtmps => "rtmps",
             StreamProtocol::Whip => "whip",
+            StreamProtocol::Rist => "rist",
         };
         protocols
             .entry(wire)

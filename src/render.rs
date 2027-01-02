@@ -20,6 +20,11 @@ use std::{
 
 pub struct MediaRender;
 
+fn voice_delivery(steps: &Value) -> bool {
+    steps.as_array().and_then(|list| list.last())
+        .is_some_and(|step| step["operation"] == "live_voice_chain")
+}
+
 fn read_audio(source: &Path) -> Result<crate::audio_mastering::Soundtrack, String> {
     if let Ok(tracks) = crate::media_pipeline::mp4::read_tracks(source) {
         let sound = tracks.iter().filter(|track| &track.handler == b"soun");
@@ -131,7 +136,10 @@ fn resize_clip(
             crate::media_pipeline::types::MemoryPolicy::Yolo
         }
     };
-    let topology = crate::media_pipeline::compute::ComputeTopology::discover(mem_policy, false);
+    let topology = crate::media_pipeline::compute::ComputeTopology::discover(
+        mem_policy,
+        crate::overrides::accelerators_enabled(),
+    );
     let total = clip.frames.len();
     for (index, frame) in clip.frames.iter_mut().enumerate() {
         let (y, u, v) =
@@ -163,6 +171,13 @@ fn resize_clip(
 }
 
 impl JobHandler for MediaRender {
+    fn terminal(&self, job: &RenderJob, state: JobState) {
+        use disc_library::job_notifications::{finished, Event, Kind};
+        let event = if state == JobState::Completed { Event::Success } else { Event::Failure };
+        finished(Kind::Conversion, event, &job.source.to_string_lossy(),
+            Some(&job.id.to_string()), state.label());
+    }
+
     fn run(&self, job: &RenderJob, context: &JobContext) -> Result<JobOutcome, String> {
         context.check_cancelled()?;
         if !job.source.is_file() {
@@ -212,9 +227,12 @@ impl JobHandler for MediaRender {
         }
         if let Some(steps) = job.preset.settings.get("steps") {
             let mut steps: Value = serde_json::from_str(steps).map_err(|e| e.to_string())?;
-            let video_output = !output_path
-                .extension()
-                .is_some_and(|part| part.eq_ignore_ascii_case("wav"));
+            let voice = voice_delivery(&steps);
+            let video_output = if voice {
+                disc_library::audio_codecs::AudioFormat::resolve_output(&output_path, None)?.supports_video()
+            } else {
+                !output_path.extension().is_some_and(|part| part.eq_ignore_ascii_case("wav"))
+            };
             let height = if video_output {
                 job.preset
                     .settings
@@ -237,7 +255,7 @@ impl JobHandler for MediaRender {
             if bitrate == 0 {
                 return Err("bitrate_kbps must be positive".into());
             }
-            if video_output {
+            if video_output && !voice {
                 let operations = steps.as_array_mut().ok_or("steps must be an array")?;
                 if let Some(target) = operations
                     .iter_mut()
@@ -268,7 +286,23 @@ impl JobHandler for MediaRender {
                 return Err("studio staging output already exists".into());
             }
             context.report_progress(0.05);
-            crate::unified_pipeline::studio(&job.source, &stage, &steps)?;
+            let result = crate::unified_pipeline::studio(&job.source, &stage, &steps)?;
+            if voice && stage_holder.is_none() {
+                // The voice encoder publishes the media and reports PCM
+                // frames. A video-only probe cannot verify every audio codec.
+                let frames = result["frames"].as_u64()
+                    .and_then(|n| usize::try_from(n).ok()).filter(|&n| n > 0)
+                    .ok_or("Voice output contains no audio frames")?;
+                let bytes = fs::metadata(&output_path).map_err(|e| e.to_string())?.len();
+                context.record_publication();
+                context.report_frames(frames);
+                let manifest_path = crate::render_queue::manifest_path(&output_path);
+                if let Ok(text) = crate::render_queue::file_manifest(job, &output_path, frames) {
+                    let _ = crate::render_queue::write_atomic(&manifest_path, &text);
+                }
+                context.report_progress(1.0);
+                return Ok(JobOutcome { output: output_path, manifest: manifest_path, bytes });
+            }
             context.check_cancelled()?;
             if stage_holder.is_some() {
                 let mut clip = crate::footage::read(&stage)?;
@@ -441,6 +475,8 @@ impl JobHandler for MediaRender {
             audio_stream: None,
             audio_out: None,
             neural: None,
+            reframe: None,
+            picture_hook: None,
             progress: &mut progress,
         };
         crate::media_pipeline::transcode(&mut request)?;
@@ -632,13 +668,10 @@ fn watch_start(input: &Value) -> Result<Value, String> {
     }
     crate::engine_cli::sync_memory_budget_settings()?;
     let host_cores = crate::memory_budget::host_cpu_cores();
-    let mut workers = usize::try_from(number(input, "workers", host_cores as u64)?)
+    let workers = usize::try_from(number(input, "workers", host_cores as u64)?)
         .map_err(|_| "workers exceeds platform range")?;
     if workers == 0 {
         return Err("workers must be positive".into());
-    }
-    if crate::memory_budget::shared_config().mode.is_yolo() {
-        workers = workers.max(host_cores);
     }
     for key in ["max_attempts", "factor"] {
         u32::try_from(number(input, key, if key == "factor" { 2 } else { 3 })?)
@@ -955,12 +988,9 @@ pub fn operation(input: &Value) -> Result<Value, String> {
     crate::engine_cli::sync_memory_budget_settings()?;
     let host_cores = crate::memory_budget::host_cpu_cores();
     let workers = number(input, "workers", host_cores as u64)?;
-    let mut workers = usize::try_from(workers).map_err(|_| "workers exceeds platform range")?;
+    let workers = usize::try_from(workers).map_err(|_| "workers exceeds platform range")?;
     if workers == 0 {
         return Err("workers must be positive".into());
-    }
-    if crate::memory_budget::shared_config().mode.is_yolo() {
-        workers = workers.max(host_cores);
     }
     let policy = RenderPolicy {
         concurrency: workers,
@@ -1257,10 +1287,13 @@ pub fn operation(input: &Value) -> Result<Value, String> {
             {
                 return Err("grade does not accept render steps, height or bitrate_kbps".into());
             }
-            let audio = output
-                .extension()
-                .and_then(|x| x.to_str())
-                .is_some_and(|x| x.eq_ignore_ascii_case("wav"));
+            let voice = voice_delivery(&input["steps"]);
+            let extension = output.extension().and_then(|x| x.to_str()).unwrap_or_default();
+            let audio = if voice {
+                !disc_library::audio_codecs::AudioFormat::resolve_output(&output, None)?.supports_video()
+            } else {
+                extension.eq_ignore_ascii_case("wav")
+            };
             if grade.is_some() {
                 let extension = output
                     .extension()
@@ -1278,12 +1311,18 @@ pub fn operation(input: &Value) -> Result<Value, String> {
                 if !source.is_file() {
                     return Err("grade source must be a file".into());
                 }
+            } else if input["steps"].as_array().and_then(|list| list.first())
+                .is_some_and(|step| step["operation"] == "live_voice_chain")
+            {
+                if crate::audio_io::read_media(&source)?.audio.is_empty() {
+                    return Err("Source has no audio".into());
+                }
             } else if audio {
                 read_audio(&source)?;
             } else if crate::footage::read(&source)?.frames.is_empty() {
                 return Err("source has no decodable pictures".into());
             }
-            let expected = if audio { "wav" } else { "mp4" };
+            let expected = if voice { extension } else if audio { "wav" } else { "mp4" };
             if grade.is_none()
                 && output
                     .extension()

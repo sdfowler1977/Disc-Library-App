@@ -259,6 +259,10 @@ impl ScheduleRepeat {
 pub struct RadioSchedule {
     pub id: u64,
     pub station_name: String,
+    /// The id of the station being recorded, carried into the automatic song
+    /// history entries so they can be found by that station again.
+    #[serde(default)]
+    pub station_id: Option<String>,
     pub stream_url: String,
     /// Scheduled start timestamp in Unix UTC seconds.
     pub start_epoch_secs: u64,
@@ -414,6 +418,9 @@ pub struct RadioRecordOptions {
     pub stream_url: String,
     pub output_dir: PathBuf,
     pub output_format: String,
+    /// The id of the station being recorded, carried into the automatic
+    /// song history entries so they can be found by that station again.
+    pub station_id: Option<String>,
     pub station_name_override: Option<String>,
     pub duration_secs: u64,
     pub max_bytes: Option<usize>,
@@ -433,6 +440,7 @@ impl Default for RadioRecordOptions {
             stream_url: String::new(),
             output_dir: PathBuf::new(),
             output_format: "flac".to_owned(),
+            station_id: None,
             station_name_override: None,
             duration_secs: 60,
             max_bytes: None,
@@ -460,6 +468,11 @@ pub struct SavedRadioTrack {
     pub format: String,
     pub bytes: usize,
     pub wishlist_matched: bool,
+    /// Wall-clock playback window of the recorded song.
+    #[serde(default)]
+    pub started_epoch_secs: u64,
+    #[serde(default)]
+    pub ended_epoch_secs: u64,
 }
 
 /// Full receipt for a completed radio recording run.
@@ -815,6 +828,7 @@ pub fn record_station_with_cancel(
 
     let mut reader = BufferedReader::new(transport, initial);
     let started = Instant::now();
+    let record_started = now_epoch_secs();
     let deadline = Duration::from_secs(opts.duration_secs.max(1));
     let metaint = station.icy_metaint;
     let mut until_meta = metaint.unwrap_or(0);
@@ -829,6 +843,7 @@ pub fn record_station_with_cancel(
         artist: String::new(),
         title: station.name.clone(),
     };
+    let mut track_started = record_started;
     let mut has_seen_title = false;
     let mut current_audio: Vec<u8> = Vec::new();
     let mut track_seq: u16 = 0;
@@ -837,7 +852,8 @@ pub fn record_station_with_cancel(
                            title_info: &ParsedTrackTitle,
                            seq: &mut u16,
                            saved: &mut Vec<SavedRadioTrack>,
-                           skipped: &mut usize|
+                           skipped: &mut usize,
+                           track_started: u64|
      -> R<()> {
         if audio_buf.len() < 128 {
             audio_buf.clear();
@@ -887,6 +903,8 @@ pub fn record_station_with_cancel(
             format: fmt_label.to_owned(),
             bytes: final_bytes.len(),
             wishlist_matched: matched,
+            started_epoch_secs: track_started,
+            ended_epoch_secs: now_epoch_secs(),
         });
         audio_buf.clear();
         Ok(())
@@ -949,9 +967,11 @@ pub fn record_station_with_cancel(
                                     &mut track_seq,
                                     &mut files,
                                     &mut tracks_skipped_wishlist,
+                                    track_started,
                                 )?;
                             }
                             current_title = parsed;
+                            track_started = now_epoch_secs();
                         }
                     }
                 }
@@ -996,8 +1016,31 @@ pub fn record_station_with_cancel(
             &mut track_seq,
             &mut files,
             &mut tracks_skipped_wishlist,
+            track_started,
         )?;
     }
+
+    let song_entries: Vec<crate::radio_song_history::NewSongEntry> = files
+        .iter()
+        .map(|track| crate::radio_song_history::NewSongEntry {
+            station_id: opts.station_id.clone().unwrap_or_default(),
+            station_name: station.name.clone(),
+            stream_url: station.url.clone(),
+            artist: track.artist.clone(),
+            title: track.title.clone(),
+            album: String::new(),
+            genre: track.genre.clone(),
+            started_epoch_secs: track.started_epoch_secs,
+            ended_epoch_secs: track.ended_epoch_secs,
+            audio_path: Some(track.path.clone()),
+            audio_format: track.format.clone(),
+            source: "radio_recorder".to_owned(),
+            wishlist_matched: track.wishlist_matched,
+        })
+        .collect();
+    // A history write that fails is reported, so the recording never claims
+    // automatic history entries that were not stored.
+    crate::radio_song_history::append_entries(&song_entries)?;
 
     Ok(RadioRecordReceipt {
         station,
@@ -1684,6 +1727,7 @@ impl RadioScheduleRunner {
                                                 stream_url: sched.stream_url.clone(),
                                                 output_dir: PathBuf::from(&sched.output_dir),
                                                 output_format: sched.output_format.clone(),
+                                                station_id: sched.station_id.clone(),
                                                 station_name_override: Some(
                                                     sched.station_name.clone(),
                                                 ),
@@ -2182,6 +2226,12 @@ pub fn operation(input: &Value) -> R<Value> {
                     .unwrap_or("Internet Radio")
                     .trim()
                     .to_owned(),
+                station_id: input
+                    .get("station_id")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToOwned::to_owned),
                 stream_url: url.trim().to_owned(),
                 start_epoch_secs: input
                     .get("start_epoch_secs")
@@ -2259,6 +2309,7 @@ pub fn operation(input: &Value) -> R<Value> {
                     stream_url: sched.stream_url.clone(),
                     output_dir: PathBuf::from(&sched.output_dir),
                     output_format: sched.output_format.clone(),
+                    station_id: sched.station_id.clone(),
                     station_name_override: Some(sched.station_name.clone()),
                     duration_secs: sched.duration_secs.max(1),
                     split_songs: sched.split_songs,
@@ -2404,6 +2455,12 @@ pub fn operation(input: &Value) -> R<Value> {
                         .and_then(Value::as_str)
                         .unwrap_or(default_fmt)
                         .to_owned(),
+                    station_id: obj
+                        .get("station_id")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(ToOwned::to_owned),
                     station_name_override: station_name,
                     duration_secs: obj
                         .get("duration_secs")
@@ -2464,6 +2521,12 @@ pub fn operation(input: &Value) -> R<Value> {
                     .and_then(Value::as_str)
                     .unwrap_or("flac")
                     .to_owned(),
+                station_id: input
+                    .get("station_id")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToOwned::to_owned),
                 station_name_override: input
                     .get("station_name")
                     .and_then(Value::as_str)
@@ -3142,6 +3205,7 @@ mod tests {
     #[test]
     fn radio_concurrency_honors_yolo_uncapped_and_runtime_setting_without_clamping() {
         let _lock = crate::overrides::test_env_lock();
+        let _budget_guard = crate::memory_budget::SharedBudgetTestGuard::lock();
         let data = crate::overrides::TestDataDir::new("radio-concurrency-policy");
         let prev_budget = crate::memory_budget::shared_config();
         let store_path = data.path.join("radio_store.json");

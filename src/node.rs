@@ -231,6 +231,8 @@ fn process(
         audio_out: None,
         pad: None,
         neural: if neural { Some(&mut raise) } else { None },
+        reframe: None,
+        picture_hook: None,
         progress: &mut progress,
     };
     task.update("Converting", 0., mode);
@@ -251,7 +253,7 @@ fn process(
     }
     // The whole picture is decoded again, so a file that holds only a part of
     // the film is refused.
-    let pictures = crate::media_pipeline::analysis::count_decoded_frames(&dest)?;
+    let pictures = crate::media_pipeline::video_track::count_decoded_frames(&dest)?;
     if pictures == 0 || ((pictures as f64 / rate) - duration).abs() > 1.0 {
         return Err("Output picture count mismatch".into());
     }
@@ -321,7 +323,7 @@ impl Node {
             return Err("Queue full".into());
         }
         fs::write(dir.join("status"), initial.to_string()).s()?;
-        tasks.insert(id, job.clone());
+        tasks.insert(id.clone(), job.clone());
         drop(tasks);
         let weights = self.weights.clone();
         thread::spawn(move || {
@@ -339,6 +341,12 @@ impl Node {
                 ),
             }
             let _ = fs::write(dir.join("status"), job.state.lock().unwrap().to_string());
+            use disc_library::job_notifications::{finished, Kind, Event};
+            let phase = job.state.lock().unwrap()["phase"].clone();
+            if let Some(state @ ("Saved" | "Attention")) = phase.as_str() {
+                let event = if state == "Saved" { Event::Success } else { Event::Failure };
+                finished(Kind::Conversion, event, "Video conversion", Some(&id), state);
+            }
         });
         Ok(initial)
     }

@@ -1487,6 +1487,60 @@ pub fn encode_ogg_vorbis(tracks: &[PcmTrack], bitrate_kbps: u32) -> Result<Vec<u
     Ok(mux_ogg_streams(&streams))
 }
 
+/// Encode one or more lossless FLAC tracks into Ogg FLAC streams. The FLAC
+/// frames remain unchanged; Ogg carries the mapping header, comment block and
+/// sample-position granules.
+pub fn encode_ogg_flac(tracks: &[PcmTrack]) -> Result<Vec<u8>, String> {
+    if tracks.is_empty() {
+        return Err("Ogg FLAC requires at least one audio track".into());
+    }
+    let mut streams = Vec::with_capacity(tracks.len());
+    for track in tracks {
+        let (mut streaminfo, frames) = super::flac::encode_flac_packets(track)?;
+        streaminfo[4] &= 0x7f;
+        let mut mapping = b"\x7fFLAC\x01\x00\x00\x01".to_vec();
+        mapping.extend_from_slice(&streaminfo);
+
+        let mut comments = Vec::new();
+        if let Ok(language) = std::str::from_utf8(&track.language) {
+            if language != "und" {
+                comments.push(format!("LANGUAGE={}", language.to_ascii_lowercase()));
+            }
+        }
+        if !track.name.is_empty() && track.name != "Sound" {
+            comments.push(format!("TITLE={}", track.name));
+        }
+        let mut body = Vec::new();
+        body.extend_from_slice(&0u32.to_le_bytes());
+        body.extend_from_slice(&(comments.len() as u32).to_le_bytes());
+        for entry in comments {
+            let len: u32 = entry
+                .len()
+                .try_into()
+                .map_err(|_| "Ogg FLAC comment exceeds its field length")?;
+            body.extend_from_slice(&len.to_le_bytes());
+            body.extend_from_slice(entry.as_bytes());
+        }
+        if body.len() > 0xff_ffff {
+            return Err("Ogg FLAC comments exceed the 24-bit block length".into());
+        }
+        let mut comment_block = vec![0x84];
+        comment_block.extend_from_slice(&(body.len() as u32).to_be_bytes()[1..]);
+        comment_block.extend_from_slice(&body);
+
+        let mut granule = 0u64;
+        let packets = frames
+            .into_iter()
+            .map(|(frame, samples)| {
+                granule += u64::from(samples);
+                (frame, granule)
+            })
+            .collect();
+        streams.push((vec![mapping, comment_block], packets));
+    }
+    Ok(mux_ogg_streams(&streams))
+}
+
 // ---------------------------------------------------------------------------
 // Vorbis I Decoder (supports all valid Vorbis I streams: Floor 1, Residue 0/1/2,
 // short & long windows, polar coupling, and multi-channel layouts)
@@ -2251,6 +2305,285 @@ pub fn decode_ogg(bytes: &[u8]) -> Result<Vec<PcmTrack>, String> {
         return Err("Ogg container carries no decodable audio stream".into());
     }
     Ok(tracks)
+}
+
+/// Stream OggS pages directly from disk and decode at most `max_frames` PCM
+/// frames from the first audio logical bitstream (Vorbis, Opus, or Ogg FLAC)
+/// without reading the entire file or allocating full-clip decoded samples.
+/// Returns `(track, total_bytes_read_from_disk)`.
+pub fn decode_ogg_prefix_from_file(
+    path: &std::path::Path,
+    max_frames: usize,
+) -> Result<(PcmTrack, u64), String> {
+    use std::io::Read;
+
+    if max_frames == 0 {
+        return Err("Bounded Ogg decode requires max_frames > 0".into());
+    }
+    let mut file = std::fs::File::open(path).map_err(|e| e.to_string())?;
+    let mut bytes_read = 0u64;
+
+    enum StreamCodec {
+        VorbisHeaders(Vec<Vec<u8>>),
+        Vorbis(VorbisDecoder),
+        OpusNeedTags {
+            dec: super::opus::OpusPacketDecoder,
+        },
+        Opus {
+            dec: super::opus::OpusPacketDecoder,
+            language: [u8; 3],
+            name: String,
+        },
+        Flac(super::flac::FlacPacketDecoder),
+    }
+
+    let mut target_serial: Option<u32> = None;
+    let mut pending_bos: BTreeMap<u32, Vec<u8>> = BTreeMap::new();
+    let mut pending_pkt: Vec<u8> = Vec::new();
+    let mut codec: Option<StreamCodec> = None;
+    let mut samples: Vec<f32> = Vec::new();
+    let mut frame_scratch: Vec<f32> = Vec::new();
+    let mut decoded_frames = 0usize;
+    let mut eos_granule: Option<u64> = None;
+
+    let process_packet = |pkt: Vec<u8>,
+                              codec: &mut Option<StreamCodec>,
+                              samples: &mut Vec<f32>,
+                              frame_scratch: &mut Vec<f32>,
+                              decoded_frames: &mut usize|
+     -> Result<(), String> {
+        if *decoded_frames >= max_frames {
+            return Ok(());
+        }
+        match codec {
+            None => {
+                if pkt.len() >= 7 && pkt[0] == 1 && &pkt[1..7] == b"vorbis" {
+                    *codec = Some(StreamCodec::VorbisHeaders(vec![pkt]));
+                } else if pkt.len() >= 8 && &pkt[..8] == b"OpusHead" {
+                    let dec = super::opus::OpusPacketDecoder::new(&pkt)?;
+                    *codec = Some(StreamCodec::OpusNeedTags { dec });
+                } else if pkt.len() >= 9 && &pkt[..5] == b"\x7fFLAC" {
+                    let dec = super::flac::FlacPacketDecoder::from_header(&pkt[9..])?;
+                    *codec = Some(StreamCodec::Flac(dec));
+                }
+            }
+            Some(StreamCodec::VorbisHeaders(hdrs)) => {
+                hdrs.push(pkt);
+                if hdrs.len() == 3 {
+                    let dec = VorbisDecoder::from_headers(&hdrs[0], &hdrs[1], &hdrs[2])?;
+                    *codec = Some(StreamCodec::Vorbis(dec));
+                }
+            }
+            Some(StreamCodec::Vorbis(dec)) => {
+                frame_scratch.clear();
+                dec.decode_packet(&pkt, frame_scratch)?;
+                let ch = dec.channels.max(1);
+                let avail = frame_scratch.len() / ch;
+                let take = avail.min(max_frames - *decoded_frames);
+                samples.extend_from_slice(&frame_scratch[..take * ch]);
+                *decoded_frames += take;
+            }
+            Some(StreamCodec::OpusNeedTags { .. }) => {
+                let Some(StreamCodec::OpusNeedTags { dec }) = codec.take() else {
+                    unreachable!();
+                };
+                let (language, name) = super::opus::OpusPacketDecoder::parse_tags(&pkt);
+                *codec = Some(StreamCodec::Opus {
+                    dec,
+                    language,
+                    name,
+                });
+            }
+            Some(StreamCodec::Opus { dec, .. }) => {
+                let added = dec.decode_packet_bounded(&pkt, samples, max_frames - *decoded_frames)?;
+                *decoded_frames += added;
+            }
+            Some(StreamCodec::Flac(dec)) => {
+                if pkt.len() >= 2 && pkt[0] == 0xFF && (pkt[1] & 0xFC) == 0xF8 {
+                    let added =
+                        dec.decode_packet_bounded(&pkt, samples, max_frames - *decoded_frames)?;
+                    *decoded_frames += added;
+                }
+            }
+        }
+        Ok(())
+    };
+
+    let mut page_buf: Vec<u8> = Vec::with_capacity(65_536);
+    while decoded_frames < max_frames {
+        let mut hdr = [0u8; 27];
+        match file.read_exact(&mut hdr) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => break,
+            Err(e) => return Err(e.to_string()),
+        }
+        bytes_read += 27;
+        if &hdr[..4] != b"OggS" {
+            return Err("Invalid OggS page header".into());
+        }
+        if hdr[4] != 0 {
+            return Err("Unsupported Ogg page version".into());
+        }
+        let header_type = hdr[5];
+        let granule = u64::from_le_bytes(hdr[6..14].try_into().unwrap());
+        let serial = u32::from_le_bytes(hdr[14..18].try_into().unwrap());
+        let expected_crc = u32::from_le_bytes(hdr[22..26].try_into().unwrap());
+        let page_segments = usize::from(hdr[26]);
+
+        let mut lacing = [0u8; 255];
+        file.read_exact(&mut lacing[..page_segments])
+            .map_err(|_| "Ogg segment table is truncated".to_owned())?;
+        bytes_read += page_segments as u64;
+
+        let payload_len: usize = lacing[..page_segments]
+            .iter()
+            .map(|&v| usize::from(v))
+            .sum();
+        page_buf.clear();
+        page_buf.extend_from_slice(&hdr);
+        page_buf[22..26].copy_from_slice(&[0, 0, 0, 0]);
+        page_buf.extend_from_slice(&lacing[..page_segments]);
+        let payload_offset = page_buf.len();
+        page_buf.resize(payload_offset + payload_len, 0);
+        file.read_exact(&mut page_buf[payload_offset..])
+            .map_err(|_| "Ogg page payload is truncated".to_owned())?;
+        bytes_read += payload_len as u64;
+
+        if ogg_crc32(&page_buf) != expected_crc {
+            return Err("Ogg page CRC-32 mismatch".into());
+        }
+
+        let payload = &page_buf[payload_offset..];
+        if target_serial.is_none() {
+            if (header_type & 0x02) != 0 {
+                let buf = pending_bos.entry(serial).or_default();
+                let mut p = 0usize;
+                for &seg_len in &lacing[..page_segments] {
+                    let len = usize::from(seg_len);
+                    buf.extend_from_slice(&payload[p..p + len]);
+                    p += len;
+                    if seg_len < 255 {
+                        let pkt = std::mem::take(buf);
+                        let is_audio_bos = (pkt.len() >= 7 && pkt[0] == 1 && &pkt[1..7] == b"vorbis")
+                            || (pkt.len() >= 8 && &pkt[..8] == b"OpusHead")
+                            || (pkt.len() >= 9 && &pkt[..5] == b"\x7fFLAC");
+                        if is_audio_bos {
+                            target_serial = Some(serial);
+                            pending_bos.clear();
+                            process_packet(
+                                pkt,
+                                &mut codec,
+                                &mut samples,
+                                &mut frame_scratch,
+                                &mut decoded_frames,
+                            )?;
+                            break;
+                        }
+                    }
+                }
+            }
+            continue;
+        }
+
+        if target_serial != Some(serial) {
+            continue;
+        }
+
+        if (header_type & 0x01) == 0 && !pending_pkt.is_empty() {
+            let finished = std::mem::take(&mut pending_pkt);
+            process_packet(
+                finished,
+                &mut codec,
+                &mut samples,
+                &mut frame_scratch,
+                &mut decoded_frames,
+            )?;
+            if decoded_frames >= max_frames {
+                break;
+            }
+        }
+        let mut p = 0usize;
+        for &seg_len in &lacing[..page_segments] {
+            let len = usize::from(seg_len);
+            pending_pkt.extend_from_slice(&payload[p..p + len]);
+            p += len;
+            if seg_len < 255 {
+                let finished = std::mem::take(&mut pending_pkt);
+                process_packet(
+                    finished,
+                    &mut codec,
+                    &mut samples,
+                    &mut frame_scratch,
+                    &mut decoded_frames,
+                )?;
+                if decoded_frames >= max_frames {
+                    break;
+                }
+            }
+        }
+        if (header_type & 0x04) != 0 {
+            if granule != u64::MAX && granule > 0 {
+                eos_granule = Some(granule);
+            }
+            break;
+        }
+    }
+
+    if !pending_pkt.is_empty() && decoded_frames < max_frames {
+        let finished = std::mem::take(&mut pending_pkt);
+        process_packet(
+            finished,
+            &mut codec,
+            &mut samples,
+            &mut frame_scratch,
+            &mut decoded_frames,
+        )?;
+    }
+
+    if samples.is_empty() {
+        return Err("Ogg stream decoded zero audio frames".into());
+    }
+
+    let (sample_rate, channels, language, name) = match codec {
+        Some(StreamCodec::Vorbis(dec)) => {
+            if let Some(limit) = eos_granule {
+                let max_s = (limit as usize).saturating_mul(dec.channels);
+                if samples.len() > max_s {
+                    samples.truncate(max_s);
+                }
+            }
+            (dec.sample_rate, dec.channels, dec.language, dec.name)
+        }
+        Some(StreamCodec::Opus {
+            dec,
+            language,
+            name,
+        }) => {
+            if let Some(limit) = eos_granule {
+                let effective = (limit as usize).saturating_sub(dec.pre_skip());
+                let max_s = effective.saturating_mul(dec.channels());
+                if samples.len() > max_s {
+                    samples.truncate(max_s);
+                }
+            }
+            (48_000, dec.channels(), language, name)
+        }
+        Some(StreamCodec::Flac(dec)) => {
+            if dec.total_samples() > 0 {
+                let max_s = (dec.total_samples() as usize).saturating_mul(dec.channels());
+                if samples.len() > max_s {
+                    samples.truncate(max_s);
+                }
+            }
+            (dec.sample_rate(), dec.channels(), dec.language, dec.name)
+        }
+        _ => return Err("Ogg container carries no decodable audio stream".into()),
+    };
+
+    let mut track = PcmTrack::new(sample_rate, channels, samples);
+    track.language = language;
+    track.name = name;
+    Ok((track, bytes_read))
 }
 
 /// Verify an Ogg Vorbis file's `OggS` CRC-32, `\x01vorbis` BOS header, and decodability.

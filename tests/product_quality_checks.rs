@@ -235,20 +235,6 @@ fn collect_rs(dir: &Path, out: &mut Vec<PathBuf>, skip: &[&str]) {
     }
 }
 
-fn collect_ext(dir: &Path, ext: &str, out: &mut Vec<PathBuf>) {
-    let Ok(entries) = fs::read_dir(dir) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if path.is_dir() {
-            collect_ext(&path, ext, out);
-        } else if path.extension().is_some_and(|x| x == ext) {
-            out.push(path);
-        }
-    }
-}
-
 fn product_sources() -> Vec<PathBuf> {
     let r = root();
     let mut out = Vec::new();
@@ -305,7 +291,7 @@ impl Drop for TempDir {
 /// while preserving minimal OS loader variables (`SystemRoot`/`WINDIR` on Windows)
 /// so native system DLLs (e.g., Media Foundation) can resolve cleanly.
 fn isolated_cmd(bin: &Path, data: &Path) -> Command {
-    let mut cmd = Command::new(bin);
+    let mut cmd = Command::new(workspace_binary::verified(bin));
     cmd.env_clear();
     cmd.env("DISC_LIBRARY_DATA", data);
     #[cfg(windows)]
@@ -477,18 +463,30 @@ fn neutral_user_facing_labels() {
         check_neutral("design/ui.json", s);
     }
     let pages = root().join("design/pages");
-    let mut dzv3 = Vec::new();
-    collect_ext(&pages, "dzv3", &mut dzv3);
-    dzv3.sort();
-    assert!(!dzv3.is_empty(), "no .dzv3 design pages found under design/pages");
-    for dz in &dzv3 {
-        let text = read(dz);
+    let mut decls = Vec::new();
+    let Ok(entries) = fs::read_dir(&pages) else {
+        panic!("design/pages missing");
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.ends_with(".dzv3"))
+        {
+            decls.push(path);
+        }
+    }
+    decls.sort();
+    assert!(!decls.is_empty(), "no .dzv3 design pages found under design/pages");
+    for decl in &decls {
+        let text = read(decl);
         for l in text.lines() {
             let Some(rest) = l.trim().strip_prefix("\"surface_identity\":") else {
                 continue;
             };
             let value = rest.trim().trim_end_matches(',').trim().trim_matches('"');
-            check_neutral(&format!("{} surface_identity", rel(dz)), value);
+            check_neutral(&format!("{} surface_identity", rel(decl)), value);
         }
     }
 }
@@ -754,3 +752,6 @@ fn capture_settings_carry_no_cap() {
         }
     }
 }
+
+#[path = "support/workspace_binary.rs"]
+mod workspace_binary;

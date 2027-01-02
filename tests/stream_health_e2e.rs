@@ -8,6 +8,9 @@
 //! the four operator surfaces (CLI, `--serve` MCP/RPC with scoped failure
 //! isolation, settings registry, and operations panel declaration).
 
+#[cfg(windows)]
+#[path = "support/junction.rs"]
+mod junction;
 #[path = "support/whip_loopback.rs"]
 mod whip_loopback;
 
@@ -691,19 +694,8 @@ fn the_record_refuses_a_directory_where_its_file_belongs() {
             // symlink_metadata().file_type().is_symlink() detects on Windows.
             let dir_target = data.join("elsewhere-dir");
             fs::create_dir_all(&dir_target).expect("junction target dir");
-            let status = Command::new("cmd")
-                .args([
-                    "/C",
-                    "mklink",
-                    "/J",
-                    &path.to_string_lossy(),
-                    &dir_target.to_string_lossy(),
-                ])
-                .output()
-                .expect("run mklink /J");
-            status.status.success()
-                && fs::symlink_metadata(&path)
-                    .is_ok_and(|meta| meta.file_type().is_symlink())
+            junction::create(&path, &dir_target);
+            fs::symlink_metadata(&path).is_ok_and(|meta| meta.file_type().is_symlink())
         }
         Err(err) => panic!("failed to create Windows symlink fixture: {err}"),
     };
@@ -1433,7 +1425,8 @@ fn live_stream_fanout_collects_real_transport_telemetry_and_adapts_live_bitrate(
             &json!({
                 "action": "fanout",
                 "targets": ["srt-live", "whip-live"],
-                "frames": 3
+                "frames": 3,
+                "test_pattern": true
             })
             .to_string(),
         ])
@@ -1886,7 +1879,8 @@ fn live_rtmp_fanout_reports_truthful_telemetry_without_local_proxies() {
             &json!({
                 "action": "fanout",
                 "targets": ["rtmp-live"],
-                "frames": 3
+                "frames": 3,
+                "test_pattern": true
             })
             .to_string(),
         ])
@@ -2002,7 +1996,8 @@ fn live_whip_rtcp_receiver_report_drives_truthful_telemetry_and_abr() {
             &json!({
                 "action": "fanout",
                 "targets": ["whip-rr"],
-                "frames": 8
+                "frames": 8,
+                "test_pattern": true
             })
             .to_string(),
         ])

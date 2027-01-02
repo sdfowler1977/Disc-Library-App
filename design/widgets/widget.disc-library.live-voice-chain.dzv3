@@ -1,0 +1,553 @@
+{
+  "acceptance_scenarios": [
+    {
+      "expected": [
+        "Every preset appears once, in catalog order, under a plain label."
+      ],
+      "id": "acceptance.widget.live_voice_chain.preset_lists_the_presets",
+      "statement": "When the widget is shown, the preset control lists every voice preset."
+    },
+    {
+      "expected": [
+        "The manual controls carry the values the chosen preset holds."
+      ],
+      "id": "acceptance.widget.live_voice_chain.manual_controls_follow_the_preset",
+      "statement": "When a preset is chosen, the manual controls carry the values that preset holds."
+    },
+    {
+      "expected": [
+        "The readout carries the loudness the desk hears and the noise that was taken out."
+      ],
+      "id": "acceptance.widget.live_voice_chain.readout_carries_the_measurement",
+      "statement": "When the chain has run, the readout carries the measurement of the programme."
+    }
+  ],
+  "accessibility": {
+    "alternate_inputs": [
+      "screen_reader",
+      "switch",
+      "voice",
+      "gaze",
+      "head_tracking",
+      "touch",
+      "pen"
+    ],
+    "focus_indicator_min_dip": 2,
+    "focus_order": "deterministic",
+    "high_contrast": "required",
+    "keyboard_operation": "complete",
+    "keyboard_trap": "prohibited",
+    "name_role_value": "required",
+    "native_projection": [
+      "UIA",
+      "AT-SPI"
+    ],
+    "non_drag_alternative": "required",
+    "pointer_target_min_dip": 24,
+    "reduced_motion": "required",
+    "status_announcements": "required",
+    "translation_safe": true,
+    "visual_alternatives": "required"
+  },
+  "actions": [],
+  "capabilities": [
+    "voice.noise_suppression",
+    "voice.sibilance_control",
+    "voice.loudness_ride"
+  ],
+  "content_digest": "sha256:174dde1d93d92706eb910d0a74ece163135eade5a543dcfa14275fc7d7093a59",
+  "data_contracts": [
+    "voice.chain_settings",
+    "voice.chain_report"
+  ],
+  "declaration_kind": "widget",
+  "description": "The voice chain for a microphone: the room noise taken out, the sibilance controlled and the programme ridden to its loudness target under a ceiling.",
+  "format": "dazzle.source.v3",
+  "host_contract": {
+    "caller_owned": true,
+    "format": "dazzle.universal-host.v1",
+    "host_id": "host.dazzle.universal",
+    "host_version": "1.0.0",
+    "slot_catalog": {
+      "catalog": "slot_catalog.widget",
+      "ownership": "widget_owned",
+      "schema_version": 2,
+      "slots": [
+        "content",
+        "decoration",
+        "status",
+        "actions",
+        "future_extensions"
+      ],
+      "stable_identity_required": true
+    },
+    "surface_identity": "widget.disc-library.live-voice-chain"
+  },
+  "i18n_contract": {
+    "bidi": true,
+    "grapheme_safe": true,
+    "ime": true,
+    "locale_does_not_change_authoritative_units": true,
+    "text_expansion_percent": 100,
+    "vertical_writing": "where_language_requires"
+  },
+  "id": "widget.disc-library.live-voice-chain",
+  "input_contract": {
+    "focus_restore": true,
+    "keyboard_complete": true,
+    "minimum_focus_obscuration": "none",
+    "no_keyboard_trap": true,
+    "non_drag_alternative": true,
+    "pointer_complete": true,
+    "pointer_target_min_dip": 24,
+    "visible_focus_min_dip": 2
+  },
+  "migration": {
+    "migration_policy": "native_v3_preserve_stable_ids",
+    "replacement": "none",
+    "source_format": "dazzle.source.v3",
+    "source_schema": 3
+  },
+  "object_tree": {
+    "children": [
+      {
+        "children": [],
+        "id": "decoration.disc-library.live_voice_chain.panel",
+        "layout": {
+          "container_queries": "required",
+          "minimum_height_dip": 300,
+          "minimum_width_dip": 360,
+          "order": 0,
+          "overflow": "clip",
+          "placement": "fill",
+          "slot": "decoration",
+          "translation_expansion_percent": 100
+        },
+        "properties": {
+          "corner_radius_dip": 6,
+          "heading_height_dip": 30,
+          "inner_padding_dip": 8,
+          "row_gap_dip": 6,
+          "row_height_dip": 30,
+          "summary_offset_dip": 20
+        },
+        "semantics": {
+          "chart_or_scene_alternative": "not_applicable",
+          "description": "The frame the voice controls sit in.",
+          "focusable": true,
+          "keyboard_operation": "complete",
+          "name": "Panel",
+          "non_drag_alternative": "required",
+          "protected": false,
+          "role": "group",
+          "status_announcements": "required"
+        },
+        "slot": "decoration",
+        "stable_id": "193cd4e9-ee12-55e6-98f4-a4963262d8b9",
+        "type": "component.v3.layout.group",
+        "widget_class": "panel"
+      },
+      {
+        "children": [],
+        "id": "content.disc-library.live_voice_chain.preset",
+        "layout": {
+          "container_queries": "required",
+          "minimum_height_dip": 48,
+          "minimum_width_dip": 320,
+          "order": 1,
+          "overflow": "clip",
+          "placement": "fill",
+          "slot": "content",
+          "translation_expansion_percent": 100
+        },
+        "properties": {
+          "control": "preset",
+          "fields": [
+            "voice_preset"
+          ],
+          "label": "Voice preset",
+          "options": [
+            "off",
+            "podcast",
+            "streaming",
+            "broadcast"
+          ],
+          "title": "Voice preset"
+        },
+        "semantics": {
+          "chart_or_scene_alternative": "not_applicable",
+          "description": "The ready made voice settings the chain starts from.",
+          "focusable": true,
+          "keyboard_operation": "complete",
+          "name": "Voice preset",
+          "non_drag_alternative": "required",
+          "protected": false,
+          "role": "combobox",
+          "status_announcements": "required"
+        },
+        "slot": "content",
+        "stable_id": "e74f991c-cfab-5f07-819d-425af2ec9cd2",
+        "type": "component.v3.layout.group",
+        "widget_class": "group"
+      },
+      {
+        "children": [],
+        "id": "content.disc-library.live_voice_chain.suppression",
+        "layout": {
+          "container_queries": "required",
+          "minimum_height_dip": 48,
+          "minimum_width_dip": 320,
+          "order": 2,
+          "overflow": "clip",
+          "placement": "fill",
+          "slot": "content",
+          "translation_expansion_percent": 100
+        },
+        "properties": {
+          "control": "group",
+          "fields": [
+            "voice_suppression_enabled",
+            "voice_suppression_strength",
+            "voice_suppression_adaptation",
+            "voice_suppression_quality",
+            "voice_suppression_speech_presence"
+          ],
+          "label": "Room noise",
+          "title": "Room noise"
+        },
+        "semantics": {
+          "chart_or_scene_alternative": "not_applicable",
+          "description": "How hard the room noise is taken out and how quickly the room is measured.",
+          "focusable": true,
+          "keyboard_operation": "complete",
+          "name": "Room noise",
+          "non_drag_alternative": "required",
+          "protected": false,
+          "role": "group",
+          "status_announcements": "required"
+        },
+        "slot": "content",
+        "stable_id": "6016fc86-79a5-5b82-b780-4094eb796cfa",
+        "type": "component.v3.layout.group",
+        "widget_class": "group"
+      },
+      {
+        "children": [],
+        "id": "content.disc-library.live_voice_chain.sibilance",
+        "layout": {
+          "container_queries": "required",
+          "minimum_height_dip": 48,
+          "minimum_width_dip": 320,
+          "order": 3,
+          "overflow": "clip",
+          "placement": "fill",
+          "slot": "content",
+          "translation_expansion_percent": 100
+        },
+        "properties": {
+          "control": "group",
+          "fields": [
+            "voice_de_esser_enabled",
+            "voice_de_esser_split_hz",
+            "voice_de_esser_amount_db",
+            "voice_de_esser_threshold_db",
+            "voice_de_esser_max_reduction_db",
+            "voice_de_esser_quality",
+            "voice_de_esser_attack_ms",
+            "voice_de_esser_release_ms",
+            "voice_de_esser_mix"
+          ],
+          "label": "Sibilance",
+          "title": "Sibilance"
+        },
+        "semantics": {
+          "chart_or_scene_alternative": "not_applicable",
+          "description": "How much of the sharp sound of the voice is taken out.",
+          "focusable": true,
+          "keyboard_operation": "complete",
+          "name": "Sibilance",
+          "non_drag_alternative": "required",
+          "protected": false,
+          "role": "group",
+          "status_announcements": "required"
+        },
+        "slot": "content",
+        "stable_id": "110b6cae-e23e-565a-a2fd-58c20124782c",
+        "type": "component.v3.layout.group",
+        "widget_class": "group"
+      },
+      {
+        "children": [],
+        "id": "content.disc-library.live_voice_chain.loudness",
+        "layout": {
+          "container_queries": "required",
+          "minimum_height_dip": 48,
+          "minimum_width_dip": 320,
+          "order": 4,
+          "overflow": "clip",
+          "placement": "fill",
+          "slot": "content",
+          "translation_expansion_percent": 100
+        },
+        "properties": {
+          "control": "group",
+          "fields": [
+            "voice_loudness_enabled",
+            "voice_loudness_channel_positions",
+            "voice_target_lufs",
+            "voice_ceiling_dbtp",
+            "voice_limiter_release_ms",
+            "voice_limiter_lookahead_ms",
+            "voice_ride_ms",
+            "voice_max_boost_db",
+            "voice_max_cut_db",
+            "voice_limiter_attack_ms"
+          ],
+          "label": "Loudness",
+          "title": "Loudness"
+        },
+        "semantics": {
+          "chart_or_scene_alternative": "not_applicable",
+          "description": "The loudness the programme is ridden to and the ceiling it stays under.",
+          "focusable": true,
+          "keyboard_operation": "complete",
+          "name": "Loudness",
+          "non_drag_alternative": "required",
+          "protected": false,
+          "role": "group",
+          "status_announcements": "required"
+        },
+        "slot": "content",
+        "stable_id": "64840906-1a5d-50ab-8260-4711cd5280c3",
+        "type": "component.v3.layout.group",
+        "widget_class": "group"
+      },
+      {
+        "children": [],
+        "id": "status.disc-library.live_voice_chain.readout",
+        "layout": {
+          "container_queries": "required",
+          "minimum_height_dip": 48,
+          "minimum_width_dip": 320,
+          "order": 5,
+          "overflow": "clip",
+          "placement": "fill",
+          "slot": "status",
+          "translation_expansion_percent": 100
+        },
+        "properties": {
+          "announcements": "required",
+          "control": "readout",
+          "fields": [
+            "noise_floor_db",
+            "noise_reduction_db",
+            "momentary_lufs",
+            "short_term_lufs",
+            "ride_db",
+            "limiter_db",
+            "true_peak_dbtp",
+            "limiter_peak_dbtp",
+            "sibilance_db"
+          ],
+          "format": "%.1f",
+          "label": "Reading",
+          "title": "Reading"
+        },
+        "semantics": {
+          "chart_or_scene_alternative": "not_applicable",
+          "description": "The loudness the desk hears, the noise that was taken out and the ceiling that is held.",
+          "focusable": true,
+          "keyboard_operation": "complete",
+          "name": "Reading",
+          "non_drag_alternative": "required",
+          "protected": false,
+          "role": "group",
+          "status_announcements": "required"
+        },
+        "slot": "status",
+        "stable_id": "2f5a6100-1653-5b38-b092-8832a9ff7cf3",
+        "type": "component.v3.layout.group",
+        "widget_class": "group"
+      }
+    ],
+    "id": "root.disc-library.live_voice_chain",
+    "layout": {
+      "container_queries": "required",
+      "minimum_height_dip": 300,
+      "minimum_width_dip": 360,
+      "order": 0,
+      "overflow": "clip",
+      "placement": "fill",
+      "slot": "root",
+      "translation_expansion_percent": 100
+    },
+    "properties": {
+      "enabled": true,
+      "title": "Live voice chain",
+      "visible": true
+    },
+    "semantics": {
+      "chart_or_scene_alternative": "not_applicable",
+      "description": "The voice chain and the reading it produced.",
+      "focusable": true,
+      "keyboard_operation": "complete",
+      "name": "Live voice chain",
+      "non_drag_alternative": "required",
+      "protected": false,
+      "role": "group",
+      "status_announcements": "required"
+    },
+    "slot": "root",
+    "stable_id": "47b93006-74e3-54cd-a76b-6c52ee237a73",
+    "type": "component.v3.layout.group",
+    "widget_class": "group"
+  },
+  "slots": [
+    {
+      "allowed_nesting": [
+        "widget"
+      ],
+      "id": "content",
+      "max_count": 64,
+      "min_count": 0,
+      "optional": true,
+      "order": 0,
+      "type": "widget_content"
+    },
+    {
+      "allowed_nesting": [
+        "widget"
+      ],
+      "id": "decoration",
+      "max_count": 32,
+      "min_count": 0,
+      "optional": true,
+      "order": 1,
+      "type": "widget_decoration"
+    },
+    {
+      "allowed_nesting": [
+        "widget"
+      ],
+      "id": "status",
+      "max_count": 1,
+      "min_count": 0,
+      "optional": true,
+      "order": 2,
+      "type": "widget_status"
+    },
+    {
+      "allowed_nesting": [
+        "widget"
+      ],
+      "id": "actions",
+      "max_count": 32,
+      "min_count": 0,
+      "optional": true,
+      "order": 3,
+      "type": "widget_actions"
+    },
+    {
+      "allowed_nesting": [
+        "widget",
+        "resource"
+      ],
+      "id": "future_extensions",
+      "max_count": 16,
+      "min_count": 0,
+      "optional": true,
+      "order": 4,
+      "type": "future_extension_family"
+    }
+  ],
+  "stable_id": "6954ac82-0bb5-50a7-999f-4e995fdd0a83",
+  "standard_contract": {
+    "effective_date": "2026-08-26",
+    "id": "universal-template-minimum",
+    "normative": true,
+    "reference": "/home/shawn/Downloads/UNIVERSAL_TEMPLATE_MINIMUM.md",
+    "revision": "SOTA Baseline 8.0",
+    "runtime_authority": false
+  },
+  "state_matrix": [
+    "empty",
+    "ready",
+    "running",
+    "reported",
+    "error",
+    "disabled"
+  ],
+  "surface_class": "widget",
+  "target_contract": {
+    "directions": [
+      "ltr",
+      "rtl"
+    ],
+    "dpi_percent": {
+      "max": 300,
+      "min": 100,
+      "reference_values": [
+        100,
+        125,
+        150,
+        175,
+        200,
+        250,
+        300
+      ]
+    },
+    "layout_contract": "exact_runtime_geometry_at_every_required_target",
+    "modes": [
+      "light",
+      "dark",
+      "high_contrast",
+      "reduced_motion"
+    ],
+    "reference_resolutions": {
+      "minimum": [
+        1280,
+        720
+      ],
+      "physical_8k": [
+        7680,
+        4320
+      ],
+      "uHD": [
+        3840,
+        2160
+      ]
+    },
+    "text_scales_percent": [
+      100,
+      150,
+      200
+    ],
+    "vertical_writing": "where_language_requires"
+  },
+  "theme_contract": {
+    "off": "line",
+    "on": "accent",
+    "panel": "surface"
+  },
+  "title": "Live voice chain",
+  "widget_contract": {
+    "authority": "the_user_chooses_the_preset_and_the_chain_measures_and_reports",
+    "fallback": "a chain with no preset set does nothing and reports no measurement",
+    "inputs": [
+      "voice_preset",
+      "voice_chain_settings",
+      "voice_programme"
+    ],
+    "outputs": [
+      "voice_chain_report",
+      "voice_chain_settings"
+    ],
+    "performance_evidence": "workload_bound_receipts",
+    "purpose": "Holds the voice chain settings of a microphone and reports what the chain did to the programme.",
+    "risk": "bounded_by_the_held_programme",
+    "side_effects": [
+      "rides the programme to its loudness target",
+      "reports the measurement of the programme"
+    ]
+  }
+}

@@ -97,8 +97,18 @@ pub enum Json {
 
 /// Read one JSON document.
 pub fn parse_json(text: &str) -> Result<Json, String> {
+    read_json(text, None)
+}
+
+/// Bound nesting to the wire format and reject ambiguous object keys when
+/// reading records from an untrusted service.
+pub(crate) fn parse_record_json(text: &str, depth: usize) -> Result<Json, String> {
+    read_json(text, Some(depth))
+}
+
+fn read_json(text: &str, depth: Option<usize>) -> Result<Json, String> {
     let chars: Vec<char> = text.chars().collect();
-    let mut parser = JsonParser { chars, pos: 0 };
+    let mut parser = JsonParser { chars, pos: 0, depth };
     parser.skip_whitespace();
     let value = parser.value()?;
     parser.skip_whitespace();
@@ -111,6 +121,7 @@ pub fn parse_json(text: &str) -> Result<Json, String> {
 struct JsonParser {
     chars: Vec<char>,
     pos: usize,
+    depth: Option<usize>,
 }
 
 impl JsonParser {
@@ -162,8 +173,15 @@ impl JsonParser {
 
     fn value(&mut self) -> Result<Json, String> {
         match self.peek() {
-            Some('{') => self.object(),
-            Some('[') => self.array(),
+            Some(ch @ ('{' | '[')) => {
+                let depth = self.depth;
+                if let Some(n) = depth {
+                    self.depth = Some(n.checked_sub(1).ok_or("unexpected nested record")?);
+                }
+                let result = if ch == '{' { self.object() } else { self.array() };
+                self.depth = depth;
+                result
+            }
             Some('"') => Ok(Json::Str(self.string()?)),
             Some('t') => self.literal("true"),
             Some('f') => self.literal("false"),
@@ -196,7 +214,9 @@ impl JsonParser {
             self.expect(':')?;
             self.skip_whitespace();
             let value = self.value()?;
-            entries.insert(key, value);
+            if entries.insert(key, value).is_some() && self.depth.is_some() {
+                return Err("duplicate record key".into());
+            }
             self.skip_whitespace();
             match self.peek() {
                 Some(',') => {
@@ -2575,26 +2595,28 @@ mod tests {
         assert_eq!(binding.state(), ReplayClipState::Empty);
         assert_eq!(binding.retention_window_ms(), replay_buffer::DEFAULT_RETENTION_MS);
         assert_eq!(binding.memory_budget_bytes(), replay_buffer::DEFAULT_BUDGET_BYTES);
-        assert_eq!(binding.config().mode(), replay_buffer::CaptureMode::Basic);
+        assert_eq!(binding.config().mode(), replay_buffer::CaptureMode::Standard);
         assert!(binding.receipt().is_none());
     }
 
     #[test]
     fn the_ring_retains_what_it_is_given() {
         let mut binding = ReplayClipBinding::new();
-        binding
-            .push(packet(replay_buffer::PacketKind::Config, 0, 64))
-            .unwrap();
-        binding
-            .push(packet(replay_buffer::PacketKind::KeyFrame, 0, 4096))
-            .unwrap();
-        binding
-            .push(packet(replay_buffer::PacketKind::DeltaFrame, 33, 512))
-            .unwrap();
+        let p_cfg = packet(replay_buffer::PacketKind::Config, 0, 64);
+        let p_kf = packet(replay_buffer::PacketKind::KeyFrame, 0, 4096);
+        let p_df = packet(replay_buffer::PacketKind::DeltaFrame, 33, 512);
+        let expected_resident =
+            p_cfg.resident_bytes() + p_kf.resident_bytes() + p_df.resident_bytes();
+        binding.push(p_cfg).unwrap();
+        binding.push(p_kf).unwrap();
+        binding.push(p_df).unwrap();
         assert_eq!(binding.state(), ReplayClipState::Retaining);
         let report = binding.window_report();
         assert_eq!(report.packet_count, 3);
-        assert_eq!(report.resident_bytes, 64 + 4096 + 512);
+        assert_eq!(
+            report.resident_bytes,
+            expected_resident + binding.buffer.retained_capacity_overhead_bytes()
+        );
         assert_eq!(report.headroom, report.budget_bytes - report.resident_bytes);
         assert!(report.starts_at_keyframe);
     }
@@ -2663,7 +2685,7 @@ mod tests {
     #[test]
     fn a_window_starting_mid_group_extends_back_to_its_key_frame() {
         let mut binding = ReplayClipBinding::with_config(
-            replay_buffer::ReplayConfig::new(replay_buffer::CaptureMode::Basic, 1_000, 1 << 20)
+            replay_buffer::ReplayConfig::new(replay_buffer::CaptureMode::Standard, 1_000, 1 << 20)
                 .unwrap(),
         );
         binding
@@ -2689,7 +2711,7 @@ mod tests {
     #[test]
     fn the_window_trims_what_is_older_than_it() {
         let mut binding = ReplayClipBinding::with_config(
-            replay_buffer::ReplayConfig::new(replay_buffer::CaptureMode::Basic, 1_000, 1 << 20)
+            replay_buffer::ReplayConfig::new(replay_buffer::CaptureMode::Standard, 1_000, 1 << 20)
                 .unwrap(),
         );
         binding
@@ -2713,7 +2735,7 @@ mod tests {
     #[test]
     fn a_difference_without_its_key_frame_is_dropped() {
         let mut binding = ReplayClipBinding::with_config(
-            replay_buffer::ReplayConfig::new(replay_buffer::CaptureMode::Basic, 1_000, 1 << 20)
+            replay_buffer::ReplayConfig::new(replay_buffer::CaptureMode::Standard, 1_000, 1 << 20)
                 .unwrap(),
         );
         binding
@@ -2732,23 +2754,24 @@ mod tests {
 
     #[test]
     fn the_budget_reports_the_headroom_under_it() {
+        let p1 = packet(replay_buffer::PacketKind::KeyFrame, 0, 100);
+        let p2 = packet(replay_buffer::PacketKind::DeltaFrame, 33, 100);
+        let expected_items = p1.resident_bytes() + p2.resident_bytes();
+        let budget = expected_items + replay_buffer::PACKET_ALLOCATION_OVERHEAD_BYTES + 50;
         let mut binding = ReplayClipBinding::with_config(
             replay_buffer::ReplayConfig::new(
-                replay_buffer::CaptureMode::Basic,
+                replay_buffer::CaptureMode::Standard,
                 60_000,
-                250,
+                budget,
             )
             .unwrap(),
         );
-        binding
-            .push(packet(replay_buffer::PacketKind::KeyFrame, 0, 100))
-            .unwrap();
-        binding
-            .push(packet(replay_buffer::PacketKind::DeltaFrame, 33, 100))
-            .unwrap();
+        binding.push(p1).unwrap();
+        binding.push(p2).unwrap();
         let report = binding.window_report();
-        assert_eq!(report.resident_bytes, 200);
-        assert_eq!(report.headroom, 50);
+        let expected_resident = expected_items + binding.buffer.retained_capacity_overhead_bytes();
+        assert_eq!(report.resident_bytes, expected_resident);
+        assert_eq!(report.headroom, budget - expected_resident);
         assert!(report.resident_bytes <= report.budget_bytes);
     }
 
@@ -2756,15 +2779,21 @@ mod tests {
     fn a_packet_over_the_budget_is_refused() {
         let mut binding = ReplayClipBinding::with_config(
             replay_buffer::ReplayConfig::new(
-                replay_buffer::CaptureMode::Basic,
+                replay_buffer::CaptureMode::Standard,
                 60_000,
                 100,
             )
             .unwrap(),
         );
+        let oversized = packet(replay_buffer::PacketKind::KeyFrame, 0, 200);
+        let expected_charge =
+            oversized.resident_bytes() + replay_buffer::PACKET_ALLOCATION_OVERHEAD_BYTES;
         assert_eq!(
-            binding.push(packet(replay_buffer::PacketKind::KeyFrame, 0, 200)),
-            Err(replay_buffer::ReplayError::PacketOverBudget { bytes: 200, budget: 100 })
+            binding.push(oversized),
+            Err(replay_buffer::ReplayError::PacketOverBudget {
+                bytes: expected_charge,
+                budget: 100
+            })
         );
         assert_eq!(binding.state(), ReplayClipState::Empty);
     }

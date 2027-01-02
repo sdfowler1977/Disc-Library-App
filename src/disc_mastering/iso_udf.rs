@@ -2580,6 +2580,19 @@ fn sha256_extent(file: &mut File, lba: u32, len: u64) -> Result<String, String> 
     Ok(format!("{:x}", hasher.finalize()))
 }
 
+/// Disc identifiers are individual path components, never host paths.
+fn validate_image_identifier(name: &str) -> Result<(), String> {
+    if name.is_empty()
+        || name == "."
+        || name == ".."
+        || name.chars().any(|ch| matches!(ch, '/' | '\\' | ':'))
+        || name.chars().any(char::is_control)
+    {
+        return Err(format!("Unsafe disc identifier {name:?}"));
+    }
+    Ok(())
+}
+
 fn parse_iso_dir_tree(
     file: &mut File,
     dir_lba: u32,
@@ -2634,6 +2647,7 @@ fn parse_iso_dir_tree(
             .unwrap_or("")
             .trim_end_matches('.')
             .to_owned();
+        validate_image_identifier(&clean)?;
         let path = if prefix.is_empty() {
             clean
         } else {
@@ -2689,10 +2703,14 @@ fn parse_iso_dir_tree(
             let first_lba = exts[0].0;
             let total_len: u64 = exts.iter().map(|&(_, l)| u64::from(l)).sum();
             let sha = sha256_extents(file, &exts)?;
-            out.insert(path, (first_lba, total_len, sha));
+            if out.insert(path.clone(), (first_lba, total_len, sha)).is_some() {
+                return Err(format!("Duplicate ISO 9660 path {path:?}"));
+            }
         } else {
             let sha = sha256_extent(file, lba_le, u64::from(len_le))?;
-            out.insert(path, (lba_le, u64::from(len_le), sha));
+            if out.insert(path.clone(), (lba_le, u64::from(len_le), sha)).is_some() {
+                return Err(format!("Duplicate ISO 9660 path {path:?}"));
+            }
         }
     }
     if let Some((unfinished, _)) = pending_multi {
@@ -2750,12 +2768,16 @@ fn parse_joliet_dir_tree(
         if id_bytes == [0x00] || id_bytes == [0x01] {
             continue;
         }
+        if id_len % 2 != 0 {
+            return Err(format!("Odd Joliet file id length at {pos}"));
+        }
         let units: Vec<u16> = id_bytes
             .chunks_exact(2)
             .map(|c| u16::from_be_bytes([c[0], c[1]]))
             .collect();
         let raw_name = String::from_utf16_lossy(&units);
         let clean = raw_name.split(';').next().unwrap_or("").to_owned();
+        validate_image_identifier(&clean)?;
         let path = if prefix.is_empty() {
             clean
         } else {
@@ -2811,10 +2833,14 @@ fn parse_joliet_dir_tree(
             let first_lba = exts[0].0;
             let total_len: u64 = exts.iter().map(|&(_, l)| u64::from(l)).sum();
             let sha = sha256_extents(file, &exts)?;
-            out.insert(path, (first_lba, total_len, sha));
+            if out.insert(path.clone(), (first_lba, total_len, sha)).is_some() {
+                return Err(format!("Duplicate Joliet path {path:?}"));
+            }
         } else {
             let sha = sha256_extent(file, lba_le, u64::from(len_le))?;
-            out.insert(path, (lba_le, u64::from(len_le), sha));
+            if out.insert(path.clone(), (lba_le, u64::from(len_le), sha)).is_some() {
+                return Err(format!("Duplicate Joliet path {path:?}"));
+            }
         }
     }
     if let Some((unfinished, _)) = pending_multi {
@@ -3233,6 +3259,36 @@ pub fn verify_iso_image(iso_path: &Path) -> Result<VerifiedIsoReport, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn image_directory_parsers_reject_unsafe_identifiers() {
+        let dir = std::env::temp_dir().join(format!("iso-identifiers-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let image = dir.join("records.bin");
+        for name in ["..", "A/B", "A\\B", "C:FILE", ""] {
+            let iso_records = vec![
+                build_iso_dir_record(0, SECTOR_SIZE as u32, true, &[0]),
+                build_iso_dir_record(1, 0, false, name.as_bytes()),
+            ];
+            let mut file = File::options().read(true).write(true).create(true).truncate(true).open(&image).unwrap();
+            file.write_all(&pack_iso_directory_records(&iso_records)).unwrap();
+            file.set_len((2 * SECTOR_SIZE) as u64).unwrap();
+            let err = parse_iso_dir_tree(&mut file, 0, SECTOR_SIZE as u32, "", 0,
+                &mut vec![(0, SECTOR_SIZE as u32)], &mut BTreeMap::new()).unwrap_err();
+            assert!(err.contains("Unsafe disc identifier"), "{name:?}: {err}");
+
+            let joliet_records = vec![
+                build_iso_dir_record(0, SECTOR_SIZE as u32, true, &[0]),
+                build_iso_dir_record(1, 0, false, &name.encode_utf16().flat_map(u16::to_be_bytes).collect::<Vec<_>>()),
+            ];
+            file.seek(SeekFrom::Start(0)).unwrap();
+            file.write_all(&pack_iso_directory_records(&joliet_records)).unwrap();
+            let err = parse_joliet_dir_tree(&mut file, 0, SECTOR_SIZE as u32, "", 0,
+                &mut vec![(0, SECTOR_SIZE as u32)], &mut BTreeMap::new()).unwrap_err();
+            assert!(err.contains("Unsafe disc identifier"), "{name:?}: {err}");
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn iso_level3_multi_extent_splits_over_4gib_and_coalesces_in_iso_and_joliet_parsers() {

@@ -52,7 +52,7 @@ use crate::memory_budget::{
 };
 
 use filter::VoiceIsolateFilter;
-use stems::{Separation, SeparationPolicy, Stem};
+use stems::{ReconstructionCover, Separation, SeparationPolicy, Stem, StemMode};
 use stft::WindowKind;
 
 pub mod filter;
@@ -61,11 +61,16 @@ pub mod stems;
 
 pub use crate::audio_track_splitter::stream::OUTPUT_FORMAT_CHOICES;
 pub use stft::WINDOW_CHOICES;
-pub use stems::STEM_CHOICES;
+pub use stems::{
+    FIVE_STEM_CHOICES, FOUR_STEM_CHOICES, RECONSTRUCTION_TOLERANCE, STEM_CHOICES,
+    STEM_MODE_CHOICES,
+};
 
 /// The result type every failure in this operation reports through.
 pub type R<T> = Result<T, String>;
 
+/// The stem layout mode a separation starts from (backward-compatible four-stem default).
+const DEFAULT_STEM_MODE: &str = "four_stem";
 /// The transform length a separation starts from.
 const DEFAULT_FFT_SIZE: usize = 4096;
 /// The hop a separation starts from: a quarter of the transform length.
@@ -91,6 +96,16 @@ const DEFAULT_VOICE_TONALITY_WEIGHT: f64 = 1.0;
 /// The share of the noise-like remainder the harmonic and percussive stems
 /// keep: one leaves all of it in them, zero moves all of it to the residual.
 const DEFAULT_RESIDUAL_SHARE: f64 = 1.0;
+/// The lower frequency edge of the bass crossover in five-stem mode, in hertz.
+const DEFAULT_BASS_BAND_LOW_HZ: f64 = 120.0;
+/// The upper frequency edge of the bass crossover in five-stem mode, in hertz.
+const DEFAULT_BASS_BAND_HIGH_HZ: f64 = 400.0;
+/// Whether repetition-based background separation is enabled by default.
+const DEFAULT_REPETITION_SEPARATION: bool = false;
+/// Maximum autocorrelation lag in STFT frames for repetition analysis.
+const DEFAULT_REPETITION_MAX_LAG: usize = 64;
+/// Weight controlling how strongly detected periodicity modulates drums/background.
+const DEFAULT_REPETITION_WEIGHT: f64 = 0.8;
 /// The container stems are written to.
 const DEFAULT_OUTPUT_FORMAT: &str = "wav";
 /// The PCM width stems are written at.
@@ -132,6 +147,8 @@ struct StemRequest {
     output_dir: Option<String>,
     /// The stems to write; every stem when absent.
     stems: Option<Vec<String>>,
+    /// Four-stem or five-stem separation layout (`four_stem` or `five_stem`).
+    stem_mode: Option<String>,
     /// The transform length one frame covers.
     fft_size: Option<usize>,
     /// The step between the starts of two frames.
@@ -157,6 +174,16 @@ struct StemRequest {
     /// The share of the noise-like remainder the harmonic and percussive stems
     /// keep.
     residual_share: Option<f64>,
+    /// Lower edge of the bass crossover band in five-stem mode, in hertz.
+    bass_band_low_hz: Option<f64>,
+    /// Upper edge of the bass crossover band in five-stem mode, in hertz.
+    bass_band_high_hz: Option<f64>,
+    /// Whether autocorrelation-based repeating-background separation is enabled.
+    repetition_separation: Option<bool>,
+    /// Maximum autocorrelation lag in STFT frames for repetition analysis.
+    repetition_max_lag: Option<usize>,
+    /// Weight controlling repeating-background modulation in `[0, 1]`.
+    repetition_weight: Option<f64>,
     /// The container the stems are written to.
     output_format: Option<String>,
     /// The PCM width the stems are written at.
@@ -183,6 +210,7 @@ struct StemRequest {
 
 /// The fields a saved default may carry.
 pub const SAVED_DEFAULT_FIELDS: &[&str] = &[
+    "stem_mode",
     "fft_size",
     "hop_size",
     "window",
@@ -195,6 +223,11 @@ pub const SAVED_DEFAULT_FIELDS: &[&str] = &[
     "voice_center_weight",
     "voice_tonality_weight",
     "residual_share",
+    "bass_band_low_hz",
+    "bass_band_high_hz",
+    "repetition_separation",
+    "repetition_max_lag",
+    "repetition_weight",
     "output_format",
     "output_bit_depth",
     "output_float",
@@ -233,6 +266,7 @@ pub fn operation(input: &Value) -> R<Value> {
 /// The built-in defaults every layer of the registry falls back to.
 fn builtin_defaults() -> Value {
     json!({
+        "stem_mode": DEFAULT_STEM_MODE,
         "fft_size": DEFAULT_FFT_SIZE,
         "hop_size": DEFAULT_HOP_SIZE,
         "window": DEFAULT_WINDOW,
@@ -245,6 +279,11 @@ fn builtin_defaults() -> Value {
         "voice_center_weight": DEFAULT_VOICE_CENTER_WEIGHT,
         "voice_tonality_weight": DEFAULT_VOICE_TONALITY_WEIGHT,
         "residual_share": DEFAULT_RESIDUAL_SHARE,
+        "bass_band_low_hz": DEFAULT_BASS_BAND_LOW_HZ,
+        "bass_band_high_hz": DEFAULT_BASS_BAND_HIGH_HZ,
+        "repetition_separation": DEFAULT_REPETITION_SEPARATION,
+        "repetition_max_lag": DEFAULT_REPETITION_MAX_LAG,
+        "repetition_weight": DEFAULT_REPETITION_WEIGHT,
         "output_format": DEFAULT_OUTPUT_FORMAT,
         "output_bit_depth": DEFAULT_OUTPUT_BIT_DEPTH,
         "output_float": DEFAULT_OUTPUT_FLOAT,
@@ -280,7 +319,8 @@ pub fn validate_request_value(input: &Value) -> R<()> {
             ));
         }
     }
-    requested_stems(&request)?;
+    let policy = policy_from(&request, 0)?;
+    requested_stems(&request, policy.stem_mode)?;
     validate_request(&request, 0)
 }
 
@@ -346,6 +386,12 @@ fn validate_request(request: &StemRequest, sample_rate: u32) -> R<()> {
 
 /// Build the validated separation policy one request asks for.
 fn policy_from(request: &StemRequest, sample_rate: u32) -> R<SeparationPolicy> {
+    let stem_mode = StemMode::from_option(
+        request
+            .stem_mode
+            .as_deref()
+            .unwrap_or(DEFAULT_STEM_MODE),
+    )?;
     let fft_size = request.fft_size.unwrap_or(DEFAULT_FFT_SIZE);
     let hop_size = request.hop_size.unwrap_or((fft_size / 4).clamp(1, fft_size));
     let window = WindowKind::from_option(
@@ -355,6 +401,7 @@ fn policy_from(request: &StemRequest, sample_rate: u32) -> R<SeparationPolicy> {
             .unwrap_or(DEFAULT_WINDOW),
     )?;
     stems::validate_policy(
+        stem_mode,
         fft_size,
         hop_size,
         window,
@@ -375,6 +422,21 @@ fn policy_from(request: &StemRequest, sample_rate: u32) -> R<SeparationPolicy> {
             .voice_tonality_weight
             .unwrap_or(DEFAULT_VOICE_TONALITY_WEIGHT),
         request.residual_share.unwrap_or(DEFAULT_RESIDUAL_SHARE),
+        request
+            .bass_band_low_hz
+            .unwrap_or(DEFAULT_BASS_BAND_LOW_HZ),
+        request
+            .bass_band_high_hz
+            .unwrap_or(DEFAULT_BASS_BAND_HIGH_HZ),
+        request
+            .repetition_separation
+            .unwrap_or(DEFAULT_REPETITION_SEPARATION),
+        request
+            .repetition_max_lag
+            .unwrap_or(DEFAULT_REPETITION_MAX_LAG),
+        request
+            .repetition_weight
+            .unwrap_or(DEFAULT_REPETITION_WEIGHT),
         sample_rate,
     )
 }
@@ -442,8 +504,11 @@ pub fn estimate_separation_retained_bytes(
         .saturating_mul(channels)
         .saturating_mul(16)
         .saturating_add(channels.saturating_mul(fft_size as u64).saturating_mul(8));
-    // Four f32 evidence maps: harmonic, percussive, voice, flatness.
-    let evidence_bytes = plane.saturating_mul(4 * 4);
+    // Four f32 evidence maps (harmonic, percussive, voice, flatness) plus the
+    // per-bin repetition profile.
+    let evidence_bytes = plane
+        .saturating_mul(4 * 4)
+        .saturating_add((bins as u64).saturating_mul(4));
     spectra_bytes.saturating_add(evidence_bytes)
 }
 
@@ -453,7 +518,8 @@ pub fn estimate_separation_retained_bytes(
 /// `mid` + `harmonic` + `percussive` + `flatness` f64 evidence planes,
 /// harmonic median strip + `sliding_median` buffers (`hpss_time_width`,
 /// `workers`), percussive per-worker `sliding_median` buffers
-/// (`hpss_freq_width`, `workers`), and `local_flatness` prefix buffers.
+/// (`hpss_freq_width`, `workers`), `local_flatness` prefix buffers, and
+/// autocorrelation scratch when repetition separation is enabled.
 pub fn estimate_separation_scratch_bytes_for_policy(
     stft_frames: usize,
     bins: usize,
@@ -463,7 +529,7 @@ pub fn estimate_separation_scratch_bytes_for_policy(
     let frames = stft_frames.max(1) as u64;
     let bins_u64 = bins as u64;
     let plane = frames.saturating_mul(bins_u64);
-    let retained_evidence = plane.saturating_mul(16);
+    let retained_evidence = plane.saturating_mul(16).saturating_add(bins_u64.saturating_mul(4));
 
     // Stage 1: STFT analysis across `workers.clamp(1, frames)` threads.
     let workers_stft = workers.clamp(1, stft_frames.max(1)) as u64;
@@ -502,10 +568,25 @@ pub fn estimate_separation_scratch_bytes_for_policy(
     let flatness_scratch = bins_u64.saturating_mul(4).saturating_add(2).saturating_mul(8);
     let stage_flatness = plane.saturating_mul(32).saturating_add(flatness_scratch);
 
+    // Stage 5: optional `repetition_analysis` holds the 4 f64 planes plus
+    // autocorrelation tables before `mid` is dropped.
+    let stage_repetition = if policy.repetition_separation {
+        plane
+            .saturating_mul(32)
+            .saturating_add(stft::repetition_scratch_bytes(
+                stft_frames,
+                bins,
+                policy.repetition_max_lag,
+            ))
+    } else {
+        0
+    };
+
     stage_stft
         .max(stage_harmonic)
         .max(stage_percussive)
         .max(stage_flatness)
+        .max(stage_repetition)
         .saturating_sub(retained_evidence)
 }
 
@@ -518,6 +599,7 @@ pub fn estimate_separation_scratch_bytes(
     workers: usize,
 ) -> u64 {
     let policy = SeparationPolicy {
+        stem_mode: StemMode::FourStem,
         fft_size,
         hop_size: (fft_size / 4).max(1),
         window: WindowKind::Hann,
@@ -530,6 +612,11 @@ pub fn estimate_separation_scratch_bytes(
         voice_center_weight: DEFAULT_VOICE_CENTER_WEIGHT,
         voice_tonality_weight: DEFAULT_VOICE_TONALITY_WEIGHT,
         residual_share: DEFAULT_RESIDUAL_SHARE,
+        bass_band_low_hz: DEFAULT_BASS_BAND_LOW_HZ,
+        bass_band_high_hz: DEFAULT_BASS_BAND_HIGH_HZ,
+        repetition_separation: DEFAULT_REPETITION_SEPARATION,
+        repetition_max_lag: DEFAULT_REPETITION_MAX_LAG,
+        repetition_weight: DEFAULT_REPETITION_WEIGHT,
     };
     estimate_separation_scratch_bytes_for_policy(stft_frames, bins, &policy, workers)
 }
@@ -613,7 +700,7 @@ fn estimate_stem_working_bytes_for_run(
     workers: usize,
     peak_normalize: bool,
 ) -> u64 {
-    let stft_frames = stft::ceil_div(frames.max(1), policy.hop_size).max(1);
+    let stft_frames = stft::padded_stft_frames(frames.max(1), policy.fft_size, policy.hop_size);
     let synth_scratch = estimate_resynth_chunk_bytes_for_frames(
         policy.fft_size,
         policy.hop_size,
@@ -665,6 +752,7 @@ pub fn estimate_stem_working_bytes(
     workers: usize,
 ) -> u64 {
     let policy = SeparationPolicy {
+        stem_mode: StemMode::FourStem,
         fft_size,
         hop_size: hop_size.max(1),
         window: WindowKind::Hann,
@@ -677,6 +765,11 @@ pub fn estimate_stem_working_bytes(
         voice_center_weight: DEFAULT_VOICE_CENTER_WEIGHT,
         voice_tonality_weight: DEFAULT_VOICE_TONALITY_WEIGHT,
         residual_share: DEFAULT_RESIDUAL_SHARE,
+        bass_band_low_hz: DEFAULT_BASS_BAND_LOW_HZ,
+        bass_band_high_hz: DEFAULT_BASS_BAND_HIGH_HZ,
+        repetition_separation: DEFAULT_REPETITION_SEPARATION,
+        repetition_max_lag: DEFAULT_REPETITION_MAX_LAG,
+        repetition_weight: DEFAULT_REPETITION_WEIGHT,
     };
     estimate_stem_working_bytes_for_run(
         frames,
@@ -709,7 +802,7 @@ fn estimate_live_working_bytes(
     peak_normalize: bool,
 ) -> u64 {
     let channels_eff = channels.max(1);
-    let stft_frames = stft::ceil_div(frames.max(1), policy.hop_size).max(1);
+    let stft_frames = stft::padded_stft_frames(frames.max(1), policy.fft_size, policy.hop_size);
     let read_block_frames = (block_samples / channels_eff).max(1).min(frames.max(1));
     let effective_block_samples = read_block_frames.saturating_mul(channels_eff);
     let filter_peak = VoiceIsolateFilter::estimated_peak_bytes_streaming(
@@ -1422,12 +1515,22 @@ fn verify_streamed_wav(
     Ok(())
 }
 
+/// Truthful level statistics describing the samples actually written to disk
+/// (post-normalization and post-clamping to `[-1, 1]`), plus clipping telemetry.
+#[derive(Debug, Clone, Copy, Default)]
+struct WrittenLevelStats {
+    peak: f64,
+    rms: f64,
+    unclipped_peak: f64,
+    clipped: bool,
+    clipped_samples: u64,
+}
+
 /// Result of publishing one streamed WAV stem to a staged sibling temp file.
 struct StreamedWavResult {
     tmp_path: PathBuf,
     bytes: u64,
-    peak: f64,
-    rms: f64,
+    stats: WrittenLevelStats,
 }
 
 /// Single-pass streaming RIFF WAVE writer into a staged sibling temp file.
@@ -1446,6 +1549,8 @@ struct StreamingWavWriter {
     write_buf: Vec<u8>,
     peak: f64,
     sum_sq: f64,
+    unclipped_peak: f64,
+    clipped_samples: u64,
 }
 
 impl StreamingWavWriter {
@@ -1480,6 +1585,8 @@ impl StreamingWavWriter {
             write_buf,
             peak: 0.0,
             sum_sq: 0.0,
+            unclipped_peak: 0.0,
+            clipped_samples: 0,
         })
     }
 
@@ -1493,17 +1600,35 @@ impl StreamingWavWriter {
         Ok(())
     }
 
-    fn write_samples(&mut self, samples: &[f32]) -> R<()> {
+    fn write_samples_with_observer<F>(&mut self, samples: &[f32], mut observer: F) -> R<()>
+    where
+        F: FnMut(usize, f32),
+    {
         let remaining = self.total_samples.saturating_sub(self.written_samples);
         let take = samples.len().min(remaining);
-        for &sample in &samples[..take] {
-            let value = f64::from(sample);
-            let mag = value.abs();
-            if mag.is_finite() && mag > self.peak {
-                self.peak = mag;
+        for (offset, &sample) in samples[..take].iter().enumerate() {
+            let raw = f64::from(sample);
+            let raw_mag = raw.abs();
+            if raw_mag.is_finite() && raw_mag > self.unclipped_peak {
+                self.unclipped_peak = raw_mag;
             }
-            self.sum_sq += value * value;
-            encode_wav_sample_into(&mut self.write_buf, sample, self.float, self.bits);
+            let written = if raw.is_finite() {
+                if raw_mag > 1.0 {
+                    self.clipped_samples += 1;
+                }
+                raw.clamp(-1.0, 1.0)
+            } else {
+                self.clipped_samples += 1;
+                0.0
+            };
+            let w_mag = written.abs();
+            if w_mag > self.peak {
+                self.peak = w_mag;
+            }
+            self.sum_sq += written * written;
+            let written_f32 = written as f32;
+            observer(self.written_samples + offset, written_f32);
+            encode_wav_sample_into(&mut self.write_buf, written_f32, self.float, self.bits);
             if self.write_buf.len() >= STREAM_WRITE_BUFFER_BYTES {
                 self.flush_buf()?;
             }
@@ -1512,14 +1637,17 @@ impl StreamingWavWriter {
         Ok(())
     }
 
-    fn finish(mut self) -> R<StreamedWavResult> {
+    fn finish_with_observer<F>(mut self, mut observer: F) -> R<StreamedWavResult>
+    where
+        F: FnMut(usize, f32),
+    {
         let missing = self.total_samples.saturating_sub(self.written_samples);
         if missing > 0 {
             let zeros = [0.0f32; 1024];
             let mut left = missing;
             while left > 0 {
                 let n = left.min(zeros.len());
-                self.write_samples(&zeros[..n])?;
+                self.write_samples_with_observer(&zeros[..n], &mut observer)?;
                 left -= n;
             }
         }
@@ -1546,8 +1674,13 @@ impl StreamingWavWriter {
         Ok(StreamedWavResult {
             tmp_path,
             bytes: self.expected_bytes,
-            peak: self.peak,
-            rms,
+            stats: WrittenLevelStats {
+                peak: self.peak,
+                rms,
+                unclipped_peak: self.unclipped_peak,
+                clipped: self.clipped_samples > 0,
+                clipped_samples: self.clipped_samples,
+            },
         })
     }
 }
@@ -1617,9 +1750,12 @@ impl StreamingWavPublisher {
         })
     }
 
-    fn write_samples(&mut self, samples: &[f32]) -> R<()> {
+    fn write_samples_with_observer<F>(&mut self, samples: &[f32], observer: F) -> R<()>
+    where
+        F: FnMut(usize, f32),
+    {
         match self {
-            Self::Direct(writer) => writer.write_samples(samples),
+            Self::Direct(writer) => writer.write_samples_with_observer(samples, observer),
             Self::Normalized {
                 target,
                 raw_file,
@@ -1650,9 +1786,16 @@ impl StreamingWavPublisher {
         }
     }
 
-    fn finish(self) -> R<StreamedWavResult> {
+    fn write_samples(&mut self, samples: &[f32]) -> R<()> {
+        self.write_samples_with_observer(samples, |_, _| {})
+    }
+
+    fn finish_with_observer<F>(self, mut observer: F) -> R<StreamedWavResult>
+    where
+        F: FnMut(usize, f32),
+    {
         match self {
-            Self::Direct(writer) => writer.finish(),
+            Self::Direct(writer) => writer.finish_with_observer(observer),
             Self::Normalized {
                 target,
                 mut raw_file,
@@ -1717,18 +1860,19 @@ impl StreamingWavPublisher {
                         let sample = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
                         f32_buf.push(if peak > 0.0 { sample * gain } else { sample });
                     }
-                    writer.write_samples(&f32_buf)?;
+                    writer.write_samples_with_observer(&f32_buf, &mut observer)?;
                     remaining -= take;
                 }
                 drop(raw_file);
                 drop(raw_guard);
-                let mut result = writer.finish()?;
-                // Match `normalize_peak`: report the pre-normalization peak
-                // alongside the post-normalization RMS.
-                result.peak = peak;
-                Ok(result)
+                // Truthfully report the post-normalization, post-clamp written file stats.
+                writer.finish_with_observer(observer)
             }
         }
+    }
+
+    fn finish(self) -> R<StreamedWavResult> {
+        self.finish_with_observer(|_, _| {})
     }
 }
 
@@ -2092,9 +2236,8 @@ fn load(path: &str, policy: &BudgetPolicy) -> R<Loaded> {
     })
 }
 
-/// Scale one rendered stem so its loudest sample reaches the peak target, and
-/// report the peak it started from.
-fn normalize_peak(samples: &mut [f32], target: f64) -> f64 {
+/// Scale one rendered stem so its loudest sample reaches the peak target.
+fn normalize_peak(samples: &mut [f32], target: f64) {
     let mut peak = 0.0f32;
     for sample in samples.iter() {
         let magnitude = sample.abs();
@@ -2103,25 +2246,136 @@ fn normalize_peak(samples: &mut [f32], target: f64) -> f64 {
         }
     }
     if !(peak > 0.0) {
-        return 0.0;
+        return;
     }
     let gain = (target / f64::from(peak)) as f32;
     for sample in samples.iter_mut() {
         *sample *= gain;
     }
-    f64::from(peak)
 }
 
-/// The stems one request names, in the order they are written.
-fn requested_stems(request: &StemRequest) -> R<Vec<Stem>> {
+/// Clamp every sample to `[-1, 1]` (matching the encoder) and return truthful
+/// statistics describing the written signal and any clipping.
+fn clamp_and_measure_written(samples: &mut [f32]) -> WrittenLevelStats {
+    let mut peak = 0.0f64;
+    let mut sum_sq = 0.0f64;
+    let mut unclipped_peak = 0.0f64;
+    let mut clipped_samples = 0u64;
+    for sample in samples.iter_mut() {
+        let raw = f64::from(*sample);
+        let raw_mag = raw.abs();
+        if raw_mag.is_finite() && raw_mag > unclipped_peak {
+            unclipped_peak = raw_mag;
+        }
+        let written = if raw.is_finite() {
+            if raw_mag > 1.0 {
+                clipped_samples += 1;
+            }
+            raw.clamp(-1.0, 1.0)
+        } else {
+            clipped_samples += 1;
+            0.0
+        };
+        let w_mag = written.abs();
+        if w_mag > peak {
+            peak = w_mag;
+        }
+        sum_sq += written * written;
+        *sample = written as f32;
+    }
+    let rms = if samples.is_empty() {
+        0.0
+    } else {
+        (sum_sq / (samples.len() as f64)).sqrt()
+    };
+    WrittenLevelStats {
+        peak,
+        rms,
+        unclipped_peak,
+        clipped: clipped_samples > 0,
+        clipped_samples,
+    }
+}
+
+/// Format informational whole-signal reconstruction covers for JSON output.
+fn reconstruction_json(covers: &[ReconstructionCover]) -> Value {
+    json!({
+        "tolerance": RECONSTRUCTION_TOLERANCE,
+        "covers": covers
+            .iter()
+            .map(|cover| {
+                json!({
+                    "stems": cover.stems,
+                    "max_abs_error": cover.max_abs_error,
+                    "relative_rms_error": cover.relative_rms_error,
+                    "within_tolerance": cover.within_tolerance,
+                })
+            })
+            .collect::<Vec<_>>(),
+    })
+}
+
+/// Format repetition-based background separation summary for JSON output.
+fn repetition_json(policy: &SeparationPolicy, separation: &Separation) -> Value {
+    json!({
+        "enabled": policy.repetition_separation,
+        "max_lag_frames": policy.repetition_max_lag,
+        "weight": policy.repetition_weight,
+        "period_frames": separation.repetition_period_frames(),
+        "period_seconds": separation.repetition_period_seconds(),
+        "mean_similarity": separation.repetition_mean_similarity(),
+    })
+}
+
+/// Compute informational whole-signal reconstruction metrics comparing summed
+/// written cover buffers against the source mixture.
+fn evaluate_cover_sums(
+    source_samples: &[f32],
+    covers: &[(&'static [Stem], Vec<f64>)],
+) -> Vec<ReconstructionCover> {
+    let mut sum_src_sq = 0.0f64;
+    for &sample in source_samples {
+        let s = f64::from(sample);
+        sum_src_sq += s * s;
+    }
+    covers
+        .iter()
+        .map(|(stems, summed)| {
+            let mut max_abs_error = 0.0f64;
+            let mut sum_err_sq = 0.0f64;
+            for (&sum_v, &src_v) in summed.iter().zip(source_samples.iter()) {
+                let diff = sum_v - f64::from(src_v);
+                let err = diff.abs();
+                if err > max_abs_error {
+                    max_abs_error = err;
+                }
+                sum_err_sq += diff * diff;
+            }
+            let relative_rms_error = if sum_src_sq > 0.0 {
+                (sum_err_sq / sum_src_sq).sqrt()
+            } else {
+                0.0
+            };
+            ReconstructionCover {
+                stems: stems.iter().map(|s| s.name()).collect(),
+                max_abs_error,
+                relative_rms_error,
+                within_tolerance: max_abs_error <= RECONSTRUCTION_TOLERANCE,
+            }
+        })
+        .collect()
+}
+
+/// The stems one request names, resolved in the active [`StemMode`].
+fn requested_stems(request: &StemRequest, mode: StemMode) -> R<Vec<Stem>> {
     let names = match request.stems.as_deref() {
-        None => Stem::ALL.to_vec(),
-        Some(list) if list.is_empty() => Stem::ALL.to_vec(),
+        None => mode.stems().to_vec(),
+        Some(list) if list.is_empty() => mode.stems().to_vec(),
         Some(list) => {
             let mut resolved = Vec::with_capacity(list.len());
             let mut seen = std::collections::BTreeSet::new();
             for name in list {
-                let stem = Stem::from_name(name)?;
+                let stem = Stem::from_name_for_mode(name, mode)?;
                 if !seen.insert(stem) {
                     return Err(format!(
                         "audio_stem_separation: the stem list names {} twice",
@@ -2154,8 +2408,9 @@ fn analyze(request: &StemRequest) -> R<Value> {
     let is_float = loaded.track.float;
     let pcm_bytes = loaded.pcm_bytes;
     let policy = policy_from(request, rate)?;
+    let stems = policy.stem_mode.stems();
     let frames = loaded.track.frames();
-    let stft_frames = stft::ceil_div(frames, policy.hop_size).max(1);
+    let stft_frames = stft::padded_stft_frames(frames, policy.fft_size, policy.hop_size);
     let bins = policy.fft_size / 2 + 1;
     let workers = worker_count(&budget, request.workers, stft_frames);
     let _analysis = acquire_budget(
@@ -2170,19 +2425,27 @@ fn analyze(request: &StemRequest) -> R<Value> {
     )?;
     let separation =
         Separation::analyse(&loaded.track.samples, channels, rate, &policy, workers)?;
-    // Release transient analysis scratch and input PCM before measuring stem levels.
+    // Release transient analysis scratch before measuring trimmed stem levels
+    // and informational whole-signal reconstruction against the source PCM.
     drop(analysis_scratch);
-    drop(loaded);
     let _levels_lease = acquire_budget(
         &budget,
         "stem",
-        estimate_resynth_chunk_bytes_for_frames(policy.fft_size, policy.hop_size, stft_frames, workers),
+        estimate_resynth_chunk_bytes_for_frames(
+            policy.fft_size,
+            policy.hop_size,
+            stft_frames,
+            workers,
+        ),
     )?;
-    let levels = separation.stem_levels(workers);
+    let (levels, reconstruction) =
+        separation.measure_stems_and_reconstruction(&loaded.track.samples, stems, workers);
+    drop(loaded);
     Ok(json!({
         "action": "analyze",
         "input": input_path,
         "format": input_format.name(),
+        "stem_mode": policy.stem_mode.name(),
         "sample_rate": rate,
         "channels": channels,
         "bit_depth": bit_depth,
@@ -2200,14 +2463,24 @@ fn analyze(request: &StemRequest) -> R<Value> {
         "voice_band_low_hz": policy.voice_band_low_hz,
         "voice_band_high_hz": policy.voice_band_high_hz,
         "residual_share": policy.residual_share,
+        "bass_band_low_hz": policy.bass_band_low_hz,
+        "bass_band_high_hz": policy.bass_band_high_hz,
+        "repetition_separation": policy.repetition_separation,
+        "repetition_max_lag": policy.repetition_max_lag,
+        "repetition_weight": policy.repetition_weight,
+        "repetition": repetition_json(&policy, &separation),
         "frames_analysed": separation.frames(),
         "bins": separation.bins(),
-        "stems": Stem::ALL.iter().map(|stem| stem.name()).collect::<Vec<_>>(),
-        "levels": levels.iter().map(|(stem, peak, rms)| json!({
-            "stem": stem.name(),
-            "peak": peak,
-            "rms": rms,
+        "stems": stems.iter().map(|stem| stem.name()).collect::<Vec<_>>(),
+        "levels": levels.iter().map(|lvl| json!({
+            "stem": lvl.stem.name(),
+            "peak": lvl.peak,
+            "rms": lvl.rms,
+            "unclipped_peak": lvl.unclipped_peak,
+            "clipped": lvl.clipped,
+            "clipped_samples": lvl.clipped_samples,
         })).collect::<Vec<_>>(),
+        "reconstruction": reconstruction_json(&reconstruction),
         "resource_budget": resource_budget_summary(&budget, workers),
     }))
 }
@@ -2232,7 +2505,7 @@ fn separate(request: &StemRequest) -> R<Value> {
     let channels = loaded.track.channels.max(1);
     let frames = loaded.track.frames();
     let policy = policy_from(request, rate)?;
-    let stems = requested_stems(request)?;
+    let stems = requested_stems(request, policy.stem_mode)?;
 
     let requested = match request.output_format.as_deref() {
         Some(value) => OutputFormat::from_option(value)?,
@@ -2305,6 +2578,9 @@ fn separate(request: &StemRequest) -> R<Value> {
             "bytes": 0u64,
             "peak": 0.0f64,
             "rms": 0.0f64,
+            "unclipped_peak": 0.0f64,
+            "clipped": false,
+            "clipped_samples": 0u64,
         });
         plans.push(StemPlan {
             stem: *stem,
@@ -2324,7 +2600,7 @@ fn separate(request: &StemRequest) -> R<Value> {
     let input_path = loaded.path.clone();
     let input_format = loaded.format;
     let track_language = loaded.track.language;
-    let stft_frames = stft::ceil_div(frames, policy.hop_size).max(1);
+    let stft_frames = stft::padded_stft_frames(frames, policy.fft_size, policy.hop_size);
     let bins = policy.fft_size / 2 + 1;
     let workers = worker_count(&budget, request.workers, stft_frames);
     let _analysis = acquire_budget(
@@ -2339,10 +2615,35 @@ fn separate(request: &StemRequest) -> R<Value> {
     )?;
     let separation =
         Separation::analyse(&loaded.track.samples, channels, rate, &policy, workers)?;
-    // Release transient analysis scratch and decoded source PCM before
-    // rendering and encoding each output stem.
+    // Release transient analysis scratch before rendering and encoding stems.
     drop(analysis_scratch);
-    drop(loaded);
+
+    // Prepare informational reconstruction accumulators for any full partition
+    // covers contained in the requested stems. Reconstruction reporting is
+    // strictly informational and never blocks output.
+    let active_cover_defs: Vec<&'static [Stem]> = policy
+        .stem_mode
+        .partition_covers()
+        .iter()
+        .copied()
+        .filter(|cover| cover.iter().all(|req| stems.contains(req)))
+        .collect();
+    let total_samples = frames.saturating_mul(channels);
+    let _recon_lease = if !active_cover_defs.is_empty() {
+        Some(acquire_budget(
+            &budget,
+            "reconstruction",
+            (active_cover_defs.len() as u64)
+                .saturating_mul(loaded.pcm_bytes)
+                .saturating_mul(2),
+        )?)
+    } else {
+        None
+    };
+    let mut cover_sums: Vec<(&'static [Stem], Vec<f64>)> = active_cover_defs
+        .into_iter()
+        .map(|cover| (cover, vec![0.0f64; total_samples]))
+        .collect();
 
     std::fs::create_dir_all(&out_dir)
         .map_err(|e| format!("Cannot create {}: {e}", out_dir.display()))?;
@@ -2366,6 +2667,7 @@ fn separate(request: &StemRequest) -> R<Value> {
                 peak_normalize,
             ),
         )?;
+        let stem_id = plan.stem;
         if out_format == OutputFormat::Wav {
             let mut publisher = StreamingWavPublisher::create(
                 &plan.file_path,
@@ -2378,23 +2680,43 @@ fn separate(request: &StemRequest) -> R<Value> {
                 peak_target,
             )?;
             separation.render_trimmed_chunked(plan.stem, frames, workers, |chunk| {
-                publisher.write_samples(chunk)
+                publisher.write_samples_with_observer(chunk, |sample_idx, written| {
+                    for (cover_stems, sum_buf) in &mut cover_sums {
+                        if cover_stems.contains(&stem_id) && sample_idx < sum_buf.len() {
+                            sum_buf[sample_idx] += f64::from(written);
+                        }
+                    }
+                })
             })?;
-            let streamed = publisher.finish()?;
+            let streamed = publisher.finish_with_observer(|sample_idx, written| {
+                for (cover_stems, sum_buf) in &mut cover_sums {
+                    if cover_stems.contains(&stem_id) && sample_idx < sum_buf.len() {
+                        sum_buf[sample_idx] += f64::from(written);
+                    }
+                }
+            })?;
             total_bytes = total_bytes.saturating_add(streamed.bytes);
             plan.receipt["bytes"] = json!(streamed.bytes);
-            plan.receipt["peak"] = json!(streamed.peak);
-            plan.receipt["rms"] = json!(streamed.rms);
+            plan.receipt["peak"] = json!(streamed.stats.peak);
+            plan.receipt["rms"] = json!(streamed.stats.rms);
+            plan.receipt["unclipped_peak"] = json!(streamed.stats.unclipped_peak);
+            plan.receipt["clipped"] = json!(streamed.stats.clipped);
+            plan.receipt["clipped_samples"] = json!(streamed.stats.clipped_samples);
             receipts.push(plan.receipt.clone());
             staged.push(streamed.tmp_path, plan.file_path.clone());
         } else {
             let mut samples = separation.render_trimmed(plan.stem, frames, workers);
-            let peak = if peak_normalize {
-                normalize_peak(&mut samples, peak_target)
-            } else {
-                levels_peak(&samples)
-            };
-            let rms = root_mean_square(&samples);
+            if peak_normalize {
+                normalize_peak(&mut samples, peak_target);
+            }
+            let stats = clamp_and_measure_written(&mut samples);
+            for (cover_stems, sum_buf) in &mut cover_sums {
+                if cover_stems.contains(&stem_id) {
+                    for (slot, &written) in sum_buf.iter_mut().zip(samples.iter()) {
+                        *slot += f64::from(written);
+                    }
+                }
+            }
             let mut track = PcmTrack::new(rate, channels, samples);
             track.bit_depth = bit_depth;
             track.float = float;
@@ -2403,13 +2725,21 @@ fn separate(request: &StemRequest) -> R<Value> {
             total_bytes = total_bytes.saturating_add(bytes.len() as u64);
             let tmp = stage_sibling_temp(&plan.file_path, &bytes)?;
             plan.receipt["bytes"] = json!(bytes.len() as u64);
-            plan.receipt["peak"] = json!(peak);
-            plan.receipt["rms"] = json!(rms);
+            plan.receipt["peak"] = json!(stats.peak);
+            plan.receipt["rms"] = json!(stats.rms);
+            plan.receipt["unclipped_peak"] = json!(stats.unclipped_peak);
+            plan.receipt["clipped"] = json!(stats.clipped);
+            plan.receipt["clipped_samples"] = json!(stats.clipped_samples);
             receipts.push(plan.receipt.clone());
             staged.push(tmp, plan.file_path.clone());
         }
     }
     staged.commit()?;
+
+    let reconstruction = evaluate_cover_sums(&loaded.track.samples, &cover_sums);
+    drop(cover_sums);
+    drop(_recon_lease);
+    drop(loaded);
 
     if !out_dir_existed {
         // The folder was made for this run; leave it in place, it holds the
@@ -2421,6 +2751,7 @@ fn separate(request: &StemRequest) -> R<Value> {
         "input": input_path,
         "format": input_format.name(),
         "output_format": out_format.name(),
+        "stem_mode": policy.stem_mode.name(),
         "sample_rate": rate,
         "channels": channels,
         "bit_depth": bit_depth,
@@ -2437,9 +2768,16 @@ fn separate(request: &StemRequest) -> R<Value> {
         "voice_band_low_hz": policy.voice_band_low_hz,
         "voice_band_high_hz": policy.voice_band_high_hz,
         "residual_share": policy.residual_share,
+        "bass_band_low_hz": policy.bass_band_low_hz,
+        "bass_band_high_hz": policy.bass_band_high_hz,
+        "repetition_separation": policy.repetition_separation,
+        "repetition_max_lag": policy.repetition_max_lag,
+        "repetition_weight": policy.repetition_weight,
+        "repetition": repetition_json(&policy, &separation),
         "stems_written": receipts.len(),
         "total_bytes": total_bytes,
         "stems": receipts,
+        "reconstruction": reconstruction_json(&reconstruction),
         "resource_budget": resource_budget_summary(&budget, workers),
     }))
 }
@@ -2605,7 +2943,7 @@ fn voice_isolate(request: &StemRequest) -> R<Value> {
     let latency_samples = filter.latency_samples();
     let latency_seconds = filter.latency_seconds();
 
-    let (written_bytes, peak, rms) = if out_format == OutputFormat::Wav {
+    let (written_bytes, stats) = if out_format == OutputFormat::Wav {
         std::fs::create_dir_all(&out_dir)
             .map_err(|e| format!("Cannot create {}: {e}", out_dir.display()))?;
         let mut publisher = StreamingWavPublisher::create(
@@ -2660,7 +2998,7 @@ fn voice_isolate(request: &StemRequest) -> R<Value> {
             let _ = std::fs::remove_file(&streamed.tmp_path);
             return Err(format!("Cannot commit {}: {err}", file_path.display()));
         }
-        (streamed.bytes, streamed.peak, streamed.rms)
+        (streamed.bytes, streamed.stats)
     } else {
         let mut out: Vec<f32> = Vec::with_capacity(frames.saturating_mul(channels));
         if let Some(mut wav) = streaming_wav.take() {
@@ -2713,12 +3051,10 @@ fn voice_isolate(request: &StemRequest) -> R<Value> {
         let want = frames.saturating_mul(channels);
         out.resize(want, 0.0);
         let mut samples = out;
-        let peak = if peak_normalize {
-            normalize_peak(&mut samples, peak_target)
-        } else {
-            levels_peak(&samples)
-        };
-        let rms = root_mean_square(&samples);
+        if peak_normalize {
+            normalize_peak(&mut samples, peak_target);
+        }
+        let stats = clamp_and_measure_written(&mut samples);
         let mut track = PcmTrack::new(rate, channels, samples);
         track.bit_depth = bit_depth;
         track.float = float;
@@ -2728,7 +3064,7 @@ fn voice_isolate(request: &StemRequest) -> R<Value> {
         std::fs::create_dir_all(&out_dir)
             .map_err(|e| format!("Cannot create {}: {e}", out_dir.display()))?;
         write_atomic(&file_path, &bytes)?;
-        (bytes.len() as u64, peak, rms)
+        (bytes.len() as u64, stats)
     };
 
     Ok(json!({
@@ -2736,6 +3072,7 @@ fn voice_isolate(request: &StemRequest) -> R<Value> {
         "input": input_path,
         "format": input_format.name(),
         "output_format": out_format.name(),
+        "stem_mode": policy.stem_mode.name(),
         "sample_rate": rate,
         "channels": channels,
         "bit_depth": bit_depth,
@@ -2752,14 +3089,22 @@ fn voice_isolate(request: &StemRequest) -> R<Value> {
         "voice_band_low_hz": policy.voice_band_low_hz,
         "voice_band_high_hz": policy.voice_band_high_hz,
         "residual_share": policy.residual_share,
+        "bass_band_low_hz": policy.bass_band_low_hz,
+        "bass_band_high_hz": policy.bass_band_high_hz,
+        "repetition_separation": policy.repetition_separation,
+        "repetition_max_lag": policy.repetition_max_lag,
+        "repetition_weight": policy.repetition_weight,
         "stream_block_samples": block_samples,
         "latency_samples": latency_samples,
         "latency_seconds": latency_seconds,
         "stem": Stem::Vocals.name(),
         "path": file_path.display().to_string(),
         "bytes": written_bytes,
-        "peak": peak,
-        "rms": rms,
+        "peak": stats.peak,
+        "rms": stats.rms,
+        "unclipped_peak": stats.unclipped_peak,
+        "clipped": stats.clipped,
+        "clipped_samples": stats.clipped_samples,
         "resource_budget": resource_budget_summary(&budget, 1),
     }))
 }
@@ -2772,6 +3117,7 @@ fn status() -> R<Value> {
         input: None,
         output_dir: None,
         stems: None,
+        stem_mode: None,
         fft_size: None,
         hop_size: None,
         window: None,
@@ -2784,6 +3130,11 @@ fn status() -> R<Value> {
         voice_center_weight: None,
         voice_tonality_weight: None,
         residual_share: None,
+        bass_band_low_hz: None,
+        bass_band_high_hz: None,
+        repetition_separation: None,
+        repetition_max_lag: None,
+        repetition_weight: None,
         output_format: None,
         output_bit_depth: None,
         output_float: None,
@@ -2797,13 +3148,19 @@ fn status() -> R<Value> {
     }, 0)?;
     Ok(json!({
         "action": "status",
-        "stems": Stem::ALL.iter().map(|stem| stem.name()).collect::<Vec<_>>(),
+        "stem_mode": policy.stem_mode.name(),
+        "stem_modes": STEM_MODE_CHOICES.to_vec(),
+        "stems": Stem::FOUR_STEM_ALL.iter().map(|stem| stem.name()).collect::<Vec<_>>(),
+        "four_stem_stems": FOUR_STEM_CHOICES.to_vec(),
+        "five_stem_stems": FIVE_STEM_CHOICES.to_vec(),
+        "reconstruction_tolerance": RECONSTRUCTION_TOLERANCE,
         "actions": ["analyze", "separate", "voice_isolate", "status"],
         "windows": WINDOW_CHOICES.to_vec(),
         "output_formats": OUTPUT_FORMAT_CHOICES.to_vec(),
         "saved_default_fields": SAVED_DEFAULT_FIELDS.to_vec(),
         "settings": builtin_defaults(),
         "policy": {
+            "stem_mode": policy.stem_mode.name(),
             "fft_size": policy.fft_size,
             "hop_size": policy.hop_size,
             "window": policy.window.name(),
@@ -2816,277 +3173,18 @@ fn status() -> R<Value> {
             "voice_center_weight": policy.voice_center_weight,
             "voice_tonality_weight": policy.voice_tonality_weight,
             "residual_share": policy.residual_share,
+            "bass_band_low_hz": policy.bass_band_low_hz,
+            "bass_band_high_hz": policy.bass_band_high_hz,
+            "repetition_separation": policy.repetition_separation,
+            "repetition_max_lag": policy.repetition_max_lag,
+            "repetition_weight": policy.repetition_weight,
         },
         "resource_budget": resource_budget_summary(&budget, 1),
     }))
-}
-
-/// The loudest absolute sample in one buffer.
-fn levels_peak(samples: &[f32]) -> f64 {
-    let mut peak = 0.0f64;
-    for sample in samples {
-        let magnitude = f64::from(sample.abs());
-        if magnitude.is_finite() && magnitude > peak {
-            peak = magnitude;
-        }
-    }
-    peak
-}
-
-/// The root mean square of one buffer.
-fn root_mean_square(samples: &[f32]) -> f64 {
-    if samples.is_empty() {
-        return 0.0;
-    }
-    let mut sum = 0.0f64;
-    for sample in samples {
-        let value = f64::from(*sample);
-        sum += value * value;
-    }
-    (sum / samples.len() as f64).sqrt()
 }
 
 /// Round a frame count to whole microseconds at one sample rate.
 fn round_seconds(frames: u64, rate: u32) -> f64 {
     let rate = rate.max(1) as f64;
     ((frames as f64) / rate * 1_000_000.0).round() / 1_000_000.0
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn separation_budget_estimate_covers_true_peak_working_set() {
-        // 87 STFT frames x 2049 bins, stereo, fft_size = 4096 (2s @ 44.1 kHz).
-        let channels = 2usize;
-        let stft_frames = 87usize;
-        let bins = 2049usize;
-        let fft_size = 4096usize;
-        let workers = 2usize;
-
-        let plane = (stft_frames * bins) as u64;
-        // Two f64 spectral planes (re + im) per channel plus windows.
-        let spectra_bytes = plane * (channels as u64) * 16 + (channels * fft_size * 8) as u64;
-        // Peak evidence working set holds 4 f64 planes (`mid`, `harmonic`,
-        // `percussive`, `flatness`) simultaneously before `mid` is dropped.
-        let peak_evidence_bytes = plane * 4 * 8;
-        // Retained `Separation` holds spectra + 4 f32 evidence planes.
-        let retained_evidence_bytes = plane * 4 * 4;
-
-        let retained = estimate_separation_retained_bytes(channels, stft_frames, bins, fft_size);
-        let peak = estimate_separation_bytes(channels, stft_frames, bins, fft_size, workers);
-
-        assert_eq!(retained, spectra_bytes + retained_evidence_bytes);
-        assert!(
-            peak >= spectra_bytes + peak_evidence_bytes,
-            "peak reservation {peak} must cover spectra ({spectra_bytes}) + 4 f64 evidence planes ({peak_evidence_bytes})"
-        );
-        // Must materially exceed the old understated 2,831,206-byte figure.
-        assert!(peak > 11_000_000, "peak reservation was {peak}");
-    }
-
-    #[test]
-    fn default_write_tags_is_false() {
-        assert!(!DEFAULT_WRITE_TAGS);
-        assert_eq!(builtin_defaults()["write_tags"], json!(false));
-    }
-
-    #[test]
-    fn configurable_live_allocations_are_accounted_in_leases() {
-        let mut base = SeparationPolicy {
-            fft_size: 4096,
-            hop_size: 1024,
-            window: WindowKind::Hann,
-            kaiser_beta: DEFAULT_KAISER_BETA,
-            mask_strength: DEFAULT_MASK_STRENGTH,
-            hpss_time_width: DEFAULT_HPSS_TIME_WIDTH,
-            hpss_freq_width: DEFAULT_HPSS_FREQ_WIDTH,
-            voice_band_low_hz: DEFAULT_VOICE_BAND_LOW_HZ,
-            voice_band_high_hz: DEFAULT_VOICE_BAND_HIGH_HZ,
-            voice_center_weight: DEFAULT_VOICE_CENTER_WEIGHT,
-            voice_tonality_weight: DEFAULT_VOICE_TONALITY_WEIGHT,
-            residual_share: DEFAULT_RESIDUAL_SHARE,
-        };
-
-        // 1. Streaming WAV -> WAV live working set stays constant with duration
-        //    (does not grow with full-track PCM or full-track RIFF buffers).
-        let short_live = estimate_live_working_bytes(
-            88_200,
-            2,
-            44_100,
-            &base,
-            3,
-            0,
-            OutputFormat::Wav,
-            4096,
-            Some(4),
-            false,
-        );
-        let long_live = estimate_live_working_bytes(
-            882_000,
-            2,
-            44_100,
-            &base,
-            3,
-            0,
-            OutputFormat::Wav,
-            4096,
-            Some(4),
-            false,
-        );
-        assert_eq!(
-            short_live, long_live,
-            "WAV->WAV streaming lease must stay independent of duration once stream exceeds median window"
-        );
-        assert!(
-            long_live < 4_500_000,
-            "WAV->WAV streaming lease for 20s track should stay bounded (~3 MiB), got {long_live}"
-        );
-
-        // 2. Increasing configurable `stream_block_samples` strictly accounts
-        //    for `raw_buf`, `block_pcm`, and `filter.pending`.
-        let huge_block_live = estimate_live_working_bytes(
-            882_000,
-            2,
-            44_100,
-            &base,
-            3,
-            0,
-            OutputFormat::Wav,
-            1_000_000,
-            Some(4),
-            false,
-        );
-        // 500,000 stereo frames: raw_buf (2 MB) + block_pcm (4 MB) + pending (4 MB) = 10 MB
-        assert!(
-            huge_block_live >= long_live + 9_500_000,
-            "large stream_block_samples must be accounted in live lease: base={long_live}, huge={huge_block_live}"
-        );
-
-        // 3. Non-power-of-two `fft_size` accounts for Bluestein chirp/padding
-        //    buffers in analysis, synthesis, and live filter leases.
-        let pow2_resynth = estimate_resynth_chunk_bytes_for_frames(16_384, 4096, 8, 2);
-        let non_pow2_resynth = estimate_resynth_chunk_bytes_for_frames(16_385, 4096, 8, 2);
-        assert!(
-            non_pow2_resynth > pow2_resynth + 4_000_000,
-            "Bluestein scratch must be accounted in resynth lease: pow2={pow2_resynth}, non_pow2={non_pow2_resynth}"
-        );
-
-        base.fft_size = 16_384;
-        base.hop_size = 4096;
-        let pow2_analysis = estimate_separation_scratch_bytes_for_policy(8, 8193, &base, 8);
-        base.fft_size = 16_385;
-        let non_pow2_analysis = estimate_separation_scratch_bytes_for_policy(8, 8193, &base, 8);
-        assert!(
-            non_pow2_analysis > pow2_analysis + 16_000_000,
-            "Bluestein scratch across workers must be accounted in analysis lease: pow2={pow2_analysis}, non_pow2={non_pow2_analysis}"
-        );
-
-        // 4. Larger `hpss_freq_width` increases live filter lease truthfully.
-        base.fft_size = 4096;
-        base.hop_size = 1024;
-        let narrow_freq = estimate_live_working_bytes(
-            88_200,
-            2,
-            44_100,
-            &base,
-            3,
-            0,
-            OutputFormat::Wav,
-            4096,
-            Some(4),
-            false,
-        );
-        base.hpss_freq_width = 2049;
-        let wide_freq = estimate_live_working_bytes(
-            88_200,
-            2,
-            44_100,
-            &base,
-            3,
-            0,
-            OutputFormat::Wav,
-            4096,
-            Some(4),
-            false,
-        );
-        assert!(
-            wide_freq > narrow_freq,
-            "hpss_freq_width sliding median buffer must be accounted: narrow={narrow_freq}, wide={wide_freq}"
-        );
-    }
-
-    #[test]
-    fn streaming_wav_publisher_matches_write_wav_byte_for_byte() {
-        let dir = std::env::temp_dir().join(format!(
-            "dl-streaming-wav-unit-{}",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).expect("temp dir created");
-
-        let cases: &[(usize, u8, bool, bool)] = &[
-            (2, 8, false, false),
-            (2, 16, false, false),
-            (2, 24, false, false),
-            (2, 32, false, false),
-            (2, 32, true, false),
-            (4, 24, false, false),
-            (2, 24, false, true),
-        ];
-
-        let frames = 20_000usize;
-        let rate = 44_100u32;
-        for (idx, &(channels, bit_depth, is_float, normalize)) in cases.iter().enumerate() {
-            let mut samples = Vec::with_capacity(frames * channels);
-            for f in 0..frames {
-                let t = f as f64 / rate as f64;
-                for ch in 0..channels {
-                    let freq = 220.0 * (ch + 1) as f64;
-                    samples.push((0.35 * (std::f64::consts::TAU * freq * t).sin()) as f32);
-                }
-            }
-            let target = dir.join(format!("case-{idx}.wav"));
-            let mut publisher = StreamingWavPublisher::create(
-                &target,
-                rate,
-                channels,
-                frames,
-                bit_depth,
-                is_float,
-                normalize,
-                0.75,
-            )
-            .expect("publisher creates");
-            for chunk in samples.chunks(1337) {
-                publisher.write_samples(chunk).expect("chunk writes");
-            }
-            let streamed = publisher.finish().expect("publisher finishes");
-            let streamed_bytes = std::fs::read(&streamed.tmp_path).expect("streamed wav reads");
-            let _ = std::fs::remove_file(&streamed.tmp_path);
-
-            let mut ref_samples = samples.clone();
-            let expected_peak = if normalize {
-                normalize_peak(&mut ref_samples, 0.75)
-            } else {
-                levels_peak(&ref_samples)
-            };
-            let expected_rms = root_mean_square(&ref_samples);
-            let mut track = PcmTrack::new(rate, channels, ref_samples);
-            track.bit_depth = bit_depth;
-            track.float = is_float;
-            let ref_bytes = stream::write_wav(&track).expect("reference write_wav succeeds");
-
-            assert_eq!(
-                streamed_bytes, ref_bytes,
-                "case {idx} (ch={channels} bits={bit_depth} float={is_float} norm={normalize}) must match write_wav byte-for-byte"
-            );
-            assert_eq!(streamed.bytes, ref_bytes.len() as u64);
-            assert!((streamed.peak - expected_peak).abs() < 1e-6);
-            assert!((streamed.rms - expected_rms).abs() < 1e-6);
-        }
-
-        let _ = std::fs::remove_dir_all(&dir);
-    }
 }

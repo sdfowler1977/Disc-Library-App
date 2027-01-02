@@ -66,7 +66,7 @@ impl App {
         let full_w = w - left * 2;
         let layout = self.pro_layout_name();
         let studio_mode = self.pro_studio_mode_enabled();
-        let recording = self.capture.is_some() || self.capture_studio.recording();
+        let recording = self.has_active_capture();
         let streaming = self.mcp.studio_streaming() || self.capture_studio.streaming();
         let vcam = self
             .studio_settings
@@ -152,7 +152,17 @@ impl App {
             if studio_mode { "Dual View" } else { "Single View" },
             if studio_mode { 2 } else { 0 },
         );
-        let badge_x = left + 660;
+        self.btn(
+            c,
+            left + 658,
+            bar_y + 3,
+            72,
+            24,
+            "cap_radio_open",
+            "Radio",
+            0,
+        );
+        let badge_x = left + 738;
         let right_btns_x = w - left - 252;
         if right_btns_x > badge_x + 90 {
             let summary = format!(
@@ -186,9 +196,11 @@ impl App {
             });
         let (track_count, audio_tracks) = self.mcp.studio_audio_snapshot();
         self.pro_solo_tracks = self.mcp.studio_solo_tracks_snapshot().into_iter().collect();
-        let (track_levels, scope_luma, scope_chroma, scope_audio, live_program_frame, _vcam_live_status) =
+        let (track_levels, scope_luma, scope_chroma, scope_audio, live_program_frame, _vcam_live_status, loudness_meters) =
             self.mcp.studio_live_telemetry();
-        if self.pro_preview_scene >= scenes.len() {
+        if let Some(index) = self.mcp.preview_index().filter(|&i| i < scenes.len()) {
+            self.pro_preview_scene = index;
+        } else if self.pro_preview_scene >= scenes.len() {
             self.pro_preview_scene = active_scene_idx.min(scenes.len().saturating_sub(1));
         }
         let program_scene = scenes
@@ -304,7 +316,7 @@ impl App {
         c.txt(iix, f_y, half, "Stream output", 11, true, SOFT);
         c.txt(iix + half + 6, f_y, half, "Capture card / SDI", 11, true, SOFT);
         let stream_val = self.edit.extra.capture_stream.clone();
-        self.cap_field(c, iix, f_y + 14, half, 24, "capedit:stream", &stream_val, "rtmps:// or srt://");
+        self.cap_field(c, iix, f_y + 14, half, 24, "capedit:stream", &stream_val, "rtmps://, srt://, or rist://");
         let card_val = self.edit.extra.capture_card.clone();
         self.cap_field(c, iix + half + 6, f_y + 14, half, 24, "capedit:card", &card_val, "Any input device");
 
@@ -385,7 +397,7 @@ impl App {
             let right_w = full_w - pad_w - gap;
             self.draw_macro_pad_pane(c, left, dock_y, pad_w, dock_total_h);
             let mix_h = (dock_total_h - gap) / 2;
-            self.draw_pro_audio_mixer_dock(c, left + pad_w + gap, dock_y, right_w, mix_h, track_count, &audio_tracks, &track_levels);
+            self.draw_pro_audio_mixer_dock(c, left + pad_w + gap, dock_y, right_w, mix_h, track_count, &audio_tracks, &track_levels, &loudness_meters);
             self.draw_pro_controls_dock(
                 c,
                 left + pad_w + gap,
@@ -407,7 +419,7 @@ impl App {
             let right_w = full_w - nle_w - gap;
             self.draw_pro_nle_color_dock(c, left, dock_y, nle_w, dock_total_h);
             let mix_h = (dock_total_h - gap) / 2;
-            self.draw_pro_audio_mixer_dock(c, left + nle_w + gap, dock_y, right_w, mix_h, track_count, &audio_tracks, &track_levels);
+            self.draw_pro_audio_mixer_dock(c, left + nle_w + gap, dock_y, right_w, mix_h, track_count, &audio_tracks, &track_levels, &loudness_meters);
             self.draw_pro_controls_dock(
                 c,
                 left + nle_w + gap,
@@ -444,7 +456,7 @@ impl App {
         // Dock 2: SOURCES & LAYERS
         self.draw_pro_sources_dock(c, x_sources, dock_y, w_sources, docks_h, &layers);
         // Dock 3: AUDIO MIXER (with live broadcast PPM meters)
-        self.draw_pro_audio_mixer_dock(c, x_mixer, dock_y, w_mixer, docks_h, track_count, &audio_tracks, &track_levels);
+        self.draw_pro_audio_mixer_dock(c, x_mixer, dock_y, w_mixer, docks_h, track_count, &audio_tracks, &track_levels, &loudness_meters);
         // Dock 4: TRANSITIONS, ENCODE & BROADCAST CONTROLS
         self.draw_pro_controls_dock(
             c,
@@ -606,6 +618,9 @@ impl App {
         layer_sig: usize,
     ) -> Option<crate::screen_capture::frame::Frame> {
         let key = (scene_index, layer_sig);
+        if crate::private_data_redaction::live().ok()?.enabled {
+            self.pro_scene_frame_cache.clear();
+        }
         if let Some(frame) = self.pro_scene_frame_cache.get(&key) {
             return Some(frame.clone());
         }
@@ -659,7 +674,8 @@ impl App {
         };
         let body_y = c.dock_pane(x, y, w, h, title, badge, badge_col);
         let pad = 8;
-        let footer_h = 28;
+        let show_performance = is_program && (recording || streaming);
+        let footer_h = if show_performance { 58 } else { 28 };
         let vp_x = x + pad;
         let vp_y = body_y + 4;
         let vp_w = w - pad * 2;
@@ -677,11 +693,12 @@ impl App {
 
         let mut presented_picture = false;
         if is_program {
-            let p = self.viewport.present(
-                c,
-                crate::preview_viewport::Rect::new(vp_x + 1, vp_y + 1, vp_w - 2, vp_h - 2),
-            );
-            presented_picture = p.picture;
+            if crate::private_data_redaction::live().is_ok_and(|p| !p.enabled) {
+                presented_picture = self.viewport.present(
+                    c,
+                    crate::preview_viewport::Rect::new(vp_x + 1, vp_y + 1, vp_w - 2, vp_h - 2),
+                ).picture;
+            }
             if !presented_picture {
                 if let Some(live_frame) = live_program_frame {
                     presented_picture = c.blit_bgra_fit(
@@ -783,9 +800,12 @@ impl App {
         let fy = y + h - footer_h;
         c.fill_rect(x + 1, fy, w - 2, 1, LINE);
         if is_program {
-            let elapsed = if let Some(ref cap) = self.capture {
-                let s = cap.elapsed().as_secs();
-                format!("{:02}:{:02}:{:02}:00  ·  {} f", s / 3600, (s % 3600) / 60, s % 60, cap.frames())
+            if show_performance {
+                self.draw_capture_performance(c, x + 10, fy + 27, w - 20);
+            }
+            let elapsed = if let Some(cap) = self.active_capture() {
+                let s = cap.elapsed.as_secs();
+                format!("{:02}:{:02}:{:02}:00  ·  {} f", s / 3600, (s % 3600) / 60, s % 60, cap.frames)
             } else {
                 format!("TC {tc_start}  ·  {canvas_w}×{canvas_h}")
             };
@@ -907,8 +927,40 @@ impl App {
         let layers_txt = self.edit.extra.capture_layers.clone();
         self.cap_field(c, ix, body + 4, iw, 24, "capedit:layers", &layers_txt, "Screen;Audio;Camera");
 
+        // Web page source URL input + apply button (`capedit:cs_web_page_url`, `cs_web_page_apply`)
+        let web_y = body + 32;
+        let web_set_w = 40;
+        let web_url_w = (iw - web_set_w - 4).max(76);
+        let web_buf = self.cs_web_page_url_buf.clone();
+        self.cap_field(
+            c,
+            ix,
+            web_y,
+            web_url_w,
+            24,
+            "capedit:cs_web_page_url",
+            &web_buf,
+            "Web page URL / path",
+        );
+        self.btn(
+            c,
+            ix + web_url_w + 4,
+            web_y,
+            web_set_w,
+            24,
+            "cs_web_page_apply",
+            "Set",
+            if self.capture_studio.selected_source().kind
+                == crate::capture_studio_widgets::SourceKind::WebPage
+            {
+                2
+            } else {
+                0
+            },
+        );
+
         // Live capture source picker (`cap_src:0..3`, pagination, refresh)
-        let src_y = body + 34;
+        let src_y = body + 60;
         let src_pages = self.cap_sources.len().div_ceil(4).max(1);
         self.cap_src_page = self.cap_src_page.min(src_pages - 1);
         let page_start = self.cap_src_page * 4;
@@ -932,22 +984,26 @@ impl App {
         }
 
         // Scene layer visibility list
-        let lay_y = src_y + 60;
-        let max_layers = ((y + h - 34 - lay_y) / 28).max(1) as usize;
+        let fy = y + h - 30;
+        let lay_y = src_y + 58;
+        let max_layers = ((fy - 2 - lay_y) / 28).max(0) as usize;
         for (slot, (name, kind, visible)) in layers.iter().take(max_layers).enumerate() {
             let ry = lay_y + slot as i32 * 28;
+            if ry + 24 > fy - 2 {
+                break;
+            }
             let eye = if *visible { "ON" } else { "OFF" };
             let txt: String = format!("{name} ({kind})").chars().take(24).collect();
             c.txt(ix + 2, ry + 5, iw - 54, &txt, 11, false, if *visible { WHITE } else { MUTED });
             self.btn(c, ix + iw - 48, ry, 48, 24, &format!("pro:layer_vis:{slot}"), eye, if *visible { 2 } else { 0 });
         }
 
-        // Footer controls: Rescan, Refresh, Pagination
-        let fy = y + h - 30;
-        self.btn(c, ix, fy, 74, 24, "capture_refresh", "Refresh", 0);
-        self.btn(c, ix + 80, fy, 68, 24, "cs_rescan", "Rescan", 0);
-        self.btn(c, ix + iw - 56, fy, 26, 24, if self.cap_src_page > 0 { "cap_src_prev" } else { "" }, "<", 0);
-        self.btn(c, ix + iw - 26, fy, 26, 24, if self.cap_src_page + 1 < src_pages { "cap_src_next" } else { "" }, ">", 0);
+        // Footer controls: Refresh, Add Source popup, Rescan, Pagination
+        self.btn(c, ix, fy, 58, 24, "capture_refresh", "Refresh", 0);
+        self.btn(c, ix + 62, fy, 68, 24, "cap_src_mgr_open", "+ Source", 2);
+        self.btn(c, ix + 134, fy, 56, 24, "cs_rescan", "Rescan", 0);
+        self.btn(c, ix + iw - 52, fy, 24, 24, if self.cap_src_page > 0 { "cap_src_prev" } else { "" }, "<", 0);
+        self.btn(c, ix + iw - 24, fy, 24, 24, if self.cap_src_page + 1 < src_pages { "cap_src_next" } else { "" }, ">", 0);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -961,6 +1017,7 @@ impl App {
         track_count: u64,
         tracks: &[(u64, bool, f64)],
         track_levels: &std::collections::BTreeMap<u64, (f32, f32)>,
+        loudness_meters: &std::collections::BTreeMap<u64, crate::planner::LiveLoudnessReading>,
     ) {
         let target_lufs = self.studio_settings.get_float("audio.target_lufs").unwrap_or(-23.0);
         let (lufs_badge, lufs_col) = match track_levels.get(&1).copied() {
@@ -968,7 +1025,7 @@ impl App {
                 let db = (20.0 * lvl.log10()).clamp(-60.0, 0.0);
                 (format!("{db:+.1} LUFS"), GREEN)
             }
-            _ => (format!("TARGET {target_lufs:.0} LUFS"), SOFT),
+            _ => (format!("{target_lufs:.0} LUFS"), SOFT),
         };
         let body = c.dock_pane(
             x,
@@ -982,8 +1039,14 @@ impl App {
         let ix = x + 8;
         let iw = w - 16;
 
+        if let Some(source) = self.pro_loudness_source.clone() {
+            self.draw_loudness_controls(c, ix, body + 3, iw, &source);
+            return;
+        }
         let foot_h = 30;
-        let row_h = 44;
+        // Studio dock geometry (docs/live-loudness.md): add one 16 px
+        // reading line to the 70 px strip. Program is track 1, inputs follow.
+        let row_h = if loudness_meters.is_empty() { 70 } else { 86 };
         let visible_rows = ((y + h - foot_h - body - 4) / row_h).max(1) as usize;
         let pages = tracks.len().div_ceil(visible_rows).max(1);
         self.pro_mixer_page = self.pro_mixer_page.min(pages - 1);
@@ -999,14 +1062,12 @@ impl App {
         let preview_peak = if monitoring_muted {
             0.0
         } else {
-            self.preview_audio
-                .recent_peak
-                .load(std::sync::atomic::Ordering::Relaxed) as f32
-                / 32768.0
+            self.preview_audio.recent_peak as f32 / 32768.0
         };
         let any_solo = !self.pro_solo_tracks.is_empty();
         let any_input_solo = self.pro_solo_tracks.iter().any(|&t| t >= 2);
         let labels = self.mcp.studio_audio_labels();
+        let balance_map = self.mcp.studio_audio_balance_snapshot();
 
         for (slot, &(track_id, muted, gain_db)) in tracks
             .iter()
@@ -1032,9 +1093,30 @@ impl App {
                 4 => "Monitoring Bus",
                 _ => "Aux Channel",
             });
+            let bal_cfg = balance_map.get(&track_id).copied().unwrap_or_default();
             let db_label = format!("{:+.1} dB", gain_db);
-            c.txt(ix, ry + 1, iw - 146, &format!("T{track_id} {track_name}"), 11, true, if eff_muted { MUTED } else { WHITE });
-            c.text(ix + iw - 144, ry + 1, 56, 15, &db_label, 11, false, if gain_db > 0.0 { AMBER } else { SOFT }, 2);
+            // The live loudness filter's input and output meters, when this
+            // track's source runs the filter. Green once the output holds the
+            // target; soft while it is still moving or the block is silent.
+            let loudness = loudness_meters.get(&track_id);
+            let badge = loudness.map(|reading| {
+                let fmt = |value: Option<f64>| match value {
+                    Some(v) if v.is_finite() => format!("{v:+.1}"),
+                    _ => "-".to_owned(),
+                };
+                format!("IN {} OUT {} LUFS", fmt(reading.input_lufs), fmt(reading.output_lufs))
+            });
+            // Reserve the 56 px gain badge and a 6 px gap. Text width
+            // cannot be negative when the dock is narrower than the badge.
+            c.txt(ix, ry + 1, (iw - 62).max(0), &format!("T{track_id} {track_name}"), 11, true, if eff_muted { MUTED } else { WHITE });
+            c.text(ix + iw - 56, ry + 1, 56, 15, &db_label, 11, false, if gain_db > 0.0 { AMBER } else { SOFT }, 2);
+            if let (Some(text), Some(reading)) = (&badge, loudness) {
+                // EBU R 128 live programme tolerance is ±1 LU.
+                let on_target = reading.output_lufs.is_some_and(|out| (out - reading.target_lufs).abs() <= 1.0);
+                let color = if reading.bypass { AMBER } else if on_target { GREEN } else { SOFT };
+                let suffix = if reading.bypass { "Bypass".to_string() } else { format!("Target {:.1}", reading.target_lufs) };
+                c.txt(ix, ry + 68, iw, &format!("{text}   {suffix}"), 11, false, color);
+            }
 
             // Real segmented broadcast PPM meter bar: strictly measured signal only (0.0 when idle).
             let (lvl, pk) = if eff_muted {
@@ -1048,15 +1130,85 @@ impl App {
             } else {
                 (0.0f32, 0.0f32)
             };
-            let meter_w = (iw - 116).max(60);
+            let bx = ix + iw - 112;
+            let meter_w = if track_id > 1 {
+                self.btn(c, bx - 58, ry + 14, 54, 24, &format!("pro:loudness:{track_id}"), "LUFS", if loudness.is_some() { 2 } else { 0 });
+                iw - 174
+            } else {
+                iw - 116
+            };
             c.meter_h(ix, ry + 17, meter_w, 18, lvl, pk, eff_muted);
 
             // Precision dB steppers + Mute / Solo controls (>= 24x24)
-            let bx = ix + meter_w + 4;
             self.btn(c, bx, ry + 14, 24, 24, &format!("pro:gain_dn:{track_id}"), "-", 0);
             self.btn(c, bx + 28, ry + 14, 24, 24, &format!("pro:gain_up:{track_id}"), "+", 0);
             self.btn(c, bx + 56, ry + 14, 26, 24, &format!("pro:mute:{track_id}"), "M", if muted { 4 } else { 0 });
             self.btn(c, bx + 86, ry + 14, 26, 24, &format!("pro:solo:{track_id}"), "S", if solo { 2 } else { 0 });
+
+            // Per-source balance/pan, pan law, mono downmix, and sync offset strip (>= 24px tall)
+            let cy = ry + 42;
+            let bal_pct = (bal_cfg.balance * 100.0).round() as i32;
+            let bal_lbl = if bal_pct == 0 {
+                "C".to_owned()
+            } else if bal_pct < 0 {
+                format!("L{}", -bal_pct)
+            } else {
+                format!("R{bal_pct}")
+            };
+            let law_lbl = match bal_cfg.pan_law {
+                disc_library::studio_audio_mixer::PanLaw::Balance => "BAL",
+                disc_library::studio_audio_mixer::PanLaw::ConstantPower => "PWR",
+                disc_library::studio_audio_mixer::PanLaw::EqualPowerBalance => "COS",
+            };
+            let sync_lbl = if bal_cfg.sync_offset_ms.abs() < 0.05 {
+                "0ms".to_owned()
+            } else {
+                format!("{:+.0}ms", bal_cfg.sync_offset_ms)
+            };
+            let mut cx = ix;
+            self.btn(c, cx, cy, 24, 24, &format!("pro:bal_l:{track_id}"), "<", 0);
+            cx += 26;
+            self.btn(c, cx, cy, 32, 24, &format!("pro:bal_c:{track_id}"), &bal_lbl, if bal_pct != 0 { 2 } else { 0 });
+            cx += 34;
+            self.btn(c, cx, cy, 24, 24, &format!("pro:bal_r:{track_id}"), ">", 0);
+            cx += 28;
+            self.btn(
+                c,
+                cx,
+                cy,
+                34,
+                24,
+                &format!("pro:pan_law:{track_id}"),
+                law_lbl,
+                if bal_cfg.pan_law != disc_library::studio_audio_mixer::PanLaw::Balance { 2 } else { 0 },
+            );
+            cx += 38;
+            self.btn(
+                c,
+                cx,
+                cy,
+                40,
+                24,
+                &format!("pro:mono:{track_id}"),
+                "MONO",
+                if bal_cfg.mono_downmix { 2 } else { 0 },
+            );
+            cx += 44;
+            let sync_badge_w = (ix + iw - cx - 60).max(38);
+            self.btn(c, cx, cy, 28, 24, &format!("pro:sync_dn:{track_id}"), "-ms", 0);
+            cx += 30;
+            self.btn(
+                c,
+                cx,
+                cy,
+                sync_badge_w,
+                24,
+                &format!("pro:sync_zero:{track_id}"),
+                &sync_lbl,
+                if bal_cfg.sync_offset_ms.abs() >= 0.05 { 2 } else { 0 },
+            );
+            cx += sync_badge_w + 2;
+            self.btn(c, cx, cy, 28, 24, &format!("pro:sync_up:{track_id}"), "+ms", 0);
         }
 
         let fy = y + h - foot_h + 2;
@@ -1088,6 +1240,115 @@ impl App {
         self.btn(c, ix + iw - 26, fy, 26, 24, if self.pro_mixer_page + 1 < pages { "pro:mix_next" } else { "" }, ">", 0);
     }
 
+    fn source_filter_document(&self) -> R<serde_json::Value> {
+        let text = self.studio_settings.get_text("audio.source_filters_json").map_err(|e| e.to_string())?;
+        if text.trim().is_empty() {
+            Ok(serde_json::json!({}))
+        } else {
+            serde_json::from_str(&text).map_err(|e| e.to_string())
+        }
+    }
+
+    fn draw_loudness_controls(&mut self, c: &mut Canvas, x: i32, y: i32, w: i32, source: &str) {
+        let filters = self.source_filter_document().unwrap_or_default();
+        let cfg = &filters[source];
+        let enabled = cfg["loudness_enabled"].as_bool().unwrap_or(false);
+        let bypass = cfg["loudness_bypass"].as_bool().unwrap_or(false);
+        c.txt(x, y + 4, w - 60, &format!("LUFS · {source}"), 12, true, WHITE);
+        self.btn(c, x + w - 56, y, 56, 24, "pro:loudness:done", "Back", 0);
+        let half = (w - 4) / 2;
+        self.btn(c, x, y + 25, half, 24, "pro:loudness:enabled", if enabled { "Enabled" } else { "Off" }, if enabled { 2 } else { 0 });
+        self.btn(c, x + half + 4, y + 25, half, 24, "pro:loudness:bypass", "Bypass", if bypass { 4 } else { 0 });
+        for (i, (field, label, unit, default)) in [
+            ("target_lufs", "Target", "LUFS", -23.0),
+            ("ceiling_dbtp", "Ceiling", "dBTP", -1.0),
+            ("response_ms", "Response", "ms", 400.0),
+        ].into_iter().enumerate() {
+            let row = y + 51 + i as i32 * 25;
+            let value = cfg[format!("loudness_{field}")].as_f64().unwrap_or(default);
+            c.txt(x, row + 4, w - 64, &format!("{label}  {value:.1} {unit}"), 11, false, SOFT);
+            self.btn(c, x + w - 60, row, 28, 24, &format!("pro:loudness:{field}:-"), "-", 0);
+            self.btn(c, x + w - 28, row, 28, 24, &format!("pro:loudness:{field}:+"), "+", 0);
+        }
+        let layout = cfg["loudness_channel_positions"]
+            .as_array()
+            .map(|positions| format!("{} speaker positions", positions.len()))
+            .unwrap_or_else(|| "standard channel layout".into());
+        c.txt(x, y + 130, w - 112, &format!("Layout · {layout}"), 11, false, SOFT);
+        self.btn(
+            c,
+            x + w - 108,
+            y + 126,
+            108,
+            24,
+            "cfg:open_audio",
+            "Layout",
+            0,
+        );
+        if let Some(context) = cfg["loudness_render_context"].as_object() {
+            let configuration = context
+                .get("loudspeaker_configuration")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("unknown configuration");
+            let algorithm = context
+                .get("rendering_algorithm")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("unknown method");
+            c.txt(
+                x,
+                y + 155,
+                w,
+                &format!("Rendered · {configuration} · {algorithm}"),
+                10,
+                false,
+                MUTED,
+            );
+        }
+    }
+
+    fn loudness_action(&mut self, action: &str) -> R<()> {
+        if action == "done" {
+            self.pro_loudness_source = None;
+            return Ok(());
+        }
+        let mut filters = self.source_filter_document()?;
+        if let Ok(track) = action.parse::<u64>() {
+            let source = self.mcp.studio_filter_key(track);
+            let alias = format!("track:{track}");
+            self.pro_loudness_source = Some(if filters.get(&source).is_some() {
+                source
+            } else if source == "desktop" && filters.get("track:1").is_some() {
+                "track:1".into()
+            } else if filters.get(&alias).is_some() {
+                alias
+            } else {
+                source
+            });
+            return Ok(());
+        }
+        let source = self.pro_loudness_source.as_ref().ok_or("Select a mixer source")?;
+        let cfg = &mut filters[source];
+        let (field, direction) = action.split_once(':').unwrap_or((action, ""));
+        let key = format!("loudness_{field}");
+        let current = &cfg[&key];
+        let value = match field {
+            "enabled" | "bypass" => serde_json::json!(!current.as_bool().unwrap_or(false)),
+            _ => {
+                let (default, step) = match field {
+                    "target_lufs" => (-23.0, 0.5),
+                    "ceiling_dbtp" => (-1.0, 0.1),
+                    "response_ms" => (400.0, 50.0),
+                    _ => return Err("Unknown loudness parameter".into()),
+                };
+                let next = current.as_f64().unwrap_or(default) + if direction == "-" { -step } else { step };
+                // Zero milliseconds selects immediate gain changes.
+                serde_json::json!(if field == "response_ms" { next.max(0.0) } else { next })
+            }
+        };
+        cfg[key] = value;
+        self.apply_studio_json_setting("audio.source_filters_json", &filters.to_string())
+    }
+
     fn draw_pro_controls_dock(
         &mut self,
         c: &mut Canvas,
@@ -1101,10 +1362,10 @@ impl App {
         replay_armed: bool,
         container: &str,
     ) {
-        let pause = self
-            .capture
+        let active_capture = self.active_capture();
+        let pause = active_capture
             .as_ref()
-            .and_then(|cap| cap.pause_status().ok())
+            .and_then(|cap| cap.pause.clone())
             .or_else(|| {
                 crate::recording_pause::active_controller()
                     .ok()
@@ -1167,13 +1428,15 @@ impl App {
             ("pro:container:ts", "MPEG-TS", container == "ts"),
         ];
 
-        let vcam_os_dev = crate::screen_capture::studio::recorder::detect_linux_v4l2_loopback();
+        let camera = self.mcp.camera_status();
         let vcam_label = if !vcam {
             "Virtual Camera"
-        } else if vcam_os_dev.is_some() {
-            "VCam: V4L2 Live"
+        } else if camera.active {
+            "Camera live"
+        } else if camera.detail.contains("unavailable") {
+            "Cam unavailable"
         } else {
-            "VCam: Internal"
+            "Camera armed"
         };
         let markers = self.mcp.studio_chapter_marker_count();
         let marker_label = if !recording {
@@ -1184,7 +1447,7 @@ impl App {
             format!("Add Chapter Marker · {markers}")
         };
         let stream_label = if streaming { "Stop Streaming" } else { "Start Streaming" };
-        let rec_label = if self.capture.as_ref().is_some_and(|h| h.frames() == 0) {
+        let rec_label = if active_capture.as_ref().is_some_and(|h| h.frames == 0) {
             "Cancel wait"
         } else if recording { "Stop Recording" } else { "Start Recording" };
         let pause_label = if paused { "Resume" } else { "Pause" };
@@ -1193,7 +1456,10 @@ impl App {
         if avail >= 188 {
             // Spacious / medium dock: 2 stacked segmented rows + 4×2 button grid
             // (with Record + Pause/Resume sharing Row 0 right slot).
-            let spacious = avail >= 214;
+            // Reserve the final row for direct camera routing wherever a
+            // full-height row fits. Short docks retain the Settings controls.
+            let camera_row = avail >= 212;
+            let spacious = avail >= 240;
             let tr_h = if spacious { 26 } else { 24 };
             let label_y = if spacious { body + 3 } else { body + 2 };
             let tr_y = if spacious { body + 18 } else { body + 16 };
@@ -1223,6 +1489,16 @@ impl App {
 
             self.btn(c, ix, ty + step * 3, bw, bh, "pro:chapter_marker", &marker_label, if recording { 2 } else { 0 });
             self.btn(c, ix + bw + 8, ty + step * 3, bw, bh, "pro:split_recording", "Split Recording", if recording { 2 } else { 0 });
+            if camera_row {
+                let source = self.studio_settings.get_text("output.virtual_camera_source").unwrap_or_default();
+                let row = ty + step * 4;
+                c.text(ix, row, 65, 24, "Camera", 11, true, SOFT, 0);
+                self.seg_row(c, ix + 66, row, iw - 66, 24, &[
+                    ("pro:camera:program", "Program", source == "program"),
+                    ("pro:camera:preview", "Preview", source == "preview"),
+                    ("pro:camera:scene", "Pin preview", source == "scene"),
+                ]);
+            }
         } else if avail >= 147 {
             // Compact dock (176 <= h < 217): 2 stacked segmented rows + 3×3 button grid.
             c.txt(ix, body + 2, iw - 110, "Scene transition", 11, true, SOFT);
@@ -1441,6 +1717,16 @@ impl App {
             .studio_settings
             .get_bool("capture.auto_skip_ads")
             .unwrap_or(false);
+        let ad_enter = self
+            .studio_settings
+            .get_int("capture.ad_skip_enter_frames")
+            .unwrap_or(6)
+            .max(1);
+        let ad_resume = self
+            .studio_settings
+            .get_int("capture.ad_skip_resume_frames")
+            .unwrap_or(4)
+            .max(1);
         let live_vsr = self
             .studio_settings
             .get_bool("upscale.capture_live_vsr")
@@ -1499,8 +1785,23 @@ impl App {
             );
         }
 
-        self.btn(c, ix, r5, 210, 28, "cfg:open_nle", "All NLE & Color Settings", 1);
-        self.btn(c, ix + 218, r5, 190, 28, "operations_page", "Open Timeline / Operations", 0);
+        let nle_w = if iw >= 680 { 186 } else { 210 };
+        let ops_w = if iw >= 680 { 130 } else { 190 };
+        self.btn(c, ix, r5, nle_w, 28, "cfg:open_nle", "All NLE & Color Settings", 1);
+        self.btn(c, ix + nle_w + 8, r5, ops_w, 28, "operations_page", if iw >= 680 { "Operations" } else { "Open Timeline / Operations" }, 0);
+        if iw >= 680 {
+            let enter_lbl = format!("Ad In: {ad_enter}");
+            let resume_lbl = format!("Ad Out: {ad_resume}");
+            let right_end = ix + iw;
+            let resume_x = right_end - 158;
+            let enter_x = resume_x - 160;
+            self.btn(c, enter_x, r5, 26, 28, "pro:dec:capture.ad_skip_enter_frames", "−", 0);
+            self.btn(c, enter_x + 28, r5, 96, 28, "pro:ad_skip_settings", &enter_lbl, if ad_skip { 2 } else { 0 });
+            self.btn(c, enter_x + 126, r5, 26, 28, "pro:inc:capture.ad_skip_enter_frames", "+", 0);
+            self.btn(c, resume_x, r5, 26, 28, "pro:dec:capture.ad_skip_resume_frames", "−", 0);
+            self.btn(c, resume_x + 28, r5, 102, 28, "pro:ad_skip_settings", &resume_lbl, if ad_skip { 2 } else { 0 });
+            self.btn(c, resume_x + 132, r5, 26, 28, "pro:inc:capture.ad_skip_resume_frames", "+", 0);
+        }
     }
 
     fn take_program_scene(&mut self, target: usize) -> R<()> {
@@ -1515,6 +1816,26 @@ impl App {
     }
 
     fn handle_pro_studio_action(&mut self, key: &str) -> Option<R<()>> {
+        if let Some(action) = key.strip_prefix("pro:loudness:") {
+            return Some(self.loudness_action(action));
+        }
+        if let Some(source) = key.strip_prefix("pro:camera:") {
+            return Some((|| {
+                let mut request = serde_json::json!({"source":source});
+                if source == "scene" {
+                    let (scenes, _, _) = self.mcp.studio_scenes_snapshot()?;
+                    let index = self.mcp.preview_index().ok_or("Cue a scene in Preview")?;
+                    let scene = scenes.get(index).ok_or("Preview scene is unavailable")?;
+                    request["scene"] = serde_json::json!(scene.0);
+                }
+                let camera = self.mcp.studio_camera(request)?;
+                self.reload_studio_settings_from_disk()?;
+                self.status = format!("Camera · {source} · {} · {}",
+                    camera["resolved_scene"].as_str().unwrap_or_default(),
+                    camera["status"].as_str().unwrap_or_default());
+                Ok(())
+            })());
+        }
         if key == "pro:chapter_marker" {
             return Some(self.mcp.studio_add_chapter_marker(None).map(|value| {
                 let marker = value.get("marker").unwrap_or(&value);
@@ -1565,9 +1886,26 @@ impl App {
             }
             return Some(Err("Malformed studio setting action".into()));
         }
+        if let Some(setting_key) = key.strip_prefix("pro:inc:") {
+            return self.handle_settings_studio_json_action(&format!("cfg:inc:{setting_key}"));
+        }
+        if let Some(setting_key) = key.strip_prefix("pro:dec:") {
+            return self.handle_settings_studio_json_action(&format!("cfg:dec:{setting_key}"));
+        }
+        if key == "pro:ad_skip_settings" {
+            let _ = self.commit_studio_json_edit();
+            self.page = Page::Settings;
+            self.settings_tab = 1;
+            self.settings_page = 0;
+            self.settings_search = "capture.ad_skip_".into();
+            return Some(Ok(()));
+        }
         if let Some(idx_str) = key.strip_prefix("pro:scene:") {
             if let Ok(idx) = idx_str.parse::<usize>() {
                 if self.pro_studio_mode_enabled() {
+                    if let Err(error) = self.mcp.set_preview_scene(Some(&idx.to_string())) {
+                        return Some(Err(error));
+                    }
                     self.pro_preview_scene = idx;
                     self.status = format!("Cued scene #{} in Preview. Click Transition to push to Program.", idx + 1);
                     return Some(Ok(()));
@@ -1635,6 +1973,111 @@ impl App {
                 }));
             }
         }
+        if let Some(track_str) = key.strip_prefix("pro:bal_l:") {
+            if let Ok(track) = track_str.parse::<u64>() {
+                let cur = self
+                    .mcp
+                    .studio_audio_balance_snapshot()
+                    .get(&track)
+                    .map(|c| c.balance)
+                    .unwrap_or(0.0);
+                let next = ((cur - 0.1) * 100.0).round() / 100.0;
+                let next = next.clamp(-1.0, 1.0);
+                return Some(self.mcp.studio_audio_balance(track, next, None, None).map(|_| {
+                    self.status = format!("Audio track {track} balance {:+.2}.", next);
+                }));
+            }
+        }
+        if let Some(track_str) = key.strip_prefix("pro:bal_r:") {
+            if let Ok(track) = track_str.parse::<u64>() {
+                let cur = self
+                    .mcp
+                    .studio_audio_balance_snapshot()
+                    .get(&track)
+                    .map(|c| c.balance)
+                    .unwrap_or(0.0);
+                let next = ((cur + 0.1) * 100.0).round() / 100.0;
+                let next = next.clamp(-1.0, 1.0);
+                return Some(self.mcp.studio_audio_balance(track, next, None, None).map(|_| {
+                    self.status = format!("Audio track {track} balance {:+.2}.", next);
+                }));
+            }
+        }
+        if let Some(track_str) = key.strip_prefix("pro:bal_c:") {
+            if let Ok(track) = track_str.parse::<u64>() {
+                return Some(self.mcp.studio_audio_balance(track, 0.0, None, None).map(|_| {
+                    self.status = format!("Audio track {track} balance centered.");
+                }));
+            }
+        }
+        if let Some(track_str) = key.strip_prefix("pro:pan_law:") {
+            if let Ok(track) = track_str.parse::<u64>() {
+                let cur = self
+                    .mcp
+                    .studio_audio_balance_snapshot()
+                    .get(&track)
+                    .copied()
+                    .unwrap_or_default();
+                let next_law = match cur.pan_law {
+                    disc_library::studio_audio_mixer::PanLaw::Balance => "constant_power",
+                    disc_library::studio_audio_mixer::PanLaw::ConstantPower => "equal_power_balance",
+                    disc_library::studio_audio_mixer::PanLaw::EqualPowerBalance => "balance",
+                };
+                return Some(
+                    self.mcp
+                        .studio_audio_balance(track, cur.balance, Some(next_law), None)
+                        .map(|_| {
+                            self.status = format!("Audio track {track} pan law: {next_law}.");
+                        }),
+                );
+            }
+        }
+        if let Some(track_str) = key.strip_prefix("pro:mono:") {
+            if let Ok(track) = track_str.parse::<u64>() {
+                return Some(self.mcp.studio_audio_mono_downmix(track, None, None).map(|v| {
+                    let on = v["mono_downmix"].as_bool().unwrap_or(false);
+                    self.status = format!(
+                        "Audio track {track} mono downmix {}.",
+                        if on { "enabled" } else { "disabled" }
+                    );
+                }));
+            }
+        }
+        if let Some(track_str) = key.strip_prefix("pro:sync_dn:") {
+            if let Ok(track) = track_str.parse::<u64>() {
+                let cur = self
+                    .mcp
+                    .studio_audio_balance_snapshot()
+                    .get(&track)
+                    .map(|c| c.sync_offset_ms)
+                    .unwrap_or(0.0);
+                let next = cur - 10.0;
+                return Some(self.mcp.studio_audio_sync_offset(track, next, None).map(|_| {
+                    self.status = format!("Audio track {track} sync offset {:+.0} ms.", next);
+                }));
+            }
+        }
+        if let Some(track_str) = key.strip_prefix("pro:sync_up:") {
+            if let Ok(track) = track_str.parse::<u64>() {
+                let cur = self
+                    .mcp
+                    .studio_audio_balance_snapshot()
+                    .get(&track)
+                    .map(|c| c.sync_offset_ms)
+                    .unwrap_or(0.0);
+                let next = cur + 10.0;
+                return Some(self.mcp.studio_audio_sync_offset(track, next, None).map(|_| {
+                    self.status = format!("Audio track {track} sync offset {:+.0} ms.", next);
+                }));
+            }
+        }
+        if let Some(track_str) = key.strip_prefix("pro:sync_zero:") {
+            if let Ok(track) = track_str.parse::<u64>() {
+                return Some(self.mcp.studio_audio_sync_offset(track, 0.0, None).map(|_| {
+                    self.status = format!("Audio track {track} sync offset reset to 0 ms.");
+                }));
+            }
+        }
         match key {
             "pro:studio_mode" => {
                 let next = !self.pro_studio_mode_enabled();
@@ -1648,9 +2091,11 @@ impl App {
                 };
                 let name = format!("Scene_{}", scenes.len() + 1);
                 self.pro_scene_frame_cache.clear();
-                Some(self.mcp.studio_scene_new(&name, None, None).map(|_| {
+                Some(self.mcp.studio_scene_new(&name, None, None).and_then(|_| {
+                    self.mcp.set_preview_scene(Some(&name))?;
                     self.pro_preview_scene = scenes.len();
                     self.status = format!("Created studio scene '{name}'.");
+                    Ok(())
                 }))
             }
             "pro:collection_next" => {
@@ -1696,6 +2141,9 @@ impl App {
                             Err(error) => return Some(Err(error)),
                         };
                         self.pro_preview_scene = active_scene.min(scenes.len().saturating_sub(1));
+                        if let Err(error) = self.mcp.set_preview_scene(Some(&self.pro_preview_scene.to_string())) {
+                            return Some(Err(error));
+                        }
                         self.pro_scene_page = 0;
                         self.pro_scene_frame_cache.clear();
                         self.status = format!("Switched scene collection to '{next}'.");
@@ -1738,7 +2186,6 @@ impl App {
                     .studio_settings
                     .get_bool("output.virtual_camera_enabled")
                     .unwrap_or(false);
-                let os_dev = crate::screen_capture::studio::recorder::detect_linux_v4l2_loopback();
                 let res = self.apply_studio_json_setting(
                     "output.virtual_camera_enabled",
                     if next { "true" } else { "false" },
@@ -1746,10 +2193,8 @@ impl App {
                 if res.is_ok() {
                     self.status = if !next {
                         "Virtual camera disabled.".into()
-                    } else if let Some(dev) = os_dev {
-                        format!("Virtual camera enabled on OS loopback {}.", dev.display())
                     } else {
-                        "Virtual camera internal frame ring armed (no OS v4l2loopback kernel device detected).".into()
+                        self.mcp.camera_status().detail
                     };
                 }
                 Some(res)
@@ -1792,6 +2237,52 @@ impl App {
 #[cfg(test)]
 mod pro_workspace_tests {
     use super::*;
+
+    #[test]
+    fn mixer_loudness_controls_preserve_other_filters_and_render_readings() {
+        let _lock = crate::overrides::test_env_lock();
+        let _data = crate::overrides::TestDataDir::new("mixer-loudness");
+        external_settings_set(&[("audio.source_filters_json", r#"{"track:2":{"gain_db":-3,"loudness_channel_positions":[{"azimuth_degrees":-90,"elevation_degrees":0},{"azimuth_degrees":90,"elevation_degrees":0}],"loudness_render_context":{"loudspeaker_configuration":"2+5+0","rendering_algorithm":"rendered PCM"}},"desktop":{"gain_db":2}}"#)]);
+        let mut app = App::new(start(true));
+        for action in ["2", "enabled", "target_lufs:+", "ceiling_dbtp:-", "response_ms:-", "bypass"] {
+            app.handle_pro_studio_action(&format!("pro:loudness:{action}")).unwrap().unwrap();
+        }
+        let settings = app.source_filter_document().unwrap();
+        assert_eq!(settings["desktop"]["gain_db"], 2);
+        let mic = &settings["track:2"];
+        assert_eq!(mic["gain_db"], -3);
+        assert_eq!(mic["loudness_enabled"], true);
+        assert_eq!(mic["loudness_target_lufs"], -22.5);
+        assert_eq!(mic["loudness_ceiling_dbtp"], -1.1);
+        assert_eq!(mic["loudness_response_ms"], 350.0);
+        assert_eq!(mic["loudness_bypass"], true);
+        assert_eq!(mic["loudness_channel_positions"].as_array().unwrap().len(), 2);
+        assert_eq!(mic["loudness_render_context"]["loudspeaker_configuration"], "2+5+0");
+        let mut canvas = Canvas::new_scaled(720, 236, 1.0);
+        let tracks = [(1, false, 0.0), (2, false, -3.0)];
+        let reading = crate::planner::LiveLoudnessReading {
+            target_lufs: -22.5,
+            input_lufs: Some(-30.0),
+            output_lufs: Some(-22.5),
+            render_context: Some(crate::planner::LiveLoudnessRenderContext {
+                loudspeaker_configuration: "2+5+0".into(),
+                rendering_algorithm: "rendered PCM".into(),
+            }),
+            ..Default::default()
+        };
+        let meters = std::collections::BTreeMap::from([(2, reading)]);
+        for x in [0, 360] {
+            app.draw_pro_audio_mixer_dock(&mut canvas, x, 0, 352, 236, 2, &tracks, &Default::default(), &meters);
+            app.loudness_action("done").unwrap();
+        }
+        assert!(app.hits.iter().any(|h| h.action == "pro:loudness:enabled"));
+        assert!(app.hits.iter().any(|h| h.action == "pro:loudness:2"));
+        assert!(app.hits.iter().any(|h| h.action == "cfg:open_audio"));
+        ui_tests::assert_clean_hit_geometry(&app, 720, 236, "loudness controls and meters");
+        if let Some(path) = std::env::var_os("DISC_MIXER_SNAPSHOT") {
+            fs::write(path, disc_library::snapshot_png::encode(720, 236, canvas.data(), &[])).unwrap();
+        }
+    }
 
     /// Write the shared `studio.json` the way the CLI does, without touching
     /// the running application's settings snapshot.
@@ -2031,5 +2522,48 @@ mod pro_workspace_tests {
             devices,
             "Operations tab scene_collections reload must preserve live compute_devices"
         );
+    }
+
+    #[test]
+    fn pro_audio_mixer_dock_wires_balance_pan_law_mono_and_sync_offset_controls() {
+        let _lock = crate::overrides::test_env_lock();
+        let _data = crate::overrides::TestDataDir::new("pro-mixer-balance-sync-gui");
+        external_settings_set(&[("capture.mode", "professional")]);
+        let mut app = App::new(start(true));
+        app.poll();
+        app.tab = 1;
+        let mut canvas = Canvas::new(1280, 760);
+        app.draw(&mut canvas);
+
+        // Verify the mixer dock controls render and dispatch cleanly into the real Bridge backend.
+        app.action("pro:bal_r:1").unwrap();
+        app.action("pro:bal_r:1").unwrap();
+        app.action("pro:pan_law:1").unwrap();
+        app.action("pro:mono:1").unwrap();
+        app.action("pro:sync_up:1").unwrap();
+        app.action("pro:sync_up:1").unwrap();
+        let snap = app.mcp.studio_audio_balance_snapshot();
+        let t1 = snap.get(&1).expect("track 1 state present");
+        assert!((t1.balance - 0.2).abs() < 1e-6, "balance={}", t1.balance);
+        assert_eq!(
+            t1.pan_law,
+            disc_library::studio_audio_mixer::PanLaw::ConstantPower
+        );
+        assert!(t1.mono_downmix);
+        assert!((t1.sync_offset_ms - 20.0).abs() < 1e-6);
+
+        // Negative sync offset and recenter controls work cleanly.
+        app.action("pro:sync_zero:1").unwrap();
+        app.action("pro:sync_dn:1").unwrap();
+        app.action("pro:bal_c:1").unwrap();
+        app.action("pro:mono:1").unwrap();
+        let snap2 = app.mcp.studio_audio_balance_snapshot();
+        let t1_after = snap2.get(&1).expect("track 1 state present");
+        assert!((t1_after.balance - 0.0).abs() < 1e-6);
+        assert!(!t1_after.mono_downmix);
+        assert!((t1_after.sync_offset_ms - (-10.0)).abs() < 1e-6);
+
+        // Redrawing after runtime mutations stays clean without panics or overflow.
+        app.draw(&mut canvas);
     }
 }
