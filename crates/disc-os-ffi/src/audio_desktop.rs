@@ -2119,5 +2119,3 @@ impl Drop for DesktopCapture {
         self.conn.unlock();
     }
 }
-
-

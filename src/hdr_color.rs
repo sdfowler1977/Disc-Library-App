@@ -1039,4 +1039,3 @@ fn light_level_value(value: f64) -> [u8; 4] {
 fn light_level_from_bytes(bytes: &[u8]) -> f64 {
     f64::from(u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
 }
-

@@ -154,4 +154,3 @@ pub(super) fn segments(
     result.push(start..end);
     result
 }
-

@@ -353,4 +353,3 @@ pub(super) fn edl_document(
     };
     Ok(edl.to_text())
 }
-

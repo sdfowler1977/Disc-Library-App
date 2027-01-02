@@ -785,4 +785,3 @@ fn packetize(out: &mut dyn Write, pid: u16, count: &mut u8, payload: &[u8]) -> R
     }
     Ok(())
 }
-

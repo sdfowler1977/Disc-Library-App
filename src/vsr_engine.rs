@@ -1513,4 +1513,3 @@ fn apply_rgb_cas(rgb: &mut [u8], w: usize, h: usize, strength: f64) {
         }
     }
 }
-

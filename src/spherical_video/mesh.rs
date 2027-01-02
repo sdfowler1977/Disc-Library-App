@@ -357,4 +357,3 @@ pub fn encode(eyes: Option<[[f64; 4]; 2]>) -> Vec<u8> {
     out.extend(encoded);
     out
 }
-

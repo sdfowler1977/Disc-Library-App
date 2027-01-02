@@ -2048,4 +2048,3 @@ pub fn screen_samples(
     }
     Ok(report)
 }
-

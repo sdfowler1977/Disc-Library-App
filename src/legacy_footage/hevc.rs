@@ -4532,4 +4532,3 @@ pub fn decode_annexb_timed(data: &[u8]) -> R<(usize, usize, u32, u32, Vec<Vec<u8
         frame_rate.ok_or_else(|| "HEVC sequence parameter set has no VUI timing".to_string())?;
     Ok((width, height, frame_rate.0, frame_rate.1, pictures))
 }
-

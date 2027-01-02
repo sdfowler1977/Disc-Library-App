@@ -21,4 +21,3 @@ pub fn by_code(code: &str) -> Option<&'static LanguageModel> {
     let wanted = code.trim().to_ascii_lowercase();
     LANGUAGES.iter().find(|model| model.code == wanted)
 }
-

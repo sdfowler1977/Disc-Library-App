@@ -1643,4 +1643,3 @@ fn publish(result: Value, report: Option<PathBuf>) -> R<Value> {
     }
     Ok(result)
 }
-

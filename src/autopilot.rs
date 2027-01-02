@@ -5834,4 +5834,3 @@ fn write_json(path: &Path, value: &Value) -> R<()> {
     let text = serde_json::to_string_pretty(value).map_err(|e| e.to_string())?;
     queue::save(path, &format!("{text}\n"))
 }
-

@@ -695,4 +695,3 @@ pub fn plan_encoder_sharing(members: &[(String, EncoderSignature)]) -> EncoderSh
         groups,
     }
 }
-

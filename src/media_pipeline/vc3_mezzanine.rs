@@ -4204,4 +4204,3 @@ pub fn vc3_encode_report(infos: &[Vc3FrameInfo], elapsed_us: u64) -> Value {
         "frames_detail": infos.iter().map(Vc3FrameInfo::to_json).collect::<Vec<_>>(),
     })
 }
-

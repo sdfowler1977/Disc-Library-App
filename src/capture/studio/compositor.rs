@@ -1935,4 +1935,3 @@ fn ppm(work: &Render, path: &Path) -> R<Surface> {
     }
     Ok(surface)
 }
-

@@ -15647,4 +15647,3 @@ fn finalize_recording_deliverables(
 
     out
 }
-

@@ -3084,5 +3084,3 @@ pub fn layout_cues(cues: &[Cue], settings: &LayoutSettings) -> Vec<CueLayout> {
         })
         .collect()
 }
-
-

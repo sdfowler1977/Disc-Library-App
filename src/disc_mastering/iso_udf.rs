@@ -3255,4 +3255,3 @@ pub fn verify_iso_image(iso_path: &Path) -> Result<VerifiedIsoReport, String> {
         verified: true,
     })
 }
-

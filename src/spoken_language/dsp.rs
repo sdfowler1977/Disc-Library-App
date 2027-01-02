@@ -369,4 +369,3 @@ pub fn mel_edges(bands: usize, rate: u32, low_hz: f64, high_hz: f64) -> Vec<f64>
         })
         .collect()
 }
-

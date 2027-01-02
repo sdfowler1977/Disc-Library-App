@@ -1283,4 +1283,3 @@ pub fn read_all(fd: i32, size: usize) -> Vec<u8> {
     buf.truncate(filled);
     buf
 }
-

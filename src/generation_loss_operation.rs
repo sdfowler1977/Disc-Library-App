@@ -153,4 +153,3 @@ pub(crate) fn operation(x: &Value, cancel: &AtomicBool, frames: &AtomicUsize) ->
     }
     Ok(result)
 }
-

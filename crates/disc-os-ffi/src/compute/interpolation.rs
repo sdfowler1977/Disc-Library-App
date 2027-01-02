@@ -85,4 +85,3 @@ pub(crate) fn kernel_phase_weights(kernel: ResampleKernel, phase: u32, scale: u3
 pub(crate) fn phase_weights(phase: u32, scale: u32) -> Vec<f32> {
     kernel_phase_weights(ResampleKernel::Bicubic, phase, scale)
 }
-

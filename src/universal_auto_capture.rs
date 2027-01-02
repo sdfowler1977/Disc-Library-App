@@ -5204,4 +5204,3 @@ pub fn operation(input: &Value) -> R<Value> {
         other => Err(format!("Unknown universal auto capture action {other:?}")),
     }
 }
-

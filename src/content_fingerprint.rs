@@ -79,4 +79,3 @@ pub fn fingerprint(path: &std::path::Path, size: u64) -> Result<String, String> 
     }
     Ok(format!("{:x}", digest.finalize()))
 }
-

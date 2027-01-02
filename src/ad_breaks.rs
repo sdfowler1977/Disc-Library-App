@@ -493,4 +493,3 @@ pub(crate) fn operation(input: &Value) -> R<Value> {
     }
     Ok(response)
 }
-

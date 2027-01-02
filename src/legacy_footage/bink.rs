@@ -1124,4 +1124,3 @@ pub(super) fn decode(bytes: &[u8]) -> Result<Clip, String> {
         audio: Vec::new(),
     })
 }
-

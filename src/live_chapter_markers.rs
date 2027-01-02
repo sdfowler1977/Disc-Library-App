@@ -4539,4 +4539,3 @@ pub fn live_action(session: &SharedMarkers, action: &str, object: &Map<String, V
         other => Err(format!("The live action {other:?} is not known")),
     }
 }
-

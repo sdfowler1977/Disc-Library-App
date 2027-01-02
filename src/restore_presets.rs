@@ -4796,4 +4796,3 @@ pub fn operation(x: &Value) -> R<Value> {
     }
     Ok(answer)
 }
-

@@ -1688,4 +1688,3 @@ pub fn verify_flac(bytes: &[u8]) -> Result<(), String> {
     }
     Ok(())
 }
-

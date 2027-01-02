@@ -2600,4 +2600,3 @@ pub fn decode(data: &[u8]) -> Result<Document, String> {
         composite,
     })
 }
-

@@ -599,4 +599,3 @@ pub(crate) fn extract_subtitles_from_mpg(
     }
     Ok(tracks)
 }
-

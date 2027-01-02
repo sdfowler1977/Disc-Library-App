@@ -1589,4 +1589,3 @@ impl BatchQueue {
         ))
     }
 }
-

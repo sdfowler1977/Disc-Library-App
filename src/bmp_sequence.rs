@@ -1104,4 +1104,3 @@ pub fn operation(request: &Value) -> Result<Value, String> {
         other => Err(format!("unknown action {other}")),
     }
 }
-

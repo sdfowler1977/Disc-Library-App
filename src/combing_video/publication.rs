@@ -100,4 +100,3 @@ pub(super) fn commit(stages: &[Stage<'_>], overwrite: bool, cancelled: &dyn Fn()
     }
     Ok(())
 }
-

@@ -5419,4 +5419,3 @@ impl FrameSource for GameCaptureFrameSource {
         Ok(Some(frame))
     }
 }
-

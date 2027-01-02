@@ -2310,4 +2310,3 @@ pub fn operation(request: &Value) -> Result<Value, String> {
     let report = export(&options)?;
     Ok(report.to_json())
 }
-

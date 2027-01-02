@@ -1328,4 +1328,3 @@ pub(super) fn apply_sao_picture(
         }
     }
 }
-

@@ -2277,4 +2277,3 @@ impl VoiceChain {
         peak
     }
 }
-

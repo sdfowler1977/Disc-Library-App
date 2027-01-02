@@ -4489,5 +4489,3 @@ fn transient_udp_error(error: &std::io::Error) -> bool {
             ErrorKind::ConnectionRefused | ErrorKind::ConnectionReset
         )
 }
-
-

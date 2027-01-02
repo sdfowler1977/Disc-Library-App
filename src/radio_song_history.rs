@@ -1408,4 +1408,3 @@ fn parallel_map<T: Sync, R: Send>(
     });
     parts.into_iter().flatten().collect()
 }
-

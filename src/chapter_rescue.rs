@@ -1499,5 +1499,3 @@ pub fn resume_chapters(id: &str) -> R<String> {
     job.notify_outcome();
     result.map(|p| p.display().to_string())
 }
-
-

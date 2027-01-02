@@ -3989,4 +3989,3 @@ pub fn encode_av1_frame_packet_with_tools(
     packet.extend_from_slice(&wrap_obu(6, &frame_obu_payload)); // OBU_FRAME
     Ok(packet)
 }
-

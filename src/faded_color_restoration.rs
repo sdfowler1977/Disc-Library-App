@@ -1299,4 +1299,3 @@ impl Default for Settings {
         }
     }
 }
-

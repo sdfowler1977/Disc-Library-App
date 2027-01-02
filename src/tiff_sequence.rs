@@ -1479,4 +1479,3 @@ pub fn operation_with_cancel(
     let report = export_with_cancel(&options, cancel)?;
     Ok(report.to_json())
 }
-

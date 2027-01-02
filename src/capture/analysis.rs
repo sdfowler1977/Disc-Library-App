@@ -442,4 +442,3 @@ pub fn trim_region(
 pub fn activity_energy(cur: &Frame, prev: &Frame, motion_threshold: u8, step: u32) -> u32 {
     motion_energy(cur, prev, motion_threshold, step)
 }
-

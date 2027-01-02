@@ -425,4 +425,3 @@ pub const fn cfr_frame_timestamp_hns(frame_index: u64, fps: u32) -> i64 {
 pub const fn cfr_frame_duration_hns(frame_index: u64, fps: u32) -> i64 {
     cfr_frame_timestamp_hns(frame_index + 1, fps) - cfr_frame_timestamp_hns(frame_index, fps)
 }
-

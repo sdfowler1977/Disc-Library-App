@@ -866,4 +866,3 @@ impl Bitcrusher {
         Ok(output)
     }
 }
-

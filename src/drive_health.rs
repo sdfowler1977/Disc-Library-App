@@ -1379,4 +1379,3 @@ pub fn scan_attached_drives(attempts: u64) -> R<Vec<DriveScan>> {
     }
     Ok(scans)
 }
-

@@ -1192,4 +1192,3 @@ pub fn scan_mpeg2_ps_streams(path: &Path) -> R<(bool, Vec<u8>, bool)> {
     }
     Ok((has_video, audio_ids, scrambled))
 }
-

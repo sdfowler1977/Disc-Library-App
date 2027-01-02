@@ -1110,4 +1110,3 @@ fn run(input: &Value, cancel: &dyn Fn() -> bool) -> R<Value> {
     response["compute"] = receipt.to_json();
     Ok(response)
 }
-

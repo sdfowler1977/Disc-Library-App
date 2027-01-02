@@ -1394,4 +1394,3 @@ where
     };
     Ok((results, receipt, admission))
 }
-

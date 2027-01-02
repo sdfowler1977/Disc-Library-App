@@ -209,4 +209,3 @@ pub fn start_capture_with_replay(
     recording_pause::register_active(&handle.pause);
     Ok(handle)
 }
-

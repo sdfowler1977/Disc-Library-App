@@ -3346,4 +3346,3 @@ pub fn validate_defaults(values: &Map<String, Value>) -> R<()> {
     let probe = Value::Object(probe);
     request_of(&probe).map(|_| ())
 }
-

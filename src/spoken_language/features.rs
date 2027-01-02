@@ -432,4 +432,3 @@ fn pitch(
     }
     (strength, f0)
 }
-

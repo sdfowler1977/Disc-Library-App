@@ -1446,4 +1446,3 @@ pub fn probe_windows_virtual_camera() -> WindowsVirtualCameraCapabilities {
         shared_mapping_name: VCAM_DEFAULT_MAPPING.to_owned(),
     }
 }
-

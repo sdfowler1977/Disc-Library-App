@@ -3223,4 +3223,3 @@ pub fn operation(request: &Value) -> Result<ReportJson, String> {
     };
     report.into_json()
 }
-

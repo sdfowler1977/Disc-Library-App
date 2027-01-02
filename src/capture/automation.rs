@@ -271,4 +271,3 @@ impl AutomationController {
         self.state.recorded_frames = 0;
     }
 }
-

@@ -857,4 +857,3 @@ pub fn process<T: Depth>(picture: &Yuv<T>, settings: &Settings) -> R<Yuv<T>> {
         cr: dither(&cr, &settings.dither)?,
     })
 }
-

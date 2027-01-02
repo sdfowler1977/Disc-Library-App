@@ -324,4 +324,3 @@ pub fn meter(frames: &[Frame], window: usize, cancel: &AtomicBool) -> R<Meter> {
     result.side_rms = (total.side / n).sqrt();
     Ok(result)
 }
-

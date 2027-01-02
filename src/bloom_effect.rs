@@ -363,4 +363,3 @@ pub fn render(
         _lease: lease,
     })
 }
-

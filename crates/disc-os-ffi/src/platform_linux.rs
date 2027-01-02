@@ -2085,4 +2085,3 @@ pub fn clipboard_get_text(d: P, requestor_window: H) -> String {
         .map(|s| s.clone())
         .unwrap_or_default()
 }
-

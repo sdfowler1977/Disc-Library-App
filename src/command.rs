@@ -1295,5 +1295,3 @@ fn watch_drives(a: &[String]) -> R<String> {
         thread::sleep(Duration::from_secs(2));
     }
 }
-
-

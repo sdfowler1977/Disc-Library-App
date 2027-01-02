@@ -540,4 +540,3 @@ pub(crate) fn frame_size(prefix: &[u8]) -> Result<usize, String> {
     }
     Ok(if prefix[3] & 0x80 != 0 { FRAME_625 } else { FRAME_525 })
 }
-

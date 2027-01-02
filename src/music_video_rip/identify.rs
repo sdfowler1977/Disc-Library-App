@@ -419,4 +419,3 @@ fn name_from_text(name: &str) -> (Option<String>, Option<String>) {
 fn clean(value: &str) -> String {
     value.trim().to_owned()
 }
-

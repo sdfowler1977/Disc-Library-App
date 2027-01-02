@@ -1514,4 +1514,3 @@ fn run(options: &Options) -> R<Value> {
         run_clip(options)
     }
 }
-

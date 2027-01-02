@@ -362,4 +362,3 @@ pub(super) fn convolve_model(
     }
     Ok((result, detail))
 }
-

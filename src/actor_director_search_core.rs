@@ -4501,4 +4501,3 @@ fn remove_xml_elements(xml: &str, tag: &str) -> String {
     out.push_str(rest);
     out
 }
-

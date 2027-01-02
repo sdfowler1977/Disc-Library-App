@@ -6287,4 +6287,3 @@ impl MovieSink {
         self.writer.finish()
     }
 }
-

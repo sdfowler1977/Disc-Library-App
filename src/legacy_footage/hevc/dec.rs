@@ -3752,4 +3752,3 @@ pub fn decode_annexb_yuv420p(
         .ok_or_else(|| "HEVC Annex-B stream decoded zero pictures".to_owned())?;
     Ok((first.width, first.height, fr, frames))
 }
-

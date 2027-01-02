@@ -1146,4 +1146,3 @@ fn quarantine_file(path: &Path) -> R<PathBuf> {
     sync_directory(path.parent().unwrap_or(Path::new(".")));
     Ok(moved)
 }
-

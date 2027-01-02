@@ -2725,5 +2725,3 @@ impl Drop for WhipStreamSink {
         let _ = self.finish();
     }
 }
-
-

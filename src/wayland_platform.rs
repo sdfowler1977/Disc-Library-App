@@ -2140,4 +2140,3 @@ pub(crate) fn test_global_hotkey(
         })
     })
 }
-

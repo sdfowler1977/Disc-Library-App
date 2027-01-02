@@ -189,4 +189,3 @@ pub(super) fn properties(name: &str, props: &mut Value) {
         _ => unreachable!(),
     }
 }
-

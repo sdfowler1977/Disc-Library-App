@@ -8151,4 +8151,3 @@ impl Av1SoftwareEncoder {
         w.finish_aligned()
     }
 }
-

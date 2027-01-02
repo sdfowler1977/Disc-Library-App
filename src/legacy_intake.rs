@@ -11923,4 +11923,3 @@ fn flac_utf8_number(value: u64) -> Vec<u8> {
     }
     vec![value as u8]
 }
-

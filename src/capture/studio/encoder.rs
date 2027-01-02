@@ -754,4 +754,3 @@ impl PacketSink for MemorySink {
         Ok(())
     }
 }
-

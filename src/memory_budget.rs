@@ -2863,4 +2863,3 @@ impl ResidencyLedger {
         self.report_for(&self.policy, name, evicted)
     }
 }
-

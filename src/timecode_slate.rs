@@ -1647,4 +1647,3 @@ fn guides(settings: &Settings) -> R<Value> {
         "title_safe_height_pct": settings.title_safe_height_pct,
     }))
 }
-

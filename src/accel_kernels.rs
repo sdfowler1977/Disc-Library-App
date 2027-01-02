@@ -3070,4 +3070,3 @@ pub fn operation(input: &serde_json::Value) -> R<serde_json::Value> {
     check_cancel(&job.cancel)?;
     Ok(out)
 }
-

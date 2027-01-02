@@ -3446,4 +3446,3 @@ fn build_receipt(
         }
     }
 }
-

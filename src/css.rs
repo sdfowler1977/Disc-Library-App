@@ -713,4 +713,3 @@ pub fn recover_title_key_from_sectors(sectors: &[[u8; 2048]]) -> Option<[u8; 5]>
     }
     None
 }
-

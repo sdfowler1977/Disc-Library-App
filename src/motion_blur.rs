@@ -1683,4 +1683,3 @@ fn run_spatial_samples16(
     }
     Ok((delta_sum, max_delta, spawned))
 }
-

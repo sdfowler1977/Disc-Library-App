@@ -269,4 +269,3 @@ impl Level {
         self.gain = Some(gain);
     }
 }
-

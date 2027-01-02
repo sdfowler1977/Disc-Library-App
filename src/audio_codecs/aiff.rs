@@ -521,4 +521,3 @@ pub fn verify_aiff(bytes: &[u8], expect_aifc: bool) -> Result<(), String> {
     }
     Ok(())
 }
-

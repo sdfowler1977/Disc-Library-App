@@ -1523,4 +1523,3 @@ fn validate_for_channels(
     check_memory_budget(settings, sample_rate, channels, max_signal_frames)?;
     Ok(())
 }
-

@@ -10645,5 +10645,3 @@ impl PacketSink for OwnedContainerSink {
         }
     }
 }
-
-

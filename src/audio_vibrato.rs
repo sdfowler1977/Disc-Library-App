@@ -405,4 +405,3 @@ impl Vibrato {
         Ok(out)
     }
 }
-

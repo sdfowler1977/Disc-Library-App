@@ -1249,4 +1249,3 @@ mod imp {
 pub use imp::{drive_capacity, file_extents, DvdDriveIo};
 #[cfg(not(windows))]
 pub use imp::sysfs_block_capacity;
-

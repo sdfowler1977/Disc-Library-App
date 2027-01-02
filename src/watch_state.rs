@@ -666,4 +666,3 @@ pub fn preferences(dir: &Path) -> Result<Preferences> {
             .map_err(|_| "Invalid watch checkpoint interval")?,
     })
 }
-

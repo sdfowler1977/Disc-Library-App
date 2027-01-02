@@ -15,4 +15,3 @@ pub fn operation(request: &Value) -> Result<Value, String> {
     }
     Ok(answer)
 }
-

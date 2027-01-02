@@ -1745,4 +1745,3 @@ fn status(request: &SplitRequest) -> R<Value> {
         "resource_budget": resource_budget_summary(&budget, max_workers, None),
     }))
 }
-

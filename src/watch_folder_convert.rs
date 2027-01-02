@@ -1824,4 +1824,3 @@ impl WatchScanner {
         Ok(target)
     }
 }
-

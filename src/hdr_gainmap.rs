@@ -671,4 +671,3 @@ pub fn collapse_hdr10_to_sdr(samples: &[f32], sdr_peak: f64, hdr_peak: f64) -> R
     }
     Ok(out)
 }
-

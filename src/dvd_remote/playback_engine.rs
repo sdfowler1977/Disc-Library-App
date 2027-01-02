@@ -3877,4 +3877,3 @@ fn encode_rgba_png(width: u32, height: u32, pixels: &[u8]) -> Result<Vec<u8>, St
     png_chunk(&mut png, b"IEND", &[])?;
     Ok(png)
 }
-

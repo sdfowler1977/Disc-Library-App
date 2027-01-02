@@ -1752,4 +1752,3 @@ fn live_dot(samples: &[f64], taps: &[f64]) -> f64 {
     }
     sum
 }
-

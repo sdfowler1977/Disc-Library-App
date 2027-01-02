@@ -2393,4 +2393,3 @@ fn widest_channel(group: &[u32], colours: &[u32]) -> usize {
         .max_by_key(|channel| highest[*channel] - lowest[*channel])
         .unwrap_or(0)
 }
-

@@ -229,4 +229,3 @@ pub fn chw_to_rgb24(chw: &[f32], w: usize, h: usize) -> Vec<u8> {
     }
     out
 }
-

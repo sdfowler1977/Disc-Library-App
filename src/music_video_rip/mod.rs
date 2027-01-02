@@ -1626,4 +1626,3 @@ fn safe_output_path(directory: &Path, file_name: &str, overwrite: bool) -> R<Pat
     check_output_target(&target, overwrite)?;
     Ok(target)
 }
-

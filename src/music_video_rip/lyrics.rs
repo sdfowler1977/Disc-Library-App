@@ -639,4 +639,3 @@ pub fn sidecar_path(source: &std::path::Path) -> Option<std::path::PathBuf> {
     }
     None
 }
-

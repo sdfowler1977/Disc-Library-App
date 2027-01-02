@@ -1872,4 +1872,3 @@ fn process_plane_scoped(
             "fallback_errors":fallback_errors,"fallback_reason":fallback_reason,"device_operators":device_operators,"npu_tiles":npu_count,"gpu_tiles":gpu_count,"cpu_tiles":cpu_count,"dsp_tiles":dsp_count,"tile_budget_ms":per_tile_budget,"channels":channels}),
     ))
 }
-

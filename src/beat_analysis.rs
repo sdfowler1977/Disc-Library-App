@@ -2018,4 +2018,3 @@ pub fn operation(input: &Value) -> R<Value> {
         other => Err(format!("Unknown beat_analysis action {other}")),
     }
 }
-

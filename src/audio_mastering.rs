@@ -2351,4 +2351,3 @@ pub fn write_wave(path: &Path, track: &Soundtrack, format: WaveFormat) -> R<()> 
     }
     Ok(())
 }
-

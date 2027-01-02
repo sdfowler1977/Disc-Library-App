@@ -1584,4 +1584,3 @@ fn arg_str(args: &Value, name: &str) -> R<String> {
         .map(str::to_owned)
         .ok_or_else(|| format!("Missing {name} argument"))
 }
-

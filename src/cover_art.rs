@@ -281,4 +281,3 @@ pub fn parse_flac_picture_block(body: &[u8]) -> Result<(String, Vec<u8>), String
         .ok_or_else(|| "The FLAC picture block is truncated".to_owned())?;
     Ok((mime, body[pos..data_end].to_vec()))
 }
-

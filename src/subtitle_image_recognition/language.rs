@@ -234,4 +234,3 @@ pub fn tags() -> Vec<&'static str> {
 pub fn in_lexicon(lexicon: &[&str], word: &str) -> bool {
     lexicon.iter().any(|held| *held == word)
 }
-

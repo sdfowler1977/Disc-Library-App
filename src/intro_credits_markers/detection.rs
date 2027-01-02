@@ -1554,4 +1554,3 @@ pub fn theme_match(analysis: &FileAnalysis, settings: &Settings) -> Option<f64> 
     )
     .map(|found| found.score)
 }
-

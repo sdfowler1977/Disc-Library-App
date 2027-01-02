@@ -1493,4 +1493,3 @@ fn action_commands(declaration: &Declaration) -> Vec<String> {
         .map(str::to_owned)
         .collect()
 }
-

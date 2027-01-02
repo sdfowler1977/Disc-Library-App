@@ -4223,4 +4223,3 @@ pub fn operation_with_views(input: &Value) -> Result<PreviewOperationOutput, Str
     }
     Ok(out)
 }
-

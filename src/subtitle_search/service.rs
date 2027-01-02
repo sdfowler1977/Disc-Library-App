@@ -353,4 +353,3 @@ fn candidate(
         location: text("url")?.into(),
     }))
 }
-

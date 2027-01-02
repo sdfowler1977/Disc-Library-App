@@ -334,4 +334,3 @@ fn share(values: &[f64], condition: impl Fn(f64) -> bool) -> f64 {
     let hits = values.iter().filter(|value| condition(**value)).count();
     hits as f64 / values.len() as f64
 }
-

@@ -345,4 +345,3 @@ pub fn operation(x: &Value) -> R<Value> {
         "resource_mode": config.mode.key(),
     }))
 }
-

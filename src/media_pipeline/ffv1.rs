@@ -1201,4 +1201,3 @@ fn decode_rfc9043_frame(
 
     Ok((y, u, v))
 }
-

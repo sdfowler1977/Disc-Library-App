@@ -465,4 +465,3 @@ pub(crate) fn operation(x: &Value, cancel: Option<&AtomicBool>) -> R<Value> {
     .map_err(|e| format!("Cannot publish {}: {e}", output.display()))?;
     Ok(response)
 }
-

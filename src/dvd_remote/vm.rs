@@ -1128,4 +1128,3 @@ pub(crate) enum HdmvEffect {
         angle: Option<u32>,
     },
 }
-

@@ -4135,4 +4135,3 @@ fn nv12_to_i420(nv12: &[u8], width: u32, height: u32) -> Vec<u8> {
     i420.extend_from_slice(&v);
     i420
 }
-

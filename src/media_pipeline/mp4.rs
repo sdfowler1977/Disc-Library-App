@@ -6299,4 +6299,3 @@ pub fn visit_samples<'a, T: Sync>(
     }
     Ok(())
 }
-

@@ -1380,4 +1380,3 @@ fn cue_msf_to_frame(value: &str) -> Result<u64, String> {
         .and_then(|m| m.checked_add(frame))
         .ok_or_else(|| format!("cd_rip: the CUE sheet address {value:?} overflows frame count"))
 }
-

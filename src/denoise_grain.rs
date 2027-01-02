@@ -928,4 +928,3 @@ pub fn process(frame: &YuvFrame, previous: Option<&YuvFrame>, profile: &Profile)
     let denoised = denoise(&cleaned, previous, &profile.denoise)?;
     apply_grain(&denoised, &cleaned, &profile.grain)
 }
-

@@ -352,4 +352,3 @@ impl Drop for StopSignalGuard {
         }
     }
 }
-

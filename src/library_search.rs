@@ -2803,4 +2803,3 @@ fn index_operation(input: &Value, config: &Config, force_rebuild: bool) -> R<Val
         "indexed_fields": INDEXED_FIELDS,
     }))
 }
-

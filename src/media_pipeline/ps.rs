@@ -1274,4 +1274,3 @@ pub fn duration_ticks(path: &Path) -> R<u64> {
     };
     Ok(demuxer.elapsed_clock.saturating_mul(10) / 27)
 }
-

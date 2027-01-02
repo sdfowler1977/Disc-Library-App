@@ -1175,4 +1175,3 @@ pub(crate) fn decode(bytes: &[u8]) -> Result<Clip, String> {
         audio,
     })
 }
-

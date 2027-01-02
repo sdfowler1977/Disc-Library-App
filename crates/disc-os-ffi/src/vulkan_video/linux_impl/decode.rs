@@ -3442,4 +3442,3 @@ impl Drop for VulkanVideoDecoder {
         }
     }
 }
-

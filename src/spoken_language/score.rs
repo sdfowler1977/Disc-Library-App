@@ -38,4 +38,3 @@ pub fn share_at_temperature(logits: &[f64], temperature: f64) -> Vec<f64> {
 pub fn is_unsupported_language(max_cosine: f64) -> bool {
     !max_cosine.is_finite() || max_cosine < network::calibration().unsupported_cosine_threshold
 }
-

@@ -752,4 +752,3 @@ pub fn rpc(name: &str, args: &Value) -> Result<Value, String> {
         _ => Err("Unknown accelerator method".into()),
     }
 }
-

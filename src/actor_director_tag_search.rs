@@ -2245,4 +2245,3 @@ fn parse_directors_input(input: &Value) -> R<Option<Vec<String>>> {
         Some(_) => Err(format!("{NAME}: directors must be a list or text")),
     }
 }
-

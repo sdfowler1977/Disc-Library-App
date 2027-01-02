@@ -3798,4 +3798,3 @@ pub fn operation(x: &Value) -> R<Value> {
         "after": metrics(&report.after),
     }))
 }
-

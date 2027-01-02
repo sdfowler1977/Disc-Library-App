@@ -403,4 +403,3 @@ pub fn playback_tags(tags: &MediaTags) -> MediaTags {
         source_service: None,
     }
 }
-

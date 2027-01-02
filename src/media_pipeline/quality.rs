@@ -1127,4 +1127,3 @@ pub fn encode_scene_to_mp4(
         report,
     })
 }
-

@@ -4341,4 +4341,3 @@ pub fn sdi_inventory() -> Vec<SdiDevice> {
 
 // Reading an idle source can start its next refresh. Poll only the requests
 // submitted for this round, even when an earlier result is already stale.
-

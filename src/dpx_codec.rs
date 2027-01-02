@@ -1526,4 +1526,3 @@ impl fmt::Display for SampleFormat {
         formatter.write_str(self.label())
     }
 }
-

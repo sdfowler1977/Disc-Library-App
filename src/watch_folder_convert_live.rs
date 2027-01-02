@@ -1618,4 +1618,3 @@ fn stage_iso_files(
     }
     Ok(stage.to_path_buf())
 }
-

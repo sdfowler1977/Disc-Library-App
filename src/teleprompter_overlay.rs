@@ -2636,4 +2636,3 @@ pub fn operation_with_cancel(input: &Value, cancel: Option<&AtomicBool>) -> R<Va
         other => playback(input, other),
     }
 }
-

@@ -825,4 +825,3 @@ pub fn slate_ink(background: [u8; 3]) -> [u8; 3] {
         [255, 255, 255]
     }
 }
-

@@ -1382,4 +1382,3 @@ pub fn deformable_align_gpu(
         Err("GPU deformable alignment PTX kernel is Linux CUDA only; use CPU SIMD path".into())
     }
 }
-

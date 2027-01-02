@@ -266,4 +266,3 @@ pub fn serve(
     };
     close(&mut input.socket, &code.to_be_bytes())
 }
-

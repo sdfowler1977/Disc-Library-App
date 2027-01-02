@@ -353,4 +353,3 @@ fn strip_version(name: &[u8]) -> String {
         .collect();
     strip_version_str(&text)
 }
-

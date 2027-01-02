@@ -768,4 +768,3 @@ pub fn eject_optical_device(
     let mut start_stop_eject = [0x1B, 0, 0, 0, 0x02, 0];
     send_scsi(&mut start_stop_eject).map_err(|e| format!("Please eject manually ({e})"))
 }
-

@@ -414,4 +414,3 @@ pub fn absdiff_bytes_row(a: &[u8], b: &[u8], dst: &mut [u8]) {
         dst[i] = a[i].abs_diff(b[i]);
     }
 }
-

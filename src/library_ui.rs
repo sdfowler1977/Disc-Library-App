@@ -5315,4 +5315,3 @@ impl App {
 // Every dialog and Advanced panel, at the minimum, default and large window sizes and at the
 // physical client sizes those windows take at 100%, 125%, 150% and 200% display scaling,
 // including the SurfaceLT default window (1838x1171 physical at 150%). Runs offscreen.
-

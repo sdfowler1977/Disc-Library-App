@@ -587,4 +587,3 @@ pub fn decode_f64(bytes: &[u8]) -> Result<Option<Vec<f64>>, String> {
             .collect(),
     ))
 }
-

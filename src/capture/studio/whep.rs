@@ -4542,4 +4542,3 @@ pub fn operation(x: &Value) -> Result<Value, String> {
         other => Err(format!("Unknown WHEP action {other}")),
     }
 }
-

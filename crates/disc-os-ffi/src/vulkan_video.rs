@@ -3792,4 +3792,3 @@ mod linux_impl {
 pub use linux_impl::decode::VulkanVideoDecoder;
 #[cfg(target_os = "linux")]
 pub use linux_impl::{VulkanVideoLiveEncoder, VulkanVideoSupport, vulkan_video_support};
-

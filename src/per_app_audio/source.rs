@@ -739,4 +739,3 @@ impl AppStream {
         channel_layout_name(self.channels, &self.channel_map)
     }
 }
-

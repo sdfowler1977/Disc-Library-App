@@ -3034,4 +3034,3 @@ fn silence_at(sound: &SoundAnalysis, time_ms: u64) -> Option<(u64, u64)> {
         })
         .copied()
 }
-

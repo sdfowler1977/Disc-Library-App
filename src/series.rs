@@ -948,4 +948,3 @@ pub fn outputs(v: &V, s: &Settings) -> R<Vec<V>> {
     }
     Ok(out)
 }
-

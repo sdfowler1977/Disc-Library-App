@@ -240,4 +240,3 @@ pub fn write(path: &str, w: usize, h: usize, pixels: &[u32], screen: &str) -> st
     let mut f = std::fs::File::create(path)?;
     f.write_all(&encode(w, h, pixels, &texts))
 }
-

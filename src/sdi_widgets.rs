@@ -695,4 +695,3 @@ impl SdiInputWidgetSurface {
         })
     }
 }
-

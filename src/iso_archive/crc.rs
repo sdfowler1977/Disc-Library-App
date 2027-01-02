@@ -73,4 +73,3 @@ pub fn crc16(data: &[u8]) -> u16 {
 pub fn crc32_hex(data: &[u8]) -> String {
     format!("{:08x}", crc32(data))
 }
-

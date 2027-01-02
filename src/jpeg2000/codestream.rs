@@ -3770,4 +3770,3 @@ fn write_qcc(out: &mut Vec<u8>, comp_idx: usize, num_comps: usize, q: &QuantPara
     write_u16(out, (payload.len() + 2) as u16);
     out.extend_from_slice(&payload);
 }
-

@@ -1293,5 +1293,3 @@ fn decode_bmp_with_budget(bytes: &[u8], budget: &BudgetGuard) -> R<Frame> {
         .unwrap_or(8);
     Ok(frame)
 }
-
-

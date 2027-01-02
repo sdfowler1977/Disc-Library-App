@@ -673,4 +673,3 @@ fn precinct_at_ref_coord(
         None
     }
 }
-

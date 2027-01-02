@@ -761,4 +761,3 @@ pub fn pgs_track_to_vobsub(
         samples,
     }
 }
-

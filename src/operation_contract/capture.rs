@@ -275,4 +275,3 @@ pub(super) fn properties(props: &mut Value) {
         ),
     );
 }
-

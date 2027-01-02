@@ -1872,4 +1872,3 @@ pub fn decode_vp8_keyframe(data: &[u8]) -> Result<(usize, usize, Vec<u8>, Vec<u8
     }
     Ok((w, h, out_y, out_u, out_v))
 }
-

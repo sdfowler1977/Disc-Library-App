@@ -2116,4 +2116,3 @@ pub fn summarize_clips(
         })
         .collect()
 }
-

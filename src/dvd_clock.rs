@@ -104,5 +104,3 @@ fn needs_correction(field_ms: u64, nominal_ms: u64, opening: u64, timeline: &[(u
         || opening > 0 && field_ms.abs_diff(nominal_ms) > 17
         || timeline.iter().any(|&(x, y)| x.abs_diff(y) > 50_000)
 }
-
-

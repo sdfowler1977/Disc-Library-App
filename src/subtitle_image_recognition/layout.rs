@@ -933,4 +933,3 @@ pub fn line_metrics(line: &Line) -> (usize, usize, usize) {
     };
     (cap_height, x_height.max(1), baseline)
 }
-

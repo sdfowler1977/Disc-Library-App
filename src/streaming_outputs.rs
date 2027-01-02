@@ -8279,4 +8279,3 @@ fn parse_hotkey_action(text: &str) -> R<HotkeyAction> {
         })
         .ok_or_else(|| format!("the streaming_outputs action '{text}' is not known"))
 }
-

@@ -915,4 +915,3 @@ pub fn zlib_inflate(data: &[u8], size: usize) -> Result<Vec<u8>, String> {
     crate::preview_media_io::inflate_zlib_into_public(data, &mut out, size)?;
     Ok(out)
 }
-

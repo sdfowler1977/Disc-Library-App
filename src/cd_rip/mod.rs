@@ -2132,4 +2132,3 @@ fn sha256_of(path: &Path) -> R<String> {
     }
     Ok(format!("{:x}", hasher.finalize()))
 }
-

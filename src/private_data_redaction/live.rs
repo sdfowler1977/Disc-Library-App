@@ -509,4 +509,3 @@ pub(crate) fn live() -> R<Arc<Policy>> {
     *cache = Some((path, stamp, policy.clone()));
     Ok(policy)
 }
-

@@ -317,4 +317,3 @@ fn read_header(source: &Path) -> R<Vec<u8>> {
     }
     Ok(head)
 }
-

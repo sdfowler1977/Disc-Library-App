@@ -2562,4 +2562,3 @@ fn refuse_existing_destination(path: &Path, key: &str) -> R<()> {
         )),
     }
 }
-

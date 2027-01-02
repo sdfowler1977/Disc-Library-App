@@ -550,4 +550,3 @@ fn free_space(path: &Path) -> R<u64> {
 pub fn check_volume(path: &Path, total_bytes: u64, reserve_bytes: u64) -> R<SpaceVerdict> {
     space_check(total_bytes, free_space(path)?, reserve_bytes)
 }
-

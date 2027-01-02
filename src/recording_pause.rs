@@ -389,4 +389,3 @@ pub fn active_controller() -> Result<Arc<Mutex<PauseController>>, String> {
         .and_then(Weak::upgrade)
         .ok_or_else(|| "No recording is active".to_string())
 }
-

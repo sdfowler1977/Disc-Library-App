@@ -4682,4 +4682,3 @@ fn walk_files(dir: &Path, prefix: &str, out: &mut Vec<String>) -> R<()> {
     }
     Ok(())
 }
-

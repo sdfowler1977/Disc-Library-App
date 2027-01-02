@@ -655,4 +655,3 @@ impl Device {
         format!("Program camera on {}", self.1.display())
     }
 }
-

@@ -834,4 +834,3 @@ pub fn decode_bmp_rgba_f32(data: &[u8], path: &Path) -> R<(u32, u32, Vec<[f32; 4
     }
     Ok((width, height, pixels))
 }
-

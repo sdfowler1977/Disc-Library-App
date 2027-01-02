@@ -2623,4 +2623,3 @@ pub fn start_basic_capture_with_pause(
         worker: Some(inner),
     })
 }
-

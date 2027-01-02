@@ -1140,4 +1140,3 @@ pub fn operation(input: &Value) -> Result<Value, String> {
     };
     Ok(result)
 }
-

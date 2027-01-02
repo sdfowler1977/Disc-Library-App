@@ -2514,4 +2514,3 @@ pub fn verify_bdmv_dir(root: &Path) -> Result<VerifiedBdmvReport, String> {
         verified: true,
     })
 }
-

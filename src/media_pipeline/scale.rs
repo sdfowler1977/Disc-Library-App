@@ -672,4 +672,3 @@ pub fn rescale_yuv420p(
     let dv = rescale_plane_with(topo, resampler, v, scw_v, sch_v, dcw, dch);
     (dy, du, dv)
 }
-

@@ -59,4 +59,3 @@ fn rows_mut<T: Send>(
     ROW_WORKERS.with(|n| n.set(used.max(n.get())));
     check_cancelled()
 }
-

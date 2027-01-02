@@ -1065,4 +1065,3 @@ pub(crate) fn batch_output_paths(
         .map(|stem| output_dir.join(format!("{stem}.{extension}")))
         .collect()
 }
-

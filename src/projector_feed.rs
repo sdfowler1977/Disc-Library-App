@@ -1036,4 +1036,3 @@ impl ProjectorFeed {
         Ok(canvas)
     }
 }
-

@@ -471,4 +471,3 @@ pub(crate) fn operation(input: &Value, cancel: Option<&AtomicBool>) -> R<Value> 
     }
     Ok(response)
 }
-

@@ -2421,4 +2421,3 @@ pub fn start_capture_with_framing_and_container(
     crate::recording_pause::register_active(&handle.pause);
     Ok(handle)
 }
-

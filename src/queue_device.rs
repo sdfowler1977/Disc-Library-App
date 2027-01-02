@@ -19,4 +19,3 @@ pub fn saved_device_is_cpu(data_dir: &Path) -> bool {
 fn device_row(settings: &str) -> &str {
     saved_device(settings.lines().nth(12).unwrap_or(""))
 }
-

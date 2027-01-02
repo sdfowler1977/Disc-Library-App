@@ -150,4 +150,3 @@ pub fn composite_subpictures(clip: &mut Clip, cues: &[TimedSubpicture]) -> Resul
     }
     Ok(())
 }
-

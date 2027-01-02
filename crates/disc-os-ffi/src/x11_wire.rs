@@ -1153,4 +1153,3 @@ pub fn encode_selection_notify_event(
 
 /// Silence unused import warnings on platforms where only wire helpers are used.
 pub const _CHAR_SIZE_CHECK: usize = std::mem::size_of::<c_char>();
-

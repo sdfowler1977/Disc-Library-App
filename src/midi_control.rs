@@ -2730,4 +2730,3 @@ pub fn trigger_catalog() -> Value {
     );
     json!(kinds)
 }
-

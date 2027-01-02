@@ -644,4 +644,3 @@ impl VorbisStreamEncoder {
         w.finish()
     }
 }
-

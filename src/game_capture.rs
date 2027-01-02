@@ -899,4 +899,3 @@ pub fn operation(x: &Value) -> R<Value> {
         other => Err(format!("Unknown game capture action '{other}'")),
     }
 }
-

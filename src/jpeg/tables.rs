@@ -96,4 +96,3 @@ pub fn scaled_quant(base: &[u16; 64], quality: u8) -> [u16; 64] {
     }
     steps
 }
-

@@ -3655,4 +3655,3 @@ pub fn operation_in(input: &Value, default_data_dir: &Path, resource_mode: Resou
         other => Err(format!("broadcast_capture: unsupported action {other:?}")),
     }
 }
-

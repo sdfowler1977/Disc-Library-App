@@ -1156,4 +1156,3 @@ pub fn allowed_fields_for_action(action: &str) -> &'static [&'static str] {
         Err(_) => &[],
     }
 }
-

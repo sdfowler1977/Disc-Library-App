@@ -5441,4 +5441,3 @@ fn encode_bmp_bgra(frame: &FrameData) -> Vec<u8> {
     }
     out
 }
-

@@ -3887,4 +3887,3 @@ fn truncate(text: &str, width: usize) -> String {
         format!("{}.", &text[..width.saturating_sub(1)])
     }
 }
-

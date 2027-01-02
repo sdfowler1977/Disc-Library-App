@@ -549,4 +549,3 @@ pub fn concat_with_tracks(
         "{pictures} pictures  ·   {sounds} sound frames  ·   in process"
     ))
 }
-

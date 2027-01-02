@@ -2681,4 +2681,3 @@ pub fn same_file_identity(a: &std::path::Path, b: &std::path::Path) -> bool {
             .is_some_and(|(ca, cb)| ca == cb)
     }
 }
-

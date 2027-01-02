@@ -131,4 +131,3 @@ fn background_job(dir: &Path) -> Option<Job> {
     j.stop.store(j.signal("stop").exists(), Ordering::Relaxed);
     Some(j)
 }
-

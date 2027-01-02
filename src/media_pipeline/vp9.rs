@@ -3062,4 +3062,3 @@ pub fn encode_vp9_frame(
     out.extend_from_slice(&tenc.finish());
     Ok(out)
 }
-

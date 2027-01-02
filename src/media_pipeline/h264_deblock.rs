@@ -1262,4 +1262,3 @@ pub fn deblock_decoded_picture(
         }
     }
 }
-

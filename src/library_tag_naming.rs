@@ -1477,4 +1477,3 @@ pub fn operation(request: &Value, cancel: Option<&AtomicBool>) -> R<Value> {
         _ => Err(format!("The action {action:?} is not known")),
     }
 }
-

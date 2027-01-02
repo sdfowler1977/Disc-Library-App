@@ -1304,4 +1304,3 @@ pub fn auto_resync_mp4_from_reference(
     let report = resync_mp4_audio(target, output, &opts, |p| progress(0.35 + p * 0.65))?;
     Ok((estimate, Some(report)))
 }
-

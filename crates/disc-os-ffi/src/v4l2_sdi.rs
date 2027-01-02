@@ -1245,4 +1245,3 @@ mod linux_impl {
 
 #[cfg(target_os = "linux")]
 pub use linux_impl::{probe_v4l2_device, V4l2SdiCapture};
-

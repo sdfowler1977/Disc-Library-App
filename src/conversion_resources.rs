@@ -311,4 +311,3 @@ pub fn write(writer: &mut impl Write, bytes: &[u8]) -> R<()> {
     }
     Ok(())
 }
-

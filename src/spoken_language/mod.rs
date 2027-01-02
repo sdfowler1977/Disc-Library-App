@@ -570,4 +570,3 @@ fn merge_segments(raw: Vec<LanguageSegment>) -> Vec<LanguageSegment> {
     }
     merged
 }
-

@@ -440,4 +440,3 @@ mod os {
 
     pub(super) fn restore_stdout(_saved: SavedStdout) {}
 }
-

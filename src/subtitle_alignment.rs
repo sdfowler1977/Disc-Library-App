@@ -4538,4 +4538,3 @@ pub fn validate_defaults(values: &Map<String, Value>) -> R<()> {
     config_of(&Value::Object(values.clone()))?;
     Ok(())
 }
-

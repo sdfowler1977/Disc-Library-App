@@ -862,4 +862,3 @@ fn write_progressive_scans(
         }
     }
 }
-

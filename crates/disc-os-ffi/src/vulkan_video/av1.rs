@@ -1576,4 +1576,3 @@ pub fn parse_av1_sequence_header_obu(obu: &[u8]) -> Result<ParsedAv1SequenceHead
         film_grain_params_present,
     })
 }
-

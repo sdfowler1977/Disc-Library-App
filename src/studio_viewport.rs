@@ -1068,4 +1068,3 @@ fn draw_overlay(canvas: &mut Canvas, area: Rect, overlay: &CropOverlay, size: Si
     canvas.line(right, bottom, left, bottom, 1.0, CYAN);
     canvas.line(left, bottom, left, top, 1.0, CYAN);
 }
-

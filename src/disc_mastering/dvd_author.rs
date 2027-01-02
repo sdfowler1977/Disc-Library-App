@@ -3477,4 +3477,3 @@ pub fn verify_dvd_video_dir(root: &Path) -> Result<VerifiedDvdReport, String> {
         verified: true,
     })
 }
-

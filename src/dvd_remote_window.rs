@@ -841,4 +841,3 @@ fn window_status_json(session: &RemoteSession, contract_version: u64) -> Value {
         },
     })
 }
-

@@ -305,4 +305,3 @@ fn blur_line(line: &[u8], radius: usize, out: &mut [u8]) {
         *value = (total / (high - low).max(1) as u64) as u8;
     }
 }
-

@@ -3318,4 +3318,3 @@ fn index_action(fields: &Map<String, Value>, settings: &MatchSettings) -> Result
         "reindexed": reindexed,
     }))
 }
-

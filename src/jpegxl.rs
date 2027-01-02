@@ -4218,4 +4218,3 @@ pub fn operation(request: &Value) -> Result<Value, String> {
     let options = options_from_request(request)?;
     export(&options).map(|report| report.to_json())
 }
-

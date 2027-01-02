@@ -1667,4 +1667,3 @@ fn stream_json(stream: &NavStream) -> Value {
         "channels": stream.channels,
     })
 }
-

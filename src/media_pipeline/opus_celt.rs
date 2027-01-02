@@ -3658,4 +3658,3 @@ impl OpusCeltDecoder {
         Ok(pcm)
     }
 }
-

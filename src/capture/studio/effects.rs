@@ -239,4 +239,3 @@ pub fn frame_brightness(frame: &Frame) -> u8 {
     }
     (sum / (frame.bgra.len() / 4) as u64) as u8
 }
-

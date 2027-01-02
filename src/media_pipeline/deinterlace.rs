@@ -392,4 +392,3 @@ fn rebuild_line(
         };
     }
 }
-

@@ -59,4 +59,3 @@ pub(super) fn negotiate(candidates: &[Candidate], reported: u32) -> Option<usize
     }
     best.map(|(index, _)| index)
 }
-

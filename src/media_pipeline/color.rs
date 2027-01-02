@@ -576,4 +576,3 @@ pub fn rgb24_to_yuv420p_bt2020(
     }
     Ok((y, cb, cr))
 }
-

@@ -2401,4 +2401,3 @@ pub fn operation_with_monitors(
     }
     Ok(Value::Object(report))
 }
-

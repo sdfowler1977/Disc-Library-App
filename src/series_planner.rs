@@ -1452,4 +1452,3 @@ pub fn cli(a: &[String]) -> Option<String> {
         Err(fault) => Some(json!({"error": fault}).to_string()),
     }
 }
-

@@ -2533,4 +2533,3 @@ pub fn verify_mpeg_audio(bytes: &[u8], expected_layer: u8) -> Result<(), String>
     }
     Ok(())
 }
-

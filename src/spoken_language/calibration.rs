@@ -89,4 +89,3 @@ fn wav_recordings(folder: &Path) -> Vec<PathBuf> {
     paths.sort();
     paths
 }
-

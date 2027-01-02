@@ -2320,4 +2320,3 @@ where
 fn resolve_hardware_h264_receipt_bitrate_kbps(applied_bitrate_kbps: u32) -> u32 {
     applied_bitrate_kbps.max(1)
 }
-

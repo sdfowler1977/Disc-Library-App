@@ -442,4 +442,3 @@ fn a_law_to_linear16(a: u8) -> i16 {
         (-sample) as i16
     }
 }
-

@@ -2013,4 +2013,3 @@ pub(crate) fn effective_target_height(info: &media::Info, requested_height: u32)
         Err(_) => requested_height,
     }
 }
-

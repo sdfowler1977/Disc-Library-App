@@ -441,4 +441,3 @@ pub fn clear(dir: &Path) -> Result<usize> {
     }
     Ok(cleared)
 }
-

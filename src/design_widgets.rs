@@ -758,4 +758,3 @@ fn check(condition: bool, message: &str) -> Result<(), String> {
         Err(message.to_owned())
     }
 }
-

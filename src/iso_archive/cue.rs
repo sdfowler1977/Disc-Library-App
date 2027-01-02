@@ -280,4 +280,3 @@ pub fn resolve_image(cue_path: &Path, sheet: &CueSheet) -> Result<PathBuf, Strin
     let directory = cue_path.parent().unwrap_or_else(|| Path::new("."));
     Ok(directory.join(name))
 }
-

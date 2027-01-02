@@ -550,4 +550,3 @@ pub fn restore_with_convolution(
     report.workers_used = engine.pool.observed_workers();
     Ok(report)
 }
-

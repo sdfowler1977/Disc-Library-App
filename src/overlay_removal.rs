@@ -1359,4 +1359,3 @@ pub fn remove_overlays(frames: &[LumaFrame], settings: &Settings) -> R<Removal> 
         frames: out,
     })
 }
-

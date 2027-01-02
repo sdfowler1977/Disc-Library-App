@@ -263,4 +263,3 @@ fn reader_audio_option(protocol: &str, idx: &serde_json::Value) -> R<String> {
         .ok_or("Missing audio channel")?;
     Ok(format!(":audio-track={channel}"))
 }
-

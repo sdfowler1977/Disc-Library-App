@@ -889,4 +889,3 @@ unsafe fn excess_map_neon(
         *slot = peak + excess / (q * q + 1.0).sqrt();
     }
 }
-

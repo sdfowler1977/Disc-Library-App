@@ -1253,4 +1253,3 @@ pub fn build_vaapi_av1_frame_header_obu(
     out.extend_from_slice(&payload);
     out
 }
-

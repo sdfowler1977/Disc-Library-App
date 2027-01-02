@@ -1120,4 +1120,3 @@ fn vc3_probe_operation(map: &Map<String, Value>, stop: Option<&AtomicBool>) -> R
         "report": vc3::vc3_encode_report(&infos, 0),
     }))
 }
-

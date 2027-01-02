@@ -264,4 +264,3 @@ pub fn assist_once(
     apply_to_basic(&mut settings.basic, suggestion)?;
     Ok(suggestion)
 }
-

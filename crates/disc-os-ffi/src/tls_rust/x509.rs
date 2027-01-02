@@ -860,4 +860,3 @@ pub(crate) fn verify_server_chain(
         Err("The peer certificate is not trusted".into())
     }
 }
-

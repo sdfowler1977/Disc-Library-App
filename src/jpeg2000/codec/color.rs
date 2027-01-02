@@ -290,4 +290,3 @@ pub fn inverse_ict(c0: &mut [f64], c1: &mut [f64], c2: &mut [f64]) {
         c2[i] = y + 1.772 * cb;
     }
 }
-

@@ -791,4 +791,3 @@ pub fn decode_alac_packets(magic_cookie: &[u8], packets: &[Vec<u8>]) -> Result<P
     track.bit_depth = bit_depth as u8;
     Ok(track)
 }
-

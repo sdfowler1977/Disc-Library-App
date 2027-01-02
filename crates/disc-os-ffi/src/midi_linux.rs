@@ -161,4 +161,3 @@ impl Output {
         self.file.write(bytes)
     }
 }
-

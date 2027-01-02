@@ -994,4 +994,3 @@ fn split_annex_b_hevc_nals(data: &[u8]) -> Vec<&[u8]> {
     }
     out
 }
-

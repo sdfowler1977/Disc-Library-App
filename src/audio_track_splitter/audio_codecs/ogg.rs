@@ -2616,4 +2616,3 @@ pub fn verify_ogg_vorbis(bytes: &[u8]) -> Result<(), String> {
     }
     Ok(())
 }
-

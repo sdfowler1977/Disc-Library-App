@@ -489,4 +489,3 @@ pub fn blend_over(dst: &mut Frame, src: &Frame, x: i32, y: i32) {
         }
     }
 }
-

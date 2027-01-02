@@ -608,4 +608,3 @@ pub fn operation(input: &Value, cancel: Option<&AtomicBool>) -> R<Value> {
     }
     Ok(result)
 }
-

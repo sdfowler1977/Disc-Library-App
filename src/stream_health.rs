@@ -3366,4 +3366,3 @@ fn read_usize_value(value: &Value, key: &str) -> R<usize> {
         .ok_or_else(|| format!("'{key}' must be a whole number"))?;
     usize::try_from(number).map_err(|_| format!("'{key}' does not fit"))
 }
-

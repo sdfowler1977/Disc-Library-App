@@ -7866,4 +7866,3 @@ pub fn cli_radio_capture(args: &[String]) -> R<String> {
     let resp = radio_capture_operation(&req)?;
     serde_json::to_string_pretty(&resp).map_err(|e| e.to_string())
 }
-

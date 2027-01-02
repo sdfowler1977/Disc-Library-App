@@ -122,4 +122,3 @@ pub fn scan_program_stream(source: &Path) -> R<PictureTimeline> {
     }
     Ok(scanner.finish())
 }
-

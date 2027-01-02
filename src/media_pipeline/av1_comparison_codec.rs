@@ -4820,4 +4820,3 @@ pub fn encode_av1_stream(
     }
     Ok((av1c, samples))
 }
-

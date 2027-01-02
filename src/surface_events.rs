@@ -523,4 +523,3 @@ pub fn test_reset_text_input_window() {
         s.ime = Input::default();
     });
 }
-

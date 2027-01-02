@@ -2757,4 +2757,3 @@ pub(crate) fn av1_tile_entry(tile: Av1TileEntry) -> [u8; 16] {
     entry[14] = 0xFF;
     entry
 }
-

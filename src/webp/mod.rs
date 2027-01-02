@@ -277,4 +277,3 @@ fn extended_header(width: usize, height: usize, alpha: bool) -> Vec<u8> {
     body.extend_from_slice(&((height as u32).saturating_sub(1) & 0x00ff_ffff).to_le_bytes()[..3]);
     body
 }
-

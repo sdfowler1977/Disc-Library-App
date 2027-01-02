@@ -1093,4 +1093,3 @@ pub fn program_gray_tail(
     let start = out.len().saturating_sub(wanted);
     Ok(out[start..].to_vec())
 }
-

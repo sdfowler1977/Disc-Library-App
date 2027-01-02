@@ -282,4 +282,3 @@ pub fn plan_request(fields: &Map<String, Value>) -> Result<Map<String, Value>, S
     }
     Ok(remap)
 }
-

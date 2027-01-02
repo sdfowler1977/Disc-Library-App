@@ -663,4 +663,3 @@ fn load_movie(path: &Path, budget: &BudgetGuard) -> R<LoadedInput> {
     );
     Ok(out)
 }
-

@@ -1201,4 +1201,3 @@ impl TemporalVsrState {
         synthesize_propagated_frame(cur_rgb, sw, sh, ow, oh, &self.anchor_detail, flow)
     }
 }
-

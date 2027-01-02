@@ -3518,4 +3518,3 @@ impl RistStreamSource {
         self.generation
     }
 }
-

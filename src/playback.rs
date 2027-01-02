@@ -1271,4 +1271,3 @@ pub fn capture(root: &Path, job: &Path, _exe: &Path) -> R<String> {
         stats.descrambled_sectors, stats.skipped_sectors
     ))
 }
-

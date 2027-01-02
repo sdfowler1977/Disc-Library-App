@@ -518,4 +518,3 @@ fn presentation_graphics_frames(
         })
         .collect()
 }
-

@@ -1916,4 +1916,3 @@ pub(crate) fn verify_after_save(output: &Path, reference: Reference<'_>, job: &s
     let root = resolve_queue_dir(&checks).ok()?;
     run_verification(fields, reference, output, job, new_id(output, &root), ms_now()).ok()
 }
-

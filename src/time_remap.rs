@@ -3840,4 +3840,3 @@ pub fn stretch_audio_layout(
     }
     Ok(out)
 }
-

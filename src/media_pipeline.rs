@@ -3693,4 +3693,3 @@ fn to_rgba(y: &[u8], u: &[u8], v: &[u8], width: usize, height: usize) -> Vec<u32
     }
     out
 }
-

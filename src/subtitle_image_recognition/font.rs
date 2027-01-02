@@ -1827,4 +1827,3 @@ pub fn match_glyph(observed: &ObservedGlyph, templates: &[Template]) -> GlyphMat
         candidates,
     }
 }
-

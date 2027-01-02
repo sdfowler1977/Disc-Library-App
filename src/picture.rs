@@ -10515,5 +10515,3 @@ fn adjust_offsets(bytes: &mut [u8], start: usize, end: usize, insert: usize, del
     }
     Ok(())
 }
-
-

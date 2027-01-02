@@ -989,4 +989,3 @@ pub fn dpapi_unprotect(cipher: &[u8]) -> Result<Vec<u8>, String> {
     };
     Ok(bytes)
 }
-

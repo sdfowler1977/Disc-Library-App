@@ -2522,4 +2522,3 @@ pub const SAVED_DEFAULT_FIELDS: [&str; 14] = [
     "bitrate_kbps",
     "audio_bitrate_kbps",
 ];
-

@@ -3099,4 +3099,3 @@ fn build_vaapi_rate_control_param(bitrate_bps: u32) -> VaEncMiscRateControl {
         va_reserved: [0; 2],
     }
 }
-

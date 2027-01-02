@@ -1323,4 +1323,3 @@ fn parse_tls12_certificate(body: &[u8]) -> Result<Vec<Vec<u8>>, String> {
 // ============================================================================
 // Pure-Rust TLS 1.3 Test Server (no external TLS library in unit tests)
 // ============================================================================
-

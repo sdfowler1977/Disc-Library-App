@@ -1804,4 +1804,3 @@ fn clock_text(elapsed: Duration) -> String {
     let total = elapsed.as_secs();
     format!("{:02}:{:02}", total / 60, total % 60)
 }
-

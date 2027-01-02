@@ -389,4 +389,3 @@ fn wave_header(
     out.extend_from_slice(&size.to_le_bytes());
     Ok(out)
 }
-

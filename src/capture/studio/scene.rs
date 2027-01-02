@@ -682,4 +682,3 @@ impl Layer {
         Ok(layer)
     }
 }
-

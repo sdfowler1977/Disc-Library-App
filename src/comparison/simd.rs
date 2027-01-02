@@ -31,4 +31,3 @@ fn rgb24_to_bgra_row(src_rgb: &[u8], dst_bgra: &mut [u8]) {
 fn absdiff_bytes_row(a: &[u8], b: &[u8], dst: &mut [u8]) {
     disc_os_ffi::simd::absdiff_bytes_row(a, b, dst);
 }
-

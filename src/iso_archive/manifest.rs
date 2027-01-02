@@ -480,4 +480,3 @@ pub fn empty_document() -> Map<String, Value> {
     map.insert("schema".into(), json!(SCHEMA));
     map
 }
-

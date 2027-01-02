@@ -16,8 +16,9 @@
 //!    while genuinely invalid options are refused, and removed ceilings stay absent.
 //! 7. `widget_diagnostics_pass` — the shipped binary's `--widget-diagnostics` passes
 //!    across all embedded widget and page declarations.
-//! 8. `tracked_markdown_and_repo_hygiene` — enforces at most two tracked `.md` files,
-//!    clean professional root layout, and zero tracked bloat/docs/test/agent junk.
+//! 8. `tracked_markdown_and_repo_hygiene` — enforces an exact root Markdown allowlist
+//!    (`README.md` plus optional `AGENTS.md`), clean professional root layout, and
+//!    zero tracked bloat/docs/test/agent junk.
 
 use std::collections::BTreeSet;
 use std::fs;
@@ -807,20 +808,40 @@ fn tracked_markdown_and_repo_hygiene() {
         .collect();
     assert!(!tracked.is_empty(), "repository must have tracked files");
 
-    // Hard cap: at most two tracked Markdown files across the entire repository.
+    // Exact root Markdown allowlist: README.md (required) plus at most one
+    // specifically named AI-agent install/use guide at the repository root.
+    // Any other Markdown file (including any Markdown file in a subdirectory
+    // or any other root filename) is rejected.
+    const ALLOWED_MARKDOWN_PATHS: &[&str] = &["README.md", "AGENTS.md"];
     let md_files: Vec<&String> = tracked
         .iter()
-        .filter(|p| p.to_ascii_lowercase().ends_with(".md"))
+        .filter(|p| {
+            let low = p.to_ascii_lowercase();
+            low.ends_with(".md") || low.ends_with(".markdown")
+        })
         .collect();
-    assert!(
-        md_files.len() <= 2,
-        "at most two tracked .md files are allowed (README.md plus at most one agent guide); found {}: {:?}",
-        md_files.len(),
-        md_files
-    );
     assert!(
         md_files.iter().any(|p| p.as_str() == "README.md"),
         "README.md must be tracked"
+    );
+    let disallowed_md: Vec<&String> = md_files
+        .iter()
+        .copied()
+        .filter(|p| !ALLOWED_MARKDOWN_PATHS.contains(&p.as_str()))
+        .collect();
+    assert!(
+        disallowed_md.is_empty(),
+        "only exact root Markdown paths {:?} are allowed; found disallowed tracked Markdown: {:?}",
+        ALLOWED_MARKDOWN_PATHS,
+        disallowed_md
+    );
+    assert!(
+        md_files.len() <= ALLOWED_MARKDOWN_PATHS.len(),
+        "at most {} tracked Markdown files are allowed ({:?}); found {}: {:?}",
+        ALLOWED_MARKDOWN_PATHS.len(),
+        ALLOWED_MARKDOWN_PATHS,
+        md_files.len(),
+        md_files
     );
 
     // Prohibited tracked directories and bloat paths.
@@ -855,11 +876,12 @@ fn tracked_markdown_and_repo_hygiene() {
         bad_paths.join("\n")
     );
 
-    // Professional root layout: only essential Rust project entries (plus optional single root .md guide).
+    // Professional root layout: only essential Rust project entries (plus optional AGENTS.md).
     let allowed_root: BTreeSet<&str> = [
         ".cargo",
         ".gitattributes",
         ".gitignore",
+        "AGENTS.md",
         "Cargo.lock",
         "Cargo.toml",
         "LICENSE",
@@ -872,10 +894,7 @@ fn tracked_markdown_and_repo_hygiene() {
     .collect();
     let unexpected_root: Vec<String> = top_level
         .into_iter()
-        .filter(|entry| {
-            !allowed_root.contains(entry.as_str())
-                && !(entry.to_ascii_lowercase().ends_with(".md") && md_files.len() <= 2)
-        })
+        .filter(|entry| !allowed_root.contains(entry.as_str()))
         .collect();
     assert!(
         unexpected_root.is_empty(),

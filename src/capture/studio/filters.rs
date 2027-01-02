@@ -404,4 +404,3 @@ pub fn fit_frame(frame: &Frame, target: (u32, u32), mode: FitMode) -> R<Frame> {
         }
     }
 }
-

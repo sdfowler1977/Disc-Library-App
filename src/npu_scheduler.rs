@@ -2085,4 +2085,3 @@ fn scheduler_geometry(tile: usize, halo: usize, width: u32, height: u32) -> R<(T
         .map_err(|_| "halo exceeds scheduler geometry".to_string())?;
     Ok((tile, halo))
 }
-

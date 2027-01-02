@@ -618,4 +618,3 @@ fn probe_ac3_elementary(path: &Path) -> R<Info> {
         audio: AUDIO_AC3,
     })
 }
-

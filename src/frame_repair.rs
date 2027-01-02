@@ -696,4 +696,3 @@ pub(crate) fn render_ai_gap_bridge(
         mean_bidirectional_mad,
     })
 }
-

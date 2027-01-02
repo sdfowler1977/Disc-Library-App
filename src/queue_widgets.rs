@@ -716,4 +716,3 @@ pub fn review_summary_lines(surface: &SceneQcSurface) -> Vec<String> {
         },
     ]
 }
-

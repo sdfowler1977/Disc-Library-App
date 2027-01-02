@@ -1282,4 +1282,3 @@ pub fn validate_default_field(field: &str, value: Value) -> Result<(), String> {
     DuckSettings::from_values(&Value::Object(object))?;
     Ok(())
 }
-

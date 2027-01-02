@@ -495,4 +495,3 @@ pub fn synthesis_norm_97(level: usize, orient: usize) -> f64 {
         NORMS[orient][9] * (2.0f64).powi((idx - 9) as i32)
     }
 }
-

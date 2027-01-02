@@ -321,4 +321,3 @@ fn video(root: &Path, path: &Path, stem: &str, tags: &mut MediaTags, fields: &mu
         }
     }
 }
-

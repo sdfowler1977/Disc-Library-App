@@ -266,4 +266,3 @@ fn normalize_sample(value: i32, bits: u16) -> f32 {
         _ => (f64::from(value) / 2147483648.0) as f32,
     }
 }
-

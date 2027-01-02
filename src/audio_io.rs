@@ -1797,4 +1797,3 @@ fn write_media_inner(
         video_preserved: expect_video,
     })
 }
-

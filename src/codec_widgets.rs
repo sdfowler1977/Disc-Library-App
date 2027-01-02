@@ -1182,4 +1182,3 @@ pub fn operation(
         "outcomes": outcomes,
     }))
 }
-

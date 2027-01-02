@@ -301,4 +301,3 @@ pub fn operation(request: &Value) -> R<Value> {
         )),
     }
 }
-

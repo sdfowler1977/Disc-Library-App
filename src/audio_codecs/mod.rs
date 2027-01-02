@@ -518,4 +518,3 @@ pub(crate) fn f32_to_i24(v: f32) -> i32 {
 pub(crate) fn i24_to_f32(v: i32) -> f32 {
     (f64::from(v) / 8_388_608.0) as f32
 }
-

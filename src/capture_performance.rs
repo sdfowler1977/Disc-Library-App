@@ -1863,4 +1863,3 @@ pub fn idle_thresholds_view() -> Value {
         },
     })
 }
-

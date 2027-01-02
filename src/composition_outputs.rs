@@ -1270,4 +1270,3 @@ pub fn operation(input: &Value, cancel: Option<&AtomicBool>) -> R<Value> {
     check(cancel)?;
     Ok(report)
 }
-

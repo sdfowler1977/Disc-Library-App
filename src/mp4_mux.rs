@@ -452,4 +452,3 @@ pub fn validate_ac3_file(path: &Path) -> R<Ac3Summary> {
     let data = fs::read(path).map_err(|e| format!("Read AC-3 file: {e}"))?;
     validate_ac3_bytes(&data)
 }
-

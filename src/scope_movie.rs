@@ -1125,4 +1125,3 @@ pub(crate) fn samples(
     }
     Ok(samples)
 }
-

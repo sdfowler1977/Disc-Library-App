@@ -1583,4 +1583,3 @@ pub fn decode_mp3_bytes(bytes: &[u8], path: &Path) -> Result<DecodedPcm, String>
         samples,
     })
 }
-

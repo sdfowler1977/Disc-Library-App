@@ -1078,4 +1078,3 @@ fn validate_upscale(mode: &str, target: Option<u32>) -> R<()> {
     }
     Ok(())
 }
-

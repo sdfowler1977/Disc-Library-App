@@ -2620,4 +2620,3 @@ fn pixels(request: &Value, name: &str, default: f32) -> R<f32> {
         Some(other) => Err(format!("{name} must be a number, got {other}")),
     }
 }
-

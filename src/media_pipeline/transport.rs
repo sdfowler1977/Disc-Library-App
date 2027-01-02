@@ -834,4 +834,3 @@ fn demux_inner(bytes: &[u8], prefix_only: bool) -> Result<Vec<Track>, String> {
     }
     Ok(result)
 }
-

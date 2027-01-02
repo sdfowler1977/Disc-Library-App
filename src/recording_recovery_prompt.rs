@@ -2958,4 +2958,3 @@ pub fn operation(input: &Value) -> Result<Value, String> {
         _ => list(),
     }
 }
-

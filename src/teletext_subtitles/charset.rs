@@ -214,4 +214,3 @@ pub(super) fn replacement(set: u8, mode: u8, data: u8) -> (char, Option<char>) {
         (base, None)
     }
 }
-

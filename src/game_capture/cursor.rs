@@ -51,4 +51,3 @@ pub fn draw(frame: &mut crate::screen_capture::frame::Frame, x: i32, y: i32) {
         }
     }
 }
-

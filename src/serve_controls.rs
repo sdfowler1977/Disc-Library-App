@@ -1036,4 +1036,3 @@ fn draw_switch(canvas: &mut Canvas, rect: Rect, on: bool) {
     let fill = if on { WHITE } else { SOFT };
     canvas.panel(knob + 2, rect.y + 2, rect.h - 4, rect.h - 4, (rect.h - 4) / 2, fill, fill);
 }
-

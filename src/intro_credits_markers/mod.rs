@@ -972,4 +972,3 @@ pub fn auto_skip_target(store: &MarkerStore, position_ms: u64, enabled: bool) ->
         })
         .map(|marker| marker.end_ms)
 }
-

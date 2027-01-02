@@ -492,4 +492,3 @@ pub fn operation(input: &Value) -> R<Value> {
         _ => Err("Choose list_sessions, start, stop or status.".into()),
     }
 }
-

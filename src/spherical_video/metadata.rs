@@ -384,4 +384,3 @@ pub fn read(path: &Path) -> Result<Option<Mapping>, String> {
     }
     parse(movie.as_slice(), aux)
 }
-

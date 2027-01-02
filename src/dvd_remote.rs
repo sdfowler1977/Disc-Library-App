@@ -2463,4 +2463,3 @@ fn optional_count(input: &Value, field: &str) -> Result<Option<u64>, String> {
             .ok_or_else(|| format!("{field} must be a whole number")),
     }
 }
-

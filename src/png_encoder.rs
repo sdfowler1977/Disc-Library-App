@@ -1488,4 +1488,3 @@ pub fn from_rgba16(width: u32, height: u32, rgba: &[u16]) -> R<Vec<u8>> {
     }
     Ok(out)
 }
-

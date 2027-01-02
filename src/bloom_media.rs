@@ -876,4 +876,3 @@ fn matroska(
     check(cancel)?;
     sink.finish()
 }
-

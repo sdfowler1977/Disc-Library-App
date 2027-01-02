@@ -215,4 +215,3 @@ fn bcd(byte: &u8) -> Option<u32> {
     }
     Some(high * 10 + low)
 }
-

@@ -5189,4 +5189,3 @@ impl SdiSurface {
             .unwrap_or(false)
     }
 }
-

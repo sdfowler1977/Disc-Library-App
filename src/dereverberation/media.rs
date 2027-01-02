@@ -568,4 +568,3 @@ fn matroska(
     }
     writer.finish_with_chapters(None, &meta.chapters)
 }
-

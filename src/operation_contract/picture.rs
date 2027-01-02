@@ -208,4 +208,3 @@ pub(super) fn schema_constraints(name: &str, schema: &mut Value) {
         schema["allOf"] = crate::net::beat_analysis_constraints();
     }
 }
-

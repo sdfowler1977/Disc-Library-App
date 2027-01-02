@@ -378,4 +378,3 @@ pub fn export_chapters(
     }
     Ok(vec![txt_path, json_path])
 }
-

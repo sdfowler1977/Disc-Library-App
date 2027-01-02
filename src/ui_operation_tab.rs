@@ -31826,4 +31826,3 @@ fn format_memory_budget_lines(
     lines.push((format!("Modules ({mod_count}): {mod_summary}"), SOFT, false));
     lines
 }
-

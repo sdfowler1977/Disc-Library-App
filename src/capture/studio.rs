@@ -1375,4 +1375,3 @@ pub fn resize_bgra_frame(src: &Frame, dst_w: u32, dst_h: u32, filter: &str) -> R
 // Device selection, the data directory and scheduler counters are
 // process-wide. Run only their owners in a fresh process so the suite
 // remains parallel and each owner still drives the real shared state.
-

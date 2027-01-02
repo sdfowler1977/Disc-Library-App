@@ -613,4 +613,3 @@ pub(crate) fn encode(
     }
     Ok(report)
 }
-

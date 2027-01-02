@@ -1658,4 +1658,3 @@ impl<Req: Send + 'static, Resp: Send + 'static> Drop for NpuBoundedSession<Req, 
         self.release_locks();
     }
 }
-

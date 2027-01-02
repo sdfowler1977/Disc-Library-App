@@ -409,4 +409,3 @@ fn guess_mime(data: &[u8]) -> Option<&'static str> {
     }
     None
 }
-

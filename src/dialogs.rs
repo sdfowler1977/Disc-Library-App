@@ -5213,4 +5213,3 @@ fn capture_engine_settings_from(
 fn capture_row_truthy(v: &str) -> bool {
     v == "true" || v == "1" || v.eq_ignore_ascii_case("on") || v.eq_ignore_ascii_case("yes")
 }
-

@@ -1520,4 +1520,3 @@ pub fn parse_cdda_cue_burn_plan(
     }
     Ok((report, entries))
 }
-

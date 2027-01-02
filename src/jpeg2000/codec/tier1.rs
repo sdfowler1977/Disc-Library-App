@@ -899,4 +899,3 @@ fn encode_cleanup_pass(
     }
     dist_red
 }
-

@@ -7854,5 +7854,3 @@ pub fn encode_av1_still_keyframe(
     coded.extend_from_slice(&frame_payload);
     Ok((av1c, coded))
 }
-
-

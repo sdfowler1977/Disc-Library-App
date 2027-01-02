@@ -997,4 +997,3 @@ pub fn configured_mode() -> Mode {
     mode.and_then(|name| Mode::parse(&name).ok())
         .unwrap_or(Mode::Preserve)
 }
-

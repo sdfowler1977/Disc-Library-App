@@ -3460,4 +3460,3 @@ pub fn write_scaled_mp4_output(
     writer.finish()?;
     Ok(reports)
 }
-

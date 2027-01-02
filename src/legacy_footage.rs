@@ -4287,4 +4287,3 @@ pub(crate) fn write_avi(
     }
     writer.finish()
 }
-

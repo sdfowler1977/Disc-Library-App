@@ -1195,4 +1195,3 @@ pub fn draw_text(
         pen_x += adv;
     }
 }
-

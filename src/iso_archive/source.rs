@@ -376,4 +376,3 @@ fn is_device_path(path: &Path, metadata: &std::fs::Metadata) -> bool {
     }
     false
 }
-

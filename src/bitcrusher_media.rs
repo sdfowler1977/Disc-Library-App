@@ -544,4 +544,3 @@ impl Drop for Stage {
         let _ = fs::remove_dir(&self.directory);
     }
 }
-

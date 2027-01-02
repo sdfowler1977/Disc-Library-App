@@ -348,4 +348,3 @@ pub fn probe(path: &Path) -> R<Info> {
         None => Err("The source is not one of the older formats".into()),
     }
 }
-

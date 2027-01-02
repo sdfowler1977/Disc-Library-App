@@ -737,4 +737,3 @@ pub fn shrink_to_fit(content_w: f32, content_h: f32, available_w: f32, available
     let fh = if content_h > 0.0 { available_h / content_h } else { 1.0 };
     fw.min(fh).max(0.0).min(1.0)
 }
-

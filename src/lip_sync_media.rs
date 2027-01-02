@@ -1837,4 +1837,3 @@ pub(super) fn operation(x: &Value, cancel: &AtomicBool) -> R<Value> {
     }
     Ok(report)
 }
-

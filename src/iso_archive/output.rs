@@ -255,4 +255,3 @@ pub fn resolve_destination(destination: &Path, name: &str) -> Result<PathBuf, St
     }
     Ok(built)
 }
-

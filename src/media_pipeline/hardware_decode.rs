@@ -1287,4 +1287,3 @@ pub fn configuration_parameter_sets(config: &[u8]) -> Option<Vec<Vec<u8>>> {
     }
     Some(units)
 }
-

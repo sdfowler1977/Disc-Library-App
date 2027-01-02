@@ -4779,4 +4779,3 @@ pub fn validate_request(action: &str, fields: &Map<String, Value>) -> R<()> {
     }
     Ok(())
 }
-

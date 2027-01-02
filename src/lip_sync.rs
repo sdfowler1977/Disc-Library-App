@@ -183,4 +183,3 @@ fn storage<T: Clone>(len: usize, value: T) -> R<Vec<T>> {
     data.resize(len, value);
     Ok(data)
 }
-

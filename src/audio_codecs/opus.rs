@@ -4219,4 +4219,3 @@ pub fn verify_ogg_opus(bytes: &[u8]) -> Result<(), String> {
     }
     Ok(())
 }
-

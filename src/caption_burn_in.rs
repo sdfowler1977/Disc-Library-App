@@ -7356,4 +7356,3 @@ pub fn operation_with_runtime(input: &Value, runtime: LiveRuntimeMode) -> R<Valu
         other => Err(format!("Unknown caption burn-in action {other}")),
     }
 }
-

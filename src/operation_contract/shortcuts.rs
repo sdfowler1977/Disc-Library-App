@@ -85,4 +85,3 @@ pub(super) fn properties(props: &mut Value) {
     props["source_wav"] = json!({"type":"string"});
     props["resource_mode"] = json!({"type":"string"});
 }
-

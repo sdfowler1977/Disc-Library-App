@@ -122,4 +122,3 @@ mod sys_windows {
         ) -> i32;
     }
 }
-

@@ -238,4 +238,3 @@ impl FrameSource for GameCaptureSource {
         Ok(None)
     }
 }
-

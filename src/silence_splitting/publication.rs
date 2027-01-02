@@ -147,4 +147,3 @@ pub(super) fn publish(
     }
     commit(&source, &mut items, overwrite, &check)
 }
-

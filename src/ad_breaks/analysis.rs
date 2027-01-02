@@ -738,5 +738,3 @@ pub(super) fn detect_binned(
     }
     (gaps, selected.into_values().collect())
 }
-
-

@@ -398,4 +398,3 @@ pub(crate) fn pcm(block: &Block) -> Vec<i16> {
         .map(|s| (s * 32768.0).round() as i16)
         .collect()
 }
-

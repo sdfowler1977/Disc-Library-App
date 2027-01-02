@@ -3073,4 +3073,3 @@ fn u64_from_le_bytes_slice(slice: &[u8], width: usize) -> u64 {
     buffer[..width.min(8)].copy_from_slice(&slice[..slice.len().min(8)]);
     u64::from_le_bytes(buffer)
 }
-

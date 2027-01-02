@@ -646,4 +646,3 @@ fn read_u24_be(payload: &[u8], pos: usize, err: &str) -> Result<usize, String> {
     let b = payload.get(pos..pos + TRACK_SIZE_U24_LEN).ok_or(err)?;
     Ok((usize::from(b[0]) << 16) | (usize::from(b[1]) << 8) | usize::from(b[2]))
 }
-

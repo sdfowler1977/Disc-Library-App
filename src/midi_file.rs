@@ -296,4 +296,3 @@ impl<'a> Reader<'a> {
         None
     }
 }
-

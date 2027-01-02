@@ -3822,4 +3822,3 @@ pub fn operation_json(text: &str, cancel: Option<&AtomicBool>) -> R<String> {
     let output = operation_inner(&input, cancel)?;
     Ok(output.to_compact_string())
 }
-

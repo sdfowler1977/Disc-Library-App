@@ -12812,4 +12812,3 @@ pub fn write_precision_matroska(
     sink.write_audio_tracks(audio_tracks)?;
     sink.finish()
 }
-

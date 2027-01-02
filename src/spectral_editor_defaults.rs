@@ -114,4 +114,3 @@ fn parse_f64(value: &Value, key: &str) -> Result<f64, String> {
         other => Err(format!("spectral_audio_editor: {key} must be a number, got {other}")),
     }
 }
-

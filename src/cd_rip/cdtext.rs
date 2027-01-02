@@ -474,4 +474,3 @@ fn classify(convention: Convention, raw_type: u8) -> PackKind {
         },
     }
 }
-

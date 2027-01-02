@@ -2062,5 +2062,3 @@ fn parse_sysfs_cache_size(raw: &str) -> Option<u64> {
 fn query_cpu_cache_domains() -> Vec<CpuCacheDomain> {
     Vec::new()
 }
-
-

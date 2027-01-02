@@ -1451,4 +1451,3 @@ pub(crate) fn operation(input: &Value) -> R<Value> {
         "fft_size":opt.fft_size,"frequency_scale":opt.frequency_scale,"colors":opt.colors,
         "background":background.is_some(),"bytes":bytes,"workers":workers}))
 }
-

@@ -1112,4 +1112,3 @@ pub fn parse_parameter_sets(units: &[&[u8]]) -> Result<H264ParameterSets, String
     }
     Ok(sets)
 }
-

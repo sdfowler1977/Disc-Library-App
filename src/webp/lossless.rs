@@ -754,4 +754,3 @@ pub(super) fn encode(
     writer.write_bits(0, 3);
     encode_stream(writer, pixels, width, height)
 }
-

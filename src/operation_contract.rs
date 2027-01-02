@@ -1522,4 +1522,3 @@ pub(crate) fn check(name: &str, request: &Value, defaults: bool) -> Result<(), S
     }
     validate(schema, request, name)
 }
-

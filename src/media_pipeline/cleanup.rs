@@ -2415,5 +2415,3 @@ fn sharpen(out: &mut Cleaned, width: usize, height: usize, strength: f64) {
         });
     }
 }
-
-

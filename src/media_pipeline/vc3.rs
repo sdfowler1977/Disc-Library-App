@@ -697,4 +697,3 @@ pub fn decode_frame(data: &[u8]) -> Result<DecodedVc3Frame, String> {
         cr,
     })
 }
-

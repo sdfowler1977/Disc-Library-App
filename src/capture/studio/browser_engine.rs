@@ -3728,4 +3728,3 @@ fn decode_base64(input: &str) -> Option<Vec<u8>> {
     }
     Some(out)
 }
-

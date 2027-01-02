@@ -1227,5 +1227,3 @@ pub fn select_default_audio_track<'a>(
 
     pool.into_iter().next()
 }
-
-

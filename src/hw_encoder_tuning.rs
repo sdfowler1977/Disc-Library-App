@@ -2220,4 +2220,3 @@ fn platform_adjustment_describe(adjustment: &Adjustment) -> String {
         ),
     }
 }
-

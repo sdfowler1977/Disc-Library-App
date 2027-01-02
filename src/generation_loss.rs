@@ -403,4 +403,3 @@ pub fn analyze(
     }
     Ok(analysis.report)
 }
-

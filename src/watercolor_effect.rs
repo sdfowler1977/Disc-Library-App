@@ -1674,4 +1674,3 @@ pub fn validate_defaults(input: &Value) -> R<()> {
     let settings = Settings::from_json(input)?;
     settings.validate()
 }
-

@@ -384,4 +384,3 @@ fn stage_still(
     stage_budget.check_disk(bytes.len() as u64, "staged still output")?;
     write_bytes_staged(path, &bytes)
 }
-

@@ -527,4 +527,3 @@ pub fn validate_shipped_declaration() -> Result<Value, BindingError> {
 
     Ok(document)
 }
-

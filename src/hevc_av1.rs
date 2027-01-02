@@ -2664,4 +2664,3 @@ pub fn check_av1_stream(data: &[u8], expected: &ExpectedPicture) -> Result<Check
     }
     Ok(Check { differences })
 }
-

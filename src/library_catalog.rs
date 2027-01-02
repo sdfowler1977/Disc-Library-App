@@ -2396,4 +2396,3 @@ pub(crate) fn modified_ns(meta: &fs::Metadata) -> i64 {
         .map(|d| d.as_nanos() as i64)
         .unwrap_or(0)
 }
-

@@ -1091,4 +1091,3 @@ fn stream_ordered_hardware_av1_frames_from(
         |idx, frame| on_frame(idx, frame),
     )
 }
-

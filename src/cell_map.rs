@@ -224,4 +224,3 @@ fn trailing_vts_exit<'a>(idx: &serde_json::Value, log: &'a str) -> Option<(&'a s
     }
     None
 }
-

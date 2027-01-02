@@ -1495,4 +1495,3 @@ fn refine_field_order(order: crate::vhs_restore::FieldOrder) -> line_refine::Fie
     }
 }
 // ---------------------------------------------------------------- tests
-
