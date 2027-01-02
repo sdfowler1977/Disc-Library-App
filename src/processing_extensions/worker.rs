@@ -19,7 +19,7 @@ use std::collections::BTreeMap;
 use std::io::{BufReader, Read, Write};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::mpsc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// The argument the product re-invokes itself with to host one extension.
 pub const WORKER_FLAG: &str = "--extension-worker";
@@ -27,6 +27,11 @@ pub const WORKER_FLAG: &str = "--extension-worker";
 /// The largest single message the protocol accepts, so a corrupt length
 /// cannot make a reader allocate without bound.
 const MAX_MESSAGE: usize = 512 * 1024 * 1024;
+
+/// Maximum time the host waits for a worker process to exit after sending
+/// `shutdown`, so a hang inside an extension's `close` callback cannot block
+/// the host indefinitely.
+const SHUTDOWN_DEADLINE_CAP: Duration = Duration::from_secs(2);
 
 /// What went wrong with one extension during a run.
 #[derive(Clone, Debug)]
@@ -209,14 +214,34 @@ impl ExtensionWorker {
         }
     }
 
-    /// Stops the worker and reaps it.
-    fn shutdown(&mut self) {
+    /// Stops the worker and reaps it within a bounded deadline, killing the
+    /// child if it does not exit before the deadline expires.
+    fn shutdown(&mut self, timeout: Duration) {
         if let Some(mut stdin) = self.stdin.take() {
             let _ = write_message(&mut stdin, json!({"command":"shutdown"}), &[]);
         }
         self.inbox = None;
         if let Some(mut child) = self.child.take() {
-            let _ = child.wait();
+            let deadline = Instant::now() + timeout.min(SHUTDOWN_DEADLINE_CAP);
+            loop {
+                match child.try_wait() {
+                    Ok(Some(_)) => return,
+                    Ok(None) => {
+                        let now = Instant::now();
+                        if now >= deadline {
+                            let _ = child.kill();
+                            let _ = child.wait();
+                            return;
+                        }
+                        std::thread::sleep(Duration::from_millis(5).min(deadline - now));
+                    }
+                    Err(_) => {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        return;
+                    }
+                }
+            }
         }
     }
 
@@ -296,7 +321,20 @@ fn open_worker(
         "parameters": parameter_block(extension, values),
     });
     if let Payload::Library = extension.manifest.payload {
-        header["library"] = json!(extension.manifest.library.clone().unwrap_or_default());
+        let library = extension
+            .manifest
+            .library
+            .as_deref()
+            .map(str::trim)
+            .unwrap_or("");
+        if library.is_empty() {
+            return Err(WorkerFault::new(format!(
+                "{} names no library",
+                extension.manifest.id
+            )));
+        }
+        let installed = super::installed_library_path(library);
+        header["library"] = json!(installed.to_string_lossy());
     }
     ready(worker.call(header, &[], timeout)?).map(|_| ())
 }
@@ -377,7 +415,7 @@ pub fn apply_video(
         if outcome.fault.is_some() {
             worker.kill();
         } else {
-            worker.shutdown();
+            worker.shutdown(timeout);
         }
         outcome.frames = processed;
         outcome.applied = applied;
@@ -474,7 +512,7 @@ fn run_stripe(
     if outcome.fault.is_some() {
         worker.kill();
     } else {
-        worker.shutdown();
+        worker.shutdown(timeout);
     }
     outcome.applied = applied;
     outcome
@@ -524,7 +562,7 @@ pub fn produce_frames(
             let blob = produce_one(&mut worker, extension, index, width, height, frame_rate, expected, timeout)?;
             frames[index] = Some(blob);
         }
-        worker.shutdown();
+        worker.shutdown(timeout);
         return Ok(FrameSequence {
             width,
             height,
@@ -570,7 +608,7 @@ pub fn produce_frames(
                             }
                         }
                     }
-                    worker.shutdown();
+                    worker.shutdown(timeout);
                     let _ = sender.send((slot, Ok(produced)));
                 });
             }
@@ -767,7 +805,7 @@ fn audio_stripe(
         Ok(reply) if reply.len() == blob.len() => {
             outcome.samples = unpack_samples(&reply);
             outcome.applied = 1;
-            worker.shutdown();
+            worker.shutdown(timeout);
         }
         Ok(reply) => {
             outcome.fault = Some(format!(
@@ -854,13 +892,19 @@ fn open_in_worker(header: &Value) -> (Value, Vec<u8>) {
             unsafe { ExtensionTable::read(exported) }
         }),
         "library" => {
-            let path = std::path::Path::new(
-                header
-                    .get("library")
-                    .and_then(Value::as_str)
-                    .unwrap_or(""),
-            );
-            match unsafe { library::load_table(path) } {
+            let raw = header
+                .get("library")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or("");
+            if raw.is_empty() {
+                return (
+                    json!({"status":"error","message":format!("{id} names no library")}),
+                    Vec::new(),
+                );
+            }
+            let path = super::installed_library_path(raw);
+            match unsafe { library::load_table(&path) } {
                 Ok(table) => Some(table),
                 Err(error) => return (json!({"status":"error","message":error}), Vec::new()),
             }
@@ -954,7 +998,7 @@ fn process_video_in_worker(header: &Value, blob: &[u8]) -> (Value, Vec<u8>) {
             format: PIXEL_FORMAT_RGBA8,
             index: header.get("index").and_then(Value::as_u64).unwrap_or(0),
             pts_nanos: header.get("pts_nanos").and_then(Value::as_i64).unwrap_or(0),
-            pixels: pixels.as_ptr(),
+            pixels: pixels.as_mut_ptr().cast_const(),
         };
         // SAFETY: the instance was opened through the table this process holds
         // and the frame buffer outlives the call.
@@ -1002,7 +1046,7 @@ fn process_audio_in_worker(header: &Value, blob: &[u8]) -> (Value, Vec<u8>) {
             format: SAMPLE_FORMAT_FLOAT32,
             frames: u64::from(frames),
             pts_nanos: header.get("pts_nanos").and_then(Value::as_i64).unwrap_or(0),
-            samples: samples.as_ptr(),
+            samples: samples.as_mut_ptr().cast_const(),
         };
         // SAFETY: the instance was opened through the table this process holds
         // and the sample buffer outlives the call.
@@ -1047,7 +1091,7 @@ fn produce_in_worker(header: &Value) -> (Value, Vec<u8>) {
             format: PIXEL_FORMAT_RGBA8,
             index: header.get("index").and_then(Value::as_u64).unwrap_or(0),
             pts_nanos: header.get("pts_nanos").and_then(Value::as_i64).unwrap_or(0),
-            pixels: pixels.as_ptr(),
+            pixels: pixels.as_mut_ptr().cast_const(),
         };
         // SAFETY: the instance was opened through the table this process holds
         // and the frame buffer outlives the call.

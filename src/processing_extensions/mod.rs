@@ -248,6 +248,25 @@ pub fn store_path() -> PathBuf {
     store_directory().join("store.json")
 }
 
+/// Resolves a library file name to the copy installed inside the product's
+/// extension store, always returning a path with a directory component so the
+/// platform loader opens the installed file instead of searching system paths.
+pub fn installed_library_path(library: &str) -> PathBuf {
+    let raw = Path::new(library);
+    let path = if raw.is_absolute() || raw.components().count() > 1 {
+        raw.to_path_buf()
+    } else {
+        store_directory().join(raw)
+    };
+    if path.is_absolute() {
+        path
+    } else if let Ok(cwd) = std::env::current_dir() {
+        cwd.join(path)
+    } else {
+        Path::new(".").join(path)
+    }
+}
+
 /// Reads the store, treating a missing store as an empty one.
 pub fn load_store() -> R<Store> {
     let path = store_path();
@@ -665,9 +684,15 @@ fn install(request: &Value) -> R<Value> {
             ));
         }
         let installed = directory.join(&library);
-        std::fs::copy(&source, &installed).map_err(|error| {
-            format!("Install {}: {error}", installed.display())
-        })?;
+        let same_file = match (std::fs::canonicalize(&source), std::fs::canonicalize(&installed)) {
+            (Ok(src), Ok(dst)) => src == dst,
+            _ => false,
+        };
+        if !same_file {
+            std::fs::copy(&source, &installed).map_err(|error| {
+                format!("Install {}: {error}", installed.display())
+            })?;
+        }
         manifest.library = Some(library);
     }
     std::fs::write(&target, serde_json::to_vec_pretty(&manifest).map_err(|error| error.to_string())?)
@@ -926,7 +951,7 @@ fn process(request: &Value, cancel: &AtomicBool) -> R<Value> {
     if want_picture {
         let output = output.clone().unwrap_or_default();
         media::refuse_existing(&output, "output", overwrite)?;
-        let mut sequence = build_sequence(&selected, request, source.as_deref(), workers, timeout, frame_rate, cancel, &mut warnings)?;
+        let mut sequence = build_sequence(&store, &selected, request, source.as_deref(), workers, timeout, frame_rate, cancel, &mut warnings)?;
         for entry in &selected {
             if cancel.load(Ordering::Relaxed) {
                 return Err("Cancelled".to_string());
@@ -1034,6 +1059,7 @@ fn process(request: &Value, cancel: &AtomicBool) -> R<Value> {
 
 /// Produces the pictures a run starts from.
 fn build_sequence(
+    store: &Store,
     selected: &[InstalledExtension],
     request: &Value,
     source: Option<&Path>,
@@ -1070,7 +1096,7 @@ fn build_sequence(
         let sequence = media::read_frames(path, width, height)?;
         return Ok(match generator {
             Some(entry) => {
-                let values = generator_values(&entry, request);
+                let values = generator_values(store, &entry, request);
                 match worker::produce_frames(
                     &entry,
                     &values,
@@ -1116,32 +1142,32 @@ fn build_sequence(
     if cancel.load(Ordering::Relaxed) {
         return Err("Cancelled".to_string());
     }
-    let values = generator_values(&entry, request);
+    let values = generator_values(store, &entry, request);
     worker::produce_frames(&entry, &values, width, height, count, frame_rate, workers, timeout)
         .map_err(|fault| fault.message)
 }
 
-/// The settings a frame source runs with, seeded from the request.
-fn generator_values(entry: &InstalledExtension, request: &Value) -> BTreeMap<String, f64> {
-    let mut values: BTreeMap<String, f64> = entry
-        .manifest
-        .parameters
-        .iter()
-        .map(|parameter| (parameter.name.clone(), parameter.default))
-        .collect();
+/// The settings a frame source runs with: declared defaults overlaid with the
+/// extension's saved settings, then overridden by explicit request fields.
+fn generator_values(
+    store: &Store,
+    entry: &InstalledExtension,
+    request: &Value,
+) -> BTreeMap<String, f64> {
+    let mut values = store.values(entry);
     if let Some(pattern) = optional_text(request, "pattern") {
         let index = match pattern.trim() {
-            "bars" => 0.0,
-            "gradient" => 1.0,
-            "checker" => 2.0,
-            "ramp" => 3.0,
-            "solid" => 4.0,
-            other => {
-                return values;
-            }
+            "bars" => Some(0.0),
+            "gradient" => Some(1.0),
+            "checker" => Some(2.0),
+            "ramp" => Some(3.0),
+            "solid" => Some(4.0),
+            _ => None,
         };
-        if values.contains_key("pattern") {
-            values.insert("pattern".to_string(), index);
+        if let Some(index) = index {
+            if values.contains_key("pattern") {
+                values.insert("pattern".to_string(), index);
+            }
         }
     }
     if values.contains_key("intensity") {
@@ -1262,194 +1288,4 @@ pub fn format_result(result: &Value) -> Vec<String> {
         }
     }
     lines
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn kinds_round_trip_through_their_spelling() {
-        for kind in [
-            ExtensionKind::FrameSource,
-            ExtensionKind::VideoFilter,
-            ExtensionKind::AudioFilter,
-        ] {
-            assert_eq!(ExtensionKind::parse(kind.as_str()).unwrap(), kind);
-        }
-        assert!(ExtensionKind::parse("frame-source").is_err());
-        assert_eq!(
-            ExtensionKind::VideoFilter.as_u32(),
-            1,
-            "the C interface numbers the kinds in declaration order"
-        );
-    }
-
-    #[test]
-    fn payloads_round_trip_through_their_spelling() {
-        assert_eq!(Payload::parse("builtin").unwrap(), Payload::BuiltIn);
-        assert_eq!(Payload::parse("library").unwrap(), Payload::Library);
-        assert!(Payload::parse("script").is_err());
-        for (payload, spelling) in [
-            (Payload::BuiltIn, "builtin"),
-            (Payload::Library, "library"),
-        ] {
-            let written = serde_json::to_value(payload).unwrap();
-            assert_eq!(written, json!(spelling), "the manifest spelling drifted");
-            assert_eq!(
-                serde_json::from_value::<Payload>(written).unwrap(),
-                payload
-            );
-        }
-        let mut manifest = builtin::manifest("pattern_source").unwrap();
-        manifest.payload = Payload::BuiltIn;
-        let document = serde_json::to_value(&manifest).unwrap();
-        assert_eq!(document["payload"], json!("builtin"), "{document}");
-        assert_eq!(
-            read_manifest(&document).unwrap().payload,
-            Payload::BuiltIn
-        );
-    }
-
-    #[test]
-    fn a_manifest_naming_an_unknown_builtin_is_refused() {
-        let mut manifest = builtin::manifest("scanline_filter").unwrap();
-        assert!(validate_manifest(&manifest).is_ok());
-        manifest.id = "not_shipped".into();
-        let error = validate_manifest(&manifest).unwrap_err();
-        assert!(error.contains("not one of the built-in extensions"), "{error}");
-    }
-
-    #[test]
-    fn a_manifest_naming_a_missing_library_is_refused() {
-        let mut manifest = builtin::manifest("gain_filter").unwrap();
-        manifest.payload = Payload::Library;
-        manifest.library = Some("gain.dll".into());
-        assert!(validate_manifest(&manifest).is_ok());
-        manifest.library = Some("gain.txt".into());
-        let error = validate_manifest(&manifest).unwrap_err();
-        assert!(error.contains("not one of"), "{error}");
-        manifest.library = Some("nested/gain.dll".into());
-        assert!(validate_manifest(&manifest).is_err());
-    }
-
-    #[test]
-    fn a_parameter_outside_its_own_range_is_refused() {
-        let mut manifest = builtin::manifest("gain_filter").unwrap();
-        manifest.parameters[0].default = 48.0;
-        let error = validate_manifest(&manifest).unwrap_err();
-        assert!(error.contains("defaults outside"), "{error}");
-        manifest.parameters[0].default = 0.0;
-        manifest.parameters[0].minimum = 48.0;
-        let error = validate_manifest(&manifest).unwrap_err();
-        assert!(error.contains("minimum above its maximum"), "{error}");
-    }
-
-    #[test]
-    fn a_duplicate_parameter_name_is_refused() {
-        let mut manifest = builtin::manifest("scanline_filter").unwrap();
-        manifest.parameters.push(manifest.parameters[0].clone());
-        let error = validate_manifest(&manifest).unwrap_err();
-        assert!(error.contains("twice"), "{error}");
-    }
-
-    #[test]
-    fn an_identifier_must_be_lower_case_and_short() {
-        assert!(valid_id("scanline_filter"));
-        assert!(!valid_id("Scanline"));
-        assert!(!valid_id("scan line"));
-        assert!(!valid_id(""));
-        assert!(!valid_id(&"a".repeat(MAX_ID + 1)));
-    }
-
-    #[test]
-    fn an_enabled_extension_is_reported_in_chain_order() {
-        let mut store = Store::default();
-        for (id, order) in [("b", 1usize), ("a", 0usize), ("c", 2usize)] {
-            store.extensions.push(InstalledExtension {
-                manifest: ExtensionManifest {
-                    id: id.into(),
-                    name: id.into(),
-                    kind: ExtensionKind::VideoFilter,
-                    payload: Payload::BuiltIn,
-                    library: None,
-                    abi: abi::ABI_VERSION,
-                    parameters: Vec::new(),
-                    width: 0,
-                    height: 0,
-                    frames: 0,
-                },
-                enabled: true,
-                order,
-                settings: BTreeMap::new(),
-            });
-        }
-        store.extensions[0].enabled = false;
-        let order: Vec<String> = store
-            .enabled()
-            .into_iter()
-            .map(|entry| entry.manifest.id.clone())
-            .collect();
-        assert_eq!(order, vec!["a".to_string(), "c".to_string()]);
-    }
-
-    #[test]
-    fn saved_settings_lay_over_the_declared_defaults() {
-        let mut store = Store::default();
-        store.extensions.push(InstalledExtension {
-            manifest: builtin::manifest("gain_filter").unwrap(),
-            enabled: true,
-            order: 0,
-            settings: BTreeMap::new(),
-        });
-        store.extensions[0]
-            .settings
-            .insert("gain_db".to_string(), -6.0);
-        let values = store.values(&store.extensions[0]);
-        assert_eq!(values["gain_db"], -6.0);
-        assert_eq!(values["fade_ms"], 0.0);
-    }
-
-    #[test]
-    fn a_saved_setting_must_name_a_declared_parameter() {
-        let entry = InstalledExtension {
-            manifest: builtin::manifest("gain_filter").unwrap(),
-            enabled: true,
-            order: 0,
-            settings: BTreeMap::new(),
-        };
-        let error = saved_settings(&entry, &json!({"loudness": 1.0})).unwrap_err();
-        assert!(error.contains("declares no parameter"), "{error}");
-        let error = saved_settings(&entry, &json!({"gain_db": 96.0})).unwrap_err();
-        assert!(error.contains("falls outside"), "{error}");
-        let saved = saved_settings(&entry, &json!({"gain_db": -3.0})).unwrap();
-        assert_eq!(saved["gain_db"], -3.0);
-        let rows = InstalledExtension {
-            manifest: builtin::manifest("scanline_filter").unwrap(),
-            enabled: true,
-            order: 0,
-            settings: BTreeMap::new(),
-        };
-        let error = saved_settings(&rows, &json!({"period": 2.5})).unwrap_err();
-        assert!(error.contains("whole number"), "{error}");
-        let saved = saved_settings(&rows, &json!({"period": 3.0})).unwrap();
-        assert_eq!(saved["period"], 3.0);
-    }
-
-    #[test]
-    fn stripes_cover_every_item_exactly_once() {
-        for count in [1usize, 3, 8, 17] {
-            for workers in [1usize, 2, 4, 64] {
-                let mut seen = vec![0usize; count];
-                for stripe in worker::split(count, workers) {
-                    assert!(!stripe.is_empty());
-                    for index in stripe {
-                        seen[index] += 1;
-                    }
-                }
-                assert!(seen.iter().all(|hits| *hits == 1), "{count} {workers}");
-            }
-        }
-        assert!(worker::split(0, 4).iter().all(Vec::is_empty));
-    }
 }

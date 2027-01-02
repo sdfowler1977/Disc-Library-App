@@ -136,6 +136,9 @@ impl ExtensionTable {
     /// # Safety
     /// `table` points at a live [`DiscExtensionAbi`] written by an extension.
     pub unsafe fn read(table: *const DiscExtensionAbi) -> Option<Self> {
+        if table.is_null() {
+            return None;
+        }
         let base = table as *const u8;
         let full = size_of::<DiscExtensionAbi>();
         // SAFETY: `table` points at a live table, so its header is readable.

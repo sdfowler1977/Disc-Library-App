@@ -10751,6 +10751,13 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
         .ok_or("Unknown operation")?;
     let mut fields = serde_json::from_str::<serde_json::Map<String, Value>>(built_in.2)
         .map_err(|e| e.to_string())?;
+    if !gui && name == "processing_extensions" {
+        // Frame-source extensions carry their own saved runtime settings in
+        // the extension store, so built-in defaults for `pattern` and
+        // `intensity` must not pre-populate `fields` and shadow saved values.
+        fields.remove("pattern");
+        fields.remove("intensity");
+    }
     let mut explicit = request
         .as_object()
         .ok_or("Expected an argument object")?
@@ -12018,6 +12025,19 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
                     // import let built-in codec/bitrate defaults stay implicit
                     // so explicit bitrate_kbps selects H.264 while default
                     // imports preserve the lossless b64a path.
+                    continue;
+                }
+                None if !gui
+                    && name == "processing_extensions"
+                    && matches!(field, "pattern" | "intensity")
+                    && matches!(origin, Origin::BuiltInDefault | Origin::ModePreset) =>
+                {
+                    // Frame-source extensions carry their own saved runtime
+                    // settings in the extension store, so built-in defaults for
+                    // `pattern` and `intensity` must not ride into a request
+                    // and overwrite saved values on the extension. Explicit
+                    // request fields or user-configured standing settings still
+                    // apply.
                     continue;
                 }
                 None if name == "library_playlists"

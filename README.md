@@ -309,6 +309,58 @@ MOV also accepts `h264`. Use `--settings-describe` to inspect the `slideshow.*`
 defaults and `--settings-set slideshow.duration_ms=5000` to change the hold time.
 Explicit request fields take priority over saved preferences.
 
+## Processing extensions
+
+Open **Operations → Processing extensions** to install, enable, order, configure, and run custom **frame sources**, **video filters**, and **audio filters**. Each extension runs in its own isolated worker process over a length-prefixed pipe protocol so a crash, hang, or invalid return value inside an extension terminates only that worker and leaves the rest of the run intact.
+
+Three built-in examples (`pattern_source`, `scanline_filter`, `gain_filter`) are compiled into the product against the same C ABI used by user libraries. A fresh store starts empty; install a built-in example by providing a one-line manifest such as `{"id":"pattern_source","payload":"builtin"}`. If `process` generates pictures with no frame source selected, it falls back to `pattern_source`.
+
+To install a user-supplied shared library, place the library file beside its manifest and run `install`:
+
+```json
+{
+  "id": "my_filter",
+  "name": "My filter",
+  "kind": "video_filter",
+  "payload": "library",
+  "library": "my_filter.so",
+  "abi": 1,
+  "parameters": [
+    {"name": "amount", "kind": "float", "default": 0.5, "minimum": 0.0, "maximum": 1.0,
+     "unit": "ratio", "description": "How far the effect is applied"}
+  ]
+}
+```
+
+Use a platform library suffix: `.so` or `.dylib` on Linux, `.dylib` or `.so` on macOS, and `.dll` on Windows. `install` copies both the manifest and library into `<data>/processing_extensions/`, and the worker loads the installed copy directly from that store directory so the extension keeps working after the original build folder is moved or removed.
+
+A library exports the C entry-point function:
+
+```c
+const struct DiscExtensionAbi *disc_extension_entry(void);
+```
+
+which returns a pointer to a `struct DiscExtensionAbi` table (`abi_version = 1`, `table_size = sizeof(struct DiscExtensionAbi)`, `kind` = `0` frame source / `1` video filter / `2` audio filter, `reserved[5]` zeroed, and optional `open`, `process_video`, `process_audio`, `produce_frame`, and `close` callbacks). For compatibility, libraries that export `disc_extension_entry` directly as a `struct DiscExtensionAbi` data symbol are also supported.
+
+```sh
+disc-library --processing-extensions list
+disc-library --processing-extensions install '{"manifest":"my_filter.json"}'
+disc-library --processing-extensions enable '{"id":"my_filter"}'
+disc-library --processing-extensions order '{"ids":["pattern_source","my_filter"]}'
+disc-library --processing-extensions save '{"id":"my_filter","parameters":{"amount":0.75}}'
+disc-library --processing-extensions process '{"ids":["pattern_source","my_filter"],"output":"filtered.discri","width":640,"height":360,"frames":16}'
+```
+
+The served `processing_extensions` tool accepts the same JSON object directly or under `input` (default `action` is `list`). Saved per-extension runtime settings (including frame-source parameters) apply by default; explicit request fields or user-configured standing preferences (`--settings-set processing_extensions.workers=4`) override them. `workers` defaults to `0` (all available cores). The per-call worker budget `timeout_ms` defaults to `30000` (30 seconds), and worker shutdown is also bounded (capped at 2 seconds or `timeout_ms`, whichever is shorter) so a hang inside `close` cannot block the host.
+
+In a `process` result, `extensions` reports one entry per **video filter** and **audio filter** that ran; a frame source supplies the starting picture sequence (reported under `picture`, with any fallback noted in `warnings`) rather than adding an `extensions` entry. Filter states are:
+
+- **`applied`** — the filter processed the frames or audio block.
+- **`bypassed`** — the filter completed without a fault but left frames or samples unchanged.
+- **`faulted`** — the worker failed to load, crashed, timed out, or returned an error or mismatched size (including an unimplemented entry point); `message` reports the reason, the input passes through unchanged, and the run still exits `0` when output is produced.
+
+Disabled extensions omitted from `ids` are listed under `skipped` and do not run. Explicitly naming a disabled extension in `ids` overrides its disabled flag and runs it. Pictures are written as raw RGBA8 sequences with a `DISCRGBA` header; sound is written as a 24-bit PCM WAVE file preserving the source's sample rate and channel count.
+
 ## Quick Build & Verification
 
 See **[Build.md](Build.md)** for Windows and Linux build, cross-compilation, and test commands.
