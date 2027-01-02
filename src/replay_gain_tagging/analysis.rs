@@ -4,7 +4,8 @@ use super::{check, AtomicBool, R};
 use crate::audio_mastering::Soundtrack;
 use crate::loudness_normalizer::{gate_integrated_powers, KWeighting, MeasureSettings};
 use disc_library::audio_restoration::{
-    interpolation_phases, measurement_weights_for, OVERSAMPLE_HALF,
+    interpolation_phases, measurement_weights_for, undocumented_measurement_weights,
+    OVERSAMPLE_HALF,
 };
 use std::thread;
 
@@ -15,26 +16,60 @@ fn sample(track: &Soundtrack, index: usize) -> f64 {
     }
 }
 
-fn weights(track: &Soundtrack, vorbis: bool) -> R<Vec<f64>> {
+/// How one track's channels were weighted for a measurement.
+pub(super) struct Weighting {
+    /// One weight per measured channel, in decoded channel order.
+    pub weights: Vec<f64>,
+    /// Some when the file declared no usable channel layout and the
+    /// measurement therefore weighted every channel equally: the channel
+    /// count and the weight each of those channels received.
+    pub undocumented: Option<(usize, f64)>,
+}
+
+fn weights(track: &Soundtrack, vorbis: bool, undocumented: &str) -> R<Weighting> {
     if let Some(mask) = track
         .channel_mask
         .filter(|v| v.count_ones() as usize == track.channels)
     {
-        return Ok((0..32)
+        let weights = (0..32)
             .filter(|i| mask & (1 << i) != 0)
             .map(|i| match i {
                 3 => 0.0, // LFE
                 4 | 5 | 8 | 9 | 10 => 1.41,
                 _ => 1.0,
             })
-            .collect());
+            .collect();
+        return Ok(Weighting {
+            weights,
+            undocumented: None,
+        });
     }
-    let mut weights = measurement_weights_for(track.channels, None)?;
-    if vorbis && matches!(track.channels, 6..=8) {
-        // Vorbis puts LFE after the surrounds.
-        weights[3..].rotate_left(1);
+    let published = measurement_weights_for(track.channels, None);
+    match published {
+        Ok(mut weights) => {
+            if vorbis && matches!(track.channels, 6..=8) {
+                // Vorbis puts LFE after the surrounds.
+                weights[3..].rotate_left(1);
+            }
+            return Ok(Weighting {
+                weights,
+                undocumented: None,
+            });
+        }
+        Err(error) if undocumented == super::REQUIRE_LAYOUT => return Err(error),
+        Err(_) => {}
     }
-    Ok(weights)
+    // A layout the header never names has no documented surround and no
+    // named LFE, so nothing in it is down-weighted or excluded. Past the
+    // published 1–8 order `measurement_weights_for` answers with an error
+    // rather than a fabricated weight; refusing the file there lost a
+    // measurement that used to succeed, and dropping its unnamed channels
+    // would understate its loudness, so every one of them counts once.
+    let channels = track.channels;
+    Ok(Weighting {
+        weights: undocumented_measurement_weights(channels),
+        undocumented: Some((channels, 1.0)),
+    })
 }
 
 #[derive(Default)]
@@ -45,6 +80,10 @@ pub(super) struct Program {
     tail: f64,
     pub peak: f64,
     pub threads: usize,
+    /// Some when the measured track declared no usable channel layout and
+    /// every one of its channels was weighted 1.0: the channel count and
+    /// that weight.
+    pub undocumented: Option<(usize, f64)>,
     layout: Option<(u32, usize, Option<u32>, bool)>,
     filters: Vec<KWeighting>,
 }
@@ -141,14 +180,19 @@ impl Program {
         vorbis: bool,
         true_peak: bool,
         workers: usize,
+        undocumented_channels: &str,
         cancel: &AtomicBool,
     ) -> R<Program> {
-        let weights = weights(track, vorbis)?;
+        let Weighting {
+            weights,
+            undocumented,
+        } = weights(track, vorbis, undocumented_channels)?;
         let phases = true_peak.then(interpolation_phases);
         let frames = track.frames();
         let threads = workers;
         let mut result = Program {
             threads,
+            undocumented,
             ..Program::default()
         };
         // An album is measured as one continuous program. Reuse the per-track

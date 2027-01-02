@@ -269,6 +269,8 @@ pub struct BasicSettings {
     pub max_minutes: u32,
     /// Upscale target height in pixels; None keeps the captured resolution.
     pub upscale_target: Option<u32>,
+    /// Output resolution scaling mode (`source`, `fit`, `fill`, `stretch`, `upscale`).
+    pub scaling_mode: String,
     /// The average video rate in kilobits a second. Any positive rate works.
     pub video_bitrate_kbps: u32,
     /// The compressed picture codec: "auto", "h264", "hevc", "av1", "vp8", etc.
@@ -329,6 +331,7 @@ impl Default for BasicSettings {
             silent_seconds: 10,
             max_minutes: 0,
             upscale_target: None,
+            scaling_mode: "stretch".to_owned(),
             video_bitrate_kbps: 8_000,
             video_codec: "h264".to_owned(),
             video_codec_explicit: false,
@@ -390,6 +393,8 @@ pub struct StudioSettings {
     /// positive even height works; the machine and the encoder bound it.
     pub output_height: u32,
     pub upscale_target: Option<u32>,
+    /// Output resolution scaling mode (`source`, `fit`, `fill`, `stretch`, `upscale`).
+    pub scaling_mode: String,
     pub camera_effects: bool,
     pub mic_effects: bool,
     /// SDI device selection by the name the driver reports; empty means the
@@ -457,6 +462,7 @@ impl Default for StudioSettings {
             container: "mp4".to_owned(),
             output_height: 1_080,
             upscale_target: None,
+            scaling_mode: "stretch".to_owned(),
             camera_effects: true,
             mic_effects: true,
             sdi_device: String::new(),
@@ -583,6 +589,9 @@ impl EngineSettings {
         if let Some(target) = b.upscale_target {
             out.push_str(&format!("cap.basic.upscale={target}\n"));
         }
+        if b.scaling_mode != "stretch" {
+            out.push_str(&format!("cap.basic.scaling_mode={}\n", b.scaling_mode));
+        }
         out.push_str(&format!("cap.basic.video_kbps={}\n", b.video_bitrate_kbps));
         out.push_str(&format!("cap.basic.video_codec={}\n", b.video_codec));
         if b.video_codec_explicit {
@@ -625,6 +634,9 @@ impl EngineSettings {
         out.push_str(&format!("cap.adv.output_height={}\n", a.output_height));
         if let Some(target) = a.upscale_target {
             out.push_str(&format!("cap.adv.upscale={target}\n"));
+        }
+        if a.scaling_mode != "stretch" {
+            out.push_str(&format!("cap.adv.scaling_mode={}\n", a.scaling_mode));
         }
         out.push_str(&format!("cap.adv.video_codec={}\n", a.video_codec));
         if a.video_codec_explicit {
@@ -734,6 +746,11 @@ impl EngineSettings {
                     self.basic.max_minutes = v.parse().unwrap_or(self.basic.max_minutes)
                 }
                 "cap.basic.upscale" => self.basic.upscale_target = v.parse().ok(),
+                "cap.basic.scaling_mode" => {
+                    if !v.is_empty() {
+                        self.basic.scaling_mode = v.to_owned();
+                    }
+                }
                 "cap.basic.video_kbps" => {
                     self.basic.video_bitrate_kbps =
                         v.parse().unwrap_or(self.basic.video_bitrate_kbps)
@@ -789,6 +806,11 @@ impl EngineSettings {
                     self.studio.output_height = v.parse().unwrap_or(self.studio.output_height)
                 }
                 "cap.adv.upscale" => self.studio.upscale_target = v.parse().ok(),
+                "cap.adv.scaling_mode" => {
+                    if !v.is_empty() {
+                        self.studio.scaling_mode = v.to_owned();
+                    }
+                }
                 "cap.adv.video_codec" => self.studio.video_codec = v.to_owned(),
                 "cap.adv.video_codec_explicit" => {
                     self.studio.video_codec_explicit = parse_truthy(v)
@@ -880,8 +902,28 @@ impl EngineSettings {
         }
         validate_upscale("basic", self.basic.upscale_target)?;
         validate_upscale("studio", self.studio.upscale_target)?;
+        for (mode, sm) in [
+            ("basic", self.basic.scaling_mode.as_str()),
+            ("studio", self.studio.scaling_mode.as_str()),
+        ] {
+            if !matches!(sm, "source" | "fit" | "fill" | "stretch" | "upscale") {
+                return Err(format!(
+                    "The {mode} scaling mode must be source, fit, fill, stretch, or upscale, not {sm:?}"
+                ));
+            }
+        }
         if self.studio.output_height == 0 || self.studio.output_height % 2 != 0 {
             return Err("The studio output height must be a positive even number".into());
+        }
+        for (mode, bf) in [("basic", self.basic.bframes), ("studio", self.studio.bframes)] {
+            // Bounded by the unsigned 8-bit encoder field (`u8::MIN..=u8::MAX`, 0..=255)
+            // in `ContainerEncodeOptions::bframes` and `H264Config::b_frames`.
+            if bf > u32::from(u8::MAX) {
+                return Err(format!(
+                    "The {mode} bframes value {bf} is outside the 0..={} u8 encoder field range",
+                    u8::MAX
+                ));
+            }
         }
         if self.basic.video_bitrate_kbps == 0 {
             return Err("The basic video bitrate must be positive".into());

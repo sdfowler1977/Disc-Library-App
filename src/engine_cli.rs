@@ -2523,6 +2523,9 @@ pub(crate) fn validate_strict_operation_fields(
         "scene_collections" => {
             crate::scene_collections::validate_request_object(fields)?;
         }
+        "custom_capture_profiles" => {
+            crate::custom_capture_profiles::validate_request_object(fields)?;
+        }
         "bmp_sequence" => {
             let action = match fields.get("action") {
                 None => "export",
@@ -7174,6 +7177,7 @@ pub fn operation_arguments(name: &str, args: &[String]) -> R<String> {
             | "jpeg2000"
             | "live_chapter_markers"
             | "scene_collections"
+            | "custom_capture_profiles"
             | "studio_compositor"
             | "scene_cut"
             | "combing_detection"
@@ -8099,6 +8103,9 @@ fn operation_defaults_inner(
     if name == "audio_declipping" {
         crate::audio_declipping_media::validate_defaults(&values)?;
     }
+    if name == "four_xa_audio_import" {
+        crate::four_xa_media::validate_defaults(&values)?;
+    }
     if name == "audio_dereverberation" {
         crate::dereverberation::validate_defaults(&values)?;
     }
@@ -8110,6 +8117,9 @@ fn operation_defaults_inner(
     }
     if name == "ircam_audio_import" {
         crate::ircam_audio_import::validate_defaults(&values)?;
+    }
+    if name == "caf_audio_import" {
+        crate::caf_audio_import::validate_defaults(&values)?;
     }
     if name == "au_import" {
         crate::au_import::validate_defaults(&values)?;
@@ -8396,6 +8406,9 @@ fn operation_defaults_inner(
     if name == "scene_collections" {
         crate::scene_collections::validate_saved_defaults(&values)?;
     }
+    if name == "custom_capture_profiles" {
+        crate::custom_capture_profiles::validate_defaults(&values)?;
+    }
     if name == "scene_cut" {
         crate::scene_cut::validate_defaults(&values)?;
     }
@@ -8532,7 +8545,7 @@ fn operation_defaults_inner(
             }
         }
     }
-    if !matches!(name, "restore_presets" | "scene_collections" | "disc_mastering"
+    if !matches!(name, "restore_presets" | "scene_collections" | "custom_capture_profiles" | "disc_mastering"
         | "audio_track_splitter" | "audio_stem_separation" | "output_projector" | "layout_scaling"
         | "vhs_calibration" | "vhs_restore" | "legacy_intake" | "workload_scheduler"
         | "accel_kernels" | "premiere_ingest")
@@ -9001,6 +9014,11 @@ pub fn operation_cancellable(
             let x = operation_input(name, input, false)?;
             crate::audio_declipping_media::operation(&x, Some(cancel))
         }
+        "four_xa_audio_import" => {
+            sync_memory_budget_settings()?;
+            let x = operation_input(name, input, false)?;
+            crate::four_xa_media::operation(&x, Some(cancel))
+        }
         "audio_dereverberation" => {
             sync_memory_budget_settings()?;
             let x = operation_input(name, input, false)?;
@@ -9071,6 +9089,10 @@ pub fn operation_cancellable(
             let x = operation_input(name, input, false)?;
             crate::ircam_audio_import::operation(&x, cancel)
         }
+        "caf_audio_import" => {
+            let x = operation_input(name, input, false)?;
+            crate::caf_audio_import::operation(&x, cancel)
+        }
         "combing_detection" => {
             sync_memory_budget_settings()?;
             let x = operation_input(name, input, false)?;
@@ -9117,12 +9139,76 @@ pub fn operation_cancellable(
             let x = operation_input(name, input, false)?;
             crate::tga_sequence::operation_with_cancel(&x, Some(cancel))
         }
+        "playback_preview_thumbnails" => {
+            sync_memory_budget_settings()?;
+            let x = operation_input(name, input, false)?;
+            playback_preview_thumbnails_operation(&x, Some(cancel))
+        }
         _ => execute_operation(name, input, false, None),
     }
 }
 
 pub fn gui_operation(name: &str, input: &str) -> R<Value> {
     execute_operation(name, input, true, None)
+}
+
+fn host_value_to_preview_json(value: &Value) -> crate::playback_preview_thumbnails::JsonValue {
+    use crate::playback_preview_thumbnails::JsonValue;
+    match value {
+        Value::Null => JsonValue::Null,
+        Value::Bool(flag) => JsonValue::Bool(*flag),
+        Value::Number(number) => {
+            if let Some(u) = number.as_u64() {
+                JsonValue::UInt(u)
+            } else if let Some(i) = number.as_i64() {
+                JsonValue::Int(i)
+            } else if let Some(f) = number.as_f64().filter(|n| n.is_finite()) {
+                JsonValue::Float(f)
+            } else {
+                JsonValue::Null
+            }
+        }
+        Value::String(text) => JsonValue::String(text.clone()),
+        Value::Array(items) => {
+            JsonValue::Array(items.iter().map(host_value_to_preview_json).collect())
+        }
+        Value::Object(entries) => JsonValue::Object(
+            entries
+                .iter()
+                .map(|(k, v)| (k.clone(), host_value_to_preview_json(v)))
+                .collect(),
+        ),
+    }
+}
+
+fn preview_json_to_host_value(value: crate::playback_preview_thumbnails::JsonValue) -> Value {
+    use crate::playback_preview_thumbnails::JsonValue;
+    match value {
+        JsonValue::Null => Value::Null,
+        JsonValue::Bool(flag) => Value::Bool(flag),
+        JsonValue::UInt(u) => Value::from(u),
+        JsonValue::Int(i) => Value::from(i),
+        JsonValue::Float(f) => Value::from(f),
+        JsonValue::String(text) => Value::String(text),
+        JsonValue::Array(items) => {
+            Value::Array(items.into_iter().map(preview_json_to_host_value).collect())
+        }
+        JsonValue::Object(entries) => Value::Object(
+            entries
+                .into_iter()
+                .map(|(k, v)| (k, preview_json_to_host_value(v)))
+                .collect(),
+        ),
+    }
+}
+
+pub(crate) fn playback_preview_thumbnails_operation(
+    fields: &Value,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
+) -> R<Value> {
+    let request = host_value_to_preview_json(fields);
+    let response = crate::playback_preview_thumbnails::operation_value(&request, cancel)?;
+    Ok(preview_json_to_host_value(response))
 }
 
 pub(crate) fn teleprompter_operation(
@@ -9429,6 +9515,10 @@ pub(crate) fn ircam_panel_defaults() -> R<Value> {
     merged_operation_fields("ircam_audio_import", &json!({}), true, true)
 }
 
+pub(crate) fn caf_panel_defaults() -> R<Value> {
+    merged_operation_fields("caf_audio_import", &json!({}), true, true)
+}
+
 pub(crate) fn keyframe_panel_defaults() -> R<Value> {
     merged_operation_fields("keyframe_restoration", &json!({}), true, true)
 }
@@ -9618,6 +9708,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
             | "jpeg2000"
             | "live_chapter_markers"
             | "scene_collections"
+            | "custom_capture_profiles"
             | "studio_compositor"
             | "scene_cut"
             | "beat_analysis"
@@ -9753,6 +9844,14 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
             .and_then(Value::as_str)
             .unwrap_or("export");
         let allowed = crate::dds_sequence::allowed_fields_for_action(action)?;
+        fields.retain(|key, _| allowed.contains(&key.as_str()));
+        Some(allowed)
+    } else if name == "custom_capture_profiles" {
+        let action = explicit
+            .get("action")
+            .and_then(Value::as_str)
+            .unwrap_or("list");
+        let allowed = crate::custom_capture_profiles::allowed_fields_for_action(action)?;
         fields.retain(|key, _| allowed.contains(&key.as_str()));
         Some(allowed)
     } else if name == "composition_outputs" {
@@ -10117,6 +10216,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
                 | "audio_phaser"
                 | "audio_stereo_widening"
                 | "ircam_audio_import"
+                | "caf_audio_import"
                 | "audio_tremolo"
                 | "wave64_import"
                 | "au_import"
@@ -10124,6 +10224,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
                 | "portable_device_transfer"
                 | "bloom_effect"
                 | "audio_declipping"
+                | "four_xa_audio_import"
                 | "watch_state"
                 | "subtitle_search"
                 | "dvd_nav"
@@ -10174,6 +10275,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
             name,
             "scene_collections"
                 | "delivery_presets"
+                | "custom_capture_profiles"
                 | "ab_compare"
                 | "audio_track_splitter"
                 | "audio_stem_separation"
@@ -10253,6 +10355,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
                 | "loudness_normalizer"
                 | "audio_reverb"
                 | "surround_upmix"
+                | "custom_capture_profiles"
                 | "subtitle_alignment"
                 | "flanger_effect"
                 | "spectral_audio_editor"
@@ -10291,6 +10394,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
                 "loudness_normalizer" => crate::loudness_normalizer::SAVED_DEFAULT_FIELDS,
                 "audio_reverb" => crate::audio_reverb::SAVED_DEFAULT_FIELDS,
                 "surround_upmix" => crate::surround_upmix::SAVED_DEFAULT_FIELDS,
+                "custom_capture_profiles" => crate::custom_capture_profiles::SAVED_DEFAULT_FIELDS,
                 "subtitle_alignment" => crate::subtitle_alignment::SAVED_DEFAULT_FIELDS,
                 "flanger_effect" => crate::flanger_effect::SAVED_DEFAULT_FIELDS,
                 "spectral_audio_editor" => crate::spectral_audio_editor::SAVED_DEFAULT_FIELDS,
@@ -10328,6 +10432,9 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
             }
             if name == "surround_upmix" {
                 crate::surround_upmix::validate_defaults(&saved_map)?;
+            }
+            if name == "custom_capture_profiles" {
+                crate::custom_capture_profiles::validate_defaults(&saved_map)?;
             }
             if name == "subtitle_alignment" {
                 crate::subtitle_alignment::validate_defaults(&saved_map)?;
@@ -10517,6 +10624,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
         "tiff_sequence_export" => Some("tiff_sequence."),
         "cineon_sequence_export" => Some("cineon_sequence_export."),
         "contact_sheet" => Some("contact_sheet."),
+        "playback_preview_thumbnails" => Some("playback_preview_thumbnails."),
         "hdr_metadata" => Some("hdr_metadata."),
         "webp_sequence" => Some("webp_sequence."),
         "jpeg_sequence" => Some("jpeg_sequence."),
@@ -11573,6 +11681,7 @@ fn run_operation_inner(
         "tiff_sequence_export" => crate::tiff_sequence::operation(&x),
         "cineon_sequence_export" => crate::film_log_sequence::operation(&x),
         "contact_sheet" => crate::contact_sheet::operation(&x),
+        "playback_preview_thumbnails" => playback_preview_thumbnails_operation(&x, None),
         "watch_state" if x["action"] == "library" => {
             let catalog = library_catalog::Catalog::open(&library_catalog_config().catalog_dir)?;
             crate::watch_state::operation_with_catalog(
@@ -11631,6 +11740,7 @@ fn run_operation_inner(
         "frame_interpolation" => sound::operation(name, &x),
         "ab_compare" => comparison::operation(&x),
         "scene_collections" => scene_collections_operation(&x),
+        "custom_capture_profiles" => crate::custom_capture_profiles::operation(&x),
         "scene_cut" => crate::scene_cut::operation(&x),
         "combing_detection" => crate::combing_video::operation(&x, &Default::default(), None),
         "silence_splitting" => crate::silence_splitting::operation(&x, None),
@@ -11702,6 +11812,10 @@ fn run_operation_inner(
             sync_memory_budget_settings()?;
             crate::audio_declipping_media::operation(&x, crate::net::operation_token().as_deref())
         }
+        "four_xa_audio_import" => {
+            sync_memory_budget_settings()?;
+            crate::four_xa_media::operation(&x, crate::net::operation_token().as_deref())
+        }
         "audio_dereverberation" => {
             sync_memory_budget_settings()?;
             crate::dereverberation::operation(&x, crate::net::operation_token().as_deref())
@@ -11714,6 +11828,9 @@ fn run_operation_inner(
             &x, &std::sync::atomic::AtomicBool::new(false),
         ),
         "ircam_audio_import" => crate::ircam_audio_import::operation(
+            &x, &std::sync::atomic::AtomicBool::new(false),
+        ),
+        "caf_audio_import" => crate::caf_audio_import::operation(
             &x, &std::sync::atomic::AtomicBool::new(false),
         ),
         "audio_tremolo" => {
