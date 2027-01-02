@@ -1513,6 +1513,8 @@ fn stage_iso_files(
     stage: &Path,
     files: &std::collections::BTreeMap<String, (u32, u64, String)>,
 ) -> R<PathBuf> {
+    use crate::disc_mastering::iso_udf::{safe_image_component, safe_image_path};
+
     // Validate the entire map before creating anything. DVD names are ASCII,
     // and the uppercase spelling is the lookup spelling used by the reader.
     let mut selected = Vec::new();
@@ -1523,48 +1525,17 @@ fn stage_iso_files(
         if !first.eq_ignore_ascii_case("VIDEO_TS") {
             continue;
         }
+        safe_image_path(name).map_err(|e| format!("Unsafe VIDEO_TS path {name:?}: {e}"))?;
         let segments: Vec<_> = parts.collect();
         if segments.is_empty() {
             continue;
         }
         for segment in &segments {
-            if segment.is_empty()
-                || *segment == "."
-                || *segment == ".."
-                || segment.ends_with('.')
-                || !segment
-                    .bytes()
-                    .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'.' | b'-'))
-                || matches!(
-                    segment
-                        .split('.')
-                        .next()
-                        .unwrap_or("")
-                        .to_ascii_uppercase()
-                        .as_str(),
-                    "CON"
-                        | "PRN"
-                        | "AUX"
-                        | "NUL"
-                        | "COM1"
-                        | "COM2"
-                        | "COM3"
-                        | "COM4"
-                        | "COM5"
-                        | "COM6"
-                        | "COM7"
-                        | "COM8"
-                        | "COM9"
-                        | "LPT1"
-                        | "LPT2"
-                        | "LPT3"
-                        | "LPT4"
-                        | "LPT5"
-                        | "LPT6"
-                        | "LPT7"
-                        | "LPT8"
-                        | "LPT9"
-                )
+            safe_image_component(segment)
+                .map_err(|e| format!("Unsafe VIDEO_TS path {name:?}: {e}"))?;
+            if !segment
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'.' | b'-'))
             {
                 return Err(format!("Unsafe VIDEO_TS path {name:?}"));
             }
@@ -1577,6 +1548,19 @@ fn stage_iso_files(
     }
     if selected.is_empty() {
         return Err(format!("{} carries no VIDEO_TS folder", iso.display()));
+    }
+    for path in &targets {
+        let mut prefix = String::new();
+        let parts: Vec<_> = path.split('/').collect();
+        for component in &parts[..parts.len().saturating_sub(1)] {
+            if !prefix.is_empty() {
+                prefix.push('/');
+            }
+            prefix.push_str(component);
+            if targets.contains(&prefix) {
+                return Err(format!("Colliding VIDEO_TS path {path:?}"));
+            }
+        }
     }
     fs::create_dir(stage).map_err(|e| format!("create {}: {e}", stage.display()))?;
     let video_ts = stage.join("VIDEO_TS");
