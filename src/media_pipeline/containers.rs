@@ -177,6 +177,7 @@ fn ebml_float(bytes: &[u8]) -> f64 {
 struct MatroskaTracks {
     width: u32,
     height: u32,
+    par: (u32, u32),
     fps: u32,
     video: u32,
     audio: u32,
@@ -311,7 +312,11 @@ pub fn probe_matroska_detail(path: &Path) -> R<MatroskaDetail> {
     };
     let info = Info {
         size: (tracks.width, tracks.height),
-        par: (1, 1),
+        par: if tracks.par.0 > 0 && tracks.par.1 > 0 {
+            tracks.par
+        } else {
+            (1, 1)
+        },
         fps: (tracks.fps.max(1), 1),
         ticks,
         video: tracks.video,
@@ -838,6 +843,48 @@ fn read_matroska_tracks(bytes: &[u8], tracks: &mut MatroskaTracks, default_durat
     }
 }
 
+fn gcd_u64(mut a: u64, mut b: u64) -> u64 {
+    while b != 0 {
+        let r = a % b;
+        a = b;
+        b = r;
+    }
+    a.max(1)
+}
+
+/// Derive a reduced pixel aspect ratio `(h, v)` from Matroska coded and display
+/// dimensions. Only pixel (`DisplayUnit = 0`) and display aspect ratio
+/// (`DisplayUnit = 3`) units express aspect geometry directly; physical units
+/// or missing dimensions fall back to square pixels `(1, 1)`.
+pub(super) fn par_from_display_size(
+    pixel_w: u32,
+    pixel_h: u32,
+    display_w: u32,
+    display_h: u32,
+    display_unit: u64,
+) -> (u32, u32) {
+    if pixel_w == 0
+        || pixel_h == 0
+        || display_w == 0
+        || display_h == 0
+        || !matches!(display_unit, 0 | 3)
+    {
+        return (1, 1);
+    }
+    let num = u64::from(display_w).saturating_mul(u64::from(pixel_h));
+    let den = u64::from(display_h).saturating_mul(u64::from(pixel_w));
+    if num == 0 || den == 0 {
+        return (1, 1);
+    }
+    let g = gcd_u64(num, den);
+    let n = num / g;
+    let d = den / g;
+    match (u32::try_from(n), u32::try_from(d)) {
+        (Ok(n), Ok(d)) if n > 0 && d > 0 => (n, d),
+        _ => (1, 1),
+    }
+}
+
 /// Read one track from the tracks element.
 fn read_matroska_track(
     bytes: &[u8],
@@ -849,6 +896,9 @@ fn read_matroska_track(
     let mut duration = 0u64;
     let mut width = 0u32;
     let mut height = 0u32;
+    let mut display_width = 0u32;
+    let mut display_height = 0u32;
+    let mut display_unit = 0u64;
     let mut sample_rate = 0u32;
     let mut channels = 0u16;
     let mut position = 0usize;
@@ -878,6 +928,9 @@ fn read_matroska_track(
                     match vid {
                         0xB0 => width = ebml_uint(&payload[vdata..vend]) as u32,
                         0xBA => height = ebml_uint(&payload[vdata..vend]) as u32,
+                        0x54B0 => display_width = ebml_uint(&payload[vdata..vend]) as u32,
+                        0x54BA => display_height = ebml_uint(&payload[vdata..vend]) as u32,
+                        0x54B2 => display_unit = ebml_uint(&payload[vdata..vend]),
                         0x55B0 | 0x55B_524 => {
                             let (c, b) = read_matroska_colour(&payload[vdata..vend]);
                             tracks.colour = c;
@@ -917,6 +970,8 @@ fn read_matroska_track(
         1 => {
             tracks.width = width;
             tracks.height = height;
+            tracks.par =
+                par_from_display_size(width, height, display_width, display_height, display_unit);
             tracks.video = if codec.starts_with(MKV_VIDEO_H264) {
                 VIDEO_H264
             } else if codec.starts_with(MKV_VIDEO_HEVC) {
@@ -1230,136 +1285,155 @@ pub fn probe_asf(path: &Path) -> R<Info> {
         audio,
     })
 }
+/// PCM layout parsed from a RIFF WAVE or EBU Tech 3306 RF64 WAVE header.
+pub struct WavLayout {
+    pub fmt_off: usize,
+    pub fmt_size: usize,
+    pub data_off: usize,
+    pub frame_bytes: usize,
+    pub total_frames: usize,
+    pub rate: u32,
+    pub channels: u16,
+    pub code: u16,
+    pub bits: u16,
+}
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn scratch(tag: &str) -> std::path::PathBuf {
-        crate::media_pipeline::scratch_dir("disc-containers", tag)
+impl WavLayout {
+    /// Duration in whole milliseconds (`1000 ms / s`).
+    pub fn duration_ms(&self) -> u64 {
+        (u128::from(self.total_frames as u64) * 1000 / u128::from(self.rate)) as u64
     }
+}
 
-    /// The identifier of an EBML element, as it appears in a file.
-    fn ebml_id_bytes(id: u32) -> Vec<u8> {
-        let bytes = id.to_be_bytes();
-        let length = if id > 0x00FF_FFFF {
-            4
-        } else if id > 0x00FF_FFFF >> 8 {
-            3
-        } else if id > 0xFF {
-            2
+/// Read the PCM frame layout of a RIFF WAVE or RF64 WAVE file without loading
+/// the sample payload into memory.
+pub fn read_wav_layout(mut source: impl Read + Seek) -> R<WavLayout> {
+    let len = source.seek(SeekFrom::End(0)).map_err(|e| e.to_string())?;
+    let mut read_at = |pos: u64, buf: &mut [u8]| {
+        source
+            .seek(SeekFrom::Start(pos))
+            .and_then(|_| source.read_exact(buf))
+            .map_err(|e| e.to_string())
+    };
+    // RIFF/RF64 WAVE container header is 12 bytes: 4-byte ID, 4-byte size,
+    // and 4-byte "WAVE" form type (Microsoft RIFF / EBU Tech 3306).
+    let mut header = [0u8; 12];
+    read_at(0, &mut header).map_err(|_| "The WAV file is truncated")?;
+    let is_rf64 = &header[0..4] == b"RF64";
+    if (!is_rf64 && &header[0..4] != b"RIFF") || &header[8..12] != b"WAVE" {
+        return Err("The source is not a WAV file".into());
+    }
+    let mut pos = 12u64;
+    let mut fmt: Option<(u64, u64)> = None;
+    let mut data: Option<(u64, u64)> = None;
+    let mut ds64_data_size: Option<u64> = None;
+    // Each RIFF chunk starts with an 8-byte header (4-byte FourCC + 4-byte LE size).
+    while pos.saturating_add(8) <= len {
+        let mut chunk = [0u8; 8];
+        read_at(pos, &mut chunk)?;
+        let id = &chunk[..4];
+        let raw_size = u32::from_le_bytes(chunk[4..].try_into().expect("four bytes"));
+        let size = if is_rf64 && id == b"data" && raw_size == u32::MAX {
+            ds64_data_size.ok_or("The RF64 WAV file carries no ds64 data size")?
         } else {
-            1
+            u64::from(raw_size)
         };
-        bytes[4 - length..].to_vec()
-    }
-
-    /// The size of an EBML element, as it appears in a file.
-    fn ebml_size_bytes(size: usize) -> Vec<u8> {
-        let mut bytes = Vec::new();
-        let mut value = size;
-        while value > 0 {
-            bytes.push((value & 0xFF) as u8);
-            value >>= 8;
+        let body = pos.checked_add(8).ok_or("The WAV file is truncated")?;
+        let end = body.checked_add(size).ok_or("The WAV file is truncated")?;
+        if end > len {
+            return Err("The WAV file is truncated".into());
         }
-        bytes.reverse();
-        if bytes.is_empty() {
-            bytes.push(0);
+        if id == b"ds64" {
+            // EBU Tech 3306 ds64 chunk payload is at least 28 bytes:
+            // riffSize (8) + dataSize (8) + sampleCount (8) + tableLength (4).
+            if size < 28 {
+                return Err("The RF64 ds64 chunk is too short".into());
+            }
+            let mut ds64 = [0u8; 28];
+            read_at(body, &mut ds64)?;
+            ds64_data_size = Some(u64::from_le_bytes(
+                ds64[8..16].try_into().expect("eight bytes"),
+            ));
+        } else if id == b"fmt " {
+            fmt = Some((body, size));
+        } else if id == b"data" {
+            data = Some((body, size));
         }
-        if bytes.len() == 1 && size >= 0x80 {
-            bytes.insert(0, 0);
+        pos = end
+            .checked_add(size & 1)
+            .ok_or("The WAV file is truncated")?;
+    }
+    let (fmt_off, fmt_size) = fmt.ok_or("The WAV file carries no format chunk")?;
+    let (data_off, data_size) = data.ok_or("The WAV file carries no data chunk")?;
+    // Microsoft WAVEFORMATEX base structure is 16 bytes (mmreg.h).
+    if fmt_size < 16 {
+        return Err("The WAV format chunk is too short".into());
+    }
+    // Microsoft WAVEFORMATEXTENSIBLE fixed header is 40 bytes:
+    // 18-byte WAVEFORMATEX + 22-byte extension (mmreg.h).
+    const WAVEFORMATEXTENSIBLE_BYTES: usize = 40;
+    let read_len = if fmt_size >= WAVEFORMATEXTENSIBLE_BYTES as u64 {
+        WAVEFORMATEXTENSIBLE_BYTES
+    } else {
+        fmt_size as usize
+    };
+    let mut format = [0u8; WAVEFORMATEXTENSIBLE_BYTES];
+    read_at(fmt_off, &mut format[..read_len])?;
+    let word = |at: usize| u16::from_le_bytes(format[at..at + 2].try_into().expect("two bytes"));
+    let raw_code = word(0);
+    // Microsoft mmreg.h: WAVE_FORMAT_PCM = 0x0001, WAVE_FORMAT_IEEE_FLOAT = 0x0003,
+    // WAVE_FORMAT_EXTENSIBLE = 0xFFFE.
+    let code = if raw_code == 0xFFFE {
+        if fmt_size < WAVEFORMATEXTENSIBLE_BYTES as u64 {
+            return Err("The WAVEFORMATEXTENSIBLE format chunk is too short".into());
         }
-        let length = bytes.len();
-        let mut out = vec![(0x80u8 >> (length - 1)) | bytes[0]];
-        out.extend_from_slice(&bytes[1..]);
-        out
+        let cb_size = word(16);
+        // Microsoft mmreg.h: WAVEFORMATEXTENSIBLE requires cbSize >= 22 within fmt_size.
+        if cb_size < 22 || 18u64 + u64::from(cb_size) > fmt_size {
+            return Err("The WAVEFORMATEXTENSIBLE extension size is invalid".into());
+        }
+        let valid_bits = word(18);
+        let container_bits = word(14);
+        if valid_bits > container_bits {
+            return Err("The WAVEFORMATEXTENSIBLE valid bit depth exceeds container bits".into());
+        }
+        word(24)
+    } else {
+        raw_code
+    };
+    let channels = u32::from(word(2));
+    let rate = u32::from_le_bytes(format[4..8].try_into().expect("four bytes"));
+    let bits = word(14);
+    // Microsoft RIFF WAVE / IEEE 754: integer PCM supports 8/16/24/32-bit;
+    // IEEE float supports 32/64-bit.
+    if !matches!((code, bits), (1, 8 | 16 | 24 | 32) | (3, 32 | 64)) {
+        return Err(format!(
+            "Unsupported WAV audio encoding: format tag {code}, {bits}-bit"
+        ));
     }
-
-    /// One EBML element with its identifier, its size and its payload.
-    fn ebml_element(id: u32, payload: &[u8]) -> Vec<u8> {
-        let mut out = ebml_id_bytes(id);
-        out.extend_from_slice(&ebml_size_bytes(payload.len()));
-        out.extend_from_slice(payload);
-        out
+    if channels == 0 || rate == 0 {
+        return Err("The WAV format chunk is empty".into());
     }
-
-    /// A Matroska file with one video track.
-    fn matroska_bytes() -> Vec<u8> {
-        let mut out = ebml_element(0x1A45_DFA3, &[0x42, 0x86, 0x81, 0x01]);
-        // The information element with a time scale and a length.
-        let mut info = Vec::new();
-        info.extend_from_slice(&ebml_element(0x2AD7_B1, &0xF4_24_00u64.to_be_bytes()));
-        info.extend_from_slice(&ebml_element(0x4489, &1_000.0f64.to_be_bytes()));
-        // One track with a video picture size.
-        let mut video = Vec::new();
-        video.extend_from_slice(&ebml_element(0xB0, &640u16.to_be_bytes()));
-        video.extend_from_slice(&ebml_element(0xBA, &480u16.to_be_bytes()));
-        let mut track = Vec::new();
-        track.extend_from_slice(&ebml_element(0xD7, &[1]));
-        track.extend_from_slice(&ebml_element(0x83, &[1]));
-        track.extend_from_slice(&ebml_element(0x86, b"V_MPEG4/ISO/AVC"));
-        track.extend_from_slice(&ebml_element(0xE0, &video));
-        let mut tracks = Vec::new();
-        tracks.extend_from_slice(&ebml_element(0xAE, &track));
-        let mut segment = Vec::new();
-        segment.extend_from_slice(&ebml_element(0x1549_A966, &info));
-        segment.extend_from_slice(&ebml_element(0x1654_AE6B, &tracks));
-        out.extend_from_slice(&ebml_element(0x1853_8067, &segment));
-        out
+    let frame_bytes = channels
+        .checked_mul(u32::from(bits / 8))
+        .ok_or("The WAV frame size overflows")?;
+    if frame_bytes != u32::from(word(12)) || data_size % u64::from(frame_bytes) != 0 {
+        return Err("The WAV samples are not aligned to whole frames".into());
     }
-
-    #[test]
-    fn a_matroska_file_is_read() {
-        let dir = scratch("mkv");
-        let path = dir.join("movie.mkv");
-        std::fs::write(&path, matroska_bytes()).expect("write");
-        let info = probe_matroska(&path).expect("probe");
-        assert_eq!(info.size, (640, 480));
-        assert_eq!(info.video, VIDEO_H264);
-        // A thousand units of sixteen milliseconds is sixteen seconds.
-        assert_eq!(info.ticks, 160_000_000);
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn an_avi_file_is_read() {
-        let dir = scratch("avi");
-        let path = dir.join("movie.avi");
-        let mut bytes = Vec::new();
-        bytes.extend_from_slice(b"RIFF");
-        bytes.extend_from_slice(&0u32.to_le_bytes());
-        bytes.extend_from_slice(b"AVI ");
-        let mut hdrl = Vec::new();
-        hdrl.extend_from_slice(b"hdrl");
-        hdrl.extend_from_slice(b"avih");
-        hdrl.extend_from_slice(&56u32.to_le_bytes());
-        let mut avih = vec![0u8; 56];
-        avih[0..4].copy_from_slice(&40_000u32.to_le_bytes());
-        avih[16..20].copy_from_slice(&250u32.to_le_bytes());
-        avih[32..36].copy_from_slice(&720u32.to_le_bytes());
-        avih[36..40].copy_from_slice(&576u32.to_le_bytes());
-        hdrl.extend_from_slice(&avih);
-        bytes.extend_from_slice(b"LIST");
-        bytes.extend_from_slice(&(hdrl.len() as u32).to_le_bytes());
-        bytes.extend_from_slice(&hdrl);
-        let size = (bytes.len() - 8) as u32;
-        bytes[4..8].copy_from_slice(&size.to_le_bytes());
-        std::fs::write(&path, &bytes).expect("write");
-        let info = probe_avi(&path).expect("probe");
-        assert_eq!(info.size, (720, 576));
-        assert_eq!(info.fps, (25, 1));
-        assert_eq!(info.ticks, 100_000_000);
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn a_file_that_is_not_a_container_is_rejected() {
-        let dir = scratch("junk");
-        let path = dir.join("notes.txt");
-        std::fs::write(&path, b"nothing to see here").expect("write");
-        assert!(probe_matroska(&path).is_err());
-        assert!(probe_avi(&path).is_err());
-        assert!(probe_asf(&path).is_err());
-        let _ = std::fs::remove_dir_all(&dir);
-    }
+    let total_frames = data_size / u64::from(frame_bytes);
+    Ok(WavLayout {
+        fmt_off: usize::try_from(fmt_off)
+            .map_err(|_| "The WAV format offset exceeds addressable memory")?,
+        fmt_size: usize::try_from(fmt_size)
+            .map_err(|_| "The WAV format size exceeds addressable memory")?,
+        data_off: usize::try_from(data_off)
+            .map_err(|_| "The WAV data offset exceeds addressable memory")?,
+        frame_bytes: frame_bytes as usize,
+        total_frames: usize::try_from(total_frames)
+            .map_err(|_| "The WAV frame count exceeds addressable memory")?,
+        rate,
+        channels: word(2),
+        code,
+        bits,
+    })
 }

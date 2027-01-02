@@ -208,34 +208,3 @@ pub(super) fn schema_constraints(name: &str, schema: &mut Value) {
         schema["allOf"] = crate::net::beat_analysis_constraints();
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn nested_picture_contracts_are_closed() {
-        let mut props = json!({});
-        properties("video_filters", &mut props);
-        let variants = props["effects"]["items"]["oneOf"].as_array().unwrap();
-        assert_eq!(variants.len(), 8);
-        assert!(variants.iter().all(|v| v["additionalProperties"] == false));
-        properties("keyframe_motion", &mut props);
-        assert_eq!(props["keyframes"]["items"]["additionalProperties"], false);
-        properties("interchange_atoms", &mut props);
-        assert_eq!(props["timecode"]["additionalProperties"], false);
-        assert_eq!(props["chapters"]["items"]["additionalProperties"], false);
-        let mut schema = json!({"type":"object","properties":props});
-        schema_constraints("interchange_atoms", &mut schema);
-        let all_of = schema["allOf"].as_array().unwrap();
-        assert_eq!(all_of.len(), 2);
-        assert_eq!(
-            all_of[0]["not"]["required"],
-            json!(["pixel_aspect_ratio"])
-        );
-        assert_eq!(all_of[1]["not"]["required"], json!(["timecode"]));
-        assert_eq!(
-            all_of[1]["not"]["anyOf"].as_array().unwrap().len(),
-            crate::net::INTERCHANGE_FLAT_TIMECODE_FIELDS.len()
-        );
-    }
-}

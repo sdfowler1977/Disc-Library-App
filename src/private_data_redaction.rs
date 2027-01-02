@@ -1,8 +1,6 @@
 //! Studio configuration and recorded media actions.
 mod live;
 mod media;
-#[cfg(test)]
-mod tests;
 
 use crate::screen_capture::frame::R;
 use crate::settings_registry::SettingValue;

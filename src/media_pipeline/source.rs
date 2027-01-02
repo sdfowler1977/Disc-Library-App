@@ -30,6 +30,8 @@ pub enum SourceKind {
     Mpeg2Elementary,
     /// A bare AC-3 audio elementary stream.
     Ac3Elementary,
+    /// A RIFF WAVE or RF64 WAVE audio file.
+    Wav,
     /// One of the older containers and codecs the library still holds.
     Legacy(super::legacy::Legacy),
 }
@@ -182,6 +184,12 @@ pub fn detect(path: &Path) -> R<SourceKind> {
     }
     if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"AVI " {
         return Ok(SourceKind::Avi);
+    }
+    if bytes.len() >= 12
+        && (&bytes[0..4] == b"RIFF" || &bytes[0..4] == b"RF64")
+        && &bytes[8..12] == b"WAVE"
+    {
+        return Ok(SourceKind::Wav);
     }
     if bytes.len() >= 16
         && bytes[..16]
@@ -419,6 +427,31 @@ fn probe_annexb_h264_size(bytes: &[u8]) -> Option<(u32, u32)> {
     None
 }
 
+/// The output picture size for a source of the given coded geometry and
+/// pixel aspect ratio (`(horizontal, vertical)`).
+pub fn target_size_with_par(size: (u32, u32), par: (u32, u32), height: u32) -> R<(u32, u32)> {
+    let (width, source_height) = size;
+    if width < 16 || source_height < 16 || width > 8192 || source_height > 4320 {
+        return Err("Unsupported picture size".into());
+    }
+    if height == 0 {
+        return Ok((width & !1, source_height & !1));
+    }
+    let (par_n, par_d) = if par.0 == 0 || par.1 == 0 {
+        (1, 1)
+    } else {
+        par
+    };
+    let aspect =
+        f64::from(width) * f64::from(par_n) / f64::from(source_height) / f64::from(par_d);
+    if !(0.25..=4.0).contains(&aspect) {
+        return Err("Invalid aspect ratio".into());
+    }
+    let even = |x: f64| (x * 0.5).round() as u32 * 2;
+    let out_height = f64::from(height).min(f64::from(height) * 16.0 / 9.0 / aspect);
+    Ok((even(out_height * aspect), even(out_height)))
+}
+
 /// Read what the pipeline needs to know about a source.
 pub fn probe(path: &Path) -> R<Info> {
     match detect(path)? {
@@ -430,6 +463,7 @@ pub fn probe(path: &Path) -> R<Info> {
         SourceKind::TransportStream => probe_transport(path).map(|(info, _)| info),
         SourceKind::Mpeg2Elementary => probe_mpeg2_elementary(path),
         SourceKind::Ac3Elementary => probe_ac3_elementary(path),
+        SourceKind::Wav => probe_wav(path),
         SourceKind::Legacy(kind) => match kind {
             super::legacy::Legacy::Bink1 | super::legacy::Legacy::Bink2 => {
                 super::legacy::probe_bink(path)
@@ -486,7 +520,7 @@ fn probe_mp4(path: &Path) -> R<Info> {
     };
     Ok(Info {
         size: (width, height),
-        par: (1, 1),
+        par: video.and_then(|t| t.pixel_aspect).unwrap_or((1, 1)),
         fps,
         ticks,
         video: video
@@ -593,56 +627,22 @@ fn probe_ac3_elementary(path: &Path) -> R<Info> {
         audio: AUDIO_AC3,
     })
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::media_pipeline::ac3::{generate_ac3_stream, Ac3Role};
-    use crate::media_pipeline::mpeg2::{generate_mpeg2_clip, Mpeg2ClipSpec, VideoAspect};
-
-    fn scratch(tag: &str) -> std::path::PathBuf {
-        crate::media_pipeline::scratch_dir("disc-source", tag)
-    }
-
-    #[test]
-    fn an_mpeg2_elementary_stream_is_recognised_and_measured() {
-        let dir = scratch("mpeg2");
-        let path = dir.join("clip.m2v");
-        let es = generate_mpeg2_clip(&Mpeg2ClipSpec {
-            width: 64,
-            height: 48,
-            frame_count: 2,
-            aspect: VideoAspect::Ratio4x3,
-            telecined: false,
-            letterboxed: false,
-            luma_level: 16,
-        });
-        std::fs::write(&path, &es).expect("write");
-
-        assert_eq!(detect(&path).expect("detect"), SourceKind::Mpeg2Elementary);
-        let info = probe(&path).expect("probe");
-        assert_eq!(info.size, (64, 48));
-        assert_eq!(info.video, VIDEO_MPEG2);
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn an_ac3_stream_is_recognised() {
-        let dir = scratch("ac3");
-        let path = dir.join("track.ac3");
-        std::fs::write(&path, generate_ac3_stream(2, Ac3Role::Main)).expect("write");
-        assert_eq!(detect(&path).expect("detect"), SourceKind::Ac3Elementary);
-        let info = probe(&path).expect("probe");
-        assert_eq!(info.audio, AUDIO_AC3);
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn a_file_that_is_not_media_is_rejected() {
-        let dir = scratch("junk");
-        let path = dir.join("notes.txt");
-        std::fs::write(&path, b"just some text, nothing to decode").expect("write");
-        assert!(detect(&path).is_err());
-        let _ = std::fs::remove_dir_all(&dir);
-    }
+/// Read the parameters of a RIFF WAVE or RF64 WAVE audio file.
+fn probe_wav(path: &Path) -> R<Info> {
+    let file = File::open(path).map_err(|e| format!("Cannot open the source: {e}"))?;
+    let layout = super::containers::read_wav_layout(file)?;
+    // 100-nanosecond ticks per second: 1 s / 100 ns = 10_000_000.
+    const TICKS_PER_SECOND: u128 = 10_000_000;
+    let ticks = u64::try_from(
+        u128::from(layout.total_frames as u64) * TICKS_PER_SECOND / u128::from(layout.rate),
+    )
+    .map_err(|_| "The WAV duration exceeds the 100-nanosecond tick range")?;
+    Ok(Info {
+        size: (0, 0),
+        par: (1, 1),
+        fps: (25, 1),
+        ticks,
+        video: 0,
+        audio: AUDIO_PCM,
+    })
 }

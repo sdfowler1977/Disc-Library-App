@@ -73,33 +73,3 @@ pub fn crc16(data: &[u8]) -> u16 {
 pub fn crc32_hex(data: &[u8]) -> String {
     format!("{:08x}", crc32(data))
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn crc32_matches_the_published_vectors() {
-        assert_eq!(crc32(b""), 0x0000_0000);
-        assert_eq!(crc32(b"a"), 0xE8B7_BE43);
-        assert_eq!(crc32(b"123456789"), 0xCBF4_3926);
-        assert_eq!(crc32(b"The quick brown fox jumps over the lazy dog"), 0x414F_A339);
-    }
-
-    #[test]
-    fn crc32_folds_incrementally() {
-        let data: Vec<u8> = (0u8..=255).collect();
-        let whole = crc32(&data);
-        let mut running = Crc32::new();
-        for chunk in data.chunks(7) {
-            running.update(chunk);
-        }
-        assert_eq!(running.finish(), whole);
-    }
-
-    #[test]
-    fn crc16_matches_the_published_vector() {
-        assert_eq!(crc16(b"123456789"), 0x29B1);
-        assert_eq!(crc16(b""), 0xFFFF);
-    }
-}

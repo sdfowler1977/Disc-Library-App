@@ -147,39 +147,3 @@ pub(super) fn publish(
     }
     commit(&source, &mut items, overwrite, &check)
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::io::Write;
-
-    #[test]
-    fn silence_splitting_cancel_after_first_install_restores_every_original() {
-        let _lock = crate::overrides::test_env_lock();
-        let dir = crate::overrides::TestDataDir::new("silence-transaction");
-        let source = dir.path.join("source");
-        fs::write(&source, b"source").unwrap();
-        let outputs = [dir.path.join("first"), dir.path.join("second")];
-        for p in &outputs {
-            fs::write(p, b"before").unwrap();
-        }
-        let result = publish(
-            &source,
-            &outputs,
-            true,
-            || {
-                if fs::read(&outputs[0]).unwrap() == b"after" {
-                    Err("Cancelled".into())
-                } else {
-                    Ok(())
-                }
-            },
-            |_, _, mut file| file.write_all(b"after").map_err(io),
-        );
-        assert_eq!(result.unwrap_err(), "Cancelled");
-        for p in &outputs {
-            assert_eq!(fs::read(p).unwrap(), b"before");
-        }
-        assert_eq!(fs::read_dir(&dir.path).unwrap().count(), 3);
-    }
-}

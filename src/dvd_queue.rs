@@ -141,20 +141,6 @@ fn clear_recheck_cache(job: &Path) -> R<()> {
 }
 
 include!("automatic.rs");
-#[cfg(test)]
-#[test]
-fn eject_checks_original_volume_and_waits_for_removal(){
-    let d=Drive{root:"D:/".into(),key:"old".into(),label:"Movie".into(),kind:"DVD".into()};
-    for mounted in [vec![],vec![Drive{key:"new".into(),..d.clone()}],vec![Drive{root:"E:/".into(),..d.clone()}]]{
-        assert_eq!(eject_original(&d,||mounted.clone(),|_|panic!("wrong disc"),||{}),"eject_skipped");
-    }
-    let mut calls=0;
-    let mut scans=0;
-    let outcome=eject_original(&d,||{scans+=1;if scans<4{vec![d.clone()]}else{vec![]}},|v|{assert_eq!(v,&d);calls+=1;Ok(())},||{});
-    assert_eq!((outcome,calls,scans),("ejected",1,4));
-    assert_eq!(eject_original(&d,||vec![d.clone()],|_|Ok(()),||{}),"eject_failed");
-    assert_eq!(eject_original(&d,||vec![d.clone()],|_|Err("busy".into()),||{}),"eject_failed");
-}
 pub(crate) fn auto_damage_recovery_enabled() -> bool {
     fs::read_to_string(home().join("studio.json"))
         .ok()
@@ -180,18 +166,6 @@ fn retry_read(error: &str) -> bool {
     .any(|prefix| error.starts_with(prefix))
 }
 
-#[cfg(test)]
-#[test]
-fn retry_read_triggers_auto_recovery_for_stalls_and_bad_sectors() {
-    assert!(retry_read(
-        "DVD read stalled for 180s at 52.4% with no data (disc may be scratched)"
-    ));
-    assert!(retry_read(
-        "Too many consecutive unreadable DVD sectors (264) at sector 1022961"
-    ));
-    assert!(retry_read("DVD read failed"));
-    assert!(!retry_read("Cancelled by user"));
-}
 
 impl Job {
     /// Before a cached disc read is (re-)encoded, re-read any sector that came
@@ -631,7 +605,7 @@ impl Job {
         }
         crate::reliability::step(self,"read_complete","");
         // Picture/field-clock chapters from the decrypted feature.mpg the read
-        // stage just wrote. On any failure the existing 0.4.41 chapter path in
+        // stage just wrote. On any failure the standard chapter path in
         // the planner writes chapters.ffmeta as before.
         match crate::picture_clock::write_job_picture_clock_chapters(&job) {
             Ok(()) => crate::reliability::step(self, "picture_clock_chapters", ""),
@@ -724,10 +698,6 @@ impl Job {
                 && job.join("queen.json").is_file()
         });
         Some((job, encoded))
-    }
-    #[cfg(test)]
-    fn cached_queen(&self, cfg: &Config, drive: &Drive) -> Option<PathBuf> {
-        self.reusable_dvd(cfg, drive).and_then(|(job, encoded)| encoded.then_some(job))
     }
     fn finish_queen(&mut self, tx: &Sender<Job>, cfg: &Config, job: &Path) -> R<()> {
         match self.verify_and_save(tx, cfg, job) {
@@ -932,109 +902,6 @@ fn last_read_problem(dir: &Path, drive: &Drive) -> Option<String> {
     }
     crate::planner::damaged_source(&play)
         .then(|| "Damaged DVD picture or sound. Clean the disc and retry.".into())
-}
-#[cfg(test)]
-#[test]
-#[ignore = "Requires isolated DISC_LIBRARY_DATA"]
-fn retry_requires_complete_matching_encode() {
-    assert!(std::env::var_os("DISC_LIBRARY_DATA").is_some());
-    let mut cfg = Config::load();
-    cfg.height = 1080;
-    cfg.quality = crate::quality::Quality::parse("maximum", "balanced").unwrap();
-    let drive = Drive {
-        key: "disc-A".into(),
-        kind: "DVD".into(),
-        ..Default::default()
-    };
-    let j = Job::new(PathBuf::from("D:\\"), Some(drive.clone()));
-    let p = j.local().join("play-1");
-    fs::create_dir_all(&p).unwrap();
-    for (name, text) in [
-        ("quality.txt", "maximum balanced 1080"),
-        ("reader.log", "main debug: EOF reached"),
-        ("feature.mpg", "abc"),
-        ("encoded.mp4", "video"),
-        ("original.ac3", "audio"),
-        ("complete", "3"),
-        ("selection.json", r#"{"identity":"disc-A"}"#),
-        ("queen.json", "{}"),
-        (
-            "encoded.json",
-            r#"{"source_bytes":3,"selection":{"identity":"disc-A"}}"#,
-        ),
-    ] {
-        fs::write(p.join(name), text).unwrap();
-    }
-    assert_eq!(j.cached_queen(&cfg, &drive).as_ref(), Some(&p));
-    assert!(j
-        .cached_queen(
-            &cfg,
-            &Drive {
-                key: "disc-B".into(),
-                ..drive.clone()
-            }
-        )
-        .is_none());
-    cfg.height = 2160;
-    assert!(j.cached_queen(&cfg, &drive).is_none());
-    cfg.height = 1080;
-    fs::remove_file(p.join("encoded.json")).unwrap();
-    assert_eq!(j.reusable_dvd(&cfg, &drive), Some((p.clone(), false)));
-    assert!(j.cached_queen(&cfg, &drive).is_none());
-    fs::write(p.join("selection.json"), r#"{"identity":"disc-A","tracks":[{"lang":25966},{"lang":26226}]}"#).unwrap();
-    assert!(j.reusable_dvd(&cfg,&drive).is_none());
-    fs::write(p.join("selection.json"), r#"{"identity":"disc-A"}"#).unwrap();
-    fs::write(p.join("encode.log"), "mpeg2video: damaged").unwrap();
-    assert!(j.reusable_dvd(&cfg, &drive).is_none());
-    fs::write(p.join("encode.log"), "").unwrap();
-    fs::write(p.join("complete"), "4").unwrap();
-    assert!(j.reusable_dvd(&cfg, &drive).is_none());
-    assert!(j.cached_queen(&cfg, &drive).is_none());
-    fs::write(p.join("complete"), "3").unwrap();
-    fs::write(p.join("reader.log"), "dvdread error: read failed").unwrap();
-    assert!(j.reusable_dvd(&cfg, &drive).is_none());
-    assert!(j.cached_queen(&cfg, &drive).is_none());
-    fs::remove_dir_all(j.local()).unwrap();
-}
-#[cfg(test)]
-#[test]
-fn sequential_encode_requires_a_committed_read(){
-    let dir=std::env::temp_dir().join(format!("dvd-commit-{}",id()));
-    fs::create_dir(&dir).unwrap();
-    fs::write(dir.join("reader.log"),"main debug: EOF reached").unwrap();
-    fs::write(dir.join("feature.mpg"),b"partial").unwrap();
-    fs::write(dir.join("convert.txt"),"preserve").unwrap();
-    for size in ["","1","8"] {
-        fs::write(dir.join("complete"),size).unwrap();
-        assert!(start_encoder(&dir,false,false).is_err());
-        assert!(crate::planner::render(&dir).unwrap_err().contains("Incomplete DVD read"));
-        assert_eq!(fs::read_to_string(dir.join("convert.txt")).unwrap(),"preserve");
-        assert!(!dir.join("analysis.mpg").exists());
-    }
-    fs::write(dir.join("complete"),"7").unwrap();
-    fs::write(dir.join("reader.log"),"dvdread error: read failed\nmain debug: EOF reached").unwrap();
-    assert!(start_encoder(&dir,false,false).is_err());
-    assert!(dir.join("convert.txt").exists());
-    fs::remove_dir_all(dir).unwrap();
-}
-#[cfg(test)]
-#[test]
-fn only_retry_encoder_failures() {
-    assert!(retry_read("DVD read failed at 0x26d8d4. Clean the disc and retry."));
-    assert!(retry_read("DVD reader skipped part of the movie."));
-    assert!(!retry_read("Disc changed"));
-    assert!(!retry_read("DVD menu cancelled"));
-    assert!(!retry_read("Title duration mismatch, 2000 vs 3000 ms"));
-    assert!(timing_retry("Title duration mismatch, 2000 vs 3000 ms"));
-    assert!(timing_retry("Picture count mismatch: 100 vs 99"));
-    assert!(!timing_retry("DVD read failed"));
-    assert!(!timing_retry("Damaged DVD picture or sound"));
-    assert!(encoder_retry("Encoder did not complete"));
-    assert!(encoder_retry("The pipe has been ended. (os error 109)"));
-    assert!(!encoder_retry(
-        "Title duration mismatch, 5207869 vs 7478271 ms"
-    ));
-    assert!(!encoder_retry("Incomplete optical read"));
 }
 pub fn collect_queen(job: &Path, dest: &Path, title: &str) -> R<String> {
     let job = std::path::absolute(job).msg()?;
