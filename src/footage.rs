@@ -5363,6 +5363,13 @@ pub fn read(path: &Path) -> Result<Clip, String> {
                 &std::fs::read(path).map_err(|e| e.to_string())?,
             )?],
         }),
+        SourceKind::Wav => Ok(Clip {
+            width: 0,
+            height: 0,
+            fps: (0, 1),
+            frames: Vec::new(),
+            audio: vec![crate::audio_mastering::read_wave(path)?],
+        }),
         kind => crate::legacy_footage::read(path).map_err(|error| {
             format!(
                 "The detected {:?} source could not be decoded: {error}",
