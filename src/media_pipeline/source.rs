@@ -419,6 +419,31 @@ fn probe_annexb_h264_size(bytes: &[u8]) -> Option<(u32, u32)> {
     None
 }
 
+/// The output picture size for a source of the given coded geometry and
+/// pixel aspect ratio (`(horizontal, vertical)`).
+pub fn target_size_with_par(size: (u32, u32), par: (u32, u32), height: u32) -> R<(u32, u32)> {
+    let (width, source_height) = size;
+    if width < 16 || source_height < 16 || width > 8192 || source_height > 4320 {
+        return Err("Unsupported picture size".into());
+    }
+    if height == 0 {
+        return Ok((width & !1, source_height & !1));
+    }
+    let (par_n, par_d) = if par.0 == 0 || par.1 == 0 {
+        (1, 1)
+    } else {
+        par
+    };
+    let aspect =
+        f64::from(width) * f64::from(par_n) / f64::from(source_height) / f64::from(par_d);
+    if !(0.25..=4.0).contains(&aspect) {
+        return Err("Invalid aspect ratio".into());
+    }
+    let even = |x: f64| (x * 0.5).round() as u32 * 2;
+    let out_height = f64::from(height).min(f64::from(height) * 16.0 / 9.0 / aspect);
+    Ok((even(out_height * aspect), even(out_height)))
+}
+
 /// Read what the pipeline needs to know about a source.
 pub fn probe(path: &Path) -> R<Info> {
     match detect(path)? {
@@ -486,7 +511,7 @@ fn probe_mp4(path: &Path) -> R<Info> {
     };
     Ok(Info {
         size: (width, height),
-        par: (1, 1),
+        par: video.and_then(|t| t.pixel_aspect).unwrap_or((1, 1)),
         fps,
         ticks,
         video: video
