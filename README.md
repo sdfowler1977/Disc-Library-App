@@ -379,9 +379,10 @@ disc-library --playback-preview-thumbnails '{"action":"cancel","source":"movie.m
 
 A preview set lives in `output_dir` (or `<stem>_previews` beside the source
 when empty) and stores chapter thumbnails (when `chapter_thumbnails` is
-enabled), interval thumbnails across `start_ms..end_ms`, and a provenance-free
-index (`preview_index.json` by default; no source paths, digests, byte sizes,
-or generation timestamps are persisted in generated index files). Images are
+enabled), interval thumbnails across `start_ms..end_ms`, and a local cache
+index (`preview_index.json` by default) that binds the cached images to a
+non-identifying SHA-256 hash of the source media bytes without persisting
+source paths, output paths, generation timestamps, or user/creator metadata. Images are
 rendered across the active multicore compute topology with hardware and CPU
 vector accelerators enabled by default (and deterministic scalar CPU fallback
 when accelerators are explicitly disabled), encoded through the built-in PNG,

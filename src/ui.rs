@@ -1371,6 +1371,7 @@ impl App {
         // names, so a changed document invalidates the cached list.
         self.pro_collections_synced = None;
         self.sync_ab_compare_bool_defaults();
+        self.sync_playback_preview_bool_defaults();
         self.sync_tray_replay_settings();
     }
 

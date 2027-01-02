@@ -13481,12 +13481,7 @@ impl App for Desktop {
         if k == "playback_preview_thumbnails" {
             crate::engine_cli::sync_memory_budget_settings()?;
             let merged = crate::engine_cli::operation_fields(k, x, false)?;
-            let response = crate::playback_preview_thumbnails::operation_json_with_cancel(
-                &merged.to_string(),
-                Some(cancel),
-            )?;
-            return serde_json::from_str(&response)
-                .map_err(|e| format!("playback_preview_thumbnails: {e}"));
+            return crate::engine_cli::playback_preview_thumbnails_operation(&merged, Some(cancel));
         }
         if cancel.load(std::sync::atomic::Ordering::Relaxed) {
             return Err("Cancelled".into());

@@ -20200,6 +20200,61 @@ impl App {
         }
     }
 
+    fn sync_playback_preview_bool_defaults(&mut self) {
+        if self.operation.kind != "playback_preview_thumbnails" {
+            return;
+        }
+        for (field, dotted, fallback) in [
+            (
+                "chapter_thumbnails",
+                "playback_preview_thumbnails.chapter_thumbnails",
+                true,
+            ),
+            (
+                "label_timestamp",
+                "playback_preview_thumbnails.label_timestamp",
+                false,
+            ),
+            (
+                "label_chapter",
+                "playback_preview_thumbnails.label_chapter",
+                false,
+            ),
+            ("force", "playback_preview_thumbnails.force", false),
+        ] {
+            let enabled = self.studio_settings.get_bool(dotted).unwrap_or(fallback);
+            self.operation.bool_defaults.insert(field.into(), enabled);
+        }
+    }
+
+    fn refresh_playback_preview_bool_defaults(&mut self) {
+        if self.operation.kind != "playback_preview_thumbnails" {
+            return;
+        }
+        let settings = crate::engine_cli::runtime_settings().unwrap_or_default();
+        for (field, dotted, fallback) in [
+            (
+                "chapter_thumbnails",
+                "playback_preview_thumbnails.chapter_thumbnails",
+                true,
+            ),
+            (
+                "label_timestamp",
+                "playback_preview_thumbnails.label_timestamp",
+                false,
+            ),
+            (
+                "label_chapter",
+                "playback_preview_thumbnails.label_chapter",
+                false,
+            ),
+            ("force", "playback_preview_thumbnails.force", false),
+        ] {
+            let enabled = settings.get_bool(dotted).unwrap_or(fallback);
+            self.operation.bool_defaults.insert(field.into(), enabled);
+        }
+    }
+
     fn ab_preview_refresh(&mut self) -> R<()> {
         self.operation.ab_pair = None;
         let index = self
@@ -20565,6 +20620,7 @@ impl App {
         if key == "operations_page" {
             self.page = Page::Operations;
             self.refresh_ab_compare_bool_defaults();
+            self.refresh_playback_preview_bool_defaults();
             return Ok(());
         }
         if key == "op:menu-close" || key == "op:menu-view" {
@@ -23004,6 +23060,9 @@ impl App {
                     }
                 }
             }
+            if value == "playback_preview_thumbnails" {
+                self.refresh_playback_preview_bool_defaults();
+            }
             if value == "layout_scaling" {
                 self.operation
                     .fields
@@ -23221,6 +23280,9 @@ impl App {
             }
             if self.operation.kind == "ab_compare" {
                 self.refresh_ab_compare_bool_defaults();
+            }
+            if self.operation.kind == "playback_preview_thumbnails" {
+                self.refresh_playback_preview_bool_defaults();
             }
             let next = if self.operation.effective_bool(field) {
                 "false"
@@ -27622,6 +27684,7 @@ impl App {
             });
         }
         self.refresh_ab_compare_bool_defaults();
+        self.refresh_playback_preview_bool_defaults();
         // Keep all shortcut preferences together on the second settings page.
         let shortcut_start = (self.operation.kind == "job_notifications")
             .then(|| {

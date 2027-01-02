@@ -567,6 +567,174 @@ fn parse_json_slice(bytes: &[u8]) -> R<JsonValue> {
 }
 
 // ---------------------------------------------------------------------------
+// In-house FIPS 180-4 SHA-256 media content hash (R1: zero external hash crate)
+// ---------------------------------------------------------------------------
+
+const SHA256_K: [u32; 64] = [
+    0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+    0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+    0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+    0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+    0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+    0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+    0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+    0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+];
+
+struct Sha256State {
+    h: [u32; 8],
+    buf: [u8; 64],
+    buf_len: usize,
+    total_bytes: u64,
+}
+
+impl Sha256State {
+    fn new() -> Self {
+        Self {
+            h: [
+                0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
+                0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
+            ],
+            buf: [0u8; 64],
+            buf_len: 0,
+            total_bytes: 0,
+        }
+    }
+
+    fn compress(h: &mut [u32; 8], block: &[u8; 64]) {
+        let mut w = [0u32; 64];
+        for (i, chunk) in block.chunks_exact(4).enumerate() {
+            w[i] = u32::from_be_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16]
+                .wrapping_add(s0)
+                .wrapping_add(w[i - 7])
+                .wrapping_add(s1);
+        }
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = *h;
+        for i in 0..64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let temp1 = hh
+                .wrapping_add(s1)
+                .wrapping_add(ch)
+                .wrapping_add(SHA256_K[i])
+                .wrapping_add(w[i]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let temp2 = s0.wrapping_add(maj);
+
+            hh = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(temp1);
+            d = c;
+            c = b;
+            b = a;
+            a = temp1.wrapping_add(temp2);
+        }
+        h[0] = h[0].wrapping_add(a);
+        h[1] = h[1].wrapping_add(b);
+        h[2] = h[2].wrapping_add(c);
+        h[3] = h[3].wrapping_add(d);
+        h[4] = h[4].wrapping_add(e);
+        h[5] = h[5].wrapping_add(f);
+        h[6] = h[6].wrapping_add(g);
+        h[7] = h[7].wrapping_add(hh);
+    }
+
+    fn update(&mut self, mut data: &[u8]) {
+        self.total_bytes = self.total_bytes.wrapping_add(data.len() as u64);
+        if self.buf_len > 0 {
+            let need = 64 - self.buf_len;
+            let take = need.min(data.len());
+            self.buf[self.buf_len..self.buf_len + take].copy_from_slice(&data[..take]);
+            self.buf_len += take;
+            data = &data[take..];
+            if self.buf_len == 64 {
+                let block = self.buf;
+                Self::compress(&mut self.h, &block);
+                self.buf_len = 0;
+            }
+        }
+        while data.len() >= 64 {
+            let mut block = [0u8; 64];
+            block.copy_from_slice(&data[..64]);
+            Self::compress(&mut self.h, &block);
+            data = &data[64..];
+        }
+        if !data.is_empty() {
+            self.buf[..data.len()].copy_from_slice(data);
+            self.buf_len = data.len();
+        }
+    }
+
+    fn finalize_hex(mut self) -> String {
+        let bit_len = self.total_bytes.wrapping_mul(8);
+        self.buf[self.buf_len] = 0x80;
+        self.buf_len += 1;
+        if self.buf_len > 56 {
+            self.buf[self.buf_len..64].fill(0);
+            let block = self.buf;
+            Self::compress(&mut self.h, &block);
+            self.buf_len = 0;
+        }
+        self.buf[self.buf_len..56].fill(0);
+        self.buf[56..64].copy_from_slice(&bit_len.to_be_bytes());
+        let block = self.buf;
+        Self::compress(&mut self.h, &block);
+        let mut hex = String::with_capacity(64);
+        for word in self.h {
+            use std::fmt::Write as _;
+            let _ = write!(hex, "{word:08x}");
+        }
+        hex
+    }
+}
+
+/// Computes a non-identifying SHA-256 content hash of the raw media file bytes
+/// in fixed 16 KiB stack chunks (zero heap allocation, zero path/timestamp/user
+/// data) to bind a local preview cache to its exact source media.
+fn media_content_hash(
+    source: &Path,
+    cancel_dir: Option<&Path>,
+    cancel: Option<&AtomicBool>,
+) -> R<String> {
+    let mut file = fs::File::open(source)
+        .map_err(|e| format!("{OPERATION}: cannot read {}: {e}", source.display()))?;
+    let mut hasher = Sha256State::new();
+    let mut chunk = [0u8; 16 * 1024];
+    loop {
+        if let Some(dir) = cancel_dir {
+            if cancel_requested(dir, cancel) {
+                return Err(format!("{OPERATION}: cancelled"));
+            }
+        } else if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+            return Err(format!("{OPERATION}: cancelled"));
+        }
+        match file.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => hasher.update(&chunk[..n]),
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => {
+                return Err(format!(
+                    "{OPERATION}: cannot read {}: {e}",
+                    source.display()
+                ));
+            }
+        }
+    }
+    Ok(hasher.finalize_hex())
+}
+
+fn is_valid_sha256_hex(text: &str) -> bool {
+    text.len() == 64 && text.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+// ---------------------------------------------------------------------------
 // In-house collision-free staging nonce generator (R1: zero getrandom crate)
 // ---------------------------------------------------------------------------
 
@@ -1464,13 +1632,16 @@ fn cancel_path(directory: &Path) -> PathBuf {
 }
 
 // ---------------------------------------------------------------------------
-// Provenance-free preview index (R15: no digital trail)
+// Local cache preview index (no paths, timestamps, or tracking)
 // ---------------------------------------------------------------------------
 
-/// The index a preview set carries on disk. Persists only preview-set geometry,
-/// completion state, and entry metadata — never source paths, file sizes,
-/// source digests, or generation timestamps.
+/// The index a preview set carries on disk. Persists preview-set geometry,
+/// completion state, entry metadata, and a non-identifying SHA-256 media
+/// content hash so a cached preview set cannot be accepted for a different
+/// source media file — never source paths, output paths, generation timestamps,
+/// or user/creator metadata.
 struct Index {
+    media_hash: String,
     duration_ms: u64,
     interval_ms: u64,
     format: String,
@@ -1495,6 +1666,7 @@ impl Index {
     fn to_json(&self) -> JsonValue {
         JsonValue::object(vec![
             ("operation", JsonValue::String(OPERATION.to_owned())),
+            ("media_hash", JsonValue::String(self.media_hash.clone())),
             ("duration_ms", JsonValue::UInt(self.duration_ms)),
             ("interval_ms", JsonValue::UInt(self.interval_ms)),
             ("format", JsonValue::String(self.format.clone())),
@@ -1539,7 +1711,13 @@ impl Index {
             && !cancelled
             && planned_previews > 0
             && entries.len() == planned_previews;
+        let media_hash = value
+            .get("media_hash")
+            .and_then(JsonValue::as_str)
+            .unwrap_or("")
+            .to_owned();
         Ok(Self {
+            media_hash,
             duration_ms: value
                 .get("duration_ms")
                 .and_then(JsonValue::as_u64)
@@ -1703,14 +1881,15 @@ fn index_is_complete_on_disk(index: &Index, directory: &Path) -> bool {
 }
 
 /// Validates that a preview index matches the live source media (duration,
-/// chapter structure, timestamp bounds) and was not superseded by a newer
-/// modification to `source`, without relying on persisted provenance fields.
-fn validate_index_for_source(
-    index: &Index,
-    source: &Path,
-    directory: &Path,
-    index_file: &Path,
-) -> R<()> {
+/// chapter structure, timestamp bounds, and exact SHA-256 media content hash)
+/// so a cached preview set from one source can never be accepted for another.
+fn validate_index_for_source(index: &Index, source: &Path, directory: &Path) -> R<()> {
+    if !is_valid_sha256_hex(&index.media_hash) {
+        return Err(format!(
+            "{OPERATION}: the preview set in {} carries no valid media content hash; run regenerate",
+            directory.display(),
+        ));
+    }
     let header = probe_precision_header(source).map_err(|e| {
         format!(
             "{OPERATION}: cannot inspect {}: {e}",
@@ -1771,35 +1950,27 @@ fn validate_index_for_source(
             }
         }
     }
-    if let (Ok(src_meta), Ok(idx_meta)) = (fs::metadata(source), fs::metadata(index_file)) {
-        if let (Ok(src_mtime), Ok(idx_mtime)) = (src_meta.modified(), idx_meta.modified()) {
-            if src_mtime > idx_mtime {
-                return Err(format!(
-                    "{OPERATION}: the preview set in {} is out of date for {} (source modified after previews); run regenerate",
-                    directory.display(),
-                    source.display()
-                ));
-            }
-        }
+    let live_hash = media_content_hash(source, None, None)?;
+    if index.media_hash != live_hash {
+        return Err(format!(
+            "{OPERATION}: the preview set in {} does not match the media content of {}; run regenerate",
+            directory.display(),
+            source.display()
+        ));
     }
     Ok(())
 }
 
 /// Whether an index is complete on disk and matches the live source media.
-fn index_is_current(index: &Index, directory: &Path, index_file: &Path, source: &Path) -> bool {
+fn index_is_current(index: &Index, directory: &Path, source: &Path) -> bool {
     index_is_complete_on_disk(index, directory)
-        && validate_index_for_source(index, source, directory, index_file).is_ok()
+        && validate_index_for_source(index, source, directory).is_ok()
 }
 
 /// Validates that a preview index matches `source`, is complete, and every
 /// referenced preview image exists and decodes cleanly on disk.
-fn validate_usable_index(
-    index: &Index,
-    source: &Path,
-    directory: &Path,
-    index_file: &Path,
-) -> R<()> {
-    validate_index_for_source(index, source, directory, index_file)?;
+fn validate_usable_index(index: &Index, source: &Path, directory: &Path) -> R<()> {
+    validate_index_for_source(index, source, directory)?;
     if !index.is_complete() {
         return Err(format!(
             "{OPERATION}: the preview set in {} is incomplete; run regenerate",
@@ -1818,9 +1989,9 @@ pub fn preview_set(source: &Path, output_dir: &Path, index_name: &str) -> Option
         return None;
     }
     let directory = preview_directory(source, output_dir);
-    let index_file = checked_index_path(&directory, index_name).ok()?;
+    let _index_file = checked_index_path(&directory, index_name).ok()?;
     let index = read_index(&directory, index_name)?;
-    validate_usable_index(&index, source, &directory, &index_file).ok()?;
+    validate_usable_index(&index, source, &directory).ok()?;
     let format = Format::parse(&index.format).ok()?;
     Some(PreviewSet {
         directory,
@@ -2366,6 +2537,56 @@ fn legacy_reader_peak_bytes(header: &PrecisionHeader, source_len: u64) -> R<u64>
         .map_err(|_| format!("{OPERATION}: non-streaming source working set overflows"))
 }
 
+/// Conservative upper bound on host bytes retained by `count` decoded
+/// `(usize, PrecisionFrame)` items held in `loaded`.
+fn loaded_frames_upper_bound_bytes(header: &PrecisionHeader, count: usize) -> R<u64> {
+    let pixels = (header.width.max(1) as u64)
+        .checked_mul(header.height.max(1) as u64)
+        .ok_or_else(|| format!("{OPERATION}: decoded frame pixel count overflows"))?;
+    let per_frame = pixels
+        .checked_mul(8)
+        .and_then(|v| v.checked_add(std::mem::size_of::<(usize, PrecisionFrame)>() as u64))
+        .ok_or_else(|| format!("{OPERATION}: decoded frame byte size overflows"))?;
+    (count as u64)
+        .checked_mul(per_frame)
+        .ok_or_else(|| format!("{OPERATION}: retained decoded frame working set overflows"))
+}
+
+/// Exact heap bytes owned by one decoded `PrecisionFrame`.
+fn precision_frame_heap_bytes(frame: &PrecisionFrame) -> u64 {
+    match frame {
+        PrecisionFrame::Rgb16(pic) => {
+            let pixels = (pic.pixels().len() as u64)
+                .saturating_mul(std::mem::size_of::<Colour>() as u64);
+            let alpha = pic.alpha().map_or(0u64, |a| {
+                (a.len() as u64).saturating_mul(std::mem::size_of::<u16>() as u64)
+            });
+            pixels.saturating_add(alpha)
+        }
+        PrecisionFrame::Yuv(yuv) => {
+            let samples = (yuv.y().len() as u64)
+                .saturating_add(yuv.cb().len() as u64)
+                .saturating_add(yuv.cr().len() as u64)
+                .saturating_add(yuv.alpha().map_or(0u64, |a| a.len() as u64));
+            samples.saturating_mul(std::mem::size_of::<u16>() as u64)
+        }
+    }
+}
+
+/// Exact retained host bytes held by the `loaded` decoded frame vector.
+fn loaded_frames_retained_bytes(loaded: &[(usize, PrecisionFrame)], capacity: usize) -> R<u64> {
+    let vec_bytes = (capacity as u64)
+        .checked_mul(std::mem::size_of::<(usize, PrecisionFrame)>() as u64)
+        .ok_or_else(|| format!("{OPERATION}: loaded frame vector size overflows"))?;
+    let mut total = vec_bytes;
+    for (_, frame) in loaded {
+        total = total
+            .checked_add(precision_frame_heap_bytes(frame))
+            .ok_or_else(|| format!("{OPERATION}: loaded frame heap bytes overflow"))?;
+    }
+    Ok(total)
+}
+
 /// Exact peak host memory one preview worker holds for R16 budget reservation,
 /// derived solely from `std::mem::size_of`, source dimensions, frame count,
 /// fitted thumbnail dimensions, and output format — with zero unreferenced
@@ -2389,11 +2610,11 @@ fn worker_slot_bytes(
         .and_then(|v| v.checked_add(std::mem::size_of::<PrecisionFrame>() as u64))
         .ok_or_else(|| format!("{OPERATION}: source frame byte size overflows"))?;
 
-    // Per-worker reader state: for streaming inputs, each worker opens its own
-    // streaming `PrecisionVideoReader(source, 2)` (index vectors + 2 cached
-    // frames + 3 decoder working frames). For non-streaming inputs, frames are
-    // pre-loaded once outside the worker pool so workers only hold their own
-    // Picture/resample/encode buffers.
+    // Per-worker reader/frame state: for streaming inputs, each worker opens
+    // its own streaming `PrecisionVideoReader(source, 2)` (index vectors + 2
+    // cached frames + 3 decoder working frames). For non-streaming inputs,
+    // frames remain leased in `loaded` outside the pool and each worker clones
+    // one `PrecisionFrame` at a time while rendering its current job.
     let reader_bytes = if streaming_reader_per_worker {
         let index_bytes = streaming_reader_index_bytes(header.frame_count)?;
         precision_frame
@@ -2401,7 +2622,7 @@ fn worker_slot_bytes(
             .and_then(|v| v.checked_add(index_bytes))
             .ok_or_else(|| format!("{OPERATION}: worker reader working set overflows"))?
     } else {
-        0
+        precision_frame
     };
 
     let picture_bytes = src_pixels
@@ -2772,6 +2993,19 @@ struct PreparedWork {
     worker_plan: WorkerPlan,
 }
 
+struct PreparedLegacyWork {
+    topology: compute::ComputeTopology,
+    vector_backend: &'static str,
+    allow_simd: bool,
+    slot: u64,
+    legacy_lease: HostMemoryLease,
+}
+
+enum PreparedBuild {
+    Streaming(PreparedWork),
+    Legacy(PreparedLegacyWork),
+}
+
 fn prepare_streaming_work(
     options: &Options,
     header: &PrecisionHeader,
@@ -2801,6 +3035,47 @@ fn prepare_streaming_work(
     })
 }
 
+fn prepare_legacy_work(
+    options: &Options,
+    header: &PrecisionHeader,
+    job_count: usize,
+    cell_w: usize,
+    cell_h: usize,
+) -> R<PreparedLegacyWork> {
+    let accelerators_enabled = accelerators_enabled_by_policy();
+    let topology = active_topology(accelerators_enabled);
+    let vector_backend = active_vector_backend(topology.accelerators_enabled);
+    let allow_simd = topology.accelerators_enabled && vector_backend != "cpu_scalar";
+    let source_len = fs::metadata(&options.source)
+        .map_err(|e| format!("{OPERATION}: cannot read {}: {e}", options.source.display()))?
+        .len();
+    let retained_upper = loaded_frames_upper_bound_bytes(header, job_count)?;
+    let preload_peak = legacy_reader_peak_bytes(header, source_len)?
+        .checked_add(retained_upper)
+        .ok_or_else(|| format!("{OPERATION}: non-streaming preload working set overflows"))?;
+    let slot = worker_slot_bytes(
+        header,
+        cell_w,
+        cell_h,
+        options.fit,
+        options.format,
+        allow_simd,
+        false,
+    )?;
+    let worker_phase_min = retained_upper
+        .checked_add(slot)
+        .ok_or_else(|| format!("{OPERATION}: non-streaming worker working set overflows"))?;
+    let legacy_lease = reserve_host_memory(preload_peak.max(worker_phase_min), 0)
+        .map_err(|e| format!("{OPERATION}: {e}"))?;
+    Ok(PreparedLegacyWork {
+        topology,
+        vector_backend,
+        allow_simd,
+        slot,
+        legacy_lease,
+    })
+}
+
 /// Builds every preview image of the set into `write_dir` while watching
 /// `cancel_dir` for cancellation requests.
 fn build_set(
@@ -2812,13 +3087,13 @@ fn build_set(
     write_dir: &Path,
     cancel_dir: &Path,
     cancel: Option<&AtomicBool>,
-    prepared_streaming: Option<PreparedWork>,
+    prepared: Option<PreparedBuild>,
 ) -> R<BuildOutput> {
     let extension = options.format.extension();
     let (results, receipt, topology, vector_backend, allow_simd) = if header.supports_streaming {
-        let prepared = match prepared_streaming {
-            Some(p) => p,
-            None => prepare_streaming_work(options, header, jobs.len(), cell_w, cell_h)?,
+        let prepared = match prepared {
+            Some(PreparedBuild::Streaming(p)) => p,
+            _ => prepare_streaming_work(options, header, jobs.len(), cell_w, cell_h)?,
         };
         let settings = RenderSettings {
             format: options.format,
@@ -2866,10 +3141,16 @@ fn build_set(
             prepared.allow_simd,
         )
     } else {
-        let accelerators_enabled = accelerators_enabled_by_policy();
-        let topology = active_topology(accelerators_enabled);
-        let vector_backend = active_vector_backend(topology.accelerators_enabled);
-        let allow_simd = topology.accelerators_enabled && vector_backend != "cpu_scalar";
+        let PreparedLegacyWork {
+            topology,
+            vector_backend,
+            allow_simd,
+            slot,
+            mut legacy_lease,
+        } = match prepared {
+            Some(PreparedBuild::Legacy(p)) => p,
+            _ => prepare_legacy_work(options, header, jobs.len(), cell_w, cell_h)?,
+        };
         let settings = RenderSettings {
             format: options.format,
             cell_w,
@@ -2883,15 +3164,10 @@ fn build_set(
             label_color: options.label_color,
             allow_simd,
         };
-        // Non-streaming legacy container: reserve the clip working set once,
-        // decode the requested frames with one reader, release the reader, and
-        // scale/label/encode in parallel across multicore workers.
-        let source_len = fs::metadata(&options.source)
-            .map_err(|e| format!("{OPERATION}: cannot read {}: {e}", options.source.display()))?
-            .len();
-        let legacy_lease =
-            reserve_host_memory(legacy_reader_peak_bytes(header, source_len)?, 0)
-                .map_err(|e| format!("{OPERATION}: {e}"))?;
+        // Non-streaming legacy container: hold `legacy_lease` across preload,
+        // shrink it to the exact retained `loaded` vector bytes once `reader`
+        // drops, keep it alive through worker planning and parallel processing,
+        // and drop `legacy_lease` only after `loaded` is freed.
         let mut reader = PrecisionVideoReader::open(&options.source, 2)
             .map_err(|e| format!("{OPERATION}: reader: {e}"))?;
         let mut loaded = Vec::new();
@@ -2910,42 +3186,51 @@ fn build_set(
             loaded.push((idx, frame));
         }
         drop(reader);
-        drop(legacy_lease);
 
-        let slot = worker_slot_bytes(
-            header,
-            cell_w,
-            cell_h,
-            options.fit,
-            options.format,
-            allow_simd,
-            false,
-        )?;
-        let plan = plan_workers(&topology, options.workers, loaded.len().max(1), slot)?;
-        let ranges = split_job_ranges(loaded.len(), plan.workers);
-        let (mut results, receipt) = compute::parallel_map_scheduled(
-            &topology,
-            OPERATION,
-            plan.scheduled_workers,
-            &ranges,
-            |&(start, end)| match build_preloaded_chunk(
-                &loaded[start..end],
-                jobs,
-                write_dir,
-                cancel_dir,
-                cancel,
-                settings,
-                extension,
-            ) {
-                Ok(out) => out,
-                Err(error) => ChunkOut {
-                    entries: Vec::new(),
-                    bytes: 0,
-                    cancelled: false,
-                    error: Some(error),
+        let (mut results, receipt) = if loaded.is_empty() {
+            drop(loaded);
+            drop(legacy_lease);
+            let (empty, receipt) = compute::parallel_map_scheduled::<(usize, usize), ChunkOut, _>(
+                &topology,
+                OPERATION,
+                1,
+                &[],
+                |_| unreachable!(),
+            );
+            (empty, receipt)
+        } else {
+            let retained_bytes = loaded_frames_retained_bytes(&loaded, loaded.capacity())?;
+            legacy_lease.shrink(retained_bytes);
+            let plan = plan_workers(&topology, options.workers, loaded.len(), slot)?;
+            let ranges = split_job_ranges(loaded.len(), plan.workers);
+            let (results, receipt) = compute::parallel_map_scheduled(
+                &topology,
+                OPERATION,
+                plan.scheduled_workers,
+                &ranges,
+                |&(start, end)| match build_preloaded_chunk(
+                    &loaded[start..end],
+                    jobs,
+                    write_dir,
+                    cancel_dir,
+                    cancel,
+                    settings,
+                    extension,
+                ) {
+                    Ok(out) => out,
+                    Err(error) => ChunkOut {
+                        entries: Vec::new(),
+                        bytes: 0,
+                        cancelled: false,
+                        error: Some(error),
+                    },
                 },
-            },
-        );
+            );
+            drop(plan);
+            drop(loaded);
+            drop(legacy_lease);
+            (results, receipt)
+        };
         if pre_cancelled {
             results.push(ChunkOut {
                 entries: Vec::new(),
@@ -3088,8 +3373,8 @@ fn generate(
 
     // Reserve worker/reader memory BEFORE creating output directory or staging
     // folder on disk so a memory-budget refusal leaves nothing behind.
-    let prepared_streaming = if header.supports_streaming {
-        Some(prepare_streaming_work(
+    let prepared = if header.supports_streaming {
+        PreparedBuild::Streaming(prepare_streaming_work(
             options,
             header,
             jobs.len(),
@@ -3097,14 +3382,16 @@ fn generate(
             cell_h as usize,
         )?)
     } else {
-        let source_len = fs::metadata(&options.source)
-            .map_err(|e| format!("{OPERATION}: cannot read {}: {e}", options.source.display()))?
-            .len();
-        let _probe_lease =
-            reserve_host_memory(legacy_reader_peak_bytes(header, source_len)?, 0)
-                .map_err(|e| format!("{OPERATION}: {e}"))?;
-        None
+        PreparedBuild::Legacy(prepare_legacy_work(
+            options,
+            header,
+            jobs.len(),
+            cell_w,
+            cell_h as usize,
+        )?)
     };
+
+    let media_hash = media_content_hash(&options.source, None, cancel)?;
 
     fs::create_dir_all(directory)
         .map_err(|e| format!("{OPERATION}: cannot create {}: {e}", directory.display()))?;
@@ -3126,7 +3413,7 @@ fn generate(
         &staging,
         directory,
         cancel,
-        prepared_streaming,
+        Some(prepared),
     );
     let _ = fs::remove_file(cancel_path(directory));
     clear_state(directory);
@@ -3181,6 +3468,7 @@ fn generate(
     }
 
     let index = Index {
+        media_hash,
         duration_ms,
         interval_ms: options.interval_ms,
         format: options.format.extension().to_string(),
@@ -3275,11 +3563,11 @@ fn generate(
 /// Builds the preview set again when the source changed, the existing set is
 /// incomplete or corrupt, or `force` is set.
 fn regenerate(options: &Options, directory: &Path, cancel: Option<&AtomicBool>) -> R<JsonValue> {
-    let index_file = checked_index_path(directory, &options.index_name)?;
+    let _index_file = checked_index_path(directory, &options.index_name)?;
     let existing = read_index(directory, &options.index_name);
     let up_to_date = existing
         .as_ref()
-        .is_some_and(|index| index_is_current(index, directory, &index_file, &options.source));
+        .is_some_and(|index| index_is_current(index, directory, &options.source));
     if up_to_date && !options.force {
         let index = existing.expect("the index was read");
         let chapter_count = index
@@ -3401,7 +3689,7 @@ fn export(options: &Options, directory: &Path) -> R<JsonValue> {
             options.sheet_index_name, options.index_name
         ));
     }
-    let index_file = checked_index_path(directory, &options.index_name)?;
+    let _index_file = checked_index_path(directory, &options.index_name)?;
     let sheet_index_file = checked_index_path(directory, &options.sheet_index_name)?;
     let index = read_index(directory, &options.index_name).ok_or_else(|| {
         format!(
@@ -3409,7 +3697,7 @@ fn export(options: &Options, directory: &Path) -> R<JsonValue> {
             options.source.display()
         )
     })?;
-    validate_usable_index(&index, &options.source, directory, &index_file)?;
+    validate_usable_index(&index, &options.source, directory)?;
     if index.entries.is_empty() {
         return Err(format!(
             "{OPERATION}: the preview set for {} holds no images",
@@ -3694,14 +3982,14 @@ fn sheet_name(
 
 /// Finds the preview and the chapter a time falls on.
 fn lookup(options: &Options, directory: &Path) -> R<JsonValue> {
-    let index_file = checked_index_path(directory, &options.index_name)?;
+    let _index_file = checked_index_path(directory, &options.index_name)?;
     let index = read_index(directory, &options.index_name).ok_or_else(|| {
         format!(
             "{OPERATION}: no preview set has been generated for {}; run generate first",
             options.source.display()
         )
     })?;
-    validate_usable_index(&index, &options.source, directory, &index_file)?;
+    validate_usable_index(&index, &options.source, directory)?;
     if index.entries.is_empty() {
         return Err(format!(
             "{OPERATION}: the preview set for {} holds no images",
@@ -3766,7 +4054,7 @@ fn lookup(options: &Options, directory: &Path) -> R<JsonValue> {
 
 /// Reports the state of the preview set without changing it.
 fn status(options: &Options, directory: &Path) -> R<JsonValue> {
-    let index_file = checked_index_path(directory, &options.index_name)?;
+    let _index_file = checked_index_path(directory, &options.index_name)?;
     let index = read_index(directory, &options.index_name);
     let running = read_state(directory)
         .and_then(|state| state.get("state").and_then(JsonValue::as_str).map(str::to_owned))
@@ -3778,7 +4066,7 @@ fn status(options: &Options, directory: &Path) -> R<JsonValue> {
     let cancelled = index.as_ref().is_some_and(|index| index.cancelled);
     let up_to_date = index
         .as_ref()
-        .is_some_and(|index| index_is_current(index, directory, &index_file, &options.source));
+        .is_some_and(|index| index_is_current(index, directory, &options.source));
     let previews = index
         .as_ref()
         .map(|index| index.entries.len() as u64)
@@ -3832,6 +4120,16 @@ fn run(options: &Options, cancel: Option<&AtomicBool>) -> R<JsonValue> {
     Ok(answer)
 }
 
+/// The in-house `JsonValue` operation entry used by internal adapters without
+/// round-tripping through any third-party JSON parser or serializer.
+pub(crate) fn operation_value(
+    request: &JsonValue,
+    cancel: Option<&AtomicBool>,
+) -> R<JsonValue> {
+    let options = parse_options(request)?;
+    run(&options, cancel)
+}
+
 /// The JSON-text operation entry the CLI, RPC, and GUI all dispatch through
 /// (in-house JSON parser and serializer, zero third-party JSON dependency).
 pub fn operation_json(request_json: &str) -> R<String> {
@@ -3842,7 +4140,6 @@ pub fn operation_json(request_json: &str) -> R<String> {
 /// raised.
 pub fn operation_json_with_cancel(request_json: &str, cancel: Option<&AtomicBool>) -> R<String> {
     let request = parse_json(request_json)?;
-    let options = parse_options(&request)?;
-    let response = run(&options, cancel)?;
+    let response = operation_value(&request, cancel)?;
     Ok(response.to_json_string())
 }
