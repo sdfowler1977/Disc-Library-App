@@ -13,8 +13,6 @@ For a handoff, import the **.xml** file in an NLE. Keep the movie at the path re
 
 Sidecar output format is selected by `export_format` (`--export-format`): `xml` (default: standard XML interchange plus `.ingest.json` manifest), `json` (`.ingest.json` manifest only), `csv` (streamed marker table with `csv_delimiter` / `--csv-delimiter`), or `edl` (edit decision list with optional `export_frame_rate` / `--export-frame-rate`).
 
-For actions after a successful batch, see [Completion actions](scheduled-completion-actions.md).
-
 ## Save a profile
 
 In **Professional video**, choose a codec and container. Set the constant frame rate separately from the compression mode. Leave the rate blank to infer the source cadence. Under **Audio stems**, add the source track and channels in the order you want to hear them. Return to **Standard Auto**, give the profile a name, then choose **Validate** and **Save**. Use **Next saved** to cycle through saved profiles, or type a name and choose **Load**. The profile stores output and routing choices. Source paths, reference recordings and individual markers belong to the job.

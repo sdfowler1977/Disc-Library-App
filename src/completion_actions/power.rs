@@ -182,8 +182,8 @@ pub(super) fn request(action: Power, seconds: u64, stopped: impl Fn() -> bool) -
         &directory(),
         action,
         seconds,
-        stopped,
-        disc_os_ffi::power::request_power,
+        &stopped,
+        |sleep| disc_os_ffi::power::request_power_cancellable(sleep, &stopped),
     )
 }
 

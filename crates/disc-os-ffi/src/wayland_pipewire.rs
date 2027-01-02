@@ -83,7 +83,22 @@ pub mod dbus {
         Abstract(String),
     }
 
-    /// Parse `DBUS_SESSION_BUS_ADDRESS` (e.g. `unix:path=/run/user/1000/bus` or
+    /// Default D-Bus system bus socket address used when
+    /// `DBUS_SYSTEM_BUS_ADDRESS` is unset or empty.
+    pub const DEFAULT_SYSTEM_BUS_ADDRESS: &str = "unix:path=/run/dbus/system_bus_socket";
+
+    /// Resolve the Linux D-Bus system bus address from an optional
+    /// `DBUS_SYSTEM_BUS_ADDRESS` environment value, falling back to
+    /// [`DEFAULT_SYSTEM_BUS_ADDRESS`] when unset or blank.
+    pub fn resolve_system_bus_address(env_value: Option<&str>) -> String {
+        match env_value.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(addr) => addr.to_owned(),
+            None => DEFAULT_SYSTEM_BUS_ADDRESS.to_owned(),
+        }
+    }
+
+    /// Parse a D-Bus bus address (`DBUS_SESSION_BUS_ADDRESS` or
+    /// `DBUS_SYSTEM_BUS_ADDRESS`, e.g. `unix:path=/run/user/1000/bus` or
     /// `unix:abstract=/tmp/dbus-xxxx,guid=...`) into a connectable Unix address.
     pub fn parse_bus_address(addr: &str) -> R<BusSocketAddr> {
         for entry in addr.split(';') {
@@ -100,7 +115,7 @@ pub mod dbus {
                 }
             }
         }
-        Err(format!("Unsupported DBUS_SESSION_BUS_ADDRESS: {addr}"))
+        Err(format!("Unsupported D-Bus address: {addr}"))
     }
 
     fn percent_decode(s: &str) -> String {
@@ -1980,15 +1995,19 @@ mod linux_impl {
         open_directory_portal(path)
     }
 
-    /// Ask the login manager over the D-Bus system bus
-    /// (`/run/dbus/system_bus_socket`) to suspend or power off the machine via
-    /// the `org.freedesktop.login1(5)` `org.freedesktop.login1.Manager`
-    /// interface (`Suspend(b interactive)` / `PowerOff(b interactive)`).
+    /// Ask the login manager over the D-Bus system bus (honoring
+    /// `DBUS_SYSTEM_BUS_ADDRESS`, falling back to
+    /// `unix:path=/run/dbus/system_bus_socket`) to suspend or power off the
+    /// machine via the `org.freedesktop.login1(5)`
+    /// `org.freedesktop.login1.Manager` interface (`Suspend(b interactive)` /
+    /// `PowerOff(b interactive)`).
     /// The `interactive` flag stays `false` so the request honours existing
     /// authorization and inhibitors without blocking on interactive prompts or
     /// forcing applications closed.
     pub fn request_power(sleep: bool) -> R<()> {
-        let mut client = DbusClient::connect("unix:path=/run/dbus/system_bus_socket")?;
+        let env_addr = std::env::var("DBUS_SYSTEM_BUS_ADDRESS").ok();
+        let addr = dbus::resolve_system_bus_address(env_addr.as_deref());
+        let mut client = DbusClient::connect(&addr)?;
         let mut body = Writer::new();
         body.bool_val(false);
         let (_, fds) = client.call(
@@ -2525,6 +2544,33 @@ mod tests {
         assert_eq!(
             dbus::portal_request_path(":1.234", "disc_cs"),
             "/org/freedesktop/portal/desktop/request/1_234/disc_cs"
+        );
+    }
+
+    #[test]
+    fn dbus_system_bus_address_honors_env_override_and_falls_back_to_default() {
+        assert_eq!(
+            dbus::resolve_system_bus_address(None),
+            dbus::DEFAULT_SYSTEM_BUS_ADDRESS
+        );
+        assert_eq!(
+            dbus::resolve_system_bus_address(Some("")),
+            dbus::DEFAULT_SYSTEM_BUS_ADDRESS
+        );
+        assert_eq!(
+            dbus::resolve_system_bus_address(Some("   ")),
+            dbus::DEFAULT_SYSTEM_BUS_ADDRESS
+        );
+        let custom = dbus::resolve_system_bus_address(Some("  unix:path=/tmp/custom-sys.sock  "));
+        assert_eq!(custom, "unix:path=/tmp/custom-sys.sock");
+        assert_eq!(
+            dbus::parse_bus_address(&custom).unwrap(),
+            dbus::BusSocketAddr::Path("/tmp/custom-sys.sock".into())
+        );
+        let abs = dbus::resolve_system_bus_address(Some("unix:abstract=/tmp/sys-bus,guid=1234"));
+        assert_eq!(
+            dbus::parse_bus_address(&abs).unwrap(),
+            dbus::BusSocketAddr::Abstract("/tmp/sys-bus".into())
         );
     }
 

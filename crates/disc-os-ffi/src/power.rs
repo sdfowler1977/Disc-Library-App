@@ -5,6 +5,8 @@
 #[cfg(any(target_os = "macos", test))]
 mod macos_abi {
     use std::ffi::{c_long, c_void};
+    use std::sync::mpsc;
+    use std::time::{Duration, Instant};
 
     pub(super) const K_CORE_EVENT_CLASS: u32 = u32::from_be_bytes(*b"aevt");
     pub(super) const K_AE_SLEEP: u32 = u32::from_be_bytes(*b"slep");
@@ -14,7 +16,18 @@ mod macos_abi {
     pub(super) const K_AUTO_GENERATE_RETURN_ID: i16 = -1;
     pub(super) const K_ANY_TRANSACTION_ID: i32 = 0;
     pub(super) const K_AE_WAIT_REPLY: i32 = 0x0000_0003;
-    pub(super) const K_AE_DEFAULT_TIMEOUT: c_long = -1;
+    /// `<AE/AppleEvents.h>` defines Apple Event timeouts in 1/60th-second ticks.
+    /// Never pass `kAEDefaultTimeout` (`-1`) or `kNoTimeOut` (`-2`), which can
+    /// block the completion worker indefinitely on an unresponsive session manager.
+    pub(super) const K_AE_TICKS_PER_SECOND: c_long = 60;
+    pub(super) const POWER_DISPATCH_TIMEOUT_SECS: u64 = 15;
+    pub(super) const K_AE_SEND_TIMEOUT_TICKS: c_long =
+        (POWER_DISPATCH_TIMEOUT_SECS as c_long) * K_AE_TICKS_PER_SECOND;
+    /// `<MacErrors.h>` `errAETimeout = -1712`.
+    pub(super) const ERR_AE_TIMEOUT: i32 = -1712;
+    pub(super) const POWER_DISPATCH_TIMEOUT: Duration =
+        Duration::from_secs(POWER_DISPATCH_TIMEOUT_SECS);
+    pub(super) const CANCEL_POLL_INTERVAL: Duration = Duration::from_millis(50);
 
     #[repr(C)]
     #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -65,10 +78,61 @@ mod macos_abi {
     pub(super) fn check_os_status(stage: &str, status: i32) -> Result<(), String> {
         if status == 0 {
             Ok(())
+        } else if status == ERR_AE_TIMEOUT {
+            Err(format!(
+                "OS power request timed out during {stage} (status {status})"
+            ))
         } else {
             Err(format!(
                 "OS power request refused during {stage} (status {status})"
             ))
+        }
+    }
+
+    /// Run a potentially blocking OS power call with a hard wall-clock bound
+    /// and periodic cancellation polling so the caller never hangs indefinitely
+    /// if the session manager fails to reply.
+    pub(super) fn run_bounded_cancellable<F>(
+        timeout: Duration,
+        poll_interval: Duration,
+        cancelled: &dyn Fn() -> bool,
+        op: F,
+    ) -> Result<(), String>
+    where
+        F: FnOnce() -> Result<(), String> + Send + 'static,
+    {
+        if cancelled() {
+            return Err("OS power request cancelled".to_owned());
+        }
+        let (tx, rx) = mpsc::sync_channel::<Result<(), String>>(1);
+        std::thread::Builder::new()
+            .name("disc-power-dispatch".to_owned())
+            .spawn(move || {
+                let _ = tx.send(op());
+            })
+            .map_err(|e| format!("Could not start OS power dispatch thread: {e}"))?;
+
+        let started = Instant::now();
+        let step = poll_interval.max(Duration::from_millis(1));
+        loop {
+            if cancelled() {
+                return Err("OS power request cancelled".to_owned());
+            }
+            let elapsed = started.elapsed();
+            if elapsed >= timeout {
+                return Err(format!(
+                    "OS power request timed out after {} ms",
+                    timeout.as_millis()
+                ));
+            }
+            let slice = timeout.saturating_sub(elapsed).min(step);
+            match rx.recv_timeout(slice) {
+                Ok(result) => return result,
+                Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    return Err("OS power dispatch worker terminated unexpectedly".to_owned());
+                }
+            }
         }
     }
 }
@@ -77,6 +141,7 @@ mod macos_abi {
 mod macos_impl {
     use super::macos_abi::*;
     use std::ffi::{c_long, c_void};
+    use std::time::Instant;
 
     #[link(name = "CoreServices", kind = "framework")]
     extern "C" {
@@ -172,12 +237,13 @@ mod macos_impl {
 
         let mut reply = OwnedDesc::empty();
         // SAFETY: `event` is initialized and `reply` is writable and owned for cleanup.
+        // `K_AE_SEND_TIMEOUT_TICKS` enforces a finite OS-level reply timeout.
         let status = unsafe {
             AESendMessage(
                 event.as_ptr(),
                 reply.as_mut_ptr(),
                 K_AE_WAIT_REPLY,
-                K_AE_DEFAULT_TIMEOUT,
+                K_AE_SEND_TIMEOUT_TICKS,
             )
         };
         check_os_status("session manager dispatch", status)
@@ -197,21 +263,44 @@ mod macos_impl {
         }
     }
 
-    /// Request an orderly sleep or shutdown through the OS session manager,
-    /// falling back to the OS power management framework for headless sleep.
-    pub(super) fn request_power(sleep: bool) -> Result<(), String> {
-        match send_session_event(sleep) {
+    /// Request an orderly sleep or shutdown through the OS session manager
+    /// within a bounded timeout and responsive to cancellation, falling back
+    /// to the OS power management framework for headless sleep only if the
+    /// request was not cancelled and time budget remains.
+    pub(super) fn request_power_cancellable(
+        sleep: bool,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<(), String> {
+        let started = Instant::now();
+        match run_bounded_cancellable(
+            POWER_DISPATCH_TIMEOUT,
+            CANCEL_POLL_INTERVAL,
+            cancelled,
+            move || send_session_event(sleep),
+        ) {
             Ok(()) => Ok(()),
-            Err(session_err) if sleep => {
-                request_iokit_sleep().map_err(|pm_err| format!("{session_err}; {pm_err}"))
+            Err(session_err) if sleep && !cancelled() => {
+                let remaining = POWER_DISPATCH_TIMEOUT.saturating_sub(started.elapsed());
+                if remaining.is_zero() {
+                    return Err(session_err);
+                }
+                run_bounded_cancellable(remaining, CANCEL_POLL_INTERVAL, cancelled, request_iokit_sleep)
+                    .map_err(|pm_err| format!("{session_err}; {pm_err}"))
             }
             Err(err) => Err(err),
         }
     }
 }
 
-/// Request an orderly OS sleep (`sleep == true`) or shutdown (`sleep == false`).
-pub fn request_power(sleep: bool) -> Result<(), String> {
+/// Request an orderly OS sleep (`sleep == true`) or shutdown (`sleep == false`)
+/// with bounded waiting and responsiveness to `cancelled`.
+pub fn request_power_cancellable(
+    sleep: bool,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<(), String> {
+    if cancelled() {
+        return Err("OS power request cancelled".to_owned());
+    }
     #[cfg(windows)]
     {
         crate::platform_win::request_power(sleep)
@@ -222,7 +311,7 @@ pub fn request_power(sleep: bool) -> Result<(), String> {
     }
     #[cfg(target_os = "macos")]
     {
-        macos_impl::request_power(sleep)
+        macos_impl::request_power_cancellable(sleep, cancelled)
     }
     #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
     {
@@ -231,11 +320,19 @@ pub fn request_power(sleep: bool) -> Result<(), String> {
     }
 }
 
+/// Request an orderly OS sleep (`sleep == true`) or shutdown (`sleep == false`).
+pub fn request_power(sleep: bool) -> Result<(), String> {
+    request_power_cancellable(sleep, &|| false)
+}
+
 #[cfg(test)]
 mod tests {
     use super::macos_abi::*;
     use std::ffi::c_void;
     use std::mem::{align_of, size_of};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{mpsc, Arc};
+    use std::time::{Duration, Instant};
 
     #[test]
     fn macos_power_event_abi_layout_and_constants_match_os_headers() {
@@ -257,7 +354,10 @@ mod tests {
         assert_eq!(K_AUTO_GENERATE_RETURN_ID, -1);
         assert_eq!(K_ANY_TRANSACTION_ID, 0);
         assert_eq!(K_AE_WAIT_REPLY, 3);
-        assert_eq!(K_AE_DEFAULT_TIMEOUT, -1);
+        assert_eq!(K_AE_TICKS_PER_SECOND, 60);
+        assert_eq!(K_AE_SEND_TIMEOUT_TICKS, 900);
+        assert!(K_AE_SEND_TIMEOUT_TICKS > 0);
+        assert_eq!(ERR_AE_TIMEOUT, -1712);
         let null_desc = AeDesc::NULL;
         let desc_type = null_desc.descriptor_type;
         let handle = null_desc.data_handle;
@@ -266,7 +366,7 @@ mod tests {
     }
 
     #[test]
-    fn macos_power_status_helpers_propagate_os_refusals() {
+    fn macos_power_status_helpers_propagate_os_refusals_and_timeouts() {
         assert!(check_os_err("target creation", 0).is_ok());
         assert_eq!(
             check_os_err("target creation", -50).unwrap_err(),
@@ -277,10 +377,97 @@ mod tests {
             check_os_status("session manager dispatch", -1743).unwrap_err(),
             "OS power request refused during session manager dispatch (status -1743)"
         );
+        assert_eq!(
+            check_os_status("session manager dispatch", ERR_AE_TIMEOUT).unwrap_err(),
+            "OS power request timed out during session manager dispatch (status -1712)"
+        );
+    }
+
+    #[test]
+    fn bounded_cancellable_dispatch_enforces_timeout_and_cancellation() {
+        // Pre-cancelled requests never execute the OS operation.
+        let ran = Arc::new(AtomicBool::new(false));
+        let ran_clone = Arc::clone(&ran);
+        let err = run_bounded_cancellable(
+            Duration::from_secs(5),
+            Duration::from_millis(10),
+            &|| true,
+            move || {
+                ran_clone.store(true, Ordering::Release);
+                Ok(())
+            },
+        )
+        .unwrap_err();
+        assert!(err.contains("cancelled"), "{err}");
+        assert!(!ran.load(Ordering::Acquire));
+
+        // Immediate completion propagates Ok / Err.
+        assert!(run_bounded_cancellable(
+            Duration::from_secs(5),
+            Duration::from_millis(10),
+            &|| false,
+            || Ok(()),
+        )
+        .is_ok());
+        assert_eq!(
+            run_bounded_cancellable(
+                Duration::from_secs(5),
+                Duration::from_millis(10),
+                &|| false,
+                || Err("refused".to_owned()),
+            )
+            .unwrap_err(),
+            "refused"
+        );
+
+        // Stalled operation times out promptly.
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let started = Instant::now();
+        let timeout_err = run_bounded_cancellable(
+            Duration::from_millis(120),
+            Duration::from_millis(15),
+            &|| false,
+            move || {
+                let _ = release_rx.recv_timeout(Duration::from_secs(5));
+                Ok(())
+            },
+        )
+        .unwrap_err();
+        let _ = release_tx.send(());
+        assert!(timeout_err.contains("timed out"), "{timeout_err}");
+        assert!(started.elapsed() < Duration::from_secs(2));
+
+        // Mid-flight cancellation returns well before the timeout ceiling.
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let cancel_flag = Arc::new(AtomicBool::new(false));
+        let flipper = Arc::clone(&cancel_flag);
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(50));
+            flipper.store(true, Ordering::Release);
+        });
+        let started = Instant::now();
+        let cancel_err = run_bounded_cancellable(
+            Duration::from_secs(10),
+            Duration::from_millis(15),
+            &|| cancel_flag.load(Ordering::Acquire),
+            move || {
+                let _ = release_rx.recv_timeout(Duration::from_secs(5));
+                Ok(())
+            },
+        )
+        .unwrap_err();
+        let _ = release_tx.send(());
+        assert!(cancel_err.contains("cancelled"), "{cancel_err}");
+        assert!(started.elapsed() < Duration::from_secs(2));
     }
 
     #[test]
     fn request_power_symbol_has_uniform_cross_platform_signature() {
         let _fn_ptr: fn(bool) -> Result<(), String> = super::request_power;
+        let _cancellable_ptr: fn(bool, &dyn Fn() -> bool) -> Result<(), String> =
+            super::request_power_cancellable;
+        assert!(super::request_power_cancellable(true, &|| true)
+            .unwrap_err()
+            .contains("cancelled"));
     }
 }

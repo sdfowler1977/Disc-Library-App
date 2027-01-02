@@ -956,7 +956,10 @@ impl Store {
             Some(notice) => {
                 let issued = match backend {
                     Backend::Simulated => Ok(()),
-                    Backend::Os => disc_os_ffi::power::request_power(notice.power == "sleep"),
+                    Backend::Os => disc_os_ffi::power::request_power_cancellable(
+                        notice.power == "sleep",
+                        &|| cancel.is_some_and(|flag| flag.load(Ordering::Acquire)),
+                    ),
                 };
                 let (outcome, error) = match issued {
                     Ok(()) => ("issued", None),

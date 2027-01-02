@@ -1020,24 +1020,51 @@ mod win_projector_tests {
     }
 }
 
-/// Request an orderly shutdown or suspend, restoring our original privileges
-/// immediately after the OS call. Never force applications closed.
-pub fn request_power(sleep: bool) -> Result<(), String> {
+/// Classify the return value and immediately-read `GetLastError()` code from
+/// `AdjustTokenPrivileges` after clearing `SetLastError(0)` immediately before
+/// the call.
+///
+/// Per the Win32 `AdjustTokenPrivileges` ABI (`winerror.h`):
+/// - `changed == 0` indicates an API failure described by `last_error`.
+/// - `changed != 0 && last_error == ERROR_SUCCESS (0)` means the privilege was
+///   enabled on the token.
+/// - `changed != 0 && last_error == ERROR_NOT_ALL_ASSIGNED (1300)` means the
+///   token does not hold `SeShutdownPrivilege`.
+/// - Any other nonzero `last_error` is reported as a distinct OS failure.
+fn check_adjust_token_privileges(changed: i32, last_error: u32) -> Result<(), String> {
+    const ERROR_SUCCESS: u32 = 0;
+    const ERROR_NOT_ALL_ASSIGNED: u32 = 1300;
+    if changed == 0 {
+        return Err(format!(
+            "AdjustTokenPrivileges failed (error {last_error}): {}",
+            std::io::Error::from_raw_os_error(last_error as i32)
+        ));
+    }
+    match last_error {
+        ERROR_SUCCESS => Ok(()),
+        ERROR_NOT_ALL_ASSIGNED => Err(format!(
+            "SeShutdownPrivilege is not assigned to the process token (ERROR_NOT_ALL_ASSIGNED, {ERROR_NOT_ALL_ASSIGNED}): {}",
+            std::io::Error::from_raw_os_error(last_error as i32)
+        )),
+        other => Err(format!(
+            "AdjustTokenPrivileges reported unexpected error {other}: {}",
+            std::io::Error::from_raw_os_error(other as i32)
+        )),
+    }
+}
+
+/// Enable `SeShutdownPrivilege` on the current process token, execute `action`,
+/// and immediately restore the prior privilege state and close the handle.
+fn with_shutdown_privilege<T>(action: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
     use std::ffi::c_void;
     use std::ptr::null_mut;
     type Handle = *mut c_void;
     // Exact Win32 ABI constants from the platform SDK headers:
     // - `winnt.h`: `SE_PRIVILEGE_ENABLED = 0x0000_0002`,
     //   `TOKEN_QUERY = 0x0008`, `TOKEN_ADJUST_PRIVILEGES = 0x0020`.
-    // - `winuser.h`: `EWX_POWEROFF = 0x0000_0008` (orderly, without `EWX_FORCE`).
-    // - `reason.h`: `SHTDN_REASON_MAJOR_APPLICATION = 0x0004_0000`,
-    //   `SHTDN_REASON_FLAG_PLANNED = 0x8000_0000`.
     const SE_PRIVILEGE_ENABLED: u32 = 0x0000_0002;
     const TOKEN_QUERY: u32 = 0x0008;
     const TOKEN_ADJUST_PRIVILEGES: u32 = 0x0020;
-    const EWX_POWEROFF: u32 = 0x0000_0008;
-    const SHTDN_REASON_MAJOR_APPLICATION: u32 = 0x0004_0000;
-    const SHTDN_REASON_FLAG_PLANNED: u32 = 0x8000_0000;
     #[repr(C)]
     #[derive(Default)]
     struct Privileges {
@@ -1048,6 +1075,8 @@ pub fn request_power(sleep: bool) -> Result<(), String> {
     #[link(name = "kernel32")]
     extern "system" {
         fn GetCurrentProcess() -> Handle;
+        fn GetLastError() -> u32;
+        fn SetLastError(dw_err_code: u32);
     }
     #[link(name = "advapi32")]
     extern "system" {
@@ -1062,14 +1091,6 @@ pub fn request_power(sleep: bool) -> Result<(), String> {
             used: *mut u32,
         ) -> i32;
     }
-    #[link(name = "user32")]
-    extern "system" {
-        fn ExitWindowsEx(flags: u32, reason: u32) -> i32;
-    }
-    #[link(name = "powrprof")]
-    extern "system" {
-        fn SetSuspendState(hibernate: u8, force: u8, disable_wake: u8) -> u8;
-    }
     let name: Vec<u16> = "SeShutdownPrivilege".encode_utf16().chain([0]).collect();
     let mut grant = Privileges {
         count: 1,
@@ -1079,8 +1100,11 @@ pub fn request_power(sleep: bool) -> Result<(), String> {
     let mut old = Privileges::default();
     let mut used = 0;
     let mut token = null_mut();
-    // SAFETY: input is terminated, the token and single-entry privilege buffers
-    // are live across the calls, and only a successfully opened handle is closed.
+    // SAFETY: input is NUL-terminated, the token and single-entry privilege
+    // buffers are live across the calls, `SetLastError(0)` clears stale thread
+    // error state immediately before `AdjustTokenPrivileges`, `GetLastError()`
+    // is read immediately afterward, and only a successfully opened handle is
+    // closed.
     unsafe {
         if LookupPrivilegeValueW(std::ptr::null(), name.as_ptr(), &mut grant.luid) == 0
             || OpenProcessToken(
@@ -1091,6 +1115,7 @@ pub fn request_power(sleep: bool) -> Result<(), String> {
         {
             return Err(std::io::Error::last_os_error().to_string());
         }
+        SetLastError(0);
         let changed = AdjustTokenPrivileges(
             token,
             0,
@@ -1099,29 +1124,110 @@ pub fn request_power(sleep: bool) -> Result<(), String> {
             &mut old,
             &mut used,
         );
-        let err = std::io::Error::last_os_error();
-        let result = if changed == 0 || err.raw_os_error() != Some(0) {
-            Err(err.to_string())
-        } else {
-            // `powrprof.h` `SetSuspendState(bHibernate = FALSE, bForce = FALSE,
-            // bWakeupEventsDisabled = FALSE)` requests orderly sleep.
-            let ok = if sleep {
+        let adjust_err = GetLastError();
+        let result = match check_adjust_token_privileges(changed, adjust_err) {
+            Err(e) => Err(e),
+            Ok(()) => {
+                let outcome = action();
+                SetLastError(0);
+                let _ = AdjustTokenPrivileges(token, 0, &old, 0, null_mut(), null_mut());
+                outcome
+            }
+        };
+        crate::win_kernel::CloseHandle(token);
+        result
+    }
+}
+
+/// Request an orderly shutdown or suspend, restoring our original privileges
+/// immediately after the OS call. Never force applications closed.
+pub fn request_power(sleep: bool) -> Result<(), String> {
+    // Exact Win32 ABI constants from the platform SDK headers:
+    // - `winuser.h`: `EWX_POWEROFF = 0x0000_0008` (orderly, without `EWX_FORCE`).
+    // - `reason.h`: `SHTDN_REASON_MAJOR_APPLICATION = 0x0004_0000`,
+    //   `SHTDN_REASON_FLAG_PLANNED = 0x8000_0000`.
+    const EWX_POWEROFF: u32 = 0x0000_0008;
+    const SHTDN_REASON_MAJOR_APPLICATION: u32 = 0x0004_0000;
+    const SHTDN_REASON_FLAG_PLANNED: u32 = 0x8000_0000;
+    #[link(name = "user32")]
+    extern "system" {
+        fn ExitWindowsEx(flags: u32, reason: u32) -> i32;
+    }
+    #[link(name = "powrprof")]
+    extern "system" {
+        fn SetSuspendState(hibernate: u8, force: u8, disable_wake: u8) -> u8;
+    }
+    with_shutdown_privilege(|| {
+        // SAFETY: `powrprof.h` `SetSuspendState(bHibernate = FALSE, bForce = FALSE,
+        // bWakeupEventsDisabled = FALSE)` requests orderly sleep, and `ExitWindowsEx`
+        // uses orderly `EWX_POWEROFF` without `EWX_FORCE`.
+        let ok = unsafe {
+            if sleep {
                 SetSuspendState(0, 0, 0) != 0
             } else {
                 ExitWindowsEx(
                     EWX_POWEROFF,
                     SHTDN_REASON_FLAG_PLANNED | SHTDN_REASON_MAJOR_APPLICATION,
                 ) != 0
-            };
-            let result = if ok {
-                Ok(())
-            } else {
-                Err(std::io::Error::last_os_error().to_string())
-            };
-            AdjustTokenPrivileges(token, 0, &old, 0, null_mut(), null_mut());
-            result
+            }
         };
-        crate::win_kernel::CloseHandle(token);
-        result
+        if ok {
+            Ok(())
+        } else {
+            Err(std::io::Error::last_os_error().to_string())
+        }
+    })
+}
+
+#[cfg(test)]
+mod power_privilege_tests {
+    use super::{check_adjust_token_privileges, with_shutdown_privilege};
+
+    #[test]
+    fn adjust_token_privileges_distinguishes_success_not_assigned_and_failures() {
+        assert!(check_adjust_token_privileges(1, 0).is_ok());
+
+        let not_assigned = check_adjust_token_privileges(1, 1300).unwrap_err();
+        assert!(
+            not_assigned.contains("ERROR_NOT_ALL_ASSIGNED") && not_assigned.contains("1300"),
+            "unexpected error: {not_assigned}"
+        );
+
+        let other_err = check_adjust_token_privileges(1, 5).unwrap_err();
+        assert!(
+            other_err.contains("5") && !other_err.contains("ERROR_NOT_ALL_ASSIGNED"),
+            "unexpected error: {other_err}"
+        );
+
+        let api_fail = check_adjust_token_privileges(0, 6).unwrap_err();
+        assert!(
+            api_fail.contains("AdjustTokenPrivileges failed") && api_fail.contains("6"),
+            "unexpected error: {api_fail}"
+        );
+    }
+
+    #[test]
+    fn stale_thread_last_error_does_not_poison_shutdown_privilege_acquisition() {
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn SetLastError(dw_err_code: u32);
+        }
+        // Seed a stale thread error (ERROR_FILE_NOT_FOUND = 2) before acquiring
+        // the privilege. The closure is a safe dry-run and never calls
+        // ExitWindowsEx or SetSuspendState.
+        unsafe {
+            SetLastError(2);
+        }
+        match with_shutdown_privilege(|| Ok("dry-run")) {
+            Ok(tag) => assert_eq!(tag, "dry-run"),
+            Err(err) => {
+                // On tokens without SeShutdownPrivilege, the error must report
+                // ERROR_NOT_ALL_ASSIGNED (1300), never the stale error 2.
+                assert!(
+                    err.contains("ERROR_NOT_ALL_ASSIGNED") || err.contains("1300"),
+                    "stale LastError leaked into privilege check: {err}"
+                );
+            }
+        }
     }
 }

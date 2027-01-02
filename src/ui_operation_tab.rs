@@ -32158,6 +32158,33 @@ mod operation_tests {
         assert!(app.power_notice.is_none());
         assert_eq!(app.operation.last_response.as_ref().unwrap()["completion_result"]["state"], "cancelled");
         assert_eq!(fs::read(&timed).unwrap(), before);
+        // If pending.json becomes unreadable/corrupt while a notice is shown,
+        // poll() must clear the stale GUI banner instead of keeping it stuck.
+        let comp_dir = data.path.join("completion");
+        fs::create_dir_all(&comp_dir).unwrap();
+        let owner = fs::File::options()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(comp_dir.join("owner.lock"))
+            .unwrap();
+        owner.lock().unwrap();
+        fs::write(comp_dir.join("pending.json"), b"{corrupt").unwrap();
+        app.power_notice = Some(
+            serde_json::from_value(serde_json::json!({
+                "id": "stale-notice",
+                "power": "sleep",
+                "remaining_seconds": 30,
+                "deadline_ms": 9999999999999u64
+            }))
+            .unwrap(),
+        );
+        app.power_poll = Instant::now() - Duration::from_secs(1);
+        assert!(app.poll());
+        assert!(app.power_notice.is_none());
+        drop(owner);
+        let _ = fs::remove_file(comp_dir.join("pending.json"));
         app.action("op:action:schedule").unwrap();
         app.operation.source = "https://station.example/live".into();
         app.action("op:choice:power:sleep").unwrap();

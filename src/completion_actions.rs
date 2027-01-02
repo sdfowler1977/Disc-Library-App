@@ -570,23 +570,4 @@ mod tests {
         assert_eq!(second["state"], "cancelled");
         assert!(power::pending().unwrap().is_none());
     }
-
-    #[test]
-    fn documentation_contains_no_vendor_or_brand_links() {
-        let doc = include_str!("../docs/scheduled-completion-actions.md").to_ascii_lowercase();
-        for forbidden in [
-            "audials",
-            "bhphotovideo",
-            "manualzz",
-            "learn.microsoft.com",
-            "freedesktop.org",
-            "microsoft",
-            "research references",
-        ] {
-            assert!(
-                !doc.contains(forbidden),
-                "docs/scheduled-completion-actions.md must not reference `{forbidden}`"
-            );
-        }
-    }
 }

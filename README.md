@@ -15,7 +15,8 @@ Pure-Rust desktop and command-line media conversion, optical disc archival, audi
 - **[Batch conversion and NLE ingest](docs/conversion-profiles.md)** — Choose a goal, save an encoding and audio routing preset, or export a frame-based XML timeline and JSON marker manifest for an existing recording.
 - **[Lip-sync correction](docs/lip-sync-correction.md)** measures speech against mouth motion and corrects a fixed delay or gradual drift while preserving pitch.
 - **[Save locations](docs/save-locations.md)** — Route audio-only and video conversion outputs to separate folders at runtime with destination previews and collision-safe naming.
-- **[Conversion queue completion actions](docs/conversion-queue-completion-actions.md)** — Opt-in sleep or orderly shutdown after the watch-folder conversion queue finishes, with crash-safe notices, cancellation, failed-job policies, and durable receipts.
+- **Scheduled completion actions (`--scheduled-completion-actions`, `--convert --completion`)** — Per-job post-completion actions for batch conversions and scheduled recordings: stop live studio outputs, run a follow-up conversion profile on published files, eject an identified optical disc, or run a per-job confirmed sleep/orderly shutdown countdown with a live cross-process cancel notice.
+- **Conversion queue completion actions (`--conversion-queue-completion-actions`)** — Opt-in sleep or orderly shutdown after the watch-folder conversion queue finishes, with crash-safe notices, cancellation, failed-job policies, simulated dry-run backend, and durable receipts.
 - **[Audio vibrato](docs/audio-vibrato.md)** — Modulate pitch in a recording or a selected movie soundtrack with adjustable depth, timing, stereo phase and wet/dry mix.
 
 

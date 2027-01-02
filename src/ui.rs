@@ -1629,10 +1629,9 @@ impl App {
         let mut change = self.poll_library();
         if self.power_poll.elapsed() >= Duration::from_millis(200) {
             self.power_poll = Instant::now();
-            if let Ok(notice) = crate::completion_actions::power::pending() {
-                change |= self.power_notice != notice;
-                self.power_notice = notice;
-            }
+            let notice = crate::completion_actions::power::pending().ok().flatten();
+            change |= self.power_notice != notice;
+            self.power_notice = notice;
         }
         let recording = self.has_active_capture();
         let streaming = self.mcp.studio_streaming();
