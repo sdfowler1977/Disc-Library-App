@@ -10,7 +10,7 @@ Disc Library ships as standalone binaries (`disc-library`, `disc-node`, and `dis
 - **Media & Audio Conversion**: In-process conversion across MP4, M4V, MOV, MKV, M2TS, TS, MPG, VOB, AVI, WMV, FLAC, WAV, M4A, AC-3, MP3, Ogg, AIFF, Sun/NeXT AU (`.au`/`.snd`, including G.711 mu-law/A-law, linear PCM, IEEE float, and G.726/G.722 ADPCM), image sequences, and subtitle tracks. Includes delivery presets, anamorphic pixel aspect ratio preservation, CFR cadence enforcement, CBR, 1-pass/2-pass VBR, CRF, CQP, All-Intra mezzanine output, EBU R128 loudness mastering, lip-sync correction, silence splitting, commercial break analysis, and audio restoration.
 - **Video Enhancement & Analog Tape Restoration**: Multicore CPU and hardware-accelerated upscaling, interlaced field handling, chroma alignment, temporal denoising, faded color restoration, dropout and hum cleanup, and keyframe/generation-loss repair.
 - **Internet Radio & Podcast Recording**: Station directory and `.m3u`/`.m3u8`/`.pls` playlist import, live stream recording with metadata track splitting, wishlists, scheduled captures, and RSS/Atom podcast downloads.
-- **Live Capture & Broadcast Studio**: Standard and Professional studio modes with per-application and per-window audio routing, live LUFS loudness metering, multi-track mixing, scenes and transitions, video/audio filters, replay clip buffers, hotkeys, MIDI control, crash-safe hybrid MP4 recording, virtual camera output, and native RTMP/RTMPS, SRT, RIST, WHIP/WHEP, HLS, DASH, RTSP, and MPEG-TS streaming.
+- **Live Capture & Broadcast Studio**: Standard and Professional studio modes with named custom capture profiles (for Basic capture, Studio recording, and live streaming while preserving built-in delivery profiles and presets), per-application and per-window audio routing, live LUFS loudness metering, multi-track mixing, scenes and transitions, video/audio filters, replay clip buffers, hotkeys, MIDI control, crash-safe hybrid MP4 recording, virtual camera output, and native RTMP/RTMPS, SRT, RIST, WHIP/WHEP, HLS, DASH, RTSP, and MPEG-TS streaming.
 - **Library Catalog & Credits Search**: Local library indexing with actor/director tag search and concurrent multi-source online metadata fetching.
 - **Native Desktop UI & Headless Automation**: Direct native GUI on Windows (Win32) and Linux (X11/Wayland) with full CLI parity and local JSON-RPC, MCP, ACP, and A2A automation interfaces.
 
@@ -101,6 +101,11 @@ disc-library --delivery-presets '{"action":"list"}'
 disc-library --delivery-presets '{"action":"plan","preset":"vod-upload-1080p","duration_seconds":60}'
 disc-library --delivery-presets '{"action":"export","output":"presets.json"}'
 
+# Manage, validate, apply, and record with custom capture profiles
+disc-library --custom-capture-profiles list
+disc-library --custom-capture-profiles create '{"name":"Studio-1080p60","container":"mp4","video_codec":"h264","rate_control":"vbr","bitrate_kbps":12000,"max_bitrate_kbps":16000,"width":1920,"height":1080,"scaling_mode":"fit","scaling_filter":"lanczos","fps_num":60000,"fps_den":1001,"frame_timing":"cfr","audio_codec":"aac","audio_channels":"stereo","audio_sample_rate_hz":48000,"audio_bitrate_kbps":256}'
+disc-library --custom-capture-profiles apply '{"profile":"Studio-1080p60","target":"studio"}'
+
 # Generate, inspect, and export playback preview thumbnails
 disc-library --playback-preview-thumbnails '{"action":"generate","source":"movie.mov","interval_seconds":5.0}'
 disc-library --playback-preview-thumbnails '{"action":"status","source":"movie.mov"}'
@@ -167,6 +172,34 @@ Choose **Operations → Delivery presets** or run `--delivery-presets` on the co
 Built-in presets cover archival mastering (`archival-master`), broadcast mastering (`broadcast-mastering`), web streaming (`web-streaming`), VOD upload (`vod-upload-1080p`), live broadcast (`live-broadcast-1080p60`), mobile playback (`mobile-playback`), optical disc targets (`optical-dvd`, `optical-bluray`), and editing intermediate (`editing-intermediate`).
 
 Supported actions are `list`, `catalog`, `plan`, `add`, `replace`, `remove`, `import`, and `export`. `plan` estimates total, video, and audio byte sizes and reports target compatibility checks (including DVD and HD/UHD Blu-ray picture, bitrate, and GOP limits) without clamping override values. Write actions (`add`, `replace`, `remove`, `import`) persist the updated catalog in `delivery_presets.catalog`, while `delivery_presets.overrides` and `delivery_presets` store optional default override tokens and request defaults.
+
+### Custom Capture Profiles
+
+Open **Operations → Capture profiles** (or run `--custom-capture-profiles` on the command line and `custom_capture_profiles` over JSON-RPC/MCP) to create, inspect, update, duplicate, rename, archive, import, export, validate, apply, and record with named local capture profiles. Each profile groups container, video codec, audio codec, rate control, bitrate or quantizer quality, resolution and scaling, fractional frame rate, frame timing (`cfr` or `vfr`), audio layout, and live-streaming transport settings for **Basic capture**, **Studio recording**, and **Live streaming**.
+
+Local capture profiles are stored as JSON documents under the application data directory (`capture-profiles/` by default, or an explicit `directory`). Deleting a profile is non-destructive: the file moves to `archived/` instead of being unlinked (and refuses active profiles unless `force` is `true`). Built-in delivery profiles and delivery presets are read-only and protected from mutation, deletion, or name collisions; duplicate or seed from any built-in entry (`from_builtin`) to create a customized local profile.
+
+Actions: `list`, `show`, `create`, `update`, `duplicate`, `rename`, `delete`, `export`, `import`, `validate`, `apply`, and `record`.
+
+- `validate` checks a local profile, inline field set, or built-in delivery preset (with optional overrides) for target compatibility and 1-minute size estimation without writing state.
+- `apply` applies a validated profile to `basic`, `studio`, `streaming`, or `all` settings (rolling back persisted settings on failure) and optionally runs real-media recording when `source` and `output` (or streaming `endpoint`) are supplied.
+- `record` executes a profile directly against a real MP4, MKV, or FLV `source` into a local container `output` or a live streaming `endpoint`.
+- `export` and `import` support both individual local profiles (`disc-library.capture-profile` with a SHA-256 receipt) and the built-in delivery preset catalog (`disc-delivery-presets`).
+
+```sh
+disc-library --custom-capture-profiles validate '{"profile":"Studio-1080p60","target":"all"}'
+disc-library --custom-capture-profiles record '{"profile":"Studio-1080p60","target":"studio","source":"clip.mp4","output":"recorded.mp4"}'
+disc-library --custom-capture-profiles export '{"profile":"Studio-1080p60","path":"exports/studio-1080p60.json"}'
+disc-library --custom-capture-profiles import '{"path":"exports/studio-1080p60.json","new_name":"Studio-Copy"}'
+disc-library --custom-capture-profiles show '{"profile":"optical-dvd"}'
+disc-library --custom-capture-profiles validate '{"profile":"optical-dvd","bitrate_kbps":15000}'
+disc-library --custom-capture-profiles export '{"profile":"delivery-presets","path":"exports/delivery-presets.json"}'
+disc-library --custom-capture-profiles import '{"path":"exports/delivery-presets.json","profile":"web-streaming","new_name":"Web-Custom"}'
+```
+
+Standing preferences are stored under `custom_capture_profiles` or `custom_capture_profiles.*` (`directory`, `default_target`, `default_container`, `default_video_codec`, `default_audio_codec`, `default_scaling_mode`, `default_scaling_filter`, `batch_frames`, `audio_packet_batch`, `stream_connect_timeout_ms`, `digest_buffer_bytes`), alongside `video.scaling_mode` (`source`, `fit`, `fill`, `stretch`, `upscale`; default `stretch`), `output.bframes` (default `2`, validated against `0..=255` at save time), and active target assignments (`capture.active_profile`, `capture.basic_profile`, `capture.studio_profile`, `capture.stream_profile`).
+
+Resource policy (`resource_mode`: `auto`, `standard`, `performance`, or `yolo`) and CPU worker count (`workers`, `0` for automatic) control execution budgets independently of profile quality. Profile names, bitrates, dimensions above the minimum, frame rates, keyframe intervals, worker counts, batch sizes, connect timeouts, and digest buffer sizes carry no artificial upper ceilings; enforced numeric bounds follow published specifications and storage fields (even dimensions `>= 16` per ITU-T H.264 clauses 6.2/7.4.2.1.1; per-codec quantizer bounds `0..=51` for 8-bit H.264/H.265/VP8/MJPEG and `0..=255` for AV1 `base_q_idx` and `u8` mezzanine codecs; `0..=255` `u8` B-frames; AAC-LC `>= 8000` Hz per ISO/IEC 14496-3 Table 1.18; AC-3 `32000`/`44100`/`48000` Hz and `<= 6` channels per ATSC A/52; FLV/RTMP/RTMPS/WHIP `<= 2` audio channels; `16`/`24`-bit integer PCM; `1..=4294967295` 90 kHz VFR `stts` sample delta). Incompatible codec, container, rate-control, audio, or transport combinations fail with a scoped error without mutating saved profiles or persisted runtime settings.
 
 ### Concurrent Online Metadata Fetching
 

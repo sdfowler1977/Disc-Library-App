@@ -7089,6 +7089,126 @@ fn format_flanger_effect_lines(response: &OperationValue) -> Vec<String> {
     }
     lines
 }
+/// The lines the custom capture profiles panel shows after a run.
+fn format_custom_capture_profiles_lines(response: &OperationValue) -> Vec<String> {
+    let mut lines = Vec::new();
+    let action = response["action"].as_str().unwrap_or("list");
+    match action {
+        "list" => {
+            let count = response["count"].as_u64().unwrap_or(0);
+            let builtins = response["delivery_profiles_count"].as_u64().unwrap_or(0);
+            push_wrapped(
+                &mut lines,
+                format!("Custom capture profiles: {count} saved  ·  {builtins} built-in delivery profiles preserved"),
+            );
+            for prof in response["profiles"].as_array().into_iter().flatten() {
+                let name = prof["name"].as_str().unwrap_or("");
+                let container = prof["container"].as_str().unwrap_or("");
+                let vc = prof["video"]["codec"].as_str().unwrap_or("");
+                let ac = prof["audio"]["codec"].as_str().unwrap_or("");
+                let fps = prof["fps_text"].as_str().unwrap_or("");
+                let w = prof["video"]["width"].as_u64().unwrap_or(0);
+                let h = prof["video"]["height"].as_u64().unwrap_or(0);
+                push_wrapped(
+                    &mut lines,
+                    format!("{name}  ·  {container} ({vc} + {ac})  ·  {w}x{h} @ {fps} fps"),
+                );
+            }
+        }
+        "show" | "create" | "update" | "duplicate" | "import" => {
+            let name = response["name"].as_str().unwrap_or("");
+            let prof = &response["profile"];
+            let container = prof["container"].as_str().unwrap_or("");
+            let vc = prof["video"]["codec"].as_str().unwrap_or("");
+            let ac = prof["audio"]["codec"].as_str().unwrap_or("");
+            let fps = prof["fps_text"].as_str().unwrap_or("");
+            push_wrapped(
+                &mut lines,
+                format!("Capture profile {name}: {action}  ·  {container} ({vc} + {ac})  ·  {fps} fps"),
+            );
+            if let Some(path) = response["path"].as_str().or_else(|| response["saved"].as_str()) {
+                push_wrapped(&mut lines, format!("File: {path}"));
+            }
+        }
+        "rename" => {
+            let from = response["from"].as_str().unwrap_or("");
+            let to = response["name"].as_str().unwrap_or("");
+            push_wrapped(&mut lines, format!("Renamed capture profile {from} -> {to}"));
+        }
+        "delete" => {
+            let name = response["name"].as_str().unwrap_or("");
+            let archived = response["archived"].as_str().unwrap_or("");
+            push_wrapped(&mut lines, format!("Removed capture profile {name} (archived: {archived})"));
+        }
+        "export" => {
+            let name = response["name"].as_str().unwrap_or("");
+            let path = response["path"].as_str().unwrap_or("");
+            let bytes = response["bytes"].as_u64().unwrap_or(0);
+            push_wrapped(&mut lines, format!("Exported capture profile {name} to {path} ({bytes} bytes)"));
+        }
+        "validate" => {
+            let target = response["target"].as_str().unwrap_or("all");
+            let name = response["profile"]["name"].as_str().unwrap_or("");
+            push_wrapped(&mut lines, format!("Validated capture profile {name} for target {target}: compatible"));
+        }
+        "apply" => {
+            let name = response["profile"].as_str().unwrap_or("");
+            let target = response["target"].as_str().unwrap_or("studio");
+            let count = response["applied_settings"].as_object().map_or(0, |m| m.len());
+            push_wrapped(
+                &mut lines,
+                format!("Applied capture profile {name} to {target} ({count} settings updated)"),
+            );
+            if let Some(exec) = response["execution"].as_object() {
+                let out = exec.get("output").and_then(OperationValue::as_str).unwrap_or("");
+                let frames = exec.get("frames_encoded").and_then(OperationValue::as_u64).unwrap_or(0);
+                let bytes = exec.get("bytes").and_then(OperationValue::as_u64).unwrap_or(0);
+                if let Some(tx) = exec.get("transport").and_then(OperationValue::as_object) {
+                    let proto = tx.get("protocol").and_then(OperationValue::as_str).unwrap_or("");
+                    let ep = tx.get("endpoint").and_then(OperationValue::as_str).unwrap_or("");
+                    let wire = tx.get("wire_bytes").and_then(OperationValue::as_u64).unwrap_or(0);
+                    push_wrapped(
+                        &mut lines,
+                        format!("Streamed {frames} frames via {proto} to {ep} ({wire} wire bytes)"),
+                    );
+                }
+                if !out.is_empty() {
+                    push_wrapped(&mut lines, format!("Recorded {frames} frames to {out} ({bytes} bytes)"));
+                }
+            }
+        }
+        "record" => {
+            let name = response["profile"].as_str().unwrap_or("");
+            let target = response["target"].as_str().unwrap_or("studio");
+            let out = response["output"].as_str().unwrap_or("");
+            let frames = response["frames_encoded"].as_u64().unwrap_or(0);
+            let w = response["width"].as_u64().unwrap_or(0);
+            let h = response["height"].as_u64().unwrap_or(0);
+            let vc = response["video_codec"].as_str().unwrap_or("");
+            let ac = response["audio_codec"].as_str().unwrap_or("");
+            let bytes = response["bytes"].as_u64().unwrap_or(0);
+            if let Some(tx) = response["transport"].as_object() {
+                let proto = tx.get("protocol").and_then(OperationValue::as_str).unwrap_or("");
+                let ep = tx.get("endpoint").and_then(OperationValue::as_str).unwrap_or("");
+                let wire = tx.get("wire_bytes").and_then(OperationValue::as_u64).unwrap_or(0);
+                push_wrapped(
+                    &mut lines,
+                    format!("Streamed {frames} frames with {name} ({proto}): {w}x{h} {vc}+{ac} -> {ep} ({wire} wire bytes)"),
+                );
+            } else {
+                push_wrapped(
+                    &mut lines,
+                    format!("Recorded {frames} frames with {name} ({target}): {w}x{h} {vc}+{ac} -> {out} ({bytes} bytes)"),
+                );
+            }
+        }
+        _ => {
+            push_wrapped(&mut lines, format!("Capture profiles action {action} completed"));
+        }
+    }
+    lines
+}
+
 /// The lines the surround upmix panel shows after a run.
 fn format_surround_upmix_lines(response: &OperationValue) -> Vec<String> {
     let mut lines = Vec::new();
@@ -15187,6 +15307,12 @@ fn operation_result_lines(
                 return Some((lines, "Results"));
             }
         }
+        if kind == "custom_capture_profiles" {
+            let lines = format_custom_capture_profiles_lines(resp);
+            if !lines.is_empty() {
+                return Some((lines, "Profiles"));
+            }
+        }
         if kind == "generation_loss_detection" {
             return Some((format_generation_loss_lines(resp), "Shots"));
         }
@@ -15531,6 +15657,7 @@ fn operation_result_lines(
                 | "jpeg2000"
                 | "recording_pause"
                 | "scene_collections"
+                | "custom_capture_profiles"
                 | "audio_loudness"
                 | "audio_mastering"
                 | "audio_route"
@@ -18513,6 +18640,32 @@ impl OperationPanel {
                 });
             }
         }
+        if self.kind == "custom_capture_profiles" {
+            if let Ok(allowed) =
+                crate::custom_capture_profiles::allowed_fields_for_action(self.action)
+            {
+                let action = self.action;
+                fields.retain(|spec| {
+                    let key = spec.split(':').next().unwrap_or("");
+                    if !allowed.contains(&key) {
+                        return false;
+                    }
+                    // Show a single unambiguous profile selector in the GUI:
+                    // `create` uses `name`; existing-profile actions use `profile`.
+                    if action == "create" && key == "profile" {
+                        return false;
+                    }
+                    if matches!(
+                        action,
+                        "show" | "update" | "duplicate" | "rename" | "delete" | "export" | "validate" | "apply" | "record"
+                    ) && key == "name"
+                    {
+                        return false;
+                    }
+                    true
+                });
+            }
+        }
         if self.kind == "studio_compositor" && self.action == "status" {
             fields.clear();
         }
@@ -18740,6 +18893,7 @@ impl OperationPanel {
                 | "live_chapter_markers"
                 | "ad_breaks"
                 | "scene_collections"
+                | "custom_capture_profiles"
                 | "disc_mastering"
                 | "whep_studio"
                 | "vc3_codec"
@@ -22030,6 +22184,7 @@ impl App {
                     | "streaming_outputs"
                     | "restore_presets"
                     | "scene_collections"
+                    | "custom_capture_profiles"
                     | "conversion_profiles"
                     | "desktop_audio_loopback"
             ) {
@@ -26336,6 +26491,8 @@ impl App {
                             format_farbfeld_sequence_lines(&v).join("\n")
                         } else if self.operation.kind == "dds_sequence" {
                             format_dds_sequence_lines(&v).join("\n")
+                        } else if self.operation.kind == "custom_capture_profiles" {
+                            format_custom_capture_profiles_lines(&v).join("\n")
                         } else if self.operation.kind == "sgi_rgb_sequence" {
                             format_sgi_rgb_sequence_lines(&v).join("\n")
                         } else if self.operation.kind == "dlna" {
@@ -26412,6 +26569,9 @@ impl App {
                     let _ = self.mcp.studio_reload_scenes();
                     let _ = self.reload_studio_settings_from_disk();
                     self.pro_collections_synced = None;
+                }
+                if self.operation.kind == "custom_capture_profiles" {
+                    let _ = self.reload_studio_settings_from_disk();
                 }
                 self.operation.progress_rx = None;
                 if let Some(rx_spec) = self.operation.spectral_rx.take() {
@@ -27935,6 +28095,18 @@ impl App {
                 ("scene_collections", "profiles_import") => "Imp prof",
                 ("scene_collections", "profiles_apply") => "Apply prof",
                 ("scene_collections", "profiles_switch") => "Switch prof",
+                ("custom_capture_profiles", "list") => "List",
+                ("custom_capture_profiles", "show") => "Show",
+                ("custom_capture_profiles", "create") => "Create",
+                ("custom_capture_profiles", "update") => "Update",
+                ("custom_capture_profiles", "duplicate") => "Duplicate",
+                ("custom_capture_profiles", "rename") => "Rename",
+                ("custom_capture_profiles", "delete") => "Delete",
+                ("custom_capture_profiles", "import") => "Import",
+                ("custom_capture_profiles", "export") => "Export",
+                ("custom_capture_profiles", "validate") => "Validate",
+                ("custom_capture_profiles", "apply") => "Apply",
+                ("custom_capture_profiles", "record") => "Record",
                 ("disc_mastering", "master_iso") => "ISO / UDF",
                 ("disc_mastering", "append_session") => "Add session",
                 ("disc_mastering", "author_dvd") => "DVD-Video",
@@ -28507,6 +28679,15 @@ impl App {
                         ("desktop_audio_loopback", "kind") => "Source type".into(),
                         ("desktop_audio_loopback", "resource_mode") => "Resource mode".into(),
                         ("desktop_audio_loopback", "wav_format") => "Wave format".into(),
+                        ("custom_capture_profiles", "resource_mode") => "Resource mode".into(),
+                        ("custom_capture_profiles", "batch_frames") => "Video batch frames".into(),
+                        ("custom_capture_profiles", "audio_packet_batch") => "Audio packet batch".into(),
+                        ("custom_capture_profiles", "stream_connect_timeout_ms") => {
+                            "Connect timeout (ms)".into()
+                        }
+                        ("custom_capture_profiles", "digest_buffer_bytes") => {
+                            "Digest buffer (bytes)".into()
+                        }
                         ("audio_reverb" | "audio_phaser" | "audio_declipping", "resource_mode") => {
                             "Resource mode".into()
                         }
