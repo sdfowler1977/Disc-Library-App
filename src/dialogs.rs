@@ -1977,6 +1977,10 @@ impl App {
         fs::create_dir_all(home()).msg()?;
         save(&home().join("settings"), &self.edit.data())?;
         let _ = self.studio_settings.set_user(
+            "enc.target_height",
+            crate::settings_registry::SettingValue::Int(i128::from(self.edit.height)),
+        );
+        let _ = self.studio_settings.set_user(
             "daemon.mcp",
             crate::settings_registry::SettingValue::Bool(self.edit.mcp),
         );

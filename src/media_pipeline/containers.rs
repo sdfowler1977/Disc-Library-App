@@ -1285,3 +1285,155 @@ pub fn probe_asf(path: &Path) -> R<Info> {
         audio,
     })
 }
+/// PCM layout parsed from a RIFF WAVE or EBU Tech 3306 RF64 WAVE header.
+pub struct WavLayout {
+    pub fmt_off: usize,
+    pub fmt_size: usize,
+    pub data_off: usize,
+    pub frame_bytes: usize,
+    pub total_frames: usize,
+    pub rate: u32,
+    pub channels: u16,
+    pub code: u16,
+    pub bits: u16,
+}
+
+impl WavLayout {
+    /// Duration in whole milliseconds (`1000 ms / s`).
+    pub fn duration_ms(&self) -> u64 {
+        (u128::from(self.total_frames as u64) * 1000 / u128::from(self.rate)) as u64
+    }
+}
+
+/// Read the PCM frame layout of a RIFF WAVE or RF64 WAVE file without loading
+/// the sample payload into memory.
+pub fn read_wav_layout(mut source: impl Read + Seek) -> R<WavLayout> {
+    let len = source.seek(SeekFrom::End(0)).map_err(|e| e.to_string())?;
+    let mut read_at = |pos: u64, buf: &mut [u8]| {
+        source
+            .seek(SeekFrom::Start(pos))
+            .and_then(|_| source.read_exact(buf))
+            .map_err(|e| e.to_string())
+    };
+    // RIFF/RF64 WAVE container header is 12 bytes: 4-byte ID, 4-byte size,
+    // and 4-byte "WAVE" form type (Microsoft RIFF / EBU Tech 3306).
+    let mut header = [0u8; 12];
+    read_at(0, &mut header).map_err(|_| "The WAV file is truncated")?;
+    let is_rf64 = &header[0..4] == b"RF64";
+    if (!is_rf64 && &header[0..4] != b"RIFF") || &header[8..12] != b"WAVE" {
+        return Err("The source is not a WAV file".into());
+    }
+    let mut pos = 12u64;
+    let mut fmt: Option<(u64, u64)> = None;
+    let mut data: Option<(u64, u64)> = None;
+    let mut ds64_data_size: Option<u64> = None;
+    // Each RIFF chunk starts with an 8-byte header (4-byte FourCC + 4-byte LE size).
+    while pos.saturating_add(8) <= len {
+        let mut chunk = [0u8; 8];
+        read_at(pos, &mut chunk)?;
+        let id = &chunk[..4];
+        let raw_size = u32::from_le_bytes(chunk[4..].try_into().expect("four bytes"));
+        let size = if is_rf64 && id == b"data" && raw_size == u32::MAX {
+            ds64_data_size.ok_or("The RF64 WAV file carries no ds64 data size")?
+        } else {
+            u64::from(raw_size)
+        };
+        let body = pos.checked_add(8).ok_or("The WAV file is truncated")?;
+        let end = body.checked_add(size).ok_or("The WAV file is truncated")?;
+        if end > len {
+            return Err("The WAV file is truncated".into());
+        }
+        if id == b"ds64" {
+            // EBU Tech 3306 ds64 chunk payload is at least 28 bytes:
+            // riffSize (8) + dataSize (8) + sampleCount (8) + tableLength (4).
+            if size < 28 {
+                return Err("The RF64 ds64 chunk is too short".into());
+            }
+            let mut ds64 = [0u8; 28];
+            read_at(body, &mut ds64)?;
+            ds64_data_size = Some(u64::from_le_bytes(
+                ds64[8..16].try_into().expect("eight bytes"),
+            ));
+        } else if id == b"fmt " {
+            fmt = Some((body, size));
+        } else if id == b"data" {
+            data = Some((body, size));
+        }
+        pos = end
+            .checked_add(size & 1)
+            .ok_or("The WAV file is truncated")?;
+    }
+    let (fmt_off, fmt_size) = fmt.ok_or("The WAV file carries no format chunk")?;
+    let (data_off, data_size) = data.ok_or("The WAV file carries no data chunk")?;
+    // Microsoft WAVEFORMATEX base structure is 16 bytes (mmreg.h).
+    if fmt_size < 16 {
+        return Err("The WAV format chunk is too short".into());
+    }
+    // Microsoft WAVEFORMATEXTENSIBLE fixed header is 40 bytes:
+    // 18-byte WAVEFORMATEX + 22-byte extension (mmreg.h).
+    const WAVEFORMATEXTENSIBLE_BYTES: usize = 40;
+    let read_len = if fmt_size >= WAVEFORMATEXTENSIBLE_BYTES as u64 {
+        WAVEFORMATEXTENSIBLE_BYTES
+    } else {
+        fmt_size as usize
+    };
+    let mut format = [0u8; WAVEFORMATEXTENSIBLE_BYTES];
+    read_at(fmt_off, &mut format[..read_len])?;
+    let word = |at: usize| u16::from_le_bytes(format[at..at + 2].try_into().expect("two bytes"));
+    let raw_code = word(0);
+    // Microsoft mmreg.h: WAVE_FORMAT_PCM = 0x0001, WAVE_FORMAT_IEEE_FLOAT = 0x0003,
+    // WAVE_FORMAT_EXTENSIBLE = 0xFFFE.
+    let code = if raw_code == 0xFFFE {
+        if fmt_size < WAVEFORMATEXTENSIBLE_BYTES as u64 {
+            return Err("The WAVEFORMATEXTENSIBLE format chunk is too short".into());
+        }
+        let cb_size = word(16);
+        // Microsoft mmreg.h: WAVEFORMATEXTENSIBLE requires cbSize >= 22 within fmt_size.
+        if cb_size < 22 || 18u64 + u64::from(cb_size) > fmt_size {
+            return Err("The WAVEFORMATEXTENSIBLE extension size is invalid".into());
+        }
+        let valid_bits = word(18);
+        let container_bits = word(14);
+        if valid_bits > container_bits {
+            return Err("The WAVEFORMATEXTENSIBLE valid bit depth exceeds container bits".into());
+        }
+        word(24)
+    } else {
+        raw_code
+    };
+    let channels = u32::from(word(2));
+    let rate = u32::from_le_bytes(format[4..8].try_into().expect("four bytes"));
+    let bits = word(14);
+    // Microsoft RIFF WAVE / IEEE 754: integer PCM supports 8/16/24/32-bit;
+    // IEEE float supports 32/64-bit.
+    if !matches!((code, bits), (1, 8 | 16 | 24 | 32) | (3, 32 | 64)) {
+        return Err(format!(
+            "Unsupported WAV audio encoding: format tag {code}, {bits}-bit"
+        ));
+    }
+    if channels == 0 || rate == 0 {
+        return Err("The WAV format chunk is empty".into());
+    }
+    let frame_bytes = channels
+        .checked_mul(u32::from(bits / 8))
+        .ok_or("The WAV frame size overflows")?;
+    if frame_bytes != u32::from(word(12)) || data_size % u64::from(frame_bytes) != 0 {
+        return Err("The WAV samples are not aligned to whole frames".into());
+    }
+    let total_frames = data_size / u64::from(frame_bytes);
+    Ok(WavLayout {
+        fmt_off: usize::try_from(fmt_off)
+            .map_err(|_| "The WAV format offset exceeds addressable memory")?,
+        fmt_size: usize::try_from(fmt_size)
+            .map_err(|_| "The WAV format size exceeds addressable memory")?,
+        data_off: usize::try_from(data_off)
+            .map_err(|_| "The WAV data offset exceeds addressable memory")?,
+        frame_bytes: frame_bytes as usize,
+        total_frames: usize::try_from(total_frames)
+            .map_err(|_| "The WAV frame count exceeds addressable memory")?,
+        rate,
+        channels: word(2),
+        code,
+        bits,
+    })
+}

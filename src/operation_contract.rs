@@ -1185,7 +1185,7 @@ fn properties_copy_repair(_name: &str, props: &mut Value) {
     props["block_size"] = json!({
         "type": "integer",
         "minimum": 1,
-        "description": "The comparison block size in bytes (minimum 1 byte, smallest positive integer partition size; default 2048 bytes per ECMA-119 / ISO/IEC 9660:2023, ECMA-267 DVD-ROM, and OSTA UDF 2.60; no upper cap)."
+        "description": "The comparison block size in bytes (minimum 1 byte, smallest positive integer partition size; default 2048 bytes per ECMA-119 5th ed. / ISO/IEC 9660:2023 §7.1.2 optical disc logical sector size; no upper cap)."
     });
     props["min_match_percent"] = json!({
         "type": "integer",
@@ -1325,6 +1325,7 @@ static OPERATION_PROPERTY_PATCHERS: &[(&str, fn(&str, &mut Value))] = &[
     ("jpeg_sequence", properties_jpeg_sequence),
     ("vhs_restore", properties_vhs_restore),
     ("audio_track_splitter", properties_audio_track_splitter),
+    ("audio_stem_separation", properties_audio_track_splitter),
     ("audiobook_hub", properties_audio_track_splitter),
     ("beat_analysis", properties_audio_track_splitter),
     ("music_video_rip", properties_audio_track_splitter),
@@ -1493,6 +1494,7 @@ pub(crate) fn tool(name: &str, description: &str, defaults: &str) -> Value {
     schema["properties"]["input"] = if matches!(
         name,
         "audio_track_splitter"
+            | "audio_stem_separation"
             | "audiobook_hub"
             | "beat_analysis"
             | "music_video_rip"
