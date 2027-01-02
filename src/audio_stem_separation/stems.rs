@@ -47,13 +47,17 @@ pub const FOUR_STEM_CHOICES: &[&str] = &["vocals", "music", "drums", "residual"]
 /// The five-stem layout (vocals, instrumental complement, drums, bass, other).
 pub const FIVE_STEM_CHOICES: &[&str] = &["vocals", "instrumental", "drums", "bass", "other"];
 
-/// All stem names accepted across four-stem and five-stem modes.
+/// All stem names accepted across four-stem and five-stem modes. The CLI
+/// contract check and the MCP tool schema both advertise this list, so a name
+/// missing from it never reaches [`Stem::from_name_for_mode`]; an alias only
+/// one mode serves stays here and that mode reports the refusal itself.
 pub const STEM_CHOICES: &[&str] = &[
     "vocals",
     "music",
     "drums",
     "residual",
     "instrumental",
+    "karaoke",
     "bass",
     "other",
 ];

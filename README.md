@@ -176,6 +176,7 @@ In **Operations → Audio Stem Separation**, split mixed audio into complementar
 
 - **Four-stem mode (`stem_mode: "four_stem"`, default)**: separates `vocals`, `music`, `drums`, and `residual` with complementary masks summing to one at every time-frequency bin.
 - **Five-stem mode (`stem_mode: "five_stem"`)**: separates `vocals`, `instrumental` (exact vocal complement), `drums`, `bass` (configurable `bass_band_low_hz` / `bass_band_high_hz`), and `other`.
+- **Stem selection (`stems`)**: names the stems to write, and the CLI, the desktop UI, and JSON-RPC/MCP resolve every entry through the same alias table. `karaoke` is a five-stem alias for the exact vocal complement written as `instrumental`; in four-stem mode the same alias is refused with that mode's supported-stem list and the `five_stem` hint instead of being dropped or silently renamed.
 - **Repetition-based background separation (`repetition_separation: true`)**: autocorrelation of the spectrogram magnitude envelope (`repetition_max_lag`, `repetition_weight`) identifies periodic background beds and drum loops and reports the detected period and mean similarity.
 - **Live voice isolation (`action: "voice_isolate"`)**: block-streaming STFT filter with padded overlap-add synthesis and bounded memory leases.
 - **Truthful receipts and informational reconstruction**: `analyze`, `separate`, and `voice_isolate` report written-file `peak`, `rms`, `unclipped_peak`, `clipped`, and `clipped_samples`. `analyze` and `separate` also report whole-signal informational `reconstruction` cover metrics (`max_abs_error`, `relative_rms_error`, `within_tolerance`) without blocking output.
@@ -183,6 +184,7 @@ In **Operations → Audio Stem Separation**, split mixed audio into complementar
 ```sh
 disc-library --audio-stem-separation '{"action":"analyze","input":"mix.wav","stem_mode":"five_stem","repetition_separation":true}'
 disc-library --audio-stem-separation '{"action":"separate","input":"mix.wav","output_dir":"stems","stem_mode":"five_stem","repetition_separation":true}'
+disc-library --audio-stem-separation '{"action":"separate","input":"mix.wav","output_dir":"stems","stem_mode":"five_stem","stems":["karaoke"]}'
 disc-library --audio-stem-separation '{"action":"voice_isolate","input":"mix.wav","output_dir":"vocals"}'
 disc-library --settings-set audio_stem_separation.stem_mode=five_stem
 ```
