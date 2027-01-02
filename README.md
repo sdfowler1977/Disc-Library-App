@@ -35,6 +35,10 @@ On Windows, to also build the optional virtual camera COM provider DLL:
 cargo build --release --manifest-path crates/disc-vcam-source/Cargo.toml
 ```
 
+### Optional Hexagon V73 CDSP Signal Kernel
+
+`crates/disc-os-ffi/dsp/` contains the freestanding Rust Hexagon V73 arithmetic kernel (`src/lib.rs`), its minimal FastRPC and optional-queue C ABI shim (`signal.c`, `signal.h`), and the prebuilt `disc_signal.so` shared object (staged beside the Windows ARM64 executable by `src/build.rs` and loaded via `crates/disc-os-ffi/src/signal.rs` when present in the device CDSP search path). FastRPC methods 0/1 open and close the module; methods 2/3 run the 16-byte request contract on row-major FP16 buffers for separable scale-1 (`[1, 6, 1] / 8`) and scale-2 phase filtering (output clamped to `[0, 1]`); method 4 runs zero-padded FP32 3x3 cross-correlation convolution on CHW input, OIHW weights, and CHW output. To regenerate `disc_signal.so` offline, build `crates/disc-os-ffi/dsp/Cargo.toml` for `hexagon-unknown-none-elf` with `RUSTC_BOOTSTRAP=1 RUSTFLAGS='-C target-cpu=hexagonv73'` and `-Z build-std=core --release --offline`, compile `signal.c` with `clang --target=hexagon -mcpu=hexagonv73 -mhvx -mhvx-length=128b -O2 -ffreestanding -fPIC -ffunction-sections -fdata-sections -fvisibility=hidden`, and link both with `rust-lld -flavor gnu -shared --gc-sections --strip-all --exclude-libs ALL -T crates/disc-os-ffi/dsp/sections.ld`.
+
 ### Linux Release Package & Installer
 
 Stage a verified Linux release bundle with checksums, desktop entry, and systemd user service:
