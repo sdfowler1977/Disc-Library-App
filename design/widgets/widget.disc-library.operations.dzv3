@@ -4,7 +4,7 @@
   "id": "widget.disc-library.operations",
   "surface_identity": "page.disc-library.operations",
   "title": "Operations",
-  "content_digest": "sha256:f56f55a54e3519d6b8a3921e7c612388814f8eea2474a9b84ff1434f097285af",
+  "content_digest": "sha256:286a569d1e408f9b0d910ee26c2184cc680ea7d4f3d2cd2b6574cf9183e6a33e",
   "controls": {
     "teletext_subtitles": {
       "label": "Teletext subtitles",
@@ -1684,6 +1684,42 @@
         "test_pattern:bool"
       ]
     },
+    "composition_outputs": {
+      "label": "Composition outputs",
+      "actions": [
+        "status",
+        "list",
+        "add",
+        "remove",
+        "rename",
+        "enable",
+        "disable",
+        "bind",
+        "unbind",
+        "budget",
+        "start",
+        "stop",
+        "restart",
+        "check"
+      ],
+      "fields": [
+        "id:text",
+        "name:text",
+        "scene:text",
+        "kind:choice:streaming|recording|preview",
+        "target:text",
+        "workers:uint",
+        "width:uint",
+        "height:uint",
+        "frame_rate:uint",
+        "video_bitrate_kbps:uint",
+        "audio_bitrate_kbps:uint",
+        "sample_rate:uint",
+        "buffer_frames:uint",
+        "shared_preview:choice:viewport|multiview|virtual_camera|monitor|program",
+        "shared_program:text"
+      ]
+    },
     "stream_health": {
       "label": "Stream health",
       "actions": [
@@ -2320,6 +2356,7 @@
         "voice_de_esser_release_ms:float",
         "voice_de_esser_mix:float",
         "voice_loudness_enabled:bool",
+        "voice_loudness_channel_positions:text",
         "voice_target_lufs:float",
         "voice_ceiling_dbtp:float",
         "voice_limiter_release_ms:float",
@@ -3609,6 +3646,56 @@
         "yolo:bool"
       ]
     },
+    "subtitle_alignment": {
+      "label": "Subtitle alignment",
+      "actions": [
+        "analyze",
+        "apply",
+        "mux"
+      ],
+      "fields": [
+        "source:path",
+        "sources:list:source.path",
+        "subtitles:path",
+        "output:path",
+        "output_directory:path",
+        "media_output:path",
+        "name_template:text",
+        "report:path",
+        "offset_ms:float",
+        "source_fps:float",
+        "target_fps:float",
+        "detect_drift:bool",
+        "min_drift_scale:float",
+        "max_drift_scale:float",
+        "drift_threshold:float",
+        "detect_segments:bool",
+        "segment_gap_ms:float",
+        "min_segment_cues:uint",
+        "max_offset_ms:float",
+        "search_window_ms:float",
+        "max_candidates_per_cue:uint",
+        "offset_pair_budget:uint",
+        "offset_sample_cues:uint",
+        "max_offset_peaks:uint",
+        "passage_offset_peaks:uint",
+        "max_piecewise_peaks:uint",
+        "frame_ms:float",
+        "speech_margin_db:float",
+        "attack_ms:float",
+        "min_speech_ms:float",
+        "min_gap_ms:float",
+        "high_confidence_ratio:float",
+        "high_confidence_mad_ms:float",
+        "medium_confidence_ratio:float",
+        "medium_confidence_mad_ms:float",
+        "track:uint",
+        "format:choice:auto|srt|vtt|ass|ttml|scc|mcc",
+        "overwrite:bool",
+        "workers:uint",
+        "resource_mode:choice:auto|standard|performance|yolo"
+      ]
+    },
     "radio_recorder": {
       "label": "Radio recorder",
       "actions": [
@@ -4083,6 +4170,10 @@
     },
     "library_search": {
       "label": "Library search",
+      "description": "Turning off NFO stops reading NFO files; applied credits stay.",
+      "field_descriptions": {
+        "include_nfo": "Read sibling and single-movie folder NFO sidecar credits. Setting false stops reading NFO files but keeps credits already applied via apply_credits or edit_credits."
+      },
       "actions": [
         "search",
         "save",
@@ -5046,6 +5137,24 @@
         "digits:uint"
       ]
     },
+    "verified_copy_repair": {
+      "label": "Verified copy repair",
+      "actions": [
+        "preview",
+        "repair"
+      ],
+      "fields": [
+        "source:path",
+        "copies:list:copies.path",
+        "output:path",
+        "workers:uint",
+        "block_size:uint",
+        "min_match_percent:uint",
+        "expected_sha256:text",
+        "overwrite:bool",
+        "resource_mode:choice:standard|performance|yolo"
+      ]
+    },
     "subtitle_image_recognition": {
       "label": "Subtitle image recognition",
       "fields": [
@@ -5080,6 +5189,24 @@
         "kind:choice:audio|video",
         "output_dir:path",
         "output:path"
+      ]
+    },
+    "copy_repair": {
+      "label": "Copy repair",
+      "actions": [
+        "preview",
+        "repair"
+      ],
+      "fields": [
+        "source:path",
+        "copies:list:copies.path",
+        "output:path",
+        "workers:uint",
+        "block_size:uint",
+        "min_match_percent:uint",
+        "expected_sha256:text",
+        "overwrite:bool",
+        "resource_mode:choice:standard|performance|yolo"
       ]
     },
     "post_save_verification": {

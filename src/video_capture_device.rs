@@ -1776,7 +1776,10 @@ fn start(input: &Value) -> R<Value> {
             output.display()
         )
     })?;
-    let codec = RecordingVideoCodec::parse(text(input, "video_codec")?.unwrap_or("auto"))?;
+    let codec = RecordingVideoCodec::parse_for_container(
+        text(input, "video_codec")?.unwrap_or("auto"),
+        container,
+    )?;
     let bitrate_kbps = whole(input, "bitrate_kbps")?
         .or_else(|| saved_int("video_capture_device.bitrate_kbps"))
         .filter(|value| *value > 0)

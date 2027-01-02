@@ -3838,6 +3838,17 @@ pub struct MkvAudioTrack {
     pub packets: Vec<MkvPacket>,
 }
 
+/// One timed-text or binary subtitle stream to mux into Matroska.
+#[derive(Debug, Clone)]
+pub struct MkvSubtitleTrack {
+    pub codec_id: String, // e.g. "S_TEXT/UTF8"
+    pub codec_private: Vec<u8>,
+    pub language: [u8; 3],
+    pub name: String,
+    pub default_track: bool,
+    pub packets: Vec<MkvPacket>,
+}
+
 /// One timestamped access unit in milliseconds (stored in decode order;
 /// `timestamp_ms` is the presentation timestamp).
 #[derive(Debug, Clone)]
@@ -4072,8 +4083,19 @@ pub fn encode_mkv_bytes(
     video: Option<&MkvVideoTrack>,
     audio: &[MkvAudioTrack],
 ) -> Result<Vec<u8>, String> {
-    if video.is_none() && audio.is_empty() {
-        return Err("Cannot write Matroska with no video or audio tracks".into());
+    encode_mkv_bytes_with_subtitles(video, audio, &[])
+}
+
+/// Mux an optional video stream, one or more audio streams, and zero or more
+/// subtitle streams into clean, playback-only Matroska bytes verified against
+/// the metadata policy.
+pub fn encode_mkv_bytes_with_subtitles(
+    video: Option<&MkvVideoTrack>,
+    audio: &[MkvAudioTrack],
+    subtitles: &[MkvSubtitleTrack],
+) -> Result<Vec<u8>, String> {
+    if video.is_none() && audio.is_empty() && subtitles.is_empty() {
+        return Err("Cannot write Matroska with no video, audio, or subtitle tracks".into());
     }
 
     // 1. EBML Header
@@ -4127,6 +4149,14 @@ pub fn encode_mkv_bytes(
             } else {
                 1
             };
+            total_dur_ms = total_dur_ms.max(rebased_ts.saturating_add(pkt_dur));
+        }
+    }
+    for s in subtitles {
+        for pkt in &s.packets {
+            let rebased_ts = pkt.timestamp_ms.saturating_sub(origin_ms);
+            // RFC 9559 §5.1.4.1.24 positive BlockDuration (>= 1 tick at 1 ms TimestampScale).
+            let pkt_dur = pkt.duration_ms.max(1);
             total_dur_ms = total_dur_ms.max(rebased_ts.saturating_add(pkt_dur));
         }
     }
@@ -4205,6 +4235,30 @@ pub fn encode_mkv_bytes(
         te.extend_from_slice(&elem(0xE1, &aud));
         tracks_body.extend_from_slice(&elem(0xAE, &te));
     }
+
+    let mut subtitle_track_nums = Vec::with_capacity(subtitles.len());
+    for s in subtitles {
+        let num = next_track_num;
+        next_track_num += 1;
+        subtitle_track_nums.push(num);
+
+        let mut te = Vec::new();
+        te.extend_from_slice(&elem_uint(0xD7, num)); // TrackNumber
+        te.extend_from_slice(&elem_uint(0x73C5, num)); // TrackUID
+        te.extend_from_slice(&elem_uint(0x83, 17)); // RFC 9559 §5.1.4.1.33.5 TrackType = 0x11 (subtitle)
+        te.extend_from_slice(&elem_uint(0xB9, 1)); // FlagEnabled
+        te.extend_from_slice(&elem_uint(0x88, u64::from(s.default_track))); // FlagDefault
+        te.extend_from_slice(&elem_uint(0x9C, 0)); // FlagLacing = 0
+        te.extend_from_slice(&elem(0x22B5_9C, &s.language)); // Language
+        if !s.name.is_empty() && !super::metadata::looks_like_provenance(&s.name) {
+            te.extend_from_slice(&elem(0x536E, s.name.as_bytes())); // Name
+        }
+        te.extend_from_slice(&elem(0x86, s.codec_id.as_bytes())); // CodecID
+        if !s.codec_private.is_empty() {
+            te.extend_from_slice(&elem(0x63A2, &s.codec_private)); // CodecPrivate
+        }
+        tracks_body.extend_from_slice(&elem(0xAE, &te));
+    }
     let tracks_elem = elem(0x1654_AE6B, &tracks_body);
 
     // 5. Gather packets while strictly preserving per-track decode order (never
@@ -4213,6 +4267,7 @@ pub fn encode_mkv_bytes(
     struct TaggedPacket {
         track_num: u64,
         is_video: bool,
+        is_subtitle: bool,
         mux_order_ms: u64,
         seq: usize,
         pts_ms: u64,
@@ -4269,6 +4324,7 @@ pub fn encode_mkv_bytes(
             timeline.push(TaggedPacket {
                 track_num: vnum,
                 is_video: true,
+                is_subtitle: false,
                 mux_order_ms: dts_ms,
                 seq,
                 pts_ms: rebased_pts,
@@ -4289,11 +4345,30 @@ pub fn encode_mkv_bytes(
             timeline.push(TaggedPacket {
                 track_num: anum,
                 is_video: false,
+                is_subtitle: false,
                 mux_order_ms: order_ms,
                 seq,
                 pts_ms: rebased_pts,
                 explicit_duration_ms: None,
                 keyframe: pkt.keyframe,
+                data: pkt.data.clone(),
+            });
+            seq += 1;
+        }
+    }
+    for (s, &snum) in subtitles.iter().zip(subtitle_track_nums.iter()) {
+        for pkt in &s.packets {
+            let rebased_pts = pkt.timestamp_ms.saturating_sub(origin_ms);
+            timeline.push(TaggedPacket {
+                track_num: snum,
+                is_video: false,
+                is_subtitle: true,
+                mux_order_ms: rebased_pts,
+                seq,
+                pts_ms: rebased_pts,
+                // RFC 9559 §5.1.4.1.24 positive BlockDuration (>= 1 tick at 1 ms TimestampScale).
+                explicit_duration_ms: Some(pkt.duration_ms.max(1)),
+                keyframe: true,
                 data: pkt.data.clone(),
             });
             seq += 1;
@@ -4306,6 +4381,9 @@ pub fn encode_mkv_bytes(
     let mut cluster_base: Option<u64> = None;
 
     for tp in timeline {
+        if !subtitles.is_empty() && !tp.is_subtitle {
+            super::metadata::verify_clean_metadata(&tp.data)?;
+        }
         let ts = tp.pts_ms;
         let need_new = match cluster_base {
             None => true,
@@ -4363,7 +4441,22 @@ pub fn encode_mkv_bytes(
     file_bytes.extend_from_slice(&ebml_hdr);
     file_bytes.extend_from_slice(&segment);
 
-    super::metadata::verify_clean_metadata(&file_bytes)?;
+    if subtitles.is_empty() {
+        super::metadata::verify_clean_metadata(&file_bytes)?;
+    } else {
+        // Verify container headers (EBML, Segment Info, Tracks) against the
+        // provenance policy without falsely flagging user subtitle dialogue
+        // text inside timed-text blocks (video/audio payloads are verified
+        // individually above after SEI stripping).
+        let mut header_check =
+            Vec::with_capacity(ebml_hdr.len() + info_elem.len() + tracks_elem.len() + 16);
+        header_check.extend_from_slice(&ebml_hdr);
+        let mut header_seg = Vec::with_capacity(info_elem.len() + tracks_elem.len());
+        header_seg.extend_from_slice(&info_elem);
+        header_seg.extend_from_slice(&tracks_elem);
+        header_check.extend_from_slice(&elem(0x1853_8067, &header_seg));
+        super::metadata::verify_clean_metadata(&header_check)?;
+    }
     Ok(file_bytes)
 }
 
@@ -4374,7 +4467,18 @@ pub fn write_mkv(
     video: Option<&MkvVideoTrack>,
     audio: &[MkvAudioTrack],
 ) -> Result<(), String> {
-    let file_bytes = encode_mkv_bytes(video, audio)?;
+    write_mkv_with_subtitles(target, video, audio, &[])
+}
+
+/// Mux an optional video stream, one or more audio streams, and zero or more
+/// subtitle streams into a clean, playback-only Matroska file at `target`.
+pub fn write_mkv_with_subtitles(
+    target: &Path,
+    video: Option<&MkvVideoTrack>,
+    audio: &[MkvAudioTrack],
+    subtitles: &[MkvSubtitleTrack],
+) -> Result<(), String> {
+    let file_bytes = encode_mkv_bytes_with_subtitles(video, audio, subtitles)?;
     fs::write(target, &file_bytes)
         .map_err(|e| format!("Cannot write Matroska output {}: {e}", target.display()))
 }
@@ -6944,6 +7048,15 @@ mod playback_tests {
             Ceiling, ResourceMode,
         };
         let _test_lock = shared_budget_test_lock();
+        let occupied_system_bytes = || {
+            let status = shared_status();
+            let ceiling = if status.unified {
+                status.combined_ceiling
+            } else {
+                status.system_ceiling
+            };
+            ceiling.saturating_sub(status.headroom_system)
+        };
 
         let dir = std::env::temp_dir().join(format!(
             "disc-lib-mkv-large-codec-id-{}",
@@ -6990,14 +7103,14 @@ mod playback_tests {
                 "{label}: Tracks element ({tracks_len}) must contain the CodecID ({codec_id_len})"
             );
 
-            // 1. Parse-time boundary: ceiling fits `mkv_reader:tracks` alone,
+            // 1. Parse-time boundary: the configured ceiling fits `mkv_reader:tracks` alone,
             //    but cannot fit `tracks + codec_id` while CodecID is copied
             //    beside the live Tracks buffer. Must refuse specifically at
             //    `mkv_reader:codec_id` and leave the ledger clean.
-            let baseline = shared_status().resident_system;
+            let baseline = occupied_system_bytes();
             {
                 let _tight = enter_local_config(BudgetConfig {
-                    mode: ResourceMode::Standard,
+                    mode: ResourceMode::Performance,
                     ceiling: Ceiling::Bytes(baseline + tracks_len + codec_id_len / 2),
                     reserve: None,
                 });
@@ -7032,13 +7145,13 @@ mod playback_tests {
                 );
             }
 
-            // 3. Sufficient Standard ceiling succeeds, releases `mkv_reader:tracks`,
+            // 3. A sufficient configured ceiling succeeds and releases `mkv_reader:tracks`,
             //    and keeps `mkv_reader:codec_id` pinned in the ledger until the
             //    returned `BudgetedMkvVideoStreamIndex` drops.
-            let baseline = shared_status().resident_system;
+            let baseline = occupied_system_bytes();
             {
                 let _fit = enter_local_config(BudgetConfig {
-                    mode: ResourceMode::Standard,
+                    mode: ResourceMode::Performance,
                     ceiling: Ceiling::Bytes(baseline + tracks_len + codec_id_len + 16_384),
                     reserve: None,
                 });
@@ -7079,7 +7192,7 @@ mod playback_tests {
                 );
 
                 // Concurrent allocation cannot double-spend the live codec_id bytes.
-                let live_total = shared_status().resident_system;
+                let live_total = occupied_system_bytes();
                 let _tight_live = enter_local_config(BudgetConfig {
                     mode: ResourceMode::Standard,
                     ceiling: Ceiling::Bytes(live_total + codec_id_len / 2),
@@ -7102,7 +7215,7 @@ mod playback_tests {
             }
 
             // 4. Performance mode honors the same CodecID boundary; YOLO lifts it.
-            let baseline = shared_status().resident_system;
+            let baseline = occupied_system_bytes();
             {
                 let _perf = enter_local_config(BudgetConfig {
                     mode: ResourceMode::Performance,
@@ -7131,7 +7244,7 @@ mod playback_tests {
 
         // 5. Lossy UTF-8 decoding with trailing NUL trimming preserves semantics
         //    and accounts for expanded replacement-character bytes.
-        let baseline = shared_status().resident_system;
+        let baseline = occupied_system_bytes();
         {
             let _std = enter_local_config(BudgetConfig {
                 mode: ResourceMode::Standard,

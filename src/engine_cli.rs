@@ -3348,6 +3348,9 @@ list, show, plan, apply, status, save, duplicate, delete, import, export and pre
                 .ok_or("The streaming_outputs action must be text")?;
             crate::streaming_outputs::validate_request(action, fields)?;
         }
+        "composition_outputs" => {
+            crate::composition_outputs::validate(fields, false)?;
+        }
         "broadcast_capture" => {
             crate::broadcast_capture::validate_request(fields)?;
         }
@@ -3697,6 +3700,14 @@ list, show, plan, apply, status, save, duplicate, delete, import, export and pre
                 }
                 if !allowed.contains(&key.as_str()) {
                     return Err(format!("Unknown surround_upmix field {key:?}"));
+                }
+            }
+        }
+        "subtitle_alignment" => {
+            let allowed = crate::subtitle_alignment::FIELDS;
+            for (key, _value) in fields {
+                if !allowed.contains(&key.as_str()) {
+                    return Err(format!("Unknown subtitle_alignment field {key:?}"));
                 }
             }
         }
@@ -5531,6 +5542,7 @@ pub fn audio_master_check(a: &[String]) -> R<String> {
                 .iter()
                 .any(|arg| arg == "--dialogue")
                 .then(crate::planner::CompressionSettings::legacy_dialogue),
+            channel_positions: Vec::new(),
         };
         let samples: Vec<_> = track.samples.iter().copied().map(f64::from).collect();
         let (adjusted, measured) = crate::planner::normalize_soundtrack(
@@ -8455,6 +8467,7 @@ pub fn operation_arguments(name: &str, args: &[String]) -> R<String> {
             | "render_delay"
             | "source_scroll"
             | "streaming_outputs"
+            | "composition_outputs"
             | "ad_breaks"
             | "silence_splitting"
             | "stream_health"
@@ -9266,6 +9279,10 @@ fn operation_defaults_inner(
         )?;
         return Ok(values);
     }
+    if name == "composition_outputs" {
+        crate::composition_outputs::validate(&values, true)?;
+        return Ok(values);
+    }
     if name == "conversion_profiles" {
         crate::conversion_profiles::validate_defaults(&values)?;
         return Ok(values);
@@ -9367,6 +9384,9 @@ fn operation_defaults_inner(
     }
     if name == "surround_upmix" {
         crate::surround_upmix::validate_defaults(&values)?;
+    }
+    if name == "subtitle_alignment" {
+        crate::subtitle_alignment::validate_defaults(&values)?;
     }
     if name == "flanger_effect" {
         crate::flanger_effect::validate_defaults(&values)?;
@@ -10289,6 +10309,10 @@ pub fn operation_cancellable(
             let x = operation_input(name, input, false)?;
             crate::stereo_media::operation(&x, cancel)
         }
+        "composition_outputs" => {
+            let x = operation_input(name, input, false)?;
+            crate::composition_outputs::operation(&x, Some(cancel))
+        }
         "combing_detection" => {
             sync_memory_budget_settings()?;
             let x = operation_input(name, input, false)?;
@@ -10502,6 +10526,7 @@ pub(crate) fn operation_error(name: &str, request: &Value, error: String) -> Str
         "capture_performance"
         | "captions"
         | "streaming_outputs"
+        | "composition_outputs"
         | "recording_pause"
         | "ab_compare"
         | "library_export" => validate_strict_operation_fields(name, fields),
@@ -10819,6 +10844,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
             | "render_delay"
             | "source_scroll"
             | "streaming_outputs"
+            | "composition_outputs"
             | "stream_health"
             | "jpeg2000"
             | "live_chapter_markers"
@@ -10936,6 +10962,18 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
             .and_then(Value::as_str)
             .unwrap_or("list");
         let allowed = crate::custom_capture_profiles::allowed_fields_for_action(action)?;
+        fields.retain(|key, _| allowed.contains(&key.as_str()));
+        Some(allowed)
+    } else if name == "composition_outputs" {
+        // Every composition action reads its own fields, and a saved budget or
+        // destination would otherwise reach an action that never reads one and
+        // be refused there. The fields an action does not read are dropped
+        // before the saved settings are merged in.
+        let action = explicit
+            .get("action")
+            .and_then(Value::as_str)
+            .unwrap_or("status");
+        let allowed = crate::composition_outputs::allowed_fields_for_action(action)?;
         fields.retain(|key, _| allowed.contains(&key.as_str()));
         Some(allowed)
     } else {
@@ -11332,6 +11370,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
                 | "custom_capture_profiles"
                 | "ab_compare"
                 | "audio_track_splitter"
+                | "subtitle_alignment"
                 | "music_video_rip"
                 | "conversion_profiles"
                 | "scene_cut"
@@ -11406,6 +11445,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
                 | "audio_reverb"
                 | "surround_upmix"
                 | "custom_capture_profiles"
+                | "subtitle_alignment"
                 | "flanger_effect"
                 | "spectral_audio_editor"
                 | "audio_fingerprint"
@@ -11442,6 +11482,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
                 "audio_reverb" => crate::audio_reverb::SAVED_DEFAULT_FIELDS,
                 "surround_upmix" => crate::surround_upmix::SAVED_DEFAULT_FIELDS,
                 "custom_capture_profiles" => crate::custom_capture_profiles::SAVED_DEFAULT_FIELDS,
+                "subtitle_alignment" => crate::subtitle_alignment::SAVED_DEFAULT_FIELDS,
                 "flanger_effect" => crate::flanger_effect::SAVED_DEFAULT_FIELDS,
                 "spectral_audio_editor" => crate::spectral_audio_editor::SAVED_DEFAULT_FIELDS,
                 "audio_fingerprint" => crate::audio_fingerprint::SAVED_DEFAULT_FIELDS,
@@ -11478,6 +11519,9 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
             }
             if name == "custom_capture_profiles" {
                 crate::custom_capture_profiles::validate_defaults(&saved_map)?;
+            }
+            if name == "subtitle_alignment" {
+                crate::subtitle_alignment::validate_defaults(&saved_map)?;
             }
             if name == "flanger_effect" {
                 crate::flanger_effect::validate_defaults(&saved_map)?;
@@ -11657,6 +11701,8 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
         "psd_sequence" => Some("psd_sequence."),
         "library_playlists" => Some("library_playlists."),
         "farbfeld_sequence" => Some("farbfeld_sequence."),
+        "copy_repair" => Some("copy_repair."),
+        "verified_copy_repair" => Some("copy_repair."),
         "dds_sequence" => Some("dds_sequence."),
         "sgi_rgb_sequence" => Some("sgi_rgb_sequence."),
         "pcx_sequence" => Some("pcx_sequence."),
@@ -12037,6 +12083,18 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
                 }
                 None => saved.to_json(),
             };
+            if name == "live_voice_chain" && field == "voice_loudness_channel_positions" {
+                // The registry stores JSON text. The voice request and preset
+                // preview both consume the same typed array as a manual edit.
+                if let Some(raw) = value.as_str() {
+                    if !raw.trim().is_empty() {
+                        let positions =
+                            serde_json::from_str(raw).map_err(|e| format!("audio.{field}: {e}"))?;
+                        fields.insert(field.into(), positions);
+                    }
+                    continue;
+                }
+            }
             if prefix == "audio." && field == "bitrate_kbps" {
                 let fmt_str = explicit
                     .get("format")
@@ -12702,6 +12760,8 @@ fn run_operation_inner(
         "dds_sequence" => crate::dds_sequence::operation(&x),
         "sgi_rgb_sequence" => crate::sgi_rgb_sequence::operation(&x),
         "pcx_sequence" => crate::pcx_sequence::operation(&x).map(|report| report.into_parts().0),
+        "verified_copy_repair" => crate::verified_copy_repair::operation(&x),
+        "copy_repair" => crate::copy_repair::operation(&x),
         "jpeg_xl_sequence_export" => crate::jpegxl::operation(&x),
         "capture_playbooks" => {
             let limits = playbook_limits(&x)?;
@@ -12819,6 +12879,10 @@ fn run_operation_inner(
         "surround_upmix" => {
             sync_memory_budget_settings()?;
             crate::surround_upmix::operation(&x)
+        }
+        "subtitle_alignment" => {
+            sync_memory_budget_settings()?;
+            crate::subtitle_alignment::operation(&x)
         }
         "flanger_effect" => {
             sync_memory_budget_settings()?;
@@ -12960,6 +13024,7 @@ fn run_operation_inner(
             &crate::media::encoder_families(),
         ),
         "streaming_outputs" => streaming_outputs_operation(&x),
+        "composition_outputs" => crate::composition_outputs::operation(&x, None),
         "stream_health" => stream_health_operation(&x),
         "capture_performance" => capture_performance_operation(&x),
         "jpeg2000" => jpeg2000_operation(&x),

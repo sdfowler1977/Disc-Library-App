@@ -273,8 +273,12 @@ pub struct BasicSettings {
     pub scaling_mode: String,
     /// The average video rate in kilobits a second. Any positive rate works.
     pub video_bitrate_kbps: u32,
-    /// The compressed picture codec: "h264", "hevc" or "av1".
+    /// The compressed picture codec: "auto", "h264", "hevc", "av1", "vp8", etc.
     pub video_codec: String,
+    /// True when `video_codec` was explicitly selected by the user, profile,
+    /// GUI control, CLI flag, or environment override rather than inherited
+    /// from the default value.
+    pub video_codec_explicit: bool,
     /// How the encoder holds the rate: "cbr", "vbr", "cqp" or "lossless".
     pub rate_control: String,
     /// Pictures the encoder may look ahead before it spends the rate.
@@ -330,6 +334,7 @@ impl Default for BasicSettings {
             scaling_mode: "stretch".to_owned(),
             video_bitrate_kbps: 8_000,
             video_codec: "h264".to_owned(),
+            video_codec_explicit: false,
             rate_control: "vbr".to_owned(),
             lookahead_frames: 4,
             bframes: 3,
@@ -364,8 +369,12 @@ pub struct StudioSettings {
     pub video_bitrate_kbps: u32,
     /// The average rate of the default audio track in kilobits a second.
     pub audio_bitrate_kbps: u32,
-    /// The compressed picture codec: "h264", "hevc" or "av1".
+    /// The compressed picture codec: "auto", "h264", "hevc", "av1", "vp8", etc.
     pub video_codec: String,
+    /// True when `video_codec` was explicitly selected by the user, profile,
+    /// GUI control, CLI flag, or environment override rather than inherited
+    /// from the default value.
+    pub video_codec_explicit: bool,
     /// How the encoder holds the rate: "cbr", "vbr", "cqp" or "lossless".
     pub rate_control: String,
     /// Pictures the encoder may look ahead before it spends the rate.
@@ -444,6 +453,7 @@ impl Default for StudioSettings {
             video_bitrate_kbps: 8_000,
             audio_bitrate_kbps: 192,
             video_codec: "h264".to_owned(),
+            video_codec_explicit: false,
             rate_control: "vbr".to_owned(),
             lookahead_frames: 4,
             bframes: 3,
@@ -584,6 +594,9 @@ impl EngineSettings {
         }
         out.push_str(&format!("cap.basic.video_kbps={}\n", b.video_bitrate_kbps));
         out.push_str(&format!("cap.basic.video_codec={}\n", b.video_codec));
+        if b.video_codec_explicit {
+            out.push_str("cap.basic.video_codec_explicit=true\n");
+        }
         out.push_str(&format!("cap.basic.rate_control={}\n", b.rate_control));
         out.push_str(&format!("cap.basic.lookahead={}\n", b.lookahead_frames));
         out.push_str(&format!("cap.basic.bframes={}\n", b.bframes));
@@ -626,6 +639,9 @@ impl EngineSettings {
             out.push_str(&format!("cap.adv.scaling_mode={}\n", a.scaling_mode));
         }
         out.push_str(&format!("cap.adv.video_codec={}\n", a.video_codec));
+        if a.video_codec_explicit {
+            out.push_str("cap.adv.video_codec_explicit=true\n");
+        }
         out.push_str(&format!("cap.adv.rate_control={}\n", a.rate_control));
         out.push_str(&format!("cap.adv.lookahead={}\n", a.lookahead_frames));
         out.push_str(&format!("cap.adv.bframes={}\n", a.bframes));
@@ -740,6 +756,9 @@ impl EngineSettings {
                         v.parse().unwrap_or(self.basic.video_bitrate_kbps)
                 }
                 "cap.basic.video_codec" => self.basic.video_codec = v.to_owned(),
+                "cap.basic.video_codec_explicit" => {
+                    self.basic.video_codec_explicit = parse_truthy(v)
+                }
                 "cap.basic.rate_control" => self.basic.rate_control = v.to_owned(),
                 "cap.basic.lookahead" => {
                     self.basic.lookahead_frames = v.parse().unwrap_or(self.basic.lookahead_frames)
@@ -793,6 +812,9 @@ impl EngineSettings {
                     }
                 }
                 "cap.adv.video_codec" => self.studio.video_codec = v.to_owned(),
+                "cap.adv.video_codec_explicit" => {
+                    self.studio.video_codec_explicit = parse_truthy(v)
+                }
                 "cap.adv.rate_control" => self.studio.rate_control = v.to_owned(),
                 "cap.adv.lookahead" => {
                     self.studio.lookahead_frames = v.parse().unwrap_or(self.studio.lookahead_frames)
@@ -976,6 +998,50 @@ pub(crate) fn parse_audio_tracks(v: &str) -> Vec<AudioTrackChoice> {
         .collect()
 }
 
+/// Resolve the effective capture video codec string for `container`.
+///
+/// Empty, `"auto"`, and non-explicit default `"h264"` selections resolve to
+/// `container`'s compatible default codec (for example `"vp8"` for WebM and
+/// `"h264"` for MP4), while explicit codecs are preserved verbatim so
+/// incompatible container/codec pairs are rejected truthfully.
+pub(crate) fn effective_capture_video_codec(
+    video_codec: &str,
+    explicit: bool,
+    container: crate::container_recording::RecordingContainer,
+) -> String {
+    let trimmed = video_codec.trim();
+    if trimmed.is_empty()
+        || trimmed.eq_ignore_ascii_case("auto")
+        || (!explicit && trimmed.eq_ignore_ascii_case("h264"))
+    {
+        crate::container_recording::RecordingVideoCodec::default_for_container(container)
+            .key()
+            .to_owned()
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+impl BasicSettings {
+    /// Resolve the effective capture video codec for `container`.
+    pub fn effective_video_codec(
+        &self,
+        container: crate::container_recording::RecordingContainer,
+    ) -> String {
+        effective_capture_video_codec(&self.video_codec, self.video_codec_explicit, container)
+    }
+}
+
+impl StudioSettings {
+    /// Resolve the effective capture video codec for `container`.
+    pub fn effective_video_codec(
+        &self,
+        container: crate::container_recording::RecordingContainer,
+    ) -> String {
+        effective_capture_video_codec(&self.video_codec, self.video_codec_explicit, container)
+    }
+}
+
 /// Validate the codec, rate control, timing and container keys of one mode.
 /// Unknown keys are refused rather than guessed, so a hand-edited file
 /// surfaces as a clear message.
@@ -987,9 +1053,11 @@ fn validate_encode_choices(
     container: &str,
 ) -> R<()> {
     use disc_os_ffi::encode_settings::{EncodeRateControl, EncodeVideoCodec};
-    if EncodeVideoCodec::parse(codec).is_none() {
+    if EncodeVideoCodec::parse(codec).is_none()
+        && crate::container_recording::RecordingVideoCodec::parse(codec).is_err()
+    {
         return Err(format!(
-            "The {mode} video codec must be h264, h264_intra, hevc, av1, prores_proxy, prores_lt, prores_422, prores_422_hq, prores_4444 or prores_4444_xq, not {codec:?}"
+            "The {mode} video codec must be auto, h264, h264_intra, hevc, av1, vp8, prores_proxy, prores_lt, prores_422, prores_422_hq, prores_4444 or prores_4444_xq, not {codec:?}"
         ));
     }
     if EncodeRateControl::parse(rate_control).is_none() {
@@ -1004,7 +1072,7 @@ fn validate_encode_choices(
     }
     if crate::container_recording::RecordingContainer::parse(container).is_none() {
         return Err(format!(
-            "The {mode} container must be one of hybrid_mp4, mp4, mkv, mov, ts, flv or fmp4, not {container:?}"
+            "The {mode} container must be one of hybrid_mp4, mp4, mkv, webm, mov, ts, flv or fmp4, not {container:?}"
         ));
     }
     Ok(())

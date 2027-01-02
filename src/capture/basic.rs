@@ -1587,6 +1587,14 @@ pub fn start_basic_capture_with_pause(
     pause: Option<Arc<Mutex<PauseController>>>,
 ) -> R<BasicHandle> {
     settings.validate()?;
+    let container = crate::container_recording::RecordingContainer::parse(&settings.basic.container)
+        .unwrap_or(crate::container_recording::RecordingContainer::Mp4);
+    let effective_codec = settings.basic.effective_video_codec(container);
+    crate::container_recording::RecordingVideoCodec::parse_for_container(
+        &effective_codec,
+        container,
+    )?
+    .validate_for_container(container)?;
     use disc_os_ffi::capture_devices as cd;
     // Per-monitor DPI awareness turns the enumerated monitor bounds into
     // physical pixels, which is what removes the black box a scaled desktop
@@ -2038,7 +2046,8 @@ pub(crate) fn build_basic_container_options(
     if mapped_encoder != crate::container_recording::ContainerEncoderPreference::Auto {
         opts.encoder_preference = mapped_encoder;
     }
-    opts.video_codec = crate::container_recording::RecordingVideoCodec::parse(video_codec)?;
+    opts.video_codec =
+        crate::container_recording::RecordingVideoCodec::parse_for_container(video_codec, container)?;
     opts.rate_control = rate_control.to_owned();
     if keyframe_interval_frames > 0 {
         opts.keyframe_interval_frames = keyframe_interval_frames;
@@ -2176,6 +2185,14 @@ pub fn start_basic_capture_with_pause(
     pause: Option<Arc<Mutex<PauseController>>>,
 ) -> R<BasicHandle> {
     settings.validate()?;
+    let container = crate::container_recording::RecordingContainer::parse(&settings.basic.container)
+        .unwrap_or(crate::container_recording::RecordingContainer::Mp4);
+    let effective_codec = settings.basic.effective_video_codec(container);
+    crate::container_recording::RecordingVideoCodec::parse_for_container(
+        &effective_codec,
+        container,
+    )?
+    .validate_for_container(container)?;
     use disc_os_ffi::capture_devices as cd;
     #[cfg(target_os = "linux")]
     let linux_options = cd::WindowCaptureOptions {
@@ -2434,6 +2451,7 @@ pub fn start_basic_capture_with_pause(
                     container.key(),
                 );
                 let registry = crate::engine_cli::runtime_settings().ok();
+                let effective_codec = settings.basic.effective_video_codec(container);
                 let opts = build_basic_container_options(
                     container,
                     w,
@@ -2443,7 +2461,7 @@ pub fn start_basic_capture_with_pause(
                     Some((48_000, 2)),
                     cfr,
                     settings.studio.encoder,
-                    &settings.basic.video_codec,
+                    &effective_codec,
                     &settings.basic.rate_control,
                     settings.basic.keyframe_interval_frames,
                     registry.as_ref(),
@@ -3432,7 +3450,8 @@ mod tests {
         assert_eq!(sw_listed["count"], 1, "{sw_listed}");
         assert_eq!(sw_listed["recordings"][0]["state"], "partial", "{sw_listed}");
         assert_eq!(sw_listed["recordings"][0]["video_track"], true, "{sw_listed}");
-        assert_eq!(sw_listed["recordings"][0]["audio_tracks"], 1, "{sw_listed}");
+        // The default registry writes the primary audio and a derived speech track.
+        assert_eq!(sw_listed["recordings"][0]["audio_tracks"], 2, "{sw_listed}");
         let sw_recovered = crate::recording_recovery_prompt::operation(
             &serde_json::json!({"action": "recover", "path": sw_path}),
         )
@@ -3536,6 +3555,10 @@ mod tests {
             .set_user("cap.pro.encoder", SettingValue::Text("hardware".into()))
             .unwrap();
         reg_hw.set_mode(Mode::Standard);
+        // Cover both the default extra speech track and a primary-only recording.
+        reg_hw
+            .set_user("speech_boost.enabled", SettingValue::Bool(false))
+            .unwrap();
 
         let mut reg_force_sw = SettingsRegistry::new();
         reg_force_sw.set_mode(Mode::Standard);
@@ -3589,13 +3612,14 @@ mod tests {
         //    container creation, survive abrupt interruption, isolate a scoped recovery failure,
         //    and finalize into valid playable MP4 files with cleared journals.
         let pcm = vec![0u8; 1600 * 4];
-        for (tag, pref, reg, expected_container_pref, expected_h264_pref) in [
+        for (tag, pref, reg, expected_container_pref, expected_h264_pref, audio_tracks) in [
             (
                 "restored_sw",
                 loaded_sw.studio.encoder,
                 &reg_sw,
                 ContainerEncoderPreference::Software,
                 H264Pref::ForceSoftware,
+                2,
             ),
             (
                 "restored_hw",
@@ -3603,6 +3627,7 @@ mod tests {
                 &reg_hw,
                 ContainerEncoderPreference::Hardware,
                 H264Pref::PreferHardware,
+                1,
             ),
         ] {
             let opts = build_basic_container_options(
@@ -3682,7 +3707,7 @@ mod tests {
             assert_eq!(listed["count"], 1, "{tag}: {listed}");
             assert_eq!(listed["recordings"][0]["state"], "partial", "{tag}: {listed}");
             assert_eq!(listed["recordings"][0]["video_track"], true, "{tag}: {listed}");
-            assert_eq!(listed["recordings"][0]["audio_tracks"], 1, "{tag}: {listed}");
+            assert_eq!(listed["recordings"][0]["audio_tracks"], audio_tracks, "{tag}: {listed}");
 
             let recovered = crate::recording_recovery_prompt::operation(&serde_json::json!({
                 "action": "recover",
@@ -3708,10 +3733,9 @@ mod tests {
                 tracks.iter().any(|t| t.is_video() && !t.sizes.is_empty()),
                 "{tag}: missing recovered video track"
             );
-            assert!(
-                tracks.iter().any(|t| t.is_audio() && !t.sizes.is_empty()),
-                "{tag}: missing recovered audio track"
-            );
+            let audio: Vec<_> = tracks.iter().filter(|t| t.is_audio()).collect();
+            assert_eq!(audio.len(), audio_tracks, "{tag}: recovered audio track count");
+            assert!(audio.iter().all(|t| !t.sizes.is_empty()), "{tag}: empty recovered audio");
         }
     }
 

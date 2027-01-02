@@ -918,6 +918,9 @@ pub(super) fn execute(
         conv_bytes: bytes(count(&conv_shape)?)?,
         output_bytes: bytes(output_len)?,
     };
+    if crate::fs::shutdown_requested() {
+        return Err("NPU shutdown requested; aborted NPU graph execution".into());
+    }
     // Resolve QNN provider package and CDSP transport paths outside
     // `NpuSessionLock` whenever no active scoped session is open yet so
     // registry/SetupAPI enumeration never extends the cross-process mutex hold.
@@ -928,10 +931,13 @@ pub(super) fn execute(
     } else {
         None
     };
-    super::npu_lock::retry_on_contention(
+    super::npu_lock::retry_on_contention_cancellable(
         super::npu_lock::NPU_MAX_RETRIES,
         std::process::id(),
-        |ms| std::thread::sleep(std::time::Duration::from_millis(ms)),
+        crate::fs::shutdown_requested,
+        |ms| {
+            let _ = crate::fs::wait_for_shutdown_timeout(std::time::Duration::from_millis(ms));
+        },
         || execute_attempt(input, filters, &plan, &mut prepared),
     )
 }
@@ -988,6 +994,9 @@ pub(super) fn execute_model_into(
         output_bytes: bytes(output_len)?,
         key,
     };
+    if crate::fs::shutdown_requested() {
+        return Err("NPU shutdown requested; aborted NPU model graph execution".into());
+    }
     let need_prepare = session_scope_depth() == 0
         || ACTIVE_SESSION.with_borrow(|slot| slot.is_none());
     let mut prepared = if need_prepare {
@@ -995,10 +1004,13 @@ pub(super) fn execute_model_into(
     } else {
         None
     };
-    super::npu_lock::retry_on_contention(
+    super::npu_lock::retry_on_contention_cancellable(
         super::npu_lock::NPU_MAX_RETRIES,
         std::process::id(),
-        |ms| std::thread::sleep(std::time::Duration::from_millis(ms)),
+        crate::fs::shutdown_requested,
+        |ms| {
+            let _ = crate::fs::wait_for_shutdown_timeout(std::time::Duration::from_millis(ms));
+        },
         || execute_model_attempt(input, layers, &plan, &mut prepared, output),
     )
 }
@@ -1077,6 +1089,7 @@ fn find_cached_graph_index<'a, T>(
 }
 
 #[cfg(windows)]
+#[derive(Clone, Copy)]
 struct GraphPlan {
     shape: [u32; 4],
     filter_shape: [u32; 4],
@@ -1115,6 +1128,7 @@ struct CompiledGraph {
 }
 
 #[cfg(windows)]
+#[derive(Clone, Copy)]
 struct ModelPlan {
     shape: [u32; 4],
     output_channels: u32,
@@ -1135,24 +1149,92 @@ struct FusedGraph {
     compile_trace: String,
 }
 
-/// Active NPU session holding cross-process mutex ownership and QNN
-/// device/context handles for one bounded batch (probe or tiled frame).
-///
-/// Field declaration order enforces Rust's top-to-bottom drop sequence across
-/// normal closes, errors, and panics:
-/// `power` -> `handles` -> `_library` -> `_stdout_silence` -> `_npu_lock`.
+#[cfg(windows)]
+struct OwnedModelLayer {
+    weights: Vec<f32>,
+    bias: Vec<f32>,
+    prelu: Option<Vec<f32>>,
+    in_channels: usize,
+    out_channels: usize,
+}
+
+#[cfg(windows)]
+impl OwnedModelLayer {
+    fn from_ref(layer: &super::ModelLayer<'_>) -> Self {
+        Self {
+            weights: layer.weights.to_vec(),
+            bias: layer.bias.to_vec(),
+            prelu: layer.prelu.map(|slice| slice.to_vec()),
+            in_channels: layer.in_channels,
+            out_channels: layer.out_channels,
+        }
+    }
+
+    fn as_ref(&self) -> super::ModelLayer<'_> {
+        super::ModelLayer {
+            weights: &self.weights,
+            bias: &self.bias,
+            prelu: self.prelu.as_deref(),
+            in_channels: self.in_channels,
+            out_channels: self.out_channels,
+        }
+    }
+}
+
+#[cfg(windows)]
+enum NpuSessionReq {
+    Execute {
+        input: Vec<u16>,
+        filters: Vec<u16>,
+        plan: GraphPlan,
+    },
+    ExecuteModel {
+        input: Vec<u16>,
+        layers: Vec<OwnedModelLayer>,
+        plan: ModelPlan,
+        output: Vec<u16>,
+    },
+}
+
+#[cfg(windows)]
+enum NpuSessionResp {
+    Execute(Vec<u16>, String, u64),
+    ExecuteModel {
+        result: Result<String, String>,
+        output: Vec<u16>,
+        generation: u64,
+    },
+}
+
+/// Active NPU session running QNN driver calls on a dedicated worker thread
+/// while the caller thread owns `NpuSessionLock` (`Local\DiscLibraryNpuMutex`)
+/// and `StdoutSilence`. If process shutdown arrives while a driver call is
+/// blocked, `NpuBoundedSession` bounds the wait to `NPU_SHUTDOWN_GRACE_MS`,
+/// detaches the wedged worker if necessary, and immediately releases
+/// `Local\DiscLibraryNpuMutex`.
 #[cfg(windows)]
 struct NpuSession {
+    bounded: super::npu_lock::NpuBoundedSession<NpuSessionReq, NpuSessionResp>,
+    cached_fused_keys: std::collections::HashSet<([u32; 4], [u64; 2])>,
+    worker_generation: u64,
+}
+
+/// `!Send` QNN driver state owned exclusively by the dedicated session worker
+/// thread so handles are created, executed, and torn down on one OS thread.
+///
+/// Field declaration order enforces Rust's top-to-bottom drop sequence:
+/// `power` -> `handles` -> `_library`.
+#[cfg(windows)]
+struct NpuSessionInner {
     compiled: Vec<CompiledGraph>,
     fused: Vec<FusedGraph>,
     next_graph_id: usize,
+    context_generation: u64,
     fns: ProviderFns,
     trace_header: String,
     power: Option<super::npu_power::Power>,
     handles: Handles,
     _library: super::npu_package::Library,
-    _stdout_silence: super::StdoutSilence,
-    _npu_lock: super::npu_lock::NpuSessionLock,
 }
 
 #[cfg(windows)]
@@ -1177,9 +1259,11 @@ fn execute_attempt(
                 .execute_plan(input, filters, plan)
         });
         if let Err(err) = &result {
-            if super::npu_lock::is_npu_contention_error(err) {
+            if super::npu_lock::is_npu_contention_error(err)
+                || super::npu_lock::is_npu_shutdown_error(err)
+            {
                 // Release `StdoutSilence` and `NpuSessionLock` in strict reverse
-                // order before `retry_on_contention` sleeps its backoff delay.
+                // order before `retry_on_contention` sleeps or shutdown unwinds.
                 let _ = ACTIVE_SESSION.with_borrow_mut(Option::take);
             }
         }
@@ -1225,7 +1309,9 @@ fn execute_model_attempt(
                 .execute_model_plan(input, layers, plan, output)
         });
         if let Err(err) = &result {
-            if super::npu_lock::is_npu_contention_error(err) {
+            if super::npu_lock::is_npu_contention_error(err)
+                || super::npu_lock::is_npu_shutdown_error(err)
+            {
                 let _ = ACTIVE_SESSION.with_borrow_mut(Option::take);
             }
         }
@@ -1314,32 +1400,159 @@ impl NpuSession {
     fn open(prepared: &super::npu_package::PreparedProvider) -> Result<Self, String> {
         // Lock order invariant: acquire the cross-process NPU mutex FIRST, then
         // silence native C/OS stdout SECOND. Drop runs in strict reverse order
-        // (power -> handles -> library -> stdout silence -> cross-process mutex)
-        // across normal returns, errors, and panics.
+        // (worker teardown/detach -> stdout silence -> cross-process mutex)
+        // across normal returns, errors, panics, and shutdown cancellations.
         let npu_lock = super::npu_lock::NpuSessionLock::acquire()?;
         let stdout_silence = super::StdoutSilence::enter();
+        let prepared_owned = prepared.clone();
+        let bounded = super::npu_lock::NpuBoundedSession::open_with_lock(
+            npu_lock,
+            Some(stdout_silence),
+            None,
+            std::time::Duration::from_millis(super::npu_lock::NPU_SHUTDOWN_GRACE_MS),
+            true,
+            move |was_abandoned, _cancel| {
+                NpuSessionInner::open_on_worker(was_abandoned, &prepared_owned)
+            },
+            |inner, req, _cancel| match req {
+                NpuSessionReq::Execute {
+                    input,
+                    filters,
+                    plan,
+                } => {
+                    let (output, trace) = inner.execute_plan(&input, &filters, &plan)?;
+                    Ok(NpuSessionResp::Execute(
+                        output,
+                        trace,
+                        inner.context_generation,
+                    ))
+                }
+                NpuSessionReq::ExecuteModel {
+                    input,
+                    layers,
+                    plan,
+                    mut output,
+                } => {
+                    let layer_refs: Vec<super::ModelLayer<'_>> =
+                        layers.iter().map(OwnedModelLayer::as_ref).collect();
+                    let result =
+                        inner.execute_model_plan(&input, &layer_refs, &plan, &mut output);
+                    Ok(NpuSessionResp::ExecuteModel {
+                        result,
+                        output,
+                        generation: inner.context_generation,
+                    })
+                }
+            },
+            |inner, _cancel| inner.close(),
+        )?;
+        Ok(Self {
+            bounded,
+            cached_fused_keys: std::collections::HashSet::new(),
+            worker_generation: 0,
+        })
+    }
+
+    fn execute_plan(
+        &mut self,
+        input: &[u16],
+        filters: &[u16],
+        plan: &GraphPlan,
+    ) -> Result<(Vec<u16>, String), String> {
+        let req = NpuSessionReq::Execute {
+            input: input.to_vec(),
+            filters: filters.to_vec(),
+            plan: *plan,
+        };
+        match self.bounded.call(req)? {
+            NpuSessionResp::Execute(output, trace, generation) => {
+                if generation != self.worker_generation {
+                    self.worker_generation = generation;
+                    self.cached_fused_keys.clear();
+                }
+                Ok((output, trace))
+            }
+            NpuSessionResp::ExecuteModel { .. } => {
+                Err("NPU worker returned unexpected model response".into())
+            }
+        }
+    }
+
+    fn execute_model_plan(
+        &mut self,
+        input: &[u16],
+        layers: &[super::ModelLayer<'_>],
+        plan: &ModelPlan,
+        output: &mut Vec<u16>,
+    ) -> Result<String, String> {
+        let cache_key = (plan.shape, plan.key);
+        let owned_layers = if self.cached_fused_keys.contains(&cache_key) {
+            Vec::new()
+        } else {
+            layers.iter().map(OwnedModelLayer::from_ref).collect()
+        };
+        let req = NpuSessionReq::ExecuteModel {
+            input: input.to_vec(),
+            layers: owned_layers,
+            plan: *plan,
+            output: std::mem::take(output),
+        };
+        match self.bounded.call(req)? {
+            NpuSessionResp::ExecuteModel {
+                result,
+                output: returned_output,
+                generation,
+            } => {
+                *output = returned_output;
+                if generation != self.worker_generation {
+                    self.worker_generation = generation;
+                    self.cached_fused_keys.clear();
+                }
+                if result.is_ok() {
+                    self.cached_fused_keys.insert(cache_key);
+                } else {
+                    self.cached_fused_keys.clear();
+                }
+                result
+            }
+            NpuSessionResp::Execute(..) => {
+                Err("NPU worker returned unexpected tile response".into())
+            }
+        }
+    }
+
+    fn close(self) -> Result<String, String> {
+        self.bounded.close()
+    }
+}
+
+#[cfg(windows)]
+impl NpuSessionInner {
+    fn open_on_worker(
+        was_abandoned: bool,
+        prepared: &super::npu_package::PreparedProvider,
+    ) -> Result<Self, String> {
         clear_session_errors();
-        let opened = Self::init_locked(&npu_lock, prepared);
+        let opened = Self::init_locked(was_abandoned, prepared);
         let captured_errors = take_session_errors();
         match opened {
             Ok((fns, trace_header, power, handles, library)) => Ok(Self {
                 compiled: Vec::new(),
                 fused: Vec::new(),
                 next_graph_id: 0,
+                context_generation: 0,
                 fns,
                 trace_header,
                 power: Some(power),
                 handles,
                 _library: library,
-                _stdout_silence: stdout_silence,
-                _npu_lock: npu_lock,
             }),
             Err(error) => Err(attach_session_errors(error, &captured_errors)),
         }
     }
 
     fn init_locked(
-        npu_lock: &super::npu_lock::NpuSessionLock,
+        was_abandoned: bool,
         prepared: &super::npu_package::PreparedProvider,
     ) -> Result<
         (
@@ -1351,9 +1564,9 @@ impl NpuSession {
         ),
         String,
     > {
-        let library = super::npu_package::load_prepared(prepared)?;
+        let library = super::npu_package::load_prepared_in_silenced_session(prepared)?;
         let mut trace = format!("package={}; load=ok", library.path);
-        if npu_lock.was_abandoned() {
+        if was_abandoned {
             trace.push_str("; mutex=abandoned");
         }
         // SAFETY: `load_prepared` resolved QnnInterface_getProviders from the live DLL.
@@ -1484,6 +1697,7 @@ impl NpuSession {
     fn reset_context(&mut self) -> Result<(), String> {
         self.compiled.clear();
         self.fused.clear();
+        self.context_generation = self.context_generation.wrapping_add(1);
         let mut trace = self.trace_header.clone();
         if !self.handles.context.is_null() {
             // SAFETY: `context` was created by this provider and is freed once.

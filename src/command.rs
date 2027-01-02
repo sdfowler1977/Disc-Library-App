@@ -187,6 +187,9 @@ fn cli_widget_diagnostics() -> R<String> {
 
 #[inline(never)]
 fn cli_operation(name: &str, args: &[String]) -> R<String> {
+    if name == "library_search" && matches!(args, [flag] if flag == "--help" || flag == "-h") {
+        return Ok(crate::library_search::cli_help());
+    }
     let input = crate::engine_cli::operation_arguments(name, args)?;
     let watch_start = name == "render_queue"
         && serde_json::from_str::<serde_json::Value>(&input)
@@ -302,7 +305,8 @@ fn cli_studio(a: &[String]) -> R<String> {
         | "preview_viewport" | "autopilot" | "watch_state" | "subtitle_search" | "media_version_grouping" | "actor_director_tag_search"
         | "vhs_calibration" | "vhs_restore" | "faded_color_restoration" | "guided_start"
         | "legacy_intake" | "restore_presets" | "color_scopes" | "radio_podcast" | "clip_color_match" | "timecode_slate"
-        | "streaming_outputs" | "disc_mastering" | "video_stabilizer" | "keyframe_restoration" | "lip_sync_correction" | "broadcast_capture" | "library_export" | "conversion_profiles" | "custom_capture_profiles" | "sdi_input") {
+        | "streaming_outputs" | "disc_mastering" | "video_stabilizer" | "keyframe_restoration" | "lip_sync_correction" | "broadcast_capture" | "library_export" | "conversion_profiles" | "custom_capture_profiles" | "sdi_input"
+        | "composition_outputs") {
         return Err("Unknown studio action".into());
     }
     let arguments: serde_json::Value = serde_json::from_str(a.get(4).map_or("{}",String::as_str)).map_err(|e|e.to_string())?;
@@ -829,6 +833,12 @@ fn cli_capture_test(a: &[String]) -> R<String> {
         ));
     }
     settings.validate()?;
+    let effective_codec = settings.basic.effective_video_codec(resolved_container);
+    crate::container_recording::RecordingVideoCodec::parse_for_container(
+        &effective_codec,
+        resolved_container,
+    )?
+    .validate_for_container(resolved_container)?;
     let sources = crate::capture::list_sources();
     let displays = crate::capture_select::list_displays();
     let src = crate::capture::resolve_source_for_selection(&sources, &cap_select.source, &displays)
@@ -1498,6 +1508,41 @@ mod ad_skip_cli_tests {
         assert!(cli_out.contains("--capture-ad-skip-resume-frames"));
         assert!(cli_out.contains("--capture-ad-skip-chroma-min"));
         assert!(cli_out.contains("--capture-ad-skip-audio-loud-dbfs-tenths"));
+        crate::overrides::clear_cli_overrides();
+    }
+
+    #[test]
+    fn library_search_cli_help_flag_explains_include_nfo_and_preserves_scoped_failure() {
+        let _guard = crate::overrides::test_env_lock();
+        crate::overrides::clear_cli_overrides();
+        for flag in ["--help", "-h"] {
+            let args = vec![
+                "disc-library".to_owned(),
+                "--library-search".to_owned(),
+                flag.to_owned(),
+            ];
+            let out = cli(&args).expect("--library-search help succeeds");
+            assert!(out.contains("include_nfo"), "{out}");
+            assert!(out.contains("stops reading NFO files"), "{out}");
+            assert!(out.contains("apply_credits"), "{out}");
+            assert!(out.contains("edit_credits"), "{out}");
+            assert!(
+                out.contains("\n  search        ")
+                    && out.contains("\n  include_nfo          ")
+                    && out.contains("\n                       Read sibling")
+                    && out.contains("\n  library.credits.include_nfo    ")
+                    && out.contains("\n                                 reading NFO files")
+                    && out.contains("\n  --library-search '"),
+                "expected preserved indentation in --library-search {flag} output:\n{out}"
+            );
+        }
+        let bad = vec![
+            "disc-library".to_owned(),
+            "--library-search".to_owned(),
+            "bogus".to_owned(),
+        ];
+        let err = cli(&bad).expect_err("unknown library_search action must still fail");
+        assert!(err.contains("Unknown library_search action"), "{err}");
         crate::overrides::clear_cli_overrides();
     }
 

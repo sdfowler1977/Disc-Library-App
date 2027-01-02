@@ -2772,6 +2772,73 @@ fn library_search_finds_nfo_only_actor_and_director_credits_via_cli_and_served_r
     );
     assert_eq!(container_off["matched"], 1);
 
+    // Credits already applied/edited still take precedence and remain searchable when include_nfo is disabled.
+    let edited_off = cli_shorthand_ok(
+        scratch.path(),
+        "search",
+        &json!({
+            "root": root,
+            "directory": directory,
+            "actor": "User Chosen Actor",
+            "director": "User Chosen Director"
+        }),
+    );
+    assert_eq!(edited_off["include_nfo"], false);
+    assert_eq!(edited_off["matched"], 1);
+    assert_eq!(
+        edited_off["results"][0]["path"],
+        edited_movie.display().to_string()
+    );
+    assert_eq!(edited_off["nfo_errors"], json!([]));
+
+    // CLI --library-search --help / -h, --help, and --settings-describe clarify include_nfo=false behavior.
+    for flag in ["--help", "-h"] {
+        let help_out = bin_cmd(scratch.path())
+            .args(["--library-search", flag])
+            .output()
+            .expect("run --library-search help");
+        assert!(
+            help_out.status.success(),
+            "--library-search {flag} failed: {}",
+            String::from_utf8_lossy(&help_out.stderr)
+        );
+        let text = String::from_utf8_lossy(&help_out.stdout);
+        assert!(text.contains("include_nfo"), "{text}");
+        assert!(text.contains("stops reading NFO files"), "{text}");
+        assert!(text.contains("apply_credits"), "{text}");
+        assert!(text.contains("edit_credits"), "{text}");
+        assert!(
+            text.contains("\n  search        ")
+                && text.contains("\n  include_nfo          ")
+                && text.contains("\n                       Read sibling")
+                && text.contains("\n  library.credits.include_nfo    ")
+                && text.contains("\n                                 reading NFO files")
+                && text.contains("\n  --library-search '"),
+            "--library-search {flag} must preserve section indentation:\n{text}"
+        );
+    }
+    let global_help = bin_cmd(scratch.path())
+        .arg("--help")
+        .output()
+        .expect("run --help");
+    assert!(global_help.status.success());
+    let global_help_text = String::from_utf8_lossy(&global_help.stdout);
+    assert!(
+        global_help_text.contains("include_nfo=false stops reading NFO files"),
+        "global --help must clarify include_nfo=false"
+    );
+    let settings_desc = bin_cmd(scratch.path())
+        .arg("--settings-describe")
+        .output()
+        .expect("run --settings-describe");
+    assert!(settings_desc.status.success());
+    let settings_desc_text = String::from_utf8_lossy(&settings_desc.stdout);
+    assert!(
+        settings_desc_text.contains("library.credits.include_nfo")
+            && settings_desc_text.contains("stops reading NFO files"),
+        "settings-describe must clarify library.credits.include_nfo"
+    );
+
     // Re-enable library.credits.include_nfo=true for served RPC checks.
     let set_on = bin_cmd(scratch.path())
         .args(["--settings-set", "library.credits.include_nfo=true"])
@@ -2791,6 +2858,15 @@ fn library_search_finds_nfo_only_actor_and_director_credits_via_cli_and_served_r
     assert_eq!(
         lib_tool["inputSchema"]["properties"]["include_nfo"]["type"],
         json!(["boolean", "null"])
+    );
+    let rpc_include_nfo_desc = lib_tool["inputSchema"]["properties"]["include_nfo"]["description"]
+        .as_str()
+        .expect("library_search include_nfo RPC schema description");
+    assert!(
+        rpc_include_nfo_desc.contains("stops reading NFO files")
+            && rpc_include_nfo_desc.contains("apply_credits")
+            && rpc_include_nfo_desc.contains("edit_credits"),
+        "served RPC include_nfo description must clarify applied credits precedence: {rpc_include_nfo_desc}"
     );
 
     let rpc_director = harness.call_tool(
@@ -2836,6 +2912,34 @@ fn library_search_finds_nfo_only_actor_and_director_credits_via_cli_and_served_r
     assert_eq!(rpc_override_off["structuredContent"]["include_nfo"], false);
     assert_eq!(rpc_override_off["structuredContent"]["matched"], 0);
     assert_eq!(rpc_override_off["structuredContent"]["nfo_errors"], json!([]));
+
+    // Over served RPC too, include_nfo: false keeps credits already applied/edited.
+    let rpc_edited_when_off = harness.call_tool(
+        "library_search",
+        json!({
+            "input": {
+                "action": "search",
+                "root": root,
+                "directory": directory,
+                "actor": "User Chosen Actor",
+                "director": "User Chosen Director",
+                "include_nfo": false
+            }
+        }),
+    );
+    assert_eq!(
+        rpc_edited_when_off["isError"],
+        false,
+        "{}",
+        rpc_error_text(&rpc_edited_when_off)
+    );
+    assert_eq!(rpc_edited_when_off["structuredContent"]["include_nfo"], false);
+    assert_eq!(rpc_edited_when_off["structuredContent"]["matched"], 1);
+    assert_eq!(
+        rpc_edited_when_off["structuredContent"]["results"][0]["path"],
+        edited_movie.display().to_string()
+    );
+    assert_eq!(rpc_edited_when_off["structuredContent"]["nfo_errors"], json!([]));
 
     // Scoped failure isolation: the malformed-NFO file stays findable by title, and
     // invalid include_nfo type is cleanly refused without breaking subsequent requests.
@@ -3275,4 +3379,370 @@ fn library_search_saved_searches_persist_and_restore_include_nfo_via_cli_and_ser
         rpc_error_text(&rpc_after_bad)
     );
     assert_eq!(rpc_after_bad["structuredContent"]["matched"], 1);
+}
+
+#[test]
+fn library_search_streams_over_16_mib_nfo_sidecar_for_direct_and_saved_searches_via_cli_and_served_rpc() {
+    use std::io::BufWriter;
+
+    let scratch = ScratchDir::new("nfo-over-16-mib-e2e");
+    let root = scratch.path().join("library");
+    let directory = scratch.path().join("catalog");
+    fs::create_dir_all(&root).unwrap();
+
+    // 1. Real MKV with video/audio tracks and NO embedded actor/director tags,
+    // paired with a valid XML NFO sidecar larger than 16 MiB whose credits sit
+    // after the 16 MiB mark.
+    let large_mkv = root.join("Streaming Epic (2025).mkv");
+    fs::write(
+        &large_mkv,
+        search_mkv(
+            "Streaming Epic",
+            142.0,
+            &[
+                video_track(1, "V_MPEGH/ISO/HEVC", 1920, 1080),
+                audio_track(2, "A_AAC", *b"eng"),
+            ],
+            &[],
+        ),
+    )
+    .unwrap();
+    let large_nfo = large_mkv.with_extension("nfo");
+    {
+        let mut w = BufWriter::new(fs::File::create(&large_nfo).unwrap());
+        w.write_all(
+            b"<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<movie>\n  <title>Streaming Epic</title>\n  <year>2025</year>\n  <plot>",
+        )
+        .unwrap();
+        let filler = vec![b'S'; 64 * 1024];
+        for _ in 0..272 {
+            w.write_all(&filler).unwrap();
+        }
+        w.write_all(
+            b"</plot>\n  <director>Chloe Zhao</director>\n  <actor><name>Frances McDormand</name><role>Fern</role></actor>\n</movie>\n",
+        )
+        .unwrap();
+        w.flush().unwrap();
+    }
+    let nfo_bytes = fs::metadata(&large_nfo).unwrap().len();
+    assert!(
+        nfo_bytes > 16 * 1024 * 1024,
+        "E2E fixture NFO must exceed 16 MiB, got {nfo_bytes} bytes"
+    );
+
+    // 2. Real MKV with a malformed NFO sidecar (scoped failure only).
+    let broken_mkv = root.join("Malformed Sidecar (2025).mkv");
+    fs::write(
+        &broken_mkv,
+        search_mkv(
+            "Malformed Sidecar",
+            95.0,
+            &[
+                video_track(1, "V_MPEGH/ISO/HEVC", 1280, 720),
+                audio_track(2, "A_AAC", *b"eng"),
+            ],
+            &[],
+        ),
+    )
+    .unwrap();
+    fs::write(
+        broken_mkv.with_extension("nfo"),
+        "<movie><director>Malformed</actor></movie>",
+    )
+    .unwrap();
+
+    // Direct CLI library_search matches the >16 MiB NFO sidecar by actor and director
+    // while reporting ONLY the malformed sibling in nfo_errors.
+    let cli_actor = cli_ok(
+        scratch.path(),
+        &json!({
+            "action": "search",
+            "root": root,
+            "directory": directory,
+            "actor": "Frances McDormand",
+            "include_nfo": true,
+            "workers": 2
+        }),
+    );
+    assert_eq!(cli_actor["include_nfo"], true);
+    assert_eq!(cli_actor["matched"], 1);
+    assert_eq!(
+        cli_actor["results"][0]["path"],
+        large_mkv.display().to_string()
+    );
+    assert_eq!(cli_actor["results"][0]["directors"], json!(["Chloe Zhao"]));
+    let cli_errs = cli_actor["nfo_errors"].as_array().unwrap();
+    assert_eq!(cli_errs.len(), 1);
+    assert_eq!(cli_errs[0]["path"], broken_mkv.display().to_string());
+
+    let cli_director = cli_ok(
+        scratch.path(),
+        &json!({
+            "action": "search",
+            "root": root,
+            "directory": directory,
+            "director": "Chloe Zhao",
+            "include_nfo": true
+        }),
+    );
+    assert_eq!(cli_director["matched"], 1);
+    assert_eq!(
+        cli_director["results"][0]["path"],
+        large_mkv.display().to_string()
+    );
+
+    // Connected actor_director_tag_search CLI also streams the >16 MiB sidecar.
+    let tag_out = bin_cmd(scratch.path())
+        .args([
+            "--actor-director-tag-search",
+            "search",
+            &json!({
+                "root": root,
+                "directory": directory,
+                "actor": "Frances McDormand",
+                "include_nfo": true
+            })
+            .to_string(),
+        ])
+        .output()
+        .expect("run actor_director_tag_search");
+    assert!(
+        tag_out.status.success(),
+        "actor_director_tag_search failed: {}",
+        String::from_utf8_lossy(&tag_out.stderr)
+    );
+    let tag_json: Value = serde_json::from_slice(&tag_out.stdout).unwrap();
+    assert_eq!(tag_json["matched"], 1);
+    assert_eq!(
+        tag_json["results"][0]["path"],
+        large_mkv.display().to_string()
+    );
+    assert_eq!(tag_json["nfo_errors"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        tag_json["nfo_errors"][0]["path"],
+        broken_mkv.display().to_string()
+    );
+
+    // Saved search with include_nfo: true matches the >16 MiB NFO sidecar even when
+    // global library.credits.include_nfo is disabled.
+    let saved_on = cli_ok(
+        scratch.path(),
+        &json!({
+            "action": "save",
+            "name": "Over 16MiB NFO",
+            "director": "Chloe Zhao",
+            "include_nfo": true
+        }),
+    );
+    assert_eq!(saved_on["query"]["include_nfo"], true);
+
+    let set_off = bin_cmd(scratch.path())
+        .args(["--settings-set", "library.credits.include_nfo=false"])
+        .output()
+        .expect("disable library.credits.include_nfo");
+    assert!(set_off.status.success());
+
+    let cli_saved = cli_ok(
+        scratch.path(),
+        &json!({
+            "action": "search",
+            "saved": "Over 16MiB NFO",
+            "root": root,
+            "directory": directory
+        }),
+    );
+    assert_eq!(cli_saved["include_nfo"], true);
+    assert_eq!(cli_saved["matched"], 1);
+    assert_eq!(
+        cli_saved["results"][0]["path"],
+        large_mkv.display().to_string()
+    );
+    assert_eq!(cli_saved["nfo_errors"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        cli_saved["nfo_errors"][0]["path"],
+        broken_mkv.display().to_string()
+    );
+
+    // Served RPC E2E: both direct and saved searches match the >16 MiB NFO sidecar
+    // and isolate only the malformed sidecar.
+    let harness = ServeHarness::start(scratch.path());
+    let rpc_saved = harness.call_tool(
+        "library_search",
+        json!({
+            "input": {
+                "action": "search",
+                "saved": "Over 16MiB NFO",
+                "root": root,
+                "directory": directory
+            }
+        }),
+    );
+    assert_eq!(
+        rpc_saved["isError"],
+        false,
+        "{}",
+        rpc_error_text(&rpc_saved)
+    );
+    assert_eq!(rpc_saved["structuredContent"]["include_nfo"], true);
+    assert_eq!(rpc_saved["structuredContent"]["matched"], 1);
+    assert_eq!(
+        rpc_saved["structuredContent"]["results"][0]["path"],
+        large_mkv.display().to_string()
+    );
+    let rpc_errs = rpc_saved["structuredContent"]["nfo_errors"]
+        .as_array()
+        .unwrap();
+    assert_eq!(rpc_errs.len(), 1);
+    assert_eq!(rpc_errs[0]["path"], broken_mkv.display().to_string());
+}
+
+#[test]
+fn library_search_reports_scoped_nfo_error_for_malformed_xml_name_via_cli_and_served_rpc() {
+    let scratch = ScratchDir::new("nfo-malformed-xml-name-e2e");
+    let root = scratch.path().join("library");
+    let directory = scratch.path().join("catalog");
+    fs::create_dir_all(&root).unwrap();
+
+    // Real MKV paired with an NFO whose element name starts with U+200B (invalid XML 1.0 NameStartChar).
+    let bad_name_mkv = root.join("Bad Xml Name (2025).mkv");
+    fs::write(
+        &bad_name_mkv,
+        search_mkv(
+            "Bad Xml Name",
+            100.0,
+            &[
+                video_track(1, "V_MPEGH/ISO/HEVC", 1280, 720),
+                audio_track(2, "A_AAC", *b"eng"),
+            ],
+            &[],
+        ),
+    )
+    .unwrap();
+    fs::write(
+        bad_name_mkv.with_extension("nfo"),
+        "<movie><\u{200B}actor><name>Ghost Person</name></\u{200B}actor></movie>",
+    )
+    .unwrap();
+
+    // Real MKV paired with a valid Unicode-named XML NFO sidecar.
+    let valid_mkv = root.join("Valid Unicode Xml (2025).mkv");
+    fs::write(
+        &valid_mkv,
+        search_mkv(
+            "Valid Unicode Xml",
+            112.0,
+            &[
+                video_track(1, "V_MPEGH/ISO/HEVC", 1920, 1080),
+                audio_track(2, "A_AAC", *b"eng"),
+            ],
+            &[],
+        ),
+    )
+    .unwrap();
+    fs::write(
+        valid_mkv.with_extension("nfo"),
+        "<movie><\u{00C9}tiquette>ok</\u{00C9}tiquette><director>C\u{00E9}line Sciamma</director><actor><name>No\u{00E9}mie Merlant</name></actor></movie>",
+    )
+    .unwrap();
+
+    // CLI library_search reports scoped nfo_errors for malformed name without failing the valid sibling.
+    let cli_ghost = cli_ok(
+        scratch.path(),
+        &json!({
+            "action": "search",
+            "root": root,
+            "directory": directory,
+            "actor": "Ghost Person",
+            "include_nfo": true
+        }),
+    );
+    assert_eq!(cli_ghost["include_nfo"], true);
+    assert_eq!(cli_ghost["matched"], 0);
+    let cli_errs = cli_ghost["nfo_errors"].as_array().unwrap();
+    assert_eq!(cli_errs.len(), 1);
+    assert_eq!(cli_errs[0]["path"], bad_name_mkv.display().to_string());
+    assert!(cli_errs[0]["error"]
+        .as_str()
+        .unwrap_or("")
+        .contains("Invalid XML name"));
+
+    let cli_valid = cli_ok(
+        scratch.path(),
+        &json!({
+            "action": "search",
+            "root": root,
+            "directory": directory,
+            "actor": "No\u{00E9}mie Merlant",
+            "include_nfo": true
+        }),
+    );
+    assert_eq!(cli_valid["matched"], 1);
+    assert_eq!(
+        cli_valid["results"][0]["path"],
+        valid_mkv.display().to_string()
+    );
+    assert_eq!(cli_valid["nfo_errors"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        cli_valid["nfo_errors"][0]["path"],
+        bad_name_mkv.display().to_string()
+    );
+
+    // Connected actor_director_tag_search CLI also reports the scoped malformed-name error.
+    let tag_out = bin_cmd(scratch.path())
+        .args([
+            "--actor-director-tag-search",
+            "search",
+            &json!({
+                "root": root,
+                "directory": directory,
+                "actor": "No\u{00E9}mie Merlant",
+                "include_nfo": true
+            })
+            .to_string(),
+        ])
+        .output()
+        .expect("run actor_director_tag_search");
+    assert!(
+        tag_out.status.success(),
+        "actor_director_tag_search failed: {}",
+        String::from_utf8_lossy(&tag_out.stderr)
+    );
+    let tag_json: Value = serde_json::from_slice(&tag_out.stdout).unwrap();
+    assert_eq!(tag_json["matched"], 1);
+    assert_eq!(
+        tag_json["results"][0]["path"],
+        valid_mkv.display().to_string()
+    );
+    assert_eq!(tag_json["nfo_errors"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        tag_json["nfo_errors"][0]["path"],
+        bad_name_mkv.display().to_string()
+    );
+
+    // Served RPC library_search returns the exact same scoped nfo_errors.
+    let harness = ServeHarness::start(scratch.path());
+    let rpc_resp = harness.call_tool(
+        "library_search",
+        json!({
+            "input": {
+                "action": "search",
+                "root": root,
+                "directory": directory,
+                "actor": "Ghost Person",
+                "include_nfo": true
+            }
+        }),
+    );
+    assert_eq!(rpc_resp["isError"], false, "{}", rpc_error_text(&rpc_resp));
+    assert_eq!(rpc_resp["structuredContent"]["include_nfo"], true);
+    assert_eq!(rpc_resp["structuredContent"]["matched"], 0);
+    let rpc_errs = rpc_resp["structuredContent"]["nfo_errors"]
+        .as_array()
+        .unwrap();
+    assert_eq!(rpc_errs.len(), 1);
+    assert_eq!(rpc_errs[0]["path"], bad_name_mkv.display().to_string());
+    assert!(rpc_errs[0]["error"]
+        .as_str()
+        .unwrap_or("")
+        .contains("Invalid XML name"));
 }

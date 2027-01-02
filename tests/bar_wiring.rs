@@ -386,6 +386,8 @@ fn validate_and_normalize_execution_telemetry(
     ) {
         if e_mem.contains_key("available_system_bytes")
             || a_mem.contains_key("available_system_bytes")
+            || e_mem.contains_key("total_system_bytes")
+            || a_mem.contains_key("total_system_bytes")
         {
             for (label, mem) in [("CLI", e_mem), ("served", a_mem)] {
                 match mem.get("total_system_bytes") {
@@ -410,16 +412,19 @@ fn validate_and_normalize_execution_telemetry(
                                 "{name}: total_system_bytes must be > 0 in {label} receipt: {mem:?}"
                             ));
                         }
-                        let Some(avail) =
-                            mem.get("available_system_bytes").and_then(Value::as_u64)
+                        let Some(avail) = mem.get("available_system_bytes").and_then(Value::as_u64)
                         else {
                             return Err(format!(
-                                "{name}: missing integer available_system_bytes in {label} receipt: {mem:?}"
+                                "{name}: missing non-negative integer available_system_bytes in {label} receipt: {mem:?}"
                             ));
                         };
-                        if avail == 0 || avail > total {
+                        // `available_system_bytes` is `Option<u64>` from `HostComputeTopology`
+                        // (`crates/disc-os-ffi/src/fs.rs`), where Linux `/proc/meminfo` fallback
+                        // or full memory pressure can truthfully report `0`; valid range is
+                        // `0..=total`.
+                        if avail > total {
                             return Err(format!(
-                                "{name}: available_system_bytes ({avail}) out of range (1..={total}) in {label} receipt"
+                                "{name}: available_system_bytes ({avail}) out of range (0..={total}) in {label} receipt"
                             ));
                         }
                     }
@@ -499,8 +504,34 @@ fn time_remap_telemetry_validation_checks_types_and_ranges() {
         .expect("unmeasured null process memory must validate");
     assert_eq!(unmeasured_a, unmeasured_b);
 
-    // Reject nonsensical or mistyped telemetry fields.
-    let bad_cases: [(&str, Box<dyn Fn(&mut Value)>); 6] = [
+    // Zero available_system_bytes is valid when total_system_bytes is nonzero
+    // (for example, Linux MemAvailable fallback or zero free memory) on CLI,
+    // served, or both receipts, and zero elapsed_us remains valid.
+    for (label, set_cli_zero, set_served_zero) in [
+        ("CLI zero available memory", true, false),
+        ("served zero available memory", false, true),
+        ("both zero available memory", true, true),
+    ] {
+        let mut zero_a = base.clone();
+        let mut zero_b = base.clone();
+        if set_cli_zero {
+            zero_a["detail"]["execution"]["topology"]["memory"]["available_system_bytes"] =
+                json!(0);
+        }
+        if set_served_zero {
+            zero_b["detail"]["execution"]["topology"]["memory"]["available_system_bytes"] =
+                json!(0);
+        }
+        zero_b["detail"]["execution"]["elapsed_us"] = json!(0);
+        zero_b["detail"]["execution"]["executed_devices"][0]["elapsed_us"] = json!(0);
+        zero_b["detail"]["execution"]["pipeline_stages"][0]["elapsed_us"] = json!(0);
+        validate_and_normalize_execution_telemetry("time_remap", &mut zero_a, &mut zero_b)
+            .unwrap_or_else(|e| panic!("{label} must validate: {e}"));
+        assert_eq!(zero_a, zero_b, "{label}");
+    }
+
+    // Reject nonsensical or mistyped telemetry fields on either side.
+    let bad_cases: [(&str, Box<dyn Fn(&mut Value)>); 8] = [
         (
             "negative elapsed_us",
             Box::new(|v| v["detail"]["execution"]["elapsed_us"] = json!(-1)),
@@ -530,9 +561,26 @@ fn time_remap_telemetry_validation_checks_types_and_ranges() {
             }),
         ),
         (
-            "zero available memory when total is nonzero",
+            "negative available memory",
             Box::new(|v| {
-                v["detail"]["execution"]["topology"]["memory"]["available_system_bytes"] = json!(0);
+                v["detail"]["execution"]["topology"]["memory"]["available_system_bytes"] =
+                    json!(-1);
+            }),
+        ),
+        (
+            "missing available memory when total is nonzero",
+            Box::new(|v| {
+                v["detail"]["execution"]["topology"]["memory"]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("available_system_bytes");
+            }),
+        ),
+        (
+            "null available memory when total is nonzero",
+            Box::new(|v| {
+                v["detail"]["execution"]["topology"]["memory"]["available_system_bytes"] =
+                    Value::Null;
             }),
         ),
     ];
@@ -542,9 +590,32 @@ fn time_remap_telemetry_validation_checks_types_and_ranges() {
         mutate(&mut b);
         assert!(
             validate_and_normalize_execution_telemetry("time_remap", &mut a, &mut b).is_err(),
-            "expected validation error for {label}"
+            "expected validation error for served {label}"
+        );
+        let mut c = base.clone();
+        let mut d = base.clone();
+        mutate(&mut c);
+        assert!(
+            validate_and_normalize_execution_telemetry("time_remap", &mut c, &mut d).is_err(),
+            "expected validation error for CLI {label}"
         );
     }
+
+    // Missing available_system_bytes on both sides when total_system_bytes is nonzero
+    // must also be rejected.
+    let mut missing_a = base.clone();
+    let mut missing_b = base.clone();
+    for r in [&mut missing_a, &mut missing_b] {
+        r["detail"]["execution"]["topology"]["memory"]
+            .as_object_mut()
+            .unwrap()
+            .remove("available_system_bytes");
+    }
+    assert!(
+        validate_and_normalize_execution_telemetry("time_remap", &mut missing_a, &mut missing_b)
+            .is_err(),
+        "expected validation error when both receipts omit available_system_bytes"
+    );
 }
 
 #[test]

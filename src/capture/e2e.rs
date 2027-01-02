@@ -2027,6 +2027,10 @@ mod tests {
     /// mode lifts the software ceiling so the entire delay window is retained.
     #[test]
     fn real_media_render_delay_obeys_standard_memory_budget_and_yolo_lifts_cap() {
+        super::super::studio::with_private_process(check_real_media_render_delay_memory_budget);
+    }
+
+    fn check_real_media_render_delay_memory_budget() {
         use disc_library::memory_budget::{self, BudgetConfig, Ceiling, ResourceMode};
         use disc_library::render_delay_filter::RenderDelaySpec;
 

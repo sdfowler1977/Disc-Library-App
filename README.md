@@ -19,6 +19,57 @@ Pure-Rust desktop and command-line media conversion, optical disc archival, audi
 - **[Audio vibrato](docs/audio-vibrato.md)** — Modulate pitch in a recording or a selected movie soundtrack with adjustable depth, timing, stereo phase and wet/dry mix.
 
 
+## Live capture loudness
+
+See [speaker controls, measurement references and recording timing](docs/live-loudness.md).
+
+In the Studio audio mixer, select **LUFS** on an input row. Enable the
+filter, choose the target in LUFS, the ceiling in dBTP and the gain response
+in milliseconds, then select **Back** to see the input and output levels.
+**Bypass** leaves the audio unchanged and keeps both meters running. A dash
+means the first 400 ms window is incomplete or the window is digital silence.
+
+For precise values, edit `audio.source_filters_json` in Settings or use the CLI.
+Read the current map before replacing it so you keep other source settings.
+
+```sh
+disc-library --settings-get audio.source_filters_json
+disc-library --settings-set 'audio.source_filters_json={"mic":{"loudness_enabled":true,"loudness_target_lufs":-23,"loudness_ceiling_dbtp":-1,"loudness_response_ms":400,"loudness_bypass":false}}'
+```
+
+The keys can be `mic`, `desktop`, an application label, a scene source ID or
+`track:N`. Named sources take precedence over track numbers. The filter is
+off by default. A response of zero applies the new gain immediately after
+measurement. The ceiling must be at or below 0 dBTP and applies to the
+source before mixing. Summing multiple sources or encoding can change the
+peak of the finished programme.
+
+The filter uses the standard channel order for layouts through eight channels.
+For an advanced layout, add one `loudness_channel_positions` entry per channel
+in interleaved PCM order. Each entry has `azimuth_degrees`, `elevation_degrees`
+and an optional `low_frequency_effect` flag. The positions drive the Annex 3
+weighting; an advanced source without a complete map fails only that capture
+operation instead of receiving equal weights. Object-based audio must already
+be rendered to PCM before this filter runs. Add `loudness_render_context` with
+`loudspeaker_configuration` and `rendering_algorithm` to report that upstream
+render context with the live readings.
+
+```json
+{
+  "mic": {
+    "loudness_enabled": true,
+    "loudness_channel_positions": [
+      {"azimuth_degrees": -90, "elevation_degrees": 0},
+      {"azimuth_degrees": 90, "elevation_degrees": 0}
+    ],
+    "loudness_render_context": {
+      "loudspeaker_configuration": "custom 2-channel layout",
+      "rendering_algorithm": "render path"
+    }
+  }
+}
+```
+
 ## Job notifications
 
 Choose **Notifications** on the import queue to see recent disc and conversion

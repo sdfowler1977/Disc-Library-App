@@ -68,6 +68,37 @@ fn promote_str(field: &mut String, default: &str, gui: &str) {
     *field = resolve_config_gui(field, default, gui);
 }
 
+/// Keep a non-explicit (or `"auto"`) capture video codec aligned with the
+/// active container's default codec (e.g. `"vp8"` for WebM, `"h264"` for MP4),
+/// while never altering an explicit codec choice.
+fn sync_container_default_video_codec(
+    video_codec: &mut String,
+    explicit: bool,
+    prev_container: &str,
+    new_container: &str,
+) {
+    if explicit {
+        return;
+    }
+    let trimmed = video_codec.trim();
+    let prev = crate::container_recording::RecordingContainer::parse(prev_container)
+        .unwrap_or(crate::container_recording::RecordingContainer::Mp4);
+    let next = crate::container_recording::RecordingContainer::parse(new_container)
+        .unwrap_or(crate::container_recording::RecordingContainer::Mp4);
+    let prev_default =
+        crate::container_recording::RecordingVideoCodec::default_for_container(prev).key();
+    if trimmed.is_empty()
+        || trimmed.eq_ignore_ascii_case("auto")
+        || trimmed.eq_ignore_ascii_case("h264")
+        || trimmed.eq_ignore_ascii_case(prev_default)
+    {
+        *video_codec =
+            crate::container_recording::RecordingVideoCodec::default_for_container(next)
+                .key()
+                .to_owned();
+    }
+}
+
 /// Promote the GUI's capture choices into the engine settings.
 ///
 /// Both modes carry the same runtime settings, so one GUI choice promotes to
@@ -76,6 +107,8 @@ fn promote_str(field: &mut String, default: &str, gui: &str) {
 pub fn promote_extra(engine: &mut EngineSettings, extra: &ExtraSettings) {
     let b = &mut engine.basic;
     let s = &mut engine.studio;
+    let prev_basic_container = b.container.clone();
+    let prev_studio_container = s.container.clone();
     promote_str(&mut s.stream_endpoint, "", &extra.capture_stream);
     promote_u32(&mut b.video_bitrate_kbps, 8_000, &extra.capture_video_bitrate_kbps);
     promote_u32(&mut s.video_bitrate_kbps, 8_000, &extra.capture_video_bitrate_kbps);
@@ -83,8 +116,23 @@ pub fn promote_extra(engine: &mut EngineSettings, extra: &ExtraSettings) {
     promote_u32(&mut s.fps, 30, &extra.capture_fps);
     promote_str(&mut b.rate_control, "vbr", &extra.capture_rate_control);
     promote_str(&mut s.rate_control, "vbr", &extra.capture_rate_control);
-    promote_str(&mut b.video_codec, "h264", &extra.capture_codec);
-    promote_str(&mut s.video_codec, "h264", &extra.capture_codec);
+    let gui_codec = extra.capture_codec.trim();
+    if !gui_codec.is_empty() {
+        for (codec_field, explicit_field) in [
+            (&mut b.video_codec, &mut b.video_codec_explicit),
+            (&mut s.video_codec, &mut s.video_codec_explicit),
+        ] {
+            if !*explicit_field && (codec_field == "h264" || codec_field.eq_ignore_ascii_case("auto")) {
+                if gui_codec.eq_ignore_ascii_case("auto") {
+                    *codec_field = "auto".to_owned();
+                    *explicit_field = false;
+                } else {
+                    *codec_field = gui_codec.to_owned();
+                    *explicit_field = true;
+                }
+            }
+        }
+    }
     promote_u32(&mut b.keyframe_interval_frames, 0, &extra.capture_keyframes);
     promote_u32(&mut s.keyframe_interval_frames, 0, &extra.capture_keyframes);
     // The encoder tuning preset shapes the B-frame depth and the lookahead
@@ -130,6 +178,18 @@ pub fn promote_extra(engine: &mut EngineSettings, extra: &ExtraSettings) {
     };
     promote_str(&mut b.container, "mp4", gui_container);
     promote_str(&mut s.container, "mp4", gui_container);
+    sync_container_default_video_codec(
+        &mut b.video_codec,
+        b.video_codec_explicit,
+        &prev_basic_container,
+        &b.container,
+    );
+    sync_container_default_video_codec(
+        &mut s.video_codec,
+        s.video_codec_explicit,
+        &prev_studio_container,
+        &s.container,
+    );
     promote_audio(engine, extra);
 }
 
@@ -214,6 +274,8 @@ pub fn apply_studio(
     // Mode-default and user-selected recording container (`output.container`):
     // Basic Mode defaults to `mp4`; Professional Mode defaults to `hybrid_mp4`;
     // explicit user/profile/session overrides apply to both capture engines.
+    let prev_basic_container = engine.basic.container.clone();
+    let prev_studio_container = engine.studio.container.clone();
     if let Ok((SettingValue::Text(c), origin)) = registry.get_with_origin("output.container") {
         if let Some(parsed) = crate::container_recording::RecordingContainer::parse(&c) {
             let key = parsed.key().to_owned();
@@ -246,14 +308,33 @@ pub fn apply_studio(
 
     // Broadcast / Output / Video / Audio / Stream / NLE settings from `studio.json`
     if let Some(SettingValue::Text(v)) = is_explicit("output.video_encoder") {
-        let mapped = if v.eq_ignore_ascii_case("auto") { "h264".to_owned() } else { v };
-        if disc_os_ffi::encode_settings::EncodeVideoCodec::parse(&mapped).is_some()
-            || crate::container_recording::RecordingVideoCodec::parse(&mapped).is_ok()
+        let trimmed = v.trim();
+        if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("auto") {
+            engine.basic.video_codec = "auto".to_owned();
+            engine.basic.video_codec_explicit = false;
+            engine.studio.video_codec = "auto".to_owned();
+            engine.studio.video_codec_explicit = false;
+        } else if disc_os_ffi::encode_settings::EncodeVideoCodec::parse(trimmed).is_some()
+            || crate::container_recording::RecordingVideoCodec::parse(trimmed).is_ok()
         {
-            engine.basic.video_codec = mapped.clone();
-            engine.studio.video_codec = mapped;
+            engine.basic.video_codec = trimmed.to_owned();
+            engine.basic.video_codec_explicit = true;
+            engine.studio.video_codec = trimmed.to_owned();
+            engine.studio.video_codec_explicit = true;
         }
     }
+    sync_container_default_video_codec(
+        &mut engine.basic.video_codec,
+        engine.basic.video_codec_explicit,
+        &prev_basic_container,
+        &engine.basic.container,
+    );
+    sync_container_default_video_codec(
+        &mut engine.studio.video_codec,
+        engine.studio.video_codec_explicit,
+        &prev_studio_container,
+        &engine.studio.container,
+    );
     if let Some(SettingValue::Text(v)) = is_explicit("output.rate_control") {
         let normalized = v.trim().to_ascii_lowercase();
         let mapped = match normalized.as_str() {
@@ -546,6 +627,8 @@ pub fn apply_studio(
 pub fn apply_overrides(engine: &mut EngineSettings) {
     let b = &mut engine.basic;
     let s = &mut engine.studio;
+    let prev_basic_container = b.container.clone();
+    let prev_studio_container = s.container.clone();
     if let Some(endpoint) = top_layer("capture_stream", "DISC_CAPTURE_STREAM") {
         s.stream_endpoint = endpoint;
     }
@@ -566,8 +649,18 @@ pub fn apply_overrides(engine: &mut EngineSettings) {
         s.rate_control = v;
     }
     if let Some(v) = top_layer("capture_codec", "DISC_CAPTURE_CODEC") {
-        b.video_codec = v.clone();
-        s.video_codec = v;
+        let trimmed = v.trim();
+        if trimmed.eq_ignore_ascii_case("auto") {
+            b.video_codec = "auto".to_owned();
+            s.video_codec = "auto".to_owned();
+            b.video_codec_explicit = false;
+            s.video_codec_explicit = false;
+        } else {
+            b.video_codec = trimmed.to_owned();
+            s.video_codec = trimmed.to_owned();
+            b.video_codec_explicit = true;
+            s.video_codec_explicit = true;
+        }
     }
     if let Some(v) = top_layer("capture_keyframes", "DISC_CAPTURE_KEYFRAMES") {
         if let Ok(n) = v.parse::<u32>() {
@@ -603,6 +696,18 @@ pub fn apply_overrides(engine: &mut EngineSettings) {
             s.container = parsed.key().to_owned();
         }
     }
+    sync_container_default_video_codec(
+        &mut b.video_codec,
+        b.video_codec_explicit,
+        &prev_basic_container,
+        &b.container,
+    );
+    sync_container_default_video_codec(
+        &mut s.video_codec,
+        s.video_codec_explicit,
+        &prev_studio_container,
+        &s.container,
+    );
     if let Some(v) = top_layer("capture_audio_tracks", "DISC_CAPTURE_AUDIO_TRACKS") {
         let tracks = parse_audio_tracks(&v);
         if !tracks.is_empty() {
@@ -697,12 +802,14 @@ pub fn video_settings(
     height: u32,
     pixel_format: EncodePixelFormat,
 ) -> VideoEncodeSettings {
-    let (bitrate_kbps, fps, rate_control, codec, keyframes, bframes, lookahead) = match mode {
+    let (bitrate_kbps, fps, rate_control, codec, codec_explicit, container, keyframes, bframes, lookahead) = match mode {
         EngineMode::Standard => (
             engine.basic.video_bitrate_kbps,
             engine.basic.fps,
             engine.basic.rate_control.as_str(),
             engine.basic.video_codec.as_str(),
+            engine.basic.video_codec_explicit,
+            engine.basic.container.as_str(),
             engine.basic.keyframe_interval_frames,
             engine.basic.bframes,
             engine.basic.lookahead_frames,
@@ -712,11 +819,17 @@ pub fn video_settings(
             engine.studio.fps,
             engine.studio.rate_control.as_str(),
             engine.studio.video_codec.as_str(),
+            engine.studio.video_codec_explicit,
+            engine.studio.container.as_str(),
             engine.studio.keyframe_interval_frames,
             engine.studio.bframes,
             engine.studio.lookahead_frames,
         ),
     };
+    let parsed_container = crate::container_recording::RecordingContainer::parse(container)
+        .unwrap_or(crate::container_recording::RecordingContainer::Mp4);
+    let effective_codec =
+        super::config::effective_capture_video_codec(codec, codec_explicit, parsed_container);
     VideoEncodeSettings {
         width,
         height,
@@ -727,7 +840,7 @@ pub fn video_settings(
         lookahead_frames: lookahead,
         bframes,
         keyframe_interval_frames: keyframes,
-        codec: EncodeVideoCodec::parse(codec).unwrap_or(EncodeVideoCodec::H264),
+        codec: EncodeVideoCodec::parse(&effective_codec).unwrap_or(EncodeVideoCodec::H264),
         pixel_format,
     }
 }
@@ -1107,5 +1220,180 @@ mod tests {
         assert_eq!(engine.studio.ad_skip_enter_frames, 3);
         assert_eq!(engine.studio.ad_skip_resume_frames, 2);
         overrides::clear_cli_overrides();
+    }
+
+    #[test]
+    fn webm_default_codec_resolves_vp8_across_settings_and_overrides_while_rejecting_explicit_incompatible() {
+        use crate::container_recording::{RecordingContainer, RecordingVideoCodec};
+        use crate::settings_registry::{SettingValue, SettingsRegistry};
+        let _lock = env_lock();
+        overrides::clear_cli_overrides();
+        std::env::remove_var("DISC_CAPTURE_CONTAINER");
+        std::env::remove_var("DISC_CAPTURE_CODEC");
+
+        // 1. Selecting WebM in studio.json without setting output.video_encoder resolves VP8
+        //    for both Basic and Studio engines and through video_settings().
+        let mut reg = SettingsRegistry::new();
+        reg.set_user("output.container", SettingValue::Text("webm".into()))
+            .unwrap();
+        let mut engine = EngineSettings::default();
+        apply_studio(&mut engine, &reg).unwrap();
+        assert_eq!(engine.basic.container, "webm");
+        assert_eq!(engine.studio.container, "webm");
+        assert_eq!(engine.basic.video_codec, "vp8");
+        assert_eq!(engine.studio.video_codec, "vp8");
+        assert!(!engine.basic.video_codec_explicit);
+        assert!(!engine.studio.video_codec_explicit);
+        assert!(engine.validate().is_ok());
+        assert_eq!(
+            video_settings(&engine, EngineMode::Standard, 320, 240, EncodePixelFormat::Nv12).codec,
+            EncodeVideoCodec::Vp8
+        );
+        assert_eq!(
+            video_settings(&engine, EngineMode::Studio, 320, 240, EncodePixelFormat::Nv12).codec,
+            EncodeVideoCodec::Vp8
+        );
+
+        // 2. Explicit output.video_encoder = "auto" on WebM also resolves VP8.
+        reg.set_user("output.video_encoder", SettingValue::Text("auto".into()))
+            .unwrap();
+        let mut auto_engine = EngineSettings::default();
+        apply_studio(&mut auto_engine, &reg).unwrap();
+        assert_eq!(auto_engine.basic.video_codec, "vp8");
+        assert_eq!(auto_engine.studio.video_codec, "vp8");
+        assert!(!auto_engine.basic.video_codec_explicit);
+        assert!(!auto_engine.studio.video_codec_explicit);
+        assert_eq!(
+            video_settings(&auto_engine, EngineMode::Standard, 320, 240, EncodePixelFormat::Nv12)
+                .codec,
+            EncodeVideoCodec::Vp8
+        );
+
+        // 3. Explicit compatible codecs (vp8, av1) on WebM are preserved.
+        for (raw, expected) in [("vp8", EncodeVideoCodec::Vp8), ("av1", EncodeVideoCodec::Av1)] {
+            reg.set_user("output.video_encoder", SettingValue::Text(raw.into()))
+                .unwrap();
+            let mut compat_engine = EngineSettings::default();
+            apply_studio(&mut compat_engine, &reg).unwrap();
+            assert_eq!(compat_engine.basic.video_codec, raw);
+            assert_eq!(compat_engine.studio.video_codec, raw);
+            assert!(compat_engine.basic.video_codec_explicit);
+            assert!(compat_engine.studio.video_codec_explicit);
+            assert_eq!(
+                video_settings(
+                    &compat_engine,
+                    EngineMode::Standard,
+                    320,
+                    240,
+                    EncodePixelFormat::Nv12
+                )
+                .codec,
+                expected
+            );
+            assert!(
+                RecordingVideoCodec::parse_for_container(
+                    &compat_engine.basic.effective_video_codec(RecordingContainer::WebM),
+                    RecordingContainer::WebM
+                )
+                .unwrap()
+                .validate_for_container(RecordingContainer::WebM)
+                .is_ok()
+            );
+        }
+
+        // 4. Explicit incompatible codecs (h264, hevc) on WebM are preserved and rejected by WebM.
+        for (raw, expected) in [("h264", EncodeVideoCodec::H264), ("hevc", EncodeVideoCodec::Hevc)]
+        {
+            reg.set_user("output.video_encoder", SettingValue::Text(raw.into()))
+                .unwrap();
+            let mut bad_engine = EngineSettings::default();
+            apply_studio(&mut bad_engine, &reg).unwrap();
+            assert_eq!(bad_engine.basic.video_codec, raw);
+            assert_eq!(bad_engine.studio.video_codec, raw);
+            assert!(bad_engine.basic.video_codec_explicit);
+            assert!(bad_engine.studio.video_codec_explicit);
+            assert_eq!(
+                video_settings(
+                    &bad_engine,
+                    EngineMode::Standard,
+                    320,
+                    240,
+                    EncodePixelFormat::Nv12
+                )
+                .codec,
+                expected
+            );
+            assert!(
+                RecordingVideoCodec::parse_for_container(
+                    &bad_engine.basic.effective_video_codec(RecordingContainer::WebM),
+                    RecordingContainer::WebM
+                )
+                .unwrap()
+                .validate_for_container(RecordingContainer::WebM)
+                .is_err(),
+                "explicit {raw} must remain incompatible with WebM"
+            );
+        }
+
+        // 5. CLI override --capture-codec auto overrides an explicit h264 registry choice back to VP8.
+        overrides::set_cli_override("capture_codec", "--capture-codec", "auto");
+        let mut override_engine = EngineSettings::default();
+        apply_studio(&mut override_engine, &reg).unwrap();
+        apply_overrides(&mut override_engine);
+        assert_eq!(override_engine.basic.video_codec, "vp8");
+        assert_eq!(override_engine.studio.video_codec, "vp8");
+        assert!(!override_engine.basic.video_codec_explicit);
+        // Switching container back to mp4 without an explicit codec returns to h264.
+        overrides::set_cli_override("capture_container", "--capture-container", "mp4");
+        apply_overrides(&mut override_engine);
+        assert_eq!(override_engine.basic.container, "mp4");
+        assert_eq!(override_engine.basic.video_codec, "h264");
+        assert_eq!(override_engine.studio.video_codec, "h264");
+        overrides::clear_cli_overrides();
+
+        // 6. GUI ExtraSettings with capture_container="webm" and empty codec resolves VP8,
+        //    while explicit capture_codec="h264" is preserved as explicit.
+        let mut gui_default = EngineSettings::default();
+        let mut extra_default = ExtraSettings::default();
+        extra_default.capture_container = "webm".into();
+        promote_extra(&mut gui_default, &extra_default);
+        assert_eq!(gui_default.basic.container, "webm");
+        assert_eq!(gui_default.basic.video_codec, "vp8");
+        assert!(!gui_default.basic.video_codec_explicit);
+
+        let mut gui_h264 = EngineSettings::default();
+        let mut extra_h264 = ExtraSettings::default();
+        extra_h264.capture_container = "webm".into();
+        extra_h264.capture_codec = "h264".into();
+        promote_extra(&mut gui_h264, &extra_h264);
+        assert_eq!(gui_h264.basic.video_codec, "h264");
+        assert!(gui_h264.basic.video_codec_explicit);
+
+        // 7. Non-WebM containers still default to H.264 with unset or auto encoder.
+        for container in ["mp4", "hybrid_mp4", "fmp4", "mkv", "mov", "ts", "flv"] {
+            let mut other_reg = SettingsRegistry::new();
+            other_reg
+                .set_user("output.container", SettingValue::Text(container.into()))
+                .unwrap();
+            other_reg
+                .set_user("output.video_encoder", SettingValue::Text("auto".into()))
+                .unwrap();
+            let mut other_engine = EngineSettings::default();
+            apply_studio(&mut other_engine, &other_reg).unwrap();
+            assert_eq!(other_engine.basic.video_codec, "h264", "{container}");
+            assert_eq!(other_engine.studio.video_codec, "h264", "{container}");
+            assert_eq!(
+                video_settings(
+                    &other_engine,
+                    EngineMode::Standard,
+                    320,
+                    240,
+                    EncodePixelFormat::Nv12
+                )
+                .codec,
+                EncodeVideoCodec::H264,
+                "{container}"
+            );
+        }
     }
 }

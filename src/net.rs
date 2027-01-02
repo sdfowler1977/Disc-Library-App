@@ -1070,6 +1070,7 @@ pub(crate) fn enrich_tool(entry: &mut V) {
                 | "media_version_grouping"
                 | "library_tag_naming"
                 | "portable_device_transfer"
+                | "composition_outputs"
                 | "library_search"
                 | "actor_director_tag_search"
                 | "media_metadata"
@@ -1106,6 +1107,9 @@ pub(crate) fn enrich_tool(entry: &mut V) {
                 "bindings_file" => props["bindings"] = json!({"type":"object"}),
                 "ignore_suffixes" => props[key] = json!({"type":"array","items":{"type":"string"}}),
                 "sources" if name == "legacy_intake" => {
+                    props[key] = json!({"type":"array","items":{"type":"string","minLength":1}})
+                }
+                "sources" if name == "subtitle_alignment" => {
                     props[key] = json!({"type":"array","items":{"type":"string","minLength":1}})
                 }
                 _ => props[key] = match kind {
