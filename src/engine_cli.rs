@@ -11745,6 +11745,7 @@ fn run_operation_inner(
             &Default::default(),
         ),
         "processing_extensions" => {
+            sync_memory_budget_settings()?;
             let cancel = std::sync::atomic::AtomicBool::new(false);
             crate::processing_extensions::operation(&x, &cancel)
         }

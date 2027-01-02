@@ -12,9 +12,37 @@ use super::abi::{
     STATUS_OK,
 };
 use super::{ExtensionKind, ExtensionManifest, ExtensionParameter, ParameterKind};
+use std::cell::Cell;
 use std::ffi::c_void;
 use std::ffi::CStr;
 use std::mem::size_of;
+
+thread_local! {
+    /// Stream-wide frame coordinates `(start_frame, total_frames)` active for
+    /// the current audio callback inside a worker process.
+    static AUDIO_STREAM_CONTEXT: Cell<Option<(u64, u64)>> = const { Cell::new(None) };
+}
+
+/// Scoped guard that binds full-stream audio coordinates for one worker
+/// `process_audio` invocation and restores the prior state on drop.
+pub struct AudioStreamGuard {
+    previous: Option<(u64, u64)>,
+}
+
+impl Drop for AudioStreamGuard {
+    fn drop(&mut self) {
+        AUDIO_STREAM_CONTEXT.with(|cell| cell.set(self.previous));
+    }
+}
+
+/// Binds `(start_frame, total_frames)` so built-in audio filters compute
+/// position-dependent envelopes against the complete audio stream rather than
+/// a local chunk or worker stripe.
+pub fn enter_audio_stream_context(start_frame: u64, total_frames: u64) -> AudioStreamGuard {
+    let previous =
+        AUDIO_STREAM_CONTEXT.with(|cell| cell.replace(Some((start_frame, total_frames))));
+    AudioStreamGuard { previous }
+}
 
 /// The identifiers the product ships. An install manifest naming any other
 /// identifier with a built-in payload is refused.
@@ -379,28 +407,49 @@ unsafe extern "C" fn process_gain_filter(
     let frames = unsafe { (*audio).frames } as usize;
     let channels = unsafe { (*audio).channels } as usize;
     let rate = unsafe { (*audio).sample_rate };
+    let channels_nz = channels.max(1);
     // SAFETY: the block describes `frames * channels` float32 samples.
     let samples = unsafe {
         std::slice::from_raw_parts_mut(
             (*audio).samples as *mut f32,
-            frames.saturating_mul(channels.max(1)),
+            frames.saturating_mul(channels_nz),
         )
     };
-    let fade = (filter.fade_ms * f64::from(rate) / 1000.0).floor() as usize;
-    for index in 0..frames.saturating_mul(channels.max(1)) {
-        let mut value = f64::from(samples[index]) * filter.gain;
-        if fade > 0 {
-            let position = index / channels.max(1);
-            let edge = if position < fade {
+    let (start_frame, total_frames) = AUDIO_STREAM_CONTEXT
+        .with(|cell| cell.get())
+        .unwrap_or_else(|| {
+            let pts = unsafe { (*audio).pts_nanos };
+            let inferred_start = if pts > 0 && rate > 0 {
+                ((u128::from(pts as u64) * u128::from(rate) + 500_000_000) / 1_000_000_000) as u64
+            } else {
+                0
+            };
+            (inferred_start, inferred_start.saturating_add(frames as u64))
+        });
+    let total_frames = total_frames.max(start_frame.saturating_add(frames as u64));
+    let fade = (filter.fade_ms * f64::from(rate) / 1000.0).floor() as u64;
+    for frame_offset in 0..frames {
+        let edge = if fade > 0 {
+            let position = start_frame.saturating_add(frame_offset as u64);
+            let raw = if position < fade {
                 position as f64 / fade as f64
-            } else if position + fade > frames {
-                (frames - position) as f64 / fade as f64
+            } else if position.saturating_add(fade) > total_frames {
+                total_frames.saturating_sub(position) as f64 / fade as f64
             } else {
                 1.0
             };
-            value *= edge.clamp(0.0, 1.0);
+            raw.clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+        let base = frame_offset * channels_nz;
+        for channel in 0..channels_nz {
+            let mut value = f64::from(samples[base + channel]) * filter.gain;
+            if fade > 0 {
+                value *= edge;
+            }
+            samples[base + channel] = value.clamp(-1.0, 1.0) as f32;
         }
-        samples[index] = value.clamp(-1.0, 1.0) as f32;
     }
     STATUS_OK
 }

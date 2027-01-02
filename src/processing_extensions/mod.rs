@@ -20,6 +20,7 @@ pub mod media;
 pub mod worker;
 
 use crate::disc::R;
+use crate::memory_budget::{self, BudgetPolicy, HostMemoryLease, ResourceMode, UNBOUNDED_CEILING};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
@@ -961,15 +962,128 @@ fn selection(store: &Store, request: &Value) -> R<(Vec<InstalledExtension>, Vec<
     Ok((selected, skipped))
 }
 
-/// The number of worker processes a run splits its work across.
-fn worker_count(request: &Value) -> R<usize> {
+/// Preferred streaming window bytes for picture batches per resource mode.
+const STANDARD_PICTURE_WINDOW_BYTES: u64 = 16 << 20;
+const PERFORMANCE_PICTURE_WINDOW_BYTES: u64 = 64 << 20;
+const YOLO_PICTURE_WINDOW_BYTES: u64 = 256 << 20;
+
+/// Preferred streaming window bytes for audio chunks per resource mode.
+const STANDARD_AUDIO_WINDOW_BYTES: u64 = 4 << 20;
+const PERFORMANCE_AUDIO_WINDOW_BYTES: u64 = 16 << 20;
+const YOLO_AUDIO_WINDOW_BYTES: u64 = 64 << 20;
+
+/// Reads the requested worker count (`0` means schedule automatically).
+fn requested_workers(request: &Value) -> R<usize> {
     let requested = unsigned(request, "workers", 0)?;
-    if requested == 0 {
-        return Ok(std::thread::available_parallelism()
-            .map(|cores| cores.get())
-            .unwrap_or(1));
-    }
     usize::try_from(requested).map_err(|_| "The worker count is too large".to_string())
+}
+
+/// Returns the remaining system memory headroom in the shared R16 ledger under
+/// `policy` (`UNBOUNDED_CEILING` in YOLO mode).
+fn available_system_headroom(policy: &BudgetPolicy) -> u64 {
+    if policy.mode.is_yolo() {
+        return UNBOUNDED_CEILING;
+    }
+    let ledger = memory_budget::shared_ledger()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let dispatch_host = ledger.dispatch_host_bytes();
+    if policy.capacity.unified {
+        policy
+            .combined_ceiling()
+            .saturating_sub(ledger.resident_total().saturating_add(dispatch_host))
+    } else {
+        policy
+            .system_ceiling()
+            .saturating_sub(ledger.resident_system().saturating_add(dispatch_host))
+    }
+}
+
+/// Preferred buffered I/O size derived from the active resource policy.
+fn preferred_io_bytes(policy: &BudgetPolicy) -> usize {
+    let limits = policy.runtime_limits();
+    match policy.mode {
+        ResourceMode::Standard => limits.io_chunk_bytes.min(64 << 10).max(media::MIN_IO_BUFFER_BYTES),
+        ResourceMode::Performance => limits.io_chunk_bytes.min(1 << 20).max(media::MIN_IO_BUFFER_BYTES),
+        ResourceMode::Yolo => limits.io_chunk_bytes.max(1 << 20),
+    }
+}
+
+/// Dynamically schedules the number of isolated worker processes from live CPU
+/// topology, active resource mode, work volume, and available memory headroom.
+///
+/// Never allocates one worker per requested thread blindly and never imposes
+/// an arbitrary fixed product cap that reduces performance on larger hosts.
+pub(crate) fn plan_workers(
+    requested: usize,
+    work_units: usize,
+    per_worker_bytes: u64,
+    fixed_bytes: u64,
+    policy: &BudgetPolicy,
+    ledger_headroom: u64,
+) -> usize {
+    let cores = memory_budget::host_cpu_cores().max(1);
+    let cpu_target = if requested == 0 {
+        match memory_budget::shared_parallel_encodes() {
+            Some(configured) => configured.min(cores),
+            None => memory_budget::auto_parallel_encodes(policy.mode, cores),
+        }
+    } else {
+        requested.min(cores)
+    }
+    .max(1);
+    let mut scheduled = cpu_target.min(work_units.max(1)).max(1);
+    if !policy.mode.is_yolo() && per_worker_bytes > 0 {
+        let sizing_headroom = if policy.capacity.system_total > 0 {
+            let live_free = policy
+                .capacity
+                .system_available
+                .saturating_sub(policy.effective_reserve());
+            ledger_headroom.min(live_free)
+        } else {
+            ledger_headroom
+        };
+        let remaining = sizing_headroom.saturating_sub(fixed_bytes);
+        let mem_slots = usize::try_from(remaining / per_worker_bytes).unwrap_or(usize::MAX);
+        scheduled = scheduled.min(mem_slots.max(1)).max(1);
+    }
+    scheduled
+}
+
+/// Reserves one `HostMemoryLease` per stage worker pool, dynamically reducing
+/// `workers` toward 1 if live headroom shrinks under concurrent load.
+fn reserve_stage_pool_leases(
+    stage_count: usize,
+    target_workers: usize,
+) -> R<(usize, Vec<HostMemoryLease>)> {
+    if stage_count == 0 {
+        return Ok((target_workers.max(1), Vec::new()));
+    }
+    let mut workers = target_workers.max(1);
+    loop {
+        let per_pool_bytes = (workers as u64).saturating_mul(worker::WORKER_OVERHEAD_BYTES);
+        let mut leases = Vec::with_capacity(stage_count);
+        let mut ok = true;
+        let mut last_err = String::new();
+        for _ in 0..stage_count {
+            match memory_budget::reserve_host_memory(per_pool_bytes, 0) {
+                Ok(lease) => leases.push(lease),
+                Err(err) => {
+                    ok = false;
+                    last_err = err;
+                    break;
+                }
+            }
+        }
+        if ok {
+            return Ok((workers, leases));
+        }
+        drop(leases);
+        if workers <= 1 {
+            return Err(last_err);
+        }
+        workers = (workers / 2).max(1);
+    }
 }
 
 /// The budget one worker gets before the extension is bypassed.
@@ -981,7 +1095,8 @@ fn worker_timeout(request: &Value) -> R<Duration> {
     Ok(Duration::from_millis(millis))
 }
 
-/// Runs the installed extensions over a source and writes the result.
+/// Runs the installed extensions over a source and writes the result using
+/// memory-budgeted streaming I/O and dynamically scheduled worker pools.
 fn process(request: &Value, cancel: &AtomicBool) -> R<Value> {
     let store = load_store()?;
     let (selected, skipped) = selection(&store, request)?;
@@ -990,7 +1105,7 @@ fn process(request: &Value, cancel: &AtomicBool) -> R<Value> {
             "No extension is enabled; install one or enable an installed extension".to_string(),
         );
     }
-    let workers = worker_count(request)?.max(1);
+    let requested = requested_workers(request)?;
     let timeout = worker_timeout(request)?;
     let frame_rate = real(request, "frame_rate", 25.0)?;
     if !(1.0..=480.0).contains(&frame_rate) {
@@ -1023,112 +1138,79 @@ fn process(request: &Value, cancel: &AtomicBool) -> R<Value> {
         return Err("Provide audio for the sound the extensions process".to_string());
     }
 
+    let policy = memory_budget::shared_system_policy();
     let mut reports: Vec<RunReport> = Vec::new();
     let mut warnings: Vec<String> = Vec::new();
     let mut picture_report = json!(null);
     let mut sound_report = json!(null);
+    let mut peak_reserved_bytes: u64 = 0;
+    let mut effective_workers: usize = 0;
 
     if want_picture {
         let output = output.clone().unwrap_or_default();
-        media::refuse_existing(&output, "output", overwrite)?;
-        let mut sequence = build_sequence(&store, &selected, request, source.as_deref(), workers, timeout, frame_rate, cancel, &mut warnings)?;
-        for entry in &selected {
-            if cancel.load(Ordering::Relaxed) {
-                return Err("Cancelled".to_string());
-            }
-            match entry.manifest.kind {
-                ExtensionKind::FrameSource => continue,
-                ExtensionKind::VideoFilter => {
-                    let values = store.values(entry);
-                    let outcome =
-                        worker::apply_video(entry, &values, &sequence, workers, timeout);
-                    let state = match &outcome.fault {
-                        None if outcome.applied == outcome.frames.len() => "applied",
-                        None => "bypassed",
-                        Some(_) => "faulted",
-                    };
-                    reports.push(RunReport {
-                        id: entry.manifest.id.clone(),
-                        name: entry.manifest.name.clone(),
-                        kind: entry.manifest.kind,
-                        state,
-                        workers,
-                        applied: outcome.applied,
-                        bypassed: outcome.bypassed,
-                        message: outcome.fault.clone(),
-                    });
-                    // Whatever the worker handed back is what the next
-                    // extension and the file see: a bypassed or faulted
-                    // extension leaves its pictures exactly as they arrived.
-                    sequence.frames = outcome.frames;
-                }
-                ExtensionKind::AudioFilter => {}
-            }
-        }
-        let written = media::FrameSequence {
-            width: sequence.width,
-            height: sequence.height,
-            frames: sequence.frames,
-        };
-        media::write_frames(&output, &written, overwrite)?;
-        picture_report = json!({
-            "source": source.as_ref().map(|path| path.display().to_string()).unwrap_or_else(|| "generated".to_string()),
-            "output": output.display().to_string(),
-            "width": written.width,
-            "height": written.height,
-            "frames": written.len(),
-        });
+        let (pic_report, pic_workers, pic_peak) = process_pictures(
+            &store,
+            &selected,
+            request,
+            source.as_deref(),
+            &output,
+            overwrite,
+            requested,
+            timeout,
+            frame_rate,
+            &policy,
+            cancel,
+            &mut reports,
+            &mut warnings,
+        )?;
+        picture_report = pic_report;
+        effective_workers = effective_workers.max(pic_workers);
+        peak_reserved_bytes = peak_reserved_bytes.max(pic_peak);
     }
 
     if want_sound {
         let audio_source = audio_source.clone().unwrap_or_default();
         let audio_output = audio_output.clone().unwrap_or_default();
-        media::refuse_existing(&audio_output, "audio output", overwrite)?;
-        let mut block = media::read_audio(&audio_source)?;
-        for entry in &selected {
-            if entry.manifest.kind != ExtensionKind::AudioFilter {
-                continue;
-            }
-            if cancel.load(Ordering::Relaxed) {
-                return Err("Cancelled".to_string());
-            }
-            let values = store.values(entry);
-            let outcome = worker::apply_audio(entry, &values, &block, workers, timeout);
-            let state = match &outcome.fault {
-                None if outcome.applied > 0 => "applied",
-                None => "bypassed",
-                Some(_) => "faulted",
-            };
-            reports.push(RunReport {
-                id: entry.manifest.id.clone(),
-                name: entry.manifest.name.clone(),
-                kind: entry.manifest.kind,
-                state,
-                workers,
-                applied: outcome.applied,
-                bypassed: outcome.bypassed,
-                message: outcome.fault.clone(),
-            });
-            block = media::AudioBlock {
-                sample_rate: block.sample_rate,
-                channels: block.channels,
-                samples: outcome.samples,
-            };
-        }
-        media::write_audio(&audio_output, &block, overwrite)?;
-        sound_report = json!({
-            "source": audio_source.display().to_string(),
-            "output": audio_output.display().to_string(),
-            "sample_rate": block.sample_rate,
-            "channels": block.channels,
-            "frames": block.len(),
-        });
+        let (aud_report, aud_workers, aud_peak) = process_audio(
+            &store,
+            &selected,
+            &audio_source,
+            &audio_output,
+            overwrite,
+            requested,
+            timeout,
+            &policy,
+            cancel,
+            &mut reports,
+            &mut warnings,
+        )?;
+        sound_report = aud_report;
+        effective_workers = effective_workers.max(aud_workers);
+        peak_reserved_bytes = peak_reserved_bytes.max(aud_peak);
     }
+
+    let ceiling = if policy.mode.is_yolo() {
+        None
+    } else {
+        let raw = if policy.capacity.unified {
+            policy.combined_ceiling()
+        } else {
+            policy.system_ceiling()
+        };
+        (raw != UNBOUNDED_CEILING).then_some(raw)
+    };
 
     Ok(json!({
         "operation": NAME,
         "action": "process",
-        "workers": workers,
+        "workers": effective_workers.max(1),
+        "resource_mode": policy.mode.key(),
+        "memory_budget": {
+            "mode": policy.mode.key(),
+            "ceiling_bytes": ceiling,
+            "peak_reserved_bytes": peak_reserved_bytes,
+            "streaming": true,
+        },
         "skipped": skipped,
         "extensions": reports.iter().map(RunReport::json).collect::<Vec<_>>(),
         "picture": picture_report,
@@ -1137,94 +1219,505 @@ fn process(request: &Value, cancel: &AtomicBool) -> R<Value> {
     }))
 }
 
-/// Produces the pictures a run starts from.
-fn build_sequence(
+/// Streams picture input or frame-source generation through all video filters
+/// to the staged output file under R16 `HostMemoryLease` accounting. Every
+/// lease and staging file is released automatically on completion or failure.
+#[allow(clippy::too_many_arguments)]
+fn process_pictures(
     store: &Store,
     selected: &[InstalledExtension],
     request: &Value,
     source: Option<&Path>,
-    workers: usize,
+    output: &Path,
+    overwrite: bool,
+    requested_workers: usize,
     timeout: Duration,
     frame_rate: f64,
+    policy: &BudgetPolicy,
     cancel: &AtomicBool,
+    reports: &mut Vec<RunReport>,
     warnings: &mut Vec<String>,
-) -> R<media::FrameSequence> {
-    let width = unsigned(request, "width", 0)? as u32;
-    let height = unsigned(request, "height", 0)? as u32;
-    let frames = unsigned(request, "frames", 16)? as usize;
+) -> R<(Value, usize, u64)> {
+    media::refuse_existing(output, "output", overwrite)?;
+    let req_width = unsigned(request, "width", 0)? as u32;
+    let req_height = unsigned(request, "height", 0)? as u32;
+    let req_frames = unsigned(request, "frames", 16)? as usize;
+
     let generator = selected
         .iter()
         .find(|entry| entry.manifest.kind == ExtensionKind::FrameSource)
         .cloned();
-    let fallback = builtin::manifest("pattern_source")
-        .map(|manifest| InstalledExtension {
-            manifest,
-            enabled: true,
-            order: 0,
-            settings: BTreeMap::new(),
-        })
-        .ok_or_else(|| "The product ships no built-in frame source".to_string())?;
+    let video_filters: Vec<InstalledExtension> = selected
+        .iter()
+        .filter(|entry| entry.manifest.kind == ExtensionKind::VideoFilter)
+        .cloned()
+        .collect();
+    let io_pref = preferred_io_bytes(policy);
 
-    if let Some(path) = source {
-        if generator.is_some() {
-            warnings.push(format!(
-                "{} generates pictures, so the source {} was left unread",
-                generator.as_ref().map(|entry| entry.manifest.id.as_str()).unwrap_or_default(),
-                path.display()
-            ));
+    let (mut reader, active_generator, width, height, total_frames, frame_bytes) =
+        if let Some(path) = source {
+            if let Some(entry) = &generator {
+                warnings.push(format!(
+                    "{} generates pictures, so the source {} was left unread",
+                    entry.manifest.id,
+                    path.display()
+                ));
+            }
+            let r = media::FrameReader::open(path, req_width, req_height, io_pref)?;
+            let w = r.width;
+            let h = r.height;
+            let n = r.total_frames;
+            let fb = r.frame_bytes;
+            (Some(r), generator, w, h, n, fb)
+        } else {
+            let fallback = builtin::manifest("pattern_source")
+                .map(|manifest| InstalledExtension {
+                    manifest,
+                    enabled: true,
+                    order: 0,
+                    settings: BTreeMap::new(),
+                })
+                .ok_or_else(|| "The product ships no built-in frame source".to_string())?;
+            let entry = generator.unwrap_or(fallback);
+            let w = if req_width > 0 {
+                req_width
+            } else {
+                entry.manifest.width.max(640)
+            };
+            let h = if req_height > 0 {
+                req_height
+            } else {
+                entry.manifest.height.max(360)
+            };
+            let n = if req_frames > 0 {
+                req_frames
+            } else {
+                usize::try_from(entry.manifest.frames).unwrap_or(16).max(1)
+            };
+            let fb = usize::try_from(w)
+                .ok()
+                .and_then(|wv| wv.checked_mul(usize::try_from(h).ok()?))
+                .and_then(|px| px.checked_mul(4))
+                .ok_or_else(|| "Requested picture dimensions overflow".to_string())?;
+            if fb == 0 {
+                return Err("The requested picture is empty".to_string());
+            }
+            (None, Some(entry), w, h, n, fb)
+        };
+
+    if frame_bytes.saturating_add(1024) > worker::MAX_MESSAGE {
+        return Err(format!(
+            "Frame size ({frame_bytes} bytes) exceeds the worker message limit ({} bytes)",
+            worker::MAX_MESSAGE
+        ));
+    }
+
+    let mut writer = media::FrameWriter::create(output, width, height, total_frames, overwrite, io_pref)?;
+    let io_leased = reader.as_ref().map_or(0, media::FrameReader::leased_bytes) + writer.leased_bytes();
+
+    if total_frames == 0 {
+        let scheduled = plan_workers(
+            requested_workers,
+            1,
+            worker::WORKER_OVERHEAD_BYTES,
+            0,
+            policy,
+            available_system_headroom(policy),
+        );
+        for filter in &video_filters {
+            reports.push(RunReport {
+                id: filter.manifest.id.clone(),
+                name: filter.manifest.name.clone(),
+                kind: filter.manifest.kind,
+                state: "bypassed",
+                workers: scheduled,
+                applied: 0,
+                bypassed: 0,
+                message: None,
+            });
         }
-        let sequence = media::read_frames(path, width, height)?;
-        return Ok(match generator {
-            Some(entry) => {
-                let values = generator_values(store, &entry, request);
-                match worker::produce_frames(
-                    &entry,
-                    &values,
-                    sequence.width,
-                    sequence.height,
-                    sequence.len(),
-                    frame_rate,
-                    workers,
-                    timeout,
-                ) {
-                    Ok(produced) => produced,
-                    // A generator that faults must not cost the user the
-                    // pictures they supplied, so the source is passed through.
+        writer.finish()?;
+        return Ok((
+            json!({
+                "source": source.map(|p| p.display().to_string()).unwrap_or_else(|| "generated".to_string()),
+                "output": output.display().to_string(),
+                "width": width,
+                "height": height,
+                "frames": 0,
+            }),
+            scheduled,
+            io_leased,
+        ));
+    }
+
+    // Account for both the host batch buffer and in-flight worker IPC buffer
+    // per frame so resident memory stays within the active R16 budget.
+    let per_frame_slot_bytes = (frame_bytes as u64)
+        .checked_mul(2)
+        .ok_or("Picture working-set size overflow")?;
+    let stage_count = usize::from(active_generator.is_some()) + video_filters.len();
+    let per_worker_bytes = (stage_count.max(1) as u64)
+        .saturating_mul(worker::WORKER_OVERHEAD_BYTES)
+        .saturating_add(per_frame_slot_bytes);
+    let min_worker_overhead = (stage_count.max(1) as u64).saturating_mul(worker::WORKER_OVERHEAD_BYTES);
+    let headroom = available_system_headroom(policy);
+    let mut workers = plan_workers(
+        requested_workers,
+        total_frames,
+        per_worker_bytes,
+        0,
+        policy,
+        headroom,
+    );
+
+    let mode_window = match policy.mode {
+        ResourceMode::Standard => STANDARD_PICTURE_WINDOW_BYTES,
+        ResourceMode::Performance => PERFORMANCE_PICTURE_WINDOW_BYTES,
+        ResourceMode::Yolo => YOLO_PICTURE_WINDOW_BYTES,
+    };
+    let all_frames_bytes = (total_frames as u64).saturating_mul(per_frame_slot_bytes);
+    let preferred_batch_bytes = mode_window
+        .max((workers as u64).saturating_mul(per_frame_slot_bytes))
+        .min(all_frames_bytes)
+        .max(per_frame_slot_bytes);
+    let desired_worker_overhead = (workers as u64).saturating_mul(min_worker_overhead);
+    let (_batch_lease, granted_batch_bytes) = memory_budget::reserve_host_chunk(
+        preferred_batch_bytes,
+        per_frame_slot_bytes,
+        per_frame_slot_bytes,
+        desired_worker_overhead,
+    )
+    .or_else(|_| {
+        memory_budget::reserve_host_chunk(
+            preferred_batch_bytes,
+            per_frame_slot_bytes,
+            per_frame_slot_bytes,
+            min_worker_overhead,
+        )
+    })?;
+    let batch_frames = ((granted_batch_bytes / per_frame_slot_bytes) as usize)
+        .clamp(1, total_frames);
+    workers = workers.min(batch_frames).max(1);
+
+    let (workers, mut pool_leases) = reserve_stage_pool_leases(stage_count, workers)?;
+    let pool_leased: u64 = pool_leases.iter().map(HostMemoryLease::bytes).sum();
+    let peak_reserved_bytes = io_leased
+        .saturating_add(granted_batch_bytes)
+        .saturating_add(pool_leased);
+
+    let mut generator_pool = active_generator.map(|entry| {
+        let values = generator_values(store, &entry, request);
+        let lease = pool_leases.pop().unwrap_or_else(HostMemoryLease::empty);
+        worker::WorkerPool::new(entry, values, workers, timeout, lease)
+    });
+    let mut filter_pools: Vec<worker::WorkerPool> = video_filters
+        .into_iter()
+        .map(|entry| {
+            let values = store.values(&entry);
+            let lease = pool_leases.pop().unwrap_or_else(HostMemoryLease::empty);
+            worker::WorkerPool::new(entry, values, workers, timeout, lease)
+        })
+        .collect();
+
+    let mut batch: Vec<Vec<u8>> = Vec::with_capacity(batch_frames);
+    let mut generator_bypassed = false;
+    let mut batch_start = 0usize;
+
+    while batch_start < total_frames {
+        if cancel.load(Ordering::Relaxed) {
+            return Err("Cancelled".to_string());
+        }
+        let batch_len = (total_frames - batch_start).min(batch_frames);
+
+        if let Some(pool) = generator_pool.as_mut() {
+            if !generator_bypassed {
+                match pool.produce_batch(batch_start, batch_len, width, height, frame_rate, &mut batch) {
+                    Ok(()) => {}
                     Err(fault) => {
-                        warnings.push(format!(
-                            "{} was bypassed and the source was passed through: {}",
-                            entry.manifest.id, fault.message
-                        ));
-                        sequence
+                        if let Some(src_reader) = reader.as_mut() {
+                            // A faulting frame source passes through the user's
+                            // supplied source frames rather than losing them.
+                            warnings.push(format!(
+                                "{} was bypassed and the source was passed through: {}",
+                                pool.extension().manifest.id,
+                                fault.message
+                            ));
+                            generator_bypassed = true;
+                            src_reader.seek_frame(batch_start)?;
+                            src_reader.read_batch(batch_len, &mut batch)?;
+                        } else {
+                            return Err(fault.message);
+                        }
                     }
                 }
+            } else if let Some(src_reader) = reader.as_mut() {
+                src_reader.seek_frame(batch_start)?;
+                src_reader.read_batch(batch_len, &mut batch)?;
             }
-            None => sequence,
+        } else if let Some(src_reader) = reader.as_mut() {
+            src_reader.read_batch(batch_len, &mut batch)?;
+        }
+
+        for pool in &mut filter_pools {
+            if cancel.load(Ordering::Relaxed) {
+                return Err("Cancelled".to_string());
+            }
+            pool.apply_video_batch(batch_start, width, height, &mut batch);
+        }
+
+        for frame in &batch {
+            writer.write_frame(frame)?;
+        }
+        batch_start += batch_len;
+    }
+
+    if let Some(pool) = generator_pool {
+        let _ = pool.finish();
+    }
+    for pool in filter_pools {
+        let ext = pool.extension().clone();
+        let summary = pool.finish();
+        let state = match &summary.fault {
+            None if summary.applied == total_frames => "applied",
+            None => "bypassed",
+            Some(_) => "faulted",
+        };
+        reports.push(RunReport {
+            id: ext.manifest.id,
+            name: ext.manifest.name,
+            kind: ext.manifest.kind,
+            state,
+            workers: summary.workers,
+            applied: summary.applied,
+            bypassed: summary.bypassed,
+            message: summary.fault,
         });
     }
 
-    let entry = generator.unwrap_or(fallback);
-    let width = if width > 0 {
-        width
-    } else {
-        entry.manifest.width.max(640)
-    };
-    let height = if height > 0 {
-        height
-    } else {
-        entry.manifest.height.max(360)
-    };
-    let count = if frames > 0 {
-        frames
-    } else {
-        usize::try_from(entry.manifest.frames).unwrap_or(16).max(1)
-    };
-    if cancel.load(Ordering::Relaxed) {
-        return Err("Cancelled".to_string());
+    // Close the reader before committing the output so in-place overwrite works
+    // cleanly on every platform.
+    drop(reader);
+    writer.finish()?;
+
+    Ok((
+        json!({
+            "source": source.map(|path| path.display().to_string()).unwrap_or_else(|| "generated".to_string()),
+            "output": output.display().to_string(),
+            "width": width,
+            "height": height,
+            "frames": total_frames,
+        }),
+        workers,
+        peak_reserved_bytes,
+    ))
+}
+
+/// Streams WAVE audio input through all audio filters to the staged 24-bit PCM
+/// WAVE output under R16 `HostMemoryLease` accounting. Every lease and staging
+/// file is released automatically on completion or failure.
+#[allow(clippy::too_many_arguments)]
+fn process_audio(
+    store: &Store,
+    selected: &[InstalledExtension],
+    audio_source: &Path,
+    audio_output: &Path,
+    overwrite: bool,
+    requested_workers: usize,
+    timeout: Duration,
+    policy: &BudgetPolicy,
+    cancel: &AtomicBool,
+    reports: &mut Vec<RunReport>,
+    _warnings: &mut Vec<String>,
+) -> R<(Value, usize, u64)> {
+    media::refuse_existing(audio_output, "audio output", overwrite)?;
+    let io_pref = preferred_io_bytes(policy);
+    let mut reader = media::WaveReader::open(audio_source, io_pref)?;
+    let sample_rate = reader.sample_rate;
+    let channels = reader.channels;
+    let total_frames = reader.total_frames;
+
+    let audio_filters: Vec<InstalledExtension> = selected
+        .iter()
+        .filter(|entry| entry.manifest.kind == ExtensionKind::AudioFilter)
+        .cloned()
+        .collect();
+
+    let mut writer = media::WaveWriter::create(
+        audio_output,
+        sample_rate,
+        channels,
+        total_frames,
+        overwrite,
+        io_pref,
+    )?;
+    let io_leased = reader.leased_bytes() + writer.leased_bytes();
+
+    if total_frames == 0 {
+        let scheduled = plan_workers(
+            requested_workers,
+            1,
+            worker::WORKER_OVERHEAD_BYTES,
+            0,
+            policy,
+            available_system_headroom(policy),
+        );
+        for filter in &audio_filters {
+            reports.push(RunReport {
+                id: filter.manifest.id.clone(),
+                name: filter.manifest.name.clone(),
+                kind: filter.manifest.kind,
+                state: "bypassed",
+                workers: scheduled,
+                applied: 0,
+                bypassed: 0,
+                message: None,
+            });
+        }
+        drop(reader);
+        writer.finish()?;
+        return Ok((
+            json!({
+                "source": audio_source.display().to_string(),
+                "output": audio_output.display().to_string(),
+                "sample_rate": sample_rate,
+                "channels": channels,
+                "frames": 0,
+            }),
+            scheduled,
+            io_leased,
+        ));
     }
-    let values = generator_values(store, &entry, request);
-    worker::produce_frames(&entry, &values, width, height, count, frame_rate, workers, timeout)
-        .map_err(|fault| fault.message)
+
+    let channels_nz = usize::from(channels).max(1);
+    // Per-frame working set across raw input, float32 samples, IPC request,
+    // IPC response, and 24-bit output scratch.
+    let per_frame_bytes = (reader.input_frame_bytes as u64)
+        .saturating_add((channels_nz as u64).saturating_mul(15))
+        .max(1);
+    let stage_count = audio_filters.len();
+    let min_worker_overhead = (stage_count as u64).saturating_mul(worker::WORKER_OVERHEAD_BYTES);
+    let per_worker_bytes = (stage_count.max(1) as u64)
+        .saturating_mul(worker::WORKER_OVERHEAD_BYTES)
+        .saturating_add(per_frame_bytes);
+    let headroom = available_system_headroom(policy);
+    let mut workers = plan_workers(
+        requested_workers,
+        total_frames,
+        per_worker_bytes,
+        0,
+        policy,
+        headroom,
+    );
+
+    let mode_window = match policy.mode {
+        ResourceMode::Standard => STANDARD_AUDIO_WINDOW_BYTES,
+        ResourceMode::Performance => PERFORMANCE_AUDIO_WINDOW_BYTES,
+        ResourceMode::Yolo => YOLO_AUDIO_WINDOW_BYTES,
+    };
+    // Ensure a single IPC message payload stays well inside `worker::MAX_MESSAGE`.
+    let ipc_frame_bytes = (channels_nz as u64).saturating_mul(4).max(1);
+    let max_ipc_frames = ((worker::MAX_MESSAGE.saturating_sub(4096)) as u64) / ipc_frame_bytes;
+    let max_chunk_frames = (total_frames as u64).min(max_ipc_frames.max(1));
+    let max_chunk_bytes = max_chunk_frames.saturating_mul(per_frame_bytes);
+    let preferred_chunk_bytes = mode_window.min(max_chunk_bytes).max(per_frame_bytes);
+
+    let desired_worker_overhead = (workers as u64).saturating_mul(min_worker_overhead);
+    let (_chunk_lease, granted_chunk_bytes) = memory_budget::reserve_host_chunk(
+        preferred_chunk_bytes,
+        per_frame_bytes,
+        per_frame_bytes,
+        desired_worker_overhead,
+    )
+    .or_else(|_| {
+        memory_budget::reserve_host_chunk(
+            preferred_chunk_bytes,
+            per_frame_bytes,
+            per_frame_bytes,
+            min_worker_overhead,
+        )
+    })?;
+    let chunk_frames = ((granted_chunk_bytes / per_frame_bytes) as usize)
+        .clamp(1, total_frames);
+    workers = workers.min(chunk_frames).max(1);
+
+    let (workers, mut pool_leases) = reserve_stage_pool_leases(stage_count, workers)?;
+    let pool_leased: u64 = pool_leases.iter().map(HostMemoryLease::bytes).sum();
+    let peak_reserved_bytes = io_leased
+        .saturating_add(granted_chunk_bytes)
+        .saturating_add(pool_leased);
+
+    let mut filter_pools: Vec<worker::WorkerPool> = audio_filters
+        .into_iter()
+        .map(|entry| {
+            let values = store.values(&entry);
+            let lease = pool_leases.pop().unwrap_or_else(HostMemoryLease::empty);
+            worker::WorkerPool::new(entry, values, workers, timeout, lease)
+        })
+        .collect();
+
+    let mut raw_in: Vec<u8> = Vec::new();
+    let mut samples_f32: Vec<f32> = Vec::new();
+    let mut raw_out: Vec<u8> = Vec::new();
+    let mut global_frame = 0usize;
+
+    while global_frame < total_frames {
+        if cancel.load(Ordering::Relaxed) {
+            return Err("Cancelled".to_string());
+        }
+        let read_frames = reader.read_frames_f32(chunk_frames, &mut raw_in, &mut samples_f32)?;
+        if read_frames == 0 {
+            break;
+        }
+        for pool in &mut filter_pools {
+            if cancel.load(Ordering::Relaxed) {
+                return Err("Cancelled".to_string());
+            }
+            pool.apply_audio_chunk(
+                global_frame as u64,
+                total_frames as u64,
+                sample_rate,
+                channels,
+                &mut samples_f32[..read_frames * channels_nz],
+            );
+        }
+        writer.write_frames_f32(&samples_f32[..read_frames * channels_nz], &mut raw_out)?;
+        global_frame += read_frames;
+    }
+
+    for pool in filter_pools {
+        let ext = pool.extension().clone();
+        let summary = pool.finish();
+        let state = match &summary.fault {
+            None if summary.applied > 0 => "applied",
+            None => "bypassed",
+            Some(_) => "faulted",
+        };
+        reports.push(RunReport {
+            id: ext.manifest.id,
+            name: ext.manifest.name,
+            kind: ext.manifest.kind,
+            state,
+            workers: summary.workers,
+            applied: summary.applied,
+            bypassed: summary.bypassed,
+            message: summary.fault,
+        });
+    }
+
+    drop(reader);
+    writer.finish()?;
+
+    Ok((
+        json!({
+            "source": audio_source.display().to_string(),
+            "output": audio_output.display().to_string(),
+            "sample_rate": sample_rate,
+            "channels": channels,
+            "frames": total_frames,
+        }),
+        workers,
+        peak_reserved_bytes,
+    ))
 }
 
 /// The settings a frame source runs with: declared defaults overlaid with the

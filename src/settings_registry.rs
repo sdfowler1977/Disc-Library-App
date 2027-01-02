@@ -8092,7 +8092,7 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
     ),
     (
         "processing_extensions",
-        "User-installable processing extensions (list, install, remove, enable, disable, order, save, process). A frame source, video filter or audio filter a user installs, described by the product's own C interface and run in its own worker process, so a faulty extension is bypassed instead of ending the run. Process writes a DISCRGBA picture sequence and a WAVE block; workers=0 uses every available core.",
+        "User-installable processing extensions (list, install, remove, enable, disable, order, save, process). A frame source, video filter or audio filter a user installs, described by the product's own C interface and run in its own worker process, so a faulty extension is bypassed instead of ending the run. Process streams DISCRGBA picture sequences and WAVE audio under the active memory budget; workers=0 schedules dynamically from available resources.",
         PROCESSING_EXTENSIONS_DEFAULTS_JSON,
     ),
     (
@@ -15197,7 +15197,7 @@ static STUDIO_TYPED_30: &[(&str, &str, ValueType, Unit, DefaultSpec, Rule)] = &[
         ),
         (
             "processing_extensions.workers",
-            "Isolated worker processes (zero for every available core)",
+            "Isolated worker processes (zero schedules dynamically from available resources)",
             ValueType::Int,
             Unit::Count,
             DefaultSpec::Int(0),

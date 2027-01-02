@@ -1,22 +1,25 @@
 //! Running every extension in its own worker process.
 //!
 //! The product never calls an extension directly. Each extension gets a
-//! worker process that loads it, and the product talks to that process over a
-//! length-prefixed pipe protocol. An extension that panics, hangs, refuses a
-//! frame or returns the wrong number of bytes therefore takes its own process
-//! down with it: recording and preview keep running on the frames the
-//! extension did not manage to change, and the run reports what was bypassed.
+//! bounded pool of isolated worker processes that load it, and the product
+//! talks to each worker over a length-prefixed pipe protocol. Workers stay
+//! open across streaming batches and chunks so large media runs without
+//! respawning processes per chunk. An extension that panics, hangs, refuses a
+//! frame, or returns the wrong number of bytes terminates only its own worker
+//! process: recording and preview keep running on the untouched input, and the
+//! run reports what was applied or bypassed.
 
 use super::abi::{
     DiscExtensionAudio, DiscExtensionFrame, DiscExtensionParameter, ExtensionTable,
     PARAMETER_FLOAT, PARAMETER_INTEGER, PIXEL_FORMAT_RGBA8, SAMPLE_FORMAT_FLOAT32, STATUS_OK,
 };
-use super::media::{AudioBlock, FrameSequence};
-use super::{builtin, library, InstalledExtension, Payload, ParameterKind};
+use super::{builtin, library, InstalledExtension, ParameterKind, Payload};
+use crate::memory_budget::HostMemoryLease;
 use serde_json::{json, Value};
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::io::{BufReader, Read, Write};
+use std::ops::Range;
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
@@ -26,9 +29,13 @@ pub const WORKER_FLAG: &str = "--extension-worker";
 
 /// The largest single message the protocol accepts, so a corrupt length
 /// cannot make a reader allocate without bound.
-const MAX_MESSAGE: usize = 512 * 1024 * 1024;
+pub const MAX_MESSAGE: usize = 512 * 1024 * 1024;
 
-/// Maximum time the host waits for a worker process to exit after sending
+/// Conservative per-worker process and pipe scratch accounting in bytes
+/// (matching `conversion_resources::WORKSPACE`).
+pub const WORKER_OVERHEAD_BYTES: u64 = 512 << 10;
+
+/// Maximum time the host waits for worker processes to exit after sending
 /// `shutdown`, so a hang inside an extension's `close` callback cannot block
 /// the host indefinitely.
 const SHUTDOWN_DEADLINE_CAP: Duration = Duration::from_secs(2);
@@ -47,27 +54,12 @@ impl WorkerFault {
     }
 }
 
-/// The result of pushing one extension over a picture sequence.
-pub struct VideoOutcome {
-    /// The frames after the extension ran, in order. A frame the extension
-    /// did not change reaches the output untouched.
-    pub frames: Vec<Vec<u8>>,
-    /// Frames the extension changed.
+/// Summary of one extension after streaming all batches or chunks.
+#[derive(Clone, Debug)]
+pub struct PoolSummary {
+    pub workers: usize,
     pub applied: usize,
-    /// Frames that reached the output unchanged because the extension failed.
     pub bypassed: usize,
-    /// The first fault the extension hit, when it hit one.
-    pub fault: Option<String>,
-}
-
-/// The result of pushing one extension over a block of sound.
-pub struct AudioOutcome {
-    pub samples: Vec<f32>,
-    /// Whether the extension changed the block.
-    pub applied: usize,
-    /// Samples that reached the output unchanged because the extension failed.
-    pub bypassed: usize,
-    /// The first fault the extension hit, when it hit one.
     pub fault: Option<String>,
 }
 
@@ -80,8 +72,9 @@ fn write_message(out: &mut impl Write, mut header: Value, blob: &[u8]) -> std::i
     let mut encoded = header.to_string().into_bytes();
     encoded.push(b'\n');
     let total = encoded.len() + blob.len();
-    let length = u32::try_from(total)
-        .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "Message is too large"))?;
+    let length = u32::try_from(total).map_err(|_| {
+        std::io::Error::new(std::io::ErrorKind::InvalidInput, "Message is too large")
+    })?;
     out.write_all(&length.to_le_bytes())?;
     out.write_all(&encoded)?;
     out.write_all(blob)?;
@@ -99,7 +92,14 @@ fn read_message(input: &mut impl Read) -> std::io::Result<(Value, Vec<u8>)> {
             "The worker sent a message of an unusable length",
         ));
     }
-    let mut buffer = vec![0u8; total];
+    let mut buffer = Vec::new();
+    buffer.try_reserve_exact(total).map_err(|_| {
+        std::io::Error::new(
+            std::io::ErrorKind::OutOfMemory,
+            "Could not allocate worker message buffer",
+        )
+    })?;
+    buffer.resize(total, 0);
     input.read_exact(&mut buffer)?;
     let split = buffer
         .iter()
@@ -192,8 +192,9 @@ impl ExtensionWorker {
                 .stdin
                 .as_mut()
                 .ok_or_else(|| WorkerFault::new("The extension worker is gone"))?;
-            write_message(stdin, header, blob)
-                .map_err(|error| WorkerFault::new(format!("The extension worker stopped reading: {error}")))?;
+            write_message(stdin, header, blob).map_err(|error| {
+                WorkerFault::new(format!("The extension worker stopped reading: {error}"))
+            })?;
         }
         let inbox = self
             .inbox
@@ -214,35 +215,14 @@ impl ExtensionWorker {
         }
     }
 
-    /// Stops the worker and reaps it within a bounded deadline, killing the
-    /// child if it does not exit before the deadline expires.
-    fn shutdown(&mut self, timeout: Duration) {
+    /// Signals the worker to close cleanly and returns the child handle so a
+    /// pool can reap multiple workers under a single shared deadline.
+    fn request_shutdown(&mut self) -> Option<Child> {
         if let Some(mut stdin) = self.stdin.take() {
             let _ = write_message(&mut stdin, json!({"command":"shutdown"}), &[]);
         }
         self.inbox = None;
-        if let Some(mut child) = self.child.take() {
-            let deadline = Instant::now() + timeout.min(SHUTDOWN_DEADLINE_CAP);
-            loop {
-                match child.try_wait() {
-                    Ok(Some(_)) => return,
-                    Ok(None) => {
-                        let now = Instant::now();
-                        if now >= deadline {
-                            let _ = child.kill();
-                            let _ = child.wait();
-                            return;
-                        }
-                        std::thread::sleep(Duration::from_millis(5).min(deadline - now));
-                    }
-                    Err(_) => {
-                        let _ = child.kill();
-                        let _ = child.wait();
-                        return;
-                    }
-                }
-            }
-        }
+        self.child.take()
     }
 
     /// Stops the worker without waiting for it to finish.
@@ -262,6 +242,41 @@ impl Drop for ExtensionWorker {
             let _ = child.kill();
             let _ = child.wait();
         }
+    }
+}
+
+/// Reaps a set of shutting-down worker processes concurrently under a single
+/// shared deadline, killing any that hang inside `close`.
+fn reap_children_bounded(mut children: Vec<Child>, timeout: Duration) {
+    if children.is_empty() {
+        return;
+    }
+    let deadline = Instant::now() + timeout.min(SHUTDOWN_DEADLINE_CAP);
+    while !children.is_empty() {
+        let mut remaining = Vec::with_capacity(children.len());
+        for mut child in children {
+            match child.try_wait() {
+                Ok(Some(_)) => {}
+                Ok(None) => remaining.push(child),
+                Err(_) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                }
+            }
+        }
+        children = remaining;
+        if children.is_empty() {
+            return;
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            for mut child in children {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(5).min(deadline - now));
     }
 }
 
@@ -289,7 +304,10 @@ fn parameter_block(extension: &InstalledExtension, values: &BTreeMap<String, f64
         .parameters
         .iter()
         .map(|parameter| {
-            let value = values.get(&parameter.name).copied().unwrap_or(parameter.default);
+            let value = values
+                .get(&parameter.name)
+                .copied()
+                .unwrap_or(parameter.default);
             json!({
                 "name": parameter.name,
                 "kind": match parameter.kind {
@@ -351,152 +369,491 @@ fn video_header(index: usize, width: u32, height: u32, size: usize) -> Value {
     })
 }
 
-/// Pushes one extension over a picture sequence.
-///
-/// `workers` is the number of worker processes the frames are split across;
-/// one process carries the whole sequence when it is one.
-pub fn apply_video(
-    extension: &InstalledExtension,
-    values: &BTreeMap<String, f64>,
-    sequence: &FrameSequence,
-    workers: usize,
-    timeout: Duration,
-) -> VideoOutcome {
-    let mut outcome = VideoOutcome {
-        frames: sequence.frames.clone(),
-        applied: 0,
-        bypassed: 0,
-        fault: None,
-    };
-    if sequence.is_empty() {
-        return outcome;
-    }
-    let stripes = split(sequence.len(), workers);
-    if stripes.len() == 1 {
-        let mut worker = match ExtensionWorker::spawn(&extension.manifest.id) {
-            Ok(worker) => worker,
-            Err(fault) => {
-                outcome.fault = Some(fault.message);
-                outcome.bypassed = outcome.frames.len();
-                return outcome;
-            }
-        };
-        if let Err(fault) = open_worker(&mut worker, extension, values, timeout) {
-            worker.kill();
-            outcome.fault = Some(fault.message);
-            outcome.bypassed = outcome.frames.len();
-            return outcome;
-        }
-        let mut processed = Vec::with_capacity(sequence.len());
-        let mut applied = 0usize;
-        for (index, frame) in sequence.frames.iter().enumerate() {
-            let header = video_header(index, sequence.width, sequence.height, frame.len());
-            match worker.call(header, frame, timeout).and_then(ready) {
-                Ok(blob) if blob.len() == frame.len() => {
-                    processed.push(blob);
-                    applied += 1;
-                }
-                Ok(blob) => {
-                    outcome.fault = Some(format!(
-                        "The extension returned {} bytes for a {} byte frame",
-                        blob.len(),
-                        frame.len()
-                    ));
-                    processed.extend_from_slice(&sequence.frames[index..]);
-                    break;
-                }
-                Err(fault) => {
-                    outcome.fault = Some(fault.message);
-                    processed.extend_from_slice(&sequence.frames[index..]);
-                    break;
-                }
-            }
-        }
-        if outcome.fault.is_some() {
-            worker.kill();
-        } else {
-            worker.shutdown(timeout);
-        }
-        outcome.frames = processed;
-        outcome.applied = applied;
-        outcome.bypassed = sequence.len() - applied;
-        return outcome;
-    }
-
-    let (sender, receiver) = mpsc::channel();
-    let mut collected: Vec<Option<VideoOutcome>> = (0..stripes.len()).map(|_| None).collect();
-    std::thread::scope(|scope| {
-        for (slot, range) in stripes.iter().enumerate() {
-            let sender = sender.clone();
-            scope.spawn(move || {
-                let outcome = run_stripe(extension, values, sequence, range, timeout);
-                let _ = sender.send((slot, outcome));
-            });
-        }
-        drop(sender);
-        while let Ok((slot, outcome)) = receiver.recv() {
-            collected[slot] = Some(outcome);
-        }
-    });
-
-    let mut applied = 0usize;
-    for (slot, produced) in collected.into_iter().enumerate() {
-        let Some(produced) = produced else {
-            outcome
-                .fault
-                .get_or_insert(format!("The worker carrying stripe {slot} produced no result"));
-            continue;
-        };
-        for (offset, index) in stripes[slot].iter().enumerate() {
-            outcome.frames[*index] = produced.frames[offset].clone();
-        }
-        applied += produced.applied;
-        if outcome.fault.is_none() {
-            outcome.fault = produced.fault;
-        }
-    }
-    outcome.applied = applied;
-    outcome.bypassed = sequence.len() - applied;
-    outcome
+/// Computes presentation timestamp in nanoseconds for `start_frame` at
+/// `sample_rate` using 128-bit rounded integer division so long audio streams
+/// never overflow and frame positions remain invertible.
+pub(crate) fn exact_pts_nanos(start_frame: u64, sample_rate: u32) -> i64 {
+    let rate = u128::from(sample_rate.max(1));
+    let nanos = (u128::from(start_frame) * 1_000_000_000 + rate / 2) / rate;
+    i64::try_from(nanos).unwrap_or(i64::MAX)
 }
 
-/// Runs one contiguous stripe of frames through one worker process.
-fn run_stripe(
+/// Splits `count` items into at most `workers` contiguous, balanced, non-empty
+/// ranges in O(`workers`) space.
+pub(crate) fn split_ranges(count: usize, workers: usize) -> Vec<Range<usize>> {
+    if count == 0 {
+        return Vec::new();
+    }
+    let workers = workers.clamp(1, count);
+    let base = count / workers;
+    let extra = count % workers;
+    let mut ranges = Vec::with_capacity(workers);
+    let mut start = 0usize;
+    for slot in 0..workers {
+        let len = base + usize::from(slot < extra);
+        ranges.push(start..start + len);
+        start += len;
+    }
+    ranges
+}
+
+/// Splits a mutable slice into contiguous sub-slices matching `ranges` (which
+/// must be contiguous, non-overlapping, and cover `0..slice.len()`).
+fn split_mut_by_ranges<'a, T>(
+    mut slice: &'a mut [T],
+    ranges: &[Range<usize>],
+    unit_stride: usize,
+) -> Vec<&'a mut [T]> {
+    let mut parts = Vec::with_capacity(ranges.len());
+    for range in ranges {
+        let len = range.len() * unit_stride;
+        let (head, tail) = slice.split_at_mut(len);
+        parts.push(head);
+        slice = tail;
+    }
+    parts
+}
+
+enum WorkerSlot {
+    Unopened,
+    Ready(ExtensionWorker),
+    Faulted,
+}
+
+impl WorkerSlot {
+    fn ensure_open(
+        &mut self,
+        extension: &InstalledExtension,
+        values: &BTreeMap<String, f64>,
+        timeout: Duration,
+    ) -> Result<&mut ExtensionWorker, WorkerFault> {
+        match self {
+            WorkerSlot::Ready(worker) => Ok(worker),
+            WorkerSlot::Faulted => Err(WorkerFault::new(
+                "The extension worker already faulted earlier in this run",
+            )),
+            WorkerSlot::Unopened => {
+                let mut worker = ExtensionWorker::spawn(&extension.manifest.id)?;
+                if let Err(fault) = open_worker(&mut worker, extension, values, timeout) {
+                    worker.kill();
+                    *self = WorkerSlot::Faulted;
+                    return Err(fault);
+                }
+                *self = WorkerSlot::Ready(worker);
+                match self {
+                    WorkerSlot::Ready(worker) => Ok(worker),
+                    _ => unreachable!(),
+                }
+            }
+        }
+    }
+
+    fn fault(&mut self) {
+        if let WorkerSlot::Ready(mut worker) = std::mem::replace(self, WorkerSlot::Faulted) {
+            worker.kill();
+        }
+    }
+}
+
+/// Persistent pool of isolated worker processes hosting one extension across
+/// all streaming batches or audio chunks of a run.
+pub struct WorkerPool {
+    extension: InstalledExtension,
+    values: BTreeMap<String, f64>,
+    timeout: Duration,
+    slots: Vec<WorkerSlot>,
+    applied: usize,
+    bypassed: usize,
+    fault: Option<String>,
+    open_failed: bool,
+    _lease: HostMemoryLease,
+}
+
+impl WorkerPool {
+    /// Creates a worker pool sized to `workers` slots backed by `lease`.
+    pub fn new(
+        extension: InstalledExtension,
+        values: BTreeMap<String, f64>,
+        workers: usize,
+        timeout: Duration,
+        lease: HostMemoryLease,
+    ) -> Self {
+        let count = workers.max(1);
+        let mut slots = Vec::with_capacity(count);
+        for _ in 0..count {
+            slots.push(WorkerSlot::Unopened);
+        }
+        Self {
+            extension,
+            values,
+            timeout,
+            slots,
+            applied: 0,
+            bypassed: 0,
+            fault: None,
+            open_failed: false,
+            _lease: lease,
+        }
+    }
+
+    /// The extension this pool hosts.
+    pub fn extension(&self) -> &InstalledExtension {
+        &self.extension
+    }
+
+    /// Ensures the first slot opens before fanning out across additional slots,
+    /// so a missing or invalid extension fails fast without spawning extra
+    /// doomed worker processes.
+    fn preflight_first_slot(&mut self) -> Result<(), WorkerFault> {
+        if self.open_failed {
+            return Err(WorkerFault::new(
+                self.fault
+                    .clone()
+                    .unwrap_or_else(|| "The extension failed to open".to_string()),
+            ));
+        }
+        if matches!(self.slots[0], WorkerSlot::Unopened) {
+            if let Err(fault) =
+                self.slots[0].ensure_open(&self.extension, &self.values, self.timeout)
+            {
+                self.open_failed = true;
+                if self.fault.is_none() {
+                    self.fault = Some(fault.message.clone());
+                }
+                for slot in &mut self.slots {
+                    slot.fault();
+                }
+                return Err(fault);
+            }
+        }
+        Ok(())
+    }
+
+    /// Generates `count` frames starting at `batch_start` into `out_frames`.
+    pub fn produce_batch(
+        &mut self,
+        batch_start: usize,
+        count: usize,
+        width: u32,
+        height: u32,
+        frame_rate: f64,
+        out_frames: &mut Vec<Vec<u8>>,
+    ) -> Result<(), WorkerFault> {
+        if count == 0 {
+            out_frames.clear();
+            return Ok(());
+        }
+        self.preflight_first_slot()?;
+        let expected = usize::try_from(width)
+            .unwrap_or(0)
+            .saturating_mul(usize::try_from(height).unwrap_or(0))
+            .saturating_mul(4);
+        out_frames.resize_with(count, Vec::new);
+        let ranges = split_ranges(count, self.slots.len());
+        let extension = &self.extension;
+        let values = &self.values;
+        let timeout = self.timeout;
+
+        if ranges.len() == 1 {
+            let slot = &mut self.slots[0];
+            let worker = slot.ensure_open(extension, values, timeout)?;
+            for (local, dest) in out_frames.iter_mut().enumerate() {
+                match produce_one(
+                    worker,
+                    extension,
+                    batch_start + local,
+                    width,
+                    height,
+                    frame_rate,
+                    expected,
+                    timeout,
+                ) {
+                    Ok(blob) => *dest = blob,
+                    Err(fault) => {
+                        slot.fault();
+                        return Err(fault);
+                    }
+                }
+            }
+            return Ok(());
+        }
+
+        let slices = split_mut_by_ranges(out_frames.as_mut_slice(), &ranges, 1);
+        let mut results: Vec<Result<(), WorkerFault>> = Vec::with_capacity(ranges.len());
+        std::thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(ranges.len());
+            for ((slot, range), slice) in self
+                .slots
+                .iter_mut()
+                .zip(ranges.iter())
+                .zip(slices.into_iter())
+            {
+                let start = batch_start + range.start;
+                handles.push(scope.spawn(move || -> Result<(), WorkerFault> {
+                    let worker = slot.ensure_open(extension, values, timeout)?;
+                    for (offset, dest) in slice.iter_mut().enumerate() {
+                        match produce_one(
+                            worker,
+                            extension,
+                            start + offset,
+                            width,
+                            height,
+                            frame_rate,
+                            expected,
+                            timeout,
+                        ) {
+                            Ok(blob) => *dest = blob,
+                            Err(fault) => {
+                                slot.fault();
+                                return Err(fault);
+                            }
+                        }
+                    }
+                    Ok(())
+                }));
+            }
+            for handle in handles {
+                match handle.join() {
+                    Ok(res) => results.push(res),
+                    Err(_) => results.push(Err(WorkerFault::new(
+                        "The frame-source worker thread terminated unexpectedly",
+                    ))),
+                }
+            }
+        });
+        for res in results {
+            res?;
+        }
+        Ok(())
+    }
+
+    /// Processes a streaming batch of picture frames in place across the pool.
+    /// Faulted frames are left untouched and counted in `bypassed`.
+    pub fn apply_video_batch(
+        &mut self,
+        batch_start: usize,
+        width: u32,
+        height: u32,
+        frames: &mut [Vec<u8>],
+    ) {
+        if frames.is_empty() {
+            return;
+        }
+        if self.preflight_first_slot().is_err() {
+            self.bypassed += frames.len();
+            return;
+        }
+        let ranges = split_ranges(frames.len(), self.slots.len());
+        let extension = &self.extension;
+        let values = &self.values;
+        let timeout = self.timeout;
+
+        if ranges.len() == 1 {
+            let (applied, bypassed, fault) = run_video_slice(
+                &mut self.slots[0],
+                extension,
+                values,
+                batch_start,
+                width,
+                height,
+                frames,
+                timeout,
+            );
+            self.applied += applied;
+            self.bypassed += bypassed;
+            if self.fault.is_none() {
+                self.fault = fault;
+            }
+            return;
+        }
+
+        let slices = split_mut_by_ranges(frames, &ranges, 1);
+        let mut outcomes: Vec<(usize, usize, Option<String>)> = Vec::with_capacity(ranges.len());
+        std::thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(ranges.len());
+            for ((slot, range), slice) in self
+                .slots
+                .iter_mut()
+                .zip(ranges.iter())
+                .zip(slices.into_iter())
+            {
+                let start = batch_start + range.start;
+                let count = range.len();
+                handles.push(scope.spawn(move || {
+                    let result = run_video_slice(
+                        slot, extension, values, start, width, height, slice, timeout,
+                    );
+                    (count, result)
+                }));
+            }
+            for (slot_idx, handle) in handles.into_iter().enumerate() {
+                match handle.join() {
+                    Ok((_, res)) => outcomes.push(res),
+                    Err(_) => outcomes.push((
+                        0,
+                        ranges[slot_idx].len(),
+                        Some(format!(
+                            "The worker carrying stripe {slot_idx} produced no result"
+                        )),
+                    )),
+                }
+            }
+        });
+        for (applied, bypassed, fault) in outcomes {
+            self.applied += applied;
+            self.bypassed += bypassed;
+            if self.fault.is_none() {
+                self.fault = fault;
+            }
+        }
+    }
+
+    /// Processes a streaming audio chunk in place across the pool. Each worker
+    /// receives exact full-stream frame coordinates (`start_frame`,
+    /// `total_frames`, and rounded `pts_nanos`), so output is identical
+    /// regardless of worker count or chunk boundaries.
+    pub fn apply_audio_chunk(
+        &mut self,
+        chunk_start: u64,
+        total_frames: u64,
+        sample_rate: u32,
+        channels: u16,
+        samples: &mut [f32],
+    ) {
+        let channels_nz = usize::from(channels).max(1);
+        let chunk_frames = samples.len() / channels_nz;
+        if chunk_frames == 0 {
+            return;
+        }
+        if self.preflight_first_slot().is_err() {
+            self.bypassed += chunk_frames;
+            return;
+        }
+        let ranges = split_ranges(chunk_frames, self.slots.len());
+        let extension = &self.extension;
+        let values = &self.values;
+        let timeout = self.timeout;
+
+        if ranges.len() == 1 {
+            let (applied, bypassed, fault) = run_audio_slice(
+                &mut self.slots[0],
+                extension,
+                values,
+                chunk_start,
+                total_frames,
+                sample_rate,
+                channels,
+                samples,
+                timeout,
+            );
+            self.applied += applied;
+            self.bypassed += bypassed;
+            if self.fault.is_none() {
+                self.fault = fault;
+            }
+            return;
+        }
+
+        let slices = split_mut_by_ranges(samples, &ranges, channels_nz);
+        let mut outcomes: Vec<(usize, usize, Option<String>)> = Vec::with_capacity(ranges.len());
+        std::thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(ranges.len());
+            for ((slot, range), slice) in self
+                .slots
+                .iter_mut()
+                .zip(ranges.iter())
+                .zip(slices.into_iter())
+            {
+                let start = chunk_start.saturating_add(range.start as u64);
+                handles.push(scope.spawn(move || {
+                    run_audio_slice(
+                        slot,
+                        extension,
+                        values,
+                        start,
+                        total_frames,
+                        sample_rate,
+                        channels,
+                        slice,
+                        timeout,
+                    )
+                }));
+            }
+            for (slot_idx, handle) in handles.into_iter().enumerate() {
+                match handle.join() {
+                    Ok(res) => outcomes.push(res),
+                    Err(_) => outcomes.push((
+                        0,
+                        ranges[slot_idx].len(),
+                        Some(format!(
+                            "The worker carrying stripe {slot_idx} produced no result"
+                        )),
+                    )),
+                }
+            }
+        });
+        for (applied, bypassed, fault) in outcomes {
+            self.applied += applied;
+            self.bypassed += bypassed;
+            if self.fault.is_none() {
+                self.fault = fault;
+            }
+        }
+    }
+
+    /// Cleanly shuts down all open workers in parallel under one shared
+    /// bounded deadline, releases the pool's R16 memory lease, and returns the
+    /// accumulated run summary.
+    pub fn finish(mut self) -> PoolSummary {
+        let mut children = Vec::new();
+        for slot in &mut self.slots {
+            if let WorkerSlot::Ready(mut worker) = std::mem::replace(slot, WorkerSlot::Faulted) {
+                if let Some(child) = worker.request_shutdown() {
+                    children.push(child);
+                }
+            }
+        }
+        reap_children_bounded(children, self.timeout);
+        PoolSummary {
+            workers: self.slots.len(),
+            applied: self.applied,
+            bypassed: self.bypassed,
+            fault: self.fault.take(),
+        }
+    }
+}
+
+/// Runs one contiguous slice of picture frames through one worker slot.
+#[allow(clippy::too_many_arguments)]
+fn run_video_slice(
+    slot: &mut WorkerSlot,
     extension: &InstalledExtension,
     values: &BTreeMap<String, f64>,
-    sequence: &FrameSequence,
-    range: &[usize],
+    start_index: usize,
+    width: u32,
+    height: u32,
+    frames: &mut [Vec<u8>],
     timeout: Duration,
-) -> VideoOutcome {
-    let mut outcome = VideoOutcome {
-        frames: range.iter().map(|index| sequence.frames[*index].clone()).collect(),
-        applied: 0,
-        bypassed: 0,
-        fault: None,
-    };
-    let mut worker = match ExtensionWorker::spawn(&extension.manifest.id) {
-        Ok(worker) => worker,
-        Err(fault) => {
-            outcome.fault = Some(fault.message);
-            return outcome;
-        }
-    };
-    if let Err(fault) = open_worker(&mut worker, extension, values, timeout) {
-        worker.kill();
-        outcome.fault = Some(fault.message);
-        return outcome;
+) -> (usize, usize, Option<String>) {
+    if matches!(slot, WorkerSlot::Faulted) {
+        return (0, frames.len(), None);
     }
+    let worker = match slot.ensure_open(extension, values, timeout) {
+        Ok(worker) => worker,
+        Err(fault) => return (0, frames.len(), Some(fault.message)),
+    };
     let mut applied = 0usize;
-    for (offset, index) in range.iter().enumerate() {
-        let frame = &sequence.frames[*index];
-        let header = video_header(*index, sequence.width, sequence.height, frame.len());
+    let mut fault_msg = None;
+    for (offset, frame) in frames.iter_mut().enumerate() {
+        let index = start_index + offset;
+        let header = video_header(index, width, height, frame.len());
         match worker.call(header, frame, timeout).and_then(ready) {
             Ok(blob) if blob.len() == frame.len() => {
-                outcome.frames[offset] = blob;
+                *frame = blob;
                 applied += 1;
             }
             Ok(blob) => {
-                outcome.fault = Some(format!(
+                fault_msg = Some(format!(
                     "The extension returned {} bytes for a {} byte frame",
                     blob.len(),
                     frame.len()
@@ -504,154 +861,87 @@ fn run_stripe(
                 break;
             }
             Err(fault) => {
-                outcome.fault = Some(fault.message);
+                fault_msg = Some(fault.message);
                 break;
             }
         }
     }
-    if outcome.fault.is_some() {
-        worker.kill();
-    } else {
-        worker.shutdown(timeout);
+    if fault_msg.is_some() {
+        slot.fault();
     }
-    outcome.applied = applied;
-    outcome
+    (applied, frames.len() - applied, fault_msg)
 }
 
-/// Splits `count` items into at most `workers` contiguous, non-empty stripes.
-pub(crate) fn split(count: usize, workers: usize) -> Vec<Vec<usize>> {
-    if count == 0 {
-        return vec![Vec::new()];
-    }
-    let workers = workers.clamp(1, count);
-    let mut stripes: Vec<Vec<usize>> = (0..workers).map(|_| Vec::new()).collect();
-    for index in 0..count {
-        stripes[index * workers / count].push(index);
-    }
-    stripes
-}
-
-/// Produces frames from a frame source extension.
-pub fn produce_frames(
+/// Runs one contiguous slice of audio samples through one worker slot.
+#[allow(clippy::too_many_arguments)]
+fn run_audio_slice(
+    slot: &mut WorkerSlot,
     extension: &InstalledExtension,
     values: &BTreeMap<String, f64>,
-    width: u32,
-    height: u32,
-    count: usize,
-    frame_rate: f64,
-    workers: usize,
+    start_frame: u64,
+    total_frames: u64,
+    sample_rate: u32,
+    channels: u16,
+    samples: &mut [f32],
     timeout: Duration,
-) -> Result<FrameSequence, WorkerFault> {
-    if count == 0 {
-        return Ok(FrameSequence {
-            width,
-            height,
-            frames: Vec::new(),
-        });
+) -> (usize, usize, Option<String>) {
+    let channels_nz = usize::from(channels).max(1);
+    let frames = samples.len() / channels_nz;
+    if matches!(slot, WorkerSlot::Faulted) {
+        return (0, frames, None);
     }
-    let expected = usize::try_from(width)
-        .unwrap_or(0)
-        .saturating_mul(usize::try_from(height).unwrap_or(0))
-        .saturating_mul(4);
-    let stripes = split(count, workers);
-    let mut frames: Vec<Option<Vec<u8>>> = (0..count).map(|_| None).collect();
-    if stripes.len() == 1 {
-        let mut worker = ExtensionWorker::spawn(&extension.manifest.id)?;
-        open_worker(&mut worker, extension, values, timeout)?;
-        for index in 0..count {
-            let blob = produce_one(&mut worker, extension, index, width, height, frame_rate, expected, timeout)?;
-            frames[index] = Some(blob);
+    let worker = match slot.ensure_open(extension, values, timeout) {
+        Ok(worker) => worker,
+        Err(fault) => return (0, frames, Some(fault.message)),
+    };
+    let mut blob = Vec::new();
+    let byte_len = samples.len().saturating_mul(4);
+    if blob.try_reserve_exact(byte_len).is_err() {
+        return (
+            0,
+            frames,
+            Some("Could not allocate audio IPC payload".to_string()),
+        );
+    }
+    for &sample in samples.iter() {
+        blob.extend_from_slice(&sample.to_le_bytes());
+    }
+    let header = json!({
+        "command": "audio",
+        "id": extension.manifest.id,
+        "frames": frames,
+        "channels": channels,
+        "sample_rate": sample_rate,
+        "start_frame": start_frame,
+        "total_frames": total_frames,
+        "pts_nanos": exact_pts_nanos(start_frame, sample_rate),
+        "blob": blob.len(),
+    });
+    match worker.call(header, &blob, timeout).and_then(ready) {
+        Ok(reply) if reply.len() == blob.len() => {
+            for (dest, bytes) in samples.iter_mut().zip(reply.chunks_exact(4)) {
+                *dest = f32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+            }
+            (frames, 0, None)
         }
-        worker.shutdown(timeout);
-        return Ok(FrameSequence {
-            width,
-            height,
-            frames: frames.into_iter().map(Option::unwrap_or_default).collect(),
-        });
+        Ok(reply) => {
+            let msg = format!(
+                "The extension returned {} bytes for a {} byte block",
+                reply.len(),
+                blob.len()
+            );
+            slot.fault();
+            (0, frames, Some(msg))
+        }
+        Err(fault) => {
+            slot.fault();
+            (0, frames, Some(fault.message))
+        }
     }
-    let mut failure: Option<WorkerFault> = None;
-    {
-        let (sender, receiver) = mpsc::channel();
-        std::thread::scope(|scope| {
-            for (slot, range) in stripes.iter().enumerate() {
-                let sender = sender.clone();
-                scope.spawn(move || {
-                    let mut worker = match ExtensionWorker::spawn(&extension.manifest.id) {
-                        Ok(worker) => worker,
-                        Err(fault) => {
-                            let _ = sender.send((slot, Err(fault)));
-                            return;
-                        }
-                    };
-                    if let Err(fault) = open_worker(&mut worker, extension, values, timeout) {
-                        worker.kill();
-                        let _ = sender.send((slot, Err(fault)));
-                        return;
-                    }
-                    let mut produced = Vec::with_capacity(range.len());
-                    for index in range {
-                        match produce_one(
-                            &mut worker,
-                            extension,
-                            *index,
-                            width,
-                            height,
-                            frame_rate,
-                            expected,
-                            timeout,
-                        ) {
-                            Ok(blob) => produced.push((*index, blob)),
-                            Err(fault) => {
-                                worker.kill();
-                                let _ = sender.send((slot, Err(fault)));
-                                return;
-                            }
-                        }
-                    }
-                    worker.shutdown(timeout);
-                    let _ = sender.send((slot, Ok(produced)));
-                });
-            }
-            drop(sender);
-            let mut collected: Vec<Option<Result<Vec<(usize, Vec<u8>)>, WorkerFault>>> =
-                (0..stripes.len()).map(|_| None).collect();
-            while let Ok((slot, produced)) = receiver.recv() {
-                collected[slot] = Some(produced);
-            }
-            for (slot, produced) in collected.into_iter().enumerate() {
-                match produced {
-                    Some(Ok(entries)) => {
-                        for (index, blob) in entries {
-                            frames[index] = Some(blob);
-                        }
-                    }
-                    Some(Err(fault)) => {
-                        if failure.is_none() {
-                            failure = Some(fault);
-                        }
-                    }
-                    None => {
-                        if failure.is_none() {
-                            failure = Some(WorkerFault::new(format!(
-                                "The worker carrying stripe {slot} produced no result"
-                            )));
-                        }
-                    }
-                }
-            }
-        });
-    }
-    if let Some(fault) = failure {
-        return Err(fault);
-    }
-    Ok(FrameSequence {
-        width,
-        height,
-        frames: frames.into_iter().map(Option::unwrap_or_default).collect(),
-    })
 }
 
 /// Asks one worker for one produced frame.
+#[allow(clippy::too_many_arguments)]
 fn produce_one(
     worker: &mut ExtensionWorker,
     extension: &InstalledExtension,
@@ -675,154 +965,12 @@ fn produce_one(
     });
     let blob = ready(worker.call(header, &[], timeout)?)?;
     if blob.len() != expected {
-        worker.kill();
         return Err(WorkerFault::new(format!(
             "The extension produced {} bytes for a {width}x{height} frame",
             blob.len()
         )));
     }
     Ok(blob)
-}
-
-/// Pushes one extension over a block of sound.
-///
-/// A fault never ends the run: the block comes back carrying the samples the
-/// extension did not reach, so the sound a faulty extension should have
-/// changed is left exactly as the user recorded it.
-pub fn apply_audio(
-    extension: &InstalledExtension,
-    values: &BTreeMap<String, f64>,
-    block: &AudioBlock,
-    workers: usize,
-    timeout: Duration,
-) -> AudioOutcome {
-    if block.is_empty() {
-        return AudioOutcome {
-            samples: Vec::new(),
-            applied: 0,
-            bypassed: 0,
-            fault: None,
-        };
-    }
-    let frames = block.len();
-    let stripes = split(frames, workers);
-    if stripes.len() == 1 {
-        return audio_stripe(extension, values, block, &stripes[0], timeout);
-    }
-    let (sender, receiver) = mpsc::channel();
-    let mut collected: Vec<Option<AudioOutcome>> = (0..stripes.len()).map(|_| None).collect();
-    std::thread::scope(|scope| {
-        for (slot, range) in stripes.iter().enumerate() {
-            let sender = sender.clone();
-            scope.spawn(move || {
-                let _ = sender.send((slot, audio_stripe(extension, values, block, range, timeout)));
-            });
-        }
-        drop(sender);
-        while let Ok((slot, produced)) = receiver.recv() {
-            collected[slot] = Some(produced);
-        }
-    });
-    let mut samples = block.samples.clone();
-    let channels = usize::from(block.channels).max(1);
-    let mut applied = 0usize;
-    let mut bypassed = 0usize;
-    let mut fault = None;
-    for (slot, produced) in collected.into_iter().enumerate() {
-        let Some(produced) = produced else {
-            fault
-                .get_or_insert(format!("The worker carrying stripe {slot} produced no result"));
-            bypassed += stripes[slot].len();
-            continue;
-        };
-        for (offset, index) in stripes[slot].iter().enumerate() {
-            for channel in 0..channels {
-                samples[index * channels + channel] = produced.samples[offset * channels + channel];
-            }
-        }
-        applied += produced.applied;
-        bypassed += produced.bypassed;
-        if fault.is_none() {
-            fault = produced.fault;
-        }
-    }
-    AudioOutcome {
-        samples,
-        applied,
-        bypassed,
-        fault,
-    }
-}
-
-/// Runs one contiguous stripe of samples through one worker process.
-fn audio_stripe(
-    extension: &InstalledExtension,
-    values: &BTreeMap<String, f64>,
-    block: &AudioBlock,
-    range: &[usize],
-    timeout: Duration,
-) -> AudioOutcome {
-    let channels = usize::from(block.channels).max(1);
-    let mut samples = vec![0f32; range.len() * channels];
-    for (offset, index) in range.iter().enumerate() {
-        for channel in 0..channels {
-            samples[offset * channels + channel] = block.samples[index * channels + channel];
-        }
-    }
-    let mut outcome = AudioOutcome {
-        samples,
-        applied: 0,
-        bypassed: 0,
-        fault: None,
-    };
-    let mut worker = match ExtensionWorker::spawn(&extension.manifest.id) {
-        Ok(worker) => worker,
-        Err(fault) => {
-            outcome.fault = Some(fault.message);
-            outcome.bypassed = range.len();
-            return outcome;
-        }
-    };
-    if let Err(fault) = open_worker(&mut worker, extension, values, timeout) {
-        worker.kill();
-        outcome.fault = Some(fault.message);
-        outcome.bypassed = range.len();
-        return outcome;
-    }
-    let blob: Vec<u8> = outcome.samples.iter().flat_map(|value| value.to_le_bytes()).collect();
-    let header = json!({
-        "command": "audio",
-        "id": extension.manifest.id,
-        "frames": range.len(),
-        "channels": block.channels,
-        "sample_rate": block.sample_rate,
-        "pts_nanos": i64::try_from(range[0]).unwrap_or(0)
-            * 1_000_000_000
-            / i64::from(block.sample_rate).max(1),
-        "blob": blob.len(),
-    });
-    match worker.call(header, &blob, timeout).and_then(ready) {
-        Ok(reply) if reply.len() == blob.len() => {
-            outcome.samples = unpack_samples(&reply);
-            outcome.applied = 1;
-            worker.shutdown(timeout);
-        }
-        Ok(reply) => {
-            outcome.fault = Some(format!(
-                "The extension returned {} bytes for a {} byte block",
-                reply.len(),
-                blob.len()
-            ));
-            outcome.bypassed = range.len();
-            worker.kill();
-        }
-        Err(fault) => {
-            outcome.fault = Some(fault.message);
-            outcome.bypassed = range.len();
-            worker.kill();
-        }
-    }
-    outcome
 }
 
 /// Reads little-endian float32 samples out of a protocol payload.
@@ -882,11 +1030,7 @@ pub fn run_worker() -> i32 {
 /// Opens the extension a worker was told to host.
 fn open_in_worker(header: &Value) -> (Value, Vec<u8>) {
     let id = header.get("id").and_then(Value::as_str).unwrap_or("");
-    let table = match header
-        .get("payload")
-        .and_then(Value::as_str)
-        .unwrap_or("")
-    {
+    let table = match header.get("payload").and_then(Value::as_str).unwrap_or("") {
         "builtin" => builtin::table(id).and_then(|exported| {
             // SAFETY: the exported table is a static this process owns.
             unsafe { ExtensionTable::read(exported) }
@@ -956,7 +1100,10 @@ fn open_in_worker(header: &Value) -> (Value, Vec<u8>) {
     match table.open(&parameters) {
         Some(Ok(handle)) => {
             WORKER_INSTANCE.with(|slot| *slot.borrow_mut() = Some((handle, table)));
-            (json!({"status":"ready","abi":super::abi::ABI_VERSION}), Vec::new())
+            (
+                json!({"status":"ready","abi":super::abi::ABI_VERSION}),
+                Vec::new(),
+            )
         }
         Some(Err(status)) => (
             json!({"status":"error","message":format!("The extension refused to open with status {status}")}),
@@ -1006,7 +1153,10 @@ fn process_video_in_worker(header: &Value, blob: &[u8]) -> (Value, Vec<u8>) {
         match status {
             Some(status) if status == STATUS_OK => {
                 let index = frame.index;
-                (json!({"status":"ready","index":index}), std::mem::take(&mut pixels))
+                (
+                    json!({"status":"ready","index":index}),
+                    std::mem::take(&mut pixels),
+                )
             }
             Some(status) => (
                 json!({"status":"error","message":format!("The extension returned status {status}")}),
@@ -1030,30 +1180,48 @@ fn process_audio_in_worker(header: &Value, blob: &[u8]) -> (Value, Vec<u8>) {
                 Vec::new(),
             );
         };
-        let frames = header.get("frames").and_then(Value::as_u64).unwrap_or(0) as u32;
+        let frames_u64 = header.get("frames").and_then(Value::as_u64).unwrap_or(0);
         let channels = header.get("channels").and_then(Value::as_u64).unwrap_or(0) as u32;
-        let expected = (channels as usize).max(1) * frames as usize * 4;
-        if blob.len() != expected {
+        let expected = usize::try_from(frames_u64)
+            .ok()
+            .and_then(|f| f.checked_mul((channels as usize).max(1)))
+            .and_then(|s| s.checked_mul(4));
+        if expected != Some(blob.len()) {
             return (
-                json!({"status":"error","message":format!("The worker was handed {} bytes for a {frames} frame block", blob.len())}),
+                json!({"status":"error","message":format!("The worker was handed {} bytes for a {frames_u64} frame block", blob.len())}),
                 Vec::new(),
             );
         }
+        let start_frame = header
+            .get("start_frame")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        let total_frames = header
+            .get("total_frames")
+            .and_then(Value::as_u64)
+            .unwrap_or(frames_u64);
         let mut samples = unpack_samples(blob);
         let audio = DiscExtensionAudio {
             channels,
-            sample_rate: header.get("sample_rate").and_then(Value::as_u64).unwrap_or(0) as u32,
+            sample_rate: header
+                .get("sample_rate")
+                .and_then(Value::as_u64)
+                .unwrap_or(0) as u32,
             format: SAMPLE_FORMAT_FLOAT32,
-            frames: u64::from(frames),
+            frames: frames_u64,
             pts_nanos: header.get("pts_nanos").and_then(Value::as_i64).unwrap_or(0),
             samples: samples.as_mut_ptr().cast_const(),
         };
+        let _stream_guard = builtin::enter_audio_stream_context(start_frame, total_frames);
         // SAFETY: the instance was opened through the table this process holds
         // and the sample buffer outlives the call.
         let status = unsafe { table.process_audio(*handle, &audio) };
         match status {
             Some(status) if status == STATUS_OK => {
-                let encoded: Vec<u8> = samples.iter().flat_map(|value| value.to_le_bytes()).collect();
+                let mut encoded = Vec::with_capacity(samples.len().saturating_mul(4));
+                for sample in &samples {
+                    encoded.extend_from_slice(&sample.to_le_bytes());
+                }
                 (json!({"status":"ready"}), encoded)
             }
             Some(status) => (
@@ -1099,7 +1267,10 @@ fn produce_in_worker(header: &Value) -> (Value, Vec<u8>) {
         match status {
             Some(status) if status == STATUS_OK => {
                 let index = frame.index;
-                (json!({"status":"ready","index":index}), std::mem::take(&mut pixels))
+                (
+                    json!({"status":"ready","index":index}),
+                    std::mem::take(&mut pixels),
+                )
             }
             Some(status) => (
                 json!({"status":"error","message":format!("The extension returned status {status}")}),
