@@ -5,7 +5,7 @@ use crate::{bridge, disc::*, media, native::*, paint::*, queue::*};
 use std::{
     collections::HashSet,
     fs,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, Ordering},
         mpsc::{self, Receiver, Sender},
@@ -122,6 +122,97 @@ impl Drop for MidiListenSession {
     }
 }
 
+/// One cached decoded preview thumbnail in the player strip, paired with its
+/// live R16 host memory reservation and LRU access tick.
+struct CachedPreviewThumbnail {
+    image: crate::playback_preview_thumbnails::LeasedPreviewImage,
+    last_used: u64,
+}
+
+/// The chapter and scrub preview thumbnails the player shows along the
+/// timeline: the set that was generated for the source, a budgeted LRU cache
+/// of decoded images backed by live R16 host memory leases, and the entry the
+/// pointer is on.
+struct PreviewThumbnailStrip {
+    /// The set the player is showing.
+    set: crate::playback_preview_thumbnails::PreviewSet,
+    /// Budgeted LRU cache of decoded preview images, by entry index.
+    images: BTreeMap<usize, CachedPreviewThumbnail>,
+    /// Total packed pixel bytes currently retained across `images`.
+    retained_bytes: usize,
+    /// Monotonic access tick for LRU eviction.
+    access_tick: u64,
+    /// Transient active thumbnail when a single thumbnail fits R16 headroom
+    /// but exceeds a small custom `cache_max_bytes` setting.
+    transient: Option<(usize, CachedPreviewThumbnail)>,
+    /// The entry the pointer is on.
+    hovered: Option<usize>,
+    /// The visible page of chapter preview tiles when the set has more
+    /// chapters than fit across one strip row.
+    chapter_page: usize,
+}
+
+impl PreviewThumbnailStrip {
+    fn new(set: crate::playback_preview_thumbnails::PreviewSet) -> Self {
+        Self {
+            set,
+            images: BTreeMap::new(),
+            retained_bytes: 0,
+            access_tick: 0,
+            transient: None,
+            hovered: None,
+            chapter_page: 0,
+        }
+    }
+
+    /// Total host bytes currently reserved in the shared R16 ledger by this strip.
+    fn leased_bytes(&self) -> usize {
+        let cached = self.images.values().fold(0usize, |sum, entry| {
+            sum.saturating_add(entry.image.leased_bytes())
+        });
+        cached.saturating_add(
+            self.transient
+                .as_ref()
+                .map_or(0, |(_, entry)| entry.image.leased_bytes()),
+        )
+    }
+
+    fn next_tick(&mut self) -> u64 {
+        self.access_tick = self.access_tick.wrapping_add(1);
+        self.access_tick
+    }
+
+    /// Evicts the least-recently-used cached thumbnail, immediately releasing
+    /// its pixel buffer and R16 host memory lease.
+    fn pop_lru(&mut self) -> Option<(usize, CachedPreviewThumbnail)> {
+        let victim = self
+            .images
+            .iter()
+            .min_by_key(|(idx, entry)| (entry.last_used, **idx))
+            .map(|(idx, _)| *idx)?;
+        let removed = self.images.remove(&victim)?;
+        self.retained_bytes = self
+            .retained_bytes
+            .saturating_sub(removed.image.retained_bytes());
+        Some((victim, removed))
+    }
+
+    /// Evicts least-recently-used cached thumbnails until `retained_bytes + incoming_bytes`
+    /// fits within `max_bytes`.
+    fn evict_to_fit(&mut self, max_bytes: Option<u64>, incoming_bytes: u64) {
+        let Some(limit) = max_bytes else {
+            return;
+        };
+        while !self.images.is_empty()
+            && (self.retained_bytes as u64).saturating_add(incoming_bytes) > limit
+        {
+            if self.pop_lru().is_none() {
+                break;
+            }
+        }
+    }
+}
+
 struct App {
     lib:Librarian,
     win: H,
@@ -169,6 +260,8 @@ struct App {
     preview_markers: Option<crate::intro_credits_markers::store::MarkerStore>,
     /// Active interactive viewport control being dragged (scrub playhead or split divider).
     preview_dragging: Option<crate::preview_viewport::Control>,
+    /// The chapter and scrub preview thumbnails the player shows along the timeline.
+    preview_thumbnails: Option<PreviewThumbnailStrip>,
     /// Whether the pointer is currently dragging a time–frequency selection on the spectrogram.
     spectral_dragging: bool,
     /// The crop a peer proposed for the picture on the surface.
@@ -581,6 +674,7 @@ impl App {
             preview_seek: false,
             preview_markers: None,
             preview_dragging: None,
+            preview_thumbnails: None,
             spectral_dragging: false,
             crop: None,
             paused: false,
@@ -1275,6 +1369,7 @@ impl App {
         // names, so a changed document invalidates the cached list.
         self.pro_collections_synced = None;
         self.sync_ab_compare_bool_defaults();
+        self.sync_playback_preview_bool_defaults();
         self.sync_tray_replay_settings();
     }
 
@@ -2043,6 +2138,7 @@ impl App {
         // by hand, so the player can show them and honour the skip policy.
         self.preview_markers = crate::intro_credits_markers::markers_for(&path);
         self.preview_dragging = None;
+        self.load_preview_thumbnails(&path);
         self.paused = false;
         self.ms = 0;
         // Probe native picture geometry, exact rational cadence and duration so
@@ -2448,6 +2544,401 @@ impl App {
             .unwrap_or(false)
     }
 
+    /// One saved playback preview setting, as text.
+    fn preview_thumbnail_setting(key: &str) -> String {
+        let Ok(settings) = crate::engine_cli::runtime_settings() else {
+            return String::new();
+        };
+        settings
+            .get(&format!("playback_preview_thumbnails.{key}"))
+            .ok()
+            .and_then(|value| value.as_text().map(str::to_owned))
+            .unwrap_or_default()
+    }
+
+    /// Reads the preview set that belongs to the open source.
+    ///
+    /// The set is the one the operation generated: the folder and index name
+    /// the saved settings name, or the folder beside the source.
+    fn load_preview_thumbnails(&mut self, source: &Path) {
+        self.preview_thumbnails = None;
+        let output_dir = Self::preview_thumbnail_setting("output_dir");
+        let index_name = Self::preview_thumbnail_setting("index_name");
+        let index_name = if index_name.trim().is_empty() {
+            crate::playback_preview_thumbnails::DEFAULT_INDEX_NAME.to_string()
+        } else {
+            index_name
+        };
+        let set = crate::playback_preview_thumbnails::preview_set(
+            source,
+            Path::new(output_dir.trim()),
+            &index_name,
+        );
+        self.preview_thumbnails = set.map(PreviewThumbnailStrip::new);
+    }
+
+    /// Computes how the player chapter thumbnail strip lays out `total_chapters`
+    /// across the 640 DIP preview viewport width without dropping any chapter.
+    ///
+    /// - `STRIP_W = 640`: matches the 640x360 DIP preview viewport width in `dialogs.rs`.
+    /// - `MIN_TILE_W = 24`: W3C WCAG 2.2 SC 2.5.8 Target Size (Minimum) 24x24 DIP.
+    /// - `NAV_W = 28`: previous/next page button width (>= 24 DIP minimum target).
+    ///
+    /// Returns `(paged, per_page, tiles_x_offset, tiles_width)`.
+    pub(crate) fn preview_chapter_page_layout(total_chapters: usize) -> (bool, usize, i32, i32) {
+        const STRIP_W: i32 = 640;
+        const GAP: i32 = 4;
+        const MIN_TILE_W: i32 = 24;
+        const NAV_W: i32 = 28;
+        let single_row_capacity = ((STRIP_W + GAP) / (MIN_TILE_W + GAP)).max(1) as usize;
+        if total_chapters <= single_row_capacity {
+            (false, total_chapters.max(1), 0, STRIP_W)
+        } else {
+            let tiles_x_offset = NAV_W + GAP;
+            let tiles_width = STRIP_W - 2 * (NAV_W + GAP);
+            let per_page = ((tiles_width + GAP) / (MIN_TILE_W + GAP)).max(1) as usize;
+            (true, per_page, tiles_x_offset, tiles_width)
+        }
+    }
+
+    /// Advances or rewinds the visible page of chapter preview tiles.
+    pub(crate) fn step_preview_chapter_page(&mut self, delta: isize) -> R<()> {
+        let Some(strip) = self.preview_thumbnails.as_mut() else {
+            return Err("No preview set is loaded".into());
+        };
+        let chapter_count = strip
+            .set
+            .entries
+            .iter()
+            .filter(|entry| {
+                entry.kind == crate::playback_preview_thumbnails::PreviewKind::Chapter
+            })
+            .count();
+        let (_, per_page, _, _) = Self::preview_chapter_page_layout(chapter_count);
+        let total_pages = chapter_count.div_ceil(per_page).max(1);
+        let current = strip.chapter_page.min(total_pages - 1);
+        strip.chapter_page = if delta < 0 {
+            current.saturating_sub(delta.unsigned_abs())
+        } else {
+            (current + delta as usize).min(total_pages - 1)
+        };
+        Ok(())
+    }
+
+    /// The preview entry a time falls on, and the chapter it belongs to.
+    fn preview_thumbnail_entry_at(&self, ms: u64) -> Option<usize> {
+        let strip = self.preview_thumbnails.as_ref()?;
+        if strip.set.entries.is_empty() {
+            return None;
+        }
+        let mut chosen = None;
+        for (index, entry) in strip.set.entries.iter().enumerate() {
+            if entry.timestamp_ms <= ms {
+                chosen = Some(index);
+            } else {
+                break;
+            }
+        }
+        chosen.or(Some(0))
+    }
+
+    /// Runtime-configured byte cap for the player preview thumbnail cache
+    /// (`0` selects automatic R16 memory headroom; lifted in YOLO mode).
+    fn preview_thumbnail_cache_max_bytes(&self) -> u64 {
+        if let Ok(Some((_, raw))) =
+            crate::overrides::studio_environment("playback_preview_thumbnails.cache_max_bytes")
+        {
+            if let Ok(v) = raw.trim().parse::<u64>() {
+                return v;
+            }
+        }
+        self.studio_settings
+            .get_u64("playback_preview_thumbnails.cache_max_bytes")
+            .unwrap_or(0)
+    }
+
+    /// Available R16 host memory headroom for the player preview thumbnail
+    /// cache, accounting for all resident modules and concurrent reservations
+    /// outside this thumbnail cache.
+    fn preview_thumbnail_available_headroom(&self, extra_leased_bytes: usize) -> u64 {
+        let status = crate::memory_budget::shared_status();
+        if status.mode.is_yolo()
+            || status.system_ceiling == crate::memory_budget::UNBOUNDED_CEILING
+        {
+            return crate::memory_budget::UNBOUNDED_CEILING;
+        }
+        let strip_leased = self
+            .preview_thumbnails
+            .as_ref()
+            .map_or(0u64, |strip| strip.leased_bytes() as u64)
+            .saturating_add(extra_leased_bytes as u64);
+        let total_reserved = crate::memory_budget::shared_reserved_host_bytes();
+        let other_reserved = total_reserved.saturating_sub(strip_leased);
+        let resident_modules = if status.unified {
+            status.resident_total
+        } else {
+            status.resident_system
+        };
+        status
+            .system_ceiling
+            .saturating_sub(resident_modules.saturating_add(other_reserved))
+    }
+
+    /// Effective byte limit for the player preview thumbnail cache under the
+    /// active R16 policy and `playback_preview_thumbnails.cache_max_bytes`.
+    /// Returns `None` in YOLO mode (software caps lifted while still holding
+    /// live leases and recovering from OS allocation failures).
+    fn preview_thumbnail_effective_limit(&self, extra_leased_bytes: usize) -> Option<u64> {
+        let policy = crate::memory_budget::shared_system_policy();
+        if policy.mode.is_yolo() {
+            return None;
+        }
+        let headroom = self.preview_thumbnail_available_headroom(extra_leased_bytes);
+        let r16_cap = if policy.system_ceiling() == crate::memory_budget::UNBOUNDED_CEILING {
+            None
+        } else {
+            Some(headroom)
+        };
+        let configured = self.preview_thumbnail_cache_max_bytes();
+        match (configured, r16_cap) {
+            (0, r16) => r16,
+            (cfg, Some(r16)) => Some(cfg.min(r16)),
+            (cfg, None) => Some(cfg),
+        }
+    }
+
+    /// Trims cached preview thumbnails when the active R16 policy or runtime
+    /// `cache_max_bytes` setting shrinks.
+    pub(crate) fn enforce_preview_thumbnail_cache_budget(&mut self) {
+        let limit = self.preview_thumbnail_effective_limit(0);
+        let headroom = self.preview_thumbnail_available_headroom(0);
+        let policy = crate::memory_budget::shared_system_policy();
+        if let Some(strip) = self.preview_thumbnails.as_mut() {
+            strip.evict_to_fit(limit, 0);
+            if let Some((_, ref transient)) = strip.transient {
+                let total = (strip.retained_bytes as u64)
+                    .saturating_add(transient.image.retained_bytes() as u64);
+                if !policy.mode.is_yolo()
+                    && policy.system_ceiling() != crate::memory_budget::UNBOUNDED_CEILING
+                    && total > headroom
+                {
+                    strip.transient = None;
+                }
+            }
+        }
+    }
+
+    /// The decoded, R16-leased image of one preview entry, decoded on demand
+    /// and retained inside a budgeted LRU cache without cloning on repaint.
+    pub(crate) fn preview_thumbnail_image(
+        &mut self,
+        index: usize,
+    ) -> Option<&crate::playback_preview_thumbnails::LeasedPreviewImage> {
+        let hit_in_cache = if let Some(strip) = self.preview_thumbnails.as_mut() {
+            if strip.images.contains_key(&index) {
+                let tick = strip.next_tick();
+                if let Some(entry) = strip.images.get_mut(&index) {
+                    entry.last_used = tick;
+                }
+                true
+            } else {
+                false
+            }
+        } else {
+            return None;
+        };
+        if hit_in_cache {
+            self.enforce_preview_thumbnail_cache_budget();
+            if self
+                .preview_thumbnails
+                .as_ref()
+                .is_some_and(|strip| strip.images.contains_key(&index))
+            {
+                return self
+                    .preview_thumbnails
+                    .as_ref()
+                    .and_then(|strip| strip.images.get(&index))
+                    .map(|entry| &entry.image);
+            }
+        }
+        if self
+            .preview_thumbnails
+            .as_ref()
+            .is_some_and(|strip| strip.transient.as_ref().is_some_and(|(idx, _)| *idx == index))
+        {
+            self.enforce_preview_thumbnail_cache_budget();
+            if self
+                .preview_thumbnails
+                .as_ref()
+                .is_some_and(|strip| strip.transient.as_ref().is_some_and(|(idx, _)| *idx == index))
+            {
+                return self
+                    .preview_thumbnails
+                    .as_ref()
+                    .and_then(|strip| strip.transient.as_ref())
+                    .map(|(_, entry)| &entry.image);
+            }
+        }
+
+        let (entry, format, directory, estimated_bytes) = {
+            let strip = self.preview_thumbnails.as_mut()?;
+            strip.transient = None;
+            let entry = strip.set.entries.get(index)?.clone();
+            let est = u64::from(strip.set.width)
+                .saturating_mul(u64::from(strip.set.height))
+                .saturating_mul(std::mem::size_of::<u32>() as u64);
+            (entry, strip.set.format, strip.set.directory.clone(), est)
+        };
+
+        // Proactively evict LRU thumbnails to make room before decoding.
+        let pre_limit = self.preview_thumbnail_effective_limit(0);
+        if let Some(strip) = self.preview_thumbnails.as_mut() {
+            strip.evict_to_fit(pre_limit, estimated_bytes);
+        }
+
+        // Decode with live R16 reservation, evicting LRU thumbnails on budget
+        // pressure before giving up cleanly. If a referenced image file on disk
+        // has become missing, unreadable, or corrupt after load, invalidate the
+        // loaded strip so the player never displays a broken partial set.
+        let decoded = loop {
+            match crate::playback_preview_thumbnails::read_preview_image_leased(
+                &directory,
+                &entry,
+                format,
+            ) {
+                Ok(image) => break image,
+                Err(error)
+                    if error.contains("memory budget")
+                        && self
+                            .preview_thumbnails
+                            .as_mut()
+                            .and_then(PreviewThumbnailStrip::pop_lru)
+                            .is_some() => {}
+                Err(error)
+                    if error.contains("memory budget") || error.contains("cannot allocate") =>
+                {
+                    return None;
+                }
+                Err(_) => {
+                    self.preview_thumbnails = None;
+                    return None;
+                }
+            }
+        };
+
+        let incoming_bytes = decoded.retained_bytes() as u64;
+        let limit = self.preview_thumbnail_effective_limit(decoded.leased_bytes());
+        let headroom = self.preview_thumbnail_available_headroom(decoded.leased_bytes());
+        let policy = crate::memory_budget::shared_system_policy();
+        let strip = self.preview_thumbnails.as_mut()?;
+        strip.evict_to_fit(limit, incoming_bytes);
+        let tick = strip.next_tick();
+        if limit.is_none_or(|cap| (strip.retained_bytes as u64).saturating_add(incoming_bytes) <= cap)
+        {
+            strip.retained_bytes = strip
+                .retained_bytes
+                .saturating_add(decoded.retained_bytes());
+            strip.images.insert(
+                index,
+                CachedPreviewThumbnail {
+                    image: decoded,
+                    last_used: tick,
+                },
+            );
+            strip.images.get(&index).map(|cached| &cached.image)
+        } else if policy.mode.is_yolo()
+            || policy.system_ceiling() == crate::memory_budget::UNBOUNDED_CEILING
+            || (strip.retained_bytes as u64).saturating_add(incoming_bytes) <= headroom
+        {
+            strip.transient = Some((
+                index,
+                CachedPreviewThumbnail {
+                    image: decoded,
+                    last_used: tick,
+                },
+            ));
+            strip.transient.as_ref().map(|(_, cached)| &cached.image)
+        } else {
+            None
+        }
+    }
+
+    /// Follow the pointer along the timeline and show the preview that stands
+    /// for the time under it.
+    ///
+    /// The pointer is read against the scrub bar, so the preview that appears
+    /// is the one the player would show at that moment.
+    pub(crate) fn preview_thumbnail_hover(&mut self, c: &Canvas, x: i32, y: i32) -> bool {
+        if self.page != Page::Preview {
+            return false;
+        }
+        if self.preview_thumbnails.is_none() {
+            return false;
+        }
+        let bar = self.preview_view.row(c).bar;
+        let scrub_grab = crate::preview_viewport::geometry().scrub_grab;
+        let over = bar.w > 0 && bar.grow_vertical(scrub_grab).contains(x, y);
+        let entry = if over {
+            let ms = self.preview_view.transport.position_at(x).ms;
+            self.preview_thumbnail_entry_at(ms)
+        } else {
+            None
+        };
+        let changed = self
+            .preview_thumbnails
+            .as_ref()
+            .map(|strip| strip.hovered != entry)
+            .unwrap_or(false);
+        if let Some(strip) = self.preview_thumbnails.as_mut() {
+            strip.hovered = entry;
+        }
+        if changed {
+            if let Some(index) = entry {
+                self.preview_thumbnail_image(index);
+            }
+        }
+        changed
+    }
+
+    /// Moves the player to the chapter a preview image stands for.
+    pub(crate) fn seek_preview_chapter(&mut self, index: usize) -> R<()> {
+        let (ms, target_page) = {
+            let Some(strip) = self.preview_thumbnails.as_ref() else {
+                return Err("No preview set is loaded".into());
+            };
+            let Some(entry) = strip.set.entries.get(index) else {
+                return Err("That chapter preview is not part of the loaded set".into());
+            };
+            let chapters: Vec<usize> = strip
+                .set
+                .entries
+                .iter()
+                .enumerate()
+                .filter(|(_, item)| {
+                    item.kind == crate::playback_preview_thumbnails::PreviewKind::Chapter
+                })
+                .map(|(idx, _)| idx)
+                .collect();
+            let (_, per_page, _, _) = Self::preview_chapter_page_layout(chapters.len());
+            let page = chapters
+                .iter()
+                .position(|&idx| idx == index)
+                .map(|slot| slot / per_page);
+            (entry.timestamp_ms, page)
+        };
+        if let (Some(strip), Some(page)) = (self.preview_thumbnails.as_mut(), target_page) {
+            strip.chapter_page = page;
+        }
+        self.paused = true;
+        self.preview_view.transport.pause();
+        self.preview_view.transport.seek_ms(ms);
+        self.sync_preview_frame_to_transport();
+        Ok(())
+    }
+
+    /// The position the enabled intro skip holds the playhead at when a frame
+    /// lands at `position_ms`: the end of the intro marker that contains it.
+    /// `None` when the skip policy is off or the file carries no markers.
     /// An explicit A–B selection, like an explicit seek, takes precedence
     /// over automatic navigation. Manual marker jumps remain available.
     fn intro_skip_target(&self, position_ms: u64) -> Option<u64> {
@@ -2556,6 +3047,7 @@ impl App {
                 self.preview_current = None;
             }
         }
+        self.enforce_preview_thumbnail_cache_budget();
     }
 
     fn push_preview_frame(&mut self, mut entry: crate::preview_viewport::CachedPreviewFrame) {

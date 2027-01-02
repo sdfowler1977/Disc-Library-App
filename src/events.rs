@@ -294,6 +294,9 @@ pub fn run(mut skip_disc: Option<&str>, snapshot: Option<&str>, screen: &str) ->
                     {
                         dirty = true;
                     }
+                    if msg.id == 0x200 && a.preview_thumbnail_hover(&c, a.hover.0, a.hover.1) {
+                        dirty = true;
+                    }
                     if msg.id == 0x201 {
                         if a.preview_pointer_press(&c, a.hover.0, a.hover.1)
                             || a.spectral_pointer_press(&c, a.hover.0, a.hover.1)

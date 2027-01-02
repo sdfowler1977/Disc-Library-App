@@ -10327,8 +10327,119 @@ fn operation_tool_scene_collections(entry: &mut V) {
 }
 
 #[inline(never)]
-fn operation_tool_scene_cut(entry: &mut V) {
+fn operation_tool_custom_capture_profiles(entry: &mut V) {
+    entry["inputSchema"]["additionalProperties"] = json!(false);
+    let mut props = serde_json::Map::new();
+    props.insert("input".into(), json!({"type": ["object", "string"]}));
+    props.insert(
+        "action".into(),
+        json!({"type": "string", "enum": crate::custom_capture_profiles::ALL_ACTIONS}),
+    );
+    for text_key in ["profile", "name", "new_name", "source", "output", "path", "directory"] {
+        props.insert(text_key.into(), json!({"type": "string", "minLength": 1}));
+    }
+    for opt_text in ["from_builtin", "description", "endpoint"] {
+        props.insert(opt_text.into(), json!({"type": "string"}));
+    }
+    props.insert(
+        "target".into(),
+        json!({"type": "string", "enum": crate::custom_capture_profiles::TARGET_CHOICES}),
+    );
+    props.insert(
+        "targets".into(),
+        json!({
+            "type": ["array", "string"],
+            "items": {"type": "string", "enum": ["basic", "studio", "streaming"]}
+        }),
+    );
+    props.insert(
+        "container".into(),
+        json!({"type": "string", "enum": crate::custom_capture_profiles::CONTAINERS}),
+    );
+    props.insert(
+        "video_codec".into(),
+        json!({"type": "string", "enum": crate::custom_capture_profiles::VIDEO_CODECS}),
+    );
+    props.insert(
+        "audio_codec".into(),
+        json!({"type": "string", "enum": crate::custom_capture_profiles::AUDIO_CODECS}),
+    );
+    props.insert(
+        "rate_control".into(),
+        json!({"type": "string", "enum": crate::custom_capture_profiles::RATE_CONTROLS}),
+    );
+    props.insert(
+        "preset".into(),
+        json!({"type": "string", "enum": crate::custom_capture_profiles::ENCODER_PRESETS}),
+    );
+    props.insert(
+        "bitstream_profile".into(),
+        json!({"type": "string", "enum": crate::custom_capture_profiles::BITSTREAM_PROFILES}),
+    );
+    props.insert(
+        "scaling_mode".into(),
+        json!({"type": "string", "enum": crate::custom_capture_profiles::SCALING_MODES}),
+    );
+    props.insert(
+        "scaling_filter".into(),
+        json!({"type": "string", "enum": crate::custom_capture_profiles::SCALING_FILTERS}),
+    );
+    props.insert(
+        "fps_mode".into(),
+        json!({"type": "string", "enum": crate::custom_capture_profiles::FPS_MODES}),
+    );
+    props.insert(
+        "frame_timing".into(),
+        json!({"type": "string", "enum": crate::custom_capture_profiles::FRAME_TIMINGS}),
+    );
+    props.insert(
+        "stream_protocol".into(),
+        json!({"type": "string", "enum": crate::custom_capture_profiles::STREAM_PROTOCOLS}),
+    );
+    props.insert(
+        "resource_mode".into(),
+        json!({"type": "string", "enum": ["auto", "standard", "performance", "yolo"]}),
+    );
+    for nonneg_key in [
+        "bitrate_kbps",
+        "max_bitrate_kbps",
+        "keyframe_interval_sec",
+        "width",
+        "height",
+        "audio_bitrate_kbps",
+        "workers",
+        "batch_frames",
+        "audio_packet_batch",
+    ] {
+        props.insert(nonneg_key.into(), json!({"type": "integer", "minimum": 0}));
+    }
+    props.insert(
+        "stream_connect_timeout_ms".into(),
+        json!({"type": "integer", "minimum": 1}),
+    );
+    props.insert(
+        "digest_buffer_bytes".into(),
+        json!({"type": "integer", "minimum": 1}),
+    );
+    // No schema ceiling on quality/bframes: the per-codec quantizer range is
+    // enforced at runtime (custom_capture_profiles::video_quality_limits).
+    props.insert("quality".into(), json!({"type": "integer", "minimum": 0}));
+    props.insert("bframes".into(), json!({"type": "integer", "minimum": 0}));
+    props.insert("fps_num".into(), json!({"type": "integer", "minimum": 1}));
+    props.insert("fps_den".into(), json!({"type": "integer", "minimum": 1}));
+    // Per-codec sample-rate rules (ISO/IEC 14496-3 Table 1.18 for AAC-LC,
+    // ATSC A/52 Table 4.1 for AC-3) are enforced at runtime; PCM/FLAC/Vorbis
+    // accept any positive rate.
+    props.insert("audio_sample_rate_hz".into(), json!({"type": "integer", "minimum": 1}));
+    props.insert("audio_channels".into(), json!({"type": ["string", "integer"]}));
+    props.insert("audio_bit_depth".into(), json!({"type": "integer", "enum": [16, 24]}));
+    props.insert("overwrite".into(), json!({"type": "boolean"}));
+    props.insert("force".into(), json!({"type": "boolean"}));
+    entry["inputSchema"]["properties"] = V::Object(props);
+}
 
+#[inline(never)]
+fn operation_tool_scene_cut(entry: &mut V) {
                 entry["inputSchema"]["additionalProperties"] = json!(false);
                 entry["inputSchema"]["properties"] = json!({
                     "input": {"type": ["object", "string"]},
@@ -13361,6 +13472,7 @@ static OPERATION_TOOL_SCHEMAS: &[(&str, fn(&mut V))] = &[
     ("layout_scaling", operation_tool_layout_scaling),
     ("studio_compositor", operation_tool_studio_compositor),
     ("scene_collections", operation_tool_scene_collections),
+    (crate::custom_capture_profiles::OPERATION, operation_tool_custom_capture_profiles),
     ("scene_cut", operation_tool_scene_cut),
     ("intro_credits_markers", operation_tool_intro_credits_markers),
     ("beat_analysis", operation_tool_beat_analysis),
@@ -13683,6 +13795,11 @@ impl App for Desktop {
             crate::engine_cli::sync_memory_budget_settings()?;
             let merged = crate::engine_cli::operation_fields(k, x, false)?;
             return crate::tga_sequence::operation_with_cancel(&merged, Some(cancel));
+        }
+        if k == "playback_preview_thumbnails" {
+            crate::engine_cli::sync_memory_budget_settings()?;
+            let merged = crate::engine_cli::operation_fields(k, x, false)?;
+            return crate::engine_cli::playback_preview_thumbnails_operation(&merged, Some(cancel));
         }
         if cancel.load(std::sync::atomic::Ordering::Relaxed) {
             return Err("Cancelled".into());
