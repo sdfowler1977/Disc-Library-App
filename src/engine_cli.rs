@@ -9366,6 +9366,9 @@ fn operation_defaults_inner(
     if name == "audio_stereo_widening" {
         crate::stereo_media::validate_defaults(&values)?;
     }
+    if name == "ircam_audio_import" {
+        crate::ircam_audio_import::validate_defaults(&values)?;
+    }
     if name == "au_import" {
         crate::au_import::validate_defaults(&values)?;
     }
@@ -10306,6 +10309,10 @@ pub fn operation_cancellable(
             let x = operation_input(name, input, false)?;
             crate::composition_outputs::operation(&x, Some(cancel))
         }
+        "ircam_audio_import" => {
+            let x = operation_input(name, input, false)?;
+            crate::ircam_audio_import::operation(&x, cancel)
+        }
         "combing_detection" => {
             sync_memory_budget_settings()?;
             let x = operation_input(name, input, false)?;
@@ -10653,6 +10660,10 @@ pub(crate) fn gui_generation_loss(
 
 pub(crate) fn stereo_panel_defaults() -> R<Value> {
     merged_operation_fields("audio_stereo_widening", &json!({}), true, true)
+}
+
+pub(crate) fn ircam_panel_defaults() -> R<Value> {
+    merged_operation_fields("ircam_audio_import", &json!({}), true, true)
 }
 
 pub(crate) fn keyframe_panel_defaults() -> R<Value> {
@@ -11296,6 +11307,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
                 | "audio_vibrato"
                 | "audio_phaser"
                 | "audio_stereo_widening"
+                | "ircam_audio_import"
                 | "audio_tremolo"
                 | "au_import"
                 | "media_version_grouping"
@@ -12847,6 +12859,9 @@ fn run_operation_inner(
         }
         "au_import" => crate::au_import::operation(&x),
         "audio_stereo_widening" => crate::stereo_media::operation(
+            &x, &std::sync::atomic::AtomicBool::new(false),
+        ),
+        "ircam_audio_import" => crate::ircam_audio_import::operation(
             &x, &std::sync::atomic::AtomicBool::new(false),
         ),
         "audio_tremolo" => {
