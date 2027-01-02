@@ -11711,6 +11711,128 @@ fn operation_tool_audio_track_splitter(entry: &mut V) {
 }
 
 #[inline(never)]
+fn operation_tool_audio_stem_separation(entry: &mut V) {
+    entry["inputSchema"]["additionalProperties"] = json!(false);
+    entry["inputSchema"]["properties"] = json!({
+        "action": {
+            "type": "string",
+            "enum": ["analyze", "separate", "voice_isolate", "status"]
+        },
+        "input": {"type": ["string", "object"], "minLength": 1},
+        "output_dir": {"type": "string", "minLength": 1},
+        "stems": {
+            "type": "array",
+            "items": {
+                "type": "string",
+                "enum": crate::audio_stem_separation::STEM_CHOICES
+            }
+        },
+        "stem_mode": {
+            "type": "string",
+            "enum": crate::audio_stem_separation::STEM_MODE_CHOICES
+        },
+        "output_format": {
+            "type": "string",
+            "enum": crate::audio_stem_separation::OUTPUT_FORMAT_CHOICES
+        },
+        "output_bit_depth": {
+            "type": "integer",
+            "minimum": 8,
+            "maximum": 32
+        },
+        "output_float": {"type": "boolean"},
+        "bitrate_kbps": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 2304
+        },
+        "fft_size": {
+            "type": "integer",
+            "minimum": 2
+        },
+        "hop_size": {
+            "type": "integer",
+            "minimum": 1
+        },
+        "window": {
+            "type": "string",
+            "enum": crate::audio_stem_separation::WINDOW_CHOICES
+        },
+        "kaiser_beta": {
+            "type": "number",
+            "minimum": 0.0
+        },
+        "mask_strength": {
+            "type": "number",
+            "exclusiveMinimum": 0.0
+        },
+        "hpss_time_width": {
+            "type": "integer",
+            "minimum": 1
+        },
+        "hpss_freq_width": {
+            "type": "integer",
+            "minimum": 1
+        },
+        "voice_band_low_hz": {
+            "type": "number",
+            "minimum": 0.0
+        },
+        "voice_band_high_hz": {
+            "type": "number",
+            "exclusiveMinimum": 0.0
+        },
+        "voice_center_weight": {
+            "type": "number",
+            "minimum": 0.0
+        },
+        "voice_tonality_weight": {
+            "type": "number",
+            "minimum": 0.0
+        },
+        "residual_share": {
+            "type": "number",
+            "minimum": 0.0,
+            "maximum": 1.0
+        },
+        "bass_band_low_hz": {
+            "type": "number",
+            "minimum": 0.0
+        },
+        "bass_band_high_hz": {
+            "type": "number",
+            "exclusiveMinimum": 0.0
+        },
+        "repetition_separation": {"type": "boolean"},
+        "repetition_max_lag": {
+            "type": "integer",
+            "minimum": 1
+        },
+        "repetition_weight": {
+            "type": "number",
+            "minimum": 0.0,
+            "maximum": 1.0
+        },
+        "stem_template": {"type": "string", "minLength": 1},
+        "stem_peak_normalize": {"type": "boolean"},
+        "stem_peak_target": {
+            "type": "number",
+            "exclusiveMinimum": 0.0,
+            "maximum": 1.0
+        },
+        "write_tags": {"type": "boolean"},
+        "stream_block_samples": {
+            "type": "integer",
+            "minimum": 0
+        },
+        "workers": {
+            "type": "integer",
+            "minimum": 0
+        }
+    });
+}
+
+#[inline(never)]
 fn operation_tool_music_video_rip(entry: &mut V) {
 
                 entry["inputSchema"]["additionalProperties"] = json!(false);
@@ -13169,6 +13291,7 @@ static OPERATION_TOOL_SCHEMAS: &[(&str, fn(&mut V))] = &[
     ("dlna", operation_tool_dlna),
     ("delivery_presets", operation_tool_delivery_presets),
     ("audio_track_splitter", operation_tool_audio_track_splitter),
+    ("audio_stem_separation", operation_tool_audio_stem_separation),
     ("music_video_rip", operation_tool_music_video_rip),
     ("spectral_audio_editor", operation_tool_spectral_audio_editor),
     ("audio_fingerprint", operation_tool_audio_fingerprint),
