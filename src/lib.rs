@@ -18,7 +18,9 @@ pub mod sdi_config;
 pub mod sdi_widgets;
 pub mod projector_limits;
 pub mod denoise_grain;
+pub mod delivery_presets;
 pub mod streaming_outputs;
+pub mod composition_outputs;
 pub mod simulcast_failover;
 pub mod stream_health;
 pub mod jpeg;
@@ -31,18 +33,23 @@ pub mod studio_mixer_widgets;
 pub mod studio_shell;
 pub mod scene_transitions;
 pub mod timeline_edl;
+pub mod teleprompter_overlay;
 pub mod nested_sequences;
 pub mod multicam_sync;
 pub mod quality_guard;
 pub mod generation_loss;
 pub mod video_filters;
+pub mod faded_color_restoration;
 pub mod combing_detection;
 pub mod planar_video;
 pub mod video_stabilizer;
+pub mod lip_sync;
 pub mod studio_audio_mixer;
+pub mod studio_compositor;
 pub mod proxy_smartrender;
 pub mod time_remap;
 pub mod frame_interpolation;
+pub mod keyframe_restoration;
 pub mod keyframe_motion;
 pub mod interchange_atoms;
 pub mod legacy_intake;
@@ -54,6 +61,8 @@ pub mod live_chapter_markers;
 pub mod midi_control;
 pub mod midi_file;
 pub mod media_organizer;
+pub mod media_versions;
+pub mod actor_director_search_core;
 pub mod library_export;
 pub mod library_playlists;
 pub mod media_hub;
@@ -61,7 +70,11 @@ pub mod cover_art;
 pub mod audials_autotag;
 pub mod motion_graphics;
 pub mod audio_codecs;
+pub mod audio_bitcrusher;
+pub mod replay_gain;
 pub mod audio_restoration;
+pub mod audio_declipping;
+pub mod audio_dereverberation;
 pub mod live_voice_chain;
 pub mod audio_waveform_editor;
 pub mod spectral_editor_defaults;
@@ -72,9 +85,11 @@ pub mod audio_ducking;
     pub mod audio_tremolo;
 pub mod audio_vibrato;
 pub mod radio_recorder;
+pub mod radio_song_history;
 pub mod broadcast_capture;
 pub mod desktop_audio_loopback;
 pub mod captions_engine;
+pub mod subtitle_search;
 pub mod teletext_subtitles;
 pub mod chroma_key;
 pub mod cd_rip;
@@ -91,6 +106,9 @@ pub mod hdr_color;
 pub mod hdr_metadata;
 pub mod color_scopes;
 pub mod halftone_print;
+pub mod privacy_pixelation;
+pub mod oil_paint;
+pub mod posterize_effect;
 pub mod kaleidoscope;
 pub mod tilt_shift;
 pub mod motion_blur;
@@ -102,6 +120,7 @@ pub mod source_scroll_filter;
 pub mod pgs_subtitles;
 pub mod ui_font;
 pub mod premiere_ingest;
+pub mod playback_loops;
 pub mod radiance_hdr;
 #[path = "legacy_footage"]
 mod hevc_root {
@@ -140,6 +159,10 @@ pub mod media_pipeline {
     pub mod containers;
     #[path = "deinterlace.rs"]
     pub mod deinterlace;
+    #[path = "vc3_mezzanine.rs"]
+    pub mod vc3_mezzanine;
+    #[path = "vc3_tables.rs"]
+    pub mod vc3_tables;
     #[path = "dnxhr_tables.rs"]
     pub(crate) mod dnxhr_tables;
     #[path = "dv.rs"]
@@ -148,6 +171,8 @@ pub mod media_pipeline {
     pub mod ffv1;
     #[path = "flv1.rs"]
     pub mod flv1;
+    #[path = "flv_audio.rs"]
+    pub mod flv_audio;
     #[path = "h264.rs"]
     pub mod h264;
     #[path = "h264_cabac.rs"]
@@ -266,6 +291,7 @@ pub mod title_set;
 pub mod scene_collections;
 pub mod web_page;
 pub mod text_input;
+pub mod copy_repair;
 
 /// Resolve shortcut profiles identically for live controls and media edits.
 /// Run actions in engine order so a macro delay separates the actual actions.

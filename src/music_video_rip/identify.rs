@@ -139,7 +139,7 @@ pub(super) fn from_tags(path: &Path, catalog_dir: Option<&Path>, tags: &TrackTag
 
 /// The tags a recording carries inside itself, read from container headers
 /// without loading full media payloads into memory.
-pub(super) fn read_tags(path: &Path) -> R<TrackTags> {
+pub fn read_tags(path: &Path) -> R<TrackTags> {
     let Some(format) = super::detect_file_format(path) else {
         std::fs::File::open(path).map_err(|e| format!("Cannot open {}: {e}", path.display()))?;
         return Ok(TrackTags::default());

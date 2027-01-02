@@ -1515,6 +1515,21 @@ fn collection_action_fields(action: &str) -> &'static [&'static str] {
     }
 }
 
+/// Resolve the file paths belonging to one named library collection under
+/// `root` without requiring a JSON envelope.
+pub(crate) fn collection_item_paths(root: &Path, name: &str) -> R<Vec<PathBuf>> {
+    let root = collection_root(&root.display().to_string())?;
+    let document = load_collection_document(&root)?;
+    let index = collection_by_name(&document, name).ok_or_else(|| {
+        format!("portable_device_transfer: no library collection is named {name:?}")
+    })?;
+    Ok(document.collections[index]
+        .items
+        .iter()
+        .map(|item| root.join(&item.path))
+        .collect())
+}
+
 /// Apply one collection action through the same path used by command-line,
 /// served request and native operation-panel calls.
 pub(crate) fn collection_operation(input: &V) -> R<V> {

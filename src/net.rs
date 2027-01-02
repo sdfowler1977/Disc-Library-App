@@ -196,6 +196,19 @@ pub trait App: Send + Sync + 'static {
         }
         self.dispatch(method, args)
     }
+    /// Streaming variant of [`App::dispatch_cancellable`] that emits
+    /// incremental result events before returning the final response object.
+    fn dispatch_streaming(
+        &self,
+        method: &str,
+        args: &V,
+        cancel: &AtomicBool,
+        on_event: &mut dyn FnMut(&V) -> R<()>,
+    ) -> R<V> {
+        let result = self.dispatch_cancellable(method, args, cancel)?;
+        on_event(&json!({"event": "summary", "payload": result}))?;
+        Ok(result)
+    }
     fn output(&self, job: &str) -> R<PathBuf>;
     /// Which interoperability endpoints this app serves, in MCP, ACP and A2A
     /// order. The listener checks this per request, so an endpoint that is
@@ -458,7 +471,7 @@ fn enrich_tool_source_scroll(_name: &str, props: &mut V) {
 fn enrich_tool_bonus_extras(_name: &str, props: &mut V) {
 
                 props["titles"] = json!({"type":"array","items":{"type":"integer","minimum":1}});
-            
+
 }
 
 #[inline(never)]
@@ -485,7 +498,7 @@ fn enrich_tool_preview_viewport(_name: &str, props: &mut V) {
                         {"type":"integer","minimum":disc_library::preview_media_io::MIN_PREVIEW_DECODE_CHUNK_BYTES}
                     ]
                 });
-            
+
 }
 
 #[inline(never)]
@@ -504,7 +517,7 @@ fn enrich_tool_dvd_remote(_name: &str, props: &mut V) {
                     "Negotiated remote contract revision ({:?})",
                     disc_library::dvd_remote::SUPPORTED_CONTRACT_VERSIONS
                 ));
-            
+
 }
 
 #[inline(never)]
@@ -523,7 +536,7 @@ fn enrich_tool_dvd_nav(_name: &str, props: &mut V) {
                 props["button"] = json!({"type":"integer","minimum":0});
                 props["state"] = json!({"type":"string","enum":["selected","activated","plain"]});
                 props["subtitle"] = json!({"type":["integer","null"]});
-            
+
 }
 
 #[inline(never)]
@@ -532,7 +545,12 @@ fn enrich_tool_timeline_edl(_name: &str, props: &mut V) {
                 props["source_path"] = json!({"type":"string"});
                 props["sources"] = json!({"type":["object","array"]});
                 props["text"] = json!({"type":"string","format":"multiline"});
-            
+
+}
+
+#[inline(never)]
+fn enrich_tool_teleprompter_overlay(_name: &str, props: &mut V) {
+    props["text"] = json!({"type":"string","format":"multiline","minLength":0});
 }
 
 #[inline(never)]
@@ -549,7 +567,7 @@ fn enrich_tool_nested_sequences(_name: &str, props: &mut V) {
                 props["carry_effects"] = json!({"type":"boolean"});
                 props["mix_audio"] = json!({"type":"boolean"});
                 props["follow_source_length"] = json!({"type":"boolean"});
-            
+
 }
 
 #[inline(never)]
@@ -559,7 +577,7 @@ fn enrich_tool_qoi_sequence(_name: &str, props: &mut V) {
                 // An edit decision list spans lines, so the timeline text is
                 // a multiline string rather than a single one.
                 props["text"] = json!({"type":"string","format":"multiline"});
-            
+
 }
 
 #[inline(never)]
@@ -570,7 +588,7 @@ fn enrich_tool_bmp_sequence(_name: &str, props: &mut V) {
                     json!({"type":"object","additionalProperties":{"type":"string"}});
                 props["output"] = json!({"type":"string"});
                 props["timeline_text"] = json!({"type":"string","format":"multiline"});
-            
+
 }
 
 #[inline(never)]
@@ -579,7 +597,7 @@ fn enrich_tool_farbfeld_sequence(_name: &str, props: &mut V) {
                 props["sources"] =
                     json!({"type":"object","additionalProperties":{"type":"string"}});
                 props["timeline_text"] = json!({"type":"string","format":"multiline"});
-            
+
 }
 
 #[inline(never)]
@@ -612,7 +630,7 @@ fn enrich_tool_dds_sequence(_name: &str, props: &mut V) {
                 props["memory_budget_mb"] = json!({"type":"integer","minimum":0});
                 props["folder"] = json!({"type":"string"});
                 props["output"] = json!({"type":"string"});
-            
+
 }
 
 #[inline(never)]
@@ -631,7 +649,7 @@ fn enrich_tool_sgi_rgb_sequence(_name: &str, props: &mut V) {
                 props["sources"] =
                     json!({"type":"object","additionalProperties":{"type":"string"}});
                 props["timeline_text"] = json!({"type":"string","format":"multiline"});
-            
+
 }
 
 #[inline(never)]
@@ -640,7 +658,7 @@ fn enrich_tool_cineon_sequence_export(_name: &str, props: &mut V) {
                 props["sources"] = json!({"type":["object","array"]});
                 props["text"] = json!({"type":"string","format":"multiline"});
                 props["text_file"] = json!({"type":"string"});
-            
+
 }
 
 #[inline(never)]
@@ -648,7 +666,7 @@ fn enrich_tool_video_filters(_name: &str, props: &mut V) {
 
                 props["source_path"] = json!({"type":"string"});
                 props["effects"] = json!({"type":"array","items":{"type":"object"}});
-            
+
 }
 
 #[inline(never)]
@@ -659,7 +677,7 @@ fn enrich_tool_chroma_key(_name: &str, props: &mut V) {
                 props["key_colors"] =
                     json!({"type":"array","items":{"type":"string","minLength":1}});
                 props["bitrate_kbps"] = json!({"type":"integer","minimum":1});
-            
+
 }
 
 #[inline(never)]
@@ -668,7 +686,7 @@ fn enrich_tool_capture_playbooks(_name: &str, props: &mut V) {
                 props["source_path"] = json!({"type":"string"});
                 props["limits"] = json!({"type":"object"});
                 props["text"] = json!({"type":"string","format":"multiline"});
-            
+
 }
 
 #[inline(never)]
@@ -676,7 +694,7 @@ fn enrich_tool_transport_srt(_name: &str, props: &mut V) {
 
                 props["source_path"] = json!({"type":"string"});
                 props["passphrase"] = json!({"type":"string","writeOnly":true,"minLength":0});
-            
+
 }
 
 #[inline(never)]
@@ -689,7 +707,7 @@ fn enrich_tool_multicam_sync(name: &str, props: &mut V) {
                 props["media"] = json!({"type":"boolean"});
                 props["format"] = json!({"type":"string"});
                 props["bitrate_kbps"] = json!({"type":"integer","minimum":0});
-            
+
 }
 
 #[inline(never)]
@@ -714,7 +732,7 @@ fn enrich_tool_spherical_video(_name: &str, props: &mut V) {
                         "bezier_y2":{"type":"number"}
                     }
                 }});
-            
+
 }
 
 #[inline(never)]
@@ -727,7 +745,7 @@ fn enrich_tool_studio_audio_mixer(_name: &str, props: &mut V) {
                 props["minimum_gain_db"] = json!({"type":"number"});
                 props["maximum_gain_db"] = json!({"type":"number"});
                 props["tracks"] = json!({"type":"array","items":{"type":"object"}});
-            
+
 }
 
 #[inline(never)]
@@ -741,7 +759,7 @@ fn enrich_tool_audio_restoration(_name: &str, props: &mut V) {
                 props["maximum_gain_db"] = json!({"type":"number"});
                 props["track"] = json!({"type":"integer","minimum":0});
                 props["downmix"] = json!({"type":"boolean"});
-            
+
 }
 
 #[inline(never)]
@@ -757,14 +775,14 @@ fn enrich_tool_hotkey_macros(_name: &str, props: &mut V) {
                 props["source_name"] = json!({"type":"string"});
                 props["save_path"] = json!({"type":"string"});
                 props["persist"] = json!({"type":"boolean"});
-            
+
 }
 
 #[inline(never)]
 fn enrich_tool_proxy_smartrender(_name: &str, props: &mut V) {
 
                 props["source_path"] = json!({"type":"string"});
-            
+
 }
 
 #[inline(never)]
@@ -774,7 +792,7 @@ fn enrich_tool_timecode_slate(_name: &str, props: &mut V) {
                     json!({"type":"integer","minimum":0,"maximum":u32::MAX});
                 props["quality"] = json!({"type":"integer","minimum":0,"maximum":51});
                 props["gop"] = json!({"type":"integer","minimum":0,"maximum":u32::MAX});
-            
+
 }
 
 #[inline(never)]
@@ -787,7 +805,7 @@ fn enrich_tool_interchange_atoms(_name: &str, props: &mut V) {
                 props["rate"] = json!({"type":["string","number"]});
                 props["timecode_rate"] = json!({"type":["string","number"]});
                 props["bitrate_kbps"] = json!({"type":"integer","minimum":0});
-            
+
 }
 
 #[inline(never)]
@@ -804,7 +822,7 @@ fn enrich_tool_media_organizer(_name: &str, props: &mut V) {
                 props["apply"] = json!({"type":"boolean"});
                 props["undo"] = json!({"type":"boolean"});
                 props["directory"] = json!({"type":"string"});
-            
+
 }
 
 #[inline(never)]
@@ -816,7 +834,7 @@ fn enrich_tool_audio_visualization(_name: &str, props: &mut V) {
                 props["fft_size"]["minimum"] = json!(64);
                 props["h264_crf"]["maximum"] = json!(51);
                 props["audio_track"]["minimum"] = json!(1);
-            
+
 }
 
 #[inline(never)]
@@ -824,7 +842,7 @@ fn enrich_tool_capture_studio_widgets(_name: &str, props: &mut V) {
 
                 props["state"] = json!({"type":"object"});
                 props["live"] = json!({"type":"object"});
-            
+
 }
 
 #[inline(never)]
@@ -845,7 +863,7 @@ fn enrich_tool_motion_graphics(_name: &str, props: &mut V) {
                 props["end_y"] = json!({"type":"number"});
                 props["start_opacity"] = json!({"type":"number"});
                 props["end_opacity"] = json!({"type":"number"});
-            
+
 }
 
 #[inline(never)]
@@ -858,21 +876,21 @@ fn enrich_tool_render_queue(_name: &str, props: &mut V) {
                 props["persistent"] = json!({"type":"boolean"});
                 props["preset"] = json!({"type":["string","object"]});
                 props["ignore_suffixes"] = json!({"type":["string","array"]});
-            
+
 }
 
 #[inline(never)]
 fn enrich_tool_drive_watch(_name: &str, props: &mut V) {
 
                 props["cancel_job"] = json!({"type":"integer","minimum":0});
-            
+
 }
 
 #[inline(never)]
 fn enrich_tool_disc_identify(_name: &str, props: &mut V) {
 
                 props["volume_label"] = json!({"type":"string","minLength":0});
-            
+
 }
 
 #[inline(never)]
@@ -886,7 +904,7 @@ fn enrich_tool_codec_widgets(_name: &str, props: &mut V) {
                 props["height"] = json!({"type":"integer","minimum":0});
                 props["frame_rate"] = json!({"type":"integer","minimum":0});
                 props["bitrate_kbps"] = json!({"type":"integer","minimum":0});
-            
+
 }
 
 #[inline(never)]
@@ -894,7 +912,7 @@ fn enrich_tool_vhs_calibration(_name: &str, props: &mut V) {
 
                 props["delay_limit"] = json!({"type":"integer","minimum":1});
                 props["setup"] = json!({"type":"number","minimum":0.0,"maximum":100.0});
-            
+
 }
 
 #[inline(never)]
@@ -910,7 +928,7 @@ fn enrich_tool_vhs_restore(_name: &str, props: &mut V) {
                 props["hum_harmonics"] = json!({"type":"integer","minimum":0,"maximum":4});
                 props["click_threshold"] = json!({"type":"number","minimum":1.5,"maximum":12.0});
                 props["workers"] = json!({"type":"integer","minimum":0,"maximum":256});
-            
+
 }
 
 static ENRICH_TOOL_PATCHERS: &[(&str, fn(&str, &mut V))] = &[
@@ -920,6 +938,7 @@ static ENRICH_TOOL_PATCHERS: &[(&str, fn(&str, &mut V))] = &[
     ("dvd_remote", enrich_tool_dvd_remote),
     ("dvd_nav", enrich_tool_dvd_nav),
     ("timeline_edl", enrich_tool_timeline_edl),
+    ("teleprompter_overlay", enrich_tool_teleprompter_overlay),
     ("nested_sequences", enrich_tool_nested_sequences),
     ("qoi_sequence", enrich_tool_qoi_sequence),
     ("bmp_sequence", enrich_tool_bmp_sequence),
@@ -1001,6 +1020,7 @@ pub(crate) fn enrich_tool(entry: &mut V) {
                 | "layout_scaling"
                 | "restore_presets"
                 | "recording_pause"
+                | "delivery_presets"
                 | "color_scopes"
                 | "caption_burn_in"
                 | "clip_color_match"
@@ -1020,6 +1040,7 @@ pub(crate) fn enrich_tool(entry: &mut V) {
                 | "spectral_audio_editor"
                 | "audio_fingerprint"
                 | "radio_recorder"
+                | "radio_song_history"
                 | "podcast_manager"
                 | "recording_recovery_prompt"
                 | "audials_autotag"
@@ -1036,13 +1057,23 @@ pub(crate) fn enrich_tool(entry: &mut V) {
                 | "spoken_language"
                 | "motion_tracking_masks"
                 | "loudness_normalizer"
+                | "replay_gain_tagging"
+                | "audio_declipping"
                 | "audio_phaser"
                 | "audio_reverb"
+                | "audio_dereverberation"
                 | "audio_vibrato"
                 | "audio_stereo_widening"
+                | "ircam_audio_import"
                 | "surround_upmix"
+                | "flanger_effect"
                 | "library_export"
+                | "media_version_grouping"
+                | "library_tag_naming"
+                | "portable_device_transfer"
+                | "composition_outputs"
                 | "library_search"
+                | "actor_director_tag_search"
                 | "media_metadata"
                 | "live_voice_chain"
                 | "iso_archive"
@@ -1064,6 +1095,7 @@ pub(crate) fn enrich_tool(entry: &mut V) {
             let kind = parts.next().unwrap_or_default();
             match key {
                 "controls" if name == "photo_slideshow" => continue,
+                "keyframes" if name == "privacy_pixelation" => continue,
                 "images" if name == "photo_slideshow" => {
                     props[key] = json!({"type":"array","minItems":1,"items":{"oneOf":[
                         {"type":"string","minLength":1},
@@ -1076,6 +1108,9 @@ pub(crate) fn enrich_tool(entry: &mut V) {
                 "bindings_file" => props["bindings"] = json!({"type":"object"}),
                 "ignore_suffixes" => props[key] = json!({"type":"array","items":{"type":"string"}}),
                 "sources" if name == "legacy_intake" => {
+                    props[key] = json!({"type":"array","items":{"type":"string","minLength":1}})
+                }
+                "sources" if name == "subtitle_alignment" => {
                     props[key] = json!({"type":"array","items":{"type":"string","minLength":1}})
                 }
                 _ => props[key] = match kind {
@@ -1389,7 +1424,7 @@ pub(crate) fn normalize_operation(name: &str, args: &V) -> R<V> {
     let folded: &[&str] = match name {
         "vhs_restore" => &["field_order", "deinterlace"],
         "vhs_calibration" => &["levels"],
-        "library_catalog" | "whep_studio" | "library_search" => &["action"],
+        "library_catalog" | "whep_studio" | "library_search" | "actor_director_tag_search" => &["action"],
         "sdi_input" => &["action", "key_fill_mode", "timecode_source", "timecode_drop_frame", "pixel_format"],
         "per_app_audio" => &["action", "format", "mode", "audio_source", "match_priority", "channel_layout"],
         _ => &[],
@@ -1453,6 +1488,14 @@ fn operation_payload(name: &str, args: &V) -> R<V> {
     match input {
         V::Object(_) => Ok(input.clone()),
         V::String(text) => {
+            if name == "delivery_presets"
+                && (text.is_empty()
+                    || text
+                        .chars()
+                        .any(|c| c.is_control() && !matches!(c, '\n' | '\r' | '\t')))
+            {
+                return Err("Invalid input".into());
+            }
             check_no_duplicate_keys(text.as_bytes())?;
             serde_json::from_str::<serde_json::Map<String,V>>(text)
                 .map(V::Object).map_err(|e| format!("Invalid {name} input: {e}"))
@@ -1467,6 +1510,30 @@ fn command(a: &dyn App, k: &str, x: &V) -> R<V> {
 
 fn command_with_cancel(a: &dyn App, k: &str, x: &V, cancel: Option<&AtomicBool>) -> R<V> {
     command_checked_with_cancel(a, k, x, cancel).map_err(|(_, message)| message)
+}
+
+fn command_streaming_with_cancel(
+    a: &dyn App,
+    k: &str,
+    x: &V,
+    cancel: &AtomicBool,
+    on_event: &mut dyn FnMut(&V) -> R<()>,
+) -> Result<V, (i64, String)> {
+    let t = catalog_for_command(a, k, x)
+        .into_iter()
+        .find(|t| t["name"] == k)
+        .ok_or((-32602, "Unknown tool".to_owned()))?;
+    let schema = &t["inputSchema"];
+    let _args = x
+        .as_object()
+        .ok_or((-32602, "Expected an argument object".to_owned()))?;
+    let request = normalize_operation(k, x).map_err(|e| (-32602, e))?;
+    let direct = &schema["oneOf"][1]["properties"]["input"]["anyOf"][0];
+    let contract = if direct.is_object() { direct } else { schema };
+    validation::validate(contract, &request, k)
+        .map_err(|e| (-32602, a.operation_error(k, &request, e)))?;
+    a.dispatch_streaming(k, &request, cancel, on_event)
+        .map_err(|e| (-32602, e))
 }
 
 pub(crate) fn command_checked(a: &dyn App, k: &str, x: &V) -> Result<V, (i64, String)> {
@@ -1521,7 +1588,32 @@ fn command_checked_with_cancel(
         if d.is_null() {
             return Err((-32602, format!("Unknown {k} field '{key}'")));
         }
-        let ok = matches_schema_type(d, v);
+        let ok = if (k == "delivery_presets"
+            && matches!(key.as_str(), "catalog" | "preset" | "overrides" | "input"))
+            || (matches!(k, "settings_set" | "settings.set")
+                && key == "value"
+                && matches!(
+                    args.get("key").and_then(V::as_str),
+                    Some(
+                        "delivery_presets"
+                            | "delivery_presets.catalog"
+                            | "delivery_presets.overrides"
+                    )
+                ))
+        {
+            let min_len = d.get("minLength").and_then(V::as_u64).unwrap_or(1) as usize;
+            let max_len = d.get("maxLength").and_then(V::as_u64).map(|n| n as usize);
+            let json_text_ok = v.as_str().is_some_and(|s| {
+                s.len() >= min_len
+                    && max_len.is_none_or(|limit| s.len() <= limit)
+                    && !s
+                        .chars()
+                        .any(|c| c.is_control() && !matches!(c, '\n' | '\r' | '\t'))
+            });
+            json_text_ok || matches_schema_type(d, v)
+        } else {
+            matches_schema_type(d, v)
+        };
         let enum_ok = d["enum"].as_array().is_none_or(|choices| {
             choices.contains(v)
                 || (k == "scene_collections"
@@ -3107,7 +3199,10 @@ fn serve(
         return a.studio_socket(s, nonce, &data[start..], live);
     }
     let len = get("Content-Length").parse::<usize>().unwrap_or(0);
-    let rpc_body = matches!(req.path, Some("/mcp" | "/acp" | "/a2a")) && req.method == Some("POST");
+    let rpc_body = matches!(
+        req.path,
+        Some("/mcp" | "/acp" | "/a2a" | "/stream/actor_director_tag_search")
+    ) && req.method == Some("POST");
     if (!rpc_body && len > 6 * 1024 * 1024) || !get("Transfer-Encoding").is_empty() {
         return reply(
             &mut s,
@@ -3283,10 +3378,169 @@ fn serve(
                 _ => {}
             }
         }
+        let accept = get("accept");
+        if accept.contains("text/event-stream")
+            && !accept.contains("application/json")
+            && call["jsonrpc"] == "2.0"
+        {
+            let stream_target = if call["method"] == "tools/call"
+                && call["params"]["name"] == "actor_director_tag_search"
+            {
+                Some((
+                    true,
+                    call["params"]
+                        .get("arguments")
+                        .cloned()
+                        .unwrap_or_else(|| json!({})),
+                ))
+            } else if call["method"] == "actor_director_tag_search" {
+                Some((
+                    false,
+                    call.get("params").cloned().unwrap_or_else(|| json!({})),
+                ))
+            } else {
+                None
+            };
+            if let Some((is_tool_call, args)) = stream_target {
+                let id = call.get("id").cloned().unwrap_or(V::Null);
+                let inflight = state.mcp_begin_request(&id);
+                write!(
+                    s,
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\nCache-Control: no-store\r\n\r\n"
+                )
+                .s()?;
+                let outcome = command_streaming_with_cancel(
+                    a,
+                    "actor_director_tag_search",
+                    &args,
+                    inflight.flag(),
+                    &mut |event| {
+                        let note = json!({
+                            "jsonrpc": "2.0",
+                            "method": "notifications/progress",
+                            "params": event,
+                        });
+                        write!(s, "event: message\ndata: {note}\n\n").s()?;
+                        s.flush().s()?;
+                        Ok(())
+                    },
+                );
+                let final_msg = match outcome {
+                    Ok(result) if is_tool_call => json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": {
+                            "content": [{"type": "text", "text": result.to_string()}],
+                            "structuredContent": result,
+                            "isError": false
+                        }
+                    }),
+                    Ok(result) => json!({"jsonrpc": "2.0", "id": id, "result": result}),
+                    Err((_, message)) if is_tool_call => json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": {
+                            "content": [{"type": "text", "text": message}],
+                            "isError": true
+                        }
+                    }),
+                    Err((code, message)) => json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "error": {"code": code, "message": message}
+                    }),
+                };
+                write!(s, "event: message\ndata: {final_msg}\n\n").s()?;
+                s.flush().s()?;
+                return Ok(());
+            }
+        }
         return match rpc_with_state(a, Some(state), &call) {
             None => reply(&mut s, "202 Accepted", "", b""),
             Some(x) => reply(&mut s, "200 OK", &reply_headers, x.to_string().as_bytes()),
         };
+    }
+    if path == "/stream/actor_director_tag_search" {
+        if !endpoint_served(a, endpoints, 0) {
+            return reply(
+                &mut s,
+                "404 Not Found",
+                json,
+                br#"{"error":"The MCP endpoint is switched off"}"#,
+            );
+        }
+        if method != "POST" {
+            return reply(&mut s, "405 Method Not Allowed", "Allow: POST\r\n", b"");
+        }
+        let params = match serde_json::from_slice::<V>(&b) {
+            Ok(x) => x,
+            Err(_) => {
+                return reply(
+                    &mut s,
+                    "400 Bad Request",
+                    json,
+                    br#"{"error":"Invalid JSON request body"}"#,
+                )
+            }
+        };
+        if let Err(dup_err) = check_no_duplicate_keys(&b) {
+            return reply(
+                &mut s,
+                "400 Bad Request",
+                json,
+                json!({"error": dup_err}).to_string().as_bytes(),
+            );
+        }
+        let sse = get("accept").contains("text/event-stream");
+        let cancel = AtomicBool::new(false);
+        let content_type = if sse {
+            "text/event-stream"
+        } else {
+            "application/x-ndjson"
+        };
+        let mut started = false;
+        let run = command_streaming_with_cancel(
+            a,
+            "actor_director_tag_search",
+            &params,
+            &cancel,
+            &mut |event| {
+                if !started {
+                    write!(
+                        s,
+                        "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nConnection: close\r\nCache-Control: no-store\r\n\r\n"
+                    )
+                    .s()?;
+                    started = true;
+                }
+                if sse {
+                    let ev_name = event["event"].as_str().unwrap_or("message");
+                    write!(s, "event: {ev_name}\ndata: {event}\n\n").s()?;
+                } else {
+                    writeln!(s, "{event}").s()?;
+                }
+                s.flush().s()?;
+                Ok(())
+            },
+        );
+        if let Err((_, message)) = run {
+            if !started {
+                return reply(
+                    &mut s,
+                    "400 Bad Request",
+                    json,
+                    json!({"error": message}).to_string().as_bytes(),
+                );
+            }
+            let err_event = json!({"event": "error", "error": message});
+            if sse {
+                let _ = write!(s, "event: error\ndata: {err_event}\n\n");
+            } else {
+                let _ = writeln!(s, "{err_event}");
+            }
+            let _ = s.flush();
+        }
+        return Ok(());
     }
     if path == "/acp" || path == "/a2a" {
         let acp = path == "/acp";

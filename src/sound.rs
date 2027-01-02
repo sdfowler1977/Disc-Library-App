@@ -17,7 +17,7 @@ use serde_json::{json, Value};
 use std::path::Path;
 
 mod remap;
-pub(crate) use remap::validate_remap_options;
+pub(crate) use remap::{validate_remap_options, KeyframeMotionConvolver};
 
 fn field<'a>(x: &'a Value, key: &str) -> Result<&'a str, String> {
     let raw = x

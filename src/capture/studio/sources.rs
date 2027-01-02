@@ -400,6 +400,7 @@ pub trait FrameSource {
 /// that last released picture on screen until a newer timestamp becomes due,
 /// so color backdrops and still layers never disappear under a global delay.
 pub struct DelayedFrameSource {
+    delay_policy: Option<std::sync::Arc<crate::private_data_redaction::Policy>>,
     inner: Box<dyn FrameSource>,
     buffer: RenderDelayBuffer<Frame>,
     // Declared before `last_released_lease` so the held frame frees its heap
@@ -413,6 +414,7 @@ impl DelayedFrameSource {
     /// Wrap a source so its pictures can be held back.
     pub fn new(inner: Box<dyn FrameSource>) -> Self {
         Self {
+            delay_policy: None,
             inner,
             buffer: RenderDelayBuffer::new(RenderDelaySpec::disabled()),
             last_released: None,
@@ -508,6 +510,14 @@ impl FrameSource for DelayedFrameSource {
             self.clear_last_released();
             return self.inner.read_frame_at(pts_ms);
         }
+        // A newly protected desktop window may have moved since capture.
+        // Never replay an older unprotected picture across a policy change.
+        let policy = crate::private_data_redaction::live()?;
+        if policy.enabled && self.delay_policy.as_ref().is_none_or(|old| !std::sync::Arc::ptr_eq(old, &policy)) {
+            self.buffer.clear();
+            self.clear_last_released();
+        }
+        self.delay_policy = Some(policy);
         self.enforce_last_released_budget();
         // Take the source's newest picture and hold it back until it is due.
         let incoming = self.inner.read_frame()?;
@@ -600,6 +610,14 @@ impl ScrollingFrameSource {
 impl FrameSource for ScrollingFrameSource {
     fn read_frame(&mut self) -> R<Option<Frame>> {
         self.inner.read_frame()
+    }
+
+    fn set_render_delay(&mut self, spec: &RenderDelaySpec) -> bool {
+        self.inner.set_render_delay(spec)
+    }
+
+    fn render_delay_report(&self, source: &str) -> Option<RenderDelayReport> {
+        self.inner.render_delay_report(source)
     }
 
     fn read_frame_at(&mut self, pts_ms: u64) -> R<Option<Frame>> {
@@ -2797,7 +2815,7 @@ impl FrameSource for ImageFrameSource {
 }
 
 /// 5x7 crisp monochrome bitmap glyph rows (top to bottom, 5 LSB bits, bit 4 = left).
-pub(super) fn glyph_5x7(ch: char) -> [u8; 7] {
+pub(crate) fn glyph_5x7(ch: char) -> [u8; 7] {
     match ch {
         ' ' => [0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00],
         '!' => [0x04, 0x04, 0x04, 0x04, 0x04, 0x00, 0x04],
@@ -3744,6 +3762,7 @@ pub struct GameCaptureSource {
     mock_backend: Option<Box<dyn FrameSource>>,
     bgra_buf: Vec<u8>,
     last_frame: Option<Frame>,
+    frame_policy: Option<Arc<crate::private_data_redaction::Policy>>,
     last_emit: Option<Instant>,
     budget: StudioBudgetGuard,
 }
@@ -3777,6 +3796,7 @@ impl GameCaptureSource {
             mock_backend: None,
             bgra_buf: Vec::new(),
             last_frame: None,
+            frame_policy: None,
             last_emit: None,
             budget,
         }
@@ -3875,6 +3895,24 @@ impl GameCaptureSource {
     }
 
     fn post_process_frame(&mut self, w: u32, h: u32, mut bgra: Vec<u8>, pts_ms: u64) -> R<Frame> {
+        if let Some(policy) = self.frame_policy.as_ref().filter(|p| p.enabled) {
+            let mut original = Frame::from_bgra(w, h, pts_ms, bgra)?;
+            match &self.current_target {
+                Some(ResolvedGameTarget::Window(window)) => {
+                    policy.layer(&mut original, &window.id.to_string())?;
+                }
+                None => {
+                    if let GameCaptureMode::SpecificWindow(id) = &self.mode {
+                        policy.layer(&mut original, id)?;
+                    }
+                }
+                Some(ResolvedGameTarget::Display { .. }) => {}
+            }
+            if self.options.force_scaling.is_some() {
+                policy.source_text(&mut original)?;
+            }
+            bgra = original.bgra;
+        }
         if !self.options.allow_transparency {
             for px in bgra.chunks_exact_mut(4) {
                 px[3] = 255;
@@ -3901,6 +3939,12 @@ impl GameCaptureSource {
 
 impl FrameSource for GameCaptureSource {
     fn read_frame(&mut self) -> R<Option<Frame>> {
+        let policy = crate::private_data_redaction::live()?;
+        if self.frame_policy.as_ref().is_none_or(|old| !Arc::ptr_eq(old, &policy)) {
+            self.last_frame = None;
+            self.last_emit = None;
+            self.frame_policy = Some(policy.clone());
+        }
         if let Some(limit_fps) = self.options.limit_framerate {
             if limit_fps > 0 {
                 let min_gap = Duration::from_millis((1000 / u64::from(limit_fps)).max(1));
@@ -3927,6 +3971,7 @@ impl FrameSource for GameCaptureSource {
 
         #[cfg(windows)]
         if let Some(ref mut gpu) = self.direct_gpu {
+            let positions = policy.observe();
             let (ew, eh) = gpu.dimensions();
             if ew >= 2 && eh >= 2 {
                 self.budget.resize(u64::from(ew) * u64::from(eh) * 4)?;
@@ -3936,8 +3981,12 @@ impl FrameSource for GameCaptureSource {
                     let bytes = u64::from(w) * u64::from(h) * 4;
                     self.budget.resize(bytes)?;
                     let pts_ms = self.clock.load(Ordering::Relaxed);
-                    let pixels = self.bgra_buf[..bytes as usize].to_vec();
-                    return self.post_process_frame(w, h, pixels, pts_ms).map(Some);
+                    let mut frame = Frame::from_bgra(w, h, pts_ms, self.bgra_buf[..bytes as usize].to_vec())?;
+                    let target = self.current_target.as_ref().ok_or("No capture target")?;
+                    if let ResolvedGameTarget::Display { rect, .. } = target {
+                        policy.desktop(&mut frame, *rect, None, &positions, &policy.observe())?;
+                    }
+                    return self.post_process_frame(w, h, frame.bgra, pts_ms).map(Some);
                 }
                 Ok(None) => return Ok(self.last_frame.clone()),
                 Err(_) => {
@@ -5047,8 +5096,46 @@ mod tests {
 }
 
 #[cfg(test)]
+fn page_fixture_budget() -> crate::memory_budget::LocalBudgetGuard {
+    use crate::memory_budget::{enter_local_config, BudgetConfig, ResourceMode};
+    // These tiny local pages exercise scheduler behavior. Use the same
+    // zero-byte reserve as the MP4 reader fixtures, retaining Standard
+    // capacity accounting and actual allocation errors.
+    let mut config = BudgetConfig::new(ResourceMode::Standard);
+    config.reserve = Some(0);
+    enter_local_config(config)
+}
+
+#[test]
+fn page_refresh_and_nested_jobs_inherit_only_the_request_budget() {
+    use crate::memory_budget::local_config;
+    use crate::web_page::scheduler::{run_batch, submit_background};
+
+    let before = local_config();
+    let guard = page_fixture_budget();
+    let expected = local_config();
+    let jobs = ["stylesheet", "image", "frame"];
+    let observed = submit_background(None, move || {
+        (
+            local_config(),
+            run_batch(None, jobs.to_vec(), |_| local_config()),
+        )
+    });
+    drop(guard);
+    assert_eq!(local_config(), before);
+    // Use the Standard page fetch deadline (10,000 ms).
+    let timeout = Duration::from_millis(crate::web_page::DEFAULT_FETCH_TIMEOUT_MS);
+    let (page, resources) = observed.recv_timeout(timeout).unwrap();
+    assert_eq!(page, expected);
+    assert_eq!(resources, vec![expected; jobs.len()]);
+    let next = submit_background(None, local_config);
+    assert_eq!(next.recv_timeout(timeout).unwrap(), before);
+}
+
+#[cfg(test)]
 #[test]
 fn web_page_refresh_survives_failure_and_recovers() {
+    let _budget = page_fixture_budget();
     let path = std::env::temp_dir().join(format!("page-refresh-{}.html",std::process::id()));
     let write = |color: &str| std::fs::write(&path, format!("<body style='background:{color}'></body>")).unwrap();
     write("red");
@@ -5079,6 +5166,7 @@ fn web_page_refresh_survives_failure_and_recovers() {
 #[cfg(test)]
 #[test]
 fn web_page_fps_controls_studio_refresh_cadence() {
+    let _budget = page_fixture_budget();
     let path = std::env::temp_dir().join(format!(
         "page-fps-cadence-{}.html",
         std::process::id()
@@ -5206,8 +5294,26 @@ fn web_page_fps_controls_studio_refresh_cadence() {
     let _ = std::fs::remove_file(&path);
 }
 
+// Reading an idle source can start its next refresh. Poll only the requests
+// submitted for this round, even when an earlier result is already stale.
+#[cfg(test)]
+fn poll_refresh_round(sources: &mut [WebPageFrameSource]) -> bool {
+    for source in sources.iter_mut().filter(|s| s.pending.is_some()) {
+        source.read_frame().unwrap();
+    }
+    sources.iter().any(|s| s.pending.is_some())
+}
+
 #[test]
 fn multiple_web_page_sources_share_scheduler_instead_of_spawning_per_source() {
+    // The spawn counter covers every page in the process. Keep all eight
+    // sources concurrent on one scheduler without counting unrelated pages.
+    super::with_private_process(check_shared_page_scheduler);
+}
+
+#[cfg(test)]
+fn check_shared_page_scheduler() {
+    let _budget = page_fixture_budget();
     use std::time::SystemTime;
     let suffix = SystemTime::now()
         .duration_since(SystemTime::UNIX_EPOCH)
@@ -5259,20 +5365,16 @@ fn multiple_web_page_sources_share_scheduler_instead_of_spawning_per_source() {
     }
 
     let deadline = Instant::now() + Duration::from_secs(10);
-    loop {
-        let mut any_pending = false;
-        for src in &mut sources {
-            src.read_frame().unwrap();
-            if src.pending.is_some() {
-                any_pending = true;
-            }
-        }
-        if !any_pending {
-            break;
-        }
+    while poll_refresh_round(&mut sources) {
         assert!(Instant::now() < deadline, "scheduled refreshes timed out");
         thread::sleep(Duration::from_millis(2));
     }
+
+    // Deterministically simulate a poll delayed beyond the source cadence.
+    for source in &mut sources {
+        source.rendered_at = stale;
+    }
+    assert!(!poll_refresh_round(&mut sources));
 
     let after = crate::web_page::scheduler::stats();
     assert!(
@@ -5292,6 +5394,7 @@ fn multiple_web_page_sources_share_scheduler_instead_of_spawning_per_source() {
 
 #[test]
 fn concurrent_resource_bearing_web_page_refreshes_do_not_deadlock() {
+    let _budget = page_fixture_budget();
     use std::time::SystemTime;
     let suffix = SystemTime::now()
         .duration_since(SystemTime::UNIX_EPOCH)
@@ -5403,17 +5506,7 @@ fn concurrent_resource_bearing_web_page_refreshes_do_not_deadlock() {
         }
 
         let deadline = Instant::now() + Duration::from_secs(10);
-        loop {
-            let mut any_pending = false;
-            for src in &mut sources {
-                src.read_frame().unwrap();
-                if src.pending.is_some() {
-                    any_pending = true;
-                }
-            }
-            if !any_pending {
-                break;
-            }
+        while poll_refresh_round(&mut sources) {
             assert!(
                 Instant::now() < deadline,
                 "concurrent resource-bearing refreshes deadlocked or timed out on round {round}"

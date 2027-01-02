@@ -196,7 +196,7 @@ impl App {
             });
         let (track_count, audio_tracks) = self.mcp.studio_audio_snapshot();
         self.pro_solo_tracks = self.mcp.studio_solo_tracks_snapshot().into_iter().collect();
-        let (track_levels, scope_luma, scope_chroma, scope_audio, live_program_frame, _vcam_live_status) =
+        let (track_levels, scope_luma, scope_chroma, scope_audio, live_program_frame, _vcam_live_status, loudness_meters) =
             self.mcp.studio_live_telemetry();
         if let Some(index) = self.mcp.preview_index().filter(|&i| i < scenes.len()) {
             self.pro_preview_scene = index;
@@ -397,7 +397,7 @@ impl App {
             let right_w = full_w - pad_w - gap;
             self.draw_macro_pad_pane(c, left, dock_y, pad_w, dock_total_h);
             let mix_h = (dock_total_h - gap) / 2;
-            self.draw_pro_audio_mixer_dock(c, left + pad_w + gap, dock_y, right_w, mix_h, track_count, &audio_tracks, &track_levels);
+            self.draw_pro_audio_mixer_dock(c, left + pad_w + gap, dock_y, right_w, mix_h, track_count, &audio_tracks, &track_levels, &loudness_meters);
             self.draw_pro_controls_dock(
                 c,
                 left + pad_w + gap,
@@ -419,7 +419,7 @@ impl App {
             let right_w = full_w - nle_w - gap;
             self.draw_pro_nle_color_dock(c, left, dock_y, nle_w, dock_total_h);
             let mix_h = (dock_total_h - gap) / 2;
-            self.draw_pro_audio_mixer_dock(c, left + nle_w + gap, dock_y, right_w, mix_h, track_count, &audio_tracks, &track_levels);
+            self.draw_pro_audio_mixer_dock(c, left + nle_w + gap, dock_y, right_w, mix_h, track_count, &audio_tracks, &track_levels, &loudness_meters);
             self.draw_pro_controls_dock(
                 c,
                 left + nle_w + gap,
@@ -456,7 +456,7 @@ impl App {
         // Dock 2: SOURCES & LAYERS
         self.draw_pro_sources_dock(c, x_sources, dock_y, w_sources, docks_h, &layers);
         // Dock 3: AUDIO MIXER (with live broadcast PPM meters)
-        self.draw_pro_audio_mixer_dock(c, x_mixer, dock_y, w_mixer, docks_h, track_count, &audio_tracks, &track_levels);
+        self.draw_pro_audio_mixer_dock(c, x_mixer, dock_y, w_mixer, docks_h, track_count, &audio_tracks, &track_levels, &loudness_meters);
         // Dock 4: TRANSITIONS, ENCODE & BROADCAST CONTROLS
         self.draw_pro_controls_dock(
             c,
@@ -618,6 +618,9 @@ impl App {
         layer_sig: usize,
     ) -> Option<crate::screen_capture::frame::Frame> {
         let key = (scene_index, layer_sig);
+        if crate::private_data_redaction::live().ok()?.enabled {
+            self.pro_scene_frame_cache.clear();
+        }
         if let Some(frame) = self.pro_scene_frame_cache.get(&key) {
             return Some(frame.clone());
         }
@@ -690,11 +693,12 @@ impl App {
 
         let mut presented_picture = false;
         if is_program {
-            let p = self.viewport.present(
-                c,
-                crate::preview_viewport::Rect::new(vp_x + 1, vp_y + 1, vp_w - 2, vp_h - 2),
-            );
-            presented_picture = p.picture;
+            if crate::private_data_redaction::live().is_ok_and(|p| !p.enabled) {
+                presented_picture = self.viewport.present(
+                    c,
+                    crate::preview_viewport::Rect::new(vp_x + 1, vp_y + 1, vp_w - 2, vp_h - 2),
+                ).picture;
+            }
             if !presented_picture {
                 if let Some(live_frame) = live_program_frame {
                     presented_picture = c.blit_bgra_fit(
@@ -1013,6 +1017,7 @@ impl App {
         track_count: u64,
         tracks: &[(u64, bool, f64)],
         track_levels: &std::collections::BTreeMap<u64, (f32, f32)>,
+        loudness_meters: &std::collections::BTreeMap<u64, crate::planner::LiveLoudnessReading>,
     ) {
         let target_lufs = self.studio_settings.get_float("audio.target_lufs").unwrap_or(-23.0);
         let (lufs_badge, lufs_col) = match track_levels.get(&1).copied() {
@@ -1020,7 +1025,7 @@ impl App {
                 let db = (20.0 * lvl.log10()).clamp(-60.0, 0.0);
                 (format!("{db:+.1} LUFS"), GREEN)
             }
-            _ => (format!("TARGET {target_lufs:.0} LUFS"), SOFT),
+            _ => (format!("{target_lufs:.0} LUFS"), SOFT),
         };
         let body = c.dock_pane(
             x,
@@ -1034,8 +1039,14 @@ impl App {
         let ix = x + 8;
         let iw = w - 16;
 
+        if let Some(source) = self.pro_loudness_source.clone() {
+            self.draw_loudness_controls(c, ix, body + 3, iw, &source);
+            return;
+        }
         let foot_h = 30;
-        let row_h = 70;
+        // Studio dock geometry (docs/live-loudness.md): add one 16 px
+        // reading line to the 70 px strip. Program is track 1, inputs follow.
+        let row_h = if loudness_meters.is_empty() { 70 } else { 86 };
         let visible_rows = ((y + h - foot_h - body - 4) / row_h).max(1) as usize;
         let pages = tracks.len().div_ceil(visible_rows).max(1);
         self.pro_mixer_page = self.pro_mixer_page.min(pages - 1);
@@ -1051,10 +1062,7 @@ impl App {
         let preview_peak = if monitoring_muted {
             0.0
         } else {
-            self.preview_audio
-                .recent_peak
-                .load(std::sync::atomic::Ordering::Relaxed) as f32
-                / 32768.0
+            self.preview_audio.recent_peak as f32 / 32768.0
         };
         let any_solo = !self.pro_solo_tracks.is_empty();
         let any_input_solo = self.pro_solo_tracks.iter().any(|&t| t >= 2);
@@ -1087,8 +1095,28 @@ impl App {
             });
             let bal_cfg = balance_map.get(&track_id).copied().unwrap_or_default();
             let db_label = format!("{:+.1} dB", gain_db);
-            c.txt(ix, ry + 1, iw - 146, &format!("T{track_id} {track_name}"), 11, true, if eff_muted { MUTED } else { WHITE });
-            c.text(ix + iw - 144, ry + 1, 56, 15, &db_label, 11, false, if gain_db > 0.0 { AMBER } else { SOFT }, 2);
+            // The live loudness filter's input and output meters, when this
+            // track's source runs the filter. Green once the output holds the
+            // target; soft while it is still moving or the block is silent.
+            let loudness = loudness_meters.get(&track_id);
+            let badge = loudness.map(|reading| {
+                let fmt = |value: Option<f64>| match value {
+                    Some(v) if v.is_finite() => format!("{v:+.1}"),
+                    _ => "-".to_owned(),
+                };
+                format!("IN {} OUT {} LUFS", fmt(reading.input_lufs), fmt(reading.output_lufs))
+            });
+            // Reserve the 56 px gain badge and a 6 px gap. Text width
+            // cannot be negative when the dock is narrower than the badge.
+            c.txt(ix, ry + 1, (iw - 62).max(0), &format!("T{track_id} {track_name}"), 11, true, if eff_muted { MUTED } else { WHITE });
+            c.text(ix + iw - 56, ry + 1, 56, 15, &db_label, 11, false, if gain_db > 0.0 { AMBER } else { SOFT }, 2);
+            if let (Some(text), Some(reading)) = (&badge, loudness) {
+                // EBU R 128 live programme tolerance is ±1 LU.
+                let on_target = reading.output_lufs.is_some_and(|out| (out - reading.target_lufs).abs() <= 1.0);
+                let color = if reading.bypass { AMBER } else if on_target { GREEN } else { SOFT };
+                let suffix = if reading.bypass { "Bypass".to_string() } else { format!("Target {:.1}", reading.target_lufs) };
+                c.txt(ix, ry + 68, iw, &format!("{text}   {suffix}"), 11, false, color);
+            }
 
             // Real segmented broadcast PPM meter bar: strictly measured signal only (0.0 when idle).
             let (lvl, pk) = if eff_muted {
@@ -1102,11 +1130,16 @@ impl App {
             } else {
                 (0.0f32, 0.0f32)
             };
-            let meter_w = (iw - 116).max(60);
+            let bx = ix + iw - 112;
+            let meter_w = if track_id > 1 {
+                self.btn(c, bx - 58, ry + 14, 54, 24, &format!("pro:loudness:{track_id}"), "LUFS", if loudness.is_some() { 2 } else { 0 });
+                iw - 174
+            } else {
+                iw - 116
+            };
             c.meter_h(ix, ry + 17, meter_w, 18, lvl, pk, eff_muted);
 
             // Precision dB steppers + Mute / Solo controls (>= 24x24)
-            let bx = ix + meter_w + 4;
             self.btn(c, bx, ry + 14, 24, 24, &format!("pro:gain_dn:{track_id}"), "-", 0);
             self.btn(c, bx + 28, ry + 14, 24, 24, &format!("pro:gain_up:{track_id}"), "+", 0);
             self.btn(c, bx + 56, ry + 14, 26, 24, &format!("pro:mute:{track_id}"), "M", if muted { 4 } else { 0 });
@@ -1205,6 +1238,115 @@ impl App {
         self.btn(c, ix + iw - 124, fy, 64, 24, "cfg:open_audio", "Audio", 0);
         self.btn(c, ix + iw - 56, fy, 26, 24, if self.pro_mixer_page > 0 { "pro:mix_prev" } else { "" }, "<", 0);
         self.btn(c, ix + iw - 26, fy, 26, 24, if self.pro_mixer_page + 1 < pages { "pro:mix_next" } else { "" }, ">", 0);
+    }
+
+    fn source_filter_document(&self) -> R<serde_json::Value> {
+        let text = self.studio_settings.get_text("audio.source_filters_json").map_err(|e| e.to_string())?;
+        if text.trim().is_empty() {
+            Ok(serde_json::json!({}))
+        } else {
+            serde_json::from_str(&text).map_err(|e| e.to_string())
+        }
+    }
+
+    fn draw_loudness_controls(&mut self, c: &mut Canvas, x: i32, y: i32, w: i32, source: &str) {
+        let filters = self.source_filter_document().unwrap_or_default();
+        let cfg = &filters[source];
+        let enabled = cfg["loudness_enabled"].as_bool().unwrap_or(false);
+        let bypass = cfg["loudness_bypass"].as_bool().unwrap_or(false);
+        c.txt(x, y + 4, w - 60, &format!("LUFS · {source}"), 12, true, WHITE);
+        self.btn(c, x + w - 56, y, 56, 24, "pro:loudness:done", "Back", 0);
+        let half = (w - 4) / 2;
+        self.btn(c, x, y + 25, half, 24, "pro:loudness:enabled", if enabled { "Enabled" } else { "Off" }, if enabled { 2 } else { 0 });
+        self.btn(c, x + half + 4, y + 25, half, 24, "pro:loudness:bypass", "Bypass", if bypass { 4 } else { 0 });
+        for (i, (field, label, unit, default)) in [
+            ("target_lufs", "Target", "LUFS", -23.0),
+            ("ceiling_dbtp", "Ceiling", "dBTP", -1.0),
+            ("response_ms", "Response", "ms", 400.0),
+        ].into_iter().enumerate() {
+            let row = y + 51 + i as i32 * 25;
+            let value = cfg[format!("loudness_{field}")].as_f64().unwrap_or(default);
+            c.txt(x, row + 4, w - 64, &format!("{label}  {value:.1} {unit}"), 11, false, SOFT);
+            self.btn(c, x + w - 60, row, 28, 24, &format!("pro:loudness:{field}:-"), "-", 0);
+            self.btn(c, x + w - 28, row, 28, 24, &format!("pro:loudness:{field}:+"), "+", 0);
+        }
+        let layout = cfg["loudness_channel_positions"]
+            .as_array()
+            .map(|positions| format!("{} speaker positions", positions.len()))
+            .unwrap_or_else(|| "standard channel layout".into());
+        c.txt(x, y + 130, w - 112, &format!("Layout · {layout}"), 11, false, SOFT);
+        self.btn(
+            c,
+            x + w - 108,
+            y + 126,
+            108,
+            24,
+            "cfg:open_audio",
+            "Layout",
+            0,
+        );
+        if let Some(context) = cfg["loudness_render_context"].as_object() {
+            let configuration = context
+                .get("loudspeaker_configuration")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("unknown configuration");
+            let algorithm = context
+                .get("rendering_algorithm")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("unknown method");
+            c.txt(
+                x,
+                y + 155,
+                w,
+                &format!("Rendered · {configuration} · {algorithm}"),
+                10,
+                false,
+                MUTED,
+            );
+        }
+    }
+
+    fn loudness_action(&mut self, action: &str) -> R<()> {
+        if action == "done" {
+            self.pro_loudness_source = None;
+            return Ok(());
+        }
+        let mut filters = self.source_filter_document()?;
+        if let Ok(track) = action.parse::<u64>() {
+            let source = self.mcp.studio_filter_key(track);
+            let alias = format!("track:{track}");
+            self.pro_loudness_source = Some(if filters.get(&source).is_some() {
+                source
+            } else if source == "desktop" && filters.get("track:1").is_some() {
+                "track:1".into()
+            } else if filters.get(&alias).is_some() {
+                alias
+            } else {
+                source
+            });
+            return Ok(());
+        }
+        let source = self.pro_loudness_source.as_ref().ok_or("Select a mixer source")?;
+        let cfg = &mut filters[source];
+        let (field, direction) = action.split_once(':').unwrap_or((action, ""));
+        let key = format!("loudness_{field}");
+        let current = &cfg[&key];
+        let value = match field {
+            "enabled" | "bypass" => serde_json::json!(!current.as_bool().unwrap_or(false)),
+            _ => {
+                let (default, step) = match field {
+                    "target_lufs" => (-23.0, 0.5),
+                    "ceiling_dbtp" => (-1.0, 0.1),
+                    "response_ms" => (400.0, 50.0),
+                    _ => return Err("Unknown loudness parameter".into()),
+                };
+                let next = current.as_f64().unwrap_or(default) + if direction == "-" { -step } else { step };
+                // Zero milliseconds selects immediate gain changes.
+                serde_json::json!(if field == "response_ms" { next.max(0.0) } else { next })
+            }
+        };
+        cfg[key] = value;
+        self.apply_studio_json_setting("audio.source_filters_json", &filters.to_string())
     }
 
     fn draw_pro_controls_dock(
@@ -1674,6 +1816,9 @@ impl App {
     }
 
     fn handle_pro_studio_action(&mut self, key: &str) -> Option<R<()>> {
+        if let Some(action) = key.strip_prefix("pro:loudness:") {
+            return Some(self.loudness_action(action));
+        }
         if let Some(source) = key.strip_prefix("pro:camera:") {
             return Some((|| {
                 let mut request = serde_json::json!({"source":source});
@@ -2092,6 +2237,52 @@ impl App {
 #[cfg(test)]
 mod pro_workspace_tests {
     use super::*;
+
+    #[test]
+    fn mixer_loudness_controls_preserve_other_filters_and_render_readings() {
+        let _lock = crate::overrides::test_env_lock();
+        let _data = crate::overrides::TestDataDir::new("mixer-loudness");
+        external_settings_set(&[("audio.source_filters_json", r#"{"track:2":{"gain_db":-3,"loudness_channel_positions":[{"azimuth_degrees":-90,"elevation_degrees":0},{"azimuth_degrees":90,"elevation_degrees":0}],"loudness_render_context":{"loudspeaker_configuration":"2+5+0","rendering_algorithm":"rendered PCM"}},"desktop":{"gain_db":2}}"#)]);
+        let mut app = App::new(start(true));
+        for action in ["2", "enabled", "target_lufs:+", "ceiling_dbtp:-", "response_ms:-", "bypass"] {
+            app.handle_pro_studio_action(&format!("pro:loudness:{action}")).unwrap().unwrap();
+        }
+        let settings = app.source_filter_document().unwrap();
+        assert_eq!(settings["desktop"]["gain_db"], 2);
+        let mic = &settings["track:2"];
+        assert_eq!(mic["gain_db"], -3);
+        assert_eq!(mic["loudness_enabled"], true);
+        assert_eq!(mic["loudness_target_lufs"], -22.5);
+        assert_eq!(mic["loudness_ceiling_dbtp"], -1.1);
+        assert_eq!(mic["loudness_response_ms"], 350.0);
+        assert_eq!(mic["loudness_bypass"], true);
+        assert_eq!(mic["loudness_channel_positions"].as_array().unwrap().len(), 2);
+        assert_eq!(mic["loudness_render_context"]["loudspeaker_configuration"], "2+5+0");
+        let mut canvas = Canvas::new_scaled(720, 236, 1.0);
+        let tracks = [(1, false, 0.0), (2, false, -3.0)];
+        let reading = crate::planner::LiveLoudnessReading {
+            target_lufs: -22.5,
+            input_lufs: Some(-30.0),
+            output_lufs: Some(-22.5),
+            render_context: Some(crate::planner::LiveLoudnessRenderContext {
+                loudspeaker_configuration: "2+5+0".into(),
+                rendering_algorithm: "rendered PCM".into(),
+            }),
+            ..Default::default()
+        };
+        let meters = std::collections::BTreeMap::from([(2, reading)]);
+        for x in [0, 360] {
+            app.draw_pro_audio_mixer_dock(&mut canvas, x, 0, 352, 236, 2, &tracks, &Default::default(), &meters);
+            app.loudness_action("done").unwrap();
+        }
+        assert!(app.hits.iter().any(|h| h.action == "pro:loudness:enabled"));
+        assert!(app.hits.iter().any(|h| h.action == "pro:loudness:2"));
+        assert!(app.hits.iter().any(|h| h.action == "cfg:open_audio"));
+        ui_tests::assert_clean_hit_geometry(&app, 720, 236, "loudness controls and meters");
+        if let Some(path) = std::env::var_os("DISC_MIXER_SNAPSHOT") {
+            fs::write(path, disc_library::snapshot_png::encode(720, 236, canvas.data(), &[])).unwrap();
+        }
+    }
 
     /// Write the shared `studio.json` the way the CLI does, without touching
     /// the running application's settings snapshot.
